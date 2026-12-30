@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "Use SimClock to advance simulated time instead of sleeping in tests." },
+    { path = "std::time::SystemTime::now", reason = "Use SimClock for deterministic timestamps in tests." },
+]
