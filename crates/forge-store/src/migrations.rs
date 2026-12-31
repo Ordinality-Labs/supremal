@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -124,6 +124,44 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
         2 => {
             let tx = conn.transaction()?;
             tx.execute_batch(
+                "CREATE TABLE rehearsal_cache (
+                    kind TEXT NOT NULL CHECK (kind IN ('trunk', 'pair')),
+                    left_commit TEXT NOT NULL,
+                    right_commit TEXT NOT NULL,
+                    clean INTEGER NOT NULL CHECK (clean IN (0, 1)),
+                    tree_oid TEXT,
+                    conflict_paths TEXT NOT NULL,
+                    computed_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (kind, left_commit, right_commit)
+                );
+                INSERT INTO schema_migrations (version) VALUES (2);
+                PRAGMA user_version = 2;",
+            )?;
+            tx.commit()
+        }
+        3 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "DROP TABLE rehearsal_cache;
+                CREATE TABLE rehearsal_cache (
+                    kind TEXT NOT NULL CHECK (kind IN ('trunk', 'pair')),
+                    left_commit TEXT NOT NULL,
+                    right_commit TEXT NOT NULL,
+                    attributes TEXT NOT NULL,
+                    clean INTEGER NOT NULL CHECK (clean IN (0, 1)),
+                    tree_oid TEXT,
+                    conflict_paths TEXT NOT NULL,
+                    computed_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (kind, left_commit, right_commit, attributes)
+                );
+                INSERT INTO schema_migrations (version) VALUES (3);
+                PRAGMA user_version = 3;",
+            )?;
+            tx.commit()
+        }
+        4 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
                 r#"
                 DROP TABLE IF EXISTS view_grants;
                 DROP TABLE IF EXISTS view_claims;
@@ -192,5 +230,35 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_two_preserves_v1_data_and_backup() {
+        let db = crate::tests::temp_db("migration-two");
+        let mut connection = Connection::open(&db).unwrap();
+        apply_migration(&mut connection, 1).unwrap();
+        connection
+            .execute_batch("INSERT INTO view_meta VALUES (1, 7, 0);")
+            .unwrap();
+        drop(connection);
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup = Connection::open(backup_path_for(&db, 1)).unwrap();
+        assert_eq!(read_user_version(&backup).unwrap(), 1);
+        for conn in [&backup, &store.conn] {
+            assert_eq!(
+                conn.query_row("SELECT view_version FROM view_meta", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                7
+            );
+        }
+        drop((store, backup));
+        crate::tests::cleanup(&db);
     }
 }

@@ -7,6 +7,7 @@
 pub mod error;
 pub mod migrations;
 pub mod records;
+mod rehearsal;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ pub use records::{
     GrantRecord, NewAction, NewClaim, NewGrant, Observation, ObservationInput, RecordKind,
     ViewMeta, sha256_hex,
 };
+pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
 struct WriterLock {
@@ -1066,7 +1068,7 @@ mod tests {
 
     static NEXT_DB_ID: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_db(label: &str) -> PathBuf {
+    pub(super) fn temp_db(label: &str) -> PathBuf {
         let id = NEXT_DB_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "supremal-store-{label}-{}-{id}",
@@ -1076,7 +1078,7 @@ mod tests {
         dir.join("forge.db")
     }
 
-    fn cleanup(db: &Path) {
+    pub(super) fn cleanup(db: &Path) {
         if let Some(parent) = db.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
@@ -1347,12 +1349,15 @@ mod tests {
             assert_eq!(RecordKind::parse(kind.as_str()), Some(kind));
         }
 
-        let db = temp_db("schema-v2-tables");
+        let db = temp_db("schema-v4-tables");
         let store = SqliteStore::open(&db).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert!(!backup_path_for(&db, 1).exists());
+        assert!(!backup_path_for(&db, 2).exists());
+        assert!(!backup_path_for(&db, 3).exists());
         assert!(!table_exists(&store.conn, "view_grants"));
         assert!(!table_exists(&store.conn, "view_claims"));
+        assert!(table_exists(&store.conn, "rehearsal_cache"));
         assert!(table_exists(&store.conn, "grants"));
         assert!(table_exists(&store.conn, "claims"));
         assert!(table_exists(&store.conn, "emergency_stop"));
@@ -1366,8 +1371,8 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_v1_database_to_v2_with_backup_and_integrity() {
-        let db = temp_db("upgrade-v1-v2");
+    fn upgrades_v1_database_to_current_with_backup_and_integrity() {
+        let db = temp_db("upgrade-v1-v4");
         {
             let conn = Connection::open(&db).unwrap();
             conn.execute_batch(
@@ -1430,10 +1435,11 @@ mod tests {
         }
 
         let store = SqliteStore::open(&db).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert!(store.integrity_check().unwrap());
         assert!(!table_exists(&store.conn, "view_grants"));
         assert!(!table_exists(&store.conn, "view_claims"));
+        assert!(table_exists(&store.conn, "rehearsal_cache"));
         assert!(table_exists(&store.conn, "grants"));
         assert!(table_exists(&store.conn, "claims"));
         assert!(table_exists(&store.conn, "emergency_stop"));
