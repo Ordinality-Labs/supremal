@@ -1,696 +1,629 @@
-use std::collections::HashSet;
-use std::fmt;
+//! Cumulative next-batch candidate rehearsal and trusted `{tool}`/`{tree}` check execution.
+
+use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use forge_core::batch_rehearsal::{
+    BatchRehearsalReport, CandidateCheckOutcome, CandidateCheckSpec, CandidateMergeOutcome,
+    QueueMember, rehearse_next_batch as rehearse_batch_pure,
+};
+use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
+
 use crate::{
-    GitError, NEXT_TEMP_ID, ScratchGuard, TrialMergeResult, resolve_common_dir, run_git,
+    GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, remove_dir_force, run_git,
     safe_git_command, validate_safe_rev,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MergeKind {
-    Trunk,
-    Pair,
+/// A queued change head to include in next-batch rehearsal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedHead {
+    pub change_id: u64,
+    pub revision: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CacheKey<'a> {
-    pub kind: MergeKind,
-    pub left_commit: &'a str,
-    pub right_commit: &'a str,
-    pub attributes: &'a str,
+/// Configuration for running a fast check from the trusted trunk (`{tool}`)
+/// against a candidate tree (`{tree}`) treated strictly as data (Design §4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrunkCheckCommand {
+    pub spec: CandidateCheckSpec,
+    /// Executable name or path; may contain `{tool}` or `{tree}`.
+    pub program: String,
+    /// Arguments passed to `program`; `{tool}` and `{tree}` are substituted.
+    pub args: Vec<String>,
+    /// Repository-relative paths belonging to the checker itself. If a queued
+    /// change modifies any of these paths, the check is refused outside a
+    /// sandbox and reported as `NotEvaluated (CheckerModifiedByChange)`.
+    pub checker_paths: Vec<String>,
+    /// Hard wall-clock timeout for each check invocation.
+    pub timeout: Duration,
 }
 
-pub trait RehearsalCache {
-    fn get(
+impl ManagedMirror {
+    /// Build cumulative candidates in queue order (`[c0]`, `[c0, c1]`, ...) in a
+    /// disposable scratch object directory and run every fast whole-tree check
+    /// using the checker checked out from `trunk_commit` (`{tool}`) against
+    /// each materialized candidate tree (`{tree}`).
+    ///
+    /// Neither the managed mirror nor the user's source repository is modified.
+    pub fn rehearse_next_batch(
         &self,
-        key: CacheKey<'_>,
-    ) -> Result<Option<TrialMergeResult>, Box<dyn std::error::Error>>;
-
-    fn put(
-        &mut self,
-        key: CacheKey<'_>,
-        result: &TrialMergeResult,
-    ) -> Result<(), Box<dyn std::error::Error>>;
-}
-
-#[derive(Debug)]
-pub enum RehearsalError {
-    Git(GitError),
-    Cache(Box<dyn std::error::Error>),
-}
-
-impl fmt::Display for RehearsalError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Git(error) => write!(f, "{error}"),
-            Self::Cache(error) => write!(f, "rehearsal cache: {error}"),
+        trunk_commit: &str,
+        queue: &[QueuedHead],
+        checks: &[TrunkCheckCommand],
+    ) -> Result<BatchRehearsalReport, GitError> {
+        validate_safe_rev("trunk_commit", trunk_commit)?;
+        for head in queue {
+            validate_safe_rev("revision", &head.revision)?;
         }
-    }
-}
 
-impl std::error::Error for RehearsalError {}
-
-impl From<GitError> for RehearsalError {
-    fn from(error: GitError) -> Self {
-        Self::Git(error)
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct RehearsalLimits {
-    pub max_heads: usize,
-    pub max_duration: Duration,
-}
-
-impl Default for RehearsalLimits {
-    fn default() -> Self {
-        Self {
-            max_heads: 200,
-            max_duration: Duration::from_secs(60),
+        let trunk_oid = self.rev_parse(trunk_commit)?;
+        let mut resolved_heads = Vec::with_capacity(queue.len());
+        for head in queue {
+            let oid = self.rev_parse(&head.revision)?;
+            resolved_heads.push((head.change_id, oid));
         }
-    }
-}
 
-#[derive(Debug, Default)]
-pub struct Coverage {
-    pub heads_total: usize,
-    pub heads_checked: usize,
-    /// Exact pair count among the heads known to pass stage 1.
-    pub pairs_total: usize,
-    pub pairs_checked: usize,
-    pub hit_head_limit: bool,
-    pub hit_time_limit: bool,
-}
-
-impl Coverage {
-    pub fn complete(&self) -> bool {
-        !self.hit_head_limit
-            && !self.hit_time_limit
-            && self.heads_checked == self.heads_total
-            && self.pairs_checked == self.pairs_total
-    }
-}
-
-#[derive(Debug)]
-pub struct Comparison {
-    pub left_commit: String,
-    pub right_commit: String,
-    pub result: TrialMergeResult,
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct LandingComparison {
-    /// Heads with at least one direct conflict against an earlier head.
-    pub direct_conflicts: usize,
-    /// Heads that conflicted with the accumulated landing tree.
-    pub landing_order_conflicts: usize,
-    pub only_in_landing_order: usize,
-    pub only_in_direct: usize,
-}
-
-#[derive(Debug, Default)]
-pub struct Rehearsal {
-    pub coverage: Coverage,
-    pub trunk: Vec<Comparison>,
-    pub pairs: Vec<Comparison>,
-    pub landing_order: Option<LandingComparison>,
-}
-
-fn is_oid(value: &[u8]) -> bool {
-    matches!(value.len(), 40 | 64) && value.iter().all(|b| b.is_ascii_hexdigit())
-}
-
-fn checked_output(args: &[&str], out: Output) -> Result<Vec<u8>, GitError> {
-    if out.status.success() {
-        Ok(out.stdout)
-    } else {
-        Err(command_error(
-            args,
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        ))
-    }
-}
-
-fn command_error(args: &[&str], stderr: impl Into<String>) -> GitError {
-    GitError::CommandFailed {
-        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-        stderr: stderr.into(),
-    }
-}
-
-/// Return full local branch ref names and commit IDs in refname order,
-/// excluding branches already merged into the supplied trunk, if any.
-pub fn local_heads(repo: &Path, trunk: Option<&str>) -> Result<Vec<(String, String)>, GitError> {
-    let mut args = vec!["for-each-ref", "--format=%(objectname) %(refname)"];
-    if let Some(trunk) = trunk {
-        if !is_oid(trunk.as_bytes()) {
-            return Err(GitError::InvalidArg(
-                "branch discovery requires a full trunk commit ID".into(),
-            ));
-        }
-        args.extend(["--no-merged", trunk]);
-    }
-    args.push("refs/heads/");
-    let out = checked_output(&args, run_git(Some(repo), &args, None, false)?)?;
-    String::from_utf8_lossy(&out)
-        .lines()
-        .map(|line| {
-            let (oid, name) = line
-                .split_once(' ')
-                .filter(|(oid, _)| is_oid(oid.as_bytes()))
-                .ok_or_else(|| command_error(&args, "invalid local ref record"))?;
-            Ok((name.to_owned(), oid.to_owned()))
-        })
-        .collect()
-}
-
-/// Whether two commits share history.
-pub fn share_history(repo: &Path, left: &str, right: &str) -> Result<bool, GitError> {
-    if !is_oid(left.as_bytes()) || !is_oid(right.as_bytes()) {
-        return Err(GitError::InvalidArg(
-            "merge-base requires full commit IDs".into(),
-        ));
-    }
-    let args = ["merge-base", left, right];
-    let out = run_git(Some(repo), &args, None, false)?;
-    if out.status.code() == Some(1) {
-        return Ok(false);
-    }
-    checked_output(&args, out).map(|_| true)
-}
-
-/// Resolve user revisions to full commit IDs in one process.
-pub fn resolve_commits(repo: &Path, revs: &[&str]) -> Result<Vec<String>, GitError> {
-    let mut input = String::new();
-    for rev in revs {
-        validate_safe_rev("revision", rev)?;
-        if rev.contains(['\n', '\r']) {
-            return Err(GitError::InvalidArg(
-                "revision contains a line break".into(),
-            ));
-        }
-        input.push_str(rev);
-        input.push_str("^{commit}\n");
-    }
-    let args = ["cat-file", "--batch-check=%(objectname) %(objecttype)"];
-    let mut child = safe_git_command(Some(repo), &args, None, false)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let writer = thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let out = child.wait_with_output();
-    writer.join().expect("Git stdin writer panicked")?;
-    let out = checked_output(&args, out?)?;
-    let out = String::from_utf8_lossy(&out);
-    if out.lines().count() != revs.len() {
-        return Err(command_error(&args, "invalid revision count"));
-    }
-    out.lines()
-        .zip(revs)
-        .map(|(line, rev)| {
-            line.strip_suffix(" commit")
-                .filter(|oid| is_oid(oid.as_bytes()))
-                .map(str::to_owned)
-                .ok_or_else(|| GitError::InvalidArg(format!("cannot resolve {rev} to a commit")))
-        })
-        .collect()
-}
-
-/// Rehearse immutable commit IDs in the supplied order without writing to the
-/// source repository. Duplicate heads are compared only once.
-pub fn rehearse(
-    repo: &Path,
-    trunk: &str,
-    heads: &[String],
-    limits: RehearsalLimits,
-    mut cache: Option<&mut dyn RehearsalCache>,
-    measure_landing_order: bool,
-) -> Result<Rehearsal, RehearsalError> {
-    let budget = Budget {
-        start: Instant::now(),
-        duration: limits.max_duration,
-    };
-    let mut seen = HashSet::new();
-    let heads: Vec<_> = heads
-        .iter()
-        .map(String::as_str)
-        .filter(|head| seen.insert(*head))
-        .collect();
-    if !is_oid(trunk.as_bytes()) || heads.iter().any(|head| !is_oid(head.as_bytes())) {
-        return Err(GitError::InvalidArg("rehearsal requires full commit IDs".into()).into());
-    }
-    let mut report = Rehearsal::default();
-    report.coverage.heads_total = heads.len();
-    report.coverage.hit_head_limit = heads.len() > limits.max_heads;
-    let selected = &heads[..heads.len().min(limits.max_heads)];
-    if selected.is_empty() {
-        if measure_landing_order && report.coverage.complete() {
-            report.landing_order = Some(LandingComparison::default());
-        }
-        return Ok(report);
-    }
-    if budget.remaining().is_none() {
-        report.coverage.hit_time_limit = true;
-        return Ok(report);
-    }
-    let scratch = Repository::new(repo, trunk.len())?;
-    let attributes = if cache.is_some() {
-        scratch.attribute_key(trunk)?
-    } else {
-        String::new()
-    };
-    let trunk_keys = selected.iter().map(|head| CacheKey {
-        kind: MergeKind::Trunk,
-        left_commit: trunk,
-        right_commit: head,
-        attributes: &attributes,
-    });
-    let (results, timed_out) = compare(&scratch, trunk, trunk_keys, &budget, &mut cache)?;
-    report.coverage.hit_time_limit = timed_out;
-    report.coverage.heads_checked = results.len();
-    let eligible: Vec<_> = results
-        .iter()
-        .filter(|(_, result)| result.clean)
-        .map(|(key, _)| key.right_commit)
-        .collect();
-    report.trunk = comparisons(results);
-    report.coverage.pairs_total = eligible
-        .len()
-        .saturating_mul(eligible.len().saturating_sub(1))
-        / 2;
-    if !timed_out {
-        let attributes = attributes.as_str();
-        let keys = eligible.iter().enumerate().flat_map(|(i, &a)| {
-            eligible[i + 1..].iter().map(move |&b| {
-                let (left_commit, right_commit) = if a < b { (a, b) } else { (b, a) };
-                CacheKey {
-                    kind: MergeKind::Pair,
-                    left_commit,
-                    right_commit,
-                    attributes,
-                }
-            })
-        });
-        let (results, timed_out) = compare(&scratch, trunk, keys, &budget, &mut cache)?;
-        report.coverage.hit_time_limit = timed_out;
-        report.coverage.pairs_checked = results.len();
-        report.pairs = comparisons(results);
-    }
-    if measure_landing_order && report.coverage.complete() {
-        report.landing_order = landing_order(&scratch, trunk, &eligible, &report.pairs, &budget)?;
-        report.coverage.hit_time_limit = report.landing_order.is_none();
-    }
-    Ok(report)
-}
-
-fn comparisons(results: Vec<(CacheKey<'_>, TrialMergeResult)>) -> Vec<Comparison> {
-    results
-        .into_iter()
-        .map(|(key, result)| Comparison {
-            left_commit: key.left_commit.to_owned(),
-            right_commit: key.right_commit.to_owned(),
-            result,
-        })
-        .collect()
-}
-
-type Results<'a> = Vec<(CacheKey<'a>, TrialMergeResult)>;
-
-fn compare<'a>(
-    repo: &Repository,
-    attribute_source: &str,
-    keys: impl Iterator<Item = CacheKey<'a>>,
-    budget: &Budget,
-    cache: &mut Option<&mut dyn RehearsalCache>,
-) -> Result<(Results<'a>, bool), RehearsalError> {
-    let mut missing = Vec::new();
-    let mut slots = Vec::new();
-    let mut expired = false;
-    for key in keys {
-        if budget.remaining().is_none() {
-            expired = true;
-            break;
-        }
-        let result = match cache.as_ref() {
-            Some(cache) => cache.get(key).map_err(RehearsalError::Cache)?,
-            None => None,
-        };
-        if result.is_none() {
-            missing.push((slots.len(), key));
-        }
-        slots.push((key, result));
-    }
-    if !missing.is_empty() && !expired {
-        let input = missing
+        let fast_checker_paths: Vec<String> = checks
             .iter()
-            .map(|(_, key)| (key.left_commit, key.right_commit));
-        let (results, timed_out) = repo.merge(input, attribute_source, budget)?;
-        expired = timed_out;
-        for ((slot, key), result) in missing.into_iter().zip(results) {
-            if let Some(cache) = cache.as_mut() {
-                cache.put(key, &result).map_err(RehearsalError::Cache)?;
-            }
-            slots[slot].1 = Some(result);
+            .filter(|c| c.spec.fast && c.spec.class.must_run_on_every_candidate())
+            .flat_map(|c| c.checker_paths.iter().map(|p| normalize_repo_path(p)))
+            .collect();
+
+        let mut members = Vec::with_capacity(resolved_heads.len());
+        for (change_id, oid) in &resolved_heads {
+            let edits_checker = if fast_checker_paths.is_empty() {
+                false
+            } else {
+                let changed = self.changed_paths_from_trunk(&trunk_oid, oid)?;
+                changed
+                    .iter()
+                    .any(|p| matches_any_checker_path(p, &fast_checker_paths))
+            };
+            members.push(QueueMember {
+                change_id: *change_id,
+                revision: oid.clone(),
+                edits_checker,
+            });
         }
-    }
-    Ok((
-        slots
-            .into_iter()
-            .filter_map(|(key, result)| Some((key, result?)))
-            .collect(),
-        expired,
-    ))
-}
 
-struct Budget {
-    start: Instant,
-    duration: Duration,
-}
-
-impl Budget {
-    fn remaining(&self) -> Option<Duration> {
-        self.duration
-            .checked_sub(self.start.elapsed())
-            .filter(|d| !d.is_zero())
-    }
-}
-
-struct Repository {
-    scratch: ScratchGuard,
-    alternate: PathBuf,
-}
-
-impl Repository {
-    fn new(source: &Path, oid_len: usize) -> Result<Self, GitError> {
-        let alternate = resolve_common_dir(source)?.join("objects");
+        let lease = self.open_disposable_lease()?;
+        lease.lock_shared()?;
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("supremal-rehearse-{}-{id}", std::process::id()));
-        create_private_dir(&path)?;
-        let scratch = ScratchGuard { path };
-        let format = if oid_len == 64 {
-            "--object-format=sha256"
-        } else {
-            "--object-format=sha1"
+        let scratch_root = self
+            .scratch_dir
+            .join(format!("batch-{}-{id}", std::process::id()));
+        let scratch_objects = scratch_root.join("objects");
+        let tool_dir = scratch_root.join("tool");
+        let trees_dir = scratch_root.join("trees");
+        fs::create_dir_all(&scratch_objects)?;
+        fs::create_dir_all(&trees_dir)?;
+        let _guard = ScratchGuard {
+            path: scratch_root.clone(),
+            _lease: Some(lease),
         };
-        let args = ["init", "--bare", "--template=", format];
-        checked_output(&args, run_git(Some(&scratch.path), &args, None, false)?)?;
-        Ok(Self { scratch, alternate })
-    }
 
-    fn command(&self, args: &[&str]) -> std::process::Command {
-        let mut command = safe_git_command(
-            Some(&self.scratch.path),
-            args,
-            Some((&self.scratch.path.join("objects"), &self.alternate)),
-            false,
+        let mirror_objects = self.mirror_dir.join("objects");
+        let has_fast_whole_tree = checks
+            .iter()
+            .any(|c| c.spec.fast && c.spec.class.must_run_on_every_candidate());
+        if has_fast_whole_tree {
+            materialize_tree(
+                &self.mirror_dir,
+                &scratch_objects,
+                &mirror_objects,
+                &trunk_oid,
+                &tool_dir,
+            )?;
+        }
+
+        let specs: Vec<CandidateCheckSpec> = checks.iter().map(|c| c.spec.clone()).collect();
+        let checks_by_name: HashMap<&str, &TrunkCheckCommand> =
+            checks.iter().map(|c| (c.spec.name.as_str(), c)).collect();
+
+        let mut merge_error: Option<GitError> = None;
+        let mut check_error: Option<GitError> = None;
+        let mut materialized_trees: HashMap<String, PathBuf> = HashMap::new();
+        let mut step_counter = 0_usize;
+
+        let report = rehearse_batch_pure(
+            &trunk_oid,
+            &members,
+            &specs,
+            |base_commit, member| {
+                if merge_error.is_some() {
+                    return CandidateMergeOutcome::Conflict { paths: Vec::new() };
+                }
+                match trial_merge_and_commit_in_scratch(
+                    &self.mirror_dir,
+                    &scratch_objects,
+                    &mirror_objects,
+                    base_commit,
+                    &member.revision,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        merge_error = Some(err);
+                        CandidateMergeOutcome::Conflict { paths: Vec::new() }
+                    }
+                }
+            },
+            |candidate_commit, spec| {
+                if check_error.is_some() {
+                    return CandidateCheckOutcome {
+                        check: spec.name.clone(),
+                        class: spec.class,
+                        verdict: CheckVerdict::NotEvaluated,
+                        reason: Some(NotEvaluatedReason::Absent),
+                        used_trusted_trunk_tool: true,
+                        diagnostic: Some(String::from("aborted after earlier git error")),
+                    };
+                }
+                let Some(cmd_cfg) = checks_by_name.get(spec.name.as_str()) else {
+                    return CandidateCheckOutcome {
+                        check: spec.name.clone(),
+                        class: spec.class,
+                        verdict: CheckVerdict::NotEvaluated,
+                        reason: Some(NotEvaluatedReason::Absent),
+                        used_trusted_trunk_tool: true,
+                        diagnostic: Some(String::from("no command configured for check")),
+                    };
+                };
+
+                let tree_dir = if let Some(existing) = materialized_trees.get(candidate_commit) {
+                    existing.clone()
+                } else {
+                    let dir = trees_dir.join(format!("step-{step_counter}"));
+                    step_counter += 1;
+                    if let Err(err) = materialize_tree(
+                        &self.mirror_dir,
+                        &scratch_objects,
+                        &mirror_objects,
+                        candidate_commit,
+                        &dir,
+                    ) {
+                        check_error = Some(err);
+                        return CandidateCheckOutcome {
+                            check: spec.name.clone(),
+                            class: spec.class,
+                            verdict: CheckVerdict::NotEvaluated,
+                            reason: Some(NotEvaluatedReason::Absent),
+                            used_trusted_trunk_tool: true,
+                            diagnostic: Some(String::from("failed to materialize candidate tree")),
+                        };
+                    }
+                    materialized_trees.insert(candidate_commit.to_owned(), dir.clone());
+                    dir
+                };
+
+                run_trusted_check(cmd_cfg, &tool_dir, &tree_dir)
+            },
         );
-        command
-            .env_remove("GIT_NAMESPACE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_ATTR_NOSYSTEM", "1")
-            .env_remove("GIT_ATTR_SOURCE");
-        command
+
+        if let Some(err) = merge_error.or(check_error) {
+            return Err(err);
+        }
+
+        Ok(report)
     }
 
-    fn merge<'a>(
+    fn changed_paths_from_trunk(
         &self,
-        pairs: impl Iterator<Item = (&'a str, &'a str)>,
-        attribute_source: &str,
-        budget: &Budget,
-    ) -> Result<(Vec<TrialMergeResult>, bool), GitError> {
-        const ARGS: &[&str] = &[
+        trunk_oid: &str,
+        head_oid: &str,
+    ) -> Result<Vec<String>, GitError> {
+        // Use three-dot diff so paths changed on trunk after head branched are
+        // not falsely attributed to head. Fall back to two-dot diff if histories
+        // are unrelated.
+        let range = format!("{trunk_oid}...{head_oid}");
+        let out = run_git(
+            Some(&self.mirror_dir),
+            &["diff", "--name-only", &range, "--"],
+            None,
+            false,
+        )?;
+        let out = if out.status.success() {
+            out
+        } else {
+            let fallback = run_git(
+                Some(&self.mirror_dir),
+                &[
+                    "diff-tree",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-r",
+                    trunk_oid,
+                    head_oid,
+                ],
+                None,
+                false,
+            )?;
+            if !fallback.status.success() {
+                return Err(GitError::CommandFailed {
+                    args: vec![
+                        "diff".to_owned(),
+                        "--name-only".to_owned(),
+                        trunk_oid.to_owned(),
+                        head_oid.to_owned(),
+                    ],
+                    stderr: String::from_utf8_lossy(&fallback.stderr).into_owned(),
+                });
+            }
+            fallback
+        };
+
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(normalize_repo_path)
+            .collect())
+    }
+}
+
+fn trial_merge_and_commit_in_scratch(
+    mirror_dir: &Path,
+    scratch_objects: &Path,
+    mirror_objects: &Path,
+    base: &str,
+    head: &str,
+) -> Result<CandidateMergeOutcome, GitError> {
+    let out = run_git(
+        Some(mirror_dir),
+        &[
             "merge-tree",
             "--write-tree",
             "--name-only",
             "--no-messages",
-            "--stdin",
-            "-z",
-        ];
-        let mut input = String::new();
-        let mut count = 0;
-        for (left, right) in pairs {
-            input.push_str(left);
-            input.push(' ');
-            input.push_str(right);
-            input.push('\n');
-            count += 1;
-        }
-        if budget.remaining().is_none() {
-            return Ok((Vec::new(), true));
-        }
-        let mut child = self
-            .command(ARGS)
-            .env("GIT_ATTR_SOURCE", attribute_source)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let (mut stdin, stdout, mut stderr) = (
-            child.stdin.take().expect("piped stdin"),
-            child.stdout.take().expect("piped stdout"),
-            child.stderr.take().expect("piped stderr"),
-        );
-        let writer = thread::spawn(move || stdin.write_all(input.as_bytes()));
-        let errors = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stderr.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let (send, receive) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            let mut stdout = BufReader::new(stdout);
-            loop {
-                match read_result(&mut stdout) {
-                    Ok(Some(result)) => {
-                        if send.send(Ok(result)).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        let _ = send.send(Err(error));
-                        break;
-                    }
-                }
-            }
-        });
-        let mut results = Vec::new();
-        let mut timed_out = false;
-        let mut parse_error = None;
-        loop {
-            match budget.remaining().map(|time| receive.recv_timeout(time)) {
-                Some(Ok(Ok(result))) => results.push(result),
-                Some(Ok(Err(error))) => {
-                    parse_error = Some(error);
-                    break;
-                }
-                Some(Err(mpsc::RecvTimeoutError::Disconnected)) => break,
-                _ => {
-                    timed_out = true;
-                    break;
-                }
-            }
-        }
-        drop(receive);
-        if timed_out || parse_error.is_some() {
-            let _ = child.kill();
-        }
-        let status = child.wait()?;
-        let written = writer.join().expect("Git stdin writer panicked");
-        let stderr = errors.join().expect("Git stderr reader panicked")?;
-        reader.join().expect("Git stdout reader panicked");
-        if timed_out {
-            return Ok((results, true));
-        }
-        if !stderr.is_empty() && !status.success() {
-            return Err(command_error(
-                ARGS,
-                String::from_utf8_lossy(&stderr).into_owned(),
-            ));
-        }
-        if let Some(error) = parse_error {
-            return Err(command_error(ARGS, error.to_string()));
-        }
-        if !status.success() || results.len() != count {
-            return Err(command_error(
-                ARGS,
-                "batch ended without a result for each pair",
-            ));
-        }
-        written?;
-        Ok((results, false))
-    }
+            base,
+            head,
+        ],
+        Some((scratch_objects, mirror_objects)),
+        false,
+    )?;
 
-    fn attribute_key(&self, commit: &str) -> Result<String, GitError> {
-        let args = [
-            "-c",
-            "core.quotePath=true",
-            "ls-tree",
-            "-r",
-            "--full-tree",
-            commit,
-        ];
-        let out = checked_output(&args, self.command(&args).output()?)?;
-        Ok(String::from_utf8_lossy(&out)
-            .lines()
-            .filter(|line| {
-                line.split_once('\t').is_some_and(|(_, path)| {
-                    let path = path.trim_end_matches('"');
-                    path == ".gitattributes" || path.ends_with("/.gitattributes")
-                })
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let code = out.status.code().unwrap_or(-1);
+    match code {
+        0 => {
+            let Some(tree_oid) = stdout
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(GitError::CommandFailed {
+                    args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],
+                    stderr: String::from("merge-tree returned exit 0 with no tree OID"),
+                });
+            };
+            let mut commit_cmd = safe_git_command(
+                Some(mirror_dir),
+                &[
+                    "commit-tree",
+                    tree_oid,
+                    "-p",
+                    base,
+                    "-p",
+                    head,
+                    "-m",
+                    "supremal rehearsal candidate",
+                ],
+                Some((scratch_objects, mirror_objects)),
+                false,
+            );
+            commit_cmd
+                .env("GIT_AUTHOR_NAME", "Supremal")
+                .env("GIT_AUTHOR_EMAIL", "supremal@invalid")
+                .env("GIT_AUTHOR_DATE", "1970-01-01T00:00:00Z")
+                .env("GIT_COMMITTER_NAME", "Supremal")
+                .env("GIT_COMMITTER_EMAIL", "supremal@invalid")
+                .env("GIT_COMMITTER_DATE", "1970-01-01T00:00:00Z");
+
+            let commit_out = commit_cmd.output()?;
+            if !commit_out.status.success() {
+                return Err(GitError::CommandFailed {
+                    args: vec!["commit-tree".to_owned(), tree_oid.to_owned()],
+                    stderr: String::from_utf8_lossy(&commit_out.stderr).into_owned(),
+                });
+            }
+            let commit_oid = String::from_utf8_lossy(&commit_out.stdout)
+                .trim()
+                .to_owned();
+            Ok(CandidateMergeOutcome::CleanTextMerge {
+                tree_oid: commit_oid,
             })
-            .collect::<Vec<_>>()
-            .join("\n"))
-    }
-
-    fn commit(&self, tree: &str, left: &str, right: &str) -> Result<String, GitError> {
-        let args = [
-            "commit-tree",
-            tree,
-            "-p",
-            left,
-            "-p",
-            right,
-            "-m",
-            "Rehearsal",
-        ];
-        let out = self
-            .command(&args)
-            .env("GIT_AUTHOR_NAME", "Supremal")
-            .env("GIT_AUTHOR_EMAIL", "rehearsal@supremal.invalid")
-            .env("GIT_COMMITTER_NAME", "Supremal")
-            .env("GIT_COMMITTER_EMAIL", "rehearsal@supremal.invalid")
-            .output()?;
-        let oid = String::from_utf8_lossy(&checked_output(&args, out)?)
-            .trim()
-            .to_owned();
-        if !is_oid(oid.as_bytes()) {
-            return Err(command_error(&args, "invalid synthetic commit ID"));
         }
-        Ok(oid)
+        1 => {
+            let mut lines = stdout.lines();
+            let _tree_oid = lines.next();
+            let mut paths = Vec::new();
+            for line in lines {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                paths.push(trimmed.to_owned());
+            }
+            Ok(CandidateMergeOutcome::Conflict { paths })
+        }
+        _ => Err(GitError::CommandFailed {
+            args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }),
     }
 }
 
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(path)
+fn materialize_tree(
+    mirror_dir: &Path,
+    scratch_objects: &Path,
+    mirror_objects: &Path,
+    tree_ish: &str,
+    dest_dir: &Path,
+) -> Result<(), GitError> {
+    if dest_dir.exists() {
+        remove_dir_force(dest_dir)?;
     }
-    #[cfg(not(unix))]
-    fs::create_dir(path)
-}
+    fs::create_dir_all(dest_dir)?;
 
-#[cfg(all(test, unix))]
-#[test]
-fn scratch_directory_is_private() {
-    use std::os::unix::fs::PermissionsExt;
+    let index_file = dest_dir.with_extension("idx");
+    let _ = fs::remove_file(&index_file);
 
-    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("supremal-dir-test-{}-{id}", std::process::id()));
-    create_private_dir(&path).unwrap();
-    let scratch = ScratchGuard { path };
-    assert_eq!(
-        fs::metadata(&scratch.path).unwrap().permissions().mode() & 0o077,
-        0
+    let mut read_tree = safe_git_command(
+        Some(mirror_dir),
+        &["read-tree", tree_ish],
+        Some((scratch_objects, mirror_objects)),
+        false,
     );
+    read_tree.env("GIT_INDEX_FILE", &index_file);
+    let read_out = read_tree.output()?;
+    if !read_out.status.success() {
+        let _ = fs::remove_file(&index_file);
+        return Err(GitError::CommandFailed {
+            args: vec!["read-tree".to_owned(), tree_ish.to_owned()],
+            stderr: String::from_utf8_lossy(&read_out.stderr).into_owned(),
+        });
+    }
+
+    let mut checkout = safe_git_command(
+        None,
+        &["checkout-index", "-a", "-f"],
+        Some((scratch_objects, mirror_objects)),
+        false,
+    );
+    checkout
+        .env("GIT_DIR", mirror_dir)
+        .env("GIT_WORK_TREE", dest_dir)
+        .env("GIT_INDEX_FILE", &index_file);
+    let checkout_out = checkout.output()?;
+    let _ = fs::remove_file(&index_file);
+
+    if !checkout_out.status.success() {
+        return Err(GitError::CommandFailed {
+            args: vec![
+                "checkout-index".to_owned(),
+                "-a".to_owned(),
+                "-f".to_owned(),
+            ],
+            stderr: String::from_utf8_lossy(&checkout_out.stderr).into_owned(),
+        });
+    }
+
+    Ok(())
 }
 
-fn field(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> std::io::Result<bool> {
-    bytes.clear();
-    if input.read_until(0, bytes)? == 0 {
-        return Ok(false);
+fn run_trusted_check(
+    cfg: &TrunkCheckCommand,
+    tool_dir: &Path,
+    tree_dir: &Path,
+) -> CandidateCheckOutcome {
+    if cfg.program.contains("{tree}") {
+        return CandidateCheckOutcome {
+            check: cfg.spec.name.clone(),
+            class: cfg.spec.class,
+            verdict: CheckVerdict::NotEvaluated,
+            reason: Some(NotEvaluatedReason::UntrustedReporter),
+            used_trusted_trunk_tool: false,
+            diagnostic: Some(String::from(
+                "check program must come from trusted trunk ({tool}), not candidate tree ({tree})",
+            )),
+        };
     }
-    if bytes.pop() != Some(0) {
-        return Err(std::io::Error::other("unterminated merge-tree field"));
-    }
-    Ok(true)
-}
 
-fn read_result(input: &mut impl BufRead) -> std::io::Result<Option<TrialMergeResult>> {
-    let mut bytes = Vec::new();
-    if !field(input, &mut bytes)? {
-        return Ok(None);
-    }
-    let clean = match bytes.as_slice() {
-        b"1" => true,
-        b"0" => false,
-        _ => return Err(std::io::Error::other("invalid merge-tree status")),
+    let tool_str = tool_dir.to_string_lossy();
+    let tree_str = tree_dir.to_string_lossy();
+    let program = cfg.program.replace("{tool}", &tool_str);
+
+    // Reject any program path that points inside the candidate tree.
+    let program_path = Path::new(&program);
+    let resolved_program = if program_path.is_absolute() {
+        program_path.to_path_buf()
+    } else if program.contains('/') || program.contains('\\') {
+        tool_dir.join(program_path)
+    } else {
+        program_path.to_path_buf()
     };
-    if !field(input, &mut bytes)? || !is_oid(&bytes) {
-        return Err(std::io::Error::other("missing merge-tree tree ID"));
+    if let (Ok(canon_prog), Ok(canon_tree)) = (
+        fs::canonicalize(&resolved_program),
+        fs::canonicalize(tree_dir),
+    ) && canon_prog.starts_with(&canon_tree)
+    {
+        return CandidateCheckOutcome {
+            check: cfg.spec.name.clone(),
+            class: cfg.spec.class,
+            verdict: CheckVerdict::NotEvaluated,
+            reason: Some(NotEvaluatedReason::UntrustedReporter),
+            used_trusted_trunk_tool: false,
+            diagnostic: Some(String::from(
+                "check program resolves inside candidate tree ({tree})",
+            )),
+        };
     }
-    let tree_oid = Some(String::from_utf8_lossy(&bytes).into_owned());
-    let mut conflict_paths = Vec::new();
-    loop {
-        if !field(input, &mut bytes)? {
-            return Err(std::io::Error::other(
-                "missing merge-tree record terminator",
-            ));
+
+    let substitute_arg = |s: &str| s.replace("{tool}", &tool_str).replace("{tree}", &tree_str);
+    let args: Vec<String> = cfg.args.iter().map(|a| substitute_arg(a)).collect();
+
+    let mut cmd = Command::new(&program);
+    cmd.args(&args)
+        .current_dir(tool_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS");
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return CandidateCheckOutcome {
+                check: cfg.spec.name.clone(),
+                class: cfg.spec.class,
+                verdict: CheckVerdict::NotEvaluated,
+                reason: Some(NotEvaluatedReason::Absent),
+                used_trusted_trunk_tool: true,
+                diagnostic: Some(format!("failed to spawn check command: {err}")),
+            };
         }
-        if bytes.is_empty() {
-            break;
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
         }
-        conflict_paths.push(String::from_utf8_lossy(&bytes).into_owned());
+        let _ = stdout_tx.send(buf);
+    });
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = stderr_tx.send(buf);
+    });
+
+    let deadline = Instant::now() + cfg.timeout;
+    let (_tx, rx) = mpsc::channel::<()>();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let step = remaining.min(Duration::from_millis(10));
+                let _ = rx.recv_timeout(step);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let Some(status) = status else {
+        // Do not block on stdout/stderr reader threads if a grandchild helper
+        // kept an inherited pipe open past the timeout.
+        return CandidateCheckOutcome {
+            check: cfg.spec.name.clone(),
+            class: cfg.spec.class,
+            verdict: CheckVerdict::NotEvaluated,
+            reason: Some(NotEvaluatedReason::TimedOut),
+            used_trusted_trunk_tool: true,
+            diagnostic: Some(format!("timed out after {:?}", cfg.timeout)),
+        };
+    };
+
+    let drain_stdout = deadline.saturating_duration_since(Instant::now());
+    let stdout_bytes = match stdout_rx.recv_timeout(drain_stdout) {
+        Ok(bytes) => bytes,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return CandidateCheckOutcome {
+                check: cfg.spec.name.clone(),
+                class: cfg.spec.class,
+                verdict: CheckVerdict::NotEvaluated,
+                reason: Some(NotEvaluatedReason::TimedOut),
+                used_trusted_trunk_tool: true,
+                diagnostic: Some(format!("timed out draining stdout after {:?}", cfg.timeout)),
+            };
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+    };
+    let drain_stderr = deadline.saturating_duration_since(Instant::now());
+    let stderr_bytes = match stderr_rx.recv_timeout(drain_stderr) {
+        Ok(bytes) => bytes,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return CandidateCheckOutcome {
+                check: cfg.spec.name.clone(),
+                class: cfg.spec.class,
+                verdict: CheckVerdict::NotEvaluated,
+                reason: Some(NotEvaluatedReason::TimedOut),
+                used_trusted_trunk_tool: true,
+                diagnostic: Some(format!("timed out draining stderr after {:?}", cfg.timeout)),
+            };
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+    };
+
+    if status.success() {
+        CandidateCheckOutcome {
+            check: cfg.spec.name.clone(),
+            class: cfg.spec.class,
+            verdict: CheckVerdict::Pass,
+            reason: None,
+            used_trusted_trunk_tool: true,
+            diagnostic: None,
+        }
+    } else {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        let stdout_text = String::from_utf8_lossy(&stdout_bytes);
+        let diagnostic = stderr_text
+            .lines()
+            .chain(stdout_text.lines())
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(ToOwned::to_owned);
+        CandidateCheckOutcome {
+            check: cfg.spec.name.clone(),
+            class: cfg.spec.class,
+            verdict: CheckVerdict::Fail,
+            reason: None,
+            used_trusted_trunk_tool: true,
+            diagnostic,
+        }
     }
-    conflict_paths.sort_unstable();
-    conflict_paths.dedup();
-    Ok(Some(TrialMergeResult {
-        clean,
-        tree_oid,
-        conflict_paths,
-    }))
 }
 
-fn landing_order(
-    repo: &Repository,
-    trunk: &str,
-    heads: &[&str],
-    pairs: &[Comparison],
-    budget: &Budget,
-) -> Result<Option<LandingComparison>, GitError> {
-    let indices: std::collections::HashMap<_, _> = heads
-        .iter()
-        .enumerate()
-        .map(|(i, &head)| (head, i))
-        .collect();
-    let mut direct = vec![false; heads.len()];
-    for pair in pairs.iter().filter(|pair| !pair.result.clean) {
-        let later = indices[pair.left_commit.as_str()].max(indices[pair.right_commit.as_str()]);
-        direct[later] = true;
-    }
-    let mut counts = LandingComparison::default();
-    let mut base = trunk.to_owned();
-    for (&head, direct_conflict) in heads.iter().zip(direct) {
-        let (mut results, timed_out) =
-            repo.merge(std::iter::once((base.as_str(), head)), &base, budget)?;
-        if timed_out {
-            return Ok(None);
+fn normalize_repo_path(path: &str) -> String {
+    let normalized = path.trim().replace('\\', "/");
+    normalized
+        .strip_prefix("./")
+        .unwrap_or(&normalized)
+        .to_owned()
+}
+
+fn matches_any_checker_path(changed: &str, checker_paths: &[String]) -> bool {
+    checker_paths.iter().any(|pattern| {
+        if let Some(dir) = pattern.strip_suffix('/') {
+            changed == dir || changed.starts_with(pattern)
+        } else {
+            changed == pattern
         }
-        let result = results.pop().expect("one result");
-        counts.direct_conflicts += usize::from(direct_conflict);
-        counts.landing_order_conflicts += usize::from(!result.clean);
-        counts.only_in_landing_order += usize::from(!result.clean && !direct_conflict);
-        counts.only_in_direct += usize::from(result.clean && direct_conflict);
-        if let Some(tree) = result.tree_oid.filter(|_| result.clean) {
-            base = repo.commit(&tree, &base, head)?;
-        }
-        if budget.remaining().is_none() {
-            return Ok(None);
-        }
-    }
-    Ok(Some(counts))
+    })
 }
