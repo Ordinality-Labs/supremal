@@ -1,3 +1,41 @@
 # Fixtures
 
-This directory is reserved for shared test fixtures for Supremal.
+`ordinality-2026-12-28/` records the pinned Ordinality window in
+[Evidence](../docs/evidence.md):
+
+- `events.jsonl.gz`: PRs, revisions, check completions, batch openings, trunk
+  ratchet results, and precomputed merge facts. Events are ordered by UTC
+  milliseconds and a sequence number for equal timestamps. Commit timestamps
+  stand in for push times, as in the original replay.
+- `failed_batch_logs.json.gz`: 60 sampled failed batches with redacted job
+  excerpts, the trunk ratchet status at opening, and a label with a reason.
+  An excerpt that doesn't isolate the cause is labeled `unknown`.
+- `expected.json`: the original replay's numbers and ratchet incidents. The
+  source report distinguishes 30% ratchet-broken from 44% ratchet-broken **or**
+  Linux-gate red. One-off measurements outside the original report are not
+  replayed.
+
+Run from the Supremal root with Python 3.10 or newer. No Git checkout, credentials,
+or network are needed:
+
+```sh
+python scripts/replay_check.py fixtures/ordinality-2026-12-28
+python scripts/replay_check.py --scan
+python -m unittest scripts/test_replay.py -v
+```
+
+The offline clock reveals checks at completion and precomputed merge facts only
+after their inputs are available. The main-history snapshot has verdicts without
+completion times; they are exposed only at the end and associated with their
+commits for retrospective reporting.
+
+To rebuild the gzip files from the pinned Ordinality checkout, supply the
+original raw JSON (including separately collected `logs.json`):
+
+```sh
+python scripts/replay_fetch.py build RAW_DIR --repo ORDINALITY_DIR --output fixtures/ordinality-2026-12-28
+```
+
+`replay_fetch.py fetch` (requires authenticated `gh`) and `compute` produce
+the other raw inputs in `RAW_DIR`; keep those unredacted inputs outside this
+repository. `expected.json` is the independent reference, not generator output.
