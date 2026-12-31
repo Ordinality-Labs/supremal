@@ -13,6 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod rehearsal;
 pub use rehearsal::{QueuedHead, TrunkCheckCommand};
+pub mod session;
+pub use session::{
+    ActionClass, CheckVerdict, CommandOutput, CommandTemplate, DEFAULT_MAX_OUTPUT_BYTES,
+    NotEvaluatedReason, PatchOffer, RebuildRehearsalResult, RebuildSpec, RehearsalSession,
+};
 
 pub(crate) static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -301,6 +306,13 @@ impl ManagedMirror {
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             }),
         }
+    }
+
+    /// Open a scoped [`RehearsalSession`] that retains scratch trial-merge
+    /// objects, materialized `{tree}` directories, and an optional detached
+    /// trusted-trunk `{tool}` worktree until dropped.
+    pub fn rehearsal_session(&self) -> Result<RehearsalSession<'_>, GitError> {
+        RehearsalSession::new(self)
     }
 
     /// Resolve a ref or commit OID inside the mirror without modifying any repo.
