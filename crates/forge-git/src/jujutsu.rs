@@ -53,38 +53,45 @@ impl JujutsuAdapter {
     }
 
     pub fn probe(&self, repo: &Path) -> Result<bool, VcsError> {
+        Ok(self.workspace_root(repo)?.is_some())
+    }
+
+    pub fn workspace_root(&self, repo: &Path) -> Result<Option<PathBuf>, VcsError> {
         match self.run(repo, &["root"]) {
-            Ok(_) => Ok(true),
+            Ok(output) => parse_path(&output).map(Some),
             Err(VcsError::Io(error))
                 if error.kind() == io::ErrorKind::NotFound && repo.is_dir() =>
             {
-                Ok(false)
+                Ok(None)
             }
-            Err(VcsError::CommandError { kind, .. }) if kind == "no_repository" => Ok(false),
+            Err(VcsError::CommandError { kind, .. }) if kind == "no_repository" => Ok(None),
             Err(error) => Err(error),
         }
     }
 
     pub fn git_backend_dir(&self, repo: &Path) -> Result<PathBuf, VcsError> {
-        let out = self.run(repo, &["git", "root"])?;
-        let bytes = out.strip_suffix(b"\n").ok_or_else(invalid_output)?;
-        #[cfg(windows)]
-        let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
-        #[cfg(unix)]
-        let path = {
-            use std::os::unix::ffi::OsStrExt;
-            PathBuf::from(OsStr::from_bytes(bytes))
-        };
-        #[cfg(not(unix))]
-        let path = PathBuf::from(std::str::from_utf8(bytes).map_err(|_| invalid_output())?);
-        if !path.is_absolute() || bytes.contains(&0) {
-            return Err(invalid_output());
-        }
-        Ok(path)
+        parse_path(&self.run(repo, &["git", "root"])?)
     }
 
     pub fn is_standalone(&self, repo: &Path) -> Result<bool, VcsError> {
         Ok(self.git_backend_dir(repo)?.ends_with(".jj/repo/store/git"))
+    }
+
+    pub fn trunk_commit(&self, repo: &Path) -> Result<Option<String>, VcsError> {
+        let output = self.run(
+            repo,
+            &["log", "--no-graph", "-r", "trunk()", "-T", "commit_id"],
+        )?;
+        if output.is_empty() {
+            return Ok(None);
+        }
+        if !matches!(output.len(), 40 | 64) || !output.iter().all(u8::is_ascii_hexdigit) {
+            return Err(invalid_output());
+        }
+        Ok(output
+            .iter()
+            .any(|&byte| byte != b'0')
+            .then(|| String::from_utf8(output).expect("validated ASCII commit ID")))
     }
 
     pub fn unsupported_operations(&self) -> Vec<UnsupportedOperation> {
@@ -248,9 +255,10 @@ fn revision_template(evolution: bool) -> String {
         r#"concat({commit}commit_id(), {sep}, {commit}change_id(), {sep},
            {commit}parents().map(|p| p.commit_id()).join(" "), {sep},
            {commit}divergent(), {sep}, {commit}conflict(), {sep},
-           json({commit}remote_bookmarks().map(|b| b.remote())), {sep},
+           {commit}remote_bookmarks().map(|b| b.remote()).join(" "), {sep},
            {commit}description().first_line().escape_json(), {sep},
-           if({commit}local_bookmarks(), "true", "false"), {sep}, {predecessors}, {sep})"#
+           if({commit}local_bookmarks(), "true", "false"), {sep}, {predecessors},
+           raw_escape_sequence("\x1e"))"#
     )
 }
 
@@ -261,16 +269,33 @@ fn invalid_output() -> VcsError {
     ))
 }
 
+fn parse_path(output: &[u8]) -> Result<PathBuf, VcsError> {
+    let bytes = output.strip_suffix(b"\n").ok_or_else(invalid_output)?;
+    #[cfg(windows)]
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(OsStr::from_bytes(bytes))
+    };
+    #[cfg(not(unix))]
+    let path = PathBuf::from(std::str::from_utf8(bytes).map_err(|_| invalid_output())?);
+    if !path.is_absolute() || bytes.contains(&0) {
+        return Err(invalid_output());
+    }
+    Ok(path)
+}
+
 fn parse_revisions(output: &[u8]) -> Result<Vec<RevisionRecord>, VcsError> {
     if output.is_empty() {
         return Ok(Vec::new());
     }
-    let output = output.strip_suffix(&[0]).ok_or_else(invalid_output)?;
+    let output = output.strip_suffix(&[0x1e]).ok_or_else(invalid_output)?;
     let output = std::str::from_utf8(output).map_err(|_| invalid_output())?;
-    let fields: Vec<_> = output.split('\0').collect();
-    fields
-        .chunks(9)
+    output
+        .split('\x1e')
         .map(|row| {
+            let fields: Vec<_> = row.split('\0').collect();
             let &[
                 revision,
                 change_id,
@@ -281,7 +306,7 @@ fn parse_revisions(output: &[u8]) -> Result<Vec<RevisionRecord>, VcsError> {
                 description,
                 local_bookmark,
                 predecessors,
-            ] = row
+            ] = fields.as_slice()
             else {
                 return Err(invalid_output());
             };
@@ -296,7 +321,7 @@ fn parse_revisions(output: &[u8]) -> Result<Vec<RevisionRecord>, VcsError> {
                 parents: ids(parents),
                 divergent: bool(divergent)?,
                 conflicted: bool(conflicted)?,
-                published_remotes: serde_json::from_str(remotes).map_err(|_| invalid_output())?,
+                published_remotes: ids(remotes),
                 description: serde_json::from_str(description).map_err(|_| invalid_output())?,
                 has_local_bookmark: bool(local_bookmark)?,
                 predecessors: ids(predecessors),

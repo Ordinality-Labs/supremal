@@ -126,7 +126,10 @@ fn reads_and_rehearses_the_same_change_in_git_ordinality_and_jj() {
     let adapter = detect_adapter_with_jj(&repo.0, &self::ord("plain", &[]), &jj).unwrap();
     assert_eq!(adapter.kind(), VcsKind::Jujutsu);
     assert!(!jj.is_standalone(&repo.0).unwrap());
-    assert_eq!(jj.git_backend_dir(&repo.0).unwrap(), repo.0.join(".git"));
+    assert_eq!(
+        jj.git_backend_dir(&repo.0).unwrap().canonicalize().unwrap(),
+        repo.0.join(".git").canonicalize().unwrap()
+    );
     let git = GitVcsAdapter.change_history(&repo.0, &left).unwrap();
     let ord_history = ord.change_history(&repo.0, &left).unwrap();
     let jj_history = adapter.change_history(&repo.0, CHANGE_ID).unwrap();
@@ -192,13 +195,20 @@ fn standalone_git_backend_retains_jj_only_metadata_in_the_report() {
     let adapter = jj("standalone");
     assert!(adapter.is_standalone(&repo.0).unwrap());
     let git = adapter.git_backend_dir(&repo.0).unwrap();
-    assert_eq!(git, repo.0.join(".jj/repo/store/git"));
+    assert_eq!(
+        git.canonicalize().unwrap(),
+        repo.0.join(".jj/repo/store/git").canonicalize().unwrap()
+    );
+    assert_eq!(
+        adapter.trunk_commit(&repo.0).unwrap().as_deref(),
+        Some(trunk.as_str())
+    );
     let listed = adapter.list_revisions(&repo.0).unwrap();
-    assert_eq!(listed[0].published_remotes, ["origin"]);
+    assert_eq!(listed[0].published_remotes, ["origin", "upstream"]);
     assert_eq!(listed[0].parents, std::slice::from_ref(&trunk));
     assert!(listed[0].conflicted);
     assert!(!listed[1].conflicted);
-    assert_eq!(listed[1].description, "Other | \0 head");
+    assert_eq!(listed[1].description, "Other | \0 \x1e head");
     let history = adapter.change_history(&repo.0, &CHANGE_ID[..8]).unwrap();
     assert_eq!(history[0].predecessors, [history[2].revision.clone()]);
     let tracked = track_changes(&[listed, history].concat());
@@ -264,6 +274,13 @@ fn falls_back_only_when_jj_or_the_workspace_is_missing() {
 fn rejects_malformed_output_and_unsafe_revisions_but_accepts_empty_output() {
     let repo = Repo::new();
     repo.fixture(false);
+    for scenario in ["empty", "virtual"] {
+        assert!(jj(scenario).trunk_commit(&repo.0).unwrap().is_none());
+    }
+    assert!(matches!(
+        jj("malformed").trunk_commit(&repo.0),
+        Err(VcsError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
+    ));
     assert!(jj("empty").list_revisions(&repo.0).unwrap().is_empty());
     assert!(
         jj("empty")

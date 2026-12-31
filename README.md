@@ -28,6 +28,8 @@ branch discovery omits a commit, use its full commit ID with `--trunk` or
 `--head`. The report lists these limitations and unsupported operations. If
 Jujutsu has concurrent operations, Supremal asks Jujutsu to read without
 reconciling them, so it can fail until you resolve them in Jujutsu.
+When there is no Git `main` and no explicit `--trunk`, Supremal uses Jujutsu's
+`trunk()` before falling back to Git's `HEAD`.
 
 Pass `--landing-order` to compare direct conflicts against earlier heads with
 conflicts found by merging onto an accumulated tree in the supplied order.

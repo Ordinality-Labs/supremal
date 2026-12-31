@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,6 +14,7 @@ use forge_git::ordinality::OrdinalityAdapter;
 use forge_git::vcs::{VcsAdapter, VcsError, detect_adapter, pair_verdict};
 use forge_git::{
     CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
+    safe_git_command,
 };
 use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
 use serde_json::{Value, json};
@@ -101,14 +103,47 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
         }
     };
     warn_on_startup_pause();
-    let jj = match JujutsuGitBackend::discover(options.repo) {
-        Ok(jj) => jj,
-        Err(error) => return failure(command, options.json, EXIT_UNREADABLE, &error.to_string()),
+    let ord = std::env::var_os("SUP_ORD_BIN").map_or_else(OrdinalityAdapter::new, |bin| {
+        OrdinalityAdapter::with_command(bin, [] as [&str; 0])
+    });
+    run_local(command, options, JujutsuAdapter::new(), ord)
+}
+
+fn run_local(
+    command: &str,
+    options: Options<'_>,
+    jj: JujutsuAdapter,
+    ord: OrdinalityAdapter,
+) -> ExitCode {
+    let started = Instant::now();
+    let remaining = || {
+        options
+            .limits
+            .max_duration
+            .saturating_sub(started.elapsed())
     };
-    let git_repo = jj
+    let jj = jj.with_timeout(remaining());
+    let discovered = if options.limits.max_duration.is_zero() {
+        Ok(None)
+    } else {
+        JujutsuGitBackend::discover(options.repo, &jj)
+    };
+    let backend = match discovered {
+        Ok(jj) => jj,
+        Err(error) => return discovery_failure(command, options.json, &error),
+    };
+    let git_repo = backend
         .as_ref()
         .map_or(options.repo, |jj| jj.directory.as_path());
-    let (trunk, heads, labels) = match inputs(git_repo, &options) {
+    let default_trunk = if backend.is_some() && options.trunk.is_none() {
+        match jujutsu_default_trunk(git_repo, options.repo, &jj) {
+            Ok(trunk) => trunk,
+            Err(error) => return discovery_failure(command, options.json, &error),
+        }
+    } else {
+        None
+    };
+    let (trunk, heads, labels) = match inputs(git_repo, &options, default_trunk.as_deref()) {
         Ok(inputs) => inputs,
         Err(error) => return failure(command, options.json, EXIT_UNREADABLE, &error.to_string()),
     };
@@ -116,12 +151,15 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
         Ok(store) => store.map(PersistentCache::new),
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
-    let started = Instant::now();
+    let limits = RehearsalLimits {
+        max_duration: remaining(),
+        ..options.limits
+    };
     let result = forge_git::rehearse(
         git_repo,
         &trunk,
         &heads,
-        options.limits,
+        limits,
         cache.as_mut().map(|cache| cache as &mut dyn RehearsalCache),
         options.landing_order,
     );
@@ -135,19 +173,11 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
         return failure(command, options.json, EXIT_FAILED, &error.to_string());
     }
     if command == "next" {
-        return output_next(&options, &heads, &labels, &report, jj.as_ref());
+        return output_next(&options, &heads, &labels, &report, backend.as_ref());
     }
-    let remaining = options
-        .limits
-        .max_duration
-        .saturating_sub(started.elapsed());
-    let ord = if jj.is_some() {
-        None
-    } else {
-        match ord_rehearsal(options.repo, &trunk, &heads, &report, remaining) {
-            Ok(ord) => ord,
-            Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
-        }
+    let ord = match ord_rehearsal(options.repo, &trunk, &heads, &report, ord, remaining()) {
+        Ok(ord) => ord,
+        Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
     output_rehearsal(
         options.json,
@@ -155,8 +185,17 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
         &labels,
         &report,
         ord.as_ref(),
-        jj.as_ref(),
+        backend.as_ref(),
     )
+}
+
+fn discovery_failure(command: &str, json: bool, error: &VcsError) -> ExitCode {
+    let code = if matches!(error, VcsError::Io(error) if error.kind() == io::ErrorKind::TimedOut) {
+        EXIT_INCOMPLETE
+    } else {
+        EXIT_UNREADABLE
+    };
+    failure(command, json, code, &error.to_string())
 }
 
 struct JujutsuGitBackend {
@@ -166,13 +205,18 @@ struct JujutsuGitBackend {
 }
 
 impl JujutsuGitBackend {
-    fn discover(repo: &Path) -> Result<Option<Self>, VcsError> {
-        let jj = JujutsuAdapter::new().with_timeout(RehearsalLimits::default().max_duration);
-        if !jj.probe(repo)? {
+    fn discover(repo: &Path, jj: &JujutsuAdapter) -> Result<Option<Self>, VcsError> {
+        let Some(workspace) = jj.workspace_root(repo)? else {
             return Ok(None);
+        };
+        if let Some(git) = git_worktree_root(repo).map_err(VcsError::Io)? {
+            let workspace = workspace.canonicalize().map_err(VcsError::Io)?;
+            if git != workspace && git.starts_with(workspace) {
+                return Ok(None);
+            }
         }
         let directory = jj.git_backend_dir(repo)?;
-        let standalone = jj.is_standalone(repo)?;
+        let standalone = directory.ends_with(".jj/repo/store/git");
         let changes = track_changes(&jj.list_revisions(repo)?);
         Ok(Some(Self {
             directory,
@@ -203,6 +247,38 @@ impl JujutsuGitBackend {
     }
 }
 
+fn git_worktree_root(repo: &Path) -> io::Result<Option<PathBuf>> {
+    let out =
+        safe_git_command(Some(repo), &["rev-parse", "--show-toplevel"], None, false).output()?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let path = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(path))
+    };
+    #[cfg(not(unix))]
+    let path = Path::new(
+        std::str::from_utf8(path.strip_suffix(b"\r").unwrap_or(path)).map_err(io::Error::other)?,
+    );
+    path.canonicalize().map(Some)
+}
+
+fn jujutsu_default_trunk(
+    git: &Path,
+    workspace: &Path,
+    jj: &JujutsuAdapter,
+) -> Result<Option<String>, VcsError> {
+    let branches = forge_git::local_heads(git, None).map_err(VcsError::Git)?;
+    if branches.iter().any(|(name, _)| name == "refs/heads/main") {
+        Ok(Some("refs/heads/main".to_owned()))
+    } else {
+        jj.trunk_commit(workspace)
+    }
+}
+
 struct OrdRehearsal {
     pairs: Vec<PairVerdict>,
     disagreements: Vec<RehearsalDisagreement>,
@@ -226,6 +302,7 @@ fn ord_rehearsal(
     trunk: &str,
     heads: &[String],
     report: &Rehearsal,
+    ord: OrdinalityAdapter,
     remaining: Duration,
 ) -> Result<Option<OrdRehearsal>, VcsError> {
     if heads.is_empty() || report.coverage.hit_time_limit {
@@ -234,11 +311,7 @@ fn ord_rehearsal(
     if remaining.is_zero() {
         return Ok(Some(OrdRehearsal::timed_out()));
     }
-    let ord = std::env::var_os("SUP_ORD_BIN")
-        .map_or_else(OrdinalityAdapter::new, |bin| {
-            OrdinalityAdapter::with_command(bin, [] as [&str; 0])
-        })
-        .with_timeout(remaining);
+    let ord = ord.with_timeout(remaining);
     match compare_ordinality_rehearsal(repo, trunk, &report.pairs, &ord) {
         Err(VcsError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut => {
             Ok(Some(OrdRehearsal::timed_out()))
@@ -282,8 +355,12 @@ fn compare_ordinality_rehearsal(
 type Labels = HashMap<String, String>;
 type Inputs = (String, Vec<String>, Labels);
 
-fn inputs(repo: &Path, options: &Options<'_>) -> Result<Inputs, forge_git::GitError> {
-    let trunk_ref = if let Some(trunk) = options.trunk {
+fn inputs(
+    repo: &Path,
+    options: &Options<'_>,
+    default_trunk: Option<&str>,
+) -> Result<Inputs, forge_git::GitError> {
+    let trunk_ref = if let Some(trunk) = options.trunk.or(default_trunk) {
         trunk
     } else {
         let branches = forge_git::local_heads(repo, None)?;
@@ -717,5 +794,201 @@ impl RehearsalCache for PersistentCache {
             },
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct Repo(PathBuf);
+
+    impl Repo {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "sup-rehearse-jj-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            let repo = Self(path);
+            Self::init(&repo.0);
+            repo
+        }
+
+        fn init(path: &Path) {
+            Self::git(path, &["init", "-b", "main"]);
+            Self::git(path, &["config", "user.name", "Test"]);
+            Self::git(path, &["config", "user.email", "test@example.invalid"]);
+            Self::git(path, &["commit", "--allow-empty", "-m", "base"]);
+        }
+
+        fn git(path: &Path, args: &[&str]) -> String {
+            let out = safe_git_command(Some(path), args, None, false)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        }
+
+        fn pair(&self) -> [String; 3] {
+            let base = Self::git(&self.0, &["rev-parse", "HEAD"]);
+            let branch = |name: &str| {
+                Self::git(&self.0, &["checkout", "-b", name, "main"]);
+                fs::write(self.0.join(name), name).unwrap();
+                Self::git(&self.0, &["add", name]);
+                Self::git(&self.0, &["commit", "-m", name]);
+                Self::git(&self.0, &["rev-parse", "HEAD"])
+            };
+            let ids = [base, branch("first"), branch("second")];
+            fs::write(
+                self.0.join("jj-fixture.json"),
+                serde_json::to_vec(&ids).unwrap(),
+            )
+            .unwrap();
+            ids
+        }
+    }
+
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn python() -> &'static str {
+        ["python3", "python"]
+            .into_iter()
+            .find(|program| {
+                Command::new(program)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+            })
+            .expect("Python is required for adapter tests")
+    }
+
+    fn mock(script: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../forge-git/tests")
+            .join(script)
+    }
+
+    fn jj(scenario: &str) -> JujutsuAdapter {
+        JujutsuAdapter::with_command(
+            python(),
+            [mock("mock_jj.py").as_os_str(), scenario.as_ref()],
+        )
+    }
+
+    fn ord(scenario: &str) -> OrdinalityAdapter {
+        OrdinalityAdapter::with_command(
+            python(),
+            [mock("mock_ord.py").as_os_str(), scenario.as_ref()],
+        )
+    }
+
+    fn options(repo: &Path, max_duration: Duration) -> Options<'_> {
+        Options {
+            json: true,
+            repo,
+            trunk: None,
+            heads: Vec::new(),
+            limits: RehearsalLimits {
+                max_duration,
+                ..RehearsalLimits::default()
+            },
+            db: None,
+            landing_order: false,
+            output_limit: None,
+        }
+    }
+
+    #[test]
+    fn nested_git_worktree_is_not_replaced_by_enclosing_jujutsu_workspace() {
+        let repo = Repo::new();
+        repo.pair();
+        let child = repo.0.join("child");
+        let nested = repo.0.join("nested");
+        fs::create_dir(&child).unwrap();
+        fs::create_dir(&nested).unwrap();
+        Repo::init(&nested);
+        let adapter = jj("colocated");
+        assert!(
+            JujutsuGitBackend::discover(&child, &adapter)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            JujutsuGitBackend::discover(&nested, &adapter)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn standalone_rehearsal_uses_jujutsu_trunk_when_git_head_is_unborn() {
+        let repo = Repo::new();
+        let [base, ..] = repo.pair();
+        let git = ".jj/repo/store/git";
+        Repo::git(&repo.0, &["init", "--bare", git]);
+        Repo::git(&repo.0, &["push", git, "main:refs/remotes/origin/main"]);
+        fs::remove_dir_all(repo.0.join(".git")).unwrap();
+        let backend = repo.0.join(git);
+        assert!(forge_git::resolve_commits(&backend, &["HEAD", "refs/heads/main"]).is_err());
+        let adapter = jj("standalone");
+        assert_eq!(
+            jujutsu_default_trunk(&backend, &repo.0, &adapter).unwrap(),
+            Some(base)
+        );
+        assert_eq!(
+            run_local(
+                "rehearse",
+                options(&repo.0, Duration::from_secs(20)),
+                adapter,
+                ord("plain")
+            ),
+            ExitCode::from(EXIT_OK)
+        );
+    }
+
+    #[test]
+    fn colocated_jujutsu_still_reports_ordinality_verdicts() {
+        let repo = Repo::new();
+        repo.pair();
+        assert_eq!(
+            run_local(
+                "rehearse",
+                options(&repo.0, Duration::from_secs(20)),
+                jj("colocated"),
+                ord("pair-incomplete")
+            ),
+            ExitCode::from(EXIT_INCOMPLETE)
+        );
+    }
+
+    #[test]
+    fn jujutsu_discovery_cannot_exceed_the_requested_rehearsal_budget() {
+        let repo = Repo::new();
+        let start = Instant::now();
+        assert_eq!(
+            run_local(
+                "rehearse",
+                options(&repo.0, Duration::from_secs(1)),
+                jj("slow"),
+                ord("plain")
+            ),
+            ExitCode::from(EXIT_INCOMPLETE)
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }
