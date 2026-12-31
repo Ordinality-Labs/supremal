@@ -118,7 +118,11 @@ mod tests {
         let old = SqliteStore::open(&db).unwrap();
         old.conn
             .execute_batch(
-                "DROP TABLE runner_job_logs;
+                "DROP TABLE push_outbox;
+             DROP TABLE push_record_refs;
+             DROP TABLE push_records;
+             DROP TABLE repo_refs;
+             DROP TABLE runner_job_logs;
              DROP TABLE runner_jobs;
              DROP TABLE runners;
              DROP TABLE spending_jobs;

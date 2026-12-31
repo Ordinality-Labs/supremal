@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = RUNNER_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = PUSH_SCHEMA_VERSION;
 
+const PUSH_SCHEMA_VERSION: u32 = 19;
 pub(crate) const RUNNER_SCHEMA_VERSION: u32 = 18;
 const BUDGET_SCHEMA_VERSION: u32 = 17;
 pub(crate) const DISPATCH_RUNS_SCHEMA_VERSION: u32 = 16;
@@ -546,6 +547,41 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        PUSH_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE repo_refs (
+                    repository TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    oid TEXT NOT NULL,
+                    PRIMARY KEY (repository, name)
+                );
+                CREATE TABLE push_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    repository TEXT NOT NULL,
+                    actor TEXT,
+                    accepted INTEGER NOT NULL CHECK (accepted IN (0, 1)),
+                    pack_files TEXT NOT NULL DEFAULT '[]',
+                    git_pid INTEGER
+                );
+                CREATE UNIQUE INDEX pending_push ON push_records (repository) WHERE accepted = 0;
+                CREATE TABLE push_record_refs (
+                    push_id INTEGER NOT NULL REFERENCES push_records(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    old_oid TEXT,
+                    new_oid TEXT,
+                    PRIMARY KEY (push_id, name)
+                );
+                CREATE TABLE push_outbox (
+                    push_id INTEGER NOT NULL REFERENCES push_records(id),
+                    kind TEXT NOT NULL CHECK (kind IN ('notify', 'index')),
+                    PRIMARY KEY (push_id, kind)
+                );
+                INSERT INTO schema_migrations (version) VALUES (19);
+                PRAGMA user_version = 19;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -925,7 +961,11 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "DROP TABLE runner_job_logs;
+                "DROP TABLE push_outbox;
+             DROP TABLE push_record_refs;
+             DROP TABLE push_records;
+             DROP TABLE repo_refs;
+             DROP TABLE runner_job_logs;
              DROP TABLE runner_jobs;
              DROP TABLE runners;
              DELETE FROM schema_migrations WHERE version > 17;
@@ -947,7 +987,7 @@ mod tests {
         let store = crate::SqliteStore::open(&db).unwrap();
         let backup = Connection::open(backup_path_for(&db, BUDGET_SCHEMA_VERSION)).unwrap();
         assert_eq!(read_user_version(&backup).unwrap(), BUDGET_SCHEMA_VERSION);
-        assert_eq!(store.schema_version().unwrap(), RUNNER_SCHEMA_VERSION);
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert_eq!(
             store
                 .conn
