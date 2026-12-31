@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -196,6 +196,52 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        5 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE delegations (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    agent TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    issued_by TEXT NOT NULL,
+                    issued_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    max_attempts INTEGER NOT NULL,
+                    attempts_used INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE claims (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    owner TEXT NOT NULL,
+                    owner_role TEXT NOT NULL,
+                    delegation_id TEXT REFERENCES delegations(id),
+                    expires_at_ms INTEGER NOT NULL,
+                    heartbeat_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX idx_claims_work ON claims (scope, repository, target, expires_at_ms);
+                CREATE TABLE incident_attempts (
+                    repository TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    attempts INTEGER NOT NULL,
+                    PRIMARY KEY (repository, target)
+                );
+                CREATE TABLE claim_takeovers (
+                    seq INTEGER PRIMARY KEY,
+                    claim_id INTEGER NOT NULL REFERENCES claims(id),
+                    previous_owner TEXT NOT NULL,
+                    previous_role TEXT NOT NULL,
+                    human TEXT NOT NULL,
+                    at_ms INTEGER NOT NULL
+                );
+                INSERT INTO schema_migrations (version) VALUES (5);
+                PRAGMA user_version = 5;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -205,6 +251,29 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_five_preserves_action_grants_and_creates_claim_storage() {
+        let db = crate::tests::temp_db("migration-five");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=4 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO action_grants VALUES ('grant', 'bot', 'org/repo', 'A1', '[]', 9, 1, 1, 'human', 0);",
+        ).unwrap();
+        drop(conn);
+
+        let claims = crate::SqliteStore::open_claims(&db).unwrap();
+        assert!(claims.list_claims(0).unwrap().is_empty());
+        let store = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(store.list_grants().unwrap().len(), 1);
+        let backup = Connection::open(backup_path_for(&db, 4)).unwrap();
+        assert_eq!(read_user_version(&backup).unwrap(), 4);
+        drop((claims, store, backup));
+        crate::tests::cleanup(&db);
+    }
 
     #[test]
     fn migration_four_preserves_rehearsal_cache_on_main() {

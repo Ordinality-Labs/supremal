@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod action;
 pub mod batch_rehearsal;
 pub mod check_class;
+pub mod claim;
 pub mod culprit;
 pub mod derived;
 pub mod incident;

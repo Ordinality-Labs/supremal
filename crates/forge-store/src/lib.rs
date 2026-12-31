@@ -3,6 +3,7 @@
 //! All APIs speak in Supremal's own record types so additional backends can be
 //! added in F5 without leaking SQLite details.
 
+pub mod claim;
 pub mod error;
 pub mod migrations;
 pub mod records;

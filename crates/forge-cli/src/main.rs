@@ -1,6 +1,7 @@
 use std::env;
 use std::process::ExitCode;
 
+mod claim;
 mod rehearsal;
 mod suggest;
 
@@ -59,6 +60,12 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_FAILED);
     }
     let rest = &args[1..];
+    if matches!(
+        command,
+        "claim" | "claims" | "delegate" | "heartbeat" | "release" | "takeover" | "mcp"
+    ) {
+        return claim::run(command, rest);
+    }
     if command == "rehearse" || (command == "next" && rest.iter().any(|arg| arg == "--head")) {
         return rehearsal::run(command, rest);
     }

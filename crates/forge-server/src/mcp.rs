@@ -7,6 +7,12 @@
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 
+use forge_core::claim::Actor;
+use forge_store::claim::ClaimStore;
+use serde_json::{Value, json};
+
+use crate::claims;
+
 pub const SCHEMA: &str = "ordinality.forge.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_TEXT_BYTES: usize = 4_096;
@@ -123,9 +129,118 @@ pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
 
 /// Run the MCP server loop over standard input/output lines.
 pub fn serve_stdio<R: BufRead, W: Write>(reader: R, mut writer: W) -> std::io::Result<()> {
+    serve_lines(reader, &mut writer, handle_jsonrpc_line)
+}
+
+/// Stateful MCP session. The host binds the actor before accepting requests;
+/// neither actor identity nor role can be supplied by tool arguments.
+pub struct ClaimSession<'a> {
+    store: ClaimStore,
+    actor: Actor<'a>,
+}
+
+impl<'a> ClaimSession<'a> {
+    pub fn new(store: ClaimStore, actor: Actor<'a>) -> Self {
+        Self { store, actor }
+    }
+
+    pub fn handle_jsonrpc_line(&mut self, line: &str) -> Option<String> {
+        let Ok(request) = serde_json::from_str::<Value>(line) else {
+            return (!line.trim().is_empty()).then(|| {
+                json!({
+                    "jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}
+                })
+                .to_string()
+            });
+        };
+        let id = request.get("id");
+        match request.get("method").and_then(Value::as_str) {
+            Some("tools/list") => {
+                id?;
+                let legacy = handle_jsonrpc_line(line)?;
+                let mut response: Value = serde_json::from_str(&legacy).ok()?;
+                response["id"] = id?.clone();
+                let tools = response["result"]["tools"].as_array_mut()?;
+                tools.extend(claims::TOOLS.iter().map(|(command, description)| {
+                    let properties = claims::arguments(command);
+                    let types: serde_json::Map<_, _> = properties
+                        .iter()
+                        .map(|(key, ty)| ((*key).to_owned(), json!({"type":ty})))
+                        .collect();
+                    json!({
+                        "name":format!("forge_{command}"), "description":description,
+                        "inputSchema":{
+                            "type":"object","properties":types,"additionalProperties":false,
+                            "required":properties.iter().map(|(key, _)| *key).collect::<Vec<_>>()
+                        }
+                    })
+                }));
+                Some(response.to_string())
+            }
+            Some("tools/call") => {
+                let id = id?;
+                let params = &request["params"];
+                let name = params["name"].as_str().unwrap_or_default();
+                let result = if let Some((command, _)) = claims::TOOLS
+                    .iter()
+                    .find(|(command, _)| name.strip_prefix("forge_") == Some(*command))
+                {
+                    let empty = json!({});
+                    let args = params.get("arguments").unwrap_or(&empty);
+                    let result = claims::dispatch(
+                        &mut self.store,
+                        self.actor,
+                        command,
+                        args,
+                        claims::now_ms,
+                    );
+                    let (ok, data) = match result {
+                        Ok(data) => (true, data),
+                        Err(error) => (false, error.data()),
+                    };
+                    let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
+                    (envelope.to_string(), !ok)
+                } else {
+                    match dispatch_tool(name, &params["arguments"].to_string()) {
+                        Ok(data) => (data, false),
+                        Err(error) => (error, true),
+                    }
+                };
+                Some(
+                    json!({
+                        "jsonrpc":"2.0","id":id,
+                        "result":{"content":[{"type":"text","text":result.0}],"isError":result.1}
+                    })
+                    .to_string(),
+                )
+            }
+            _ => {
+                id?;
+                let legacy = handle_jsonrpc_line(line)?;
+                let mut response: Value = serde_json::from_str(&legacy).ok()?;
+                response["id"] = id?.clone();
+                Some(response.to_string())
+            }
+        }
+    }
+
+    pub fn serve_stdio<R: BufRead, W: Write>(
+        &mut self,
+        reader: R,
+        writer: W,
+    ) -> std::io::Result<()> {
+        serve_lines(reader, writer, |line| self.handle_jsonrpc_line(line))
+    }
+}
+
+fn serve_lines<R: BufRead, W: Write>(
+    reader: R,
+    mut writer: W,
+    mut handle: impl FnMut(&str) -> Option<String>,
+) -> std::io::Result<()> {
     for line in reader.lines() {
         let line = line?;
-        if let Some(resp) = handle_jsonrpc_line(&line) {
+        if let Some(resp) = handle(&line) {
             writeln!(writer, "{resp}")?;
             writer.flush()?;
         }
