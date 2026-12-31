@@ -3,6 +3,12 @@
 //! All Git invocations disable hooks, filters, external diff tools, fsmonitor,
 //! and submodule recursion, and strip credentials except when fetching.
 
+mod rehearsal;
+pub use rehearsal::{
+    CacheKey, Comparison, Coverage, LandingComparison, MergeKind, Rehearsal, RehearsalCache,
+    RehearsalError, RehearsalLimits, local_heads, rehearse, resolve_commits,
+};
+
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -248,7 +254,6 @@ impl ManagedMirror {
         fs::create_dir_all(&scratch)?;
         let _guard = ScratchGuard {
             path: scratch.clone(),
-            _lease: lease,
         };
 
         let objects_dir = self.mirror_dir.join("objects");
@@ -351,7 +356,6 @@ impl Drop for WorktreeGuard {
 
 struct ScratchGuard {
     path: PathBuf,
-    _lease: fs::File,
 }
 
 impl Drop for ScratchGuard {
