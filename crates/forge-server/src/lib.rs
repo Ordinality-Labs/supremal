@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod mcp;
+pub mod packet;
 pub mod service;
 
 pub use accounts::{

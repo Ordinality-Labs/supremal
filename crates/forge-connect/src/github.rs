@@ -56,6 +56,50 @@ impl GhCliTransport {
     }
 }
 
+/// Write access for the repair label is separate from the read connector.
+pub trait GitHubPrLabelTransport {
+    fn add_label(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        label: &str,
+    ) -> Result<(), TransportError>;
+}
+
+impl GitHubPrLabelTransport for GhCliTransport {
+    fn add_label(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        label: &str,
+    ) -> Result<(), TransportError> {
+        let status = Command::new("gh")
+            .args([
+                "api",
+                "--hostname",
+                "github.com",
+                "--method",
+                "POST",
+                &format!("repos/{repository}/issues/{pull_request}/labels"),
+                "--raw-field",
+                &format!("labels[]={label}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| {
+                TransportError::Offline("could not invoke gh for the repair label".to_owned())
+            })?;
+        if !status.success() {
+            return Err(TransportError::Failed(
+                "GitHub did not confirm the repair label".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl GraphQlTransport for GhCliTransport {
     fn execute(&mut self, query: &str) -> Result<String, TransportError> {
         if self.cancel.is_cancelled() {

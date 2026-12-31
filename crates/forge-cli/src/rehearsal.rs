@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::{
     EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
+    warn_on_startup_pause,
 };
 
 struct Options<'a> {
@@ -92,6 +93,7 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
             );
         }
     };
+    warn_on_startup_pause();
     let (trunk, heads, labels) = match inputs(&options) {
         Ok(inputs) => inputs,
         Err(error) => return failure(command, options.json, EXIT_UNREADABLE, &error.to_string()),

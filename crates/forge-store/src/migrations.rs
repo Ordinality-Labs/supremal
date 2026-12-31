@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -161,42 +161,29 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
         }
         4 => {
             let tx = conn.transaction()?;
+            create_action_ledger(&tx)?;
             tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS action_grants (
-                    id TEXT PRIMARY KEY,
-                    actor TEXT NOT NULL,
-                    repository TEXT NOT NULL,
-                    max_class TEXT NOT NULL,
-                    kinds TEXT NOT NULL,
-                    expires_at_ms INTEGER NOT NULL,
-                    rate_limit_count INTEGER NOT NULL,
-                    rate_limit_window_ms INTEGER NOT NULL,
-                    issued_by TEXT NOT NULL,
-                    created_at_ms INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS action_log (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    action_id TEXT NOT NULL,
-                    idempotency_key TEXT NOT NULL,
-                    event_kind TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    initiator TEXT NOT NULL,
-                    agent TEXT,
-                    executor TEXT NOT NULL,
-                    account TEXT NOT NULL,
-                    grant_id TEXT,
-                    detail TEXT NOT NULL,
-                    created_at_ms INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_action_log_action ON action_log (action_id, seq);
-                CREATE INDEX IF NOT EXISTS idx_action_log_grant_sends ON action_log (grant_id, created_at_ms)
-                    WHERE state = 'sending';
-                INSERT INTO schema_migrations (version) VALUES (4);
+                "INSERT INTO schema_migrations (version) VALUES (4);
                 PRAGMA user_version = 4;",
             )?;
             tx.commit()
         }
         5 => {
+            let tx = conn.transaction()?;
+            create_action_ledger(&tx)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS queue_pauses (
+                    repository TEXT PRIMARY KEY COLLATE NOCASE,
+                    deadline_ms INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    host_paused_at TEXT
+                );
+                INSERT INTO schema_migrations (version) VALUES (5);
+                PRAGMA user_version = 5;",
+            )?;
+            tx.commit()
+        }
+        6 => {
             let tx = conn.transaction()?;
             tx.execute_batch(
                 r#"
@@ -262,9 +249,88 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
     }
 }
 
+fn create_action_ledger(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS action_grants (
+                    id TEXT PRIMARY KEY,
+                    actor TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    max_class TEXT NOT NULL,
+                    kinds TEXT NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    rate_limit_count INTEGER NOT NULL,
+                    rate_limit_window_ms INTEGER NOT NULL,
+                    issued_by TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS action_log (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    action_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    event_kind TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    initiator TEXT NOT NULL,
+                    agent TEXT,
+                    executor TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    grant_id TEXT,
+                    detail TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_action_log_action ON action_log (action_id, seq);
+                CREATE INDEX IF NOT EXISTS idx_action_log_grant_sends ON action_log (grant_id, created_at_ms)
+                    WHERE state = 'sending';",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrating_the_preview_queue_schema_preserves_an_active_pause() {
+        for version in [2, 4] {
+            assert_queue_preview_upgrade(version);
+        }
+    }
+
+    fn assert_queue_preview_upgrade(version: u32) {
+        let db = crate::tests::temp_db("queue-preview-migration");
+        let mut connection = Connection::open(&db).unwrap();
+        apply_migration(&mut connection, 1).unwrap();
+        if version == 4 {
+            for version in 2..=3 {
+                apply_migration(&mut connection, version).unwrap();
+            }
+        }
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE queue_pauses (
+                repository TEXT PRIMARY KEY COLLATE NOCASE,
+                deadline_ms INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                host_paused_at TEXT
+            );
+            INSERT INTO queue_pauses VALUES ('owner/repo', 123, 'incident', 'host timestamp');
+            INSERT INTO schema_migrations (version) VALUES ({version});
+            PRAGMA user_version = {version};"
+            ))
+            .unwrap();
+        drop(connection);
+
+        let reader = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(reader.queue_pause_warnings().unwrap().len(), 1);
+        drop(reader);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        let pause = store.queue_pause("owner/repo").unwrap().unwrap();
+        assert_eq!(pause.host_paused_at.as_deref(), Some("host timestamp"));
+        assert_eq!(pause.deadline_ms, 123);
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(store.list_grants().unwrap().is_empty());
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
 
     #[test]
     fn migration_four_preserves_rehearsal_cache_on_main() {

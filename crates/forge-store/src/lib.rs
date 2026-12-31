@@ -5,6 +5,7 @@
 
 pub mod error;
 pub mod migrations;
+mod queue_pauses;
 pub mod records;
 mod rehearsal;
 
@@ -15,6 +16,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub use error::StoreError;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
+pub use queue_pauses::{PersistedQueuePause, queue_pause_warnings};
 pub use records::{
     AccountGrant, AccountKey, AccountRecord, AccountState, ActionLogEntry, ActionRecord, AuthMode,
     DerivedRecord, GrantRecord, NewAccount, NewAction, NewActionLogEntry, NewGrant, Observation,

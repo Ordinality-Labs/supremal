@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 forge-connect = { path = "../forge-connect" }
+forge-core = { path = "../forge-core" }
 forge-store = { path = "../forge-store" }
 
 [lints]

@@ -5,6 +5,7 @@ pub mod action;
 pub mod github;
 pub mod mergify;
 pub mod model;
+pub mod queue_control;
 
 pub use account::{
     AccountHandle, AuthBinding, CancellationToken, CredentialError, CredentialStore,
