@@ -188,7 +188,7 @@ impl ActionTransport for RefreshTransport<'_> {
             &refspec,
         ];
         let mut command = safe_git_command(Some(self.rehearsal.mirror()), &args, None, true);
-        self.github.transport.configure(&mut command);
+        self.github.transport.configure(&mut command)?;
         command
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env_remove("GIT_ASKPASS")
@@ -280,14 +280,14 @@ impl GhCliActionTransport {
     }
 
     fn api(&self, endpoint: &str, paginate: bool) -> Result<Value, TransportError> {
-        let mut command = self.command("GET", endpoint);
+        let mut command = self.command("GET", endpoint)?;
         if paginate {
             command.args(["--paginate", "--slurp"]);
         }
         gh_response(spawn(&mut command)?)
     }
 
-    fn command(&self, method: &str, endpoint: &str) -> Command {
+    fn command(&self, method: &str, endpoint: &str) -> Result<Command, TransportError> {
         let mut command = self.transport.command(&[
             "api",
             "--hostname",
@@ -295,12 +295,12 @@ impl GhCliActionTransport {
             "--method",
             method,
             endpoint,
-        ]);
+        ])?;
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        command
+        Ok(command)
     }
 }
 
@@ -355,7 +355,7 @@ impl ActionTransport for GhCliActionTransport {
     ) -> Result<String, TransportError> {
         let endpoint = self.label_endpoint(preview)?;
         self.require_account(&preview.target.repository)?;
-        let mut command = self.command("POST", &endpoint);
+        let mut command = self.command("POST", &endpoint)?;
         command.args(["--raw-field", &format!("labels[]={}", preview.effect)]);
         let child = dispatch.start(|| spawn(&mut command))?;
         let (status, stdout) = dispatch.wait_for_child(child)?;

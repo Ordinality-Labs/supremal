@@ -59,6 +59,36 @@ pub struct CachedRepository {
 }
 
 impl SqliteStore {
+    pub fn prepare_account_credential(&mut self, account: &AccountId) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO profile_accounts (id, provider, instance, active, credential_owned)
+             VALUES (?1, ?2, ?3, 0, 1)
+             ON CONFLICT (id) DO UPDATE SET credential_owned = 1",
+            params![account.to_string(), account.provider(), account.instance()],
+        )?;
+        Ok(())
+    }
+
+    pub fn owns_account_credential(&self, account: &AccountId) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT credential_owned FROM profile_accounts WHERE id = ?1",
+                [account.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub fn clear_account_credential(&mut self, account: &AccountId) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE profile_accounts SET credential_owned = 0 WHERE id = ?1 AND active = 0",
+            [account.to_string()],
+        )?;
+        Ok(())
+    }
+
     pub fn activate_account(&mut self, account: &AccountId) -> Result<(), StoreError> {
         self.conn.execute(
             "INSERT INTO profile_accounts (id, provider, instance, active) VALUES (?1, ?2, ?3, 1)

@@ -292,7 +292,11 @@ An **account** is a provider, an instance and that provider's permanent user ID.
 | Forgejo | None | Authorization code with PKCE on a loopback address; it has no device flow |
 | Azure DevOps | `az` | Decided when the connector is built |
 
-When a provider's CLI is reused, Supremal never sees the token. Direct tokens live in Windows Credential Manager, the macOS Keychain or Secret Service on Linux. The database holds only a reference.
+Supremal imports an existing GitHub CLI credential at the operator's request,
+verifies the permanent user ID, and stores its own copy in Windows Credential
+Manager, the macOS Keychain or Secret Service on Linux. It passes the
+credential to the isolated `gh` child and deletes its own copy on
+disconnect without changing the original login. The database holds no token.
 
 Every request resolves one account from the repository binding or an explicit choice. If two would fit, it stops and asks.
 

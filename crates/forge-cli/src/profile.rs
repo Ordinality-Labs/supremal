@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
-const USAGE: &str = "Usage: sup profile <name> <gh-config|connect|disconnect> <account> [--json]\n       sup profile <name> bind <repository> <account> [--json]\n       sup profile <name> <fetch|open> <host> <repository> [--json]\n       sup profile <name> <search|suggest> <text> [--json]";
+const USAGE: &str = "Usage: sup profile <name> <gh-config|disconnect> <account> [--json]\n       sup profile <name> connect <account> [--gh-user <login>] [--json]\n       sup profile <name> bind <repository> <account> [--json]\n       sup profile <name> <fetch|open> <host> <repository> [--json]\n       sup profile <name> <search|suggest> <text> [--json]";
 
 pub fn run(args: &[String]) -> ExitCode {
     let json = args.last().is_some_and(|arg| arg == "--json");
@@ -23,7 +23,9 @@ pub fn run(args: &[String]) -> ExitCode {
         "bind" | "fetch" | "open" => 2,
         _ => 0,
     };
-    if expected == 0 || params.len() != expected {
+    let connect_login = action == "connect"
+        && matches!(params, [_, flag, login] if flag == "--gh-user" && !login.is_empty() && !login.starts_with('-'));
+    if expected == 0 || (params.len() != expected && !connect_login) {
         eprintln!("{USAGE}");
         return ExitCode::from(EXIT_USAGE);
     }
@@ -61,25 +63,22 @@ fn execute(
     let profile = Profile::new(&root, name)?;
     let database = profile.database();
     match (action, params) {
-        ("gh-config" | "connect" | "disconnect", [value]) => {
+        ("connect", [value, ..]) => {
+            let account = parse_account(value)?;
+            let transport = GhCliTransport::new(profile, account.clone())?;
+            let mut store = SqliteStore::open(database)?;
+            transport.connect_account(&mut store, params.get(2).map(String::as_str))?;
+            Ok(json!({ "account": account.to_string(), "active": true }))
+        }
+        ("gh-config" | "disconnect", [value]) => {
             let account = parse_account(value)?;
             let transport = GhCliTransport::new(profile.clone(), account.clone())?;
-            match action {
-                "gh-config" => Ok(
-                    json!({ "account": account.to_string(), "path": profile.gh_config(&account) }),
-                ),
-                "connect" => {
-                    let mut store = SqliteStore::open(database)?;
-                    transport.verify_login()?;
-                    store.activate_account(&account)?;
-                    Ok(json!({ "account": account.to_string(), "active": true }))
-                }
-                _ => {
-                    let mut store = SqliteStore::open(database)?;
-                    store.disconnect_account(&account)?;
-                    transport.remove_login()?;
-                    Ok(json!({ "account": account.to_string(), "active": false }))
-                }
+            if action == "gh-config" {
+                Ok(json!({ "account": account.to_string(), "path": profile.gh_config(&account) }))
+            } else {
+                let mut store = SqliteStore::open(database)?;
+                transport.disconnect_account(&mut store)?;
+                Ok(json!({ "account": account.to_string(), "active": false }))
             }
         }
         ("bind", [repository, account]) => {

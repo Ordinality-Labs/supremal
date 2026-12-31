@@ -49,10 +49,14 @@ bindings or repository caches. The commands that work on a local clone still
 require no account.
 
 For a GitHub account, use its numeric GitHub user ID, not its login or email.
-`sup profile work gh-config github:github.com:123` prints the isolated
-`GH_CONFIG_DIR` to use when configuring `gh` for that account. Use it only
-for that account, and leave your normal `gh` configuration separate. Supremal
-verifies the permanent user ID and does not read credential material.
+`connect` uses GitHub CLI 2.103 or later to import the existing login
+without refreshing its credential, verifies its permanent user ID, and
+keeps a separate copy in the operating system credential store.
+Use `--gh-user <login>` to import a non-active login
+without switching accounts in `gh`. On Linux, an available Secret Service
+session and `secret-tool` (from libsecret) are required.
+`sup profile work gh-config github:github.com:123`
+prints the isolated `GH_CONFIG_DIR` that Supremal uses after connecting.
 
 ```sh
 sup profile work connect github:github.com:123
@@ -65,9 +69,9 @@ sup profile work disconnect github:github.com:123
 ```
 
 With more than one account for a host, bind that repository explicitly.
-Disconnecting invalidates its profile cache and deletes its isolated
-`gh` configuration. It does not log out a shared `gh` keyring credential
-that may also be used outside the profile.
+Disconnecting invalidates the profile cache and deletes Supremal's copy of
+the credential. It does not log out of `gh`, change its active account,
+or remove a credential used outside the profile.
 
 ## Stop automation
 
