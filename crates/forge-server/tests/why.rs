@@ -186,6 +186,24 @@ fn partial_batch_results_do_not_clear_the_queue_wait() {
 }
 
 #[test]
+fn failed_batch_can_clear_queue_wait_without_an_explicit_terminal_event() {
+    let prefix = r#"
+{"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0}
+{"kind":"revision","number":42,"timestamp_ms":1000,"sequence":1,"oid":"head","index":0}
+{"kind":"batch_opened","number":51,"members":[42],"timestamp_ms":2000,"sequence":2}
+"#;
+    for conclusion in ["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"] {
+        let events = format!(
+            "{prefix}{{\"kind\":\"batch_check\",\"number\":51,\"timestamp_ms\":4000,\"sequence\":3,\"conclusion\":\"{conclusion}\"}}\n{{\"kind\":\"main\",\"timestamp_ms\":5000,\"sequence\":4}}"
+        );
+        let change = WhyReplay::read(Cursor::new(events)).unwrap().explain("42");
+        assert_eq!(change.step, NextStep::Unknown, "{conclusion}");
+        assert!(!change.do_not_push, "{conclusion}");
+        assert_eq!(change.state_durations.queue_secs, 2, "{conclusion}");
+    }
+}
+
+#[test]
 fn only_a_reproduced_conflict_on_the_current_revision_requires_repair() {
     let prefix = r#"
 {"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0}

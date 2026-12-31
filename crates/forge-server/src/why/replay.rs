@@ -415,9 +415,14 @@ impl WhyReplay {
                 continue;
             }
             count += 1;
-            failed += usize::from(check.failed());
+            let blocking_failure = check.failed()
+                || matches!(
+                    check.conclusion.as_deref(),
+                    Some("CANCELLED" | "ACTION_REQUIRED")
+                );
+            failed += usize::from(blocking_failure);
             completed = completed.max(check.timestamp_ms);
-            if check.checks_complete == Some(true) {
+            if blocking_failure || check.checks_complete == Some(true) {
                 terminal.get_or_insert(check);
             }
             if let (Some(from), Some(to)) = (check.started_at, check.completed_at)
