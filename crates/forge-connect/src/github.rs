@@ -683,7 +683,7 @@ fn terminal_reason<T>(outcome: FetchOutcome<T>) -> String {
     }
 }
 
-fn outcome_from_transport<T>(err: TransportError, now_ms: i64) -> FetchOutcome<T> {
+pub(crate) fn outcome_from_transport<T>(err: TransportError, now_ms: i64) -> FetchOutcome<T> {
     match err {
         TransportError::Offline(msg) => FetchOutcome::Denied {
             message: format!("{OFFLINE_PREFIX}{msg}"),
