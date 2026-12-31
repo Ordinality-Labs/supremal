@@ -210,7 +210,8 @@ fn line_json(line: &DiffLine) -> Value {
         DiffLineKind::MovedFrom { group_id } => ("moved_from", Some(group_id)),
         DiffLineKind::MovedTo { group_id } => ("moved_to", Some(group_id)),
     };
-    json!({ "kind": kind, "group_id": group_id, "old_line": line.old_line, "new_line": line.new_line, "text": line.text })
+    json!({ "kind": kind, "group_id": group_id, "old_line": line.old_line, "new_line": line.new_line, "text": line.text,
+        "no_newline_at_eof": line.no_newline_at_eof })
 }
 
 fn image_json(blob: &ImageBlob) -> Value {

@@ -57,19 +57,54 @@ pub fn compare_since_last_review(
 ) -> Result<ReviewDiff, DiffError> {
     let (old_base_id, old_head_id) = (commit(repo, old_base)?, commit(repo, old_head)?);
     let (new_base_id, new_head_id) = (commit(repo, new_base)?, commit(repo, new_head)?);
-    let old = patch(repo, &old_base_id, &old_head_id, derived, limits)?;
-    let new = patch(repo, &new_base_id, &new_head_id, derived, limits)?;
+    let mut old = patch(repo, &old_base_id, &old_head_id, derived, limits)?;
+    let mut new = patch(repo, &new_base_id, &new_head_id, derived, limits)?;
+    let mut unchanged = BTreeSet::new();
+    let new_by_path: BTreeMap<_, _> = new.iter().map(|file| (file.path.as_str(), file)).collect();
+    for file in &old {
+        if let Some(current) = new_by_path.get(file.path.as_str()) {
+            if current.file_kind != FileKind::Text
+                && file.change_kind == current.change_kind
+                && same_entry(
+                    repo,
+                    &old_base_id,
+                    &new_base_id,
+                    file.old_path.as_deref().unwrap_or(&file.path),
+                )?
+                && same_entry(repo, &old_head_id, &new_head_id, &file.path)?
+            {
+                unchanged.insert(file.path.clone());
+            }
+        } else if !new.iter().any(|current| {
+            current.old_path.as_deref() == Some(&file.path)
+                || file.old_path.is_some() && current.old_path == file.old_path
+        }) && same_entry(repo, &old_head_id, &new_base_id, &file.path)?
+            && file.old_path.as_ref().map_or(Ok(true), |path| {
+                same_entry(repo, &old_head_id, &new_base_id, path)
+            })?
+        {
+            unchanged.insert(file.path.clone());
+        }
+    }
+    old.retain(|file| !unchanged.contains(&file.path));
+    new.retain(|file| !unchanged.contains(&file.path));
     let mut review = diff_since_last_review(&old, &new, old_head, new_head);
     review.base_rev = new_base.into();
     detect_moved_code(&mut review.files, DEFAULT_MIN_MOVE_LINES);
-    let current_paths: BTreeSet<_> = new.iter().map(|file| file.path.as_str()).collect();
     for file in &mut review.files {
-        let before = if current_paths.contains(file.path.as_str()) {
-            &new_base_id
-        } else {
-            &old_head_id
-        };
-        load_images(repo, before, &new_head_id, file, limits)?;
+        if matches!(file.file_kind, FileKind::Image { .. }) {
+            let reviewed = old
+                .iter()
+                .find(|old| old.path == file.path || file.old_path.as_deref() == Some(&old.path));
+            if let Some(reviewed) = reviewed {
+                file.image_old =
+                    image_blob(repo, &old_head_id, &reviewed.path, limits.max_image_bytes)?;
+                file.image_new =
+                    image_blob(repo, &new_head_id, &file.path, limits.max_image_bytes)?;
+            } else {
+                load_images(repo, &new_base_id, &new_head_id, file, limits)?;
+            }
+        }
     }
     if !anchors.is_empty() {
         let rewrites = patch(repo, &old_head_id, &new_head_id, derived, limits)?;
@@ -77,6 +112,22 @@ pub fn compare_since_last_review(
         review.comments = relocate_comments(anchors, &rewrites, &contents);
     }
     Ok(review)
+}
+
+fn same_entry(repo: &Path, left: &str, right: &str, path: &str) -> Result<bool, DiffError> {
+    fn entry(repo: &Path, rev: &str, path: &str) -> Result<Vec<u8>, DiffError> {
+        let args = [
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            rev,
+            "--",
+            path,
+        ];
+        checked(&args, git(repo, &args).output()?)
+    }
+    Ok(entry(repo, left, path)? == entry(repo, right, path)?)
 }
 
 pub fn read_derived_config(repo: &Path, revision: &str) -> Result<DerivedFileConfig, DiffError> {
@@ -135,6 +186,8 @@ fn patch(
     limits: &DiffLimits,
 ) -> Result<Vec<FileDiff>, DiffError> {
     let args = [
+        "-c",
+        "diff.suppressBlankEmpty=false",
         "diff",
         "-M",
         "-C",
@@ -497,6 +550,73 @@ mod tests {
         assert_eq!(review.total_files, 1);
         assert_eq!(review.files[0].path, "after.txt");
         assert_eq!(review.files[0].hunks[0].lines[0].text, "new edit");
+    }
+
+    #[test]
+    fn trunk_adoption_does_not_look_like_a_revert() {
+        let repo = Repo::new();
+        repo.put("base", "base\n");
+        let base = repo.commit();
+        repo.git(&["checkout", "-b", "review"]);
+        repo.put("adopted", "adopted addition\n");
+        repo.put("reverted", "reverted addition\n");
+        let reviewed = repo.commit();
+        repo.git(&["checkout", "main"]);
+        repo.put("adopted", "adopted addition\n");
+        let trunk = repo.commit();
+        let result = repo.since(&base, &reviewed, &trunk, &[]);
+        assert_eq!(result.total_files, 1);
+        assert_eq!(result.files[0].path, "reverted");
+        assert_eq!(result.files[0].change_kind, FileChangeKind::Deleted);
+    }
+
+    #[test]
+    fn hides_unchanged_binary_and_image_patches_and_uses_reviewed_image_before() {
+        let repo = Repo::new();
+        repo.put("pic.png", [0, 1, 2]);
+        repo.put("data.bin", [0, 5, 6]);
+        let base = repo.commit();
+        repo.git(&["checkout", "-b", "review"]);
+        repo.put("pic.png", [0, 2, 3]);
+        repo.put("data.bin", [0, 6, 7]);
+        let reviewed = repo.commit();
+        repo.git(&["checkout", "main"]);
+        repo.put("trunk", "unrelated\n");
+        let trunk = repo.commit();
+        repo.git(&["checkout", "review"]);
+        repo.git(&["rebase", "main"]);
+        assert!(repo.since(&base, &reviewed, &trunk, &[]).files.is_empty());
+        repo.put("pic.png", [0, 3, 4]);
+        repo.commit();
+        let result = repo.since(&base, &reviewed, &trunk, &[]);
+        assert_eq!(result.total_files, 1);
+        let image = &result.files[0];
+        assert_eq!(image.path, "pic.png");
+        assert_eq!(
+            image.image_old.as_ref().unwrap().data_base64.as_deref(),
+            Some("AAID")
+        );
+        assert_eq!(
+            image.image_new.as_ref().unwrap().data_base64.as_deref(),
+            Some("AAME")
+        );
+    }
+
+    #[test]
+    fn overrides_git_blank_context_suppression() {
+        let repo = Repo::new();
+        repo.git(&["config", "diff.suppressBlankEmpty", "true"]);
+        repo.put("f", "before\n\nold\n");
+        let base = repo.commit();
+        repo.put("f", "before\n\nnew\n");
+        let head = repo.commit();
+        let review = repo.review(&base, &head, 0);
+        let lines = &review.files[0].hunks[0].lines;
+        assert_eq!(lines[1].old_line, Some(2));
+        assert_eq!(lines[1].new_line, Some(2));
+        assert_eq!(lines[1].text, "");
+        assert_eq!(lines[2].old_line, Some(3));
+        assert_eq!(lines[3].new_line, Some(3));
     }
 
     #[test]

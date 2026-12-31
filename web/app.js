@@ -368,6 +368,7 @@ function windowRows(parent, rows, mode) {
           node(cell, "span", "diff-number", number ?? "");
           if (label) node(cell, "span", "diff-mark", entry.group_id == null ? label : `${label} #${entry.group_id}`);
           node(cell, "code", "", entry.text ?? "");
+          if (entry.no_newline_at_eof) node(cell, "span", "diff-mark", "No newline at end of file");
         }
       }
     }

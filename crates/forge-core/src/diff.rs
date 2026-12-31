@@ -65,6 +65,7 @@ pub struct DiffLine {
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
     pub text: String,
+    pub no_newline_at_eof: bool,
 }
 
 impl DiffLineKind {
@@ -288,6 +289,18 @@ impl PatchFile {
             return;
         }
         if let Some(hunk) = &mut self.hunk {
+            if line == "\\ No newline at end of file" {
+                if hunk.rendered
+                    && let Some(previous) = self
+                        .diff
+                        .hunks
+                        .last_mut()
+                        .and_then(|hunk| hunk.lines.last_mut())
+                {
+                    previous.no_newline_at_eof = true;
+                }
+                return;
+            }
             let Some((kind, old_line, new_line, content)) = hunk.take_line(line) else {
                 return;
             };
@@ -317,6 +330,7 @@ impl PatchFile {
                     old_line,
                     new_line,
                     text: prefix.into(),
+                    no_newline_at_eof: false,
                 });
             }
             return;
@@ -374,10 +388,10 @@ impl HunkCursor {
         &mut self,
         line: &'a str,
     ) -> Option<(DiffLineKind, Option<u32>, Option<u32>, &'a str)> {
-        let (kind, old, new) = match line.as_bytes().first()? {
-            b' ' => (DiffLineKind::Context, true, true),
-            b'+' => (DiffLineKind::Added, false, true),
-            b'-' => (DiffLineKind::Removed, true, false),
+        let (kind, old, new) = match line.as_bytes().first() {
+            None | Some(b' ') => (DiffLineKind::Context, true, true),
+            Some(b'+') => (DiffLineKind::Added, false, true),
+            Some(b'-') => (DiffLineKind::Removed, true, false),
             _ => return None,
         };
         if (old && self.old_left == 0) || (new && self.new_left == 0) {
@@ -395,7 +409,7 @@ impl HunkCursor {
             self.new_start = self.new_start.saturating_add(1);
             line
         });
-        Some((kind, old_line, new_line, &line[1..]))
+        Some((kind, old_line, new_line, line.get(1..).unwrap_or("")))
     }
 }
 
@@ -628,6 +642,14 @@ pub fn diff_since_last_review(
         .enumerate()
         .map(|(i, file)| (file.path.as_str(), i))
         .collect();
+    let old_renames: BTreeMap<_, _> = old_patch
+        .iter()
+        .enumerate()
+        .filter_map(|(i, file)| match &file.change_kind {
+            FileChangeKind::Renamed { from, .. } => Some((from.as_str(), i)),
+            _ => None,
+        })
+        .collect();
     let mut previous = Vec::with_capacity(new_patch.len());
     let mut matched = alloc::vec![false; old_patch.len()];
     for file in new_patch {
@@ -643,10 +665,14 @@ pub fn diff_since_last_review(
             let FileChangeKind::Renamed { from, .. } = &file.change_kind else {
                 return None;
             };
-            let index = *old_by_path.get(from.as_str())?;
-            if matched[index] {
-                return None;
-            }
+            let index = [
+                old_renames.get(from.as_str()),
+                old_by_path.get(from.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|&i| !matched[i])?;
             matched[index] = true;
             Some(index)
         });
@@ -675,11 +701,23 @@ pub fn diff_since_last_review(
     }
 }
 
-fn normalized_hunk(hunk: &DiffHunk) -> Vec<(bool, &str)> {
-    hunk.lines
-        .iter()
-        .filter_map(|line| Some((line.kind.direction()?, line.text.as_str())))
-        .collect()
+type HunkKey<'a> = (&'a str, Vec<(Option<bool>, &'a str, bool)>);
+
+fn normalized_hunk(hunk: &DiffHunk) -> HunkKey<'_> {
+    let scope = hunk.header.splitn(3, "@@").nth(2).unwrap_or("").trim();
+    (
+        scope,
+        hunk.lines
+            .iter()
+            .map(|line| {
+                (
+                    line.kind.direction(),
+                    line.text.as_str(),
+                    line.no_newline_at_eof,
+                )
+            })
+            .collect(),
+    )
 }
 
 fn same_change_kind(old: &FileDiff, new: &FileDiff) -> bool {
@@ -693,41 +731,50 @@ fn same_change_kind(old: &FileDiff, new: &FileDiff) -> bool {
 }
 
 fn review_file(old: &FileDiff, new: &FileDiff) -> Option<FileDiff> {
+    let mut diff = new.clone();
+    let renamed = old.path != new.path && matches!(new.change_kind, FileChangeKind::Renamed { .. });
+    if renamed && let FileChangeKind::Renamed { similarity, .. } = new.change_kind {
+        diff.old_path = Some(old.path.clone());
+        diff.change_kind = FileChangeKind::Renamed {
+            from: old.path.clone(),
+            similarity,
+        };
+    }
     if old.truncated
         || new.truncated
         || old.file_kind != FileKind::Text
         || new.file_kind != FileKind::Text
         || !same_change_kind(old, new)
     {
-        return Some(new.clone());
+        return Some(diff);
     }
     if old.hunks.is_empty() && new.hunks.is_empty() {
-        return matches!(new.change_kind, FileChangeKind::Modified).then(|| new.clone());
+        return (renamed || matches!(new.change_kind, FileChangeKind::Modified)).then_some(diff);
     }
-    let mut prior = BTreeMap::<_, usize>::new();
+    let mut prior = BTreeMap::new();
     for hunk in &old.hunks {
-        *prior.entry(normalized_hunk(hunk)).or_default() += 1;
+        prior
+            .entry(normalized_hunk(hunk))
+            .or_insert_with(alloc::collections::VecDeque::new)
+            .push_back(hunk);
     }
     let remaining: Vec<_> = new
         .hunks
         .iter()
         .filter(|hunk| {
-            if let Some(count) = prior
+            prior
                 .get_mut(&normalized_hunk(hunk))
-                .filter(|count| **count > 0)
-            {
-                *count -= 1;
-                false
-            } else {
-                true
-            }
+                .and_then(alloc::collections::VecDeque::pop_front)
+                .is_none()
         })
         .collect();
-    if remaining.is_empty() {
-        return prior.values().any(|&count| count != 0).then(|| new.clone());
+    let mut reverted: Vec<_> = prior.into_values().flatten().map(invert_hunk).collect();
+    reverted.sort_by_key(|hunk| (hunk.old_start, hunk.new_start));
+    if remaining.is_empty() && reverted.is_empty() && !renamed {
+        return None;
     }
-    let mut diff = new.clone();
-    diff.hunks = remaining.into_iter().cloned().collect();
+    reverted.extend(remaining.into_iter().cloned());
+    diff.hunks = reverted;
     diff.additions = diff
         .hunks
         .iter()
@@ -760,26 +807,36 @@ fn reverted_file(old: &FileDiff) -> FileDiff {
     };
     core::mem::swap(&mut reverted.additions, &mut reverted.deletions);
     core::mem::swap(&mut reverted.image_old, &mut reverted.image_new);
-    for hunk in &mut reverted.hunks {
-        core::mem::swap(&mut hunk.old_start, &mut hunk.new_start);
-        core::mem::swap(&mut hunk.old_count, &mut hunk.new_count);
-        hunk.header = alloc::format!(
-            "@@ -{},{} +{},{} @@",
-            hunk.old_start,
-            hunk.old_count,
-            hunk.new_start,
-            hunk.new_count
-        );
-        for line in &mut hunk.lines {
-            core::mem::swap(&mut line.old_line, &mut line.new_line);
-            line.kind = match line.kind.direction() {
-                Some(true) => DiffLineKind::Removed,
-                Some(false) => DiffLineKind::Added,
-                None => DiffLineKind::Context,
-            };
-        }
-    }
+    reverted.hunks = old.hunks.iter().map(invert_hunk).collect();
     reverted
+}
+
+fn invert_hunk(hunk: &DiffHunk) -> DiffHunk {
+    let mut hunk = hunk.clone();
+    core::mem::swap(&mut hunk.old_start, &mut hunk.new_start);
+    core::mem::swap(&mut hunk.old_count, &mut hunk.new_count);
+    hunk.header = alloc::format!(
+        "@@ -{},{} +{},{} @@",
+        hunk.old_start,
+        hunk.old_count,
+        hunk.new_start,
+        hunk.new_count
+    );
+    for line in &mut hunk.lines {
+        core::mem::swap(&mut line.old_line, &mut line.new_line);
+        line.kind = match line.kind.direction() {
+            Some(true) => DiffLineKind::Removed,
+            Some(false) => DiffLineKind::Added,
+            None => DiffLineKind::Context,
+        };
+    }
+    for block in hunk
+        .lines
+        .chunk_by_mut(|a, b| a.kind.direction().is_some() && b.kind.direction().is_some())
+    {
+        block.sort_by_key(|line| line.kind.direction());
+    }
+    hunk
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1144,8 +1201,8 @@ mod tests {
 
     #[test]
     fn hides_rebased_hunks_and_reports_new_edits() {
-        let old = parse("diff --git a/f b/f\n@@ -1,2 +1,2 @@\n old trunk\n-1\n+2\n");
-        let rebased = "diff --git a/f b/f\n@@ -10,2 +12,2 @@\n new trunk\n-1\n+2\n";
+        let old = parse("diff --git a/f b/f\n@@ -1,2 +1,2 @@\n same context\n-1\n+2\n");
+        let rebased = "diff --git a/f b/f\n@@ -10,2 +12,2 @@\n same context\n-1\n+2\n";
         let review = diff_since_last_review(&old, &parse(rebased), "old", "rebased");
         assert_eq!(review.total_files, 0);
         assert_eq!(review.compared_against_rev.as_deref(), Some("old"));
@@ -1161,6 +1218,76 @@ mod tests {
             (1, 1, 1)
         );
         assert_eq!(review.files[0].hunks, edited[0].hunks[1..]);
+    }
+
+    #[test]
+    fn moving_the_same_edit_to_a_different_scope_shows_undo_and_new_edit() {
+        let old =
+            parse("diff --git a/f b/f\n@@ -1,2 +1,2 @@ first\n first context\n-before\n+after\n");
+        let new = parse(
+            "diff --git a/f b/f\n@@ -20,2 +20,2 @@ second\n second context\n-before\n+after\n",
+        );
+        let review = diff_since_last_review(&old, &new, "old", "new");
+        let hunks = &review.files[0].hunks;
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].lines[1].text, "after");
+        assert_eq!(hunks[0].lines[1].kind, DiffLineKind::Removed);
+        assert_eq!(hunks[1], new[0].hunks[0]);
+    }
+
+    #[test]
+    fn partial_revert_inverts_only_the_missing_hunk() {
+        const KEPT: &str = "diff --git a/f b/f\n@@ -1 +1 @@\n-old kept\n+new kept\n";
+        let old = parse(&format!(
+            "{KEPT}@@ -20 +20 @@\n-old reverted\n+new reverted\n"
+        ));
+        let review = diff_since_last_review(&old, &parse(KEPT), "old", "new");
+        let hunks = &review.files[0].hunks;
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].lines[0].text, "new reverted");
+        assert_eq!(hunks[0].lines[0].kind, DiffLineKind::Removed);
+        assert_eq!(hunks[0].lines[1].text, "old reverted");
+        assert_eq!(hunks[0].lines[1].kind, DiffLineKind::Added);
+        assert_eq!((review.total_additions, review.total_deletions), (1, 1));
+    }
+
+    #[test]
+    fn retains_eof_newline_state_and_numbers_suppressed_blank_context() {
+        let old = parse("diff --git a/f b/f\n@@ -1,2 +1,2 @@\n\n-old\n+new\n");
+        let new = parse(
+            "diff --git a/f b/f\n@@ -1,2 +1,2 @@\n\n-old\n+new\n\\ No newline at end of file\n",
+        );
+        let lines = &new[0].hunks[0].lines;
+        assert_eq!(
+            (lines[0].kind, lines[0].old_line, lines[0].new_line),
+            (DiffLineKind::Context, Some(1), Some(1))
+        );
+        assert_eq!(lines[2].new_line, Some(2));
+        assert!(lines[2].no_newline_at_eof);
+        assert!(!lines[1].no_newline_at_eof);
+        let review = diff_since_last_review(&old, &new, "old", "new");
+        assert_eq!(review.files[0].hunks.len(), 2);
+        assert!(review.files[0].hunks[1].lines[2].no_newline_at_eof);
+    }
+
+    #[test]
+    fn follow_up_rename_reports_reviewed_destination_to_current_destination() {
+        let rename = |path| {
+            parse(&format!(
+                "diff --git a/a b/{path}\nsimilarity index 100%\nrename from a\nrename to {path}\n"
+            ))
+        };
+        let review = diff_since_last_review(&rename("b"), &rename("c"), "old", "new");
+        assert_eq!(review.total_files, 1);
+        assert_eq!(review.files[0].path, "c");
+        assert_eq!(review.files[0].old_path.as_deref(), Some("b"));
+        assert_eq!(
+            review.files[0].change_kind,
+            FileChangeKind::Renamed {
+                from: "b".into(),
+                similarity: 100
+            }
+        );
     }
 
     #[test]
