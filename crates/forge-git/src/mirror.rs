@@ -406,7 +406,10 @@ pub fn sync_outgoing(
     let _lock = lock_mirror(path)?;
     let actual = remote_refs(path, &remote, &["refs/heads/", "refs/tags/"])?;
     let desired = local_refs(path, &["refs/heads/", "refs/tags/"])?;
-    let conflicts = outgoing_conflicts(expected, &actual);
+    let conflicts: Vec<_> = outgoing_conflicts(expected, &actual)
+        .into_iter()
+        .filter(|conflict| conflict.actual != desired.get(conflict.name).map(String::as_str))
+        .collect();
     let changes = differing_refs(&actual, &desired);
     if !conflicts.is_empty() {
         let detail = conflicts

@@ -401,3 +401,30 @@ fn outgoing_local_push_honors_destination_hook() {
     assert!(error.reason.contains("destination hook refused"), "{error}");
     assert!(refs(&mirror).is_empty());
 }
+
+#[test]
+fn outgoing_retries_after_destination_accepted_an_unrecorded_push() {
+    let sandbox = Sandbox::new();
+    let (work, source, mirror) = sandbox.repos();
+    let destination = mirror.to_str().unwrap();
+    git(&work, &["commit", "--allow-empty", "-m", "source"]);
+    git(&work, &["tag", "old"]);
+    git(&work, &["push", source.to_str().unwrap(), "main", "old"]);
+    let baseline = sync_outgoing(&source, destination, &Refs::new()).unwrap();
+    git(&work, &["commit", "--allow-empty", "-m", "advance"]);
+    git(
+        &work,
+        &[
+            "push",
+            source.to_str().unwrap(),
+            "main",
+            ":refs/tags/old",
+            "HEAD:refs/heads/new",
+        ],
+    );
+    let pushed = sync_outgoing(&source, destination, &baseline.remote_refs).unwrap();
+    assert_eq!(pushed.updated_refs, 3);
+    let retried = sync_outgoing(&source, destination, &baseline.remote_refs).unwrap();
+    assert_eq!(retried.updated_refs, 0);
+    assert_eq!(retried.remote_refs, pushed.remote_refs);
+}
