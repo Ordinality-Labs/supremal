@@ -31,14 +31,42 @@ pub struct TlsConfig(TlsAcceptor);
 
 impl TlsConfig {
     pub fn from_pem(cert: impl AsRef<Path>, key: impl AsRef<Path>) -> io::Result<Self> {
-        let identity = Identity::from_pkcs8(&fs::read(cert)?, &fs::read(key)?)
-            .map_err(|_| invalid("invalid Git TLS certificate chain or PKCS#8 key"))?;
+        let cert = fs::read(cert)?;
+        let cert = cert.as_slice();
+        #[cfg(windows)]
+        let cert = first_certificate(cert)?;
+        let identity = Identity::from_pkcs8(cert, &fs::read(key)?).map_err(|_| {
+            invalid(if cfg!(windows) {
+                "invalid Git TLS leaf certificate or PKCS#8 key (Windows PEM requires RSA)"
+            } else {
+                "invalid Git TLS certificate chain or PKCS#8 key"
+            })
+        })?;
         TlsAcceptor::builder(identity)
             .min_protocol_version(Some(Protocol::Tlsv12))
             .build()
             .map(Self)
             .map_err(|_| invalid("could not configure Git TLS listener"))
     }
+}
+
+#[cfg(windows)]
+fn first_certificate(pem: &[u8]) -> io::Result<&[u8]> {
+    const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    const END: &[u8] = b"-----END CERTIFICATE-----";
+    let start = pem.windows(BEGIN.len()).position(|bytes| bytes == BEGIN);
+    let leaf = start
+        .map(|start| &pem[start..])
+        .ok_or_else(|| invalid("missing Git TLS leaf certificate"))?;
+    let body = &leaf[BEGIN.len()..];
+    let end = body
+        .windows(END.len())
+        .position(|bytes| bytes == END)
+        .ok_or_else(|| invalid("incomplete Git TLS leaf certificate"))?;
+    if body[..end].windows(BEGIN.len()).any(|bytes| bytes == BEGIN) {
+        return Err(invalid("incomplete Git TLS leaf certificate"));
+    }
+    Ok(&leaf[..BEGIN.len() + end + END.len()])
 }
 
 struct Token {

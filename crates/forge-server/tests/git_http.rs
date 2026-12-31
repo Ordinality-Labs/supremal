@@ -131,7 +131,31 @@ fn generate_tls(root: &Path) -> TlsConfig {
         "-out",
         "key.pem",
     ]));
-    TlsConfig::from_pem(root.join("cert.pem"), root.join("key.pem")).unwrap()
+    let cert = root.join("cert.pem");
+    #[cfg(windows)]
+    {
+        checked(Command::new("openssl").current_dir(root).args([
+            "req",
+            "-new",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=additional-cert",
+            "-keyout",
+            "additional-key.pem",
+            "-out",
+            "additional.pem",
+        ]));
+        let mut chain = fs::OpenOptions::new().append(true).open(&cert).unwrap();
+        chain
+            .write_all(&fs::read(root.join("additional.pem")).unwrap())
+            .unwrap();
+    }
+    TlsConfig::from_pem(cert, root.join("key.pem")).unwrap()
 }
 
 fn round_trip(format: &str, protocol: &str, tls: bool) {

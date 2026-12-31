@@ -71,7 +71,10 @@ git clone https://127.0.0.1:8443/team/project.git
 The certificate file is a PEM certificate chain, and the key file is an
 unencrypted PKCS#8 PEM private key. Trust the issuing CA on clients. Plain HTTP
 is allowed only on loopback. HTTPS uses the operating system TLS stack on
-Windows and macOS and requires OpenSSL on Linux.
+Windows and macOS and requires OpenSSL on Linux. On Windows, put the leaf
+certificate first and use an RSA private key: the Schannel PEM loader does not
+support ECDSA keys. Supremal loads only the leaf on Windows; ensure any required
+intermediate certificates are available separately for chain building.
 
 The token file is a JSON array with `id`, `user`, `repo` (for example,
 `team/project`), `secret`, `allowed_action` (`read` or `write`), and
