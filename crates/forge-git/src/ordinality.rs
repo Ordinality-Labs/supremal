@@ -20,7 +20,7 @@ const UNDO_SCHEMA: &str = "pqvcs/undo/v1";
 
 #[derive(Clone)]
 pub struct OrdinalityAdapter {
-    program: Option<OsString>,
+    program: Result<Option<OsString>, io::ErrorKind>,
     prefix_args: Vec<OsString>,
 }
 
@@ -33,7 +33,7 @@ impl Default for OrdinalityAdapter {
 impl OrdinalityAdapter {
     pub fn new() -> Self {
         Self {
-            program: None,
+            program: Ok(None),
             prefix_args: Vec::new(),
         }
     }
@@ -42,8 +42,14 @@ impl OrdinalityAdapter {
         program: impl AsRef<OsStr>,
         prefix_args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> Self {
+        let path = Path::new(program.as_ref());
+        let program = if !path.is_absolute() && path.components().count() > 1 {
+            std::path::absolute(path).map(|path| path.into_os_string())
+        } else {
+            Ok(path.as_os_str().to_owned())
+        };
         Self {
-            program: Some(program.as_ref().to_owned()),
+            program: program.map(Some).map_err(|error| error.kind()),
             prefix_args: prefix_args
                 .into_iter()
                 .map(|arg| arg.as_ref().to_owned())
@@ -63,6 +69,13 @@ impl OrdinalityAdapter {
     fn run(&self, repo: &Path, expected: &str, args: &[&str]) -> Result<Value, VcsError> {
         let program = self
             .program
+            .as_ref()
+            .map_err(|&kind| {
+                VcsError::Io(io::Error::new(
+                    kind,
+                    "cannot resolve ord relative to the caller's working directory",
+                ))
+            })?
             .clone()
             .or_else(|| host_program("ord").map(|path| path.into_os_string()))
             .ok_or_else(|| {
@@ -380,5 +393,25 @@ fn check_schema(data: &Value, expected: &'static str) -> Result<(), VcsError> {
             expected,
             actual: actual.into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executable_path_is_relative_to_the_caller_not_the_repository() {
+        let caller = std::env::current_dir().unwrap();
+        let relative = Path::new(".").join("tools").join("ord");
+        let adapter = OrdinalityAdapter::with_command(&relative, [] as [&str; 0]);
+        let executable = adapter.program.unwrap().unwrap();
+        assert_eq!(Path::new(&executable), caller.join("tools").join("ord"));
+        assert_eq!(
+            caller.join("different-repo").join(executable),
+            caller.join("tools").join("ord")
+        );
+        let bare = OrdinalityAdapter::with_command("ord", [] as [&str; 0]);
+        assert_eq!(bare.program.unwrap().unwrap(), "ord");
     }
 }
