@@ -6,6 +6,7 @@ extern crate alloc;
 
 pub mod account;
 pub mod action;
+pub mod auth;
 pub mod batch_rehearsal;
 pub mod check_class;
 pub mod claim;
@@ -19,6 +20,7 @@ pub mod queue_control;
 pub mod redact;
 pub mod refresh;
 pub mod report;
+pub mod review;
 pub mod sim;
 pub mod trunk;
 pub mod vcs;
