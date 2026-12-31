@@ -121,6 +121,7 @@ impl BackupState {
     }
 
     pub fn save(&self, data_root: &Path) -> Result<(), StoreError> {
+        let data_root = normalize_root(data_root);
         fs::create_dir_all(data_root)?;
         let target = data_root.join(BACKUP_STATE_FILE);
         let staged = data_root.join(format!(
@@ -143,12 +144,14 @@ impl BackupState {
         Ok(())
     }
 
-    /// Re-read `backup.json` under a short lockfile, apply `mutate`, and save atomically
-    /// so concurrent schedule edits, backup runs, and restore tests never clobber each other.
+    /// Re-read `backup.json` under an OS advisory file lock, apply `mutate`, and save
+    /// atomically so concurrent schedule edits, backup runs, and restore tests never clobber
+    /// each other.
     pub fn update_atomic<F>(data_root: &Path, mutate: F) -> Result<Self, StoreError>
     where
         F: FnOnce(&mut Self),
     {
+        let data_root = normalize_root(data_root);
         fs::create_dir_all(data_root)?;
         let _lock = BackupStateLock::acquire(data_root)?;
         let mut state = Self::load_or_default(data_root)?;
@@ -360,7 +363,13 @@ pub fn run_scheduled_backup(
         latest.last_backup_path = Some(bundle_path.clone());
     })?;
 
-    let pruned = if let Some(retain) = updated.schedule.as_ref().and_then(|s| s.retain) {
+    let pruned = if destination_override.is_none()
+        && let Some(retain) = updated
+            .schedule
+            .as_ref()
+            .filter(|s| s.destination == destination)
+            .and_then(|s| s.retain)
+    {
         prune_old_backups(&destination, &tag, retain)?
     } else {
         0
@@ -519,8 +528,16 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
+fn normalize_root(data_root: &Path) -> &Path {
+    if data_root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        data_root
+    }
+}
+
 fn store_backup_tag(data_root: &Path) -> Result<String, StoreError> {
-    let abs = std::path::absolute(data_root)?;
+    let abs = std::path::absolute(normalize_root(data_root))?;
     let digest = sha256_hex(abs.to_string_lossy().as_bytes());
     Ok(digest[..8].to_owned())
 }
@@ -610,35 +627,25 @@ fn create_private_file(path: &Path) -> Result<File, StoreError> {
 }
 
 struct BackupStateLock {
-    path: PathBuf,
+    _file: File,
 }
 
 impl BackupStateLock {
     fn acquire(data_root: &Path) -> Result<Self, StoreError> {
-        let path = data_root.join(".backup.json.lock");
-        for _ in 0..100 {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(Self { path }),
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                    std::thread::park_timeout(std::time::Duration::from_millis(10));
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-        Err(StoreError::Backend {
-            backend: "backup".into(),
-            message: format!("timed out waiting for backup state lock {}", path.display()),
-        })
-    }
-}
-
-impl Drop for BackupStateLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let dir = if data_root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            data_root
+        };
+        let path = dir.join(".backup.json.lock");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        file.lock()?;
+        Ok(Self { _file: file })
     }
 }
 
