@@ -103,6 +103,23 @@ class BaselineReportTests(unittest.TestCase):
         self.assertEqual(d["unmerged"]["closed_unmerged"]["age"]["median_minutes"], 10.0)
         self.assertIsNone(d["unmerged"]["note"])
 
+    def test_filtered_landing_keeps_queue_attempts_from_before_the_window(self):
+        t0 = parse_iso_utc("2026-12-29")
+        events = [
+            _ev(0, t0, "pr_opened", number=1),
+            _ev(1, t0 + 60, "batch_opened", number=2, members=[1]),
+            _ev(2, t0 + 180, "batch_check", number=2, name="CI", conclusion="SUCCESS",
+                started_at=t0 + 120, completed_at=t0 + 180),
+            _ev(3, t0 + 240, "pr_landed", number=1),
+        ]
+
+        d = compute_baseline_report(events, from_ts=t0 + 120)["data"]
+        self.assertEqual(d["volume"]["queue_batches"], 0)
+        self.assertEqual(d["landed_prs"][0]["attempts"], 1)
+        self.assertEqual(d["breakdown"]["queue_wall_time"]["median_minutes"], 2.0)
+        self.assertEqual(d["breakdown"]["batch_ci_wall_time"]["median_minutes"], 1.0)
+        self.assertEqual(d["breakdown"]["batch_ci_job_time"]["median_minutes"], 1.0)
+
     def test_cli_json_and_text_modes(self):
         buf = StringIO()
         with patch("sys.stdout", buf):

@@ -233,6 +233,8 @@ def compute_baseline_report(
     ran_batches: list[dict[str, Any]] = []
     failed_batch_ids: set[int] = set()
     for batch_num, batch in batches.items():
+        for member in batch["members"]:
+            batches_by_pr[member].append(batch)
         if from_ts is not None and batch["opened"] < from_ts:
             continue
         if to_ts is not None and batch["opened"] > to_ts:
@@ -241,8 +243,6 @@ def compute_baseline_report(
             ran_batches.append(batch)
             if any(c["conclusion"] in BAD for _, c in batch["checks"]):
                 failed_batch_ids.add(batch_num)
-        for member in batch["members"]:
-            batches_by_pr[member].append(batch)
 
     landed_records: list[dict[str, Any]] = []
     open_records: list[dict[str, Any]] = []
