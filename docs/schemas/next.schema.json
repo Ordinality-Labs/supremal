@@ -11,10 +11,149 @@
       "type": "object",
       "required": ["items", "total", "shown", "partial"],
       "properties": {
-        "items": { "type": "array" },
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/decision_item" }
+        },
         "total": { "type": "integer", "minimum": 0 },
         "shown": { "type": "integer", "minimum": 0 },
         "partial": { "type": "boolean" }
+      }
+    }
+  },
+  "$defs": {
+    "decision_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "change",
+        "rule_order",
+        "step",
+        "reason_code",
+        "message",
+        "actor",
+        "do_not_push",
+        "evidence_age_ms",
+        "evidence"
+      ],
+      "properties": {
+        "change": { "type": "string", "minLength": 1 },
+        "rule_order": { "type": "integer", "minimum": 1, "maximum": 8 },
+        "step": { "enum": ["wait", "repair", "decide", "unknown"] },
+        "reason_code": {
+          "enum": [
+            "data_missing_or_stale",
+            "own_check_failed",
+            "conflicts_with_trunk",
+            "repairs_open_incident",
+            "open_incident",
+            "needs_decision",
+            "queued_sibling_conflict",
+            "queued_or_running"
+          ]
+        },
+        "message": { "type": "string", "minLength": 1 },
+        "actor": { "enum": ["agent", "maintainer", "none"] },
+        "do_not_push": { "type": "boolean" },
+        "evidence_age_ms": { "type": "integer", "minimum": 0 },
+        "evidence": { "$ref": "#/$defs/evidence" }
+      }
+    },
+    "evidence": {
+      "oneOf": [
+        { "$ref": "#/$defs/evidence_missing_or_stale" },
+        { "$ref": "#/$defs/evidence_own_check_failed" },
+        { "$ref": "#/$defs/evidence_conflicts_with_trunk" },
+        { "$ref": "#/$defs/evidence_repairs_open_incident" },
+        { "$ref": "#/$defs/evidence_open_incident" },
+        { "$ref": "#/$defs/evidence_needs_decision" },
+        { "$ref": "#/$defs/evidence_queued_sibling_conflict" },
+        { "$ref": "#/$defs/evidence_queued_or_running" }
+      ]
+    },
+    "evidence_missing_or_stale": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "const": "missing_or_stale" },
+        "source": { "type": ["string", "null"] },
+        "since": { "type": ["string", "null"] }
+      }
+    },
+    "evidence_own_check_failed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "const": "own_check_failed" },
+        "job": { "type": ["string", "null"] },
+        "failure": { "type": ["string", "null"] },
+        "repro_command": { "type": ["string", "null"] }
+      }
+    },
+    "evidence_conflicts_with_trunk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "paths"],
+      "properties": {
+        "kind": { "const": "conflicts_with_trunk" },
+        "paths": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "landing": { "type": ["string", "null"] }
+      }
+    },
+    "evidence_repairs_open_incident": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "const": "repairs_open_incident" },
+        "incident_id": { "type": ["string", "null"] }
+      }
+    },
+    "evidence_open_incident": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "const": "open_incident" },
+        "incident_id": { "type": ["string", "null"] }
+      }
+    },
+    "evidence_needs_decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "const": "needs_decision" },
+        "decision_owner": { "type": ["string", "null"] }
+      }
+    },
+    "evidence_queued_sibling_conflict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "paths"],
+      "properties": {
+        "kind": { "const": "queued_sibling_conflict" },
+        "blocking_change": { "type": ["string", "null"] },
+        "paths": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "repair_needed_when": { "type": ["string", "null"] }
+      }
+    },
+    "evidence_queued_or_running": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "const": "queued_or_running" },
+        "queue_position": { "type": ["integer", "null"], "minimum": 1 },
+        "normal_duration_ms": { "type": ["integer", "null"], "minimum": 0 }
       }
     }
   }
