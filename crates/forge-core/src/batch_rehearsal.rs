@@ -1,8 +1,8 @@
 //! Pure, `#![no_std]` next-batch candidate rehearsal rules (Design §8, R3.2).
 //!
 //! Builds cumulative candidates in queue order (`[c0]`, `[c0, c1]`, ...), runs
-//! fast whole-tree checks on every clean candidate using the checker from the
-//! trusted trunk, and reports the first change and check at which the batch breaks.
+//! fast whole-tree checks on every clean candidate and reports the first change
+//! and check at which the batch breaks.
 
 extern crate alloc;
 
@@ -28,6 +28,8 @@ pub struct CandidateCheckSpec {
     pub name: String,
     pub class: CheckClass,
     pub fast: bool,
+    /// True when the checker must execute code from the candidate tree.
+    pub requires_sandbox: bool,
 }
 
 /// Outcome of merging the next queued change onto the accumulated candidate.
@@ -53,9 +55,9 @@ pub struct CandidateCheckOutcome {
     pub class: CheckClass,
     pub verdict: CheckVerdict,
     pub reason: Option<NotEvaluatedReason>,
-    /// Must be true (checker came from the trusted trunk commit `{tool}`).
-    /// If false, `rehearse_next_batch` forces `NotEvaluated`.
+    /// Whether the checker came from the trusted trunk commit (`{tool}`).
     pub used_trusted_trunk_tool: bool,
+    pub ran_in_sandbox: bool,
     pub diagnostic: Option<String>,
 }
 
@@ -125,12 +127,13 @@ impl BatchRehearsalReport {
 }
 
 /// Build cumulative candidates in queue order (`[c0]`, `[c0, c1]`, ...) and run
-/// every fast whole-tree check on each clean candidate using the trunk's checker.
+/// every fast whole-tree check on each clean candidate. The third callback
+/// argument tells the runner whether the check must be sandboxed.
 ///
 /// Invariants enforced by this function:
 /// - Fast whole-tree checks are never skipped and never reused across candidates.
-/// - A check result is accepted only if `used_trusted_trunk_tool` is true and no
-///   included change modifies the checker; otherwise it becomes `NotEvaluated`.
+/// - A pass or fail needs a sandbox when the check requires one or any included
+///   change modifies a checker. Otherwise only trusted trunk tools may run outside it.
 /// - A run with any `NotEvaluated` whole-tree check or unmerged trailing members
 ///   is marked `complete = false` and never presented as clean.
 pub fn rehearse_next_batch<M, C>(
@@ -142,7 +145,7 @@ pub fn rehearse_next_batch<M, C>(
 ) -> BatchRehearsalReport
 where
     M: FnMut(&str, &QueueMember) -> CandidateMergeOutcome,
-    C: FnMut(&str, &CandidateCheckSpec) -> CandidateCheckOutcome,
+    C: FnMut(&str, &CandidateCheckSpec, bool) -> CandidateCheckOutcome,
 {
     let fast_whole_tree: Vec<&CandidateCheckSpec> = checks
         .iter()
@@ -193,24 +196,26 @@ where
                 let mut unevaluated_checks = Vec::new();
 
                 for spec in &fast_whole_tree {
-                    let outcome = if any_member_edits_checker {
-                        CandidateCheckOutcome {
-                            check: spec.name.clone(),
-                            class: spec.class,
-                            verdict: CheckVerdict::NotEvaluated,
-                            reason: Some(NotEvaluatedReason::CheckerModifiedByChange),
-                            used_trusted_trunk_tool: false,
-                            diagnostic: None,
+                    let requires_sandbox = spec.requires_sandbox || any_member_edits_checker;
+                    let mut outcome = run_check(&candidate_tree, spec, requires_sandbox);
+                    outcome.class = spec.class;
+                    if outcome.verdict != CheckVerdict::NotEvaluated && !outcome.ran_in_sandbox {
+                        let reason = if requires_sandbox {
+                            Some(if spec.requires_sandbox {
+                                NotEvaluatedReason::SandboxUnavailable
+                            } else {
+                                NotEvaluatedReason::CheckerModifiedByChange
+                            })
+                        } else if !outcome.used_trusted_trunk_tool {
+                            Some(NotEvaluatedReason::UntrustedReporter)
+                        } else {
+                            None
+                        };
+                        if reason.is_some() {
+                            outcome.verdict = CheckVerdict::NotEvaluated;
+                            outcome.reason = reason;
                         }
-                    } else {
-                        let mut raw = run_check(&candidate_tree, spec);
-                        raw.class = spec.class;
-                        if !raw.used_trusted_trunk_tool {
-                            raw.verdict = CheckVerdict::NotEvaluated;
-                            raw.reason = Some(NotEvaluatedReason::UntrustedReporter);
-                        }
-                        raw
-                    };
+                    }
 
                     match outcome.verdict {
                         CheckVerdict::Pass => {}
@@ -278,6 +283,7 @@ mod tests {
             name: String::from("file-size-ratchet"),
             class: CheckClass::WholeTree,
             fast: true,
+            requires_sandbox: false,
         }
     }
 
@@ -313,7 +319,7 @@ mod tests {
                 |base, m| CandidateMergeOutcome::CleanTextMerge {
                     tree_oid: format!("{base}+{}", m.change_id),
                 },
-                |tree, spec| {
+                |tree, spec, _| {
                     invocations += 1;
                     let fails = tree.contains(&format!("+{expected_culprit}"));
                     CandidateCheckOutcome {
@@ -326,6 +332,7 @@ mod tests {
                         },
                         reason: None,
                         used_trusted_trunk_tool: true,
+                        ran_in_sandbox: false,
                         diagnostic: fails.then(|| String::from("file-size-ratchet over baseline")),
                     }
                 },
@@ -360,11 +367,13 @@ mod tests {
                 name: String::from("slow-whole-tree"),
                 class: CheckClass::WholeTree,
                 fast: false,
+                requires_sandbox: false,
             },
             CandidateCheckSpec {
                 name: String::from("local-lint"),
                 class: CheckClass::Local,
                 fast: true,
+                requires_sandbox: false,
             },
         ];
 
@@ -375,7 +384,7 @@ mod tests {
             |base, m| CandidateMergeOutcome::CleanTextMerge {
                 tree_oid: format!("{base}+{}", m.change_id),
             },
-            |tree, spec| {
+            |tree, spec, _| {
                 // Only fast whole-tree checks should be invoked here.
                 assert_eq!(spec.name, "file-size-ratchet");
                 let fails = tree.contains("+102");
@@ -389,6 +398,7 @@ mod tests {
                     },
                     reason: None,
                     used_trusted_trunk_tool: true,
+                    ran_in_sandbox: false,
                     diagnostic: None,
                 }
             },
@@ -430,12 +440,13 @@ mod tests {
                     }
                 }
             },
-            |_tree, spec| CandidateCheckOutcome {
+            |_tree, spec, _| CandidateCheckOutcome {
                 check: spec.name.clone(),
                 class: spec.class,
                 verdict: CheckVerdict::Pass,
                 reason: None,
                 used_trusted_trunk_tool: true,
+                ran_in_sandbox: false,
                 diagnostic: None,
             },
         );
@@ -469,8 +480,9 @@ mod tests {
             |base, m| CandidateMergeOutcome::CleanTextMerge {
                 tree_oid: format!("{base}+{}", m.change_id),
             },
-            |_tree, spec| {
+            |_tree, spec, requires_sandbox| {
                 runs += 1;
+                assert_eq!(requires_sandbox, runs == 2);
                 // Simulate an adapter that forgot to use the trusted trunk tool.
                 CandidateCheckOutcome {
                     check: spec.name.clone(),
@@ -478,14 +490,15 @@ mod tests {
                     verdict: CheckVerdict::Pass,
                     reason: None,
                     used_trusted_trunk_tool: false,
+                    ran_in_sandbox: false,
                     diagnostic: None,
                 }
             },
         );
 
         // Step 0 ran but was forced to NotEvaluated because used_trusted_trunk_tool was false.
-        // Step 1 did not even invoke run_check because member 77 edits the checker.
-        assert_eq!(runs, 1);
+        // Step 1 requested a sandbox, so the unsandboxed report is rejected as well.
+        assert_eq!(runs, 2);
         assert!(!report.complete);
         assert_eq!(
             report.steps[0].checks[0].verdict,
@@ -503,5 +516,51 @@ mod tests {
             report.steps[1].checks[0].reason,
             Some(NotEvaluatedReason::CheckerModifiedByChange)
         );
+    }
+
+    #[test]
+    fn accepts_only_sandboxed_verdicts_when_explicitly_required() {
+        let checks = [CandidateCheckSpec {
+            requires_sandbox: true,
+            ..ratchet_spec()
+        }];
+        let queue = [member(1), member(2), member(3), member(4)];
+        let report = rehearse_next_batch(
+            "trunk",
+            &queue,
+            &checks,
+            |_, m| CandidateMergeOutcome::CleanTextMerge {
+                tree_oid: m.revision.clone(),
+            },
+            |tree, spec, requires_sandbox| {
+                assert!(requires_sandbox);
+                CandidateCheckOutcome {
+                    check: spec.name.clone(),
+                    class: spec.class,
+                    verdict: match tree {
+                        "rev-1" | "rev-2" => CheckVerdict::Pass,
+                        "rev-3" => CheckVerdict::Fail,
+                        _ => CheckVerdict::NotEvaluated,
+                    },
+                    reason: (tree == "rev-4").then_some(NotEvaluatedReason::SandboxUnavailable),
+                    used_trusted_trunk_tool: tree == "rev-1",
+                    ran_in_sandbox: matches!(tree, "rev-2" | "rev-3"),
+                    diagnostic: None,
+                }
+            },
+        );
+        assert_eq!(
+            report.steps[0].checks[0].reason,
+            Some(NotEvaluatedReason::SandboxUnavailable)
+        );
+        assert_eq!(report.steps[1].checks[0].verdict, CheckVerdict::Pass);
+        assert!(report.steps[1].checks[0].ran_in_sandbox);
+        assert_eq!(report.steps[2].checks[0].verdict, CheckVerdict::Fail);
+        assert!(report.steps[2].checks[0].ran_in_sandbox);
+        assert_eq!(
+            report.steps[3].checks[0].reason,
+            Some(NotEvaluatedReason::SandboxUnavailable)
+        );
+        assert!(!report.complete);
     }
 }

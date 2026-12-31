@@ -205,6 +205,41 @@ pub struct ActionRecord {
     pub updated_at_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantRecord {
+    pub id: String,
+    pub actor: String,
+    pub repository: String,
+    pub max_class: String,
+    pub kinds: String,
+    pub expires_at_ms: i64,
+    pub rate_limit_count: u32,
+    pub rate_limit_window_ms: i64,
+    pub issued_by: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewActionLogEntry {
+    pub action_id: String,
+    pub idempotency_key: String,
+    pub event_kind: String,
+    pub state: String,
+    pub initiator: String,
+    pub agent: Option<String>,
+    pub executor: String,
+    pub account: String,
+    pub grant_id: Option<String>,
+    pub detail: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionLogEntry {
+    pub seq: i64,
+    pub entry: NewActionLogEntry,
+}
+
 /// Compute a lowercase hex SHA-256 digest of `bytes` without external crates.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     const K: [u32; 64] = [
