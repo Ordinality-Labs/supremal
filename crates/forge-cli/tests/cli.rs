@@ -14,6 +14,55 @@ fn run(args: &[&str]) -> Output {
 }
 
 #[test]
+fn startup_and_doctor_warn_about_an_uncleared_pause() {
+    let root = std::env::temp_dir().join(format!("sup-doctor-pause-{}", std::process::id()));
+    let path = root.join("forge.db");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .env("SUP_STORE_PATH", &path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run(&["trunk"]).stderr.is_empty());
+    let mut store = forge_store::SqliteStore::open(&path).unwrap();
+    assert!(store.queue_pause_warnings().unwrap().is_empty());
+    store
+        .record_queue_pause("owner/repo", "incident", 100)
+        .unwrap();
+    let pending = run(&["doctor", "--json"]);
+    assert!(String::from_utf8_lossy(&pending.stdout).contains("outcome is unconfirmed"));
+    store
+        .confirm_queue_pause("owner/repo", "2026-12-30T00:00:00Z")
+        .unwrap();
+    let startup = run(&["trunk", "--json"]);
+    assert!(String::from_utf8_lossy(&startup.stderr).contains("WARNING: owner/repo"));
+    let doctor = run(&["doctor", "--json"]);
+    assert!(doctor.status.success());
+    let doctor: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let findings = doctor["data"]["findings"].as_array().unwrap();
+    let warning = findings
+        .iter()
+        .find(|finding| finding["check"] == "queue_pause")
+        .unwrap();
+    assert_eq!(warning["status"], "warning");
+    assert!(warning["value"].as_str().unwrap().contains("owner/repo"));
+    assert!(String::from_utf8_lossy(&run(&["doctor"]).stdout).contains("WARNING: owner/repo"));
+    store.clear_queue_pause("owner/repo").unwrap();
+    assert!(run(&["trunk"]).stderr.is_empty());
+    drop(store);
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, "not a SQLite store").unwrap();
+    let corrupt = run(&["doctor", "--json"]);
+    assert!(
+        String::from_utf8_lossy(&corrupt.stdout).contains("could not read local queue pause state")
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn all_six_commands_emit_valid_envelope_json_and_text() {
     let cases = [
         (&["init"][..], "init"),

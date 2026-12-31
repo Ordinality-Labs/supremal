@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -120,6 +120,20 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
             tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
             tx.commit()?;
             Ok(())
+        }
+        2 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE queue_pauses (
+                    repository TEXT PRIMARY KEY COLLATE NOCASE,
+                    deadline_ms INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    host_paused_at TEXT
+                );
+                INSERT INTO schema_migrations (version) VALUES (2);
+                PRAGMA user_version = 2;",
+            )?;
+            tx.commit()
         }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
