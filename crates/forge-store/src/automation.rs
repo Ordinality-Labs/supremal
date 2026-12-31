@@ -285,6 +285,7 @@ impl SqliteStore {
     }
 
     fn stop_connection(path: &Path) -> Result<Connection, StoreError> {
+        Self::descriptor().validate()?;
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.busy_timeout(Duration::from_millis(25))?;
         let found = crate::migrations::read_user_version(&conn)?;

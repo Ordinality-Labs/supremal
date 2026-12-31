@@ -10,7 +10,8 @@ use crate::records::{RecordKind, sha256_hex};
 /// Current schema version understood by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = ACTION_ATTRIBUTION_SCHEMA_VERSION;
 
-pub(crate) const ACTION_ATTRIBUTION_SCHEMA_VERSION: u32 = 16;
+pub(crate) const ACTION_ATTRIBUTION_SCHEMA_VERSION: u32 = 17;
+pub(crate) const DISPATCH_RUNS_SCHEMA_VERSION: u32 = 16;
 pub(crate) const RESULT_APPLICABILITY_SCHEMA_VERSION: u32 = 15;
 pub(crate) const CI_EVIDENCE_SCHEMA_VERSION: u32 = 14;
 pub(crate) const REVIEW_SCHEMA_VERSION: u32 = 13;
@@ -409,13 +410,13 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
         RESULT_APPLICABILITY_SCHEMA_VERSION => {
             let tx = conn.transaction()?;
             tx.execute_batch(
-                "CREATE TABLE check_input_declarations (
+                "CREATE TABLE IF NOT EXISTS check_input_declarations (
                     check_name TEXT NOT NULL PRIMARY KEY,
                     declaration TEXT NOT NULL,
                     history TEXT NOT NULL,
                     reuse_enabled INTEGER NOT NULL DEFAULT 0 CHECK (reuse_enabled IN (0, 1))
                 );
-                CREATE TABLE result_reuse_log (
+                CREATE TABLE IF NOT EXISTS result_reuse_log (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     check_name TEXT NOT NULL,
                     source_result_id TEXT NOT NULL,
@@ -423,9 +424,37 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                     target_tree TEXT NOT NULL,
                     matched_inputs TEXT NOT NULL
                 );
-                CREATE INDEX idx_result_reuse_log_check ON result_reuse_log (check_name, seq);
-                INSERT INTO schema_migrations (version) VALUES (15);
+                CREATE INDEX IF NOT EXISTS idx_result_reuse_log_check ON result_reuse_log (check_name, seq);
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (15);
                 PRAGMA user_version = 15;",
+            )?;
+            tx.commit()
+        }
+        DISPATCH_RUNS_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS dispatched_runs (
+                    id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    repository TEXT NOT NULL,
+                    workflow TEXT NOT NULL,
+                    target_ref TEXT NOT NULL,
+                    head_sha TEXT NOT NULL,
+                    runner_label TEXT NOT NULL,
+                    destination_id TEXT NOT NULL,
+                    github_run_id INTEGER,
+                    status TEXT NOT NULL,
+                    conclusion TEXT,
+                    superseded_by TEXT,
+                    duration_secs INTEGER NOT NULL DEFAULT 0,
+                    minutes_used INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS dispatched_runs_target ON dispatched_runs (repository, target_ref, status);
+                CREATE INDEX IF NOT EXISTS dispatched_runs_github_id ON dispatched_runs (github_run_id);
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (16);
+                PRAGMA user_version = 16;",
             )?;
             tx.commit()
         }

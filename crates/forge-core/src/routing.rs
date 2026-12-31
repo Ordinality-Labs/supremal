@@ -21,7 +21,7 @@ pub enum Network {
     Internet,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Destination {
     pub id: String,
     pub platform: String,
@@ -41,7 +41,7 @@ pub struct Destination {
     pub artifact_transfer_micro_usd: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobRequirements {
     pub platform: String,
     pub arch: String,
@@ -72,7 +72,7 @@ pub struct RecordedJob {
     pub requirements: JobRequirements,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HardLimitViolation {
     Platform,
     Architecture,
@@ -102,7 +102,7 @@ impl HardLimitViolation {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RejectedDestination {
     pub destination_id: String,
     pub reasons: Vec<HardLimitViolation>,
@@ -512,6 +512,187 @@ pub fn simulate_routing(jobs: &[RecordedJob], destinations: &[Destination]) -> S
     }
 }
 
+/// Checks all hard limits for `requirements` against `dest`.
+///
+/// Returns every hard-limit violation; an empty list means `dest` is eligible.
+pub fn check_hard_limits(
+    requirements: &JobRequirements,
+    dest: &Destination,
+) -> Vec<HardLimitViolation> {
+    violations(requirements, dest)
+}
+
+/// A routing destination paired with its GitHub Actions `inputs.runner` label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerDestination {
+    pub destination: Destination,
+    pub runner_label: String,
+}
+
+/// An eligible runner destination selected for dispatch or fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EligibleRunner {
+    pub destination_id: String,
+    pub runner_label: String,
+    pub reliability_bps: u16,
+    pub price_per_min_micro_usd: u64,
+}
+
+/// Ordered fallback plan containing only destinations that satisfy every hard limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackPlan {
+    pub eligible: Vec<EligibleRunner>,
+    pub rejected: Vec<RejectedDestination>,
+}
+
+impl FallbackPlan {
+    /// Returns the next hard-limit-eligible runner not present in `unavailable_ids`.
+    pub fn next_available(&self, unavailable_ids: &[&str]) -> Option<&EligibleRunner> {
+        self.eligible
+            .iter()
+            .find(|runner| !unavailable_ids.contains(&runner.destination_id.as_str()))
+    }
+}
+
+/// Builds an ordered fallback plan that strictly enforces `requirements` hard limits.
+///
+/// Destinations that violate any hard limit are placed in `rejected` and never
+/// considered for dispatch or fallback. Eligible destinations are ordered by
+/// `preferred_order` first (when present), then higher reliability, lower price
+/// per minute, and destination ID.
+pub fn plan_fallback_order(
+    requirements: &JobRequirements,
+    destinations: &[RunnerDestination],
+    preferred_order: &[&str],
+) -> FallbackPlan {
+    let mut eligible = Vec::new();
+    let mut rejected = Vec::new();
+
+    for entry in destinations {
+        let reasons = check_hard_limits(requirements, &entry.destination);
+        if reasons.is_empty() {
+            eligible.push(EligibleRunner {
+                destination_id: entry.destination.id.clone(),
+                runner_label: entry.runner_label.clone(),
+                reliability_bps: entry.destination.reliability_bps,
+                price_per_min_micro_usd: entry.destination.price_per_min_micro_usd,
+            });
+        } else {
+            rejected.push(RejectedDestination {
+                destination_id: entry.destination.id.clone(),
+                reasons,
+            });
+        }
+    }
+
+    eligible.sort_by(|a, b| {
+        let rank_a = preferred_order
+            .iter()
+            .position(|id| *id == a.destination_id.as_str())
+            .unwrap_or(usize::MAX);
+        let rank_b = preferred_order
+            .iter()
+            .position(|id| *id == b.destination_id.as_str())
+            .unwrap_or(usize::MAX);
+        rank_a
+            .cmp(&rank_b)
+            .then_with(|| b.reliability_bps.cmp(&a.reliability_bps))
+            .then_with(|| a.price_per_min_micro_usd.cmp(&b.price_per_min_micro_usd))
+            .then_with(|| a.destination_id.cmp(&b.destination_id))
+    });
+    rejected.sort_by(|a, b| a.destination_id.cmp(&b.destination_id));
+
+    FallbackPlan { eligible, rejected }
+}
+
+/// Lifecycle state of a dispatched GitHub Actions run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchRunState {
+    Queued,
+    InProgress,
+    Completed,
+    Cancelled,
+}
+
+impl DispatchRunState {
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::InProgress)
+    }
+}
+
+/// Pure view of a tracked dispatched run used for superseded-work cancellation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackedDispatch {
+    pub run_id: u64,
+    pub repository: String,
+    pub target_ref: String,
+    pub head_sha: String,
+    pub state: DispatchRunState,
+}
+
+/// Selects active runs for `(repository, target_ref)` made pointless by `current_revision`.
+pub fn plan_superseded_cancellations(
+    runs: &[TrackedDispatch],
+    repository: &str,
+    target_ref: &str,
+    current_revision: &str,
+) -> Vec<u64> {
+    let mut ids: Vec<u64> = runs
+        .iter()
+        .filter(|run| {
+            run.state.is_active()
+                && run.repository == repository
+                && run.target_ref == target_ref
+                && run.head_sha != current_revision
+        })
+        .map(|run| run.run_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Computes elapsed seconds and billable whole minutes (GitHub Actions rounds
+/// each started job up to the next whole minute; unstarted runs bill 0).
+pub fn billable_usage_from_ms(
+    started_at_ms: Option<i64>,
+    completed_at_ms: Option<i64>,
+) -> (u64, u64) {
+    let (Some(start), Some(end)) = (started_at_ms, completed_at_ms) else {
+        return (0, 0);
+    };
+    if end <= start {
+        return (0, 0);
+    }
+    let elapsed_ms = (end - start) as u64;
+    let duration_secs = elapsed_ms.div_ceil(1_000);
+    let minutes_used = duration_secs.div_ceil(60);
+    (duration_secs, minutes_used)
+}
+
+/// Verification result confirming required check names remain intact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredCheckAudit {
+    pub unchanged: bool,
+    pub missing: Vec<String>,
+}
+
+/// Verifies every required check name appears verbatim in `observed`.
+pub fn verify_required_checks_unchanged(
+    required: &[String],
+    observed: &[String],
+) -> RequiredCheckAudit {
+    let missing: Vec<String> = required
+        .iter()
+        .filter(|name| !observed.iter().any(|obs| obs == *name))
+        .cloned()
+        .collect();
+    RequiredCheckAudit {
+        unchanged: missing.is_empty(),
+        missing,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;
@@ -804,5 +985,155 @@ mod tests {
             assert_eq!(report.routed.landing_delta_secs, -expected_saving);
             assert_eq!(report.landing_time_saved_secs, expected_saving);
         }
+    }
+
+    #[test]
+    fn fallback_plan_only_selects_destinations_meeting_all_hard_limits() {
+        let mut local = runner("ord-local");
+        local.trust_class = TrustClass::Trusted;
+        local.secrets_allowed = true;
+        local.reliability_bps = 9_950;
+
+        let mut backup = runner("ubuntu-hosted-trusted");
+        backup.trust_class = TrustClass::Trusted;
+        backup.secrets_allowed = true;
+        backup.reliability_bps = 9_900;
+
+        let mut untrusted = runner("cheap-untrusted");
+        untrusted.trust_class = TrustClass::Untrusted;
+        untrusted.secrets_allowed = false;
+        untrusted.price_per_min_micro_usd = 1_000;
+
+        let mut wrong_platform = runner("windows-trusted");
+        wrong_platform.platform = "windows".into();
+        wrong_platform.trust_class = TrustClass::Trusted;
+        wrong_platform.secrets_allowed = true;
+
+        let requirements = JobRequirements {
+            platform: "linux".into(),
+            arch: "x64".into(),
+            required_tools: vec!["cargo".into(), "git".into()],
+            trust_class: TrustClass::Trusted,
+            network: Network::Limited,
+            needs_secrets: true,
+            region: None,
+            licence: None,
+        };
+
+        let destinations = [
+            RunnerDestination {
+                destination: local,
+                runner_label: "ord-local".into(),
+            },
+            RunnerDestination {
+                destination: backup,
+                runner_label: "ubuntu-latest".into(),
+            },
+            RunnerDestination {
+                destination: untrusted,
+                runner_label: "ubuntu-cheap".into(),
+            },
+            RunnerDestination {
+                destination: wrong_platform,
+                runner_label: "windows-latest".into(),
+            },
+        ];
+
+        let plan = plan_fallback_order(&requirements, &destinations, &["ord-local"]);
+        assert_eq!(plan.eligible.len(), 2);
+        assert_eq!(plan.eligible[0].destination_id, "ord-local");
+        assert_eq!(plan.eligible[1].destination_id, "ubuntu-hosted-trusted");
+        assert_eq!(plan.rejected.len(), 2);
+
+        // Primary unavailable -> falls back to backup meeting the same hard limits.
+        let fallback = plan.next_available(&["ord-local"]).unwrap();
+        assert_eq!(fallback.destination_id, "ubuntu-hosted-trusted");
+        assert_eq!(fallback.runner_label, "ubuntu-latest");
+
+        // All hard-limit-compliant destinations unavailable -> refuses fallback.
+        assert!(
+            plan.next_available(&["ord-local", "ubuntu-hosted-trusted"])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn superseded_cancellation_selects_only_active_older_runs_for_same_ref() {
+        let runs = [
+            TrackedDispatch {
+                run_id: 10,
+                repository: "owner/repo".into(),
+                target_ref: "refs/heads/feat".into(),
+                head_sha: "old-1".into(),
+                state: DispatchRunState::InProgress,
+            },
+            TrackedDispatch {
+                run_id: 11,
+                repository: "owner/repo".into(),
+                target_ref: "refs/heads/feat".into(),
+                head_sha: "old-2".into(),
+                state: DispatchRunState::Queued,
+            },
+            TrackedDispatch {
+                run_id: 12,
+                repository: "owner/repo".into(),
+                target_ref: "refs/heads/feat".into(),
+                head_sha: "new-sha".into(),
+                state: DispatchRunState::InProgress,
+            },
+            TrackedDispatch {
+                run_id: 13,
+                repository: "owner/repo".into(),
+                target_ref: "refs/heads/feat".into(),
+                head_sha: "old-3".into(),
+                state: DispatchRunState::Completed,
+            },
+            TrackedDispatch {
+                run_id: 14,
+                repository: "owner/repo".into(),
+                target_ref: "refs/heads/other".into(),
+                head_sha: "old-1".into(),
+                state: DispatchRunState::InProgress,
+            },
+        ];
+
+        assert_eq!(
+            plan_superseded_cancellations(&runs, "owner/repo", "refs/heads/feat", "new-sha"),
+            vec![10, 11]
+        );
+    }
+
+    #[test]
+    fn billable_usage_rounds_up_started_jobs_and_zeroes_queued_runs() {
+        assert_eq!(billable_usage_from_ms(None, Some(10_000)), (0, 0));
+        assert_eq!(billable_usage_from_ms(Some(10_000), Some(10_000)), (0, 0));
+        assert_eq!(billable_usage_from_ms(Some(1_000), Some(2_500)), (2, 1));
+        assert_eq!(billable_usage_from_ms(Some(0), Some(60_000)), (60, 1));
+        assert_eq!(billable_usage_from_ms(Some(0), Some(61_000)), (61, 2));
+    }
+
+    #[test]
+    fn verify_required_checks_detects_missing_or_renamed_checks() {
+        let required = vec![
+            "check (linux)".into(),
+            "Gitleaks secret scan".into(),
+            "Privacy & hygiene guard".into(),
+        ];
+        let observed_ok = vec![
+            "check (linux)".into(),
+            "Gitleaks secret scan".into(),
+            "Privacy & hygiene guard".into(),
+            "check (windows)".into(),
+        ];
+        assert!(verify_required_checks_unchanged(&required, &observed_ok).unchanged);
+
+        let observed_renamed = vec![
+            "check (linux-supremal)".into(),
+            "Gitleaks secret scan".into(),
+            "Privacy & hygiene guard".into(),
+        ];
+        let audit = verify_required_checks_unchanged(&required, &observed_renamed);
+        assert!(!audit.unchanged);
+        assert_eq!(audit.missing, vec!["check (linux)"]);
     }
 }
