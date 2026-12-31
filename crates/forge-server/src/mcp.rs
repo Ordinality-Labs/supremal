@@ -4,6 +4,7 @@
 //! Every piece of repository, PR, branch, or log text is explicitly tagged as
 //! untrusted and kept separate from Supremal's own answer.
 
+use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
@@ -138,9 +139,14 @@ fn json_escape(input: &str) -> String {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c <= '\u{001f}' => {
+                write!(out, "\\u{:04x}", u32::from(c)).expect("writing to a string cannot fail");
+            }
             c => out.push(c),
         }
     }
@@ -203,7 +209,7 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
         if let Some(after_colon) = after_key.strip_prefix(':') {
             let val = after_colon.trim_start();
             if let Some(rest) = val.strip_prefix('"') {
-                return Some(parse_json_str_body(rest));
+                return parse_json_str_body(rest);
             }
         }
         search = &search[pos + needle.len()..];
@@ -211,25 +217,48 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
     None
 }
 
-fn parse_json_str_body(rest: &str) -> String {
+fn parse_json_str_body(rest: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = rest.chars();
     while let Some(ch) = chars.next() {
         match ch {
-            '"' => break,
-            '\\' => match chars.next() {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some(other) => out.push(other),
-                None => break,
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                escaped @ ('"' | '\\' | '/') => out.push(escaped),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut scalar = parse_hex_quad(&mut chars)?;
+                    if (0xd800..=0xdbff).contains(&scalar) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let low = parse_hex_quad(&mut chars)?;
+                        if !(0xdc00..=0xdfff).contains(&low) {
+                            return None;
+                        }
+                        scalar = 0x10000 + ((scalar - 0xd800) << 10) + (low - 0xdc00);
+                    }
+                    out.push(char::from_u32(scalar)?);
+                }
+                _ => return None,
             },
+            c if c <= '\u{001f}' => return None,
             c => out.push(c),
         }
     }
-    out
+    None
+}
+
+fn parse_hex_quad(chars: &mut std::str::Chars<'_>) -> Option<u32> {
+    let mut scalar = 0;
+    for _ in 0..4 {
+        scalar = (scalar << 4) | chars.next()?.to_digit(16)?;
+    }
+    Some(scalar)
 }
 
 fn extract_json_id(json: &str) -> Option<String> {
@@ -238,7 +267,7 @@ fn extract_json_id(json: &str) -> Option<String> {
     let after_colon = json[pos + needle.len()..].trim_start().strip_prefix(':')?;
     let val = after_colon.trim_start();
     if let Some(rest) = val.strip_prefix('"') {
-        let body = parse_json_str_body(rest);
+        let body = parse_json_str_body(rest)?;
         return Some(format!(r#""{}""#, json_escape(&body)));
     }
     let end = val
@@ -317,6 +346,32 @@ mod tests {
 
         let wrapped = untrusted_json("job_log", &big, MAX_TEXT_BYTES);
         assert!(wrapped.contains(r#""truncated":true"#));
+    }
+
+    #[test]
+    fn json_strings_decode_escapes_and_emit_valid_json() {
+        let response = handle_jsonrpc_line(
+            r#"{"id":"\u0041\uD83D\uDE00\b\f\u0000\/","method":"tools\u002flist"}"#,
+        )
+        .unwrap();
+        assert!(response.contains(r#""id":"A😀\b\f\u0000/""#));
+        assert!(response.contains(r#""name":"forge_trunk""#));
+        assert_eq!(parse_json_str_body("\""), Some(String::new()));
+        for malformed in [
+            r#"\u00zz""#,
+            r#"\uD800""#,
+            r#"\uD800\u0041""#,
+            r#"\uDC00""#,
+            r#"\x""#,
+            "unterminated",
+            "\t\"",
+        ] {
+            assert!(parse_json_str_body(malformed).is_none());
+        }
+
+        let packet =
+            dispatch_tool("forge_packet", r#"{"log_excerpt":"\u0067hr_mockValue"}"#).unwrap();
+        assert!(packet.contains(r#""text":"[REDACTED]""#));
     }
 
     #[test]
