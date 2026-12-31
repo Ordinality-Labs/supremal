@@ -50,12 +50,18 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "sup-push-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
+        let root = loop {
+            let candidate = std::env::temp_dir().join(format!(
+                "sup-push-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot create {}: {error}", candidate.display()),
+            }
+        };
         let git_dir = root.join("repo.git");
         let src_dir = root.join("source.git");
         let repo = PushRepository::open(root.join("store.db"), "repo", &git_dir).unwrap();
