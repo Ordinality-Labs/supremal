@@ -45,12 +45,17 @@ schtasks /Create /TN "SupremalService" /SC ONLOGON /TR "sup.exe serve" /RL LIMIT
 
 Create `~/.config/systemd/user/supremal.service`:
 
+This example discards the startup address and token instead of writing them
+to the journal. Run `sup serve` interactively if a client needs those values.
+
 ```ini
 [Unit]
 Description=Supremal local service
 
 [Service]
 ExecStart=%h/.local/bin/sup serve
+StandardOutput=null
+StandardError=journal
 Restart=on-failure
 
 [Install]
