@@ -16,6 +16,7 @@ pub mod culprit;
 pub mod derived;
 pub mod diff;
 pub mod failure_class;
+pub mod git_http;
 pub mod hosted_repo;
 pub mod incident;
 pub mod landing_order;
