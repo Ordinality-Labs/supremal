@@ -98,7 +98,11 @@ fn clean(value: &mut Value, credential: Option<&str>, in_headers: bool) {
                 if sensitive_header(key) || (header_entry && key == "value") {
                     *value = Value::String(REDACTED.to_owned());
                 } else {
-                    clean(value, credential, key.eq_ignore_ascii_case("headers"));
+                    clean(
+                        value,
+                        credential,
+                        key.to_ascii_lowercase().contains("header"),
+                    );
                 }
             }
         }
@@ -249,6 +253,24 @@ mod tests {
         clean_fixture_value(&mut value);
         assert_eq!(value["topics"], json!(["cookie", "rust"]));
         assert_eq!(value["headers"], json!([["cookie", REDACTED]]));
+    }
+
+    #[test]
+    fn redacts_opaque_credentials_in_named_header_contexts() {
+        for key in ["header_pairs", "Request_Headers", "response_headers"] {
+            let mut value = json!({
+                (key): [["x-api-key", "opaque-secret"], ["cookie", "session=xyz"], ["accept", "application/json"]],
+            });
+            clean_fixture_value(&mut value);
+            assert_eq!(
+                value[key],
+                json!([
+                    ["x-api-key", REDACTED],
+                    ["cookie", REDACTED],
+                    ["accept", "application/json"]
+                ])
+            );
+        }
     }
 
     #[test]
