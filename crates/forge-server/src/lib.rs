@@ -1,10 +1,11 @@
-//! Local loopback HTTP `/api/v1` service, in-process worker supervisor, and
-//! read-only stdio MCP server.
+//! Local loopback HTTP `/api/v1` service, in-process worker supervisor,
+//! read-only stdio MCP server, and background service state.
 
 pub mod discovery;
 pub mod events;
 pub mod http;
 pub mod mcp;
+pub mod service;
 pub mod supervisor;
 
 use std::fmt;
@@ -27,6 +28,11 @@ pub use http::{ClientError, HttpStopRequest, HttpStopResponse, send_emergency_st
 pub use mcp::{
     BoundedText, MAX_TEXT_BYTES, MCP_PROTOCOL_VERSION, READ_ONLY_TOOLS, SCHEMA, bound_text,
     dispatch_tool, handle_jsonrpc_line, serve_stdio, untrusted_json,
+};
+pub use service::{
+    CatchUpPlan, HOST_SYNC_BUDGET_MS, IDLE_MEMORY_BUDGET_BYTES, MAX_CONSECUTIVE_SLOW_RUNS,
+    Notification, NotificationGate, NotifyKind, RegressionVerdict, ServiceCheckpoint,
+    check_perf_regression,
 };
 pub use supervisor::{CancellationToken, SupervisorStopReport, WorkerGuard, WorkerSupervisor};
 
