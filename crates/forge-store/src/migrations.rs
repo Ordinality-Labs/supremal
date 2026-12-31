@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -183,6 +183,52 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        6 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE delegations (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    agent TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    issued_by TEXT NOT NULL,
+                    issued_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    max_attempts INTEGER NOT NULL,
+                    attempts_used INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE claims (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    owner TEXT NOT NULL,
+                    owner_role TEXT NOT NULL,
+                    delegation_id TEXT REFERENCES delegations(id),
+                    expires_at_ms INTEGER NOT NULL,
+                    heartbeat_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX idx_claims_work ON claims (scope, repository, target, expires_at_ms);
+                CREATE TABLE incident_attempts (
+                    repository TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    attempts INTEGER NOT NULL,
+                    PRIMARY KEY (repository, target)
+                );
+                CREATE TABLE claim_takeovers (
+                    seq INTEGER PRIMARY KEY,
+                    claim_id INTEGER NOT NULL REFERENCES claims(id),
+                    previous_owner TEXT NOT NULL,
+                    previous_role TEXT NOT NULL,
+                    human TEXT NOT NULL,
+                    at_ms INTEGER NOT NULL
+                );
+                INSERT INTO schema_migrations (version) VALUES (6);
+                PRAGMA user_version = 6;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -226,6 +272,34 @@ fn create_action_ledger(conn: &Connection) -> Result<(), rusqlite::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_six_preserves_action_grants_and_queue_pauses() {
+        let db = crate::tests::temp_db("migration-six");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=5 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO action_grants VALUES ('grant', 'bot', 'org/repo', 'A1', '[]', 9, 1, 1, 'human', 0);
+             INSERT INTO queue_pauses VALUES ('org/repo', 123, 'incident', NULL);",
+        ).unwrap();
+        drop(conn);
+
+        let claims = crate::SqliteStore::open_claims(&db).unwrap();
+        assert!(claims.list_claims(0).unwrap().is_empty());
+        let store = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.list_grants().unwrap().len(), 1);
+        assert_eq!(
+            store.queue_pause("org/repo").unwrap().unwrap().deadline_ms,
+            123
+        );
+        let backup = Connection::open(backup_path_for(&db, 5)).unwrap();
+        assert_eq!(read_user_version(&backup).unwrap(), 5);
+        drop((claims, store, backup));
+        crate::tests::cleanup(&db);
+    }
 
     #[test]
     fn migrating_the_preview_queue_schema_preserves_an_active_pause() {

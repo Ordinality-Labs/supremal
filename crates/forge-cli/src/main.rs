@@ -1,6 +1,7 @@
 use std::env;
 use std::process::ExitCode;
 
+mod claim;
 mod packet;
 mod refresh;
 mod rehearsal;
@@ -61,6 +62,12 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_FAILED);
     }
     let rest = &args[1..];
+    if matches!(
+        command,
+        "claim" | "claims" | "delegate" | "heartbeat" | "release" | "takeover" | "mcp"
+    ) {
+        return claim::run(command, rest);
+    }
     if command == "packet" {
         return packet::run(rest);
     }

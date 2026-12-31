@@ -76,12 +76,14 @@ version = "0.1.0"
 dependencies = [
  "forge-core",
  "forge-store",
+ "serde_json",
 ]
 
 [[package]]
 name = "forge-store"
 version = "0.1.0"
 dependencies = [
+ "forge-core",
  "rusqlite",
  "serde_json",
 ]
