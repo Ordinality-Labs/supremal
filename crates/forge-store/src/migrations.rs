@@ -10,7 +10,8 @@ use crate::records::{RecordKind, sha256_hex};
 /// Current schema version understood by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
 
-pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 17;
+pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 18;
+const BUDGET_SCHEMA_VERSION: u32 = 17;
 pub(crate) const DISPATCH_RUNS_SCHEMA_VERSION: u32 = 16;
 pub(crate) const RESULT_APPLICABILITY_SCHEMA_VERSION: u32 = 15;
 pub(crate) const CI_EVIDENCE_SCHEMA_VERSION: u32 = 14;
@@ -488,7 +489,57 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                     PRIMARY KEY (owner_canonical, canonical_name)
                 );
                 CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
-                INSERT OR IGNORE INTO schema_migrations (version) VALUES (17);
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (18);
+                PRAGMA user_version = 18;",
+            )?;
+            tx.commit()
+        }
+        BUDGET_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE spending_budgets (
+                    id INTEGER PRIMARY KEY,
+                    period INTEGER NOT NULL,
+                    repository TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    money INTEGER CHECK (money >= 0),
+                    minutes INTEGER CHECK (minutes >= 0),
+                    CHECK (money IS NOT NULL OR minutes IS NOT NULL),
+                    UNIQUE (period, repository, provider, agent)
+                );
+                CREATE TABLE spending_credits (
+                    provider TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    balance INTEGER NOT NULL CHECK (balance >= 0),
+                    expires_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (provider, account)
+                );
+                CREATE TABLE spending_jobs (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    day INTEGER NOT NULL,
+                    repository TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('pending_approval', 'reserved', 'denied', 'canceled', 'settled')),
+                    estimate_money INTEGER,
+                    estimate_minutes INTEGER,
+                    estimate_net INTEGER,
+                    credit_expiry INTEGER,
+                    credit_billed INTEGER NOT NULL DEFAULT 0 CHECK (credit_billed IN (0, 1)),
+                    reason TEXT,
+                    reserved_money INTEGER,
+                    reserved_minutes INTEGER,
+                    actual_money INTEGER,
+                    actual_minutes INTEGER,
+                    actual_net INTEGER
+                );
+                CREATE INDEX spending_jobs_day ON spending_jobs (day)
+                    WHERE state IN ('reserved', 'settled');
+                CREATE INDEX spending_jobs_holds ON spending_jobs (provider, account)
+                    WHERE state = 'reserved';
+                INSERT INTO schema_migrations (version) VALUES (17);
                 PRAGMA user_version = 17;",
             )?;
             tx.commit()

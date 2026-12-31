@@ -3,6 +3,7 @@
 //! Role APIs speak in Supremal's own types without leaking backend details.
 
 mod automation;
+pub mod budget;
 pub mod ci_evidence;
 pub mod claim;
 mod credentials;
@@ -24,6 +25,7 @@ mod storage_config;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
@@ -95,6 +97,38 @@ pub struct ApiEvent {
 }
 
 impl SqliteStore {
+    fn open_transactional(path: &Path) -> Result<Connection, StoreError> {
+        let timeout = Duration::from_secs(5);
+        let started = Instant::now();
+        loop {
+            if path.exists() {
+                let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                conn.busy_timeout(timeout)?;
+                let found = migrations::read_user_version(&conn)?;
+                if found == CURRENT_SCHEMA_VERSION {
+                    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
+                    return Ok(conn);
+                }
+                if found > CURRENT_SCHEMA_VERSION {
+                    return Err(StoreError::SchemaTooNew {
+                        found,
+                        supported: CURRENT_SCHEMA_VERSION,
+                    });
+                }
+            }
+            match Self::open(path) {
+                Ok(store) => {
+                    store.conn.busy_timeout(timeout)?;
+                    return Ok(store.conn);
+                }
+                Err(StoreError::WriterLocked { .. }) if started.elapsed() < timeout => {
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Open the store for reading and writing, acquiring the single-writer lock.
     ///
     /// Refuses databases whose schema version is newer than
