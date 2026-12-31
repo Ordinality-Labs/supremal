@@ -365,7 +365,7 @@ impl Repository {
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("supremal-rehearse-{}-{id}", std::process::id()));
-        fs::create_dir(&path)?;
+        create_private_dir(&path)?;
         let scratch = ScratchGuard { path };
         let format = if oid_len == 64 {
             "--object-format=sha256"
@@ -527,6 +527,31 @@ impl Repository {
         }
         Ok(oid)
     }
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn scratch_directory_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("supremal-dir-test-{}-{id}", std::process::id()));
+    create_private_dir(&path).unwrap();
+    let scratch = ScratchGuard { path };
+    assert_eq!(
+        fs::metadata(&scratch.path).unwrap().permissions().mode() & 0o077,
+        0
+    );
 }
 
 fn field(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> std::io::Result<bool> {
