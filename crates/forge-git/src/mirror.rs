@@ -279,7 +279,7 @@ pub fn sync_incoming(
     ensure_bare(path)?;
     reject_same_repository(path, &remote)?;
     let _lock = lock_mirror(path)?;
-    let mut advertised = remote_refs(path, &remote, &["refs/"])?;
+    let (mut advertised, head) = remote_refs(path, &remote, &["refs/"], true)?;
     advertised.retain(|name, _| !internal(name));
     let mut before = local_refs(path, &["refs/"])?;
     before.retain(|name, _| !internal(name));
@@ -312,8 +312,13 @@ pub fn sync_incoming(
         .map(|(name, oid)| (format!("refs/{}", &name[FETCH.len()..]), oid.clone()))
         .collect();
     let changes = differing_refs(&before, &after).len();
-    complete_incoming(path, before, after, staged, retention_secs, now_ms)
-        .map_err(|err| err.behind(changes))
+    let summary = complete_incoming(path, before, after, staged, retention_secs, now_ms)
+        .map_err(|err| err.behind(changes))?;
+    if let Some(head) = head.filter(|head| summary.remote_refs.contains_key(head)) {
+        checked(Some(path), &["symbolic-ref", "HEAD", &head], false)
+            .map_err(|err| err.behind(0))?;
+    }
+    Ok(summary)
 }
 
 fn complete_incoming(
@@ -404,7 +409,7 @@ pub fn sync_outgoing(
     ensure_bare(path)?;
     reject_same_repository(path, &remote)?;
     let _lock = lock_mirror(path)?;
-    let actual = remote_refs(path, &remote, &["refs/heads/", "refs/tags/"])?;
+    let (actual, _) = remote_refs(path, &remote, &["refs/heads/", "refs/tags/"], false)?;
     let desired = local_refs(path, &["refs/heads/", "refs/tags/"])?;
     let conflicts: Vec<_> = outgoing_conflicts(expected, &actual)
         .into_iter()
@@ -522,20 +527,41 @@ fn lock_mirror(path: &Path) -> Result<fs::File, MirrorError> {
     Ok(file)
 }
 
-fn remote_refs(path: &Path, remote: &str, prefixes: &[&str]) -> Result<Refs, MirrorError> {
+fn remote_refs(
+    path: &Path,
+    remote: &str,
+    prefixes: &[&str],
+    include_head: bool,
+) -> Result<(Refs, Option<String>), MirrorError> {
     let patterns: Vec<_> = prefixes.iter().map(|prefix| format!("{prefix}*")).collect();
-    let mut args = vec!["ls-remote", "--refs", "--", remote];
+    let mut args = vec![
+        "ls-remote",
+        if include_head { "--symref" } else { "--refs" },
+        "--",
+        remote,
+    ];
     args.extend(patterns.iter().map(String::as_str));
+    if include_head {
+        args.push("HEAD");
+    }
     let output = checked(Some(path), &args, true)
         .map_err(|error| MirrorError::new(format!("lost access to mirror remote: {error}")))?;
     let mut refs = Refs::new();
+    let mut head = None;
     for line in stdout(&output)?.lines() {
         let (oid, name) = line
             .split_once('\t')
             .ok_or_else(|| MirrorError::new("invalid remote ref listing"))?;
-        add_ref(&mut refs, name, oid, prefixes)?;
+        if include_head && name == "HEAD" {
+            head = oid
+                .strip_prefix("ref: refs/heads/")
+                .map(|branch| format!("refs/heads/{branch}"))
+                .or(head);
+        } else if !name.ends_with("^{}") {
+            add_ref(&mut refs, name, oid, prefixes)?;
+        }
     }
-    Ok(refs)
+    Ok((refs, head))
 }
 
 fn local_refs(path: &Path, prefixes: &[&str]) -> Result<Refs, MirrorError> {

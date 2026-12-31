@@ -297,6 +297,35 @@ fn incoming_protection_rejects_localhost_alias_of_source() {
 }
 
 #[test]
+fn incoming_clone_checks_out_the_source_default_branch() {
+    let sandbox = Sandbox::new();
+    let (work, source, mirror) = sandbox.repos();
+    git(&work, &["commit", "--allow-empty", "-m", "default"]);
+    git(
+        &work,
+        &[
+            "push",
+            source.to_str().unwrap(),
+            "HEAD:refs/heads/project-default",
+        ],
+    );
+    git(
+        &source,
+        &["symbolic-ref", "HEAD", "refs/heads/project-default"],
+    );
+    sync_incoming(&mirror, source.to_str().unwrap(), DEFAULT_RETENTION_SECS, 1).unwrap();
+    let clone = sandbox.0.join("clone");
+    git(
+        &sandbox.0,
+        &["clone", mirror.to_str().unwrap(), clone.to_str().unwrap()],
+    );
+    assert_eq!(
+        git(&clone, &["symbolic-ref", "HEAD"]),
+        "refs/heads/project-default"
+    );
+}
+
+#[test]
 fn incoming_syncs_branch_names_that_replace_a_ref_directory() {
     let sandbox = Sandbox::new();
     let (work, source, mirror) = sandbox.repos();
