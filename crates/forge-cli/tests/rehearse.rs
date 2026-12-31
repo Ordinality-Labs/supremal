@@ -1,0 +1,246 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::Value;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct Repo(PathBuf);
+
+impl Repo {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "sup-cli-rehearse-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        let repo = Self(path);
+        repo.git(&["init", "-b", "main"]);
+        repo.git(&["config", "user.name", "Test"]);
+        repo.git(&["config", "user.email", "test@example.invalid"]);
+        repo.git(&["commit", "--allow-empty", "-m", "Base"]);
+        repo
+    }
+
+    fn git(&self, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn branch(&self, name: &str, content: &str) {
+        self.git(&["checkout", "-b", name, "main"]);
+        fs::write(self.0.join("path.txt"), content).unwrap();
+        self.git(&["add", "path.txt"]);
+        self.git(&["commit", "-m", name]);
+    }
+
+    fn run(&self, command: &str, args: &[&str], exit_code: i32) -> Output {
+        run(&self.0, command, args, exit_code)
+    }
+}
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run(repo: &Path, command: &str, args: &[&str], exit_code: i32) -> Output {
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .arg(command)
+        .arg("--repo")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(exit_code),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn json(out: &Output, command: &str, ok: bool) -> Value {
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["schema"], "ordinality.forge.v1");
+    assert_eq!(value["command"], command);
+    assert_eq!(value["ok"], ok);
+    value["data"].clone()
+}
+
+#[test]
+fn refresh_resolves_head_from_current_checkout_when_reopening_mirror() {
+    let repo = Repo::new();
+    repo.branch("conflicting", "branch\n");
+    repo.git(&["switch", "main"]);
+    fs::write(repo.0.join("path.txt"), "trunk\n").unwrap();
+    repo.git(&["add", "path.txt"]);
+    repo.git(&["commit", "-m", "trunk"]);
+
+    let data_dir = repo.0.join("refresh data");
+    let refresh = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .arg("refresh")
+            .arg(&repo.0)
+            .arg(&data_dir)
+            .args(["main", "HEAD", "near", "no-incident"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        json(&out, "refresh", true)
+    };
+    assert_eq!(refresh()["reason"], "clean_text_merge");
+    repo.git(&["switch", "conflicting"]);
+    let packet = refresh();
+    assert_eq!(packet["status"], "agent_packet");
+    assert_eq!(
+        packet["untrusted_conflict_paths"],
+        serde_json::json!(["path.txt"])
+    );
+}
+
+#[test]
+fn rehearsal_discovers_heads_caches_pairs_and_surfaces_queue_guidance() {
+    let repo = Repo::new();
+    repo.branch("first", "first\n");
+    repo.branch("second", "second\n");
+    let db = repo.0.join("rehearsal SQLite.db");
+    let db = db.to_str().unwrap();
+    let args = ["--json", "--db", db, "--landing-order"];
+    let data = json(&repo.run("rehearse", &args, 0), "rehearse", true);
+    assert_eq!(data["status"], "conflicts");
+    assert_eq!(data["coverage"]["heads_checked"], 2);
+    assert_eq!(data["coverage"]["pairs_checked"], 1);
+    assert_eq!(data["pairs"][0]["conflict_paths"][0], "path.txt");
+    assert_eq!(data["landing_order"]["direct_conflicts"], 1);
+    assert_eq!(data["landing_order"]["landing_order_conflicts"], 1);
+    assert_eq!(
+        data,
+        json(&repo.run("rehearse", &args, 0), "rehearse", true)
+    );
+    let text = String::from_utf8(repo.run("rehearse", &["--landing-order"], 0).stdout).unwrap();
+    assert!(text.contains("Rehearsal: conflicts"));
+    assert!(text.contains("path.txt"));
+    assert!(text.contains("1 direct, 1 sequential"));
+
+    let queue = ["--head", "second", "--head", "first", "--db", db];
+    let text = String::from_utf8(repo.run("next", &queue, 0).stdout).unwrap();
+    assert!(text.contains("first: Will conflict with a change ahead of it."));
+    let mut args = queue.to_vec();
+    args.push("--json");
+    let data = json(&repo.run("next", &args, 0), "next", true);
+    assert_eq!(data["items"][0]["reason_code"], "queued_or_running");
+    assert_eq!(data["items"][1]["reason_code"], "queued_sibling_conflict");
+    assert_eq!(data["items"][1]["do_not_push"], true);
+    args.extend(["--limit", "1"]);
+    let data = json(&repo.run("next", &args, 2), "next", false);
+    assert_eq!(data["shown"], 1);
+}
+
+#[test]
+fn discovery_skips_unrelated_local_branches() {
+    let repo = Repo::new();
+    repo.branch("open", "open\n");
+    repo.git(&["checkout", "--orphan", "orphan", "main"]);
+    repo.git(&["commit", "--allow-empty", "-m", "Unrelated"]);
+    let data = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
+    assert_eq!(data["coverage"]["heads_total"], 1);
+    assert_eq!(data["trunk"][0]["right"], "open");
+    let data = json(
+        &repo.run("rehearse", &["--head", "orphan", "--json"], 1),
+        "rehearse",
+        false,
+    );
+    assert!(
+        data["error"]
+            .as_str()
+            .unwrap()
+            .contains("unrelated histories")
+    );
+}
+
+#[test]
+fn discovery_does_not_count_already_merged_branches_against_head_limit() {
+    let repo = Repo::new();
+    repo.git(&["branch", "already-merged"]);
+    repo.git(&["commit", "--allow-empty", "-m", "Move trunk"]);
+    repo.branch("open", "open\n");
+    let data = json(
+        &repo.run("rehearse", &["--max-heads", "1", "--json"], 0),
+        "rehearse",
+        true,
+    );
+    assert_eq!(data["coverage"]["heads_total"], 1);
+    assert_eq!(data["trunk"][0]["right"], "open");
+}
+
+#[test]
+fn next_json_errors_keep_the_queue_envelope() {
+    let repo = Repo::new();
+    for (args, code) in [
+        (&["--head", "missing-ref", "--json"][..], 74),
+        (&["--head", "--json"][..], 64),
+    ] {
+        let data = json(&repo.run("next", args, code), "next", false);
+        assert_eq!(data["items"], serde_json::json!([]));
+        assert_eq!(data["total"], 0);
+        assert_eq!(data["shown"], 0);
+        assert_eq!(data["partial"], true);
+        assert!(data["error"].is_string());
+    }
+}
+
+#[test]
+fn rehearsal_distinguishes_clean_incomplete_and_errors() {
+    let repo = Repo::new();
+    let empty = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
+    assert_eq!(empty["status"], "clean_text_merge");
+    assert_eq!(empty["coverage"]["heads_total"], 0);
+    repo.branch("one", "first\n");
+    let text = String::from_utf8(repo.run("rehearse", &[], 0).stdout).unwrap();
+    assert!(text.contains("clean text merge"));
+    assert!(!text.contains("compatible"));
+    for (flag, coverage) in [
+        ("--max-heads", "hit_head_limit"),
+        ("--timeout-secs", "hit_time_limit"),
+    ] {
+        let data = json(
+            &repo.run("rehearse", &[flag, "0", "--json"], 2),
+            "rehearse",
+            false,
+        );
+        assert_eq!(data["status"], "incomplete");
+        assert_eq!(data["coverage"]["heads_checked"], 0);
+        assert_eq!(data["coverage"][coverage], true);
+        assert_eq!(data["coverage"]["complete"], false);
+    }
+    let bad_db = repo.0.join("not-a-db");
+    fs::create_dir(&bad_db).unwrap();
+    for (args, exit) in [
+        (&["--max-heads", "many", "--json"][..], 64),
+        (&["--head", "not-a-revision", "--json"][..], 74),
+        (&["--db", bad_db.to_str().unwrap(), "--json"][..], 1),
+    ] {
+        let data = json(&repo.run("rehearse", args, exit), "rehearse", false);
+        assert!(data["error"].is_string());
+    }
+    run(&repo.0.join("absent"), "rehearse", &[], 74);
+}

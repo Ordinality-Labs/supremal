@@ -4,6 +4,11 @@
 //! and submodule recursion, and strip credentials except when fetching.
 
 pub mod derived;
+mod open_rehearsal;
+pub use open_rehearsal::{
+    CacheKey, Comparison, Coverage, LandingComparison, MergeKind, Rehearsal, RehearsalCache,
+    RehearsalError, RehearsalLimits, local_heads, rehearse, resolve_commits, share_history,
+};
 
 use std::fmt;
 use std::fs;
@@ -11,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub mod refresh;
 pub mod rehearsal;
+pub mod sandbox;
 pub use rehearsal::{QueuedHead, TrunkCheckCommand};
 
 pub(crate) static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -279,7 +286,7 @@ impl ManagedMirror {
     }
 
     /// Run a trial merge in a temporary scratch object directory using
-    /// `git merge-tree --write-tree --name-only --no-messages` (never `--quiet`).
+    /// `git merge-tree --write-tree --name-only --no-messages -z` (never `--quiet`).
     ///
     /// Handles filenames that differ only by case even on Windows because it
     /// operates on Git trees instead of checking files out onto disk.
@@ -288,7 +295,7 @@ impl ManagedMirror {
     }
 
     /// Run a trial merge in a temporary scratch object directory using
-    /// `git merge-tree --write-tree --name-only --no-messages` and invoke
+    /// `git merge-tree --write-tree --name-only --no-messages -z` and invoke
     /// `inspect` while the scratch object directory is still alive on disk.
     ///
     /// The scratch object directory is always removed when this method returns.
@@ -313,7 +320,7 @@ impl ManagedMirror {
         fs::create_dir_all(&scratch)?;
         let _guard = ScratchGuard {
             path: scratch.clone(),
-            _lease: lease,
+            _lease: Some(lease),
         };
 
         let objects_dir = self.mirror_dir.join("objects");
@@ -324,6 +331,7 @@ impl ManagedMirror {
                 "--write-tree",
                 "--name-only",
                 "--no-messages",
+                "-z",
                 base,
                 head,
             ],
@@ -331,27 +339,19 @@ impl ManagedMirror {
             false,
         )?;
 
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let code = out.status.code().unwrap_or(-1);
-        let result = match code {
-            0 => TrialMergeResult {
-                clean: true,
-                tree_oid: stdout.lines().next().map(str::trim).map(ToOwned::to_owned),
-                conflict_paths: Vec::new(),
-            },
-            1 => {
-                let mut lines = stdout.lines();
-                let tree_oid = lines.next().map(str::trim).map(ToOwned::to_owned);
-                let mut conflict_paths = Vec::new();
-                for line in lines {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        break;
-                    }
-                    conflict_paths.push(trimmed.to_owned());
-                }
+        let result = match out.status.code() {
+            Some(code @ (0 | 1)) => {
+                let mut fields = out.stdout.split(|byte| *byte == 0);
+                let tree_oid = fields
+                    .next()
+                    .filter(|tree| !tree.is_empty())
+                    .map(|tree| String::from_utf8_lossy(tree).into_owned());
+                let conflict_paths = fields
+                    .take_while(|path| !path.is_empty())
+                    .map(|path| String::from_utf8_lossy(path).into_owned())
+                    .collect();
                 TrialMergeResult {
-                    clean: false,
+                    clean: code == 0,
                     tree_oid,
                     conflict_paths,
                 }
@@ -426,7 +426,7 @@ impl Drop for WorktreeGuard {
 
 pub(crate) struct ScratchGuard {
     pub(crate) path: PathBuf,
-    pub(crate) _lease: fs::File,
+    pub(crate) _lease: Option<fs::File>,
 }
 
 impl Drop for ScratchGuard {
