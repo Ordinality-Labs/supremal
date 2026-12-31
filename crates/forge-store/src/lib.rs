@@ -4,8 +4,11 @@
 //! All APIs speak in Supremal's own record types so additional backends can be
 //! added in F5 without leaking SQLite details.
 
+mod automation;
+pub mod claim;
 pub mod error;
 pub mod migrations;
+mod queue_pauses;
 pub mod records;
 mod rehearsal;
 
@@ -14,12 +17,14 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
+pub use automation::{AutomationFence, StopStoreSummary};
 pub use error::StoreError;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
+pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
 pub use records::{
-    ActionRecord, ClaimRecord, DerivedRecord, EmergencyStopOutcome, EmergencyStopState,
-    GrantRecord, NewAction, NewClaim, NewGrant, Observation, ObservationInput, RecordKind,
-    ViewMeta, sha256_hex,
+    ActionLogEntry, ActionRecord, AuthorityGrantRecord, ClaimRecord, DerivedRecord,
+    EmergencyStopOutcome, EmergencyStopState, GrantRecord, NewAction, NewActionLogEntry, NewClaim,
+    NewGrant, Observation, ObservationInput, RecordKind, ViewMeta, sha256_hex,
 };
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 
@@ -98,11 +103,13 @@ impl SqliteStore {
         )?;
         migrations::migrate(&mut conn, &path)?;
 
-        Ok(Self {
+        let mut store = Self {
             conn,
             path,
             _writer_lock: Some(writer_lock),
-        })
+        };
+        store.finish_pending_stop()?;
+        Ok(store)
     }
 
     /// Open the store read-only without acquiring the writer lock.
@@ -327,61 +334,170 @@ impl SqliteStore {
 
     /// Record an action in the separate `actions` ledger.
     pub fn record_action(&mut self, action: &NewAction) -> Result<(), StoreError> {
-        if action.id.is_empty() || action.idempotency_key.is_empty() {
-            return Err(StoreError::InvalidInput(
-                "action id and idempotency_key must not be empty".to_owned(),
-            ));
-        }
-        self.conn.execute(
-            "INSERT INTO actions
-                (id, idempotency_key, action_class, state, actor, account, grant_id, payload, outcome, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                action.id,
-                action.idempotency_key,
-                action.action_class,
-                action.state,
-                action.actor,
-                action.account,
-                action.grant_id,
-                action.payload,
-                action.outcome,
-                action.created_at_ms,
-                action.updated_at_ms,
-            ],
-        )?;
+        insert_action(&self.conn, action)
+    }
+
+    pub fn record_action_with_log(
+        &mut self,
+        action: &NewAction,
+        entry: &NewActionLogEntry,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        insert_action(&tx, action)?;
+        insert_action_log(&tx, entry)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_action(&self, id: &str) -> Result<Option<ActionRecord>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(&format!("{ACTION_SELECT} WHERE id = ?1"), [id], action_row)
+            .optional()?)
+    }
+
+    pub fn get_action_by_idempotency_key(
+        &self,
+        key: &str,
+    ) -> Result<Option<ActionRecord>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("{ACTION_SELECT} WHERE idempotency_key = ?1"),
+                [key],
+                action_row,
+            )
+            .optional()?)
+    }
+
+    /// Update action state and append its audit event in the same transaction.
+    pub fn update_action_state(
+        &mut self,
+        previous_state: &str,
+        outcome: Option<&str>,
+        entry: &NewActionLogEntry,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        update_action_with_log(&tx, previous_state, outcome, entry)?;
+        tx.commit()?;
         Ok(())
     }
 
     /// List all actions ordered by creation time and ID.
     pub fn list_actions(&self) -> Result<Vec<ActionRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, idempotency_key, action_class, state, actor, account,
-                    grant_id, payload, outcome, created_at_ms, updated_at_ms
-               FROM actions
-              ORDER BY created_at_ms ASC, id ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ActionRecord {
-                id: row.get(0)?,
-                idempotency_key: row.get(1)?,
-                action_class: row.get(2)?,
-                state: row.get(3)?,
-                actor: row.get(4)?,
-                account: row.get(5)?,
-                grant_id: row.get(6)?,
-                payload: row.get(7)?,
-                outcome: row.get(8)?,
-                created_at_ms: row.get(9)?,
-                updated_at_ms: row.get(10)?,
-            })
-        })?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{ACTION_SELECT} ORDER BY created_at_ms, id"))?;
+        let rows = stmt.query_map([], action_row)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
 
+    pub fn save_grant(&mut self, grant: &GrantRecord) -> Result<(), StoreError> {
+        self.save_grant_for_generation(grant, self.automation_generation()?)
+    }
+
+    pub fn save_grant_for_generation(
+        &mut self,
+        grant: &GrantRecord,
+        generation: i64,
+    ) -> Result<(), StoreError> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped);
+        }
+        let changed = self.conn.execute(
+            "INSERT INTO action_grants
+                (id, actor, repository, max_class, kinds, expires_at_ms, rate_limit_count,
+                 rate_limit_window_ms, issued_by, created_at_ms)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+             FROM automation_state WHERE singleton = 1 AND NOT stopped AND generation = ?11
+             ON CONFLICT(id) DO UPDATE SET
+                actor = excluded.actor, repository = excluded.repository,
+                max_class = excluded.max_class, kinds = excluded.kinds,
+                expires_at_ms = excluded.expires_at_ms, rate_limit_count = excluded.rate_limit_count,
+                rate_limit_window_ms = excluded.rate_limit_window_ms, issued_by = excluded.issued_by",
+            params![
+                grant.id,
+                grant.actor,
+                grant.repository,
+                grant.max_class,
+                grant.kinds,
+                grant.expires_at_ms,
+                grant.rate_limit_count,
+                grant.rate_limit_window_ms,
+                grant.issued_by,
+                grant.created_at_ms,
+                generation
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::AutomationStopped);
+        }
+        Ok(())
+    }
+
+    pub fn get_grant(&self, id: &str) -> Result<Option<GrantRecord>, StoreError> {
+        if self.is_automation_stopped()? {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row(&format!("{GRANT_SELECT} WHERE id = ?1"), [id], grant_row)
+            .optional()?)
+    }
+
+    pub fn list_grants(&self) -> Result<Vec<GrantRecord>, StoreError> {
+        if self.is_automation_stopped()? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(&format!("{GRANT_SELECT} ORDER BY id"))?;
+        Ok(stmt.query_map([], grant_row)?.collect::<Result<_, _>>()?)
+    }
+
+    pub fn count_grant_actions_since(&self, id: &str, since_ms: i64) -> Result<u64, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM action_log
+              WHERE grant_id = ?1 AND state = 'sending' AND created_at_ms > ?2",
+            params![id, since_ms],
+            |row| row.get(0),
+        )?;
+        Ok(count.cast_unsigned())
+    }
+
+    pub fn append_action_log(&mut self, entry: &NewActionLogEntry) -> Result<(), StoreError> {
+        insert_action_log(&self.conn, entry)
+    }
+
+    pub fn list_action_log(&self, action_id: &str) -> Result<Vec<ActionLogEntry>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, action_id, idempotency_key, event_kind, state, initiator, agent,
+                    executor, account, grant_id, detail, created_at_ms
+               FROM action_log WHERE action_id = ?1 ORDER BY seq",
+        )?;
+        Ok(stmt
+            .query_map([action_id], |row| {
+                Ok(ActionLogEntry {
+                    seq: row.get(0)?,
+                    entry: NewActionLogEntry {
+                        action_id: row.get(1)?,
+                        idempotency_key: row.get(2)?,
+                        event_kind: row.get(3)?,
+                        state: row.get(4)?,
+                        initiator: row.get(5)?,
+                        agent: row.get(6)?,
+                        executor: row.get(7)?,
+                        account: row.get(8)?,
+                        grant_id: row.get(9)?,
+                        detail: row.get(10)?,
+                        created_at_ms: row.get(11)?,
+                    },
+                })
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+
     /// Create an authoritative grant record.
-    pub fn create_grant(&mut self, grant: &NewGrant) -> Result<GrantRecord, StoreError> {
+    pub fn create_grant(&mut self, grant: &NewGrant) -> Result<AuthorityGrantRecord, StoreError> {
         if grant.id.is_empty()
             || grant.actor.is_empty()
             || grant.repository.is_empty()
@@ -427,7 +543,7 @@ impl SqliteStore {
         .map_err(|err| map_constraint_err(err, "grant already exists"))?;
         tx.commit()?;
 
-        Ok(GrantRecord {
+        Ok(AuthorityGrantRecord {
             id: grant.id.clone(),
             actor: grant.actor.clone(),
             repository: grant.repository.clone(),
@@ -441,8 +557,11 @@ impl SqliteStore {
         })
     }
 
-    /// Fetch a single grant by its Supremal ID.
-    pub fn get_grant(&self, grant_id: &str) -> Result<Option<GrantRecord>, StoreError> {
+    /// Fetch a single authoritative grant by its Supremal ID.
+    pub fn get_authority_grant(
+        &self,
+        grant_id: &str,
+    ) -> Result<Option<AuthorityGrantRecord>, StoreError> {
         self.conn
             .query_row(
                 "SELECT id, actor, repository, action_class, allowed_action_kinds,
@@ -450,27 +569,27 @@ impl SqliteStore {
                    FROM grants
                   WHERE id = ?1",
                 [grant_id],
-                row_to_grant,
+                row_to_authority_grant,
             )
             .optional()
             .map_err(StoreError::from)
     }
 
-    /// List all grants (including revoked and expired ones) ordered by creation time and ID.
-    pub fn list_grants(&self) -> Result<Vec<GrantRecord>, StoreError> {
+    /// List all authoritative grants (including revoked and expired ones) ordered by creation time and ID.
+    pub fn list_authority_grants(&self) -> Result<Vec<AuthorityGrantRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, actor, repository, action_class, allowed_action_kinds,
                     expires_at_ms, rate_limit, created_at_ms, revoked_at_ms, revoked_reason
                FROM grants
               ORDER BY created_at_ms ASC, id ASC",
         )?;
-        let rows = stmt.query_map([], row_to_grant)?;
+        let rows = stmt.query_map([], row_to_authority_grant)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
 
-    /// List all currently active (unrevoked and unexpired at `now_ms`) grants.
-    pub fn list_active_grants(&self, now_ms: i64) -> Result<Vec<GrantRecord>, StoreError> {
+    /// List all currently active (unrevoked and unexpired at `now_ms`) authoritative grants.
+    pub fn list_active_grants(&self, now_ms: i64) -> Result<Vec<AuthorityGrantRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, actor, repository, action_class, allowed_action_kinds,
                     expires_at_ms, rate_limit, created_at_ms, revoked_at_ms, revoked_reason
@@ -478,7 +597,7 @@ impl SqliteStore {
               WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1
               ORDER BY created_at_ms ASC, id ASC",
         )?;
-        let rows = stmt.query_map([now_ms], row_to_grant)?;
+        let rows = stmt.query_map([now_ms], row_to_authority_grant)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
@@ -489,7 +608,7 @@ impl SqliteStore {
         grant_id: &str,
         revoked_at_ms: i64,
         reason: &str,
-    ) -> Result<GrantRecord, StoreError> {
+    ) -> Result<AuthorityGrantRecord, StoreError> {
         if grant_id.is_empty() || reason.is_empty() {
             return Err(StoreError::InvalidInput(
                 "grant_id and reason must not be empty".to_owned(),
@@ -499,14 +618,14 @@ impl SqliteStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<GrantRecord> = tx
+        let existing: Option<AuthorityGrantRecord> = tx
             .query_row(
                 "SELECT id, actor, repository, action_class, allowed_action_kinds,
                         expires_at_ms, rate_limit, created_at_ms, revoked_at_ms, revoked_reason
                    FROM grants
                   WHERE id = ?1",
                 [grant_id],
-                row_to_grant,
+                row_to_authority_grant,
             )
             .optional()?;
 
@@ -585,7 +704,7 @@ impl SqliteStore {
             let existing: Option<(String, String, i64, i64)> = tx
                 .query_row(
                     "SELECT id, owner, expires_at_ms, version
-                       FROM claims
+                       FROM authority_claims
                       WHERE target_kind = ?1
                         AND target_id = ?2
                         AND released_at_ms IS NULL
@@ -609,7 +728,7 @@ impl SqliteStore {
                     )));
                 }
                 let expired = tx.execute(
-                    "UPDATE claims
+                    "UPDATE authority_claims
                         SET released_at_ms = ?1,
                             version = version + 1
                       WHERE id = ?2
@@ -627,7 +746,7 @@ impl SqliteStore {
         }
 
         tx.execute(
-            "INSERT INTO claims
+            "INSERT INTO authority_claims
                 (id, owner, scope, target_kind, target_id, exclusive,
                  expires_at_ms, heartbeat_at_ms, released_at_ms, version)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 1)",
@@ -665,7 +784,7 @@ impl SqliteStore {
             .query_row(
                 "SELECT id, owner, scope, target_kind, target_id, exclusive,
                         expires_at_ms, heartbeat_at_ms, released_at_ms, version
-                   FROM claims
+                   FROM authority_claims
                   WHERE id = ?1",
                 [claim_id],
                 row_to_claim,
@@ -679,7 +798,7 @@ impl SqliteStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, owner, scope, target_kind, target_id, exclusive,
                     expires_at_ms, heartbeat_at_ms, released_at_ms, version
-               FROM claims
+               FROM authority_claims
               ORDER BY heartbeat_at_ms ASC, id ASC",
         )?;
         let rows = stmt.query_map([], row_to_claim)?;
@@ -692,7 +811,7 @@ impl SqliteStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, owner, scope, target_kind, target_id, exclusive,
                     expires_at_ms, heartbeat_at_ms, released_at_ms, version
-               FROM claims
+               FROM authority_claims
               WHERE released_at_ms IS NULL AND expires_at_ms > ?1
               ORDER BY heartbeat_at_ms ASC, id ASC",
         )?;
@@ -734,7 +853,7 @@ impl SqliteStore {
             .query_row(
                 "SELECT id, owner, scope, target_kind, target_id, exclusive,
                         expires_at_ms, heartbeat_at_ms, released_at_ms, version
-                   FROM claims
+                   FROM authority_claims
                   WHERE id = ?1",
                 [claim_id],
                 row_to_claim,
@@ -774,7 +893,7 @@ impl SqliteStore {
         }
 
         let updated = tx.execute(
-            "UPDATE claims
+            "UPDATE authority_claims
                 SET heartbeat_at_ms = ?1,
                     expires_at_ms = ?2,
                     version = version + 1
@@ -824,7 +943,7 @@ impl SqliteStore {
             .query_row(
                 "SELECT id, owner, scope, target_kind, target_id, exclusive,
                         expires_at_ms, heartbeat_at_ms, released_at_ms, version
-                   FROM claims
+                   FROM authority_claims
                   WHERE id = ?1",
                 [claim_id],
                 row_to_claim,
@@ -858,7 +977,7 @@ impl SqliteStore {
         }
 
         let updated = tx.execute(
-            "UPDATE claims
+            "UPDATE authority_claims
                 SET released_at_ms = ?1,
                     version = version + 1
               WHERE id = ?2
@@ -946,7 +1065,7 @@ impl SqliteStore {
         )?;
 
         let released_claims = tx.execute(
-            "UPDATE claims
+            "UPDATE authority_claims
                 SET released_at_ms = ?1,
                     version = version + 1
               WHERE released_at_ms IS NULL",
@@ -1010,6 +1129,45 @@ impl SqliteStore {
     }
 }
 
+const ACTION_SELECT: &str =
+    "SELECT id, idempotency_key, action_class, state, actor, account, grant_id, payload,
+            outcome, created_at_ms, updated_at_ms FROM actions";
+
+const GRANT_SELECT: &str =
+    "SELECT id, actor, repository, max_class, kinds, expires_at_ms, rate_limit_count,
+            rate_limit_window_ms, issued_by, created_at_ms FROM action_grants";
+
+fn action_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActionRecord> {
+    Ok(ActionRecord {
+        id: row.get(0)?,
+        idempotency_key: row.get(1)?,
+        action_class: row.get(2)?,
+        state: row.get(3)?,
+        actor: row.get(4)?,
+        account: row.get(5)?,
+        grant_id: row.get(6)?,
+        payload: row.get(7)?,
+        outcome: row.get(8)?,
+        created_at_ms: row.get(9)?,
+        updated_at_ms: row.get(10)?,
+    })
+}
+
+fn grant_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GrantRecord> {
+    Ok(GrantRecord {
+        id: row.get(0)?,
+        actor: row.get(1)?,
+        repository: row.get(2)?,
+        max_class: row.get(3)?,
+        kinds: row.get(4)?,
+        expires_at_ms: row.get(5)?,
+        rate_limit_count: row.get(6)?,
+        rate_limit_window_ms: row.get(7)?,
+        issued_by: row.get(8)?,
+        created_at_ms: row.get(9)?,
+    })
+}
+
 fn map_constraint_err(err: rusqlite::Error, context: &str) -> StoreError {
     if let rusqlite::Error::SqliteFailure(inner, msg) = &err
         && inner.code == rusqlite::ErrorCode::ConstraintViolation
@@ -1022,7 +1180,7 @@ fn map_constraint_err(err: rusqlite::Error, context: &str) -> StoreError {
     StoreError::from(err)
 }
 
-fn row_to_grant(row: &Row<'_>) -> Result<GrantRecord, rusqlite::Error> {
+fn row_to_authority_grant(row: &Row<'_>) -> Result<AuthorityGrantRecord, rusqlite::Error> {
     let raw_kinds: String = row.get(4)?;
     let allowed_action_kinds = records::decode_string_list(&raw_kinds).map_err(|msg| {
         rusqlite::Error::FromSqlConversionFailure(
@@ -1031,7 +1189,7 @@ fn row_to_grant(row: &Row<'_>) -> Result<GrantRecord, rusqlite::Error> {
             Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, msg)),
         )
     })?;
-    Ok(GrantRecord {
+    Ok(AuthorityGrantRecord {
         id: row.get(0)?,
         actor: row.get(1)?,
         repository: row.get(2)?,
@@ -1059,6 +1217,83 @@ fn row_to_claim(row: &Row<'_>) -> Result<ClaimRecord, rusqlite::Error> {
         released_at_ms: row.get(8)?,
         version: row.get(9)?,
     })
+}
+
+fn insert_action(conn: &Connection, action: &NewAction) -> Result<(), StoreError> {
+    if action.id.is_empty() || action.idempotency_key.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "action id and idempotency_key must not be empty".to_owned(),
+        ));
+    }
+    conn.execute(
+        "INSERT INTO actions
+            (id, idempotency_key, action_class, state, actor, account, grant_id, payload,
+             outcome, created_at_ms, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            action.id,
+            action.idempotency_key,
+            action.action_class,
+            action.state,
+            action.actor,
+            action.account,
+            action.grant_id,
+            action.payload,
+            action.outcome,
+            action.created_at_ms,
+            action.updated_at_ms
+        ],
+    )?;
+    Ok(())
+}
+
+fn update_action_with_log(
+    conn: &Connection,
+    previous_state: &str,
+    outcome: Option<&str>,
+    entry: &NewActionLogEntry,
+) -> Result<(), StoreError> {
+    let changed = conn.execute(
+        "UPDATE actions SET state = ?1, outcome = ?2, updated_at_ms = ?3
+          WHERE id = ?4 AND idempotency_key = ?5 AND state = ?6",
+        params![
+            entry.state,
+            outcome,
+            entry.created_at_ms,
+            entry.action_id,
+            entry.idempotency_key,
+            previous_state
+        ],
+    )?;
+    if changed != 1 {
+        return Err(StoreError::InvalidInput(
+            "action state or identity does not match".to_owned(),
+        ));
+    }
+    insert_action_log(conn, entry)
+}
+
+fn insert_action_log(conn: &Connection, entry: &NewActionLogEntry) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO action_log
+            (action_id, idempotency_key, event_kind, state, initiator, agent, executor,
+             account, grant_id, detail, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            entry.action_id,
+            entry.idempotency_key,
+            entry.event_kind,
+            entry.state,
+            entry.initiator,
+            entry.agent,
+            entry.executor,
+            entry.account,
+            entry.grant_id,
+            entry.detail,
+            entry.created_at_ms
+        ],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1213,6 +1448,44 @@ mod tests {
     }
 
     #[test]
+    fn upgrades_a_v1_store_and_backs_up_its_original_schema_and_data() {
+        let db = temp_db("upgrade");
+        let mut v1 = Connection::open(&db).unwrap();
+        migrations::apply_migration(&mut v1, 1).unwrap();
+        v1.execute(
+            "INSERT INTO actions VALUES ('id', 'key', 'A1', 'confirmed',
+                       'actor', 'account', NULL, '{}', 'original outcome', 1, 2)",
+            [],
+        )
+        .unwrap();
+        drop(v1);
+
+        let store = SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            store.get_action("id").unwrap().unwrap().outcome.as_deref(),
+            Some("original outcome")
+        );
+        assert!(store.list_action_log("id").unwrap().is_empty());
+        assert!(store.list_grants().unwrap().is_empty());
+
+        let backup =
+            Connection::open_with_flags(backup_path_for(&db, 1), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        assert_eq!(migrations::read_user_version(&backup).unwrap(), 1);
+        assert_eq!(
+            backup
+                .query_row("SELECT outcome FROM actions WHERE id = 'id'", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "original outcome"
+        );
+        assert!(backup.prepare("SELECT * FROM action_log").is_err());
+        drop((backup, store));
+        cleanup(&db);
+    }
+
+    #[test]
     fn refuses_newer_schema_version_without_modifying_file() {
         let db = temp_db("newer");
         let conn = Connection::open(&db).unwrap();
@@ -1360,6 +1633,7 @@ mod tests {
         assert!(table_exists(&store.conn, "rehearsal_cache"));
         assert!(table_exists(&store.conn, "grants"));
         assert!(table_exists(&store.conn, "claims"));
+        assert!(table_exists(&store.conn, "authority_claims"));
         assert!(table_exists(&store.conn, "emergency_stop"));
         for kind in RecordKind::ALL {
             assert!(table_exists(&store.conn, kind.table_name()));
@@ -1442,6 +1716,7 @@ mod tests {
         assert!(table_exists(&store.conn, "rehearsal_cache"));
         assert!(table_exists(&store.conn, "grants"));
         assert!(table_exists(&store.conn, "claims"));
+        assert!(table_exists(&store.conn, "authority_claims"));
         assert!(table_exists(&store.conn, "emergency_stop"));
         assert_eq!(store.observation_count().unwrap(), 1);
         assert_eq!(store.list_actions().unwrap().len(), 1);
@@ -1507,7 +1782,7 @@ mod tests {
             .trigger_emergency_stop("operator", 300, "halt before rebuild")
             .unwrap();
 
-        let grants_before = store.list_grants().unwrap();
+        let grants_before = store.list_authority_grants().unwrap();
         let claims_before = store.list_claims().unwrap();
         let stop_before = store.emergency_stop_state().unwrap();
         let actions_before = store.list_actions().unwrap();
@@ -1522,19 +1797,19 @@ mod tests {
         };
 
         store.rebuild_views(1, projector).unwrap();
-        assert_eq!(store.list_grants().unwrap(), grants_before);
+        assert_eq!(store.list_authority_grants().unwrap(), grants_before);
         assert_eq!(store.list_claims().unwrap(), claims_before);
         assert_eq!(store.emergency_stop_state().unwrap(), stop_before);
         assert_eq!(store.list_actions().unwrap(), actions_before);
 
         store.clear_views().unwrap();
-        assert_eq!(store.list_grants().unwrap(), grants_before);
+        assert_eq!(store.list_authority_grants().unwrap(), grants_before);
         assert_eq!(store.list_claims().unwrap(), claims_before);
         assert_eq!(store.emergency_stop_state().unwrap(), stop_before);
         assert_eq!(store.list_actions().unwrap(), actions_before);
 
         store.rebuild_views(2, projector).unwrap();
-        assert_eq!(store.list_grants().unwrap(), grants_before);
+        assert_eq!(store.list_authority_grants().unwrap(), grants_before);
         assert_eq!(store.list_claims().unwrap(), claims_before);
         assert_eq!(store.emergency_stop_state().unwrap(), stop_before);
         assert_eq!(store.list_actions().unwrap(), actions_before);
@@ -1554,7 +1829,10 @@ mod tests {
         let g2 = store
             .create_grant(&sample_grant("grant-2", "agent-b", 110, 500))
             .unwrap();
-        assert_eq!(store.get_grant("grant-1").unwrap(), Some(g1.clone()));
+        assert_eq!(
+            store.get_authority_grant("grant-1").unwrap(),
+            Some(g1.clone())
+        );
 
         let dup = store
             .create_grant(&sample_grant("grant-1", "agent-c", 120, 2_000))
@@ -1571,8 +1849,8 @@ mod tests {
         assert_eq!(revoked.revoked_reason.as_deref(), Some("operator revoked"));
 
         // Row is retained for auditability.
-        assert_eq!(store.get_grant("grant-1").unwrap(), Some(revoked));
-        assert_eq!(store.list_grants().unwrap().len(), 2);
+        assert_eq!(store.get_authority_grant("grant-1").unwrap(), Some(revoked));
+        assert_eq!(store.list_authority_grants().unwrap().len(), 2);
         assert_eq!(store.list_active_grants(350).unwrap(), vec![g2]);
 
         let double_revoke = store
@@ -1783,11 +2061,14 @@ mod tests {
         // Active grants and claims are now empty, while historical rows remain intact.
         assert!(store.list_active_grants(5_000).unwrap().is_empty());
         assert!(store.list_active_claims(5_000).unwrap().is_empty());
-        assert_eq!(store.list_grants().unwrap().len(), 3);
+        assert_eq!(store.list_authority_grants().unwrap().len(), 3);
         assert_eq!(store.list_claims().unwrap().len(), 3);
 
         // Already-revoked grant preserves its original revocation metadata.
-        let prior_grant = store.get_grant("g-prior-revoked").unwrap().unwrap();
+        let prior_grant = store
+            .get_authority_grant("g-prior-revoked")
+            .unwrap()
+            .unwrap();
         assert_eq!(prior_grant.revoked_at_ms, Some(200));
         assert_eq!(
             prior_grant.revoked_reason.as_deref(),
@@ -1795,7 +2076,7 @@ mod tests {
         );
 
         // Newly revoked grants carry the emergency-stop timestamp and reason.
-        let g1 = store.get_grant("g-active-1").unwrap().unwrap();
+        let g1 = store.get_authority_grant("g-active-1").unwrap().unwrap();
         assert_eq!(g1.revoked_at_ms, Some(5_000));
         assert_eq!(g1.revoked_reason.as_deref(), Some("runaway queue"));
 
