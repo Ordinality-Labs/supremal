@@ -13,6 +13,7 @@ pub mod profile;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;
+pub mod result_applicability;
 pub mod review;
 
 use std::fs::{File, OpenOptions};
@@ -1924,7 +1925,7 @@ mod tests {
 
         let store = SqliteStore::open(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 15);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 16);
 
         // Pre-migration backup must exist.
         let backup = backup_path_for(&db, 1);
