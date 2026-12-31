@@ -13,6 +13,78 @@ fn run(args: &[&str]) -> Output {
         .expect("run sup")
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn profile_fetch_upgrades_schema_nine_before_reading_the_credential() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    use forge_core::account::AccountId;
+    use forge_store::profile::Profile;
+    use forge_store::{CURRENT_SCHEMA_VERSION, SqliteStore};
+
+    let root = std::env::temp_dir().join(format!("sup-profile-upgrade-{}", std::process::id()));
+    let account = AccountId::new("github", "github.com", "123").unwrap();
+    let profile = Profile::new(&root, "work").unwrap();
+    let mut store = SqliteStore::open(profile.database()).unwrap();
+    store.activate_account(&account).unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(profile.database()).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE profile_accounts DROP COLUMN credential_key;
+         ALTER TABLE profile_accounts ADD COLUMN credential_owned INTEGER NOT NULL DEFAULT 1;
+         DELETE FROM schema_migrations WHERE version = 10;
+         PRAGMA user_version = 9;",
+    )
+    .unwrap();
+    drop(conn);
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let fixture = |name: &str, body: &str| {
+        let path = bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
+    };
+    fixture(
+        "secret-tool",
+        r#"test "$1" = lookup
+printf 'fixture-token'"#,
+    );
+    fixture(
+        "gh",
+        r#"test "$GH_TOKEN" = fixture-token
+case "$4" in
+  user) printf '{"id":123}';;
+  repos/org/private) printf '{"private":true}';;
+  *) exit 1;;
+esac"#,
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_DATA_DIR", &root)
+        .env("PATH", &bin)
+        .args([
+            "profile",
+            "work",
+            "fetch",
+            "github.com",
+            "org/private",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["data"]["payload"]["private"], true);
+    let store = SqliteStore::open_readonly(profile.database()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn profile_commands_hide_private_rows_counts_and_suggestions() {
     use forge_core::account::AccountId;

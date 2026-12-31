@@ -3,8 +3,8 @@ use std::process::ExitCode;
 
 use forge_connect::GhCliTransport;
 use forge_core::account::AccountId;
-use forge_store::SqliteStore;
 use forge_store::profile::{CachedRepository, Profile};
+use forge_store::{CURRENT_SCHEMA_VERSION, SqliteStore};
 use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
@@ -96,7 +96,15 @@ fn execute(
                         .ok_or("repository is not cached in this profile")?,
                 );
             }
-            let account = store.resolve_repository_account(&host, repository)?;
+            let account = {
+                let store = if store.schema_version()? < CURRENT_SCHEMA_VERSION {
+                    drop(store);
+                    SqliteStore::open(&database)?
+                } else {
+                    store
+                };
+                store.resolve_repository_account(&host, repository)?
+            };
             let payload = GhCliTransport::new(profile, account.clone())?
                 .read_repository(repository)?
                 .to_string();

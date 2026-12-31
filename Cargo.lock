@@ -108,6 +108,7 @@ dependencies = [
  "forge-git",
  "forge-server",
  "forge-store",
+ "rusqlite",
  "serde_json",
 ]
 
