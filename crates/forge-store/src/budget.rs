@@ -701,8 +701,10 @@ mod tests {
 
         let after_waiting = || {
             assert!(matches!(
-                competing_writer.write(),
-                Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
+                competing_writer
+                    .0
+                    .transaction_with_behavior(TransactionBehavior::Immediate),
+                Err(rusqlite::Error::SqliteFailure(error, _))
                     if error.code == rusqlite::ErrorCode::DatabaseBusy
             ));
             Ok(2 * DAY_MS)
