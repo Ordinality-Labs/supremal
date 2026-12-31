@@ -32,6 +32,8 @@ named_enum! {
     pub enum ActionKind {
         Read => "read", Compute => "compute", Rehearse => "rehearse",
         AddLabel => "add_label", Comment => "comment", PauseQueue => "pause_queue",
+        ReplyReview => "reply_review", ResolveThread => "resolve_thread",
+        ApproveReview => "approve_review", RequestChanges => "request_changes",
         ResumeQueue => "resume_queue", ChangePriority => "change_priority", RerunJob => "rerun_job",
         PushBranch => "push_branch", OpenOrEditPr => "open_or_edit_pr",
         Merge => "merge", Publish => "publish", Spend => "spend", ChangePolicy => "change_policy",
@@ -45,6 +47,10 @@ impl ActionKind {
             Self::Read | Self::Compute | Self::Rehearse => ActionClass::A0,
             Self::AddLabel
             | Self::Comment
+            | Self::ReplyReview
+            | Self::ResolveThread
+            | Self::ApproveReview
+            | Self::RequestChanges
             | Self::PauseQueue
             | Self::ResumeQueue
             | Self::ChangePriority
