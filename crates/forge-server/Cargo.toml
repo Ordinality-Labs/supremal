@@ -9,6 +9,8 @@ repository.workspace = true
 forge-core = { path = "../forge-core" }
 forge-eval = { path = "../forge-eval" }
 forge-git = { path = "../forge-git" }
+forge-store = { path = "../forge-store" }
+serde_json = "=1.0.158"
 
 [lints]
 workspace = true
