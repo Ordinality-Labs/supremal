@@ -14,6 +14,13 @@
   source report distinguishes 30% ratchet-broken from 44% ratchet-broken **or**
   Linux-gate red. One-off measurements outside the original report are not
   replayed.
+- `refreshes.csv`: historical PR commits that merged first-parent `main` into
+  a branch head, with the old head, the observed trunk, and the rehearsal
+  result. Same-second order is treated as unknown. This records merge commits,
+  not push events or the author's intent. Reproduce it from Ordinality Git
+  history with `python scripts/refresh_replay.py --repo ORDINALITY_DIR`. The
+  offline `python scripts/baseline_report.py --json` report names the refreshes
+  that a clean text rehearsal would have avoided.
 
 Run from the Supremal root with Python 3.10 or newer. No Git checkout, credentials,
 or network are needed:
@@ -23,6 +30,13 @@ python scripts/replay_check.py fixtures/ordinality-2026-12-28
 python scripts/replay_check.py --scan
 python -m unittest scripts/test_replay.py -v
 ```
+
+To also compare landing-order advice against the recorded order, build
+`sup`, set `SUP_REPLAY_BIN` to the built executable, and rerun the unittest
+command. The comparison models one repair per distinct conflict pair; it
+includes only pairs that the replay reproduced and identified unambiguously
+with both changes in the recorded order. This is a retrospective comparison
+of that subset, not a prediction of production savings.
 
 The offline clock reveals checks at completion and precomputed merge facts only
 after their inputs are available. The main-history snapshot has verdicts without

@@ -200,6 +200,7 @@ fn mid_pagination_offline_returns_offline_and_falls_back_to_cache() {
         }
     );
     let cached_trunk = forge_connect::TrunkTip {
+        account: None,
         branch: "main".to_owned(),
         oid: "cached-sha".to_owned(),
         committed_at: None,

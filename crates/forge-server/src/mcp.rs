@@ -1,11 +1,19 @@
 //! Read-only Model Context Protocol (MCP) server over stdio (Design §17).
 //!
-//! Exposes `forge_trunk`, `forge_next`, `forge_why`, and v1 `forge_packet`.
+//! Exposes `forge_trunk`, `forge_next`, `forge_why`, and `forge_packet`.
 //! Every piece of repository, PR, branch, or log text is explicitly tagged as
 //! untrusted and kept separate from Supremal's own answer.
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
+
+use forge_core::claim::Actor;
+use forge_store::claim::ClaimStore;
+use serde_json::{Value, json};
+
+use crate::claims;
+use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name};
+use crate::why::{WhyReplay, render_change_json, unknown};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -64,14 +72,15 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
 
     let response = match method.as_str() {
         "initialize" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"{MCP_PROTOCOL_VERSION}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"ord-forge","version":"0.1.0"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"{MCP_PROTOCOL_VERSION}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"sup","version":"0.1.0"}}}}}}"#
         ),
         "notifications/initialized" => return None,
+        "ping" => format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#),
         "tools/list" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only v1: return a bounded packet with untrusted repository text isolated.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}},"log_excerpt":{{"type":"string"}}}},"required":["change"]}}}}]}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}}]}}}}"#
         ),
         "tools/call" => {
-            let name = extract_json_string(trimmed, "name").unwrap_or_default();
+            let name = mcp_tool_name(trimmed).unwrap_or_default();
             match dispatch_tool(&name, trimmed) {
                 Ok(envelope_json) => format!(
                     r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"{}"}}],"isError":false}}}}"#,
@@ -93,6 +102,14 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
 
 /// Dispatch one read-only MCP tool call and return its `ordinality.forge.v1` JSON.
 pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
+    dispatch_with_replay(name, request_json, None)
+}
+
+fn dispatch_with_replay(
+    name: &str,
+    request_json: &str,
+    replay: Option<&WhyReplay>,
+) -> Result<String, String> {
     match name {
         "forge_trunk" => Ok(format!(
             r#"{{"schema":"{SCHEMA}","command":"trunk","ok":true,"data":{{"health":"unknown","host_gate":"unknown","checks":[],"reason":"no_observations"}}}}"#
@@ -101,20 +118,19 @@ pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
             r#"{{"schema":"{SCHEMA}","command":"next","ok":true,"data":{{"items":[],"total":0,"shown":0,"partial":false}}}}"#
         )),
         "forge_why" => {
-            let change = extract_json_string(request_json, "change").unwrap_or_default();
-            let untrusted_change = untrusted_json("change_id", &change, MAX_TEXT_BYTES);
-            Ok(format!(
-                r#"{{"schema":"{SCHEMA}","command":"why","ok":true,"data":{{"step":"unknown","reason_code":"data_missing_or_stale","do_not_push":false,"untrusted_context":[{untrusted_change}]}}}}"#
-            ))
+            let request = serde_json::from_str::<Value>(request_json).unwrap_or_default();
+            let change = request["params"]["arguments"]["change"]
+                .as_str()
+                .or_else(|| request["change"].as_str())
+                .unwrap_or_default();
+            let explanation =
+                replay.map_or_else(|| unknown(change), |replay| replay.explain(change));
+            Ok(render_change_json(&explanation))
         }
         "forge_packet" => {
-            let change = extract_json_string(request_json, "change").unwrap_or_default();
-            let log_excerpt = extract_json_string(request_json, "log_excerpt").unwrap_or_default();
-            let untrusted_change = untrusted_json("change_id", &change, MAX_TEXT_BYTES);
-            let untrusted_log =
-                untrusted_json("job_log", &redact_log_secrets(&log_excerpt), MAX_TEXT_BYTES);
+            let data = mcp_packet_json(request_json).map_err(|error| error.data_json())?;
             Ok(format!(
-                r#"{{"schema":"{SCHEMA}","command":"packet","ok":true,"data":{{"mode":"read_only","step":"unknown","reason_code":"data_missing_or_stale","do_not_push":false,"untrusted_context":[{untrusted_change},{untrusted_log}]}}}}"#
+                r#"{{"schema":"{SCHEMA}","command":"packet","ok":true,"data":{data}}}"#
             ))
         }
         other => Err(format!("unknown or disallowed tool: {other}")),
@@ -122,10 +138,137 @@ pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
 }
 
 /// Run the MCP server loop over standard input/output lines.
-pub fn serve_stdio<R: BufRead, W: Write>(reader: R, mut writer: W) -> std::io::Result<()> {
+pub fn serve_stdio<R: BufRead, W: Write>(reader: R, writer: W) -> std::io::Result<()> {
+    serve_lines(reader, writer, handle_jsonrpc_line)
+}
+
+/// Stateful MCP session. The host binds the actor before accepting requests;
+/// neither actor identity nor role can be supplied by tool arguments.
+pub struct ClaimSession<'a> {
+    store: ClaimStore,
+    actor: Actor<'a>,
+    why_replay: Option<WhyReplay>,
+}
+
+impl<'a> ClaimSession<'a> {
+    pub fn new(store: ClaimStore, actor: Actor<'a>) -> Self {
+        Self {
+            store,
+            actor,
+            why_replay: None,
+        }
+    }
+
+    pub fn with_why_replay(mut self, replay: WhyReplay) -> Self {
+        self.why_replay = Some(replay);
+        self
+    }
+
+    pub fn handle_jsonrpc_line(&mut self, line: &str) -> Option<String> {
+        let Ok(request) = serde_json::from_str::<Value>(line) else {
+            return (!line.trim().is_empty()).then(|| {
+                json!({
+                    "jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}
+                })
+                .to_string()
+            });
+        };
+        let id = request.get("id");
+        match request.get("method").and_then(Value::as_str) {
+            Some("tools/list") => {
+                id?;
+                let legacy = handle_jsonrpc_line(line)?;
+                let mut response: Value = serde_json::from_str(&legacy).ok()?;
+                response["id"] = id?.clone();
+                let tools = response["result"]["tools"].as_array_mut()?;
+                tools.extend(claims::TOOLS.iter().map(|(command, description)| {
+                    let properties = claims::arguments(command);
+                    let types: serde_json::Map<_, _> = properties
+                        .iter()
+                        .map(|(key, ty)| ((*key).to_owned(), json!({"type":ty})))
+                        .collect();
+                    json!({
+                        "name":format!("forge_{command}"), "description":description,
+                        "inputSchema":{
+                            "type":"object","properties":types,"additionalProperties":false,
+                            "required":properties.iter().map(|(key, _)| *key).collect::<Vec<_>>()
+                        }
+                    })
+                }));
+                Some(response.to_string())
+            }
+            Some("tools/call") => {
+                let id = id?;
+                let params = &request["params"];
+                let name = params["name"].as_str().unwrap_or_default();
+                let result = if let Some((command, _)) = claims::TOOLS
+                    .iter()
+                    .find(|(command, _)| name.strip_prefix("forge_") == Some(*command))
+                {
+                    let empty = json!({});
+                    let args = params.get("arguments").unwrap_or(&empty);
+                    let result = claims::dispatch(
+                        &mut self.store,
+                        self.actor,
+                        command,
+                        args,
+                        claims::now_ms,
+                    );
+                    let (ok, data) = match result {
+                        Ok(data) => (true, data),
+                        Err(error) => (false, error.data()),
+                    };
+                    let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
+                    (envelope.to_string(), !ok)
+                } else {
+                    match dispatch_with_replay(name, line, self.why_replay.as_ref()) {
+                        Ok(data) => (data, false),
+                        Err(error) => (error, true),
+                    }
+                };
+                Some(
+                    json!({
+                        "jsonrpc":"2.0","id":id,
+                        "result":{"content":[{"type":"text","text":result.0}],"isError":result.1}
+                    })
+                    .to_string(),
+                )
+            }
+            _ => {
+                id?;
+                let legacy = handle_jsonrpc_line(line)?;
+                let mut response: Value = serde_json::from_str(&legacy).ok()?;
+                response["id"] = id?.clone();
+                Some(response.to_string())
+            }
+        }
+    }
+
+    pub fn serve_stdio<R: BufRead, W: Write>(
+        &mut self,
+        reader: R,
+        writer: W,
+    ) -> std::io::Result<()> {
+        serve_lines(reader, writer, |line| self.handle_jsonrpc_line(line))
+    }
+}
+
+fn serve_lines<R: BufRead, W: Write>(
+    reader: R,
+    mut writer: W,
+    mut handle: impl FnMut(&str) -> Option<String>,
+) -> std::io::Result<()> {
+    match forge_store::queue_pause_warnings() {
+        Ok(warnings) => {
+            for warning in warnings {
+                eprintln!("WARNING: {warning}. Run sup doctor.");
+            }
+        }
+        Err(_) => eprintln!("WARNING: could not read queue pause state. Run sup doctor."),
+    }
     for line in reader.lines() {
         let line = line?;
-        if let Some(resp) = handle_jsonrpc_line(&line) {
+        if let Some(resp) = handle(&line) {
             writeln!(writer, "{resp}")?;
             writer.flush()?;
         }
@@ -133,7 +276,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(reader: R, mut writer: W) -> std::io::R
     Ok(())
 }
 
-fn json_escape(input: &str) -> String {
+pub(crate) fn json_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
@@ -153,54 +296,6 @@ fn json_escape(input: &str) -> String {
     out
 }
 
-fn redact_log_secrets(input: &str) -> String {
-    const PREFIXES: &[&str] = &[
-        "ghp_",
-        "gho_",
-        "ghs_",
-        "ghu_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-    ];
-    let lowercase = input.to_ascii_lowercase();
-    let mut out = String::with_capacity(input.len());
-    let mut copied = 0;
-    for (start, ch) in lowercase.char_indices() {
-        if start < copied {
-            continue;
-        }
-        let rest = &lowercase[start..];
-        let end = if ch == 'b'
-            && let Some(after_scheme) = rest.strip_prefix("bearer")
-            && after_scheme.starts_with([' ', '\t'])
-            && !lowercase[..start].ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')
-        {
-            let token = after_scheme.trim_start_matches([' ', '\t']);
-            let len = token
-                .find(|ch: char| !ch.is_ascii_alphanumeric() && !"-._~+/=".contains(ch))
-                .unwrap_or(token.len());
-            (len != 0).then_some(input.len() - token.len() + len)
-        } else if ch == 'g' && PREFIXES.iter().any(|prefix| rest.starts_with(prefix)) {
-            Some(
-                start
-                    + rest
-                        .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
-                        .unwrap_or(rest.len()),
-            )
-        } else {
-            None
-        };
-        if let Some(end) = end {
-            out.push_str(&input[copied..start]);
-            out.push_str("[REDACTED]");
-            copied = end;
-        }
-    }
-    out.push_str(&input[copied..]);
-    out
-}
-
 fn extract_json_string(json: &str, key: &str) -> Option<String> {
     let needle = format!(r#""{key}""#);
     let mut search = json;
@@ -217,7 +312,7 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
     None
 }
 
-fn parse_json_str_body(rest: &str) -> Option<String> {
+pub(crate) fn parse_json_str_body(rest: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = rest.chars();
     while let Some(ch) = chars.next() {
@@ -278,7 +373,18 @@ fn extract_json_id(json: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use forge_core::packet::redact_secrets as redact_log_secrets;
+
     use super::*;
+
+    #[test]
+    fn ping_returns_an_empty_success_result() {
+        let response = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":"probe","method":"ping"}"#);
+        assert_eq!(
+            response.as_deref(),
+            Some(r#"{"jsonrpc":"2.0","id":"probe","result":{}}"#)
+        );
+    }
 
     #[test]
     fn exposes_only_read_only_tools() {
@@ -350,6 +456,20 @@ mod tests {
     }
 
     #[test]
+    fn why_uses_only_host_configured_replay_and_top_level_tool_arguments() {
+        let replay = WhyReplay::read(std::io::Cursor::new(
+            r#"{"kind":"pr_landed","number":42,"timestamp_ms":1,"sequence":0}"#,
+        ))
+        .unwrap();
+        let request = r#"{"params":{"arguments":{"nested":{"change":"99"},"change":"42","events":"not-a-host-configured-path"}}}"#;
+        let without_replay = dispatch_tool("forge_why", request).unwrap();
+        assert!(without_replay.contains("\"reason_text\":\"unknown\""));
+        let with_replay = dispatch_with_replay("forge_why", request, Some(&replay)).unwrap();
+        assert!(with_replay.contains("\"reason_code\":\"landed\""));
+        assert!(with_replay.contains("\"text\":\"#42\""));
+    }
+
+    #[test]
     fn json_strings_decode_escapes_and_emit_valid_json() {
         let response = handle_jsonrpc_line(
             r#"{"id":"\u0041\uD83D\uDE00\b\f\u0000\/","method":"tools\u002flist"}"#,
@@ -386,5 +506,82 @@ mod tests {
         assert!(lines[0].contains(MCP_PROTOCOL_VERSION));
         assert!(lines[1].contains("ordinality.forge.v1"));
         assert!(lines[1].contains("trunk"));
+    }
+
+    #[test]
+    fn packet_includes_exact_conflict_data_and_redacted_ord_package() {
+        let packet = dispatch_tool("forge_packet", r#"{
+            "change":"first","revision":"head","base":"base","failure_kind":"conflict",
+            "signature":"content conflict","reproduction_command":"git merge other-head",
+            "paths":["config"],"checks":["git diff --check"],"other_change":"second",
+            "ord_repair_package":{"schema":"pqvcs/repair-package/v1","parts":[{"note":"Basic\tprivate-value"}]},
+            "limits":{"max_attempts":1}
+        }"#).unwrap();
+        for fragment in [
+            r#""step":"repair""#,
+            r#""revision":"head""#,
+            r#""base":"base""#,
+            r#""reproduction_command":"git merge other-head""#,
+            r#""paths":["config"]"#,
+            r#""checks":["git diff --check"]"#,
+            r#""max_attempts":1"#,
+            r#""schema":"pqvcs/repair-package/v1","source":"ord_repair_package""#,
+            r#""source":"other_change","truncated":false,"text":"second""#,
+            "[REDACTED]",
+        ] {
+            assert!(packet.contains(fragment), "{packet}");
+        }
+        assert!(!packet.contains("private-value"));
+    }
+
+    #[test]
+    fn trunk_packet_protects_unrelated_branches() {
+        let packet = dispatch_tool(
+            "forge_packet",
+            r#"{"incident":"broken-trunk","failure_kind":"trunk_incident"}"#,
+        )
+        .unwrap();
+        assert!(packet.contains(r#""do_not_push":true"#));
+        assert!(packet.contains("leave their branches alone"));
+        assert!(packet.contains(r#""source":"incident_id""#));
+    }
+
+    #[test]
+    fn replaced_packet_is_a_tool_error() {
+        let response = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+            "name":"forge_packet","arguments":{"change":"pr-42","revision":"old","current_revision":"new"}
+        }}"#).unwrap();
+        assert!(response.contains(r#""isError":true"#));
+        assert!(response.contains("revision_replaced"));
+    }
+
+    #[test]
+    fn nested_repair_metadata_cannot_select_an_mcp_tool() {
+        let response = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+            "arguments":{"change":"pr-42","other_change":"pr-43","ord_repair_package":{
+                "schema":"pqvcs/repair-package/v1","candidate":{"name":"not_a_tool"}
+            }},
+            "name":"forge_packet"
+        }}"#,
+        )
+        .unwrap();
+        assert!(response.contains(r#""isError":false"#));
+        assert!(response.contains(r#"\"command\":\"packet\""#));
+    }
+
+    #[test]
+    fn nested_text_cannot_override_packet_fields() {
+        let packet = dispatch_tool(
+            "forge_packet",
+            r#"{"params":{"arguments":{
+            "change":"pr-42","log_excerpt":"ok","max_log_bytes":3,
+            "unrelated":{"revision":"bad","log_excerpt":"BAD"}}
+        }}"#,
+        )
+        .unwrap();
+        assert!(packet.contains(r#""revision":null"#));
+        assert!(packet.contains(r#""source":"change_id","truncated":true,"text":"pr-""#));
+        assert!(!packet.contains("BAD"));
     }
 }
