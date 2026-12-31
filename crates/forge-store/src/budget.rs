@@ -662,7 +662,7 @@ mod tests {
                 DAILY,
                 Limits {
                     money: Some(10),
-                    minutes: None,
+                    ..LIMITS
                 },
             )
             .unwrap();
@@ -671,6 +671,7 @@ mod tests {
             .unwrap();
         let now = || Ok(NOW);
         let first = store.reserve(job("first"), now).unwrap();
+        assert_eq!(first.state, JobState::Reserved);
         assert_eq!(first.estimate.net_money, Some(4));
         let pending = store.reserve(job("pending"), now).unwrap();
         assert_eq!(pending.state, JobState::PendingApproval);
