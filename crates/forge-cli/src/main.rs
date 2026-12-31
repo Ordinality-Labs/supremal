@@ -8,6 +8,7 @@ use forge_server::{AccountJobRegistry, DEFAULT_SHUTDOWN_TIMEOUT, disconnect_acco
 use forge_store::{SqliteStore, StorageConfig};
 
 mod auth;
+mod budget;
 mod claim;
 mod classify;
 mod diff;
@@ -19,6 +20,7 @@ mod rehearsal;
 mod result;
 mod review;
 mod routing;
+mod runner;
 mod serve;
 mod stop;
 mod suggest;
@@ -52,6 +54,7 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "auth" => return auth::run(&args[1..]),
+        "budget" => return budget::run(&args[1..]),
         "classify" => return classify::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
@@ -60,6 +63,7 @@ fn main() -> ExitCode {
         "result" => return result::run(&args[1..]),
         "reviews" => return review::run(&args[1..]),
         "route-sim" => return routing::run(&args[1..]),
+        "runner" => return runner::run(&args[1..]),
         _ => {}
     }
 

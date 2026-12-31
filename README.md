@@ -53,6 +53,46 @@ cargo run -p forge-cli -- --version --json
 
 See [merge gate setup](docs/merge-gate.md) for the required checks and repository settings.
 
+## Budget CI and agent jobs
+
+Use `sup budget` to set and check spending limits in the local SQLite store.
+Limits can combine repository, provider, agent, and a UTC date (`YYYY-MM-DD`)
+or recurring `daily` period. An omitted date gives an all-time limit. Run
+`sup budget --help` for the complete command list and flags.
+
+```sh
+sup budget set --day daily --repository org/repo --money 2000000 --minutes 120
+sup budget credit --provider ci --account work --balance 0 --expires-at-ms 0
+sup budget reserve --id job-1 --repository org/repo --provider ci --account work --agent build --money 100000 --minutes 5 --quota-minutes 60
+sup budget settle --id job-1 --money 80000 --minutes 4 --net-money 80000
+```
+
+Money is in integer USD microdollars. Limits use list price before credits, so
+expired or depleted credits cannot make an otherwise over-budget job look safe.
+The estimate shows list price, net price and credit expiry separately. Record a
+zero balance explicitly when there are no credits; an absent credit record is
+unknown. Unbilled jobs retain first claim on available credits up to their
+authorized list prices, even after a balance refresh. If the refreshed balance
+already reflects a job that is still reserved locally, pass `--billed-job JOB`
+for each such job so settlement does not debit its credits again. Quota is the
+provider account's remaining minutes before subtracting active reservations in
+this store. `sup budget list` shows reserved and settled totals as exact decimal
+strings.
+
+Only start a job after its state is `reserved`. When a job is
+`pending_approval`, inspect its estimate and reason with `sup budget status`,
+then use `approve` or `deny`. Approval is a one-job override and requires a
+ceiling for any unknown estimated amount. Cancel a reservation only if there
+is no charge; otherwise settle with the provider's actual list and net costs
+and actual minutes. Settlement releases the reservation, records any overage,
+and compares the actual cost with the original estimate.
+
+This is a local admission ledger, not a runner or a provider billing integration.
+Use the same store and trusted inputs for all jobs charged to a budget. Only
+trusted operators should change limits or approve exceptions. The dispatching
+process must enforce the authorized amounts; the ledger cannot stop a job
+running elsewhere.
+
 ## Explain a CI result
 
 ```sh
