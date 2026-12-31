@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
@@ -16,6 +16,7 @@ use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 use crate::{NEXT_TEMP_ID, TrunkCheckCommand};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+const CREATE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxRuntime {
@@ -295,10 +296,19 @@ pub fn run_check_in_sandbox(
     ) else {
         return unavailable("invalid sandbox command, limits, or mount paths");
     };
-    let Ok(id) = run_cli(engine.command().args(args), CONTROL_TIMEOUT) else {
-        // A timed-out create can leave a stopped container, but cannot run it.
-        let _ = engine.control(&["rm", "-f", &name]);
-        return unavailable("container creation failed");
+    let id = match run_cli(engine.command().args(args), CREATE_TIMEOUT) {
+        Ok(id) => id,
+        Err(error) => {
+            // A timed-out create can leave a stopped container, but cannot run it.
+            let _ = engine.control(&["rm", "-f", &name]);
+            return match error {
+                CliError::Timeout => unavailable("container creation timed out"),
+                CliError::Exit(status) => {
+                    unavailable(&format!("container creation failed: {status}"))
+                }
+                CliError::Failed => unavailable("could not invoke container creation"),
+            };
+        }
     };
     let id = id.trim();
     if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -338,7 +348,7 @@ fn run_created_container(
     };
     match run_cli(engine.command().args(["start", id]), check.timeout) {
         Err(CliError::Timeout) => return not_evaluated(NotEvaluatedReason::TimedOut, false),
-        Err(CliError::Failed) => {
+        Err(CliError::Failed | CliError::Exit(_)) => {
             return not_evaluated(NotEvaluatedReason::SandboxUnavailable, false);
         }
         Ok(_) => {}
@@ -348,7 +358,7 @@ fn run_created_container(
         check.timeout.saturating_sub(started.elapsed()),
     ) {
         Err(CliError::Timeout) => return not_evaluated(NotEvaluatedReason::TimedOut, true),
-        Err(CliError::Failed) => {
+        Err(CliError::Failed | CliError::Exit(_)) => {
             return not_evaluated(NotEvaluatedReason::SandboxUnavailable, true);
         }
         Ok(_) => {}
@@ -396,6 +406,7 @@ fn outcome(
 #[derive(Debug)]
 enum CliError {
     Timeout,
+    Exit(ExitStatus),
     Failed,
 }
 
@@ -436,7 +447,7 @@ fn run_cli(cmd: &mut Command, timeout: Duration) -> Result<String, CliError> {
                     .map_err(|_| CliError::Failed)?;
                 return String::from_utf8(bytes).map_err(|_| CliError::Failed);
             }
-            Ok(Some(_)) => return Err(CliError::Failed),
+            Ok(Some(status)) => return Err(CliError::Exit(status)),
             Ok(None) => thread::park_timeout(remaining.min(Duration::from_millis(10))),
             Err(_) => {
                 let _ = child.kill();
