@@ -23,7 +23,8 @@ const USAGE: &str = "Usage: sup runner <command> [--store PATH] [--json]
   renew RUNNER JOB FENCE DURATION_MS
   log RUNNER JOB FENCE stdout|stderr TEXT
   result RUNNER JOB FENCE OUTCOME [ARTIFACT_FILE...]
-  status [JOB]";
+  status [JOB]
+  report TARGET_JSON RESULT_JSON";
 
 enum Error {
     Usage,
@@ -43,6 +44,11 @@ pub fn run(args: &[String]) -> ExitCode {
         .iter()
         .take_while(|arg| *arg != "--")
         .any(|arg| arg == "--json");
+    if let Some((command, args)) = args.split_first()
+        && command == "report"
+    {
+        return crate::runner_report::run(parse_options(args), json);
+    }
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         println!("{USAGE}");
         return ExitCode::from(EXIT_OK);
@@ -78,8 +84,12 @@ pub fn run(args: &[String]) -> ExitCode {
     ExitCode::from(exit)
 }
 
-fn execute(args: &[String]) -> Result<Value, Error> {
-    let (command, args) = args.split_first().ok_or(Error::Usage)?;
+pub(crate) struct Options<'a> {
+    pub(crate) store: Option<&'a str>,
+    pub(crate) positional: Vec<&'a str>,
+}
+
+fn parse_options(args: &[String]) -> Option<Options<'_>> {
     let mut path = None;
     let mut positional = Vec::new();
     let mut flags = true;
@@ -91,15 +101,23 @@ fn execute(args: &[String]) -> Result<Value, Error> {
             "--store" if flags && path.is_none() => {
                 path = Some(
                     args.next()
-                        .filter(|path| !path.is_empty() && !path.starts_with("--"))
-                        .ok_or(Error::Usage)?,
+                        .filter(|path| !path.is_empty() && !path.starts_with("--"))?,
                 );
             }
-            arg if flags && arg.starts_with("--") => return Err(Error::Usage),
+            arg if flags && arg.starts_with("--") => return None,
             value => positional.push(value),
         }
     }
-    let path = path.unwrap_or(DEFAULT_STORE_PATH);
+    Some(Options {
+        store: path,
+        positional,
+    })
+}
+
+fn execute(args: &[String]) -> Result<Value, Error> {
+    let (command, args) = args.split_first().ok_or(Error::Usage)?;
+    let Options { store, positional } = parse_options(args).ok_or(Error::Usage)?;
+    let path = store.unwrap_or(DEFAULT_STORE_PATH);
     let open = || SqliteStore::open(path).map_err(Error::Store);
     match (command.as_str(), positional.as_slice()) {
         ("register", [id, trust, platform, arch, tools @ ..]) => {

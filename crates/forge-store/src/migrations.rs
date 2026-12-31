@@ -8,8 +8,10 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = RUNNER_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = RATE_BUDGET_SCHEMA_VERSION;
 
+pub(crate) const RATE_BUDGET_SCHEMA_VERSION: u32 = 20;
+pub(crate) const RUNNER_REPORT_SCHEMA_VERSION: u32 = 19;
 pub(crate) const RUNNER_SCHEMA_VERSION: u32 = 18;
 const BUDGET_SCHEMA_VERSION: u32 = 17;
 pub(crate) const DISPATCH_RUNS_SCHEMA_VERSION: u32 = 16;
@@ -46,7 +48,7 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
     let mut version = current;
     while version < CURRENT_SCHEMA_VERSION {
         let next = version + 1;
-        if version > 0 {
+        if current > 0 {
             let backup = backup_path_for(db_path, version);
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             std::fs::copy(db_path, &backup)?;
@@ -546,6 +548,51 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        RUNNER_REPORT_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE runner_report_deliveries (
+                    stream_id TEXT NOT NULL,
+                    attempt INTEGER NOT NULL CHECK (attempt > 0),
+                    payload_id TEXT NOT NULL,
+                    tries INTEGER NOT NULL CHECK (tries > 0),
+                    delivered INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0, 1)),
+                    last_error TEXT,
+                    PRIMARY KEY (stream_id, attempt)
+                );
+                INSERT INTO schema_migrations (version) VALUES (19);
+                PRAGMA user_version = 19;",
+            )?;
+            tx.commit()
+        }
+        RATE_BUDGET_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS rate_budgets (
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    hourly_limit INTEGER NOT NULL,
+                    window_start_ms INTEGER NOT NULL,
+                    spent INTEGER NOT NULL,
+                    last_remaining INTEGER,
+                    remote_limit INTEGER,
+                    reset_at_ms INTEGER,
+                    reset_at_raw TEXT,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (provider, instance, account)
+                );
+                "#,
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?1)",
+                [version],
+            )?;
+            tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+            tx.commit()?;
+            Ok(())
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -925,7 +972,9 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "DROP TABLE runner_job_logs;
+                "DROP TABLE IF EXISTS rate_budgets;
+             DROP TABLE runner_report_deliveries;
+             DROP TABLE runner_job_logs;
              DROP TABLE runner_jobs;
              DROP TABLE runners;
              DELETE FROM schema_migrations WHERE version > 17;
@@ -947,7 +996,7 @@ mod tests {
         let store = crate::SqliteStore::open(&db).unwrap();
         let backup = Connection::open(backup_path_for(&db, BUDGET_SCHEMA_VERSION)).unwrap();
         assert_eq!(read_user_version(&backup).unwrap(), BUDGET_SCHEMA_VERSION);
-        assert_eq!(store.schema_version().unwrap(), RUNNER_SCHEMA_VERSION);
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert_eq!(
             store
                 .conn

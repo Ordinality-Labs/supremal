@@ -8,3 +8,5 @@
 
 See also [Forgejo and Gitea](forgejo-gitea.md), [Azure DevOps](azure-devops.md),
 [merge gate setup](merge-gate.md), [sandboxed checks](sandbox.md), and [export bundle format](export-format.md).
+
+See [runner result reporting](runner-reporting.md) for host setup and retry instructions.
