@@ -743,6 +743,7 @@ impl OfflineQueryEngine {
             telemetry: false,
             endpoints_contacted: Vec::new(),
             findings,
+            storage: Vec::new(),
             data_age,
         }
     }

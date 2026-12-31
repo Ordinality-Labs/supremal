@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use forge_query::clock::FixedClock;
-use forge_query::model::{DoctorFindingView, Envelope};
+use forge_query::model::{DoctorFindingView, DoctorStorageRoleView, Envelope};
 use forge_query::{OfflineQueryEngine, QueryConfig};
-use forge_store::StoreError;
+use forge_store::{StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
@@ -57,7 +57,11 @@ pub fn incidents() -> Value {
     incidents_for(&empty_engine())
 }
 
-pub fn doctor_for(engine: &OfflineQueryEngine, warnings: Result<Vec<String>, StoreError>) -> Value {
+pub fn doctor_for(
+    engine: &OfflineQueryEngine,
+    warnings: Result<Vec<String>, StoreError>,
+    config: Result<&StorageConfig, &StoreError>,
+) -> Value {
     let mut data = engine.query_doctor();
     let (warnings, next_step) = match warnings {
         Ok(warnings) => (warnings, "check the Mergify queue with the operator"),
@@ -74,11 +78,51 @@ pub fn doctor_for(engine: &OfflineQueryEngine, warnings: Result<Vec<String>, Sto
             next_step: next_step.to_owned(),
         });
     }
-    serde_json::to_value(Envelope::ok("doctor", data)).expect("doctor envelope")
+    let ok = config.is_ok();
+    match config {
+        Ok(config) => {
+            for status in config.role_statuses() {
+                let authority = if status.authoritative {
+                    "authoritative"
+                } else {
+                    "rebuildable"
+                };
+                data.findings.push(DoctorFindingView {
+                    check: format!("storage_{}", status.role),
+                    status: "ok".to_owned(),
+                    value: format!("{} ({authority})", status.backend),
+                    next_step: "none".to_owned(),
+                });
+                data.storage.push(DoctorStorageRoleView {
+                    role: status.role.as_str().to_owned(),
+                    backend: status.backend,
+                    authoritative: status.authoritative,
+                    guarantees: status.guarantees.iter().map(ToString::to_string).collect(),
+                });
+            }
+        }
+        Err(err) => {
+            data.findings.push(DoctorFindingView {
+                check: "storage_config".to_owned(),
+                status: "error".to_owned(),
+                value: redact_secrets(&err.to_string()),
+                next_step: "check the Supremal storage configuration".to_owned(),
+            });
+        }
+    }
+    let env = if ok {
+        Envelope::ok("doctor", data)
+    } else {
+        Envelope::err("doctor", data)
+    };
+    serde_json::to_value(env).expect("doctor envelope")
 }
 
-pub fn doctor(warnings: Result<Vec<String>, StoreError>) -> Value {
-    doctor_for(&empty_engine(), warnings)
+pub fn doctor(
+    warnings: Result<Vec<String>, StoreError>,
+    config: Result<&StorageConfig, &StoreError>,
+) -> Value {
+    doctor_for(&empty_engine(), warnings, config)
 }
 
 pub const LANDING_REPORT_DATA: &str = concat!(

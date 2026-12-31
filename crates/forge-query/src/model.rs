@@ -267,12 +267,23 @@ pub struct DoctorFindingView {
     pub next_step: String,
 }
 
+/// Storage role summary for `doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorStorageRoleView {
+    pub role: String,
+    pub backend: String,
+    pub authoritative: bool,
+    pub guarantees: Vec<String>,
+}
+
 /// Response payload for `doctor` / `GET /api/v1/doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorData {
     pub telemetry: bool,
     pub endpoints_contacted: Vec<String>,
     pub findings: Vec<DoctorFindingView>,
+    #[serde(default)]
+    pub storage: Vec<DoctorStorageRoleView>,
     pub data_age: DataAge,
 }
 

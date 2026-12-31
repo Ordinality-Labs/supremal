@@ -6,24 +6,27 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use forge_query::clock::{Clock, FixedClock};
-use forge_query::model::Envelope;
+use forge_query::model::{DoctorFindingView, DoctorStorageRoleView, Envelope};
 use forge_query::sanitize::redact_secrets;
 use forge_query::{OfflineQueryEngine, QueryConfig};
 use forge_server::http::LoopbackServer;
 use forge_server::mcp;
 use forge_server::views;
-use forge_store::SqliteStore;
+use forge_store::{SqliteStore, StorageConfig};
 use serde_json::json;
 
 mod auth;
 mod claim;
+mod classify;
 mod diff;
 mod fixture;
 mod packet;
 mod profile;
 mod refresh;
 mod rehearsal;
+mod result;
 mod review;
+mod routing;
 mod serve;
 mod stop;
 mod suggest;
@@ -69,11 +72,14 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "auth" => return auth::run(&args[1..]),
+        "classify" => return classify::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
+        "result" => return result::run(&args[1..]),
         "reviews" => return review::run(&args[1..]),
+        "route-sim" => return routing::run(&args[1..]),
         _ => {}
     }
 
@@ -616,15 +622,55 @@ fn cmd_doctor(engine: &OfflineQueryEngine, json_flag: bool) -> ExitCode {
         *warning = redact_secrets(warning);
     }
     for warning in &warnings {
-        data.findings.push(forge_query::model::DoctorFindingView {
+        data.findings.push(DoctorFindingView {
             check: "queue_pause".to_owned(),
             status: "warning".to_owned(),
             value: warning.clone(),
             next_step: next_step.to_owned(),
         });
     }
+    let config = StorageConfig::load(&StorageConfig::data_root(
+        SqliteStore::configured_path().as_deref(),
+    ));
+    let ok = config.is_ok();
+    match &config {
+        Ok(config) => {
+            for status in config.role_statuses() {
+                let authority = if status.authoritative {
+                    "authoritative"
+                } else {
+                    "rebuildable"
+                };
+                data.findings.push(DoctorFindingView {
+                    check: format!("storage_{}", status.role),
+                    status: "ok".to_owned(),
+                    value: format!("{} ({authority})", status.backend),
+                    next_step: "none".to_owned(),
+                });
+                data.storage.push(DoctorStorageRoleView {
+                    role: status.role.as_str().to_owned(),
+                    backend: status.backend,
+                    authoritative: status.authoritative,
+                    guarantees: status.guarantees.iter().map(ToString::to_string).collect(),
+                });
+            }
+        }
+        Err(err) => {
+            data.findings.push(DoctorFindingView {
+                check: "storage_config".to_owned(),
+                status: "error".to_owned(),
+                value: redact_secrets(&err.to_string()),
+                next_step: "check the Supremal storage configuration".to_owned(),
+            });
+        }
+    }
     if json_flag {
-        emit_envelope(&Envelope::ok("doctor", data));
+        let env = if ok {
+            Envelope::ok("doctor", data)
+        } else {
+            Envelope::err("doctor", data)
+        };
+        emit_envelope(&env);
     } else {
         println!(
             "Doctor (telemetry: off, endpoints contacted: none, data age: {})",
@@ -641,7 +687,7 @@ fn cmd_doctor(engine: &OfflineQueryEngine, json_flag: bool) -> ExitCode {
             }
         }
     }
-    ExitCode::from(EXIT_OK)
+    ExitCode::from(if ok { EXIT_OK } else { EXIT_FAILED })
 }
 
 fn cmd_report_landing(json_flag: bool) -> ExitCode {
