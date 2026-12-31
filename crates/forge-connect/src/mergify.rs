@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use forge_core::redact::redact_secrets;
 use serde_json::Value;
 
 use crate::model::{CheckEntry, FetchOutcome, TransportError};
@@ -137,13 +138,13 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
             Ok(raw) => raw,
             Err(TransportError::Offline(msg)) => {
                 return FetchOutcome::Denied {
-                    message: format!("offline: {msg}"),
+                    message: format!("offline: {}", redact_secrets(&msg)),
                     fetched_at_ms: now_ms,
                 };
             }
             Err(TransportError::Failed(msg)) => {
                 return FetchOutcome::Denied {
-                    message: msg,
+                    message: redact_secrets(&msg),
                     fetched_at_ms: now_ms,
                 };
             }
@@ -368,4 +369,65 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
         api_version: api_version.to_owned(),
         batches,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingMergifyTransport {
+        err: Option<TransportError>,
+    }
+
+    impl MergifyHttpTransport for FailingMergifyTransport {
+        fn get(&mut self, _url: &str, _mergify_version: &str) -> Result<String, TransportError> {
+            Err(self
+                .err
+                .take()
+                .expect("failing transport should be called once"))
+        }
+    }
+
+    fn synth_token(prefix: &str, len: usize) -> String {
+        let chars = "0123456789abcdef";
+        let mut out = String::from(prefix);
+        for i in 0..len {
+            out.push(chars.as_bytes()[i % chars.len()] as char);
+        }
+        out
+    }
+
+    #[test]
+    fn redacts_seeded_secrets_in_mergify_transport_errors() {
+        let api_val = synth_token("mqk_", 24);
+        let bearer_val = synth_token("mbt_", 20);
+
+        let mut failed_conn = MergifyConnector::with_transport(FailingMergifyTransport {
+            err: Some(TransportError::Failed(format!(
+                "HTTP 403 MERGIFY_API_KEY={api_val} Authorization: Bearer {bearer_val}"
+            ))),
+        });
+        match failed_conn.fetch_live_status("org", "repo", 1_000) {
+            FetchOutcome::Denied { message, .. } => {
+                assert!(!message.contains(&api_val));
+                assert!(!message.contains(&bearer_val));
+                assert!(message.contains("[REDACTED]"));
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+
+        let mut offline_conn = MergifyConnector::with_transport(FailingMergifyTransport {
+            err: Some(TransportError::Offline(format!(
+                "network unreachable for https://user:{api_val}@api.mergify.com"
+            ))),
+        });
+        match offline_conn.fetch_live_status("org", "repo", 2_000) {
+            FetchOutcome::Denied { message, .. } => {
+                assert!(message.starts_with("offline: "));
+                assert!(!message.contains(&api_val));
+                assert!(message.contains("[REDACTED]"));
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+    }
 }

@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use forge_core::redact::redact_secrets;
+
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Errors returned by [`ManagedMirror`] operations.
@@ -106,12 +108,12 @@ impl ManagedMirror {
                     &mirror_dir.to_string_lossy(),
                 ],
                 None,
-                true,
+                false,
             )?;
             if !out.status.success() {
                 return Err(GitError::CommandFailed {
                     args: vec!["clone".to_owned(), "--mirror".to_owned()],
-                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                    stderr: redact_stderr(&out.stderr),
                 });
             }
 
@@ -141,7 +143,7 @@ impl ManagedMirror {
             if !out.status.success() {
                 return Err(GitError::CommandFailed {
                     args: vec!["fetch".to_owned()],
-                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                    stderr: redact_stderr(&out.stderr),
                 });
             }
         }
@@ -219,7 +221,7 @@ impl ManagedMirror {
             let _ = remove_dir_force(&path);
             return Err(GitError::CommandFailed {
                 args: vec!["worktree".to_owned(), "add".to_owned(), commit.to_owned()],
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                stderr: redact_stderr(&out.stderr),
             });
         }
 
@@ -293,7 +295,7 @@ impl ManagedMirror {
             }
             _ => Err(GitError::CommandFailed {
                 args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                stderr: redact_stderr(&out.stderr),
             }),
         }
     }
@@ -310,7 +312,7 @@ impl ManagedMirror {
         if !out.status.success() {
             return Err(GitError::CommandFailed {
                 args: vec!["rev-parse".to_owned(), rev.to_owned()],
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                stderr: redact_stderr(&out.stderr),
             });
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
@@ -397,7 +399,7 @@ fn resolve_common_dir(repo: &Path) -> Result<PathBuf, GitError> {
     if !out.status.success() {
         return Err(GitError::CommandFailed {
             args: vec!["rev-parse".to_owned(), "--git-common-dir".to_owned()],
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            stderr: redact_stderr(&out.stderr),
         });
     }
     Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
@@ -459,8 +461,21 @@ pub fn safe_git_command(
     if !allow_credentials {
         cmd.env_remove("GH_TOKEN");
         cmd.env_remove("GITHUB_TOKEN");
+        cmd.env_remove("GH_CONFIG_DIR");
         cmd.env_remove("GIT_ASKPASS");
         cmd.env_remove("SSH_ASKPASS");
+        cmd.env_remove("GITLAB_TOKEN");
+        cmd.env_remove("GLAB_TOKEN");
+        cmd.env_remove("MERGIFY_API_KEY");
+        cmd.env_remove("GIT_CONFIG_COUNT");
+        cmd.env_remove("GIT_CONFIG_PARAMETERS");
+        for (key, _) in std::env::vars_os() {
+            if let Some(name) = key.to_str()
+                && is_git_config_kv_env(name)
+            {
+                cmd.env_remove(&key);
+            }
+        }
     }
 
     if let Some((scratch, alternate)) = scratch_objects {
@@ -469,6 +484,18 @@ pub fn safe_git_command(
     }
 
     cmd
+}
+
+fn is_git_config_kv_env(name: &str) -> bool {
+    name.get(..15)
+        .is_some_and(|p| p.eq_ignore_ascii_case("GIT_CONFIG_KEY_"))
+        || name
+            .get(..17)
+            .is_some_and(|p| p.eq_ignore_ascii_case("GIT_CONFIG_VALUE_"))
+}
+
+fn redact_stderr(stderr: &[u8]) -> String {
+    redact_secrets(&String::from_utf8_lossy(stderr))
 }
 
 fn run_git(

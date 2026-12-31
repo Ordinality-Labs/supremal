@@ -5,6 +5,7 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use forge_core::redact::redact_secrets;
 use serde_json::Value;
 
 use crate::model::{
@@ -39,8 +40,10 @@ impl GraphQlTransport for GhCliTransport {
             .map_err(|err| TransportError::Failed(format!("could not wait for gh: {err}")))?;
 
         if output.stdout.is_empty() && !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            if is_offline_message(&stderr) {
+            let raw_stderr = String::from_utf8_lossy(&output.stderr);
+            let offline = is_offline_message(&raw_stderr);
+            let stderr = redact_secrets(raw_stderr.trim());
+            if offline {
                 return Err(TransportError::Offline(stderr));
             }
             return Err(TransportError::Failed(stderr));
@@ -417,7 +420,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             let query = checks_page_query(owner, repo, oid, &cur);
             let raw = match self.transport.execute(&query) {
                 Ok(raw) => raw,
-                Err(err) => return (collected, Some(err.to_string())),
+                Err(err) => return (collected, Some(redact_secrets(&err.to_string()))),
             };
             let (data, rate) = match parse_envelope::<()>(&raw, &format!("{owner}/{repo}"), now_ms)
             {
@@ -636,11 +639,11 @@ fn terminal_reason<T>(outcome: FetchOutcome<T>) -> String {
 fn outcome_from_transport<T>(err: TransportError, now_ms: i64) -> FetchOutcome<T> {
     match err {
         TransportError::Offline(msg) => FetchOutcome::Denied {
-            message: format!("{OFFLINE_PREFIX}{msg}"),
+            message: format!("{OFFLINE_PREFIX}{}", redact_secrets(&msg)),
             fetched_at_ms: now_ms,
         },
         TransportError::Failed(msg) => FetchOutcome::Denied {
-            message: msg,
+            message: redact_secrets(&msg),
             fetched_at_ms: now_ms,
         },
     }
@@ -816,4 +819,99 @@ fn checks_page_query(owner: &str, repo: &str, oid: &str, cursor: &str) -> String
         escape_gql(oid),
         escape_gql(cursor),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingTransport {
+        err: Option<TransportError>,
+    }
+
+    impl GraphQlTransport for FailingTransport {
+        fn execute(&mut self, _query: &str) -> Result<String, TransportError> {
+            Err(self
+                .err
+                .take()
+                .expect("failing transport should be called once"))
+        }
+    }
+
+    fn synth_token(prefix: &str, len: usize) -> String {
+        let chars = "0123456789abcdef";
+        let mut out = String::from(prefix);
+        for i in 0..len {
+            out.push(chars.as_bytes()[i % chars.len()] as char);
+        }
+        out
+    }
+
+    #[test]
+    fn redacts_seeded_secrets_in_failed_transport_errors() {
+        let gh_tok = synth_token("ghp_", 24);
+        let bearer_tok = synth_token("tok_", 18);
+        let msg = format!("gh: HTTP 401 with {gh_tok} and Authorization: Bearer {bearer_tok}");
+        let mut connector = GitHubConnector::new(
+            FailingTransport {
+                err: Some(TransportError::Failed(msg)),
+            },
+            RateBudget::default_at(1_000),
+        );
+
+        let outcome = connector.fetch_trunk_tip("org", "repo", "main", 1_000);
+        match outcome {
+            FetchOutcome::Denied { message, .. } => {
+                assert!(!message.contains(&gh_tok));
+                assert!(!message.contains(&bearer_tok));
+                assert!(message.contains("[REDACTED]"));
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn redacts_seeded_secrets_in_offline_transport_errors_and_preserves_classification() {
+        let pat_tok = synth_token("github_pat_", 24);
+        let raw_err = format!(
+            "error connecting to api.github.com (no such host) using https://user:{pat_tok}@api.github.com"
+        );
+        assert!(is_offline_message(&raw_err));
+        let redacted = redact_secrets(&raw_err);
+        assert!(is_offline_message(&redacted));
+        assert!(!redacted.contains(&pat_tok));
+
+        let mut connector = GitHubConnector::new(
+            FailingTransport {
+                err: Some(TransportError::Offline(raw_err)),
+            },
+            RateBudget::default_at(2_000),
+        );
+        let outcome = connector.fetch_trunk_tip("org", "repo", "main", 2_000);
+        match &outcome {
+            FetchOutcome::Denied { message, .. } => {
+                assert!(message.starts_with(OFFLINE_PREFIX));
+                assert!(!message.contains(&pat_tok));
+                assert!(message.contains("[REDACTED]"));
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+
+        let cached_tip = TrunkTip {
+            branch: "main".to_owned(),
+            oid: "a094e5b61f33149785b0679fbcbfdfb1a0e8d694".to_owned(),
+            committed_at: None,
+            checks: Vec::new(),
+            checks_complete: true,
+        };
+        let fallback = with_offline_fallback(outcome, Some((cached_tip, 1_500)), 2_000);
+        match fallback {
+            FetchOutcome::Stale { reason, age_ms, .. } => {
+                assert_eq!(age_ms, 500);
+                assert!(!reason.contains(&pat_tok));
+                assert!(reason.contains("[REDACTED]"));
+            }
+            other => panic!("expected Stale fallback, got {other:?}"),
+        }
+    }
 }

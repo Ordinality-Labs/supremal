@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use forge_git::{GitError, ManagedMirror};
+use forge_git::{GitError, ManagedMirror, safe_git_command};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -327,6 +327,129 @@ fn rejects_option_injection_arguments() {
         mirror.trial_merge("--help", "HEAD"),
         Err(GitError::InvalidArg(_))
     ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvGuard {
+    fn set(pairs: &[(&'static str, String)]) -> Self {
+        let mut saved = Vec::with_capacity(pairs.len());
+        for (key, val) in pairs {
+            saved.push((*key, std::env::var_os(key)));
+            // SAFETY: test uses harmless sentinel config keys and restores all env vars on drop.
+            unsafe {
+                std::env::set_var(key, val);
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, prev) in self.saved.drain(..).rev() {
+            // SAFETY: restores the original process environment after the test completes.
+            unsafe {
+                match prev {
+                    Some(val) => std::env::set_var(key, val),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+fn synth_token(prefix: &str, len: usize) -> String {
+    let chars = "0123456789abcdef";
+    let mut out = String::from(prefix);
+    for i in 0..len {
+        out.push(chars.as_bytes()[i % chars.len()] as char);
+    }
+    out
+}
+
+#[test]
+fn strips_credential_and_config_env_vars_and_redacts_git_stderr() {
+    let root = temp_dir("creds");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    let head = init_repo(&source);
+
+    let gh_tok = synth_token("ghp_", 24);
+    let gl_tok = synth_token("glpat-", 20);
+    let mq_tok = synth_token("mqk_", 20);
+    let seeded_envs = [
+        ("GH_TOKEN", gh_tok.clone()),
+        ("GITHUB_TOKEN", gh_tok.clone()),
+        (
+            "GH_CONFIG_DIR",
+            root.join("gh-config").display().to_string(),
+        ),
+        ("GIT_ASKPASS", "/bin/true".to_owned()),
+        ("SSH_ASKPASS", "/bin/true".to_owned()),
+        ("GITLAB_TOKEN", gl_tok.clone()),
+        ("GLAB_TOKEN", gl_tok.clone()),
+        ("MERGIFY_API_KEY", mq_tok.clone()),
+        ("GIT_CONFIG_COUNT", "1".to_owned()),
+        ("GIT_CONFIG_KEY_0", "supremal.testSentinel".to_owned()),
+        ("GIT_CONFIG_VALUE_0", gh_tok.clone()),
+        (
+            "GIT_CONFIG_PARAMETERS",
+            format!("'supremal.paramSentinel={gl_tok}'"),
+        ),
+    ];
+    let _guard = EnvGuard::set(&seeded_envs);
+
+    // Verify safe_git_command explicitly removes all seeded credential and config vars.
+    let mut cmd = safe_git_command(None, &["config", "--list"], None, false);
+    let removed: Vec<String> = cmd
+        .get_envs()
+        .filter(|(_, v)| v.is_none())
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .collect();
+    for (key, _) in &seeded_envs {
+        assert!(
+            removed.iter().any(|k| k == key),
+            "expected safe_git_command to remove {key}"
+        );
+    }
+
+    // Verify git subprocess does not observe GIT_CONFIG_KEY_0 or GIT_CONFIG_PARAMETERS.
+    let out = cmd.output().unwrap();
+    let cfg_out = String::from_utf8_lossy(&out.stdout);
+    assert!(!cfg_out.contains("supremal.testsentinel"));
+    assert!(!cfg_out.contains("supremal.paramsentinel"));
+    assert!(!cfg_out.contains(&gh_tok));
+    assert!(!cfg_out.contains(&gl_tok));
+
+    // Verify local mirror clone succeeds with credentials stripped.
+    let mirror = ManagedMirror::ensure_from_local(&data, "creds-repo", &source).unwrap();
+    assert_eq!(mirror.rev_parse("HEAD").unwrap(), head);
+
+    // Verify GitError::CommandFailed redacts seeded tokens appearing in git stderr.
+    let missing_with_token = root.join(format!("missing-{gh_tok}"));
+    let err = match ManagedMirror::ensure_from_local(&data, "creds-repo", &missing_with_token) {
+        Ok(_) => panic!("expected fetch from missing path to fail"),
+        Err(err) => err,
+    };
+    match err {
+        GitError::CommandFailed { stderr, .. } => {
+            assert!(
+                !stderr.contains(&gh_tok),
+                "leaked token in stderr: {stderr}"
+            );
+            assert!(
+                stderr.contains("[REDACTED]"),
+                "expected [REDACTED] in stderr: {stderr}"
+            );
+        }
+        other => panic!("expected CommandFailed, got {other:?}"),
+    }
 
     let _ = fs::remove_dir_all(&root);
 }

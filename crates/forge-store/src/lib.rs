@@ -10,6 +10,7 @@ pub mod records;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
+use forge_core::redact::redact_secrets;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub use error::StoreError;
@@ -169,6 +170,7 @@ impl SqliteStore {
             return Ok(None);
         }
 
+        let redacted_payload = redact_secrets(&obs.payload);
         tx.execute(
             "INSERT INTO observations
                 (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
@@ -181,7 +183,7 @@ impl SqliteStore {
                 obs.observed_at_ms,
                 obs.occurred_at_ms,
                 obs.payload_digest,
-                obs.payload,
+                redacted_payload,
             ],
         )?;
         let seq = tx.last_insert_rowid();
@@ -245,6 +247,7 @@ impl SqliteStore {
 
         for obs in &observations {
             for record in projector(obs) {
+                let redacted_payload = redact_secrets(&record.payload);
                 let sql = format!(
                     "INSERT INTO {} (id, source_seq, payload)
                      VALUES (?1, ?2, ?3)
@@ -253,7 +256,10 @@ impl SqliteStore {
                         payload = excluded.payload",
                     record.kind.table_name()
                 );
-                tx.execute(&sql, params![record.id, record.source_seq, record.payload])?;
+                tx.execute(
+                    &sql,
+                    params![record.id, record.source_seq, redacted_payload],
+                )?;
             }
         }
 
@@ -324,6 +330,8 @@ impl SqliteStore {
                 "action id and idempotency_key must not be empty".to_owned(),
             ));
         }
+        let redacted_payload = redact_secrets(&action.payload);
+        let redacted_outcome = action.outcome.as_deref().map(redact_secrets);
         self.conn.execute(
             "INSERT INTO actions
                 (id, idempotency_key, action_class, state, actor, account, grant_id, payload, outcome, created_at_ms, updated_at_ms)
@@ -336,8 +344,8 @@ impl SqliteStore {
                 action.actor,
                 action.account,
                 action.grant_id,
-                action.payload,
-                action.outcome,
+                redacted_payload,
+                redacted_outcome,
                 action.created_at_ms,
                 action.updated_at_ms,
             ],
@@ -617,6 +625,105 @@ mod tests {
         assert_eq!(reopened.observation_count().unwrap(), 1_000);
         assert!(reopened.integrity_check().unwrap());
         drop(reopened);
+        cleanup(&db);
+    }
+
+    fn synth_token(prefix: &str, len: usize) -> String {
+        let chars = "0123456789abcdef";
+        let mut out = String::from(prefix);
+        for i in 0..len {
+            out.push(chars.as_bytes()[i % chars.len()] as char);
+        }
+        out
+    }
+
+    #[test]
+    fn redacts_seeded_secrets_in_observations_views_and_actions() {
+        let db = temp_db("redact");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        let gh_tok = synth_token("ghp_", 24);
+        let gl_tok = synth_token("glpat-", 20);
+        let bearer_tok = synth_token("btk_", 18);
+        let kv_tok = synth_token("mqk_", 18);
+        let sha = "a094e5b61f33149785b0679fbcbfdfb1a0e8d694";
+
+        let obs_payload = format!(
+            r#"{{"oid":"{sha}","branch":"main","note":"leaked {gh_tok} and Bearer {bearer_tok}"}}"#
+        );
+        store
+            .append_observation(&obs("pr/42", &obs_payload, 100))
+            .unwrap();
+
+        // Projector intentionally injects another raw token to prove rebuild_views redacts too.
+        let view_tok = gl_tok.clone();
+        store
+            .rebuild_views(1, |o| {
+                vec![DerivedRecord {
+                    kind: RecordKind::Proposal,
+                    id: o.native_id.clone(),
+                    source_seq: o.seq,
+                    payload: format!(
+                        r#"{{"oid":"{sha}","extra":"https://user:{view_tok}@gitlab.example.invalid/repo.git"}}"#
+                    ),
+                }]
+            })
+            .unwrap();
+
+        store
+            .record_action(&NewAction {
+                id: "act-redact".to_owned(),
+                idempotency_key: "idem-redact".to_owned(),
+                action_class: "A1".to_owned(),
+                state: "failed".to_owned(),
+                actor: "tester".to_owned(),
+                account: "acct-1".to_owned(),
+                grant_id: None,
+                payload: format!(r#"{{"api_key":"{kv_tok}"}}"#),
+                outcome: Some(format!("rejected token {gh_tok} and {gl_tok}")),
+                created_at_ms: 200,
+                updated_at_ms: 201,
+            })
+            .unwrap();
+
+        let stored_obs = store.list_observations().unwrap();
+        assert_eq!(stored_obs.len(), 1);
+        assert!(stored_obs[0].payload.contains(sha));
+        assert!(stored_obs[0].payload.contains(r#""branch":"main""#));
+        assert!(stored_obs[0].payload.contains("[REDACTED]"));
+
+        let stored_views = store.list_view_records(RecordKind::Proposal).unwrap();
+        assert_eq!(stored_views.len(), 1);
+        assert!(stored_views[0].payload.contains(sha));
+        assert!(stored_views[0].payload.contains("[REDACTED]"));
+
+        let stored_actions = store.list_actions().unwrap();
+        assert_eq!(stored_actions.len(), 1);
+        assert!(stored_actions[0].payload.contains("[REDACTED]"));
+        assert!(
+            stored_actions[0]
+                .outcome
+                .as_deref()
+                .unwrap()
+                .contains("[REDACTED]")
+        );
+
+        // Verify none of the seeded tokens appear anywhere in SQLite tables.
+        let seeded = [&gh_tok, &gl_tok, &bearer_tok, &kv_tok];
+        for tok in seeded {
+            assert!(!stored_obs[0].payload.contains(tok.as_str()));
+            assert!(!stored_views[0].payload.contains(tok.as_str()));
+            assert!(!stored_actions[0].payload.contains(tok.as_str()));
+            assert!(
+                !stored_actions[0]
+                    .outcome
+                    .as_deref()
+                    .unwrap()
+                    .contains(tok.as_str())
+            );
+        }
+
+        drop(store);
         cleanup(&db);
     }
 }
