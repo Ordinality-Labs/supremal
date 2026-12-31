@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_core::hosted_repo::{
     HostedRepo, HostedRepoId, RECOVERY_WINDOW_MS, RepoLimits, RepoLookup, RepoRuleError, RepoState,
@@ -305,6 +306,10 @@ impl SqliteStore {
 
     pub fn purge_expired_hosted_repos(&mut self, now: i64) -> Result<usize> {
         self.require_hosted_writer()?;
+        Ok(self.purge_expired(now)?)
+    }
+
+    fn purge_expired(&self, now: i64) -> std::result::Result<usize, StoreError> {
         let ids: Vec<_> = {
             let mut stmt = self.conn.prepare(
                 "SELECT id FROM hosted_repos WHERE state = 'deleted' AND purge_after_ms < ?1",
@@ -315,7 +320,7 @@ impl SqliteStore {
         if !ids.is_empty() {
             let root = self.hosted_root();
             if root.try_exists().map_err(StoreError::from)? && !self.owns_hosted_root()? {
-                return Err(root_conflict().into());
+                return Err(root_conflict());
             }
             for id in &ids {
                 self.conn.execute(
@@ -329,6 +334,10 @@ impl SqliteStore {
     }
 
     pub fn reconcile_hosted_repos(&mut self) -> std::result::Result<(), StoreError> {
+        self.reconcile_hosted_repos_at(now_ms())
+    }
+
+    fn reconcile_hosted_repos_at(&mut self, now: i64) -> std::result::Result<(), StoreError> {
         if self._writer_lock.is_none() {
             return Err(StoreError::InvalidInput(
                 "hosted repositories require a writer".into(),
@@ -360,6 +369,7 @@ impl SqliteStore {
                 _ => (),
             }
         }
+        self.purge_expired(now)?;
         Ok(())
     }
 
@@ -548,6 +558,14 @@ impl SqliteStore {
         )?;
         Ok(())
     }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 fn root_conflict() -> StoreError {
@@ -852,6 +870,7 @@ mod tests {
         fs::remove_file(partial.join("HEAD")).unwrap();
         let orphan = root.join(format!("{}.git", "0".repeat(32)));
         fs::create_dir(&orphan).unwrap();
+        let now = now_ms();
         for (repo, state) in [
             (&creating, "creating"),
             (&deleting, "deleting"),
@@ -860,8 +879,8 @@ mod tests {
             store
                 .conn
                 .execute(
-                    "UPDATE hosted_repos SET state = ?2 WHERE id = ?1",
-                    params![repo.id.0, state],
+                    "UPDATE hosted_repos SET state = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                    params![repo.id.0, state, now],
                 )
                 .unwrap();
         }
@@ -880,7 +899,7 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, deleting.id);
         assert_eq!(remaining[0].state, RepoState::Deleted);
-        assert_eq!(remaining[0].purge_after_ms, Some(10 + RECOVERY_WINDOW_MS));
+        assert_eq!(remaining[0].purge_after_ms, Some(now + RECOVERY_WINDOW_MS));
         drop(store);
         cleanup(&db);
     }
@@ -938,6 +957,36 @@ mod tests {
             [second_repo]
         );
         drop((first, second));
+        cleanup(&db);
+    }
+
+    #[test]
+    fn startup_purges_expired_repositories_but_keeps_recoverable_ones() {
+        let db = temp_db("hosted-expiry");
+        let mut store = SqliteStore::open(&db).unwrap();
+        let limits = RepoLimits::default();
+        let now = now_ms();
+        let expired = create(&mut store, "Expired", limits).unwrap();
+        let recoverable = create(&mut store, "Recoverable", limits).unwrap();
+        let root = store.hosted_root();
+        store
+            .delete_hosted_repo("Alice", "Alice", "Expired", now - RECOVERY_WINDOW_MS - 1)
+            .unwrap();
+        let kept = store
+            .delete_hosted_repo("Alice", "Alice", "Recoverable", now)
+            .unwrap();
+        drop(store);
+
+        let store = SqliteStore::open(&db).unwrap();
+        assert!(!repo_path(&root, &expired.id).unwrap().exists());
+        assert!(
+            repo_path(&root, &recoverable.id)
+                .unwrap()
+                .join("HEAD")
+                .is_file()
+        );
+        assert_eq!(store.list_hosted_repos("Alice", true).unwrap(), [kept]);
+        drop(store);
         cleanup(&db);
     }
 
