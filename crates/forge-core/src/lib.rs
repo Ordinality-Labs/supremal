@@ -28,6 +28,7 @@ pub mod refresh;
 pub mod rehearsal;
 pub mod repo_import;
 pub mod report;
+pub mod reproduce;
 pub mod result_applicability;
 pub mod review;
 pub mod routing;
