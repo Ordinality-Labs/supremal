@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-use crate::StoreError;
 use crate::export::{
     ExportInventory, ExportManifest, ExportOptions, ExportSource, export_bundle, restore_bundle,
 };
+use crate::{StoreError, sha256_hex};
 
 /// File name storing backup schedule and restore-test state under `data_root`.
 pub const BACKUP_STATE_FILE: &str = "backup.json";
@@ -131,7 +131,7 @@ impl BackupState {
         let bytes = serde_json::to_vec_pretty(&self.to_json_value()).map_err(|err| {
             StoreError::InvalidInput(format!("failed to encode backup.json: {err}"))
         })?;
-        let mut file = File::create(&staged)?;
+        let mut file = create_private_file(&staged)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
@@ -141,6 +141,20 @@ impl BackupState {
             fs::rename(&staged, &target).map_err(|_| err)?;
         }
         Ok(())
+    }
+
+    /// Re-read `backup.json` under a short lockfile, apply `mutate`, and save atomically
+    /// so concurrent schedule edits, backup runs, and restore tests never clobber each other.
+    pub fn update_atomic<F>(data_root: &Path, mutate: F) -> Result<Self, StoreError>
+    where
+        F: FnOnce(&mut Self),
+    {
+        fs::create_dir_all(data_root)?;
+        let _lock = BackupStateLock::acquire(data_root)?;
+        let mut state = Self::load_or_default(data_root)?;
+        mutate(&mut state);
+        state.save(data_root)?;
+        Ok(state)
     }
 
     pub fn next_due_at_ms(&self) -> Option<i64> {
@@ -291,15 +305,14 @@ pub fn configure_backup_schedule(
         ));
     }
     let destination = std::path::absolute(destination.as_ref())?;
-    let mut state = BackupState::load_or_default(data_root)?;
-    state.schedule = Some(BackupSchedule {
-        interval_secs,
-        destination,
-        retain,
-        configured_at_ms: now_ms,
-    });
-    state.save(data_root)?;
-    Ok(state)
+    BackupState::update_atomic(data_root, |state| {
+        state.schedule = Some(BackupSchedule {
+            interval_secs,
+            destination,
+            retain,
+            configured_at_ms: now_ms,
+        });
+    })
 }
 
 /// Run a consistent scheduled backup if due (or immediately when `force` is true).
@@ -309,7 +322,7 @@ pub fn run_scheduled_backup(
     force: bool,
     destination_override: Option<&Path>,
 ) -> Result<BackupRunReport, StoreError> {
-    let mut state = BackupState::load_or_default(&source.data_root)?;
+    let state = BackupState::load_or_default(&source.data_root)?;
     let destination = if let Some(dest) = destination_override {
         std::path::absolute(dest)?
     } else if let Some(schedule) = &state.schedule {
@@ -332,7 +345,8 @@ pub fn run_scheduled_backup(
     }
 
     fs::create_dir_all(&destination)?;
-    let bundle_path = unique_backup_dir(&destination, now_ms)?;
+    let tag = store_backup_tag(&source.data_root)?;
+    let bundle_path = unique_backup_dir(&destination, &tag, now_ms)?;
     let manifest = export_bundle(
         source,
         &bundle_path,
@@ -341,16 +355,16 @@ pub fn run_scheduled_backup(
         },
     )?;
 
-    state.last_backup_at_ms = Some(now_ms);
-    state.last_backup_path = Some(bundle_path.clone());
+    let updated = BackupState::update_atomic(&source.data_root, |latest| {
+        latest.last_backup_at_ms = Some(now_ms);
+        latest.last_backup_path = Some(bundle_path.clone());
+    })?;
 
-    let pruned = if let Some(retain) = state.schedule.as_ref().and_then(|s| s.retain) {
-        prune_old_backups(&destination, retain)?
+    let pruned = if let Some(retain) = updated.schedule.as_ref().and_then(|s| s.retain) {
+        prune_old_backups(&destination, &tag, retain)?
     } else {
         0
     };
-
-    state.save(&source.data_root)?;
 
     Ok(BackupRunReport {
         ran: true,
@@ -362,7 +376,7 @@ pub fn run_scheduled_backup(
         bundle_path: Some(bundle_path),
         manifest: Some(manifest),
         pruned,
-        state,
+        state: updated,
     })
 }
 
@@ -372,10 +386,10 @@ pub fn test_restore_backup(
     bundle_override: Option<&Path>,
     now_ms: i64,
 ) -> Result<TestRestoreReport, StoreError> {
-    let mut state = BackupState::load_or_default(data_root)?;
+    let initial = BackupState::load_or_default(data_root)?;
     let bundle_path = if let Some(path) = bundle_override {
         std::path::absolute(path)?
-    } else if let Some(last) = &state.last_backup_path {
+    } else if let Some(last) = &initial.last_backup_path {
         last.clone()
     } else {
         return Err(StoreError::InvalidInput(
@@ -391,14 +405,14 @@ pub fn test_restore_backup(
     let outcome = restore_bundle(&bundle_path, &temp_dir);
     let _ = fs::remove_dir_all(&temp_dir);
 
-    state.last_tested_restore_at_ms = Some(now_ms);
-    state.last_tested_restore_bundle = Some(bundle_path.clone());
-
     let report = match outcome {
         Ok(restored) => {
-            state.last_tested_restore_ok = Some(true);
-            state.last_tested_restore_error = None;
-            state.save(data_root)?;
+            let state = BackupState::update_atomic(data_root, |latest| {
+                latest.last_tested_restore_at_ms = Some(now_ms);
+                latest.last_tested_restore_bundle = Some(bundle_path.clone());
+                latest.last_tested_restore_ok = Some(true);
+                latest.last_tested_restore_error = None;
+            })?;
             TestRestoreReport {
                 ok: true,
                 bundle_path,
@@ -410,9 +424,12 @@ pub fn test_restore_backup(
         }
         Err(err) => {
             let msg = err.to_string();
-            state.last_tested_restore_ok = Some(false);
-            state.last_tested_restore_error = Some(msg.clone());
-            state.save(data_root)?;
+            let state = BackupState::update_atomic(data_root, |latest| {
+                latest.last_tested_restore_at_ms = Some(now_ms);
+                latest.last_tested_restore_bundle = Some(bundle_path.clone());
+                latest.last_tested_restore_ok = Some(false);
+                latest.last_tested_restore_error = Some(msg.clone());
+            })?;
             TestRestoreReport {
                 ok: false,
                 bundle_path,
@@ -502,13 +519,23 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-fn unique_backup_dir(destination: &Path, now_ms: i64) -> Result<PathBuf, StoreError> {
-    let base = destination.join(format!("backup-{now_ms}"));
+fn store_backup_tag(data_root: &Path) -> Result<String, StoreError> {
+    let abs = std::path::absolute(data_root)?;
+    let digest = sha256_hex(abs.to_string_lossy().as_bytes());
+    Ok(digest[..8].to_owned())
+}
+
+fn unique_backup_dir(
+    destination: &Path,
+    store_tag: &str,
+    now_ms: i64,
+) -> Result<PathBuf, StoreError> {
+    let base = destination.join(format!("backup-{store_tag}-{now_ms}"));
     if !base.try_exists()? {
         return Ok(base);
     }
     for n in 1u64..10_000 {
-        let candidate = destination.join(format!("backup-{now_ms}-{n}"));
+        let candidate = destination.join(format!("backup-{store_tag}-{now_ms}-{n}"));
         if !candidate.try_exists()? {
             return Ok(candidate);
         }
@@ -518,25 +545,35 @@ fn unique_backup_dir(destination: &Path, now_ms: i64) -> Result<PathBuf, StoreEr
     ))
 }
 
-fn prune_old_backups(destination: &Path, retain: usize) -> Result<usize, StoreError> {
+fn prune_old_backups(
+    destination: &Path,
+    store_tag: &str,
+    retain: usize,
+) -> Result<usize, StoreError> {
+    let prefix = format!("backup-{store_tag}-");
     let mut dirs = Vec::new();
     for entry in fs::read_dir(destination)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
+        // Only count completed backups (those with manifest.json) belonging to this store.
+        let path = entry.path();
+        if !path.join("manifest.json").is_file() {
+            continue;
+        }
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if let Some(rest) = name_str.strip_prefix("backup-") {
+        if let Some(rest) = name_str.strip_prefix(&prefix) {
             let mut parts = rest.split('-');
             if let Some(ts) = parts.next().and_then(|s| s.parse::<i64>().ok()) {
                 let seq = parts
                     .next()
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0);
-                dirs.push(((ts, seq), entry.path()));
+                dirs.push(((ts, seq), path));
             }
         }
     }
@@ -551,6 +588,58 @@ fn prune_old_backups(destination: &Path, retain: usize) -> Result<usize, StoreEr
         removed += 1;
     }
     Ok(removed)
+}
+
+fn create_private_file(path: &Path) -> Result<File, StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(File::create(path)?)
+    }
+}
+
+struct BackupStateLock {
+    path: PathBuf,
+}
+
+impl BackupStateLock {
+    fn acquire(data_root: &Path) -> Result<Self, StoreError> {
+        let path = data_root.join(".backup.json.lock");
+        for _ in 0..100 {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(Self { path }),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(StoreError::Backend {
+            backend: "backup".into(),
+            message: format!("timed out waiting for backup state lock {}", path.display()),
+        })
+    }
+}
+
+impl Drop for BackupStateLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 fn next_temp_id() -> u64 {
