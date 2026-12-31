@@ -5,6 +5,7 @@ use forge_connect::{
     CheckEntry, DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector, GraphQlTransport,
     OPEN_CHANGES_POLL_INTERVAL_MS, RateBudget, RateLimitSnapshot, RevisionRecord,
     TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, stale_from_cache,
+    with_offline_fallback,
 };
 
 struct MockTransport {
@@ -52,6 +53,34 @@ fn http_error_messages_are_not_repository_deletion() {
         );
         assert_eq!(connector.fetch_open_changes("o", "r", 0).kind(), expected);
     }
+}
+
+#[test]
+fn offline_connector_read_uses_cache_only_when_available() {
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Err(TransportError::Offline("no network".to_owned())),
+            Err(TransportError::Offline("no network".to_owned())),
+            Err(TransportError::Failed("access denied".to_owned())),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let outcome = connector.fetch_open_changes("o", "r", 1_000);
+    assert_eq!(
+        with_offline_fallback(outcome, Some((Vec::new(), 400)), 1_000),
+        FetchOutcome::Stale {
+            value: Vec::new(),
+            age_ms: 600,
+            reason: "offline: no network".to_owned(),
+        }
+    );
+    let outcome = connector.fetch_open_changes("o", "r", 1_000);
+    assert_eq!(with_offline_fallback(outcome, None, 1_000).kind(), "denied");
+    let outcome = connector.fetch_open_changes("o", "r", 1_000);
+    assert_eq!(
+        with_offline_fallback(outcome, Some((Vec::new(), 400)), 1_000).kind(),
+        "denied"
+    );
 }
 
 #[test]

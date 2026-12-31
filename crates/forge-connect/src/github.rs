@@ -434,14 +434,17 @@ pub fn with_offline_fallback<T>(
     cached: Option<(T, i64)>,
     now_ms: i64,
 ) -> FetchOutcome<T> {
-    if let FetchOutcome::Stale { reason, .. } = &outcome
-        && let Some((value, cached_at_ms)) = cached
-    {
-        return FetchOutcome::Stale {
-            value,
-            age_ms: now_ms.saturating_sub(cached_at_ms),
-            reason: reason.clone(),
+    if let Some((value, cached_at_ms)) = cached {
+        let reason = match &outcome {
+            FetchOutcome::Stale { reason, .. } => Some(reason.as_str()),
+            FetchOutcome::Denied { message, .. } if message.starts_with(OFFLINE_PREFIX) => {
+                Some(message.as_str())
+            }
+            _ => None,
         };
+        if let Some(reason) = reason {
+            return stale_from_cache(value, cached_at_ms, now_ms, reason);
+        }
     }
     outcome
 }
@@ -582,10 +585,12 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
     ParsedEnvelope::Ok { data, rate }
 }
 
+const OFFLINE_PREFIX: &str = "offline: ";
+
 fn outcome_from_transport<T>(err: TransportError, now_ms: i64) -> FetchOutcome<T> {
     match err {
         TransportError::Offline(msg) => FetchOutcome::Denied {
-            message: format!("offline: {msg}"),
+            message: format!("{OFFLINE_PREFIX}{msg}"),
             fetched_at_ms: now_ms,
         },
         TransportError::Failed(msg) => FetchOutcome::Denied {
