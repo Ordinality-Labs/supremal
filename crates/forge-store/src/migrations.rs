@@ -8,10 +8,12 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 15;
+pub const CURRENT_SCHEMA_VERSION: u32 = ACCOUNTS_SCHEMA_VERSION;
 
 pub(crate) const CI_EVIDENCE_SCHEMA_VERSION: u32 = 14;
 pub(crate) const REVIEW_SCHEMA_VERSION: u32 = 13;
+pub(crate) const RESULT_APPLICABILITY_SCHEMA_VERSION: u32 = 15;
+pub(crate) const ACCOUNTS_SCHEMA_VERSION: u32 = 16;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -39,26 +41,49 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
         });
     }
 
-    let mut version = current;
-    while version < CURRENT_SCHEMA_VERSION {
-        let next = version + 1;
-        if current > 0 && version > 0 {
-            let backup = backup_path_for(db_path, version);
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            std::fs::copy(db_path, &backup)?;
-        }
-        let result = if next == 10 {
-            let canonical = std::fs::canonicalize(db_path)?;
-            migrate_credential_keys(conn, &canonical)
-        } else {
-            apply_migration(conn, next)
-        };
-        result.map_err(|err| StoreError::Migration {
-            version: next,
-            message: err.to_string(),
-        })?;
-        version = next;
+    if current == CURRENT_SCHEMA_VERSION {
+        return Ok(());
     }
+
+    if current > 0 {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    // Batch fsyncs across multi-step migrations: running each intermediate
+    // step under `synchronous = OFF` avoids dozens of per-step
+    // FlushFileBuffers calls and WAL truncations on Windows, then restores
+    // `synchronous = FULL` and checkpoints durably once all steps finish.
+    conn.execute_batch("PRAGMA synchronous = OFF;")?;
+    let migrate_result = (|| -> Result<(), StoreError> {
+        let mut version = current;
+        while version < CURRENT_SCHEMA_VERSION {
+            let next = version + 1;
+            if current > 0 && version > 0 {
+                if version > current {
+                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                }
+                let backup = backup_path_for(db_path, version);
+                std::fs::copy(db_path, &backup)?;
+            }
+            let result = if next == 10 {
+                let canonical = std::fs::canonicalize(db_path)?;
+                migrate_credential_keys(conn, &canonical)
+            } else {
+                apply_migration(conn, next)
+            };
+            result.map_err(|err| StoreError::Migration {
+                version: next,
+                message: err.to_string(),
+            })?;
+            version = next;
+        }
+        Ok(())
+    })();
+
+    let restore_result = conn.execute_batch("PRAGMA synchronous = FULL;");
+    migrate_result?;
+    restore_result?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
 
     Ok(())
 }
@@ -404,7 +429,30 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
-        15 => {
+        RESULT_APPLICABILITY_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE check_input_declarations (
+                    check_name TEXT NOT NULL PRIMARY KEY,
+                    declaration TEXT NOT NULL,
+                    history TEXT NOT NULL,
+                    reuse_enabled INTEGER NOT NULL DEFAULT 0 CHECK (reuse_enabled IN (0, 1))
+                );
+                CREATE TABLE result_reuse_log (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    check_name TEXT NOT NULL,
+                    source_result_id TEXT NOT NULL,
+                    source_tree TEXT NOT NULL,
+                    target_tree TEXT NOT NULL,
+                    matched_inputs TEXT NOT NULL
+                );
+                CREATE INDEX idx_result_reuse_log_check ON result_reuse_log (check_name, seq);
+                INSERT INTO schema_migrations (version) VALUES (15);
+                PRAGMA user_version = 15;",
+            )?;
+            tx.commit()
+        }
+        ACCOUNTS_SCHEMA_VERSION => {
             let tx = conn.transaction()?;
             tx.execute_batch(
                 r#"
@@ -539,8 +587,33 @@ mod tests {
         drop(conn);
         assert_empty(12);
 
+        let mut conn = Connection::open(&db).unwrap();
+        apply_migration(&mut conn, REVIEW_SCHEMA_VERSION).unwrap();
+        apply_migration(&mut conn, CI_EVIDENCE_SCHEMA_VERSION).unwrap();
+        conn.execute(
+            "INSERT INTO ci_results (provider, instance, repository, reporter_trust)
+                VALUES ('github', 'github.com', 'owner/repo', 'unknown')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let reader = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert!(reader.check_input_declaration("lint").unwrap().is_none());
+        assert!(!reader.result_reuse_policy("lint").unwrap().enabled);
+        assert!(reader.result_reuse_log(None).unwrap().is_empty());
+        assert_eq!(reader.schema_version().unwrap(), CI_EVIDENCE_SCHEMA_VERSION);
+        drop(reader);
+
         let store = crate::SqliteStore::open(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT count(*) FROM ci_results", [], |row| row
+                    .get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
         assert!(store.list_review_items().unwrap().is_empty());
         assert!(store.list_review_drafts().unwrap().is_empty());
         drop(store);
@@ -846,6 +919,40 @@ mod tests {
             );
         }
         drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn multi_step_migration_restores_full_synchronous_and_writes_valid_step_backups() {
+        let db = crate::tests::temp_db("migration-sync-and-backups");
+        let mut connection = Connection::open(&db).unwrap();
+        apply_migration(&mut connection, 1).unwrap();
+        drop(connection);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let sync_mode: i64 = store
+            .conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sync_mode, 2, "PRAGMA synchronous must be restored to FULL");
+
+        for version in 1..CURRENT_SCHEMA_VERSION {
+            let backup_path = backup_path_for(&db, version);
+            assert!(
+                backup_path.exists(),
+                "expected backup for v{version} at {}",
+                backup_path.display()
+            );
+            let backup = Connection::open(&backup_path).unwrap();
+            assert_eq!(read_user_version(&backup).unwrap(), version);
+            let integrity: String = backup
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+        }
+
+        drop(store);
         crate::tests::cleanup(&db);
     }
 }
