@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -54,7 +54,7 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
     Ok(())
 }
 
-fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::Error> {
+pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::Error> {
     match version {
         1 => {
             let tx = conn.transaction()?;
@@ -142,7 +142,7 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
         3 => {
             let tx = conn.transaction()?;
             tx.execute_batch(
-                "DROP TABLE rehearsal_cache;
+                "DROP TABLE IF EXISTS rehearsal_cache;
                 CREATE TABLE rehearsal_cache (
                     kind TEXT NOT NULL CHECK (kind IN ('trunk', 'pair')),
                     left_commit TEXT NOT NULL,
@@ -160,6 +160,43 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
             tx.commit()
         }
         4 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS action_grants (
+                    id TEXT PRIMARY KEY,
+                    actor TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    max_class TEXT NOT NULL,
+                    kinds TEXT NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    rate_limit_count INTEGER NOT NULL,
+                    rate_limit_window_ms INTEGER NOT NULL,
+                    issued_by TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS action_log (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    action_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    event_kind TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    initiator TEXT NOT NULL,
+                    agent TEXT,
+                    executor TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    grant_id TEXT,
+                    detail TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_action_log_action ON action_log (action_id, seq);
+                CREATE INDEX IF NOT EXISTS idx_action_log_grant_sends ON action_log (grant_id, created_at_ms)
+                    WHERE state = 'sending';
+                INSERT INTO schema_migrations (version) VALUES (4);
+                PRAGMA user_version = 4;",
+            )?;
+            tx.commit()
+        }
+        5 => {
             let tx = conn.transaction()?;
             tx.execute_batch(
                 r#"
@@ -228,6 +265,63 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_four_preserves_rehearsal_cache_on_main() {
+        let db = crate::tests::temp_db("migration-four-main");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=3 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch("INSERT INTO rehearsal_cache VALUES ('pair', 'left', 'right', 'attrs', 1, 'tree', '[]', 0);").unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(store.list_grants().unwrap().is_empty());
+        let backup = Connection::open(backup_path_for(&db, 3)).unwrap();
+        assert_eq!(read_user_version(&backup).unwrap(), 3);
+        for conn in [&store.conn, &backup] {
+            let tree: String = conn
+                .query_row(
+                    "SELECT tree_oid FROM rehearsal_cache WHERE attributes = 'attrs'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(tree, "tree");
+        }
+        drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_four_preserves_data_from_the_action_branch_schema() {
+        let db = crate::tests::temp_db("migration-four-actions");
+        let mut conn = Connection::open(&db).unwrap();
+        apply_migration(&mut conn, 1).unwrap();
+        apply_migration(&mut conn, 4).unwrap();
+        conn.execute_batch(
+            "UPDATE schema_migrations SET version = 2 WHERE version = 4;
+             PRAGMA user_version = 2;
+             INSERT INTO action_grants VALUES ('grant', 'agent', 'org/repo', 'A1', 'add_label', 30, 1, 1, 'person', 0);",
+        ).unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(store.get_grant("grant").unwrap().unwrap().actor, "agent");
+        assert!(
+            store
+                .conn
+                .prepare("SELECT attributes FROM rehearsal_cache")
+                .is_ok()
+        );
+        let backup = Connection::open(backup_path_for(&db, 2)).unwrap();
+        assert_eq!(read_user_version(&backup).unwrap(), 2);
+        drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
 
     #[test]
     fn migration_two_preserves_v1_data_and_backup() {
