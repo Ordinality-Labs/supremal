@@ -3,6 +3,9 @@
 mod github;
 
 use std::fmt;
+use std::io::Read;
+use std::process::{Child, ExitStatus};
+use std::time::Duration;
 
 use forge_core::action::{
     ActionActors, ActionClass, ActionDenial, ActionKind, ActionPreview, ActionState, ActorRole,
@@ -15,7 +18,69 @@ use forge_store::{
 
 use crate::TransportError;
 
-pub use github::{AddLabelAction, GhCliActionTransport, GitHubSubject};
+pub use github::{AddLabelAction, GhCliActionTransport, GitHubRefresh, GitHubSubject};
+
+#[cfg(test)]
+mod stop_tests;
+
+/// A transport must use this at the actual local handoff, not during preparation
+/// or while waiting for the response.
+pub struct Dispatch<'a> {
+    store: &'a SqliteStore,
+    generation: i64,
+}
+
+impl<'a> Dispatch<'a> {
+    pub(crate) fn new(store: &'a SqliteStore, generation: i64) -> Self {
+        Self { store, generation }
+    }
+
+    pub fn start<T>(
+        &self,
+        initiate: impl FnOnce() -> Result<T, TransportError>,
+    ) -> Result<T, TransportError> {
+        let _fence = self
+            .store
+            .automation_fence(self.generation)
+            .map_err(|error| TransportError::Failed(error.to_string()))?;
+        initiate()
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn wait_for_child(
+        &self,
+        mut child: Child,
+    ) -> Result<(ExitStatus, Vec<u8>), TransportError> {
+        let error = || TransportError::Failed("dispatched request outcome unconfirmed".to_owned());
+        let stdout = child.stdout.take();
+        std::thread::scope(|scope| {
+            let read = scope.spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut stdout) = stdout {
+                    stdout.read_to_end(&mut bytes)?;
+                }
+                Ok::<_, std::io::Error>(bytes)
+            });
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None)
+                        if matches!(self.store.is_automation_stopped(), Ok(false))
+                            && matches!(self.store.automation_generation(), Ok(generation) if generation == self.generation) =>
+                        {}
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(error());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }?;
+            let bytes = read.join().map_err(|_| error())?.map_err(|_| error())?;
+            Ok((status, bytes))
+        })
+    }
+}
 
 pub trait ActionTransport {
     fn read_revision(&self, repository: &str, target: &str) -> Result<String, TransportError>;
@@ -25,7 +90,11 @@ pub trait ActionTransport {
     fn read_effect_applied(&self, preview: &ActionPreview) -> Result<bool, TransportError>;
 
     /// Execute exactly the previewed effect. A0 actions must not mutate the host.
-    fn send(&self, preview: &ActionPreview) -> Result<String, TransportError>;
+    fn send(
+        &self,
+        preview: &ActionPreview,
+        dispatch: Dispatch<'_>,
+    ) -> Result<String, TransportError>;
 
     /// Additional provider permission checks where the host exposes them.
     fn permission_allowed(&self, _preview: &ActionPreview) -> Result<bool, TransportError> {
@@ -39,6 +108,15 @@ pub struct ActionRequest {
     pub actors: ActionActors,
     pub grant_id: Option<String>,
     pub approval: Option<HumanApproval>,
+}
+
+impl ActionRequest {
+    pub fn matches_record(&self, record: &ActionRecord) -> bool {
+        record.id == self.id
+            && record.idempotency_key == self.preview.idempotency_key
+            && record.payload == intent_payload(self)
+            && record.grant_id == self.grant_id
+    }
 }
 
 /// Conditions are supplied by the trusted caller at each check, not snapshotted
@@ -88,25 +166,29 @@ impl From<GrantError> for ActionError {
     }
 }
 
-pub struct ActionPipeline<'a, T> {
+pub struct ActionPipeline<'a, T: ?Sized> {
     store: &'a mut SqliteStore,
     transport: &'a T,
 }
 
-impl<'a, T: ActionTransport> ActionPipeline<'a, T> {
+impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
     pub fn new(store: &'a mut SqliteStore, transport: &'a T) -> Self {
         Self { store, transport }
     }
 
     pub fn create_grant(&mut self, grant: &Grant, now_ms: i64) -> Result<(), ActionError> {
+        let generation = self.store.automation_generation()?;
         validate_grant_create(grant)?;
         if grant.expires_at_ms <= now_ms || self.store.get_grant(&grant.id)?.is_some() {
             return Err(ActionError::Invalid("grant is expired or already exists"));
         }
-        Ok(self.store.save_grant(&grant_record(grant, now_ms))?)
+        Ok(self
+            .store
+            .save_grant_for_generation(&grant_record(grant, now_ms), generation)?)
     }
 
     pub fn widen_grant(&mut self, role: ActorRole, replacement: &Grant) -> Result<(), ActionError> {
+        let generation = self.store.automation_generation()?;
         validate_grant_widen(role, replacement)?;
         let existing = self
             .store
@@ -117,9 +199,10 @@ impl<'a, T: ActionTransport> ActionPipeline<'a, T> {
                 "grant actor and repository cannot change",
             ));
         }
-        Ok(self
-            .store
-            .save_grant(&grant_record(replacement, existing.created_at_ms))?)
+        Ok(self.store.save_grant_for_generation(
+            &grant_record(replacement, existing.created_at_ms),
+            generation,
+        )?)
     }
 
     pub fn renew_grant(
@@ -128,6 +211,7 @@ impl<'a, T: ActionTransport> ActionPipeline<'a, T> {
         id: &str,
         expires_at_ms: i64,
     ) -> Result<(), ActionError> {
+        let generation = self.store.automation_generation()?;
         validate_grant_renew(role)?;
         let mut record = self
             .store
@@ -137,7 +221,7 @@ impl<'a, T: ActionTransport> ActionPipeline<'a, T> {
             return Err(ActionError::Invalid("renewal must extend the grant expiry"));
         }
         record.expires_at_ms = expires_at_ms;
-        Ok(self.store.save_grant(&record)?)
+        Ok(self.store.save_grant_for_generation(&record, generation)?)
     }
 
     pub fn execute(
@@ -145,16 +229,17 @@ impl<'a, T: ActionTransport> ActionPipeline<'a, T> {
         request: &ActionRequest,
         mut conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
     ) -> Result<ActionRecord, ActionError> {
+        let generation = self.store.automation_generation()?;
+        if self.store.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped.into());
+        }
         let preview = &request.preview;
         let payload = intent_payload(request);
         let mut state = if let Some(existing) = self
             .store
             .get_action_by_idempotency_key(&preview.idempotency_key)?
         {
-            if existing.id != request.id
-                || existing.payload != payload
-                || existing.grant_id != request.grant_id
-            {
+            if !request.matches_record(&existing) {
                 return Err(ActionError::Invalid(
                     "idempotency key belongs to a different intent",
                 ));
@@ -163,6 +248,11 @@ impl<'a, T: ActionTransport> ActionPipeline<'a, T> {
                 .ok_or(ActionError::Invalid("unknown stored action state"))?
         } else {
             let now = conditions(preview)?.now_ms;
+            if self.store.is_automation_stopped()?
+                || self.store.automation_generation()? != generation
+            {
+                return Err(StoreError::AutomationStopped.into());
+            }
             let log = event(request, ActionState::Drafted, "intent", &payload, now);
             self.store.record_action_with_log(
                 &NewAction {
@@ -184,6 +274,11 @@ impl<'a, T: ActionTransport> ActionPipeline<'a, T> {
         };
 
         loop {
+            if self.store.is_automation_stopped()?
+                || self.store.automation_generation()? != generation
+            {
+                break;
+            }
             let (next, detail, now) = match state {
                 ActionState::Drafted => (
                     ActionState::Previewed,
@@ -207,7 +302,7 @@ impl<'a, T: ActionTransport> ActionPipeline<'a, T> {
                     }
                 }
                 ActionState::Approved | ActionState::NotSent => {
-                    if state == ActionState::NotSent && self.attempts(request)? >= 2 {
+                    if state == ActionState::NotSent && !self.can_retry(request)? {
                         break;
                     }
                     if !self.transport.permission_allowed(preview)? {
@@ -234,7 +329,10 @@ impl<'a, T: ActionTransport> ActionPipeline<'a, T> {
                                 live.now_ms,
                             )?;
                             // Once Sending is durable, a crash or error must go through read-back.
-                            let (next, detail) = match self.transport.send(preview) {
+                            let (next, detail) = match self
+                                .transport
+                                .send(preview, Dispatch::new(self.store, generation))
+                            {
                                 Ok(outcome) => (ActionState::Confirmed, outcome),
                                 Err(error) => (ActionState::Unconfirmed, error.to_string()),
                             };
@@ -302,6 +400,7 @@ impl<'a, T: ActionTransport> ActionPipeline<'a, T> {
         };
         Ok(authorize_and_recheck(
             &AuthorizationCheck {
+                automation_stopped: self.store.is_automation_stopped()?,
                 preview: &request.preview,
                 actors: &request.actors,
                 grant: grant.as_ref(),
@@ -315,13 +414,16 @@ impl<'a, T: ActionTransport> ActionPipeline<'a, T> {
         ))
     }
 
-    fn attempts(&self, request: &ActionRequest) -> Result<usize, ActionError> {
-        Ok(self
-            .store
-            .list_action_log(&request.id)?
+    fn can_retry(&self, request: &ActionRequest) -> Result<bool, ActionError> {
+        let log = self.store.list_action_log(&request.id)?;
+        Ok(!log
             .iter()
-            .filter(|log| log.entry.state == ActionState::Sending.as_str())
-            .count())
+            .any(|log| log.entry.event_kind == "automation_stopped")
+            && log
+                .iter()
+                .filter(|log| log.entry.state == ActionState::Sending.as_str())
+                .count()
+                < 2)
     }
 
     fn recover(

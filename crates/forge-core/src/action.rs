@@ -32,7 +32,10 @@ named_enum! {
     pub enum ActionKind {
         Read => "read", Compute => "compute", Rehearse => "rehearse",
         AddLabel => "add_label", Comment => "comment", PauseQueue => "pause_queue",
+        ReplyReview => "reply_review", ResolveThread => "resolve_thread",
+        ApproveReview => "approve_review", RequestChanges => "request_changes",
         ResumeQueue => "resume_queue", ChangePriority => "change_priority", RerunJob => "rerun_job",
+        DispatchJob => "dispatch_job", CancelJob => "cancel_job",
         PushBranch => "push_branch", OpenOrEditPr => "open_or_edit_pr",
         Merge => "merge", Publish => "publish", Spend => "spend", ChangePolicy => "change_policy",
         Delete => "delete", SwitchAuthority => "switch_authority",
@@ -45,10 +48,16 @@ impl ActionKind {
             Self::Read | Self::Compute | Self::Rehearse => ActionClass::A0,
             Self::AddLabel
             | Self::Comment
+            | Self::ReplyReview
+            | Self::ResolveThread
+            | Self::ApproveReview
+            | Self::RequestChanges
             | Self::PauseQueue
             | Self::ResumeQueue
             | Self::ChangePriority
-            | Self::RerunJob => ActionClass::A1,
+            | Self::RerunJob
+            | Self::DispatchJob
+            | Self::CancelJob => ActionClass::A1,
             Self::PushBranch | Self::OpenOrEditPr => ActionClass::A2,
             Self::Merge
             | Self::Publish
@@ -130,6 +139,10 @@ pub fn validate_grant_widen(role: ActorRole, replacement: &Grant) -> Result<(), 
 }
 
 pub fn validate_grant_renew(role: ActorRole) -> Result<(), GrantError> {
+    validate_automation_resume(role)
+}
+
+pub fn validate_automation_resume(role: ActorRole) -> Result<(), GrantError> {
     if role != ActorRole::Human {
         return Err(GrantError::HumanRequired);
     }
@@ -204,6 +217,7 @@ impl ActionState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionDenial {
+    AutomationStopped,
     InvalidPreview,
     Identity,
     HumanApproval,
@@ -217,6 +231,7 @@ pub enum ActionDenial {
 impl ActionDenial {
     pub const fn reason(self) -> &'static str {
         match self {
+            Self::AutomationStopped => "automation is stopped",
             Self::InvalidPreview => "incomplete or inconsistent preview",
             Self::Identity => "incomplete or inconsistent action identity",
             Self::HumanApproval => "this preview requires a person's approval",
@@ -237,6 +252,7 @@ pub enum Authorization {
 }
 
 pub struct AuthorizationCheck<'a> {
+    pub automation_stopped: bool,
     pub preview: &'a ActionPreview,
     pub actors: &'a ActionActors,
     pub grant: Option<&'a Grant>,
@@ -255,7 +271,9 @@ pub fn authorize_and_recheck(
 ) -> Authorization {
     let preview = check.preview;
     let actors = check.actors;
-    let denied = if !preview.is_complete() {
+    let denied = if check.automation_stopped {
+        Some(ActionDenial::AutomationStopped)
+    } else if !preview.is_complete() {
         Some(ActionDenial::InvalidPreview)
     } else if actors.account != preview.account
         || actors.initiator.trim().is_empty()
