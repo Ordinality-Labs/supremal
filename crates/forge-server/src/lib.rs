@@ -1,11 +1,14 @@
 //! Local forge server, stdio MCP, and background service state.
 
 pub mod accounts;
+pub mod api;
 pub mod claims;
 pub mod mcp;
 pub mod packet;
 pub mod service;
+pub mod views;
 pub mod web;
+pub mod why;
 
 pub use accounts::{
     AccountJobRegistry, DEFAULT_SHUTDOWN_TIMEOUT, DisconnectError, DisconnectSummary,
