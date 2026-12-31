@@ -20,7 +20,7 @@ use crate::contract::{
     ListChangedRequest, RecordRef, denied_read, repository_parts, unsupported_action,
     valid_identifier,
 };
-use crate::credentials::{CredentialStore, SystemCredentials};
+use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
 use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
     RevisionRecord, TransportError, TrunkTip,
@@ -161,7 +161,7 @@ impl GhCliTransport {
             profile,
             account,
             executable: "gh".into(),
-            credentials: Arc::new(SystemCredentials),
+            credentials: Arc::new(SystemSecretStore::new().map_err(transport_error)?),
         })
     }
 
