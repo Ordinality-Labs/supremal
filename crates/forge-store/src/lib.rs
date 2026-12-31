@@ -7,6 +7,7 @@ mod automation;
 pub mod claim;
 pub mod error;
 pub mod migrations;
+pub mod profile;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;
@@ -71,6 +72,14 @@ pub struct SqliteStore {
     _writer_lock: Option<WriterLock>,
 }
 
+pub struct ApiEvent {
+    pub seq: i64,
+    pub kind: String,
+    pub source_seq: i64,
+    pub changed_id: String,
+    pub state: Option<String>,
+}
+
 impl SqliteStore {
     /// Open the store for reading and writing, acquiring the single-writer lock.
     ///
@@ -78,6 +87,12 @@ impl SqliteStore {
     /// [`CURRENT_SCHEMA_VERSION`] without modifying them.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
+        #[cfg(unix)]
+        let profile = profile::Profile::from_database(&path);
+        #[cfg(unix)]
+        if let Some(profile) = &profile {
+            profile.secure_directory()?;
+        }
         let writer_lock = WriterLock::acquire(&path)?;
 
         // Check version read-only first when the file already exists so a newer
@@ -93,6 +108,10 @@ impl SqliteStore {
             }
         }
 
+        #[cfg(unix)]
+        if let Some(profile) = &profile {
+            profile.secure_database_files()?;
+        }
         let mut conn = Connection::open(&path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -288,6 +307,35 @@ impl SqliteStore {
                 .optional()
                 .map_err(StoreError::from),
         }
+    }
+
+    /// Read a bounded, ordered segment of the committed API change feed.
+    pub fn api_events_after(&self, after: i64, limit: u32) -> Result<Vec<ApiEvent>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.seq, e.kind, e.source_seq, COALESCE(a.action_id, o.native_id), a.state
+               FROM api_events e
+               LEFT JOIN action_log a ON e.kind = 'action' AND a.seq = e.source_seq
+               LEFT JOIN observations o ON e.kind = 'observation' AND o.seq = e.source_seq
+              WHERE e.seq > ?1 ORDER BY e.seq LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after, limit], |row| {
+            Ok(ApiEvent {
+                seq: row.get(0)?,
+                kind: row.get(1)?,
+                source_seq: row.get(2)?,
+                changed_id: row.get(3)?,
+                state: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn latest_api_event(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM api_events", [], |row| {
+                row.get(0)
+            })?)
     }
 
     /// Clear all derived view tables and rebuild them atomically by replaying
@@ -1062,8 +1110,8 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v1_database_to_v8_and_backfills_timestamps() {
-        let db = temp_db("migrate-v1-v8");
+    fn migrates_v1_database_to_v12_and_backfills_timestamps() {
+        let db = temp_db("migrate-v1-v12");
         {
             let conn = create_v1_database(&db);
             conn.execute(
@@ -1118,7 +1166,7 @@ mod tests {
         let store = SqliteStore::open(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert!(backup_path_for(&db, 1).exists());
-        assert!(backup_path_for(&db, 7).exists());
+        assert!(backup_path_for(&db, CURRENT_SCHEMA_VERSION - 1).exists());
         assert!(store.integrity_check().unwrap());
 
         assert_eq!(
@@ -1150,8 +1198,8 @@ mod tests {
     }
 
     #[test]
-    fn migrates_empty_v1_database_to_v8_with_null_last_observed_at_ms() {
-        let db = temp_db("migrate-empty-v1-v8");
+    fn migrates_empty_v1_database_to_v12_with_null_last_observed_at_ms() {
+        let db = temp_db("migrate-empty-v1-v12");
         {
             let conn = create_v1_database(&db);
             conn.execute(
