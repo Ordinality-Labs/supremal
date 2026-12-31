@@ -496,6 +496,42 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_rust_syntax_and_visibility_ratchet_without_other_diagnostics() {
+        let report = classify(&[
+            attempt(
+                "syntax",
+                ExitReason::Failed,
+                &["error: expected identifier, found keyword `fn`"],
+            ),
+            attempt(
+                "delimiter",
+                ExitReason::Failed,
+                &["error: mismatched closing delimiter: `}`"],
+            ),
+            attempt(
+                "visibility",
+                ExitReason::Failed,
+                &[
+                    "ERROR: pqvcs-cli-core: 72 unreferenced `pub` item(s) exceeds baseline cap of 71 (+1; narrow new internal items to `pub(crate)`).",
+                ],
+            ),
+            attempt(
+                "opaque",
+                ExitReason::Failed,
+                &["error: could not compile `pqvcs-cli` due to 1 previous error"],
+            ),
+        ]);
+        assert_eq!(report.failures.len(), 4);
+        for failure in &report.failures[..3] {
+            assert_eq!(failure.class, FailureClass::Code);
+        }
+        let signature = report.failures[2].signature.as_ref().unwrap();
+        assert_eq!(signature.check, "visibility-ratchet");
+        assert_eq!(signature.subject, "pqvcs-cli-core");
+        assert_eq!(report.failures[3].class, FailureClass::Unknown);
+    }
+
+    #[test]
     fn only_an_explicit_test_pass_in_a_matching_scope_is_flaky() {
         let failed = || attempt("failure", ExitReason::Failed, &[FAIL, FAIL]);
         let passed = || Attempt {

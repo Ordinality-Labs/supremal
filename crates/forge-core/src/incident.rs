@@ -94,7 +94,7 @@ pub const fn should_close_incident(later_trunk_verdict: CheckVerdict) -> bool {
 
 /// Reduce a failure diagnostic to a stable `(check, kind, subject)` signature.
 ///
-/// Supports file-size ratchet, Clippy, Rust compiler errors, cargo-nextest,
+/// Supports file-size and visibility ratchets, Clippy, Rust compiler errors, cargo-nextest,
 /// Python unittest, and a general fallback.
 pub fn parse_failure_signature<'a>(check: &'a str, diagnostic: &'a str) -> FailureSignature<'a> {
     let diagnostic = diagnostic.trim();
@@ -102,10 +102,16 @@ pub fn parse_failure_signature<'a>(check: &'a str, diagnostic: &'a str) -> Failu
     if let Some(sig) = parse_ratchet_signature(first_line) {
         return sig;
     }
+    if let Some(sig) = parse_visibility_ratchet_signature(first_line) {
+        return sig;
+    }
     if let Some(sig) = parse_rustc_signature(check, first_line) {
         return sig;
     }
     if let Some(sig) = parse_clippy_signature(check, diagnostic) {
+        return sig;
+    }
+    if let Some(sig) = parse_rust_syntax_signature(check, first_line) {
         return sig;
     }
     if let Some(sig) = parse_nextest_signature(check, first_line) {
@@ -178,6 +184,42 @@ pub fn parse_rustc_signature<'a>(check: &'a str, line: &'a str) -> Option<Failur
         check,
         kind: "compile-error",
         subject: code.trim().into(),
+    })
+}
+
+fn parse_visibility_ratchet_signature(line: &str) -> Option<FailureSignature<'_>> {
+    let (package, detail) = line.strip_prefix("ERROR: ")?.split_once(": ")?;
+    let (count, cap) = detail.split_once(" unreferenced `pub` item(s) exceeds baseline cap of ")?;
+    count.parse::<u64>().ok()?;
+    cap.split_whitespace().next()?.parse::<u64>().ok()?;
+    Some(FailureSignature {
+        check: "visibility-ratchet",
+        kind: "over-baseline",
+        subject: package.into(),
+    })
+}
+
+fn parse_rust_syntax_signature<'a>(check: &'a str, line: &'a str) -> Option<FailureSignature<'a>> {
+    let detail = line.strip_prefix("error: ")?;
+    let is_syntax_error = [
+        "expected one of ",
+        "expected identifier, ",
+        "expected expression, ",
+        "expected item, ",
+        "expected type, ",
+        "expected pattern, ",
+        "expected `",
+        "mismatched closing delimiter:",
+        "unexpected closing delimiter:",
+        "this file contains an unclosed delimiter",
+        "unknown start of token:",
+    ]
+    .iter()
+    .any(|prefix| detail.starts_with(prefix));
+    is_syntax_error.then(|| FailureSignature {
+        check,
+        kind: "compile-error",
+        subject: detail.into(),
     })
 }
 
