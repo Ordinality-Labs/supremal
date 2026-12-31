@@ -9,7 +9,7 @@ use forge_server::{
     ForgeServer, HttpStopRequest, ServerConfig, ServerError, generate_session_token,
     read_descriptor, remove_descriptor, send_emergency_stop,
 };
-use forge_store::{EmergencyStopRequest, SqliteStore, StoreError};
+use forge_store::{EmergencyStopRequest, SqliteStore, StorageConfig, StoreError};
 
 mod auth;
 mod claim;
@@ -457,7 +457,10 @@ fn cmd_incident(json: bool) -> ExitCode {
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {
-    let response = views::doctor(forge_store::queue_pause_warnings());
+    let config = StorageConfig::load(&StorageConfig::data_root(
+        SqliteStore::configured_path().as_deref(),
+    ));
+    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref());
     if json {
         println!("{response}");
     } else {
@@ -484,7 +487,11 @@ fn cmd_doctor(json: bool) -> ExitCode {
             }
         }
     }
-    ExitCode::from(EXIT_OK)
+    ExitCode::from(if response["ok"] == true {
+        EXIT_OK
+    } else {
+        EXIT_FAILED
+    })
 }
 
 fn cmd_report_landing(json: bool) -> ExitCode {
