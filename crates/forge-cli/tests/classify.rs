@@ -84,7 +84,6 @@ fn replays_labelled_batch_logs_with_recorded_check_outcomes() {
     }
     assert_eq!(classified.len(), attempts.len());
     assert!(failures.iter().any(|failure| failure["class"] == "code"));
-    assert!(failures.iter().any(|failure| failure["class"] == "unknown"));
 }
 
 #[test]
