@@ -11,6 +11,7 @@ mod classify;
 mod diff;
 mod export;
 mod fixture;
+mod mirror;
 mod packet;
 mod profile;
 mod refresh;
@@ -55,6 +56,7 @@ fn main() -> ExitCode {
         "budget" => return budget::run(&args[1..]),
         "classify" => return classify::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
+        "mirror" => return mirror::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),

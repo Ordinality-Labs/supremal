@@ -14,6 +14,7 @@ pub mod export;
 mod filesystem;
 mod git_data;
 pub mod migrations;
+pub mod mirror;
 pub mod profile;
 mod queue_pauses;
 pub mod records;

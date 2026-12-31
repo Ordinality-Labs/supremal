@@ -18,6 +18,7 @@ pub mod diff;
 pub mod failure_class;
 pub mod incident;
 pub mod landing_order;
+pub mod mirror;
 pub mod next_step;
 pub mod packet;
 pub mod queue_control;
