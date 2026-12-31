@@ -206,9 +206,12 @@ impl ManagedMirror {
             }
         }
 
+        let changed_tree = config.tools.values().any(|tools| tools.generator.is_some())
+            && tree != git.text(&["rev-parse", &format!("{trunk}^{{tree}}")])?;
         let mut files = Vec::new();
         for rule in &config.files.files {
             let path = &rule.path;
+            let tools = &config.tools[path];
             let mut blobs = BTreeMap::new();
             for rev in
                 std::iter::once(&trunk).chain(changes.iter().flat_map(|(base, head)| [base, head]))
@@ -221,10 +224,12 @@ impl ManagedMirror {
                 .iter()
                 .map(|(base, head)| (blobs[base].as_deref(), blobs[head].as_deref()))
                 .collect::<Vec<_>>();
-            if !affected.contains(path) && snapshots.iter().all(|(base, head)| base == head) {
+            if !(affected.contains(path)
+                || snapshots.iter().any(|(base, head)| base != head)
+                || changed_tree && tools.generator.is_some())
+            {
                 continue;
             }
-            let tools = &config.tools[path];
             let mut tables = BTreeMap::new();
             for blob in blobs.values().map(Option::as_deref) {
                 if let std::collections::btree_map::Entry::Vacant(entry) = tables.entry(blob) {

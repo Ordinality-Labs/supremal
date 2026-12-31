@@ -214,6 +214,44 @@ assert "candidate script" in (tree / "generate.py").read_text()
 }
 
 #[test]
+fn source_only_edit_regenerates_within_the_existing_budget() {
+    let repo = Repo::new();
+    repo.write("counts.json", r#"{"total": 2}"#);
+    repo.write("data.txt", "first\nsecond\n");
+    repo.write(
+        "generate.py",
+        r#"
+import json, pathlib, sys
+data = pathlib.Path(sys.argv[1]) / "data.txt"
+print(json.dumps({"total": len(data.read_text().splitlines())}))
+"#,
+    );
+    repo.write(
+        "check.py",
+        r#"
+import json, pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+assert json.loads((tree / sys.argv[2]).read_text()) == {"total": 1}
+"#,
+    );
+    repo.config("counts.json", "regenerate", None, Some("generate.py"));
+    repo.commit("trunk");
+    repo.git(&["switch", "-c", "change"]);
+    repo.write("data.txt", "first\n");
+    repo.commit("change");
+
+    let patch = repo
+        .mirror()
+        .resolve_derived_files("main", &["change"])
+        .unwrap()
+        .unwrap();
+    repo.apply(&patch);
+    let result: Value =
+        serde_json::from_slice(&fs::read(repo.source.join("counts.json")).unwrap()).unwrap();
+    assert_eq!(result, json!({"total": 1}));
+}
+
+#[test]
 fn regeneration_refuses_caps_beyond_the_changes() {
     let repo = Repo::new();
     repo.write("counts.json", r#"{"total": 1}"#);
