@@ -4,7 +4,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use forge_core::account::AccountId;
 use forge_core::action::{ActionKind, ActionPreview, ActionState, ActionTarget};
+use forge_store::profile::Profile;
 use forge_store::{
     ActionRecord, PersistedQueuePause, QueuePauseUpdate, SqliteStore, StopStoreSummary, StoreError,
 };
@@ -12,8 +14,9 @@ use serde_json::Value;
 
 use crate::TransportError;
 use crate::action::{ActionTransport, GhCliActionTransport};
+use crate::github::GhCliTransport;
 use crate::mergify::{HostPause, read_configured_queue_pause};
-use crate::queue_control::{ACTIVE_GH_ACCOUNT, valid_repository};
+use crate::queue_control::valid_repository;
 
 #[derive(Debug)]
 pub struct StopReport {
@@ -51,7 +54,10 @@ pub fn stop_all_automation(
     now_ms: i64,
     reason: &str,
 ) -> Result<StopReport, StoreError> {
-    stop_with_reader(path, now_ms, reason, read_configured_effect)
+    let profile = Profile::from_database(path);
+    stop_with_reader(path, now_ms, reason, move |preview| {
+        read_configured_effect(preview, profile.as_ref())
+    })
 }
 
 struct ReadBack {
@@ -82,14 +88,18 @@ fn observed_effect(applied: bool) -> Result<ReadBack, TransportError> {
     }
 }
 
-fn read_configured_effect(preview: &ActionPreview) -> Result<ReadBack, TransportError> {
+fn read_configured_effect(
+    preview: &ActionPreview,
+    profile: Option<&Profile>,
+) -> Result<ReadBack, TransportError> {
     match preview.action_kind {
-        ActionKind::AddLabel if preview.account == ACTIVE_GH_ACCOUNT => {
-            GhCliActionTransport::read_effect_with_active_login(preview).and_then(observed_effect)
+        ActionKind::AddLabel => {
+            let account = AccountId::parse(&preview.account).ok_or_else(unknown)?;
+            let profile = profile.ok_or_else(unknown)?.clone();
+            GhCliActionTransport::new(GhCliTransport::new(profile, account)?)
+                .read_effect_applied(preview)
+                .and_then(observed_effect)
         }
-        ActionKind::AddLabel => GhCliActionTransport::new(&preview.account)
-            .read_effect_applied(preview)
-            .and_then(observed_effect),
         ActionKind::PauseQueue | ActionKind::ResumeQueue
             if valid_repository(&preview.target.repository) =>
         {

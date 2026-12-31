@@ -7,6 +7,7 @@ mod automation;
 pub mod claim;
 pub mod error;
 pub mod migrations;
+pub mod profile;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;
@@ -72,6 +73,14 @@ pub struct SqliteStore {
     _writer_lock: Option<WriterLock>,
 }
 
+pub struct ApiEvent {
+    pub seq: i64,
+    pub kind: String,
+    pub source_seq: i64,
+    pub changed_id: String,
+    pub state: Option<String>,
+}
+
 impl SqliteStore {
     /// Open the store for reading and writing, acquiring the single-writer lock.
     ///
@@ -79,6 +88,12 @@ impl SqliteStore {
     /// [`CURRENT_SCHEMA_VERSION`] without modifying them.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
+        #[cfg(unix)]
+        let profile = profile::Profile::from_database(&path);
+        #[cfg(unix)]
+        if let Some(profile) = &profile {
+            profile.secure_directory()?;
+        }
         let writer_lock = WriterLock::acquire(&path)?;
 
         // Check version read-only first when the file already exists so a newer
@@ -94,6 +109,10 @@ impl SqliteStore {
             }
         }
 
+        #[cfg(unix)]
+        if let Some(profile) = &profile {
+            profile.secure_database_files()?;
+        }
         let mut conn = Connection::open(&path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -230,6 +249,35 @@ impl SqliteStore {
         })?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    /// Read a bounded, ordered segment of the committed API change feed.
+    pub fn api_events_after(&self, after: i64, limit: u32) -> Result<Vec<ApiEvent>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.seq, e.kind, e.source_seq, COALESCE(a.action_id, o.native_id), a.state
+               FROM api_events e
+               LEFT JOIN action_log a ON e.kind = 'action' AND a.seq = e.source_seq
+               LEFT JOIN observations o ON e.kind = 'observation' AND o.seq = e.source_seq
+              WHERE e.seq > ?1 ORDER BY e.seq LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after, limit], |row| {
+            Ok(ApiEvent {
+                seq: row.get(0)?,
+                kind: row.get(1)?,
+                source_seq: row.get(2)?,
+                changed_id: row.get(3)?,
+                state: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn latest_api_event(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM api_events", [], |row| {
+                row.get(0)
+            })?)
     }
 
     /// Clear all derived view tables and rebuild them atomically by replaying
@@ -1031,30 +1079,14 @@ mod tests {
     fn migrates_v1_actions_table_to_v2_with_backup_and_backfill() {
         let db = temp_db("migrate-v1-v2");
         {
-            let conn = Connection::open(&db).unwrap();
-            conn.execute_batch(
-                r#"
-                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
-                INSERT INTO schema_migrations (version) VALUES (1);
-                CREATE TABLE actions (
-                    id TEXT PRIMARY KEY,
-                    idempotency_key TEXT NOT NULL UNIQUE,
-                    action_class TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    actor TEXT NOT NULL,
-                    account TEXT NOT NULL,
-                    grant_id TEXT,
-                    payload TEXT NOT NULL,
-                    outcome TEXT,
-                    created_at_ms INTEGER NOT NULL,
-                    updated_at_ms INTEGER NOT NULL
-                );
-                INSERT INTO actions
+            let mut conn = Connection::open(&db).unwrap();
+            migrations::apply_migration(&mut conn, 1).unwrap();
+            conn.execute(
+                "INSERT INTO actions
                     (id, idempotency_key, action_class, state, actor, account, grant_id, payload, outcome, created_at_ms, updated_at_ms)
-                VALUES
-                    ('legacy-1', 'idem-legacy', 'A1', 'confirmed', 'daniel', 'acct-1', 'grant-1', '{}', 'ok', 10, 11);
-                PRAGMA user_version = 1;
-                "#,
+                 VALUES
+                    ('legacy-1', 'idem-legacy', 'A1', 'confirmed', 'daniel', 'acct-1', 'grant-1', '{}', 'ok', 10, 11)",
+                [],
             )
             .unwrap();
         }

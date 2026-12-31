@@ -132,6 +132,10 @@ impl MergifyQueuePauseTransport for Transport {
 }
 
 impl GitHubPrLabelTransport for Transport {
+    fn account(&self) -> String {
+        "github:github.com:1".to_owned()
+    }
+
     fn add_label(
         &mut self,
         repository: &str,
@@ -230,6 +234,30 @@ fn a_ready_repair_lands_ahead_of_five_queued_changes() {
     );
     fixture.reconcile(READY, Some(GRANT)).unwrap();
     assert_eq!(fixture.host.borrow().writes, ["PUT", "label", "DELETE"]);
+    let store = SqliteStore::open_readonly(&fixture.db).unwrap();
+    let action = store
+        .list_actions()
+        .unwrap()
+        .into_iter()
+        .find(|action| {
+            action
+                .attribution
+                .account
+                .as_deref()
+                .is_some_and(|account| account.starts_with("github:"))
+        })
+        .unwrap();
+    assert_eq!(
+        action.attribution.account.as_deref(),
+        Some("github:github.com:1")
+    );
+    let events = store.list_action_log(&action.id).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(
+        events.iter().all(
+            |event| Some(event.entry.account.as_str()) == action.attribution.account.as_deref()
+        )
+    );
     assert_eq!(fixture.host.borrow_mut().land_next(), Some(6));
     assert!(fixture.reconcile(PASSING, Some(GRANT)).unwrap().is_empty());
     assert_eq!(fixture.host.borrow_mut().land_next(), Some(1));
