@@ -10,6 +10,7 @@ pub mod migrations;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;
+pub mod review;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};

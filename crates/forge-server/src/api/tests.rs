@@ -6,6 +6,10 @@ use forge_connect::TransportError;
 use forge_connect::action::{ActionTransport, Dispatch};
 use forge_core::action::{ActionClass, ActionKind, ActionPreview, ActorRole, Grant};
 use forge_core::claim::{Actor, Delegation, Scope, Work};
+use forge_core::review::{
+    AllowedNow, FourFacts, HostApproval, HostSays, ProofVerifies, ReviewAccount, ReviewInboxItem,
+    ReviewItemKind, ReviewTarget, SupremalSaw,
+};
 use forge_store::ObservationInput;
 
 use super::*;
@@ -202,10 +206,14 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
             );
             assert_eq!(
                 status,
-                if method == "post" { 400 } else { 200 },
+                match (method.as_str(), path.as_str()) {
+                    ("post", "/api/v1/actions") | ("delete", "/api/v1/reviews/drafts") => 400,
+                    ("post", "/api/v1/reviews/drafts") => 415,
+                    _ => 200,
+                },
                 "{method} {path}: {body}"
             );
-            if method == "post" {
+            if method == "post" && path == "/api/v1/actions" {
                 assert!(body.contains("Idempotency-Key"));
             }
         }
@@ -221,6 +229,109 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
             expected
         );
     }
+}
+
+#[test]
+fn reviews_keep_four_facts_and_foreign_approval_context_separate() {
+    let db = Database::new();
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    let source = ReviewAccount {
+        provider: "git".into(),
+        instance: "forge-b.example".into(),
+        account: "reviewer".into(),
+    };
+    let repository = "owner/repo";
+    let change = "42";
+    store
+        .replace_review_items(
+            &source,
+            &[ReviewInboxItem {
+                id: "request-42".into(),
+                kind: ReviewItemKind::ReviewRequest,
+                target: ReviewTarget {
+                    source: source.clone(),
+                    repository: repository.into(),
+                    change: change.into(),
+                },
+                title: "Review change".into(),
+                facts: FourFacts {
+                    host_says: HostSays {
+                        approval_state: Some("review_required".into()),
+                        approval_rules: None,
+                    },
+                    supremal_saw: SupremalSaw {
+                        revision: "abc".into(),
+                        trunk: None,
+                        rehearsal: None,
+                        observed_at_ms: 42,
+                    },
+                    proof_verifies: ProofVerifies::NotRequired,
+                    allowed_now: AllowedNow {
+                        actions: vec![ActionKind::Comment],
+                    },
+                },
+                approvals: vec![HostApproval {
+                    provider: source.provider.clone(),
+                    instance: "forge-a.example".into(),
+                    repository: repository.into(),
+                    change: change.into(),
+                    reviewer: "alice".into(),
+                    decision: "approved".into(),
+                }],
+            }],
+        )
+        .unwrap();
+    drop(store);
+    let server = db.bind();
+    let inbox = get(&server, "/api/v1/reviews");
+    let item = &inbox["data"]["items"][0];
+    assert_eq!(item["next_action"], "review");
+    assert_eq!(item["host_says"]["approval_state"], "review_required");
+    assert_eq!(item["host_says"]["approvals"], json!([]));
+    assert_eq!(item["supremal_saw"]["revision"], "abc");
+    assert_eq!(item["proof_verifies"], "not_required");
+    assert_eq!(item["allowed_now"], json!(["comment"]));
+    assert_eq!(item["context_only"][0]["instance"], "forge-a.example");
+}
+
+#[test]
+fn review_drafts_are_saved_listed_and_deleted_locally() {
+    let db = Database::new();
+    let server = db.bind();
+    let path = "/api/v1/reviews/drafts";
+    assert_eq!(get(&server, path)["data"]["items"], json!([]));
+    let post = |value: Value| {
+        let data = value.to_string();
+        request(
+            &server,
+            &format!(
+                "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",
+                head(&server, "POST", path),
+                data.len(),
+            ),
+        )
+        .0
+    };
+    assert_eq!(post(json!({"id": "draft"})), 400);
+    let draft = json!({
+        "id": "draft", "provider": "github", "instance": "github.com", "account": "alice",
+        "repository": "owner/repo", "change": "42", "revision": "abc", "body": "local note"
+    });
+    assert_eq!(post(draft.clone()), 200);
+    assert_eq!(get(&server, path)["data"]["items"], json!([draft]));
+    let delete = || {
+        request(
+            &server,
+            &format!(
+                "{}\r\n",
+                head(&server, "DELETE", &format!("{path}?id=draft"))
+            ),
+        )
+        .0
+    };
+    assert_eq!(delete(), 200);
+    assert_eq!(delete(), 404);
+    assert_eq!(get(&server, path)["data"]["items"], json!([]));
 }
 
 fn append(store: &mut SqliteStore, id: &str) {

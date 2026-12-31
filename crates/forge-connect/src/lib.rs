@@ -5,6 +5,7 @@ pub mod github;
 pub mod mergify;
 pub mod model;
 pub mod queue_control;
+pub mod review;
 pub mod stop;
 
 pub use github::{GhCliTransport, GitHubConnector, stale_from_cache, with_offline_fallback};

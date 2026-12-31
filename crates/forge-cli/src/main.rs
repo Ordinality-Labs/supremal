@@ -7,6 +7,7 @@ mod claim;
 mod packet;
 mod refresh;
 mod rehearsal;
+mod review;
 mod serve;
 mod stop;
 mod suggest;
@@ -86,6 +87,9 @@ fn main() -> ExitCode {
     }
     if command == "packet" {
         return packet::run(rest);
+    }
+    if command == "reviews" {
+        return review::run(rest);
     }
     if command == "refresh" {
         return refresh::run(rest);

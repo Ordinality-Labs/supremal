@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_SCHEMA_VERSION: u32 = 9;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -267,6 +267,26 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 END;
                 INSERT INTO schema_migrations (version) VALUES (8);
                 PRAGMA user_version = 8;",
+            )?;
+            tx.commit()
+        }
+        9 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE review_items (
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (provider, instance, account, id)
+                );
+                CREATE TABLE review_drafts (
+                    id TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL
+                );
+                INSERT INTO schema_migrations (version) VALUES (9);
+                PRAGMA user_version = 9;",
             )?;
             tx.commit()
         }
