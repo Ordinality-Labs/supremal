@@ -20,6 +20,7 @@ mod rehearsal;
 pub mod result_applicability;
 pub mod review;
 pub mod roles;
+pub mod runner;
 mod sqlite_roles;
 mod storage_config;
 
