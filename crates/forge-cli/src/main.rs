@@ -1,6 +1,7 @@
 use std::env;
 use std::process::ExitCode;
 
+mod rehearse;
 mod suggest;
 
 const SCHEMA: &str = "ordinality.forge.v1";
@@ -69,14 +70,19 @@ fn main() -> ExitCode {
     while i < rest.len() {
         match rest[i].as_str() {
             "--json" => json = true,
-            "--input" if command == "suggest" && input.is_none() => {
+            "--input" if matches!(command, "suggest" | "rehearse") && input.is_none() => {
                 let Some(path) = rest.get(i + 1).filter(|path| !path.starts_with('-')) else {
-                    return suggest::usage();
+                    return if command == "rehearse" {
+                        rehearse::usage()
+                    } else {
+                        suggest::usage()
+                    };
                 };
                 input = Some(path.as_str());
                 i += 1;
             }
             "--input" if command == "suggest" => return suggest::usage(),
+            "--input" if command == "rehearse" => return rehearse::usage(),
             "--fail-on" => {
                 if command != "trunk" {
                     eprintln!("--fail-on is only supported by trunk");
@@ -113,6 +119,7 @@ fn main() -> ExitCode {
                 i += 1;
             }
             other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
+            other if other.starts_with('-') && command == "rehearse" => return rehearse::usage(),
             other if other.starts_with('-') => {
                 eprintln!("Usage: {NAME} --version [--json]");
                 return ExitCode::from(EXIT_FAILED);
@@ -129,6 +136,8 @@ fn main() -> ExitCode {
         "why" => cmd_why(json, &positional),
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
+        "rehearse" if positional.is_empty() => rehearse::run(json, input),
+        "rehearse" => rehearse::usage(),
         "suggest" if positional == ["order"] => suggest::run(json, input),
         "suggest" => suggest::usage(),
         "report" if positional == ["landing"] => cmd_report_landing(json),
