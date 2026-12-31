@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use forge_connect::action::{
-    ActionConditions, ActionPipeline, ActionRequest, Dispatch, GhCliActionTransport,
+    ActionConditions, ActionPipeline, ActionRequest, ActionTransport, Dispatch,
 };
 use forge_connect::review::{
     ReviewAction, ReviewExecution, ReviewInboxSource, ReviewTransport, sync_review_inbox,
@@ -222,8 +222,24 @@ fn actions() -> [ReviewAction; 5] {
     ]
 }
 
+struct GrantOnlyTransport;
+
+impl ActionTransport for GrantOnlyTransport {
+    fn read_revision(&self, _: &str, _: &str) -> Result<String, TransportError> {
+        unreachable!()
+    }
+
+    fn read_effect_applied(&self, _: &ActionPreview) -> Result<bool, TransportError> {
+        unreachable!()
+    }
+
+    fn send(&self, _: &ActionPreview, _: Dispatch<'_>) -> Result<String, TransportError> {
+        unreachable!()
+    }
+}
+
 fn install(store: &mut SqliteStore, preview: &ActionPreview) {
-    ActionPipeline::new(store, &GhCliActionTransport::new(&preview.account))
+    ActionPipeline::new(store, &GrantOnlyTransport)
         .create_grant(
             &Grant {
                 id: "review".into(),
