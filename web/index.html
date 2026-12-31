@@ -16,6 +16,7 @@
       <div role="tablist" aria-label="Forge views">
         <button type="button" role="tab" id="landing-tab" aria-controls="landing-panel" aria-selected="true" data-view="landing">Landing</button>
         <button type="button" role="tab" id="trunk-tab" aria-controls="trunk-panel" aria-selected="false" data-view="trunk" tabindex="-1">Trunk</button>
+        <button type="button" role="tab" id="reviews-tab" aria-controls="reviews-panel" aria-selected="false" data-view="reviews" tabindex="-1">Reviews</button>
       </div>
     </div>
   </header>
@@ -27,6 +28,11 @@
     </div>
     <div id="trunk-panel" role="tabpanel" aria-labelledby="trunk-tab" tabindex="0" hidden>
       <h1>Trunk</h1>
+      <div class="view-status" role="status"></div>
+      <div class="content"></div>
+    </div>
+    <div id="reviews-panel" role="tabpanel" aria-labelledby="reviews-tab" tabindex="0" hidden>
+      <h1>Reviews</h1>
       <div class="view-status" role="status"></div>
       <div class="content"></div>
     </div>

@@ -12,6 +12,7 @@ pub mod check_class;
 pub mod claim;
 pub mod culprit;
 pub mod derived;
+pub mod diff;
 pub mod incident;
 pub mod landing_order;
 pub mod next_step;
