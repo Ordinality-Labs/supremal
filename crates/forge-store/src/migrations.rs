@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_SCHEMA_VERSION: u32 = 9;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -249,22 +249,45 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
         }
         8 => {
             let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE api_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    source_seq INTEGER NOT NULL
+                );
+                INSERT INTO api_events (kind, source_seq)
+                    SELECT 'observation', seq FROM observations ORDER BY seq;
+                INSERT INTO api_events (kind, source_seq)
+                    SELECT 'action', seq FROM action_log ORDER BY seq;
+                CREATE TRIGGER api_observation_event AFTER INSERT ON observations BEGIN
+                    INSERT INTO api_events (kind, source_seq) VALUES ('observation', NEW.seq);
+                END;
+                CREATE TRIGGER api_action_event AFTER INSERT ON action_log BEGIN
+                    INSERT INTO api_events (kind, source_seq) VALUES ('action', NEW.seq);
+                END;
+                INSERT INTO schema_migrations (version) VALUES (8);
+                PRAGMA user_version = 8;",
+            )?;
+            tx.commit()
+        }
+        9 => {
+            let tx = conn.transaction()?;
             for kind in RecordKind::ALL {
                 let table = kind.table_name();
                 let sql = format!(
-                    "CREATE TABLE {table}_v8 (
+                    "CREATE TABLE {table}_v9 (
                         account TEXT NOT NULL,
                         id TEXT NOT NULL,
                         source_seq INTEGER NOT NULL,
                         payload TEXT NOT NULL,
                         PRIMARY KEY (account, id)
                     );
-                    INSERT INTO {table}_v8 (account, id, source_seq, payload)
+                    INSERT INTO {table}_v9 (account, id, source_seq, payload)
                     SELECT COALESCE(o.account, ''), v.id, v.source_seq, v.payload
                       FROM {table} AS v
                       LEFT JOIN observations AS o ON o.seq = v.source_seq;
                     DROP TABLE {table};
-                    ALTER TABLE {table}_v8 RENAME TO {table};"
+                    ALTER TABLE {table}_v9 RENAME TO {table};"
                 );
                 tx.execute_batch(&sql)?;
             }
@@ -344,6 +367,48 @@ mod tests {
                 .host_paused_at
                 .as_deref(),
             Some("host time")
+        );
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_eight_backfills_events_without_resetting_automation_state() {
+        let db = crate::tests::temp_db("migration-eight");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=7 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "UPDATE automation_state SET stopped = 1, generation = 3 WHERE singleton = 1;
+             INSERT INTO observations VALUES (1, 'github', 'github.com', 'bot', 'pull/42', 1, 1, 'digest', '{}');
+             INSERT INTO action_log VALUES (1, 'action-1', 'key', 'confirmed', 'confirmed',
+                 'bot', NULL, 'sup', 'login', NULL, 'confirmed', 2);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert!(store.is_automation_stopped().unwrap());
+        assert_eq!(store.automation_generation().unwrap(), 3);
+        assert!(backup_path_for(&db, 7).exists());
+        let events = store.api_events_after(0, 10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            (
+                events[0].seq,
+                events[0].kind.as_str(),
+                events[0].changed_id.as_str()
+            ),
+            (1, "observation", "pull/42")
+        );
+        assert_eq!(
+            (
+                events[1].seq,
+                events[1].kind.as_str(),
+                events[1].changed_id.as_str()
+            ),
+            (2, "action", "action-1")
         );
         drop(store);
         crate::tests::cleanup(&db);
