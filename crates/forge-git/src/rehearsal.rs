@@ -551,9 +551,35 @@ fn run_trusted_check(
     };
 
     let drain_stdout = deadline.saturating_duration_since(Instant::now());
-    let stdout_bytes = stdout_rx.recv_timeout(drain_stdout).unwrap_or_default();
+    let stdout_bytes = match stdout_rx.recv_timeout(drain_stdout) {
+        Ok(bytes) => bytes,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return CandidateCheckOutcome {
+                check: cfg.spec.name.clone(),
+                class: cfg.spec.class,
+                verdict: CheckVerdict::NotEvaluated,
+                reason: Some(NotEvaluatedReason::TimedOut),
+                used_trusted_trunk_tool: true,
+                diagnostic: Some(format!("timed out draining stdout after {:?}", cfg.timeout)),
+            };
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+    };
     let drain_stderr = deadline.saturating_duration_since(Instant::now());
-    let stderr_bytes = stderr_rx.recv_timeout(drain_stderr).unwrap_or_default();
+    let stderr_bytes = match stderr_rx.recv_timeout(drain_stderr) {
+        Ok(bytes) => bytes,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return CandidateCheckOutcome {
+                check: cfg.spec.name.clone(),
+                class: cfg.spec.class,
+                verdict: CheckVerdict::NotEvaluated,
+                reason: Some(NotEvaluatedReason::TimedOut),
+                used_trusted_trunk_tool: true,
+                diagnostic: Some(format!("timed out draining stderr after {:?}", cfg.timeout)),
+            };
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+    };
 
     if status.success() {
         CandidateCheckOutcome {

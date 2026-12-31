@@ -504,7 +504,7 @@ fn grandchild_holding_output_pipe_does_not_hang_past_timeout() {
             &trunk,
             &[QueuedHead {
                 change_id: 1,
-                revision: pr_1,
+                revision: pr_1.clone(),
             }],
             &[check],
         )
@@ -522,6 +522,41 @@ fn grandchild_holding_output_pipe_does_not_hang_past_timeout() {
     );
     assert_eq!(
         report.steps[0].checks[0].reason,
+        Some(NotEvaluatedReason::TimedOut)
+    );
+
+    // Also verify that if the check exits 0 immediately while a grandchild keeps
+    // stdout open past the deadline, the candidate is marked TimedOut (not Pass).
+    let exit_zero_leaky = "import subprocess, sys; \
+        subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])";
+    let check_exit_zero = TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("exit-zero-leaky-helper"),
+            class: CheckClass::WholeTree,
+            fast: true,
+        },
+        program: String::from(python_exe()),
+        args: vec![String::from("-c"), String::from(exit_zero_leaky)],
+        checker_paths: Vec::new(),
+        timeout: Duration::from_millis(200),
+    };
+    let report_exit_zero = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[QueuedHead {
+                change_id: 1,
+                revision: pr_1,
+            }],
+            &[check_exit_zero],
+        )
+        .unwrap();
+    assert!(!report_exit_zero.complete);
+    assert_eq!(
+        report_exit_zero.steps[0].checks[0].verdict,
+        CheckVerdict::NotEvaluated
+    );
+    assert_eq!(
+        report_exit_zero.steps[0].checks[0].reason,
         Some(NotEvaluatedReason::TimedOut)
     );
 
