@@ -263,7 +263,8 @@ pub fn verify_declaration_against_history<'a>(
     let keys: Vec<_> = declaration.inputs().collect();
     let mut seen = BTreeMap::<(&str, Vec<&str>), &HistoricalRun>::new();
     for run in history {
-        if run.verdict == CheckVerdict::NotEvaluated
+        if !run.scope.reporter_trusted
+            || run.verdict == CheckVerdict::NotEvaluated
             || run.scope.check_name.as_deref() != Some(&declaration.check_name)
         {
             continue;
@@ -779,6 +780,41 @@ mod tests {
         ));
 
         let history = [old, result.clone()];
+        let proof = verify_declaration_against_history(&decl, &history).unwrap();
+        assert_eq!(
+            compare_result(&result, &candidate, Some(&proof), ENABLED, |_| Ok::<_, ()>(
+                ()
+            ))
+            .unwrap(),
+            Applicability::Applies {
+                reused_across_trees: true
+            }
+        );
+    }
+
+    #[test]
+    fn untrusted_history_neither_authorizes_reuse_nor_contradicts_a_declaration() {
+        let decl = declaration();
+        let result = run("a", CheckVerdict::Pass);
+        let candidate = run("b", CheckVerdict::Pass).scope;
+        let mut untrusted = run("untrusted", CheckVerdict::Fail);
+        untrusted.scope.reporter_trusted = false;
+
+        let proof =
+            verify_declaration_against_history(&decl, core::slice::from_ref(&untrusted)).unwrap();
+        assert!(matches!(
+            compare_result(
+                &result,
+                &candidate,
+                Some(&proof),
+                ENABLED,
+                |_| -> Result<(), ()> { panic!("untrusted history must not authorize reuse") }
+            )
+            .unwrap(),
+            Applicability::Stale { .. }
+        ));
+
+        let history = [result.clone(), untrusted];
         let proof = verify_declaration_against_history(&decl, &history).unwrap();
         assert_eq!(
             compare_result(&result, &candidate, Some(&proof), ENABLED, |_| Ok::<_, ()>(
