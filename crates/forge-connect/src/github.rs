@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use forge_core::account::ResolvedAccount;
 use serde_json::Value;
 
+use crate::action::Dispatch;
 use crate::model::{
     ActingAccount, CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget,
     RateLimitSnapshot, RevisionRecord, TransportError, TrunkTip,
@@ -55,6 +56,55 @@ impl GhCliTransport {
             cmd.env("GH_CONFIG_DIR", config_dir);
         }
         cmd
+    }
+}
+
+/// Write access for the repair label is separate from the read connector.
+pub trait GitHubPrLabelTransport {
+    fn add_label(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        label: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError>;
+}
+
+impl GitHubPrLabelTransport for GhCliTransport {
+    fn add_label(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        label: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError> {
+        let mut command = Command::new("gh");
+        command
+            .args([
+                "api",
+                "--hostname",
+                "github.com",
+                "--method",
+                "POST",
+                &format!("repos/{repository}/issues/{pull_request}/labels"),
+                "--raw-field",
+                &format!("labels[]={label}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = dispatch.start(|| {
+            command.spawn().map_err(|_| {
+                TransportError::Offline("could not invoke gh for the repair label".to_owned())
+            })
+        })?;
+        let (status, _) = dispatch.wait_for_child(child)?;
+        if !status.success() {
+            return Err(TransportError::Failed(
+                "GitHub did not confirm the repair label".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
