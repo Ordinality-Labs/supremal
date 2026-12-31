@@ -276,20 +276,32 @@ impl GitHubActionsTransport for GhCliActionsTransport {
             return Ok(true);
         }
         self.require_account(repo)?;
-        let value = self.api_get(&format!("repos/{repo}/actions/runners?per_page=100"))?;
-        let runners = value["runners"]
-            .as_array()
-            .ok_or_else(|| TransportError::Failed("missing runners array".into()))?;
-        Ok(runners.iter().any(|runner| {
-            let online = runner["status"].as_str() == Some("online");
-            let name_matches = runner["name"].as_str() == Some(runner_label);
-            let label_matches = runner["labels"].as_array().is_some_and(|labels| {
-                labels
-                    .iter()
-                    .any(|label| label["name"].as_str() == Some(runner_label))
-            });
-            online && (name_matches || label_matches)
-        }))
+        const PER_PAGE: usize = 100;
+        const MAX_PAGES: usize = 50;
+        for page in 1..=MAX_PAGES {
+            let value = self.api_get(&format!(
+                "repos/{repo}/actions/runners?per_page={PER_PAGE}&page={page}"
+            ))?;
+            let runners = value["runners"]
+                .as_array()
+                .ok_or_else(|| TransportError::Failed("missing runners array".into()))?;
+            if runners.iter().any(|runner| {
+                let online = runner["status"].as_str() == Some("online");
+                let name_matches = runner["name"].as_str() == Some(runner_label);
+                let label_matches = runner["labels"].as_array().is_some_and(|labels| {
+                    labels
+                        .iter()
+                        .any(|label| label["name"].as_str() == Some(runner_label))
+                });
+                online && (name_matches || label_matches)
+            }) {
+                return Ok(true);
+            }
+            if runners.len() < PER_PAGE {
+                break;
+            }
+        }
+        Ok(false)
     }
 
     fn dispatch_workflow(
@@ -514,35 +526,6 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
 
         let preferred: Vec<&str> = request.preferred_order.iter().map(String::as_str).collect();
         let plan = plan_fallback_order(&request.requirements, &request.destinations, &preferred);
-        if plan.eligible.is_empty() {
-            return Err(DispatchError::NoEligibleDestination {
-                rejected: plan.rejected,
-            });
-        }
-
-        let mut skipped_unavailable = Vec::new();
-        let mut chosen: Option<EligibleRunner> = None;
-        for candidate in &plan.eligible {
-            if candidate.runner_label.trim().is_empty() {
-                skipped_unavailable.push(candidate.destination_id.clone());
-                continue;
-            }
-            if self
-                .transport
-                .is_runner_available(&request.repository, &candidate.runner_label)?
-            {
-                chosen = Some(candidate.clone());
-                break;
-            }
-            skipped_unavailable.push(candidate.destination_id.clone());
-        }
-
-        let Some(chosen) = chosen else {
-            return Err(DispatchError::AllEligibleUnavailable {
-                attempted: skipped_unavailable,
-                rejected: plan.rejected,
-            });
-        };
 
         let existing_action = self.store.get_action(&request.action_id)?;
         let existing_record = self.store.get_dispatched_run(&request.action_id)?;
@@ -551,6 +534,68 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             .map(|rec| rec.created_at_ms)
             .or_else(|| existing_action.as_ref().map(|act| act.created_at_ms))
             .unwrap_or(request.now_ms);
+
+        let mut skipped_unavailable = Vec::new();
+        let chosen = if let Some(ref prev) = existing_record {
+            // Replay or recovery of an existing dispatch reuses its original destination
+            // and runner label so offline runners never block replay or cause key conflicts.
+            plan.eligible
+                .iter()
+                .find(|c| {
+                    c.destination_id == prev.destination_id && c.runner_label == prev.runner_label
+                })
+                .cloned()
+                .unwrap_or_else(|| EligibleRunner {
+                    destination_id: prev.destination_id.clone(),
+                    runner_label: prev.runner_label.clone(),
+                    reliability_bps: 0,
+                    price_per_min_micro_usd: 0,
+                })
+        } else {
+            if plan.eligible.is_empty() {
+                return Err(DispatchError::NoEligibleDestination {
+                    rejected: plan.rejected,
+                });
+            }
+
+            let mut selected: Option<EligibleRunner> = None;
+            let mut last_availability_err: Option<TransportError> = None;
+            for candidate in &plan.eligible {
+                if candidate.runner_label.trim().is_empty() {
+                    skipped_unavailable.push(candidate.destination_id.clone());
+                    continue;
+                }
+                match self
+                    .transport
+                    .is_runner_available(&request.repository, &candidate.runner_label)
+                {
+                    Ok(true) => {
+                        selected = Some(candidate.clone());
+                        break;
+                    }
+                    Ok(false) => {
+                        skipped_unavailable.push(candidate.destination_id.clone());
+                    }
+                    Err(err) => {
+                        last_availability_err = Some(err);
+                        skipped_unavailable.push(candidate.destination_id.clone());
+                    }
+                }
+            }
+
+            match selected {
+                Some(candidate) => candidate,
+                None => {
+                    if let Some(err) = last_availability_err {
+                        return Err(DispatchError::Transport(err));
+                    }
+                    return Err(DispatchError::AllEligibleUnavailable {
+                        attempted: skipped_unavailable,
+                        rejected: plan.rejected,
+                    });
+                }
+            }
+        };
 
         // Snapshot existing workflow_dispatch run IDs only on a fresh first attempt.
         // On recovery/replay of an existing action, keep baseline empty so the run
@@ -942,6 +987,31 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                         self.store.upsert_dispatched_run(&rec)?;
                     }
                     (secs, mins)
+                } else if let Ok(run) = self.transport.get_workflow_run(repository, run_id) {
+                    // If the run already finished before cancellation took effect, record
+                    // its true terminal outcome and final usage so it does not stay active.
+                    if run.status == "completed" {
+                        let jobs = self
+                            .transport
+                            .list_run_jobs(repository, run_id)
+                            .unwrap_or_default();
+                        let (secs, mins) = compute_run_usage(&run, &jobs);
+                        if let Some(mut rec) = active_records
+                            .iter()
+                            .find(|r| r.github_run_id == Some(run_id))
+                            .cloned()
+                        {
+                            rec.status = "completed".to_owned();
+                            rec.conclusion = run.conclusion.clone();
+                            rec.duration_secs = secs;
+                            rec.minutes_used = mins;
+                            rec.updated_at_ms = now_ms;
+                            self.store.upsert_dispatched_run(&rec)?;
+                        }
+                        (secs, mins)
+                    } else {
+                        (0, 0)
+                    }
                 } else {
                     (0, 0)
                 };
@@ -1190,7 +1260,26 @@ fn parse_workflow_job(value: &Value) -> Result<WorkflowJobSummary, TransportErro
 }
 
 fn is_github_hosted_runner_label(label: &str) -> bool {
-    label.starts_with("ubuntu-") || label.starts_with("windows-") || label.starts_with("macos-")
+    matches!(
+        label,
+        "ubuntu-latest"
+            | "ubuntu-24.04"
+            | "ubuntu-24.04-arm"
+            | "ubuntu-22.04"
+            | "ubuntu-22.04-arm"
+            | "ubuntu-20.04"
+            | "ubuntu-slim"
+            | "windows-latest"
+            | "windows-2025"
+            | "windows-2022"
+            | "windows-2019"
+            | "windows-11-arm"
+            | "macos-latest"
+            | "macos-15"
+            | "macos-15-intel"
+            | "macos-14"
+            | "macos-13"
+    )
 }
 
 /// Parses a UTC RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) to Unix milliseconds.
