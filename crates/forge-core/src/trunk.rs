@@ -26,7 +26,10 @@ pub enum NotEvaluatedReason {
     Absent,
     TimedOut,
     MemoryLimit,
+    DiskLimit,
+    ProcessLimit,
     NetworkBlocked,
+    SandboxUnavailable,
     CheckerModifiedByChange,
     InputsChanged,
     UntrustedReporter,
@@ -52,7 +55,7 @@ pub struct ObservedRun {
 }
 
 /// Result of running a configured fast check from `{tool}` on `{tree}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EvaluationRun {
     pub passed: bool,
     /// True only when the checker came from a trusted trunk commit, never from
@@ -61,6 +64,10 @@ pub struct EvaluationRun {
     pub hit_timeout: bool,
     pub hit_memory_limit: bool,
     pub hit_network_block: bool,
+    pub hit_disk_limit: bool,
+    pub hit_process_limit: bool,
+    pub sandbox_unavailable: bool,
+    pub ran_in_sandbox: bool,
 }
 
 /// All inputs required to judge one `(commit, check)` pair.
@@ -80,6 +87,7 @@ pub struct VerdictDecision {
     pub verdict: CheckVerdict,
     pub basis: VerdictBasis,
     pub reason: Option<NotEvaluatedReason>,
+    pub ran_in_sandbox: bool,
 }
 
 /// Judge a single check in strict Design §4 order:
@@ -100,6 +108,7 @@ pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
                         verdict: CheckVerdict::Pass,
                         basis: VerdictBasis::Observed,
                         reason: None,
+                        ran_in_sandbox: false,
                     };
                 }
                 ObservedConclusion::Failure => {
@@ -107,6 +116,7 @@ pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
                         verdict: CheckVerdict::Fail,
                         basis: VerdictBasis::Observed,
                         reason: None,
+                        ran_in_sandbox: false,
                     };
                 }
                 ObservedConclusion::Skipped => fallback_reason = NotEvaluatedReason::Skipped,
@@ -118,35 +128,31 @@ pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
         }
     }
 
-    // 2. Evaluated (must use trusted checker when a change edits the checker;
-    //    resource/network limit hits stay NotEvaluated).
+    // 2. Evaluated (checker edits require a sandbox; limit hits stay NotEvaluated).
     if let Some(eval) = input.evaluated {
-        if input.change_edits_checker && !eval.used_trusted_tool {
+        let reason = if eval.sandbox_unavailable {
+            Some(NotEvaluatedReason::SandboxUnavailable)
+        } else if input.change_edits_checker && !eval.ran_in_sandbox {
+            Some(NotEvaluatedReason::CheckerModifiedByChange)
+        } else if eval.hit_timeout {
+            Some(NotEvaluatedReason::TimedOut)
+        } else if eval.hit_memory_limit {
+            Some(NotEvaluatedReason::MemoryLimit)
+        } else if eval.hit_disk_limit {
+            Some(NotEvaluatedReason::DiskLimit)
+        } else if eval.hit_process_limit {
+            Some(NotEvaluatedReason::ProcessLimit)
+        } else if eval.hit_network_block {
+            Some(NotEvaluatedReason::NetworkBlocked)
+        } else {
+            None
+        };
+        if reason.is_some() {
             return VerdictDecision {
                 verdict: CheckVerdict::NotEvaluated,
                 basis: VerdictBasis::NotEvaluated,
-                reason: Some(NotEvaluatedReason::CheckerModifiedByChange),
-            };
-        }
-        if eval.hit_timeout {
-            return VerdictDecision {
-                verdict: CheckVerdict::NotEvaluated,
-                basis: VerdictBasis::NotEvaluated,
-                reason: Some(NotEvaluatedReason::TimedOut),
-            };
-        }
-        if eval.hit_memory_limit {
-            return VerdictDecision {
-                verdict: CheckVerdict::NotEvaluated,
-                basis: VerdictBasis::NotEvaluated,
-                reason: Some(NotEvaluatedReason::MemoryLimit),
-            };
-        }
-        if eval.hit_network_block {
-            return VerdictDecision {
-                verdict: CheckVerdict::NotEvaluated,
-                basis: VerdictBasis::NotEvaluated,
-                reason: Some(NotEvaluatedReason::NetworkBlocked),
+                reason,
+                ran_in_sandbox: eval.ran_in_sandbox,
             };
         }
         return VerdictDecision {
@@ -157,6 +163,7 @@ pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
             },
             basis: VerdictBasis::Evaluated,
             reason: None,
+            ran_in_sandbox: eval.ran_in_sandbox,
         };
     }
 
@@ -169,6 +176,7 @@ pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
                     verdict: CheckVerdict::Fail,
                     basis: VerdictBasis::Carried,
                     reason: None,
+                    ran_in_sandbox: false,
                 };
             }
             CheckVerdict::Pass => {
@@ -177,6 +185,7 @@ pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
                         verdict: CheckVerdict::Pass,
                         basis: VerdictBasis::Carried,
                         reason: None,
+                        ran_in_sandbox: false,
                     };
                 }
                 if input.declares_inputs && !input.inputs_unchanged {
@@ -192,6 +201,7 @@ pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
         verdict: CheckVerdict::NotEvaluated,
         basis: VerdictBasis::NotEvaluated,
         reason: Some(fallback_reason),
+        ran_in_sandbox: false,
     }
 }
 
@@ -316,6 +326,7 @@ mod tests {
                 hit_timeout: false,
                 hit_memory_limit: false,
                 hit_network_block: false,
+                ..EvaluationRun::default()
             }),
             previous_verdict: Some(CheckVerdict::Fail),
             ..empty_input()
@@ -362,6 +373,7 @@ mod tests {
                 hit_timeout: false,
                 hit_memory_limit: false,
                 hit_network_block: false,
+                ..EvaluationRun::default()
             }),
             change_edits_checker: true,
             ..empty_input()
@@ -379,12 +391,29 @@ mod tests {
                 hit_timeout: false,
                 hit_memory_limit: false,
                 hit_network_block: false,
+                ..EvaluationRun::default()
             }),
             change_edits_checker: true,
             ..empty_input()
         });
-        assert_eq!(trusted_tool.verdict, CheckVerdict::Fail);
-        assert_eq!(trusted_tool.basis, VerdictBasis::Evaluated);
+        assert_eq!(trusted_tool.verdict, CheckVerdict::NotEvaluated);
+        assert_eq!(trusted_tool.reason, self_judged.reason);
+        assert!(!trusted_tool.ran_in_sandbox);
+
+        for (passed, verdict) in [(true, CheckVerdict::Pass), (false, CheckVerdict::Fail)] {
+            let sandboxed = judge_check(&CheckJudgmentInput {
+                evaluated: Some(EvaluationRun {
+                    passed,
+                    ran_in_sandbox: true,
+                    ..EvaluationRun::default()
+                }),
+                change_edits_checker: true,
+                ..empty_input()
+            });
+            assert_eq!(sandboxed.verdict, verdict);
+            assert_eq!(sandboxed.basis, VerdictBasis::Evaluated);
+            assert!(sandboxed.ran_in_sandbox);
+        }
     }
 
     #[test]
@@ -397,6 +426,7 @@ mod tests {
                     hit_timeout: true,
                     hit_memory_limit: false,
                     hit_network_block: false,
+                    ..EvaluationRun::default()
                 },
                 NotEvaluatedReason::TimedOut,
             ),
@@ -407,6 +437,7 @@ mod tests {
                     hit_timeout: false,
                     hit_memory_limit: true,
                     hit_network_block: false,
+                    ..EvaluationRun::default()
                 },
                 NotEvaluatedReason::MemoryLimit,
             ),
@@ -417,8 +448,34 @@ mod tests {
                     hit_timeout: false,
                     hit_memory_limit: false,
                     hit_network_block: true,
+                    ..EvaluationRun::default()
                 },
                 NotEvaluatedReason::NetworkBlocked,
+            ),
+            (
+                EvaluationRun {
+                    passed: true,
+                    hit_disk_limit: true,
+                    ran_in_sandbox: true,
+                    ..EvaluationRun::default()
+                },
+                NotEvaluatedReason::DiskLimit,
+            ),
+            (
+                EvaluationRun {
+                    passed: true,
+                    hit_process_limit: true,
+                    ran_in_sandbox: true,
+                    ..EvaluationRun::default()
+                },
+                NotEvaluatedReason::ProcessLimit,
+            ),
+            (
+                EvaluationRun {
+                    sandbox_unavailable: true,
+                    ..EvaluationRun::default()
+                },
+                NotEvaluatedReason::SandboxUnavailable,
             ),
         ] {
             let d = judge_check(&CheckJudgmentInput {
@@ -427,6 +484,7 @@ mod tests {
             });
             assert_eq!(d.verdict, CheckVerdict::NotEvaluated);
             assert_eq!(d.reason, Some(expected));
+            assert_eq!(d.ran_in_sandbox, eval.ran_in_sandbox);
         }
     }
 
@@ -449,16 +507,19 @@ mod tests {
             verdict: CheckVerdict::Pass,
             basis: VerdictBasis::Observed,
             reason: None,
+            ran_in_sandbox: false,
         };
         let fail = VerdictDecision {
             verdict: CheckVerdict::Fail,
             basis: VerdictBasis::Evaluated,
             reason: None,
+            ran_in_sandbox: false,
         };
         let unknown = VerdictDecision {
             verdict: CheckVerdict::NotEvaluated,
             basis: VerdictBasis::NotEvaluated,
             reason: Some(NotEvaluatedReason::Absent),
+            ran_in_sandbox: false,
         };
 
         assert_eq!(

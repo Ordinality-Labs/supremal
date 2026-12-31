@@ -2,15 +2,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
+use forge_core::batch_rehearsal::CandidateCheckSpec;
+use forge_core::check_class::CheckClass;
 use forge_core::derived::LooserCap;
-use forge_git::ManagedMirror;
+use forge_core::refresh::{RefreshAvoided, RefreshContext};
 use forge_git::derived::{DerivedMergeError, DerivedPatch};
+use forge_git::refresh::RefreshPreparation;
+use forge_git::{ManagedMirror, TrunkCheckCommand};
 use serde_json::{Value, json};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 const BASELINE: &str = "scripts/file-size-ratchet-baseline.json";
 const CONFIG: &str = ".supremal.json";
+const NEAR: RefreshContext = RefreshContext {
+    near_landing: true,
+    incident_open: false,
+};
 const CHECK: &str = r#"
 import json, pathlib, sys
 tree = pathlib.Path(sys.argv[1])
@@ -22,6 +31,172 @@ counts = {
 }
 assert data["allowlist"] == {p: n for p, n in counts.items() if n > limit}, data
 "#;
+
+fn conflicting_ratchet() -> (Repo, String, String) {
+    let repo = Repo::new();
+    let base = large_file();
+    repo.write("large.txt", &base);
+    repo.write("check.py", CHECK);
+    repo.config(BASELINE, "add_differences", Some("file_size_ratchet"), None);
+    repo.baseline(1000);
+    repo.commit("base");
+    repo.git(&["switch", "-c", "change"]);
+    repo.write(
+        "large.txt",
+        format!("change added 1\nchange added 2\n{base}"),
+    );
+    repo.baseline(1002);
+    let head = repo.commit("change");
+    repo.git(&["switch", "main"]);
+    repo.write("large.txt", format!("{base}trunk added\n"));
+    repo.baseline(1001);
+    let trunk = repo.commit("trunk");
+    (repo, trunk, head)
+}
+
+fn refresh_check(args: Vec<String>) -> TrunkCheckCommand {
+    TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: "ratchet".into(),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        },
+        program: python().to_owned(),
+        args,
+        checker_paths: vec!["check.py".into()],
+        timeout: Duration::from_secs(10),
+        sandbox: None,
+    }
+}
+
+#[test]
+fn refresh_resolves_only_derived_conflicts_and_checks_the_candidate() {
+    let (repo, trunk, head) = conflicting_ratchet();
+    let mirror = repo.mirror();
+    let refs = mirror_refs(&mirror);
+    let check = refresh_check(vec![
+        "{tool}/check.py".into(),
+        "{tree}".into(),
+        BASELINE.into(),
+    ]);
+    let RefreshPreparation::Ready(ready) = mirror
+        .prepare_refresh(&trunk, &head, NEAR, std::slice::from_ref(&check))
+        .unwrap()
+    else {
+        panic!("expected the derived conflict to be resolved and rehearsed");
+    };
+    assert_eq!(ready.head(), head);
+    assert_eq!(ready.trunk(), trunk);
+    assert_eq!(
+        mirror
+            .rev_parse(&format!("{}^1", ready.candidate()))
+            .unwrap(),
+        head
+    );
+    assert_eq!(
+        mirror
+            .rev_parse(&format!("{}^2", ready.candidate()))
+            .unwrap(),
+        trunk
+    );
+
+    assert_eq!(mirror_refs(&mirror), refs);
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), trunk);
+}
+
+#[test]
+fn refresh_refuses_a_candidate_that_fails_its_rehearsal() {
+    let (repo, trunk, head) = conflicting_ratchet();
+    let mirror = repo.mirror();
+    let refs = mirror_refs(&mirror);
+    let failing = refresh_check(vec!["-c".into(), "raise SystemExit(1)".into()]);
+    assert!(matches!(
+        mirror
+            .prepare_refresh(&trunk, &head, NEAR, &[failing])
+            .unwrap(),
+        RefreshPreparation::RehearsalDidNotPass
+    ));
+    assert_eq!(mirror_refs(&mirror), refs);
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), trunk);
+}
+
+#[test]
+fn refresh_avoids_clean_and_blocked_branches_and_packets_source_conflicts() {
+    let repo = Repo::new();
+    repo.write("source.txt", "base\n");
+    let base = repo.commit("base");
+    repo.git(&["switch", "-c", "change"]);
+    repo.write("source.txt", "branch edit\n");
+    let head = repo.commit("branch edit");
+    repo.git(&["switch", "main"]);
+    repo.write("source.txt", "trunk edit\n");
+    let trunk = repo.commit("trunk edit");
+    let mirror = repo.mirror();
+    for (context, reason) in [
+        (
+            RefreshContext {
+                near_landing: false,
+                incident_open: false,
+            },
+            RefreshAvoided::NotNearLanding,
+        ),
+        (
+            RefreshContext {
+                near_landing: true,
+                incident_open: true,
+            },
+            RefreshAvoided::IncidentOpen,
+        ),
+    ] {
+        assert!(
+            matches!(mirror.prepare_refresh(&trunk, &head, context, &[]).unwrap(),
+            RefreshPreparation::Avoided(found) if found == reason)
+        );
+    }
+    assert!(matches!(
+        mirror.prepare_refresh(&base, &head, NEAR, &[]).unwrap(),
+        RefreshPreparation::Avoided(RefreshAvoided::CleanTextMerge)
+    ));
+    let RefreshPreparation::Agent(packet) =
+        mirror.prepare_refresh(&trunk, &head, NEAR, &[]).unwrap()
+    else {
+        panic!("expected source conflict packet");
+    };
+    assert!(packet.do_not_push);
+    assert_eq!(packet.trunk, trunk);
+    assert_eq!(packet.head, head);
+    assert_eq!(packet.untrusted_conflict_paths, ["source.txt"]);
+    assert!(!packet.paths_truncated);
+    assert!(
+        mirror
+            .prepare_refresh(&trunk, "missing-commit", NEAR, &[])
+            .is_err()
+    );
+}
+
+#[test]
+fn refresh_packet_preserves_unicode_conflict_paths() {
+    let repo = Repo::new();
+    let path = "café.rs";
+    repo.write(path, "base\n");
+    repo.commit("base");
+    repo.git(&["switch", "-c", "change"]);
+    repo.write(path, "branch\n");
+    let head = repo.commit("change");
+    repo.git(&["switch", "main"]);
+    repo.write(path, "trunk\n");
+    let trunk = repo.commit("trunk");
+
+    let RefreshPreparation::Agent(packet) = repo
+        .mirror()
+        .prepare_refresh(&trunk, &head, NEAR, &[])
+        .unwrap()
+    else {
+        panic!("expected source conflict packet");
+    };
+    assert_eq!(packet.untrusted_conflict_paths, [path]);
+}
 
 #[test]
 fn baseline_only_conflict_merges_the_same_large_file_in_either_order() {
