@@ -1,0 +1,346 @@
+//! Pure, `#![no_std]` failure signatures, batch attribution, and incident rules (Design §5).
+
+use crate::trunk::CheckVerdict;
+
+/// Reduced failure identity: `(check, kind, subject)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailureSignature<'a> {
+    pub check: &'a str,
+    pub kind: &'a str,
+    pub subject: &'a str,
+}
+
+/// Cause attribution for a failed queue batch, in strict Design §5 precedence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attribution {
+    Infrastructure,
+    Trunk,
+    OneChange,
+    Combination,
+    Unknown,
+}
+
+/// Inputs used to attribute a failed batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttributionInput {
+    pub is_infrastructure: bool,
+    pub reproduces_on_trunk: bool,
+    /// Number of batch members that reproduce the failure when merged alone.
+    pub failing_members_alone: usize,
+    /// True when every member passes alone (and trunk passes alone).
+    pub all_members_pass_alone: bool,
+    /// Total number of members in the batch.
+    pub member_count: usize,
+    /// Historical fallback when Supremal cannot run the check:
+    /// true when every finished batch with one candidate change fails and at
+    /// least two batches without it do not.
+    pub historical_single_culprit: bool,
+}
+
+/// Attribute a failed batch in strict Design §5 order:
+/// Infrastructure -> Trunk -> OneChange -> Combination -> Unknown.
+///
+/// A change is never blamed for a failure that reproduces on the trunk alone.
+pub const fn attribute_batch(input: &AttributionInput) -> Attribution {
+    if input.is_infrastructure {
+        return Attribution::Infrastructure;
+    }
+    if input.reproduces_on_trunk {
+        return Attribution::Trunk;
+    }
+    if input.failing_members_alone == 1 || input.historical_single_culprit {
+        return Attribution::OneChange;
+    }
+    if input.all_members_pass_alone && input.member_count >= 2 {
+        return Attribution::Combination;
+    }
+    Attribution::Unknown
+}
+
+/// Configurable thresholds for opening a non-trunk incident from repeated batches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncidentThresholds {
+    pub repeated_count: usize,
+    pub window_size: usize,
+}
+
+impl IncidentThresholds {
+    pub const DEFAULT: Self = Self {
+        repeated_count: 3,
+        window_size: 10,
+    };
+}
+
+/// Returns true when an incident should open for a signature.
+pub const fn should_open_incident(
+    trunk_broken: bool,
+    recent_matching_batches: usize,
+    common_change_present: bool,
+    thresholds: IncidentThresholds,
+) -> bool {
+    trunk_broken || (recent_matching_batches >= thresholds.repeated_count && !common_change_present)
+}
+
+/// Returns true only when a later trunk commit explicitly passed the check.
+/// Never closes an incident because a check was skipped or not evaluated.
+pub const fn should_close_incident(later_trunk_verdict: CheckVerdict) -> bool {
+    matches!(later_trunk_verdict, CheckVerdict::Pass)
+}
+
+/// Reduce a failure diagnostic line to a stable `(check, kind, subject)` signature.
+///
+/// Supports file-size ratchet, Clippy, Rust compiler errors, cargo-nextest,
+/// Python unittest, and a general fallback.
+pub fn parse_failure_signature<'a>(check: &'a str, line: &'a str) -> FailureSignature<'a> {
+    let trimmed = line.trim();
+    if let Some(sig) = parse_ratchet_signature(trimmed) {
+        return sig;
+    }
+    if let Some(sig) = parse_rustc_signature(check, trimmed) {
+        return sig;
+    }
+    if let Some(sig) = parse_clippy_signature(check, trimmed) {
+        return sig;
+    }
+    if let Some(sig) = parse_nextest_signature(check, trimmed) {
+        return sig;
+    }
+    if let Some(sig) = parse_python_unittest_signature(check, trimmed) {
+        return sig;
+    }
+    FailureSignature {
+        check,
+        kind: "error",
+        subject: trimmed,
+    }
+}
+
+/// Parse `"ERROR: path/to/file.js: 912 lines exceeds allowlist cap 900"` into
+/// `(file-size-ratchet, over-baseline, path/to/file.js)` so differing line
+/// counts collapse to one signature.
+pub fn parse_ratchet_signature(line: &str) -> Option<FailureSignature<'_>> {
+    let rest = line.strip_prefix("ERROR: ")?;
+    if !rest.contains("lines exceeds") && !rest.contains("allowlist cap") {
+        return None;
+    }
+    let (path, _) = rest.split_once(':')?;
+    Some(FailureSignature {
+        check: "file-size-ratchet",
+        kind: "over-baseline",
+        subject: path.trim(),
+    })
+}
+
+/// Parse Rust compile error lines like `"error[E0425]: cannot find value..."`.
+pub fn parse_rustc_signature<'a>(check: &'a str, line: &'a str) -> Option<FailureSignature<'a>> {
+    let rest = line.strip_prefix("error[")?;
+    let (code, _) = rest.split_once(']')?;
+    Some(FailureSignature {
+        check,
+        kind: "compile-error",
+        subject: code.trim(),
+    })
+}
+
+/// Parse Clippy lint lines containing `clippy::`.
+pub fn parse_clippy_signature<'a>(check: &'a str, line: &'a str) -> Option<FailureSignature<'a>> {
+    let idx = line.find("clippy::")?;
+    let rest = &line[idx..];
+    let subject = rest
+        .split(|c: char| c.is_whitespace() || c == ')' || c == ']' || c == '`')
+        .next()
+        .unwrap_or(rest);
+    Some(FailureSignature {
+        check,
+        kind: "clippy",
+        subject,
+    })
+}
+
+/// Parse cargo-nextest lines like `"FAIL [ 0.123s] ( 1/10) crate::mod test_name"`.
+pub fn parse_nextest_signature<'a>(check: &'a str, line: &'a str) -> Option<FailureSignature<'a>> {
+    let rest = line.strip_prefix("FAIL [")?;
+    let (_, after_count) = rest.split_once(") ")?;
+    Some(FailureSignature {
+        check,
+        kind: "nextest-fail",
+        subject: after_count.trim(),
+    })
+}
+
+/// Parse Python unittest lines like `"FAIL: test_name (module.TestCase)"`.
+pub fn parse_python_unittest_signature<'a>(
+    check: &'a str,
+    line: &'a str,
+) -> Option<FailureSignature<'a>> {
+    let rest = line
+        .strip_prefix("FAIL: ")
+        .or_else(|| line.strip_prefix("FAILED: "))?;
+    Some(FailureSignature {
+        check,
+        kind: "unittest-fail",
+        subject: rest.trim(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_ratchet_failure_with_different_line_counts_gives_one_signature() {
+        let a = parse_failure_signature(
+            "check (linux static)",
+            "ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900",
+        );
+        let b = parse_failure_signature(
+            "check (linux static)",
+            "ERROR: docs/prototypes/app.js: 950 lines exceeds allowlist cap 900",
+        );
+        assert_eq!(a, b);
+        assert_eq!(a.check, "file-size-ratchet");
+        assert_eq!(a.kind, "over-baseline");
+        assert_eq!(a.subject, "docs/prototypes/app.js");
+    }
+
+    #[test]
+    fn parses_rustc_clippy_nextest_unittest_and_fallback() {
+        assert_eq!(
+            parse_failure_signature("check (linux)", "error[E0425]: cannot find value `x`"),
+            FailureSignature {
+                check: "check (linux)",
+                kind: "compile-error",
+                subject: "E0425",
+            }
+        );
+        assert_eq!(
+            parse_failure_signature(
+                "check (linux)",
+                "error: manual checked division (`-D clippy::manual-checked-ops`)"
+            ),
+            FailureSignature {
+                check: "check (linux)",
+                kind: "clippy",
+                subject: "clippy::manual-checked-ops",
+            }
+        );
+        assert_eq!(
+            parse_failure_signature(
+                "check (linux)",
+                "FAIL [ 0.120s] ( 3/12) forge-core trunk::tests::example"
+            ),
+            FailureSignature {
+                check: "check (linux)",
+                kind: "nextest-fail",
+                subject: "forge-core trunk::tests::example",
+            }
+        );
+        assert_eq!(
+            parse_failure_signature("check (python)", "FAIL: test_replay (scripts.test_replay)"),
+            FailureSignature {
+                check: "check (python)",
+                kind: "unittest-fail",
+                subject: "test_replay (scripts.test_replay)",
+            }
+        );
+        assert_eq!(
+            parse_failure_signature("other", "unexpected boom"),
+            FailureSignature {
+                check: "other",
+                kind: "error",
+                subject: "unexpected boom",
+            }
+        );
+    }
+
+    #[test]
+    fn attribution_never_blames_change_for_trunk_or_infra_failure() {
+        assert_eq!(
+            attribute_batch(&AttributionInput {
+                is_infrastructure: true,
+                reproduces_on_trunk: true,
+                failing_members_alone: 1,
+                all_members_pass_alone: false,
+                member_count: 2,
+                historical_single_culprit: true,
+            }),
+            Attribution::Infrastructure
+        );
+        assert_eq!(
+            attribute_batch(&AttributionInput {
+                is_infrastructure: false,
+                reproduces_on_trunk: true,
+                failing_members_alone: 1,
+                all_members_pass_alone: false,
+                member_count: 2,
+                historical_single_culprit: true,
+            }),
+            Attribution::Trunk
+        );
+        assert_eq!(
+            attribute_batch(&AttributionInput {
+                is_infrastructure: false,
+                reproduces_on_trunk: false,
+                failing_members_alone: 1,
+                all_members_pass_alone: false,
+                member_count: 2,
+                historical_single_culprit: false,
+            }),
+            Attribution::OneChange
+        );
+        assert_eq!(
+            attribute_batch(&AttributionInput {
+                is_infrastructure: false,
+                reproduces_on_trunk: false,
+                failing_members_alone: 0,
+                all_members_pass_alone: true,
+                member_count: 2,
+                historical_single_culprit: false,
+            }),
+            Attribution::Combination
+        );
+        assert_eq!(
+            attribute_batch(&AttributionInput {
+                is_infrastructure: false,
+                reproduces_on_trunk: false,
+                failing_members_alone: 0,
+                all_members_pass_alone: false,
+                member_count: 2,
+                historical_single_culprit: false,
+            }),
+            Attribution::Unknown
+        );
+    }
+
+    #[test]
+    fn incident_opens_on_threshold_and_never_closes_on_skipped_check() {
+        assert!(should_open_incident(
+            true,
+            0,
+            false,
+            IncidentThresholds::DEFAULT
+        ));
+        assert!(should_open_incident(
+            false,
+            3,
+            false,
+            IncidentThresholds::DEFAULT
+        ));
+        assert!(!should_open_incident(
+            false,
+            3,
+            true,
+            IncidentThresholds::DEFAULT
+        ));
+        assert!(!should_open_incident(
+            false,
+            2,
+            false,
+            IncidentThresholds::DEFAULT
+        ));
+
+        assert!(!should_close_incident(CheckVerdict::NotEvaluated));
+        assert!(!should_close_incident(CheckVerdict::Fail));
+        assert!(should_close_incident(CheckVerdict::Pass));
+    }
+}
