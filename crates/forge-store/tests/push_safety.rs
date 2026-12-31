@@ -424,6 +424,87 @@ fn disk_full_is_clean_before_commit_and_repairable_after_commit() {
 }
 
 #[test]
+fn thin_push_can_remove_a_pattern_from_an_existing_delta_base() {
+    let fixture = Fixture::new();
+    let dir = fixture.root.join("repo.git");
+    let src_dir = fixture.root.join("source.git");
+    let src = BareGitDataStore::open(&src_dir).unwrap();
+    let clean: String = (0..500)
+        .map(|i| format!("line {i:04}: enough data for delta reuse\n"))
+        .collect();
+    let mut dirty = clean.clone();
+    dirty.insert_str(clean.len() / 2, "example-pattern");
+    let tree_with_blob = |git: &BareGitDataStore, content: &str| {
+        let blob = git
+            .write_object(GitObjectKind::Blob, content.as_bytes())
+            .unwrap();
+        let mut entry = b"100644 sample\0".to_vec();
+        for i in (0..blob.len()).step_by(2) {
+            entry.push(u8::from_str_radix(&blob[i..i + 2], 16).unwrap());
+        }
+        git.write_object(GitObjectKind::Tree, &entry).unwrap()
+    };
+    let base_tree = tree_with_blob(&fixture.git, &dirty);
+    assert_eq!(tree_with_blob(&src, &dirty), base_tree);
+    let base_data = commit_data(&base_tree, "dirty base");
+    let base = fixture
+        .git
+        .write_object(GitObjectKind::Commit, &base_data)
+        .unwrap();
+    assert_eq!(
+        src.write_object(GitObjectKind::Commit, &base_data).unwrap(),
+        base
+    );
+    fixture
+        .git
+        .update_ref_if_expected(MAIN, Some(&fixture.commit), &base)
+        .unwrap();
+    let clean_tree = tree_with_blob(&src, &clean);
+    let new_data = String::from_utf8(commit_data(&clean_tree, "remove pattern")).unwrap();
+    let new_data = new_data.replacen('\n', &format!("\nparent {base}\n"), 1);
+    let new = src
+        .write_object(GitObjectKind::Commit, new_data.as_bytes())
+        .unwrap();
+    let mut child = command(&src_dir, &["pack-objects", "--stdout", "--thin", "--revs"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{new}\n^{base}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let pack = output.stdout;
+    assert_eq!(&pack[8..12], &3_u32.to_be_bytes());
+    assert!(
+        pack.len() < 2048,
+        "expected the clean blob to be delta-compressed"
+    );
+    let policy = PushPolicy {
+        secret_patterns: vec![b"example-pattern".to_vec()],
+        ..policy()
+    };
+    fixture
+        .repo
+        .push(
+            &Access,
+            &policy,
+            PushRequest::new("allowed", &[change(MAIN, Some(&base), Some(&new))], &pack),
+        )
+        .unwrap();
+    let promoted = fs::read_dir(dir.join("objects/pack"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|x| x == "pack"))
+        .unwrap();
+    assert_eq!(
+        &fs::read(promoted).unwrap()[8..12],
+        &4_u32.to_be_bytes(),
+        "Git appended the existing delta base"
+    );
+    fixture.assert_consistent(3, 2);
+}
+
+#[test]
 fn recovery_keeps_objects_used_after_refs_are_edited() {
     let fixture = Fixture::new();
     let receipt = fixture

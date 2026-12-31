@@ -254,7 +254,18 @@ impl PushRepository {
                 .iter()
                 .map(|oid| format!("{oid}\n"))
                 .collect::<String>();
-            let metadata = run_input(isolated(&["cat-file", "--batch-check"]), input.as_bytes())?;
+            let existing = run_input(
+                self.git.command(&["cat-file", "--batch-check"]),
+                input.as_bytes(),
+            )?;
+            let mut missing = String::new();
+            for line in output_str(&existing)?.lines() {
+                if let Some(oid) = line.strip_suffix(" missing") {
+                    missing.push_str(oid);
+                    missing.push('\n');
+                }
+            }
+            let metadata = run_input(isolated(&["cat-file", "--batch-check"]), missing.as_bytes())?;
             for line in output_str(&metadata)?.lines() {
                 let mut fields = line.split_ascii_whitespace();
                 let (Some(oid), Some(kind), Some(size)) =
