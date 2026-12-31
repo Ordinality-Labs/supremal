@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -112,6 +112,46 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
                 );
                 tx.execute_batch(&sql)?;
             }
+
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?1)",
+                [version],
+            )?;
+            tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+            tx.commit()?;
+            Ok(())
+        }
+        2 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                r#"
+                ALTER TABLE view_meta ADD COLUMN last_observed_at_ms INTEGER;
+
+                CREATE INDEX IF NOT EXISTS idx_observations_observed_at
+                    ON observations (observed_at_ms DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_observations_provider_observed_at
+                    ON observations (provider, observed_at_ms DESC);
+                "#,
+            )?;
+
+            for kind in RecordKind::ALL {
+                let table = kind.table_name();
+                let sql = format!(
+                    "ALTER TABLE {table} ADD COLUMN observed_at_ms INTEGER NOT NULL DEFAULT 0;
+                     UPDATE {table}
+                        SET observed_at_ms = COALESCE(
+                            (SELECT o.observed_at_ms FROM observations o WHERE o.seq = {table}.source_seq),
+                            0
+                        );"
+                );
+                tx.execute_batch(&sql)?;
+            }
+
+            tx.execute_batch(
+                "UPDATE view_meta
+                    SET last_observed_at_ms = (SELECT MAX(observed_at_ms) FROM observations);",
+            )?;
 
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?1)",

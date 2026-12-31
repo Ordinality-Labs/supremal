@@ -121,6 +121,7 @@ pub struct DerivedRecord {
     pub kind: RecordKind,
     pub id: String,
     pub source_seq: i64,
+    pub observed_at_ms: i64,
     pub payload: String,
 }
 
@@ -129,6 +130,7 @@ pub struct DerivedRecord {
 pub struct ViewMeta {
     pub view_version: u32,
     pub last_observation_seq: i64,
+    pub last_observed_at_ms: Option<i64>,
 }
 
 /// A new action record stored separately from the observation log.

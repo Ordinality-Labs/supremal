@@ -222,6 +222,65 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
+    /// Fetch a single observation by its sequence number using the primary key index.
+    pub fn observation_by_seq(&self, seq: i64) -> Result<Option<Observation>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT seq, provider, instance, account, native_id,
+                        observed_at_ms, occurred_at_ms, payload_digest, payload
+                   FROM observations
+                  WHERE seq = ?1",
+                params![seq],
+                |row| {
+                    Ok(Observation {
+                        seq: row.get(0)?,
+                        provider: row.get(1)?,
+                        instance: row.get(2)?,
+                        account: row.get(3)?,
+                        native_id: row.get(4)?,
+                        observed_at_ms: row.get(5)?,
+                        occurred_at_ms: row.get(6)?,
+                        payload_digest: row.get(7)?,
+                        payload: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Return the latest `observed_at_ms` across all observations, or scoped to
+    /// a single `provider` when `Some`.
+    pub fn latest_observed_at_ms(&self, provider: Option<&str>) -> Result<Option<i64>, StoreError> {
+        match provider {
+            Some(provider) => self
+                .conn
+                .query_row(
+                    "SELECT observed_at_ms
+                       FROM observations
+                      WHERE provider = ?1
+                      ORDER BY observed_at_ms DESC
+                      LIMIT 1",
+                    params![provider],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(StoreError::from),
+            None => self
+                .conn
+                .query_row(
+                    "SELECT observed_at_ms
+                       FROM observations
+                      ORDER BY observed_at_ms DESC
+                      LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(StoreError::from),
+        }
+    }
+
     /// Clear all derived view tables and rebuild them atomically by replaying
     /// the observation log through the versioned `projector` function.
     ///
@@ -236,6 +295,7 @@ impl SqliteStore {
     {
         let observations = self.list_observations()?;
         let last_seq = observations.last().map_or(0, |o| o.seq);
+        let last_observed_at_ms = observations.iter().map(|o| o.observed_at_ms).max();
 
         let tx = self.conn.transaction()?;
         for kind in RecordKind::ALL {
@@ -246,27 +306,37 @@ impl SqliteStore {
         for obs in &observations {
             for record in projector(obs) {
                 let sql = format!(
-                    "INSERT INTO {} (id, source_seq, payload)
-                     VALUES (?1, ?2, ?3)
+                    "INSERT INTO {} (id, source_seq, observed_at_ms, payload)
+                     VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(id) DO UPDATE SET
                         source_seq = excluded.source_seq,
+                        observed_at_ms = excluded.observed_at_ms,
                         payload = excluded.payload",
                     record.kind.table_name()
                 );
-                tx.execute(&sql, params![record.id, record.source_seq, record.payload])?;
+                tx.execute(
+                    &sql,
+                    params![
+                        record.id,
+                        record.source_seq,
+                        record.observed_at_ms,
+                        record.payload
+                    ],
+                )?;
             }
         }
 
         tx.execute(
-            "INSERT INTO view_meta (singleton, view_version, last_observation_seq)
-             VALUES (1, ?1, ?2)",
-            params![view_version, last_seq],
+            "INSERT INTO view_meta (singleton, view_version, last_observation_seq, last_observed_at_ms)
+             VALUES (1, ?1, ?2, ?3)",
+            params![view_version, last_seq, last_observed_at_ms],
         )?;
         tx.commit()?;
 
         Ok(ViewMeta {
             view_version,
             last_observation_seq: last_seq,
+            last_observed_at_ms,
         })
     }
 
@@ -285,12 +355,15 @@ impl SqliteStore {
     pub fn view_meta(&self) -> Result<Option<ViewMeta>, StoreError> {
         self.conn
             .query_row(
-                "SELECT view_version, last_observation_seq FROM view_meta WHERE singleton = 1",
+                "SELECT view_version, last_observation_seq, last_observed_at_ms
+                   FROM view_meta
+                  WHERE singleton = 1",
                 [],
                 |row| {
                     Ok(ViewMeta {
                         view_version: row.get(0)?,
                         last_observation_seq: row.get(1)?,
+                        last_observed_at_ms: row.get(2)?,
                     })
                 },
             )
@@ -301,7 +374,7 @@ impl SqliteStore {
     /// List all derived view records of a given [`RecordKind`] ordered by ID.
     pub fn list_view_records(&self, kind: RecordKind) -> Result<Vec<DerivedRecord>, StoreError> {
         let sql = format!(
-            "SELECT id, source_seq, payload FROM {} ORDER BY id ASC",
+            "SELECT id, source_seq, observed_at_ms, payload FROM {} ORDER BY id ASC",
             kind.table_name()
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -310,7 +383,8 @@ impl SqliteStore {
                 kind,
                 id: row.get(0)?,
                 source_seq: row.get(1)?,
-                payload: row.get(2)?,
+                observed_at_ms: row.get(2)?,
+                payload: row.get(3)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -493,12 +567,17 @@ mod tests {
                 kind: RecordKind::Proposal,
                 id: o.native_id.clone(),
                 source_seq: o.seq,
+                observed_at_ms: o.observed_at_ms,
                 payload: o.payload.clone(),
             }]
         };
 
         let meta1 = store.rebuild_views(1, projector).unwrap();
         let rows1 = store.list_view_records(RecordKind::Proposal).unwrap();
+        assert_eq!(meta1.last_observed_at_ms, Some(20));
+        assert_eq!(rows1.len(), 2);
+        assert_eq!(rows1[0].observed_at_ms, 10);
+        assert_eq!(rows1[1].observed_at_ms, 20);
         store.clear_views().unwrap();
         assert!(
             store
@@ -512,9 +591,354 @@ mod tests {
         let rows2 = store.list_view_records(RecordKind::Proposal).unwrap();
 
         assert_eq!(meta1, meta2);
+        assert_eq!(store.view_meta().unwrap(), Some(meta2));
         assert_eq!(rows1, rows2);
         assert_eq!(store.list_actions().unwrap().len(), 1);
         assert_eq!(store.list_actions().unwrap()[0].id, "act-1");
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn empty_store_rebuild_and_freshness_queries_return_none() {
+        let db = temp_db("empty-rebuild");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        let meta = store.rebuild_views(1, |_| Vec::new()).unwrap();
+        assert_eq!(
+            meta,
+            ViewMeta {
+                view_version: 1,
+                last_observation_seq: 0,
+                last_observed_at_ms: None,
+            }
+        );
+        assert_eq!(store.view_meta().unwrap(), Some(meta));
+        assert_eq!(store.latest_observed_at_ms(None).unwrap(), None);
+        assert_eq!(store.latest_observed_at_ms(Some("github")).unwrap(), None);
+        assert_eq!(store.observation_by_seq(1).unwrap(), None);
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn rebuild_views_uses_max_observed_at_ms_for_out_of_order_timestamps() {
+        let db = temp_db("out-of-order");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        let seq1 = store
+            .append_observation(&obs("pr/1", r#"{"title":"newer-ts"}"#, 500))
+            .unwrap()
+            .unwrap();
+        let seq2 = store
+            .append_observation(&obs("pr/2", r#"{"title":"older-ts"}"#, 200))
+            .unwrap()
+            .unwrap();
+        assert!(seq2 > seq1);
+
+        let meta = store
+            .rebuild_views(2, |o| {
+                vec![DerivedRecord {
+                    kind: RecordKind::Proposal,
+                    id: o.native_id.clone(),
+                    source_seq: o.seq,
+                    observed_at_ms: o.observed_at_ms,
+                    payload: o.payload.clone(),
+                }]
+            })
+            .unwrap();
+
+        assert_eq!(meta.last_observation_seq, seq2);
+        assert_eq!(meta.last_observed_at_ms, Some(500));
+        assert_eq!(store.view_meta().unwrap(), Some(meta));
+
+        let rows = store.list_view_records(RecordKind::Proposal).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "pr/1");
+        assert_eq!(rows[0].observed_at_ms, 500);
+        assert_eq!(rows[1].id, "pr/2");
+        assert_eq!(rows[1].observed_at_ms, 200);
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn observation_by_seq_fetches_exact_row_or_none() {
+        let db = temp_db("by-seq");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        let seq1 = store
+            .append_observation(&obs("pr/1", r#"{"state":"open"}"#, 100))
+            .unwrap()
+            .unwrap();
+        let seq2 = store
+            .append_observation(&obs("pr/2", r#"{"state":"merged"}"#, 250))
+            .unwrap()
+            .unwrap();
+
+        let got1 = store.observation_by_seq(seq1).unwrap().unwrap();
+        assert_eq!(got1.seq, seq1);
+        assert_eq!(got1.native_id, "pr/1");
+        assert_eq!(got1.observed_at_ms, 100);
+        assert_eq!(got1.payload, r#"{"state":"open"}"#);
+
+        let reader = SqliteStore::open_readonly(&db).unwrap();
+        let got2 = reader.observation_by_seq(seq2).unwrap().unwrap();
+        assert_eq!(got2.seq, seq2);
+        assert_eq!(got2.native_id, "pr/2");
+        assert_eq!(got2.observed_at_ms, 250);
+        assert_eq!(reader.observation_by_seq(0).unwrap(), None);
+        assert_eq!(reader.observation_by_seq(999).unwrap(), None);
+
+        drop(reader);
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn latest_observed_at_ms_supports_global_and_per_provider_indexed_lookups() {
+        let db = temp_db("latest-obs");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        let mut gh_early = obs("pr/1", r#"{"n":1}"#, 100);
+        gh_early.provider = "github".to_owned();
+        let mut gh_peak = obs("pr/2", r#"{"n":2}"#, 500);
+        gh_peak.provider = "github".to_owned();
+        let mut gh_late_seq = obs("pr/3", r#"{"n":3}"#, 300);
+        gh_late_seq.provider = "github".to_owned();
+
+        let mut mg_peak = obs("q/1", r#"{"n":4}"#, 400);
+        mg_peak.provider = "mergify".to_owned();
+        let mut mg_older = obs("q/2", r#"{"n":5}"#, 200);
+        mg_older.provider = "mergify".to_owned();
+
+        for input in [&gh_early, &gh_peak, &gh_late_seq, &mg_peak, &mg_older] {
+            store.append_observation(input).unwrap();
+        }
+
+        let reader = SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(reader.latest_observed_at_ms(None).unwrap(), Some(500));
+        assert_eq!(
+            reader.latest_observed_at_ms(Some("github")).unwrap(),
+            Some(500)
+        );
+        assert_eq!(
+            reader.latest_observed_at_ms(Some("mergify")).unwrap(),
+            Some(400)
+        );
+        assert_eq!(reader.latest_observed_at_ms(Some("gitlab")).unwrap(), None);
+
+        let global_plan: String = reader
+            .conn
+            .query_row(
+                "EXPLAIN QUERY PLAN
+                 SELECT observed_at_ms
+                   FROM observations
+                  ORDER BY observed_at_ms DESC
+                  LIMIT 1",
+                [],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            global_plan.contains("idx_observations_observed_at"),
+            "expected global lookup to use idx_observations_observed_at, got: {global_plan}"
+        );
+
+        let provider_plan: String = reader
+            .conn
+            .query_row(
+                "EXPLAIN QUERY PLAN
+                 SELECT observed_at_ms
+                   FROM observations
+                  WHERE provider = ?1
+                  ORDER BY observed_at_ms DESC
+                  LIMIT 1",
+                params!["github"],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            provider_plan.contains("idx_observations_provider_observed_at"),
+            "expected provider lookup to use idx_observations_provider_observed_at, got: {provider_plan}"
+        );
+
+        drop(reader);
+        drop(store);
+        cleanup(&db);
+    }
+
+    fn create_v1_database(db: &Path) -> Connection {
+        let conn = Connection::open(db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY
+            );
+            CREATE TABLE observations (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL,
+                instance TEXT NOT NULL,
+                account TEXT NOT NULL,
+                native_id TEXT NOT NULL,
+                observed_at_ms INTEGER NOT NULL,
+                occurred_at_ms INTEGER NOT NULL,
+                payload_digest TEXT NOT NULL,
+                payload TEXT NOT NULL
+            );
+            CREATE INDEX idx_observations_identity_seq
+                ON observations (provider, instance, account, native_id, seq DESC);
+            CREATE TABLE view_meta (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                view_version INTEGER NOT NULL,
+                last_observation_seq INTEGER NOT NULL
+            );
+            CREATE TABLE actions (
+                id TEXT PRIMARY KEY,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                action_class TEXT NOT NULL,
+                state TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                account TEXT NOT NULL,
+                grant_id TEXT,
+                payload TEXT NOT NULL,
+                outcome TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
+        for kind in RecordKind::ALL {
+            let table = kind.table_name();
+            conn.execute_batch(&format!(
+                "CREATE TABLE {table} (
+                    id TEXT PRIMARY KEY,
+                    source_seq INTEGER NOT NULL,
+                    payload TEXT NOT NULL
+                );"
+            ))
+            .unwrap();
+        }
+        conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
+            .unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        conn
+    }
+
+    #[test]
+    fn migrates_v1_database_to_v2_and_backfills_timestamps() {
+        let db = temp_db("migrate-v1-v2");
+        {
+            let conn = create_v1_database(&db);
+            conn.execute(
+                "INSERT INTO observations
+                    (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    "github",
+                    "github.com",
+                    "acct-1",
+                    "pr/1",
+                    500_i64,
+                    490_i64,
+                    sha256_hex(br#"{"id":1}"#),
+                    r#"{"id":1}"#,
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO observations
+                    (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    "mergify",
+                    "mergify.com",
+                    "acct-1",
+                    "pr/2",
+                    200_i64,
+                    190_i64,
+                    sha256_hex(br#"{"id":2}"#),
+                    r#"{"id":2}"#,
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO view_proposals (id, source_seq, payload) VALUES (?1, ?2, ?3)",
+                params!["pr/1", 1_i64, r#"{"id":1}"#],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO view_proposals (id, source_seq, payload) VALUES (?1, ?2, ?3)",
+                params!["pr/2", 2_i64, r#"{"id":2}"#],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO view_meta (singleton, view_version, last_observation_seq) VALUES (1, 1, 2)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 2);
+        assert!(backup_path_for(&db, 1).exists());
+        assert!(store.integrity_check().unwrap());
+
+        assert_eq!(
+            store.view_meta().unwrap(),
+            Some(ViewMeta {
+                view_version: 1,
+                last_observation_seq: 2,
+                last_observed_at_ms: Some(500),
+            })
+        );
+
+        let proposals = store.list_view_records(RecordKind::Proposal).unwrap();
+        assert_eq!(proposals.len(), 2);
+        assert_eq!(proposals[0].id, "pr/1");
+        assert_eq!(proposals[0].source_seq, 1);
+        assert_eq!(proposals[0].observed_at_ms, 500);
+        assert_eq!(proposals[1].id, "pr/2");
+        assert_eq!(proposals[1].source_seq, 2);
+        assert_eq!(proposals[1].observed_at_ms, 200);
+
+        assert_eq!(store.latest_observed_at_ms(None).unwrap(), Some(500));
+        assert_eq!(
+            store.latest_observed_at_ms(Some("mergify")).unwrap(),
+            Some(200)
+        );
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn migrates_empty_v1_database_to_v2_with_null_last_observed_at_ms() {
+        let db = temp_db("migrate-empty-v1-v2");
+        {
+            let conn = create_v1_database(&db);
+            conn.execute(
+                "INSERT INTO view_meta (singleton, view_version, last_observation_seq) VALUES (1, 1, 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(
+            store.view_meta().unwrap(),
+            Some(ViewMeta {
+                view_version: 1,
+                last_observation_seq: 0,
+                last_observed_at_ms: None,
+            })
+        );
+        assert_eq!(store.latest_observed_at_ms(None).unwrap(), None);
 
         drop(store);
         cleanup(&db);
