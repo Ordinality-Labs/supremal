@@ -1,9 +1,19 @@
 //! External forge and service integrations.
 
+pub mod action;
+mod credentials;
+pub mod forgejo;
 pub mod github;
 pub mod mergify;
 pub mod model;
+pub mod queue_control;
+pub mod stop;
 
+pub use forgejo::{
+    CapabilityEntry, CapabilitySupport, CommentRecord, CommentSide, CurlForgejoTransport,
+    ForgeFlavor, ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, HostCapabilities,
+    HostIdentity, RepositoryRecord, ReviewRecord, UnsupportedActionError, detect_flavor,
+};
 pub use github::{GhCliTransport, GitHubConnector, stale_from_cache, with_offline_fallback};
 pub use mergify::{
     BatchOutcome, DEFAULT_MERGIFY_API_VERSION, LiveQueueStatus, MERGIFY_CHECK_NAME,

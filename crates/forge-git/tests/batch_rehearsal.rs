@@ -89,6 +89,7 @@ fn ratchet_check_cmd(checker_paths: Vec<String>, timeout: Duration) -> TrunkChec
             name: String::from("file-size-ratchet"),
             class: CheckClass::WholeTree,
             fast: true,
+            requires_sandbox: false,
         },
         program: String::from(python_exe()),
         args: vec![
@@ -97,6 +98,7 @@ fn ratchet_check_cmd(checker_paths: Vec<String>, timeout: Duration) -> TrunkChec
         ],
         checker_paths,
         timeout,
+        sandbox: None,
     }
 }
 
@@ -324,6 +326,7 @@ fn timed_out_check_is_not_evaluated_and_marks_report_incomplete() {
             name: String::from("slow-ratchet"),
             class: CheckClass::WholeTree,
             fast: true,
+            requires_sandbox: false,
         },
         program: String::from(python_exe()),
         args: vec![
@@ -332,6 +335,7 @@ fn timed_out_check_is_not_evaluated_and_marks_report_incomplete() {
         ],
         checker_paths: Vec::new(),
         timeout: Duration::from_millis(100),
+        sandbox: None,
     };
 
     let report = mirror
@@ -385,11 +389,13 @@ fn rejects_program_executed_from_candidate_tree() {
             name: String::from("candidate-exec"),
             class: CheckClass::WholeTree,
             fast: true,
+            requires_sandbox: false,
         },
         program: String::from("{tree}/scripts/check_ratchet.py"),
         args: vec![String::from("{tree}")],
         checker_paths: Vec::new(),
         timeout: Duration::from_secs(5),
+        sandbox: None,
     };
 
     let report = mirror
@@ -491,11 +497,13 @@ fn grandchild_holding_output_pipe_does_not_hang_past_timeout() {
             name: String::from("leaky-helper"),
             class: CheckClass::WholeTree,
             fast: true,
+            requires_sandbox: false,
         },
         program: String::from(python_exe()),
         args: vec![String::from("-c"), String::from(helper_script)],
         checker_paths: Vec::new(),
         timeout: Duration::from_millis(200),
+        sandbox: None,
     };
 
     let started = std::time::Instant::now();
@@ -534,11 +542,13 @@ fn grandchild_holding_output_pipe_does_not_hang_past_timeout() {
             name: String::from("exit-zero-leaky-helper"),
             class: CheckClass::WholeTree,
             fast: true,
+            requires_sandbox: false,
         },
         program: String::from(python_exe()),
         args: vec![String::from("-c"), String::from(exit_zero_leaky)],
         checker_paths: Vec::new(),
         timeout: Duration::from_millis(200),
+        sandbox: None,
     };
     let report_exit_zero = mirror
         .rehearse_next_batch(

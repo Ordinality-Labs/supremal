@@ -80,6 +80,20 @@ jobs:
           "${RUNNER_TEMP}/gitleaks" dir --redact --exit-code 1 .
           "${RUNNER_TEMP}/gitleaks" git --redact --exit-code 1 --log-opts="HEAD" .
 
+  forgejo-gitea:
+    name: Forgejo and Gitea integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: nextest@0.9.152
+      - name: Run live connector lifecycles
+        run: |
+          bash scripts/forgejo_gitea_test_env.sh both -- \
+            cargo nextest run --locked -p forge-connect --test forgejo_connector --no-tests fail --run-ignored only
+
   replay-gate:
     name: Replay gate
     runs-on: ubuntu-latest
@@ -95,7 +109,7 @@ jobs:
   merge-gate:
     name: merge-gate
     if: ${{ always() }}
-    needs: [linux, macos, windows, core-purity, dependencies, secrets, replay-gate]
+    needs: [linux, macos, windows, core-purity, dependencies, secrets, forgejo-gitea, replay-gate]
     runs-on: ubuntu-latest
     steps:
       - name: Require success from every job
@@ -106,11 +120,12 @@ jobs:
           CORE_PURITY: ${{ needs.core-purity.result }}
           DEPENDENCIES: ${{ needs.dependencies.result }}
           SECRET_SCAN: ${{ needs.secrets.result }}
+          FORGEJO_GITEA: ${{ needs.forgejo-gitea.result }}
           REPLAY_GATE: ${{ needs.replay-gate.result }}
         run: |
           set -euo pipefail
           failed=0
-          for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES SECRET_SCAN REPLAY_GATE; do
+          for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES SECRET_SCAN FORGEJO_GITEA REPLAY_GATE; do
             if [[ "${!job}" != success ]]; then
               printf '%s: expected success, got %s\n' "$job" "${!job}" >&2
               failed=1
