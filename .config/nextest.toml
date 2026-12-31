@@ -3,12 +3,12 @@ slow-timeout = { period = "5s", terminate-after = 2, grace-period = "0s" }
 
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = 'package(forge-store) & test(=tests::thousand_writes_remain_durable_and_intact)'
+filter = 'package(forge-store) & (test(=tests::thousand_writes_remain_durable_and_intact) | test(migrations::tests::))'
 slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
 
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = 'package(forge-connect) & binary(action_pipeline)'
+filter = 'package(forge-connect) & (binary(action_pipeline) | binary(github_actions_dispatch))'
 slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
 
 [[profile.default.overrides]]

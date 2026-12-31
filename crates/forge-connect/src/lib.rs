@@ -6,14 +6,17 @@ pub mod azure_devops;
 pub mod ci_evidence;
 pub mod contract;
 mod credentials;
+pub use credentials::SystemSecretStore;
 pub mod fixture;
 pub mod forgejo;
 pub mod github;
+pub mod github_actions;
 pub mod gitlab;
 pub mod mergify;
 pub mod model;
 pub mod queue_control;
 pub mod review;
+pub mod runner_report;
 pub mod stop;
 
 pub use azure_devops::AzureDevOpsConnector;
