@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ord-forge doctor",
+  "type": "object",
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "doctor" },
+    "ok": { "type": "boolean" },
+    "data": {
+      "type": "object",
+      "required": ["telemetry", "endpoints_contacted", "findings"],
+      "properties": {
+        "telemetry": { "const": false },
+        "endpoints_contacted": { "type": "array" },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["check", "status", "value", "next_step"]
+          }
+        }
+      }
+    }
+  }
+}

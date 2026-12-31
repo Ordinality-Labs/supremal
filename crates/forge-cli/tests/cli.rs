@@ -1,0 +1,93 @@
+use std::process::{Command, Output};
+use std::time::Instant;
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ord-forge"))
+        .args(args)
+        .output()
+        .expect("run ord-forge")
+}
+
+#[test]
+fn all_six_commands_emit_valid_envelope_json_and_text() {
+    let cases = [
+        (&["init"][..], "init"),
+        (&["trunk"][..], "trunk"),
+        (&["next"][..], "next"),
+        (&["why", "pr-42"][..], "why"),
+        (&["incident"][..], "incident"),
+        (&["doctor"][..], "doctor"),
+    ];
+
+    for (args, command) in cases {
+        let text = run(args);
+        assert_eq!(text.status.code(), Some(0), "text failed for {command}");
+        assert!(!text.stdout.is_empty());
+
+        let mut json_args = args.to_vec();
+        json_args.push("--json");
+        let out = run(&json_args);
+        assert_eq!(out.status.code(), Some(0), "json failed for {command}");
+        let body = String::from_utf8(out.stdout).unwrap();
+        assert!(body.contains(r#""schema":"ordinality.forge.v1""#));
+        assert!(body.contains(&format!(r#""command":"{command}""#)));
+        assert!(body.contains(r#""ok":true"#));
+        assert!(body.contains(r#""data":{"#));
+    }
+}
+
+#[test]
+fn why_without_change_and_unknown_command_exit_64() {
+    let why = run(&["why"]);
+    assert_eq!(why.status.code(), Some(64));
+
+    let why_json = run(&["why", "--json"]);
+    assert_eq!(why_json.status.code(), Some(64));
+    let body = String::from_utf8(why_json.stdout).unwrap();
+    assert!(body.contains(r#""ok":false"#));
+
+    let unknown = run(&["nope"]);
+    assert_eq!(unknown.status.code(), Some(64));
+}
+
+#[test]
+fn doctor_reports_required_checks_and_no_telemetry() {
+    let out = run(&["doctor", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let body = String::from_utf8(out.stdout).unwrap();
+    for key in [
+        "stalled_reads",
+        "unevaluated_checks",
+        "disk_use",
+        "api_allowance_left",
+        "endpoints_contacted",
+        "next_step",
+    ] {
+        assert!(body.contains(key), "missing {key} in {body}");
+    }
+    assert!(body.contains(r#""telemetry":false"#));
+}
+
+#[test]
+fn seeded_token_never_appears_in_output() {
+    let seeded = "ghp_1234567890abcdefghijklmnopqrstuv";
+    let out = run(&["why", seeded, "--json"]);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stdout.contains(seeded));
+    assert!(!stderr.contains(seeded));
+    assert!(stdout.contains("[REDACTED]"));
+}
+
+#[test]
+fn next_json_completes_under_200ms() {
+    let start = Instant::now();
+    let out = run(&["next", "--json"]);
+    let elapsed = start.elapsed();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        elapsed.as_millis() < 200,
+        "next --json took {}ms (budget 200ms)",
+        elapsed.as_millis()
+    );
+}
