@@ -290,7 +290,7 @@ An **account** is a provider, an instance and that provider's permanent user ID.
 | GitHub | `gh`, with one `GH_CONFIG_DIR` per account | Device flow |
 | GitLab | `glab` | Device flow |
 | Forgejo | None | Authorization code with PKCE on a loopback address; it has no device flow |
-| Azure DevOps | `az` | Decided when the connector is built |
+| Azure DevOps | `az` | No separate flow; see [Azure DevOps authentication](azure-devops.md#authentication) |
 
 Supremal imports an existing GitHub CLI credential at the operator's request,
 verifies the permanent user ID, and stores its own copy in Windows Credential

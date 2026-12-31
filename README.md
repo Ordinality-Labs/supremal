@@ -53,6 +53,38 @@ cargo run -p forge-cli -- --version --json
 
 See [merge gate setup](docs/merge-gate.md) for the required checks and repository settings.
 
+## Explain a CI result
+
+```sh
+sup result explain --input comparison.json --json
+sup result declare-inputs --input declaration.json
+sup result reuse-policy --check lint --enable
+sup result reuse-log --check lint
+```
+
+The comparison file contains a `result` and a `candidate`, each with `tree`,
+`base_commit`, `check_name`, `workflow_digest`, `environment`, `reporter`,
+and `reporter_trusted`. Omit fields or use `null` for unknown values. The
+recorded result also has an `id` and a `verdict` (`pass`, `fail`, or
+`not-evaluated`). Each side can provide an `inputs` array, for example
+`[{"kind":"lockfile","name":"Cargo.lock","fingerprint":"recorded-digest"}]`.
+The other input kinds are `path` and `tool-version`. Supply evidence from
+trusted sources; this command compares supplied metadata, not CI artifacts or
+attestations. Do not include credentials in these files.
+
+The declaration file contains a `declaration` object with `check_name`,
+`class` (such as `composable`), and optional `paths`, `lockfiles`, and
+`tool_versions` arrays of names. It also contains a `history` array of
+previous results in the same format as `result`. A contradictory history
+names the pass and fail that invalidate the declaration.
+
+Only composable checks with a verified declaration, matching non-tree
+bindings, and identical declared inputs may be reused across trees. Reuse is
+off by default and resets when the declaration or its evidence changes.
+`reuse-policy --check lint` shows the setting; use `--disable` to turn it off.
+`explain` exits 0 for applies, 1 for stale, and 2 when it cannot tell.
+Applicability does not change the recorded verdict.
+
 ## Classify check failures
 
 ```sh
