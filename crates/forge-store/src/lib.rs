@@ -4,6 +4,7 @@
 //! added in F5 without leaking SQLite details.
 
 mod automation;
+pub mod ci_evidence;
 pub mod claim;
 mod credentials;
 pub mod error;
@@ -12,6 +13,7 @@ pub mod profile;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;
+pub mod result_applicability;
 pub mod review;
 
 use std::fs::{File, OpenOptions};
