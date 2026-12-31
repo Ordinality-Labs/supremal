@@ -159,6 +159,29 @@ fn refresh_avoids_clean_and_blocked_branches_and_packets_source_conflicts() {
 }
 
 #[test]
+fn refresh_packet_preserves_unicode_conflict_paths() {
+    let repo = Repo::new();
+    let path = "café.rs";
+    repo.write(path, "base\n");
+    repo.commit("base");
+    repo.git(&["switch", "-c", "change"]);
+    repo.write(path, "branch\n");
+    let head = repo.commit("change");
+    repo.git(&["switch", "main"]);
+    repo.write(path, "trunk\n");
+    let trunk = repo.commit("trunk");
+
+    let RefreshPreparation::Agent(packet) = repo
+        .mirror()
+        .prepare_refresh(&trunk, &head, NEAR, &[])
+        .unwrap()
+    else {
+        panic!("expected source conflict packet");
+    };
+    assert_eq!(packet.untrusted_conflict_paths, [path]);
+}
+
+#[test]
 fn baseline_only_conflict_merges_the_same_large_file_in_either_order() {
     let repo = Repo::new();
     let base_text = large_file();
