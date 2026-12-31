@@ -6,7 +6,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::github::{contract_list_query, execute_scoped_graphql, valid_github_host};
+use crate::github::{
+    contract_list_query, execute_scoped_graphql, valid_github_host, viewer_matches_account,
+};
 use crate::mergify::{live_status_url, mergify_repository, record_live_status};
 use crate::{
     ConnectorScope, DEFAULT_MERGIFY_API_VERSION, GraphQlTransport, ListChangedRequest,
@@ -157,7 +159,7 @@ pub fn record_github_fixture(
     }
     if transport.account_id().is_none()
         && let Some(account) = &scope.account
-        && value["data"]["viewer"]["id"].as_str() != Some(account)
+        && !viewer_matches_account(&value["data"]["viewer"], account)
     {
         return Err(FixtureError::InvalidScope(
             "authenticated GitHub account does not match the selected account",

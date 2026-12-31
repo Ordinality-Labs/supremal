@@ -196,7 +196,7 @@ fn run_contract(provider: Provider) {
     let mut registry = ConnectorRegistry::default();
     let (identify_request, identify_response, identity, read, denied) = match provider {
         Provider::GitHub => (
-            "viewer { id login }",
+            "viewer { id databaseId login }",
             json!({"data":{"viewer":{"id":"ACCOUNT","login":"example","extra":42}}}),
             "ACCOUNT",
             "node(id:\"123\")",
@@ -353,6 +353,44 @@ fn recorded_fixtures_are_cleaned_and_replayable_by_both_providers() {
         record["private"] = json!({"Authorization":"[REDACTED]","email":"[REDACTED]"});
         assert_eq!(page.records[0].to_export_json()["raw_provider"], record);
     }
+}
+
+#[test]
+fn github_fixture_replays_under_its_numeric_profile_account() {
+    let provider = Provider::GitHub;
+    let record = provider.record();
+    let request = ListChangedRequest::default();
+    let mut scope = provider.scope();
+    scope.account = Some("42".to_owned());
+    let mut response = provider.list(vec![record.clone()], None);
+    response["data"]["viewer"] = json!({"id": "NODE_ID", "databaseId": 42});
+    let mut transport = Script {
+        steps: [("viewer { id databaseId login }", response.clone())].into(),
+        calls: Rc::new(Cell::new(0)),
+    };
+    let fixture = record_github_fixture(&mut transport, &scope, &request).unwrap();
+    assert_eq!(fixture, response);
+
+    let mut registry = ConnectorRegistry::default();
+    provider.script(
+        &mut registry,
+        vec![
+            (provider.list_request(), fixture.clone()),
+            (provider.list_request(), fixture),
+        ],
+    );
+    let page = complete(
+        registry
+            .list_changed(provider.id(), &scope, &request, NOW)
+            .unwrap(),
+    );
+    assert_eq!(page.records[0].to_export_json()["raw_provider"], record);
+
+    scope.account = Some("43".to_owned());
+    assert!(matches!(
+        registry.list_changed(provider.id(), &scope, &request, NOW).unwrap(),
+        FetchOutcome::Denied { message, .. } if message.contains("does not match")
+    ));
 }
 
 #[test]

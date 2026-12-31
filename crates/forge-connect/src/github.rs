@@ -1097,7 +1097,7 @@ fn parse_envelope_root<T>(
 const OFFLINE_PREFIX: &str = "offline: ";
 
 const CONTRACT_RATE_FIELDS: &str = "rateLimit { cost remaining limit resetAt }";
-const CONTRACT_VIEWER_FIELDS: &str = "viewer { id login }";
+const CONTRACT_VIEWER_FIELDS: &str = "viewer { id databaseId login }";
 const CONTRACT_PR_FIELDS: &str =
     "id number title state url baseRefName headRefOid updatedAt repository { id nameWithOwner }";
 
@@ -1391,7 +1391,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         }
         if self.transport.account_id().is_none()
             && let Some(account) = &scope.account
-            && payload["viewer"]["id"].as_str() != Some(account.as_str())
+            && !viewer_matches_account(&payload["viewer"], account)
         {
             return Err(denied_read(
                 "authenticated GitHub account does not match the selected account",
@@ -1486,6 +1486,13 @@ pub(crate) fn contract_list_query(
     Ok(format!(
         "query {{ {CONTRACT_RATE_FIELDS} {CONTRACT_VIEWER_FIELDS} {repo} {{ id nameWithOwner pullRequests(first:50, orderBy:{{field:UPDATED_AT,direction:DESC}}{after}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {CONTRACT_PR_FIELDS} }} }} }} }}"
     ))
+}
+
+pub(crate) fn viewer_matches_account(viewer: &Value, account: &str) -> bool {
+    viewer["id"].as_str() == Some(account)
+        || viewer["databaseId"]
+            .as_u64()
+            .is_some_and(|id| id.to_string() == account)
 }
 
 fn provider_str(value: &Value, key: &str) -> Option<String> {
