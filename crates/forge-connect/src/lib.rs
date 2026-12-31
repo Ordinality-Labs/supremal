@@ -6,14 +6,17 @@ pub mod azure_devops;
 pub mod ci_evidence;
 pub mod contract;
 mod credentials;
+pub use credentials::SystemSecretStore;
 pub mod fixture;
 pub mod forgejo;
 pub mod github;
+pub mod github_actions;
 pub mod gitlab;
 pub mod mergify;
 pub mod model;
 pub mod queue_control;
 pub mod review;
+pub mod runner_report;
 pub mod stop;
 
 pub use azure_devops::AzureDevOpsConnector;
@@ -40,7 +43,9 @@ pub use mergify::{
     parse_live_status_json, summarize_dequeue_reasons,
 };
 pub use model::{
-    CheckEntry, DEFAULT_HOURLY_BUDGET, FetchOutcome, GraphQlTransport,
-    OPEN_CHANGES_POLL_INTERVAL_MS, ProposalRecord, RateBudget, RateLimitSnapshot, RevisionRecord,
-    TRUNK_POLL_INTERVAL_MS, TransportError, TrunkTip, merge_revisions,
+    CheckEntry, DEFAULT_BACKGROUND_REMOTE_FLOOR, DEFAULT_FOREGROUND_REMOTE_FLOOR,
+    DEFAULT_HOURLY_BUDGET, FetchOutcome, GraphQlTransport, OPEN_CHANGES_POLL_INTERVAL_MS,
+    ProposalRecord, RateBudget, RateBudgetKey, RateBudgetState, RateBudgetStore, RateLimitSnapshot,
+    RequestPriority, RevisionRecord, TRUNK_POLL_INTERVAL_MS, TransportError, TrunkTip,
+    merge_revisions, parse_rfc3339_ms,
 };

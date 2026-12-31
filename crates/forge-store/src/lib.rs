@@ -1,35 +1,51 @@
-//! Local SQLite storage for Supremal observations, derived views, and actions.
+//! Supremal storage roles and local adapters.
 //!
-//! All APIs speak in Supremal's own record types so additional backends can be
-//! added in F5 without leaking SQLite details.
+//! Role APIs speak in Supremal's own types without leaking backend details.
 
 mod automation;
+pub mod backup;
+pub mod budget;
 pub mod ci_evidence;
 pub mod claim;
 mod credentials;
+pub mod dispatch;
 pub mod error;
+pub mod export;
+mod filesystem;
+mod git_data;
 pub mod migrations;
 pub mod profile;
+pub mod push;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;
 pub mod result_applicability;
 pub mod review;
+pub mod roles;
+pub mod runner;
+pub mod runner_report;
+mod sqlite_roles;
+mod storage_config;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub use automation::{AutomationFence, StopStoreSummary};
 pub use error::StoreError;
+pub use filesystem::FilesystemFileStore;
+pub use git_data::BareGitDataStore;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
 pub use records::{
     ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
-    Observation, ObservationInput, RecordKind, ViewMeta, sha256_hex,
+    Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,
 };
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
+pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
+pub use storage_config::{RoleStatus, StorageConfig};
 
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
 struct WriterLock {
@@ -85,11 +101,44 @@ pub struct ApiEvent {
 }
 
 impl SqliteStore {
+    fn open_transactional(path: &Path) -> Result<Connection, StoreError> {
+        let timeout = Duration::from_secs(5);
+        let started = Instant::now();
+        loop {
+            if path.exists() {
+                let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                conn.busy_timeout(timeout)?;
+                let found = migrations::read_user_version(&conn)?;
+                if found == CURRENT_SCHEMA_VERSION {
+                    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
+                    return Ok(conn);
+                }
+                if found > CURRENT_SCHEMA_VERSION {
+                    return Err(StoreError::SchemaTooNew {
+                        found,
+                        supported: CURRENT_SCHEMA_VERSION,
+                    });
+                }
+            }
+            match Self::open(path) {
+                Ok(store) => {
+                    store.conn.busy_timeout(timeout)?;
+                    return Ok(store.conn);
+                }
+                Err(StoreError::WriterLocked { .. }) if started.elapsed() < timeout => {
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Open the store for reading and writing, acquiring the single-writer lock.
     ///
     /// Refuses databases whose schema version is newer than
     /// [`CURRENT_SCHEMA_VERSION`] without modifying them.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
         #[cfg(unix)]
         let profile = profile::Profile::from_database(&path);
@@ -138,6 +187,7 @@ impl SqliteStore {
     /// Reading continues to work even if another process holds the writer lock
     /// or the disk is full.
     pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
         let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let found = migrations::read_user_version(&conn)?;
@@ -231,13 +281,17 @@ impl SqliteStore {
 
     /// Read observations strictly in append order (`seq ASC`).
     pub fn list_observations(&self) -> Result<Vec<Observation>, StoreError> {
+        self.read_observations(None)
+    }
+
+    fn read_observations(&self, after: Option<i64>) -> Result<Vec<Observation>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT seq, provider, instance, account, native_id,
                     observed_at_ms, occurred_at_ms, payload_digest, payload
                FROM observations
-              ORDER BY seq ASC",
+              WHERE ?1 IS NULL OR seq > ?1 ORDER BY seq ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map([after], |row| {
             Ok(Observation {
                 seq: row.get(0)?,
                 provider: row.get(1)?,
@@ -311,15 +365,7 @@ impl SqliteStore {
                 {
                     continue;
                 }
-                let sql = format!(
-                    "INSERT INTO {} (id, source_seq, payload)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT(id) DO UPDATE SET
-                        source_seq = excluded.source_seq,
-                        payload = excluded.payload",
-                    record.kind.table_name()
-                );
-                tx.execute(&sql, params![record.id, record.source_seq, record.payload])?;
+                sqlite_roles::upsert_derived(&tx, &record)?;
             }
         }
 
@@ -349,19 +395,7 @@ impl SqliteStore {
 
     /// Metadata for the currently built derived views, if any.
     pub fn view_meta(&self) -> Result<Option<ViewMeta>, StoreError> {
-        self.conn
-            .query_row(
-                "SELECT view_version, last_observation_seq FROM view_meta WHERE singleton = 1",
-                [],
-                |row| {
-                    Ok(ViewMeta {
-                        view_version: row.get(0)?,
-                        last_observation_seq: row.get(1)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(StoreError::from)
+        read_view_meta(&self.conn)
     }
 
     /// List all derived view records of a given [`RecordKind`] ordered by ID.
@@ -470,9 +504,19 @@ impl SqliteStore {
                 max_class = excluded.max_class, kinds = excluded.kinds,
                 expires_at_ms = excluded.expires_at_ms, rate_limit_count = excluded.rate_limit_count,
                 rate_limit_window_ms = excluded.rate_limit_window_ms, issued_by = excluded.issued_by",
-            params![grant.id, grant.actor, grant.repository, grant.max_class, grant.kinds,
-                grant.expires_at_ms, grant.rate_limit_count, grant.rate_limit_window_ms,
-                grant.issued_by, grant.created_at_ms, generation],
+            params![
+                grant.id,
+                grant.actor,
+                grant.repository,
+                grant.max_class,
+                grant.kinds,
+                grant.expires_at_ms,
+                grant.rate_limit_count,
+                grant.rate_limit_window_ms,
+                grant.issued_by,
+                grant.created_at_ms,
+                generation
+            ],
         )?;
         if changed != 1 {
             return Err(StoreError::AutomationStopped);
@@ -540,6 +584,111 @@ impl SqliteStore {
             .collect::<Result<_, _>>()?)
     }
 
+    /// Load the persisted rate-budget state for a `(provider, instance, account)` key.
+    ///
+    /// Works on both read-write and read-only (`open_readonly`) handles.
+    pub fn load_rate_budget(
+        &self,
+        provider: &str,
+        instance: &str,
+        account: &str,
+    ) -> Result<Option<RateBudgetRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT provider, instance, account, hourly_limit, window_start_ms,
+                        spent, last_remaining, remote_limit, reset_at_ms, reset_at_raw,
+                        updated_at_ms
+                   FROM rate_budgets
+                  WHERE provider = ?1 AND instance = ?2 AND account = ?3",
+                params![provider, instance, account],
+                |row| {
+                    Ok(RateBudgetRecord {
+                        provider: row.get(0)?,
+                        instance: row.get(1)?,
+                        account: row.get(2)?,
+                        hourly_limit: row.get(3)?,
+                        window_start_ms: row.get(4)?,
+                        spent: row.get(5)?,
+                        last_remaining: row.get(6)?,
+                        remote_limit: row.get(7)?,
+                        reset_at_ms: row.get(8)?,
+                        reset_at_raw: row.get(9)?,
+                        updated_at_ms: row.get(10)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Insert or update the persisted rate-budget state for a `(provider, instance, account)` key.
+    pub fn upsert_rate_budget(&mut self, record: &RateBudgetRecord) -> Result<(), StoreError> {
+        if record.provider.is_empty() || record.instance.is_empty() || record.account.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "rate budget provider, instance, and account must not be empty".to_owned(),
+            ));
+        }
+
+        self.conn.execute(
+            "INSERT INTO rate_budgets
+                (provider, instance, account, hourly_limit, window_start_ms,
+                 spent, last_remaining, remote_limit, reset_at_ms, reset_at_raw,
+                 updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(provider, instance, account) DO UPDATE SET
+                hourly_limit = excluded.hourly_limit,
+                window_start_ms = excluded.window_start_ms,
+                spent = excluded.spent,
+                last_remaining = excluded.last_remaining,
+                remote_limit = excluded.remote_limit,
+                reset_at_ms = excluded.reset_at_ms,
+                reset_at_raw = excluded.reset_at_raw,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                record.provider,
+                record.instance,
+                record.account,
+                record.hourly_limit,
+                record.window_start_ms,
+                record.spent,
+                record.last_remaining,
+                record.remote_limit,
+                record.reset_at_ms,
+                record.reset_at_raw,
+                record.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List all persisted per-account rate-budget records ordered by account identity.
+    pub fn list_rate_budgets(&self) -> Result<Vec<RateBudgetRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT provider, instance, account, hourly_limit, window_start_ms,
+                    spent, last_remaining, remote_limit, reset_at_ms, reset_at_raw,
+                    updated_at_ms
+               FROM rate_budgets
+              ORDER BY provider ASC, instance ASC, account ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RateBudgetRecord {
+                provider: row.get(0)?,
+                instance: row.get(1)?,
+                account: row.get(2)?,
+                hourly_limit: row.get(3)?,
+                window_start_ms: row.get(4)?,
+                spent: row.get(5)?,
+                last_remaining: row.get(6)?,
+                remote_limit: row.get(7)?,
+                reset_at_ms: row.get(8)?,
+                reset_at_raw: row.get(9)?,
+                updated_at_ms: row.get(10)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Run SQLite's `PRAGMA integrity_check` and return `Ok(true)` if `"ok"`.
     pub fn integrity_check(&self) -> Result<bool, StoreError> {
         let result: String = self
@@ -565,6 +714,21 @@ const ACTION_SELECT: &str =
 const GRANT_SELECT: &str =
     "SELECT id, actor, repository, max_class, kinds, expires_at_ms, rate_limit_count,
             rate_limit_window_ms, issued_by, created_at_ms FROM action_grants";
+
+fn read_view_meta(conn: &Connection) -> Result<Option<ViewMeta>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT view_version, last_observation_seq FROM view_meta WHERE singleton = 1",
+            [],
+            |row| {
+                Ok(ViewMeta {
+                    view_version: row.get(0)?,
+                    last_observation_seq: row.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
 
 fn action_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActionRecord> {
     Ok(ActionRecord {
@@ -939,6 +1103,258 @@ mod tests {
         assert_eq!(reopened.observation_count().unwrap(), 1_000);
         assert!(reopened.integrity_check().unwrap());
         drop(reopened);
+        cleanup(&db);
+    }
+
+    fn sample_budget(account: &str, spent: u32) -> RateBudgetRecord {
+        RateBudgetRecord {
+            provider: "github".to_owned(),
+            instance: "github.com".to_owned(),
+            account: account.to_owned(),
+            hourly_limit: 1_000,
+            window_start_ms: 1_798_686_000_000,
+            spent,
+            last_remaining: Some(4_500_u32.saturating_sub(spent)),
+            remote_limit: Some(5_000),
+            reset_at_ms: Some(1_798_689_600_000),
+            reset_at_raw: Some("2026-12-31T04:00:00Z".to_owned()),
+            updated_at_ms: 1_798_686_123_000,
+        }
+    }
+
+    #[test]
+    fn rate_budget_persists_across_reopen_and_readonly_access() {
+        let db = temp_db("budget-persist");
+        let initial = sample_budget("acct-1", 120);
+        let updated = RateBudgetRecord {
+            spent: 250,
+            last_remaining: Some(4_250),
+            updated_at_ms: 1_798_686_500_000,
+            ..initial.clone()
+        };
+
+        {
+            let mut store = SqliteStore::open(&db).unwrap();
+            assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+            assert!(!backup_path_for(&db, 1).exists());
+            assert!(
+                store
+                    .load_rate_budget("github", "github.com", "acct-1")
+                    .unwrap()
+                    .is_none()
+            );
+
+            store.upsert_rate_budget(&initial).unwrap();
+            assert_eq!(
+                store
+                    .load_rate_budget("github", "github.com", "acct-1")
+                    .unwrap(),
+                Some(initial.clone())
+            );
+
+            // Concurrent read-only reader sees persisted state while writer holds lock.
+            let ro = SqliteStore::open_readonly(&db).unwrap();
+            assert_eq!(
+                ro.load_rate_budget("github", "github.com", "acct-1")
+                    .unwrap(),
+                Some(initial)
+            );
+            drop(ro);
+
+            // Upsert updates existing row in place.
+            store.upsert_rate_budget(&updated).unwrap();
+            store
+                .upsert_rate_budget(&sample_budget("acct-2", 40))
+                .unwrap();
+
+            // View rebuilds must not affect rate_budgets.
+            store.rebuild_views(1, |_| Vec::new()).unwrap();
+            store.clear_views().unwrap();
+        }
+
+        // Reopen and verify persistence across restarts.
+        let reopened = SqliteStore::open(&db).unwrap();
+        assert_eq!(
+            reopened
+                .load_rate_budget("github", "github.com", "acct-1")
+                .unwrap(),
+            Some(updated)
+        );
+        assert_eq!(reopened.list_rate_budgets().unwrap().len(), 2);
+        assert!(reopened.integrity_check().unwrap());
+        drop(reopened);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn rate_budget_rejects_empty_identity_fields() {
+        let db = temp_db("budget-invalid");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        let mut empty_provider = sample_budget("acct-1", 1);
+        empty_provider.provider.clear();
+        let mut empty_instance = sample_budget("acct-1", 1);
+        empty_instance.instance.clear();
+        let empty_account = sample_budget("", 1);
+
+        for bad in [empty_provider, empty_instance, empty_account] {
+            let err = store.upsert_rate_budget(&bad).unwrap_err();
+            assert!(matches!(err, StoreError::InvalidInput(_)), "got {err:?}");
+        }
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn upgrades_v1_store_to_v2_with_backup_and_preserves_data() {
+        let db = temp_db("v1-to-v2");
+
+        // Build a real schema v1 database directly.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                r#"
+                PRAGMA journal_mode = WAL;
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
+                INSERT INTO schema_migrations (version) VALUES (1);
+                CREATE TABLE observations (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    native_id TEXT NOT NULL,
+                    observed_at_ms INTEGER NOT NULL,
+                    occurred_at_ms INTEGER NOT NULL,
+                    payload_digest TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE INDEX idx_observations_identity_seq
+                    ON observations (provider, instance, account, native_id, seq DESC);
+                CREATE TABLE view_meta (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    view_version INTEGER NOT NULL,
+                    last_observation_seq INTEGER NOT NULL
+                );
+                CREATE TABLE actions (
+                    id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    action_class TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    grant_id TEXT,
+                    payload TEXT NOT NULL,
+                    outcome TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                "#,
+            )
+            .unwrap();
+            for kind in RecordKind::ALL {
+                conn.execute_batch(&format!(
+                    "CREATE TABLE {} (id TEXT PRIMARY KEY, source_seq INTEGER NOT NULL, payload TEXT NOT NULL);",
+                    kind.table_name()
+                ))
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO observations (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+                 VALUES ('github', 'github.com', 'acct-1', 'pr/7', 100, 100, 'abc', '{\"n\":7}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO view_proposals (id, source_seq, payload) VALUES ('pr/7', 1, '{\"n\":7}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO view_meta (singleton, view_version, last_observation_seq) VALUES (1, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO actions (id, idempotency_key, action_class, state, actor, account, grant_id, payload, outcome, created_at_ms, updated_at_ms)
+                 VALUES ('act-1', 'idem-1', 'A1', 'confirmed', 'user', 'acct-1', NULL, '{}', 'ok', 10, 11)",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        }
+
+        let mut store = SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(store.integrity_check().unwrap());
+
+        // Pre-migration backup .bak-v1 must exist and be a valid v1 database.
+        let backup = backup_path_for(&db, 1);
+        assert!(
+            backup.exists(),
+            "expected pre-migration backup at {backup:?}"
+        );
+        let backup_conn =
+            Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let backup_version: u32 = backup_conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(backup_version, 1);
+        drop(backup_conn);
+
+        // Existing observations, derived views, and actions must be preserved.
+        assert_eq!(store.observation_count().unwrap(), 1);
+        assert_eq!(
+            store.list_view_records(RecordKind::Proposal).unwrap().len(),
+            1
+        );
+        assert_eq!(store.view_meta().unwrap().unwrap().last_observation_seq, 1);
+        assert_eq!(store.list_actions().unwrap().len(), 1);
+
+        // New rate_budgets table must be usable immediately.
+        let budget = sample_budget("acct-1", 42);
+        store.upsert_rate_budget(&budget).unwrap();
+        assert_eq!(
+            store
+                .load_rate_budget("github", "github.com", "acct-1")
+                .unwrap(),
+            Some(budget)
+        );
+        assert!(store.integrity_check().unwrap());
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn full_disk_rate_budget_write_fails_cleanly_while_readonly_works() {
+        let db = temp_db("budget-full");
+        let mut store = SqliteStore::open(&db).unwrap();
+        let seed = sample_budget("acct-1", 10);
+        store.upsert_rate_budget(&seed).unwrap();
+
+        let current_pages: i64 = store
+            .conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        store.set_max_page_count(current_pages).unwrap();
+
+        let mut big = sample_budget("acct-big", 20);
+        big.reset_at_raw = Some("x".repeat(256 * 1024));
+        let err = store.upsert_rate_budget(&big).unwrap_err();
+        assert!(matches!(err, StoreError::DiskFull { .. }), "got {err:?}");
+
+        let reader = SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(
+            reader
+                .load_rate_budget("github", "github.com", "acct-1")
+                .unwrap(),
+            Some(seed)
+        );
+        assert!(reader.integrity_check().unwrap());
+
+        drop(reader);
+        drop(store);
         cleanup(&db);
     }
 }
