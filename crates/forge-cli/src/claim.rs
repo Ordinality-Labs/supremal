@@ -1,13 +1,15 @@
 use std::io;
+use std::path::Path;
 use std::process::ExitCode;
 
 use forge_core::action::ActorRole;
 use forge_core::claim::Actor;
+use forge_server::why::WhyReplay;
 use forge_server::{claims, mcp::ClaimSession};
 use forge_store::SqliteStore;
 use serde_json::{Map, Value};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 pub fn run(command: &str, args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
@@ -37,12 +39,20 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
 fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims::RequestError> {
     use claims::RequestError::{Store, Usage};
     let mut store = None;
+    let mut events = None;
     let mut actor = None;
     let mut args = args.iter();
     let mut values = Map::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" if command != "mcp" => {}
+            "--events" if command == "mcp" && events.is_none() => {
+                events = Some(
+                    args.next()
+                        .filter(|path| !path.is_empty() && !path.starts_with("--"))
+                        .ok_or(Usage)?,
+                );
+            }
             "--store" if store.is_none() => {
                 store = Some(
                     args.next()
@@ -95,9 +105,15 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
         return Err(Usage);
     }
     let mut store =
-        SqliteStore::open_claims(store.unwrap_or(".supremal/supremal.db")).map_err(|_| Store)?;
+        SqliteStore::open_claims(store.unwrap_or(DEFAULT_STORE_PATH)).map_err(|_| Store)?;
     if command == "mcp" {
-        ClaimSession::new(store, actor)
+        let session = ClaimSession::new(store, actor);
+        let mut session = if let Some(path) = events {
+            session.with_why_replay(WhyReplay::load(Path::new(path)).map_err(|_| Store)?)
+        } else {
+            session
+        };
+        session
             .serve_stdio(io::stdin().lock(), io::stdout().lock())
             .map_err(|_| Store)?;
         return Ok(None);

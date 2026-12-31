@@ -3,7 +3,10 @@ mod next;
 mod packet;
 mod refresh;
 mod rehearsal;
+mod stop;
 mod suggest;
+mod web;
+mod why;
 
 use std::env;
 use std::path::PathBuf;
@@ -11,8 +14,8 @@ use std::process::ExitCode;
 
 const NAME: &str = env!("CARGO_BIN_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const DEFAULT_STORE_PATH: &str = ".supremal/forge.db";
 const SCHEMA: &str = "ordinality.forge.v1";
+const DEFAULT_STORE_PATH: &str = ".supremal/supremal.db";
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
 const EXIT_INCOMPLETE: u8 = 2;
@@ -31,6 +34,12 @@ fn main() -> ExitCode {
     if args.is_empty() {
         println!("Usage: {NAME} --version [--json]");
         return ExitCode::from(EXIT_OK);
+    }
+
+    match args[0].as_str() {
+        "stop" => return stop::run(&args[1..]),
+        "resume" => return stop::resume(&args[1..]),
+        _ => {}
     }
 
     // Preserve exact legacy --version [--json] behavior.
@@ -76,6 +85,9 @@ fn main() -> ExitCode {
     if command == "refresh" {
         return refresh::run(rest);
     }
+    if command == "ui" {
+        return web::run(rest);
+    }
     if command == "rehearse" || (command == "next" && rest.iter().any(|arg| arg == "--head")) {
         return rehearsal::run(command, rest);
     }
@@ -86,12 +98,31 @@ fn main() -> ExitCode {
     let mut store_path: Option<PathBuf> = None;
     let mut now_ms: Option<i64> = None;
     let mut input = None;
+    let mut events = None;
+    let mut html = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--json" => json = true,
+            flag @ ("--events" | "--html") if command == "why" => {
+                let target = if flag == "--events" {
+                    &mut events
+                } else {
+                    &mut html
+                };
+                let Some(path) = rest.get(i + 1).filter(|path| {
+                    !path.is_empty()
+                        && (!path.starts_with('-') || (flag == "--html" && *path == "-"))
+                }) else {
+                    return why::usage();
+                };
+                if target.replace(path.as_str()).is_some() {
+                    return why::usage();
+                }
+                i += 1;
+            }
             "--input" if command == "suggest" && input.is_none() => {
                 let Some(path) = rest.get(i + 1).filter(|path| !path.starts_with('-')) else {
                     return suggest::usage();
@@ -191,6 +222,7 @@ fn main() -> ExitCode {
         "init" => cmd_init(json),
         "trunk" => cmd_trunk(json, fail_on_broken),
         "next" => cmd_next(json, limit, store_path, now_ms),
+        "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
         "why" => cmd_why(json, &positional),
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),

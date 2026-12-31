@@ -130,6 +130,10 @@ pub fn validate_grant_widen(role: ActorRole, replacement: &Grant) -> Result<(), 
 }
 
 pub fn validate_grant_renew(role: ActorRole) -> Result<(), GrantError> {
+    validate_automation_resume(role)
+}
+
+pub fn validate_automation_resume(role: ActorRole) -> Result<(), GrantError> {
     if role != ActorRole::Human {
         return Err(GrantError::HumanRequired);
     }
@@ -204,6 +208,7 @@ impl ActionState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionDenial {
+    AutomationStopped,
     InvalidPreview,
     Identity,
     HumanApproval,
@@ -217,6 +222,7 @@ pub enum ActionDenial {
 impl ActionDenial {
     pub const fn reason(self) -> &'static str {
         match self {
+            Self::AutomationStopped => "automation is stopped",
             Self::InvalidPreview => "incomplete or inconsistent preview",
             Self::Identity => "incomplete or inconsistent action identity",
             Self::HumanApproval => "this preview requires a person's approval",
@@ -237,6 +243,7 @@ pub enum Authorization {
 }
 
 pub struct AuthorizationCheck<'a> {
+    pub automation_stopped: bool,
     pub preview: &'a ActionPreview,
     pub actors: &'a ActionActors,
     pub grant: Option<&'a Grant>,
@@ -255,7 +262,9 @@ pub fn authorize_and_recheck(
 ) -> Authorization {
     let preview = check.preview;
     let actors = check.actors;
-    let denied = if !preview.is_complete() {
+    let denied = if check.automation_stopped {
+        Some(ActionDenial::AutomationStopped)
+    } else if !preview.is_complete() {
         Some(ActionDenial::InvalidPreview)
     } else if actors.account != preview.account
         || actors.initiator.trim().is_empty()

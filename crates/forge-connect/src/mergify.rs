@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
+use crate::action::Dispatch;
 use crate::model::{CheckEntry, FetchOutcome, TransportError};
 
 /// Pinned `Mergify-Version` header value sent on every live API request.
@@ -101,8 +102,14 @@ pub trait MergifyQueuePauseTransport {
         url: &str,
         version: &str,
         body: &Value,
+        dispatch: Dispatch<'_>,
     ) -> Result<String, TransportError>;
-    fn delete_pause(&mut self, url: &str, version: &str) -> Result<(), TransportError>;
+    fn delete_pause(
+        &mut self,
+        url: &str,
+        version: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError>;
 }
 
 pub struct CurlMergifyQueuePauseTransport {
@@ -129,53 +136,102 @@ impl CurlMergifyQueuePauseTransport {
         url: &str,
         version: &str,
         body: Option<&Value>,
+        dispatch: Dispatch<'_>,
     ) -> Result<String, TransportError> {
-        let mut child = Command::new("curl")
-            .args([
-                "--disable",
-                "--silent",
-                "--fail",
-                "--max-time",
-                "30",
-                "--proto",
-                "=https",
-                "--request",
-                method,
-                "--config",
-                "-",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| TransportError::Offline("could not invoke curl for Mergify".to_owned()))?;
-        let mut config = format!(
-            "url = {}\nheader = {}\nheader = {}\n",
-            serde_json::json!(url),
-            serde_json::json!(format!("Authorization: Bearer {}", self.application_key)),
-            serde_json::json!(format!("Mergify-Version: {version}")),
-        );
-        if let Some(body) = body {
-            config.push_str(&format!(
-                "header = \"Content-Type: application/json\"\ndata-binary = {}\n",
-                serde_json::json!(body.to_string()),
-            ));
-        }
-        let sent = child
-            .stdin
-            .take()
-            .expect("piped curl stdin")
-            .write_all(config.as_bytes());
-        let output = child.wait_with_output();
-        let failure =
-            || TransportError::Failed(format!("Mergify {method} pause response unconfirmed"));
-        sent.map_err(|_| failure())?;
-        let output = output.map_err(|_| failure())?;
-        if !output.status.success() {
-            return Err(failure());
-        }
-        String::from_utf8(output.stdout).map_err(|_| failure())
+        let child = dispatch.start(|| {
+            start_queue_request(method, url, version, body, &self.application_key, "30")
+        })?;
+        let (status, stdout) = dispatch.wait_for_child(child)?;
+        queue_response(method, status, stdout)
     }
+}
+
+pub(crate) fn read_configured_queue_pause(repository: &str) -> Result<HostPause, TransportError> {
+    let key = std::env::var("SUP_MERGIFY_READ_KEY")
+        .map_err(|_| TransportError::Offline("Mergify read key not configured".to_owned()))?;
+    let credential = CurlMergifyQueuePauseTransport::new(key)?;
+    let url = format!("https://api.mergify.com/v1/repos/{repository}/merge-queue/pause");
+    let response = start_queue_request(
+        "GET",
+        &url,
+        QUEUE_PAUSE_API_VERSION,
+        None,
+        &credential.application_key,
+        "2",
+    )?
+    .wait_with_output()
+    .map_err(|_| TransportError::Offline("Mergify pause read unavailable".to_owned()))?;
+    parse_queue_pause(&queue_response("GET", response.status, response.stdout)?)
+}
+
+fn start_queue_request(
+    method: &str,
+    url: &str,
+    version: &str,
+    body: Option<&Value>,
+    key: &str,
+    timeout: &str,
+) -> Result<std::process::Child, TransportError> {
+    let mut command = Command::new("curl");
+    command
+        .args([
+            "--disable",
+            "--silent",
+            "--fail",
+            "--max-time",
+            timeout,
+            "--proto",
+            "=https",
+            "--request",
+            method,
+            "--config",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut config = format!(
+        "url = {}\nheader = {}\nheader = {}\n",
+        serde_json::json!(url),
+        serde_json::json!(format!("Authorization: Bearer {key}")),
+        serde_json::json!(format!("Mergify-Version: {version}")),
+    );
+    if let Some(body) = body {
+        config.push_str(&format!(
+            "header = \"Content-Type: application/json\"\ndata-binary = {}\n",
+            serde_json::json!(body.to_string()),
+        ));
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|_| TransportError::Offline("could not invoke curl for Mergify".to_owned()))?;
+    if child
+        .stdin
+        .take()
+        .expect("piped curl stdin")
+        .write_all(config.as_bytes())
+        .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(queue_response_unconfirmed(method));
+    }
+    Ok(child)
+}
+
+fn queue_response(
+    method: &str,
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+) -> Result<String, TransportError> {
+    if !status.success() {
+        return Err(queue_response_unconfirmed(method));
+    }
+    String::from_utf8(stdout).map_err(|_| queue_response_unconfirmed(method))
+}
+
+fn queue_response_unconfirmed(method: &str) -> TransportError {
+    TransportError::Failed(format!("Mergify {method} pause response unconfirmed"))
 }
 
 impl MergifyQueuePauseTransport for CurlMergifyQueuePauseTransport {
@@ -184,12 +240,19 @@ impl MergifyQueuePauseTransport for CurlMergifyQueuePauseTransport {
         url: &str,
         version: &str,
         body: &Value,
+        dispatch: Dispatch<'_>,
     ) -> Result<String, TransportError> {
-        self.send("PUT", url, version, Some(body))
+        self.send("PUT", url, version, Some(body), dispatch)
     }
 
-    fn delete_pause(&mut self, url: &str, version: &str) -> Result<(), TransportError> {
-        self.send("DELETE", url, version, None).map(|_| ())
+    fn delete_pause(
+        &mut self,
+        url: &str,
+        version: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError> {
+        self.send("DELETE", url, version, None, dispatch)
+            .map(|_| ())
     }
 }
 

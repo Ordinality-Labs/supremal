@@ -41,6 +41,35 @@ cargo run -p forge-cli -- --version --json
 
 See [merge gate setup](docs/merge-gate.md) for the required checks and repository settings.
 
+## Explain a change
+
+`sup why <change> --events PATH` explains a pull request from a local JSONL
+or gzip-compressed JSONL replay. Add `--json` for the machine-readable timeline,
+or `--html PATH` to write a single change page to a new file (`--html -` prints it).
+
+```sh
+sup why 4791 --events fixtures/ordinality-2026-12-28/events.jsonl.gz --html 4791.html
+```
+
+The explanation is current as of the end of the replay, not a live GitHub
+read. Missing evidence and unavailable exact job URLs are not inferred.
+An operator can pass the same `--events PATH` at `sup mcp` launch to enable
+replay-backed answers from `forge_why`; clients cannot supply a file path.
+
+## Stop automation
+
+`sup stop` and `sup resume` use `.supremal/supremal.db` in the current directory
+by default, like `sup claim`. Set `SUP_STORE_PATH` to the database used by the
+automation service if it uses a different path. Both commands require an
+existing store. Run `sup stop` (optionally `--reason <text>` or `--json`). The stop
+survives a restart and does not depend on reaching the service or the host. The report
+lists recorded sends, uncertain outcomes, and any pauses Supremal recorded.
+Mergify read-back uses the optional `SUP_MERGIFY_READ_KEY` with queue read
+access. With no key or no connection, unconfirmed Mergify outcomes stay unknown.
+Check that a pause still belongs to Supremal before resuming that queue on the
+host. Use interactive `sup resume` to reenable automation; revoked grants and
+claims are not restored.
+
 ## Claim work
 
 Claims use `.supremal/supremal.db` in the current directory by default. Pass
