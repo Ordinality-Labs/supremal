@@ -271,6 +271,27 @@ impl GitHubActionsTransport for GhCliActionsTransport {
             || value["permissions"]["maintain"].as_bool() == Some(true))
     }
 
+    fn is_runner_available(&self, repo: &str, runner_label: &str) -> Result<bool, TransportError> {
+        if is_github_hosted_runner_label(runner_label) {
+            return Ok(true);
+        }
+        self.require_account(repo)?;
+        let value = self.api_get(&format!("repos/{repo}/actions/runners?per_page=100"))?;
+        let runners = value["runners"]
+            .as_array()
+            .ok_or_else(|| TransportError::Failed("missing runners array".into()))?;
+        Ok(runners.iter().any(|runner| {
+            let online = runner["status"].as_str() == Some("online");
+            let name_matches = runner["name"].as_str() == Some(runner_label);
+            let label_matches = runner["labels"].as_array().is_some_and(|labels| {
+                labels
+                    .iter()
+                    .any(|label| label["name"].as_str() == Some(runner_label))
+            });
+            online && (name_matches || label_matches)
+        }))
+    }
+
     fn dispatch_workflow(
         &self,
         repo: &str,
@@ -523,19 +544,31 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             });
         };
 
-        // Snapshot existing workflow_dispatch run IDs for this head_sha before sending
-        // so read-back after a lost dispatch reply matches only a newly created run.
-        let baseline_run_ids: HashSet<u64> = self
-            .transport
-            .list_workflow_runs(
-                &request.repository,
-                &request.workflow,
-                &request.expected_revision,
-            )
-            .unwrap_or_default()
-            .into_iter()
-            .map(|run| run.id)
-            .collect();
+        let existing_action = self.store.get_action(&request.action_id)?;
+        let existing_record = self.store.get_dispatched_run(&request.action_id)?;
+        let dispatch_window_start_ms = existing_record
+            .as_ref()
+            .map(|rec| rec.created_at_ms)
+            .or_else(|| existing_action.as_ref().map(|act| act.created_at_ms))
+            .unwrap_or(request.now_ms);
+
+        // Snapshot existing workflow_dispatch run IDs only on a fresh first attempt.
+        // On recovery/replay of an existing action, keep baseline empty so the run
+        // started by the original attempt is never excluded from read-back.
+        let baseline_run_ids: HashSet<u64> = if existing_action.is_some() {
+            HashSet::new()
+        } else {
+            self.transport
+                .list_workflow_runs(
+                    &request.repository,
+                    &request.workflow,
+                    &request.expected_revision,
+                )
+                .unwrap_or_default()
+                .into_iter()
+                .map(|run| run.id)
+                .collect()
+        };
 
         let idempotency_key = format!(
             "gh-dispatch:{}:{}:{}:{}:{}",
@@ -577,7 +610,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             transport: self.transport,
             workflow: &request.workflow,
             runner_label: &chosen.runner_label,
-            dispatch_window_start_ms: request.now_ms,
+            dispatch_window_start_ms,
             baseline_run_ids: &baseline_run_ids,
             observed_run_id: RefCell::new(None),
         };
@@ -593,14 +626,17 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         })?;
 
         let parsed_state = ActionState::parse(&action.state);
-        let mut run_id = *adapter.observed_run_id.borrow();
+        let mut run_id = existing_record
+            .as_ref()
+            .and_then(|rec| rec.github_run_id)
+            .or_else(|| *adapter.observed_run_id.borrow());
         if parsed_state == Some(ActionState::Confirmed) && run_id.is_none() {
             run_id = find_dispatched_run(
                 self.transport,
                 &request.repository,
                 &request.workflow,
                 &request.expected_revision,
-                request.now_ms,
+                dispatch_window_start_ms,
                 &baseline_run_ids,
             )
             .ok()
@@ -608,7 +644,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             .map(|run| run.id);
         }
 
-        let status = match parsed_state {
+        let default_status = match parsed_state {
             Some(ActionState::Confirmed) => "dispatched",
             Some(ActionState::Unconfirmed) => "unconfirmed",
             Some(ActionState::Superseded) => "superseded",
@@ -616,23 +652,34 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             _ => "dispatched",
         };
 
-        let record = DispatchedRunRecord {
-            id: request.action_id.clone(),
-            idempotency_key,
-            repository: request.repository.clone(),
-            workflow: request.workflow.clone(),
-            target_ref: request.target_ref.clone(),
-            head_sha: request.expected_revision.clone(),
-            runner_label: chosen.runner_label.clone(),
-            destination_id: chosen.destination_id.clone(),
-            github_run_id: run_id,
-            status: status.to_owned(),
-            conclusion: None,
-            superseded_by: None,
-            duration_secs: 0,
-            minutes_used: 0,
-            created_at_ms: request.now_ms,
-            updated_at_ms: request.now_ms,
+        let record = if let Some(mut prev) = existing_record {
+            if prev.github_run_id.is_none() {
+                prev.github_run_id = run_id;
+            }
+            if prev.status == "unconfirmed" && parsed_state == Some(ActionState::Confirmed) {
+                prev.status = "dispatched".to_owned();
+                prev.updated_at_ms = request.now_ms;
+            }
+            prev
+        } else {
+            DispatchedRunRecord {
+                id: request.action_id.clone(),
+                idempotency_key,
+                repository: request.repository.clone(),
+                workflow: request.workflow.clone(),
+                target_ref: request.target_ref.clone(),
+                head_sha: request.expected_revision.clone(),
+                runner_label: chosen.runner_label.clone(),
+                destination_id: chosen.destination_id.clone(),
+                github_run_id: run_id,
+                status: default_status.to_owned(),
+                conclusion: None,
+                superseded_by: None,
+                duration_secs: 0,
+                minutes_used: 0,
+                created_at_ms: dispatch_window_start_ms,
+                updated_at_ms: request.now_ms,
+            }
         };
         if matches!(
             parsed_state,
@@ -663,14 +710,40 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         let mut record = self.store.get_dispatched_run(dispatch_id)?.ok_or_else(|| {
             DispatchError::InvalidInput(format!("unknown dispatch {dispatch_id}"))
         })?;
-        let run_id = record.github_run_id.ok_or_else(|| {
-            DispatchError::InvalidInput(format!("dispatch {dispatch_id} has no github_run_id"))
-        })?;
+        let polls = max_polls.max(1);
+        let run_id = if let Some(id) = record.github_run_id {
+            id
+        } else {
+            let empty = HashSet::new();
+            let mut found = None;
+            for _ in 0..polls {
+                if let Some(run) = find_dispatched_run(
+                    self.transport,
+                    &record.repository,
+                    &record.workflow,
+                    &record.head_sha,
+                    record.created_at_ms,
+                    &empty,
+                )? {
+                    found = Some(run.id);
+                    break;
+                }
+            }
+            let Some(id) = found else {
+                return Err(DispatchError::RunNotCompleted {
+                    run_id: 0,
+                    status: record.status,
+                });
+            };
+            record.github_run_id = Some(id);
+            record.updated_at_ms = now_ms;
+            self.store.upsert_dispatched_run(&record)?;
+            id
+        };
 
         let mut latest_run = self
             .transport
             .get_workflow_run(&record.repository, run_id)?;
-        let polls = max_polls.max(1);
         for _ in 1..polls {
             if latest_run.is_terminal() {
                 break;
@@ -785,8 +858,9 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             .filter_map(|rec| {
                 let run_id = rec.github_run_id?;
                 let state = match rec.status.as_str() {
-                    "queued" | "dispatched" => DispatchRunState::Queued,
-                    "in_progress" => DispatchRunState::InProgress,
+                    "queued" | "dispatched" | "waiting" | "pending" | "requested"
+                    | "action_required" => DispatchRunState::Queued,
+                    "in_progress" | "cancelling" => DispatchRunState::InProgress,
                     "cancelled" => DispatchRunState::Cancelled,
                     _ => DispatchRunState::Completed,
                 };
@@ -837,18 +911,40 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 })
             })?;
 
-            let (duration_secs, minutes_used) = if ActionState::parse(&action.state)
-                == Some(ActionState::Confirmed)
-            {
-                let run = self.transport.get_workflow_run(repository, run_id)?;
-                let jobs = self.transport.list_run_jobs(repository, run_id)?;
-                let (secs, mins) = compute_run_usage(&run, &jobs);
-                self.store
-                    .record_run_cancellation(run_id, current_revision, secs, mins, now_ms)?;
-                (secs, mins)
-            } else {
-                (0, 0)
-            };
+            let (duration_secs, minutes_used) =
+                if ActionState::parse(&action.state) == Some(ActionState::Confirmed) {
+                    let run = self.transport.get_workflow_run(repository, run_id)?;
+                    let jobs = self.transport.list_run_jobs(repository, run_id)?;
+                    let (secs, mins) = compute_run_usage(&run, &jobs);
+                    if run.status == "completed" && run.conclusion.as_deref() == Some("cancelled") {
+                        self.store.record_run_cancellation(
+                            run_id,
+                            current_revision,
+                            secs,
+                            mins,
+                            now_ms,
+                        )?;
+                    } else if let Some(mut rec) = active_records
+                        .iter()
+                        .find(|r| r.github_run_id == Some(run_id))
+                        .cloned()
+                    {
+                        if run.status == "completed" {
+                            rec.status = "completed".to_owned();
+                            rec.conclusion = run.conclusion.clone();
+                        } else {
+                            rec.status = "cancelling".to_owned();
+                            rec.superseded_by = Some(current_revision.to_owned());
+                        }
+                        rec.duration_secs = secs;
+                        rec.minutes_used = mins;
+                        rec.updated_at_ms = now_ms;
+                        self.store.upsert_dispatched_run(&rec)?;
+                    }
+                    (secs, mins)
+                } else {
+                    (0, 0)
+                };
 
             outcomes.push(CancelledRunOutcome {
                 run_id,
@@ -941,7 +1037,7 @@ impl<T: GitHubActionsTransport> ActionTransport for CancelRunActionAdapter<'_, T
         let run = self
             .transport
             .get_workflow_run(&preview.target.repository, self.run_id)?;
-        Ok(run.is_cancelled() || run.is_terminal())
+        Ok(run.is_cancelled())
     }
 
     fn send(
@@ -1091,6 +1187,10 @@ fn parse_workflow_job(value: &Value) -> Result<WorkflowJobSummary, TransportErro
         started_at_ms,
         completed_at_ms,
     })
+}
+
+fn is_github_hosted_runner_label(label: &str) -> bool {
+    label.starts_with("ubuntu-") || label.starts_with("windows-") || label.starts_with("macos-")
 }
 
 /// Parses a UTC RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) to Unix milliseconds.

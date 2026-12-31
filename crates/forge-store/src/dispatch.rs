@@ -140,7 +140,7 @@ impl SqliteStore {
                     superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms
              FROM dispatched_runs
              WHERE repository = ?1 AND target_ref = ?2
-               AND status IN ('dispatched', 'queued', 'in_progress')
+               AND status NOT IN ('completed', 'cancelled', 'failed', 'superseded')
              ORDER BY created_at_ms, id",
         )?;
         let rows = stmt.query_map(params![repository, target_ref], row_to_record)?;
@@ -283,6 +283,15 @@ mod tests {
             .list_active_dispatched_runs("Ordinality-Labs/ordinality", "refs/heads/feat")
             .unwrap();
         assert!(active_after.is_empty());
+
+        let mut waiting = sample("dispatch-waiting", 5002, "old-sha");
+        waiting.status = "waiting".into();
+        store.upsert_dispatched_run(&waiting).unwrap();
+        let active_with_waiting = store
+            .list_active_dispatched_runs("Ordinality-Labs/ordinality", "refs/heads/feat")
+            .unwrap();
+        assert_eq!(active_with_waiting.len(), 1);
+        assert_eq!(active_with_waiting[0].github_run_id, Some(5002));
 
         let record = store.get_dispatched_run("dispatch-1").unwrap().unwrap();
         assert_eq!(record.status, "cancelled");

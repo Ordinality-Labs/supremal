@@ -854,3 +854,174 @@ fn parses_github_rfc3339_timestamps() {
     );
     assert_eq!(parse_iso8601_ms("not-a-timestamp"), None);
 }
+
+#[test]
+fn recovery_after_unconfirmed_dispatch_does_not_start_duplicate_run() {
+    let mut temp = TempStore::new("recovery-no-dup");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::DropReplyAfterHostCreated(9301));
+    *transport.fail_list_runs.lock().unwrap() = true;
+
+    let req = sample_request("dispatch-recover", Some("grant-dispatch"));
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let first = dispatcher.dispatch(&req).unwrap();
+        assert_eq!(first.action.state, ActionState::Unconfirmed.as_str());
+        assert_eq!(first.run_id, None);
+    }
+
+    // Network recovers; retrying dispatch with the same action_id must see run 9301
+    // via read-back and confirm WITHOUT starting a second workflow run.
+    *transport.fail_list_runs.lock().unwrap() = false;
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let second = dispatcher.dispatch(&req).unwrap();
+        assert_eq!(second.action.state, ActionState::Confirmed.as_str());
+        assert_eq!(second.run_id, Some(9301));
+    }
+    assert_eq!(transport.dispatched_calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn replaying_confirmed_dispatch_preserves_completed_status_and_minutes() {
+    let mut temp = TempStore::new("replay-preserves-usage");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9401)));
+    transport.set_run_progression(
+        9401,
+        vec![WorkflowRunSummary {
+            id: 9401,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 5_000),
+            updated_at_ms: Some(NOW + 125_000),
+        }],
+    );
+    transport.set_jobs(
+        9401,
+        vec![WorkflowJobSummary {
+            id: 401,
+            name: "check (linux)".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            runner_name: Some("ord-local-01".into()),
+            labels: vec!["ord-local".into()],
+            started_at_ms: Some(NOW + 5_000),
+            completed_at_ms: Some(NOW + 125_000),
+        }],
+    );
+
+    let req = sample_request("dispatch-replay", Some("grant-dispatch"));
+    let policy = EvidenceBindingPolicy {
+        workflow_digest: WORKFLOW_DIGEST.into(),
+        base_sha: BASE_SHA.into(),
+        reporter: GITHUB_ACTIONS_REPORTER.into(),
+        reporter_trust: ReporterTrust::Trusted,
+        required_checks: vec!["check (linux)".into()],
+    };
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req).unwrap();
+        let followed = dispatcher
+            .follow_and_bind("dispatch-replay", &policy, 2, NOW + 130_000)
+            .unwrap();
+        assert_eq!(followed.record.status, "completed");
+        assert_eq!(followed.record.minutes_used, 2);
+
+        // Replaying the same dispatch must NOT reset status or zero minutes_used.
+        let replayed = dispatcher.dispatch(&req).unwrap();
+        assert_eq!(replayed.record.status, "completed");
+        assert_eq!(replayed.record.conclusion.as_deref(), Some("success"));
+        assert_eq!(replayed.record.minutes_used, 2);
+        assert_eq!(replayed.record.duration_secs, 120);
+    }
+    let stored = temp
+        .store
+        .get_dispatched_run("dispatch-replay")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, "completed");
+    assert_eq!(stored.minutes_used, 2);
+}
+
+#[test]
+fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
+    let mut temp = TempStore::new("delayed-run-id");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    // Simulate list_workflow_runs failing briefly right after 204 so dispatch saves run_id = None.
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(None));
+    *transport.fail_list_runs.lock().unwrap() = true;
+    transport.set_run_progression(
+        9001,
+        vec![WorkflowRunSummary {
+            id: 9001,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 1_000),
+            updated_at_ms: Some(NOW + 61_000),
+        }],
+    );
+    transport.set_jobs(
+        9001,
+        vec![WorkflowJobSummary {
+            id: 501,
+            name: "check (linux)".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            runner_name: Some("ord-local-01".into()),
+            labels: vec!["ord-local".into()],
+            started_at_ms: Some(NOW + 1_000),
+            completed_at_ms: Some(NOW + 61_000),
+        }],
+    );
+
+    let req = sample_request("dispatch-delayed", Some("grant-dispatch"));
+    let policy = EvidenceBindingPolicy {
+        workflow_digest: WORKFLOW_DIGEST.into(),
+        base_sha: BASE_SHA.into(),
+        reporter: GITHUB_ACTIONS_REPORTER.into(),
+        reporter_trust: ReporterTrust::Trusted,
+        required_checks: vec!["check (linux)".into()],
+    };
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let outcome = dispatcher.dispatch(&req).unwrap();
+        assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
+        assert_eq!(outcome.run_id, None);
+
+        // GitHub now lists the run; follow_and_bind correlates it and binds evidence.
+        *transport.fail_list_runs.lock().unwrap() = false;
+        let followed = dispatcher
+            .follow_and_bind("dispatch-delayed", &policy, 3, NOW + 70_000)
+            .unwrap();
+        assert_eq!(followed.run.id, 9001);
+        assert_eq!(followed.record.github_run_id, Some(9001));
+        assert_eq!(followed.bound_results.len(), 1);
+    }
+}
