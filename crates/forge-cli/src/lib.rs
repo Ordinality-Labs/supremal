@@ -13,6 +13,7 @@ use forge_store::{EmergencyStopRequest, SqliteStore, StoreError};
 
 mod auth;
 mod claim;
+mod diff;
 mod fixture;
 mod packet;
 mod profile;
@@ -101,6 +102,9 @@ pub fn run(name: &str) -> ExitCode {
     }
     if command == "packet" {
         return packet::run(rest);
+    }
+    if command == "diff" {
+        return diff::run(rest);
     }
     if command == "refresh" {
         return refresh::run(rest);

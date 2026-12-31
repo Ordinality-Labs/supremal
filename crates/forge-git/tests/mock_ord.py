@@ -4,12 +4,17 @@ import sys
 import time
 
 scenario, *args = sys.argv[1:]
+shared = args[:2] if scenario == "shared" else None
+if shared:
+    args = args[2:]
 assert args.pop() == "--json", args
 command = " ".join(args[:2]) if args[0] in ("agent", "rehearse") else args[0]
 envelope = {"schema": "ordinality.cli.v1", "command": command, "ok": True}
 run_id = "run-001"
 revision = "ord-revision:4"
 change = "ord-change:1"
+if shared:
+    revision, parent = shared
 exit_code = 0
 
 if command == "status":
@@ -34,7 +39,7 @@ if command == "status":
 elif command == "log":
     assert args == ["log", "--all"]
     data = {"revisions": [] if scenario == "empty" else [
-        {"change_id": change, "revision": revision, "parents": ["ord-revision:base"],
+        {"change_id": change, "revision": revision, "parents": [parent if shared else "ord-revision:base"],
          "agent_run": run_id, "remotes": ["origin/main"], "description": "Published change"},
         {"change_id": "unrelated", "revision": "local", "parents": [], "agent_run": None,
          "remotes": [], "description": "Local change"},
@@ -47,6 +52,9 @@ elif command == "evolog":
          "description": operation}
         for i, operation in [(4, "rebase"), (3, "amend"), (2, "amend"), (1, "original")]
     ]}
+    if shared:
+        data = {"entries": [{"change_id": change, "revision": revision,
+                             "predecessors": [], "description": "Published change"}]}
 elif command == "agent list":
     assert args == ["agent", "list"]
     data = {"runs": [] if scenario == "empty" else [{"run_id": run_id}]}
@@ -86,6 +94,8 @@ elif command == "rehearse pairs":
         exit_code = 2
     if scenario == "invalid-pair":
         data["pairs"][0]["b"] = 10
+    if shared:
+        data["pairs"][0] = {"a": 0, "b": 1, "class": "clean-disjoint"}
 else:
     raise AssertionError(args)
 
