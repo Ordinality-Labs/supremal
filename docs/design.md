@@ -162,6 +162,43 @@ New checks start as whole-tree. A check is relaxed only by an owner's decision, 
 
 The check then runs on the result. If the result is looser than the changes themselves introduced, Supremal refuses and asks. Supremal applies a rule only inside a granted action or its own queue, because a connected host does its own merge.
 
+Set the rules in `.supremal.json` on trusted trunk. For example, Ordinality's
+line-count baseline uses:
+
+```json
+{
+  "derived_files": [
+    {
+      "path": "scripts/file-size-ratchet-baseline.json",
+      "rule": "add_differences",
+      "format": "file_size_ratchet",
+      "check": ["python", "{tool}/scripts/check-file-size-ratchet.py", "--root", "{tree}", "--check-slack"]
+    }
+  ]
+}
+```
+
+Paths match exactly. Omit `format` for a flat JSON object of unsigned
+integer caps. The `file_size_ratchet` format has a required `max_lines` cap
+and separate numeric tables for `allowlist`, `test_allowlist`, and
+`inline_test_allowlist`. For `regenerate`, add a `generate` argument array:
+the generator writes the proposed table to stdout, not to the candidate.
+The same budget applies to both rules, including regenerated caps.
+
+Commands run without a shell, with the pinned trunk checkout as their
+working directory. Start with `{tool}/path` for an executable, or a host
+interpreter name followed by `{tool}/path` for a script. Pass `{tree}`
+as the directory to inspect, not to execute from.
+`{path}` is the repository-relative derived path and `{trunk}` is the
+pinned trunk commit. A check must exit successfully and leave the
+candidate unchanged.
+
+`ManagedMirror::resolve_derived_files` returns a Git patch against the
+pinned trunk, including the clean source edits and the checked derived
+files. It returns no patch if there are no affected derived files, the
+checked candidate is identical to trunk, or a resolution is refused.
+It does not update a branch or the user's checkout.
+
 ## 8. Rehearsal
 
 **Engine.** `git merge-tree --write-tree --stdin`, because GitHub and Mergify merge with Git. New objects go to a scratch directory that is deleted afterwards. Never use `--quiet`: it reported 23 of 96 real conflicts as clean. Repositories hosted natively by Ordinality use `ord rehearse`, and any disagreement between the two is shown.

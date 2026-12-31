@@ -3,6 +3,7 @@
 //! All Git invocations disable hooks, filters, external diff tools, fsmonitor,
 //! and submodule recursion, and strip credentials except when fetching.
 
+pub mod derived;
 mod open_rehearsal;
 pub use open_rehearsal::{
     CacheKey, Comparison, Coverage, LandingComparison, MergeKind, Rehearsal, RehearsalCache,
