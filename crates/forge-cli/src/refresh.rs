@@ -1,8 +1,9 @@
+use std::path::Path;
 use std::process::ExitCode;
 
 use forge_core::refresh::RefreshContext;
-use forge_git::ManagedMirror;
 use forge_git::refresh::RefreshPreparation;
+use forge_git::{ManagedMirror, resolve_commits};
 use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
@@ -18,13 +19,15 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         },
         _ => return usage(),
     };
-    let preparation = ManagedMirror::ensure_from_local(data_dir, "refresh", repo)
-        .map_err(|error| error.to_string())
-        .and_then(|mirror| {
-            mirror
-                .prepare_refresh(trunk, head, context, &[])
-                .map_err(|error| error.to_string())
-        });
+    let preparation = (|| {
+        let mirror = ManagedMirror::ensure_from_local(data_dir, "refresh", repo)?;
+        if context.near_landing && !context.incident_open {
+            let revisions = resolve_commits(Path::new(repo), &[trunk, head])?;
+            mirror.prepare_refresh(&revisions[0], &revisions[1], context, &[])
+        } else {
+            mirror.prepare_refresh(trunk, head, context, &[])
+        }
+    })();
     let (ok, result): (bool, Value) = match preparation {
         Ok(RefreshPreparation::Avoided(reason)) => (
             true,
@@ -58,7 +61,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         Err(error) => (
             false,
             json!({
-                "status": "error", "reason": "preparation_failed", "detail": redact_secrets(&error),
+            "status": "error", "reason": "preparation_failed", "detail": redact_secrets(&error.to_string()),
             }),
         ),
     };
