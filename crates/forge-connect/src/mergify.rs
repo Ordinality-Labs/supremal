@@ -329,9 +329,10 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
                 .get("base_sha")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            let status_raw = item
-                .get("status")
-                .and_then(Value::as_str)
+            let status = &item["status"];
+            let status_raw = status
+                .as_str()
+                .or_else(|| status["code"].as_str())
                 .unwrap_or("pending");
             let outcome = match status_raw {
                 "passed" | "merged" | "success" => BatchOutcome::Passed,

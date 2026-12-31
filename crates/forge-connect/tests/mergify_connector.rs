@@ -85,6 +85,33 @@ fn live_batches_keep_uuid_identities_and_parent_ids() {
 }
 
 #[test]
+fn live_batches_classify_status_codes_and_preserve_unknown_codes() {
+    let raw = serde_json::json!({"batches": [
+        {"id": 1, "status": {"code": "merged"}},
+        {"id": 2, "status": {"code": "failed"}},
+        {"id": 3, "status": {"code": "running"}},
+        {"id": 4, "status": {"code": "future_queue_state"}},
+        {"id": 5},
+    ]});
+    let status = parse_live_status_json(&raw.to_string(), DEFAULT_MERGIFY_API_VERSION).unwrap();
+    let outcomes: Vec<_> = status
+        .batches
+        .into_iter()
+        .map(|batch| batch.outcome)
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![
+            BatchOutcome::Passed,
+            BatchOutcome::Failed,
+            BatchOutcome::Pending,
+            BatchOutcome::Unknown("future_queue_state".to_owned()),
+            BatchOutcome::Pending,
+        ]
+    );
+}
+
+#[test]
 fn history_only_mode_reports_missing_live_state_explicitly() {
     let mut connector = MergifyConnector::<NoTransport>::history_only();
     let out = connector.fetch_live_status("Ordinality-Labs", "ordinality", 1_000);
