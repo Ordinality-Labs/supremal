@@ -2,13 +2,14 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use forge_connect::contract::{CapabilityEntry, CapabilitySupport};
 use forge_connect::fixture::{FixtureError, record_github_fixture, record_mergify_fixture};
 use forge_connect::{
-    ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
-    ChangedPage, Connector, ConnectorAction, ConnectorError, ConnectorIdentity, ConnectorRecord,
-    ConnectorRegistry, ConnectorScope, DEFAULT_MERGIFY_API_VERSION, FetchOutcome, GitHubConnector,
-    GraphQlTransport, ListChangedRequest, MergifyConnector, MergifyHttpTransport, RateBudget,
-    RecordRef, TransportError,
+    ActionResult, CapabilityKind, CapabilityReport, ChangedPage, Connector, ConnectorAction,
+    ConnectorError, ConnectorIdentity, ConnectorRecord, ConnectorRegistry, ConnectorScope,
+    DEFAULT_MERGIFY_API_VERSION, FetchOutcome, GitHubConnector, GraphQlTransport,
+    ListChangedRequest, MergifyConnector, MergifyHttpTransport, RateBudget, RecordRef,
+    TransportError,
 };
 use forge_core::account::AccountId;
 use forge_core::action::{ActionKind, ActionTarget};

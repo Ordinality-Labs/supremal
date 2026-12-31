@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 11;
+pub const CURRENT_SCHEMA_VERSION: u32 = 12;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -333,6 +333,29 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        12 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS credential_refs (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    provider_user_id TEXT NOT NULL,
+                    login TEXT NOT NULL,
+                    scopes TEXT NOT NULL,
+                    store_backend TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    status_message TEXT,
+                    expires_at_ms INTEGER,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    UNIQUE (provider, instance, provider_user_id)
+                );
+                INSERT INTO schema_migrations (version) VALUES (12);
+                PRAGMA user_version = 12;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -451,6 +474,7 @@ mod tests {
         drop(connection);
         let store = crate::SqliteStore::open(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, 7).exists());
         assert!(backup_path_for(&db, 6).exists());
         assert!(!store.is_automation_stopped().unwrap());
         assert_eq!(
@@ -459,6 +483,44 @@ mod tests {
                 .as_deref(),
             Some("host time")
         );
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twelve_adds_credential_refs_without_resetting_the_api_event_feed() {
+        let db = crate::tests::temp_db("migration-twelve");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        apply_migration(&mut conn, 11).unwrap();
+        let account = forge_core::account::AccountId::new("github", "github.com", "42").unwrap();
+        conn.execute(
+            "INSERT INTO profile_accounts (id, provider, instance, active, credential_key)
+             VALUES (?1, 'github', 'github.com', 1, 'profile-key')",
+            [account.to_string()],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO observations VALUES (1, 'github', 'github.com', 'bot', 'pull/42', 1, 1, 'digest', '{}');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 12);
+        assert!(backup_path_for(&db, 11).exists());
+        assert!(store.credential_refs().unwrap().is_empty());
+        assert_eq!(
+            store.account_credential_key(&account).unwrap().as_deref(),
+            Some("profile-key")
+        );
+        let events = store.api_events_after(0, 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "observation");
+        assert_eq!(events[0].source_seq, 1);
         drop(store);
         crate::tests::cleanup(&db);
     }
