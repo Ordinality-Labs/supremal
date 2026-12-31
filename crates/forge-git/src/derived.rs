@@ -138,7 +138,7 @@ impl ManagedMirror {
         fs::create_dir(&path)?;
         let scratch = ScratchGuard {
             path,
-            _lease: lease,
+            _lease: Some(lease),
         };
         let git = CandidateGit {
             mirror: &self.mirror_dir,
