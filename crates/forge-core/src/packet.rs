@@ -304,6 +304,8 @@ pub fn redact_secrets(input: &str) -> String {
                     .unwrap_or(token.len());
                 (len != 0).then_some(input.len() - token.len() + len)
             })
+        } else if boundary && input[start..].starts_with("eyJ") {
+            jwt_len(&input[start..]).map(|len| start + len)
         } else if PREFIXES.iter().any(|prefix| rest.starts_with(prefix))
             || (boundary
                 && rest.strip_prefix("sk-").is_some_and(|token| {
@@ -336,6 +338,17 @@ pub fn redact_secrets(input: &str) -> String {
     }
     out.push_str(&input[copied..]);
     out
+}
+
+fn jwt_len(input: &str) -> Option<usize> {
+    let token = input
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && !"-_.".contains(ch))
+        .next()?;
+    let (header, payload_and_signature) = token.split_once('.')?;
+    let (payload, signature) = payload_and_signature.split_once('.')?;
+    let signature = signature.split('.').next()?;
+    (header.len() >= 4 && payload.starts_with("eyJ") && payload.len() >= 4 && !signature.is_empty())
+        .then_some(header.len() + payload.len() + signature.len() + 2)
 }
 
 fn pem_end(rest: &str) -> Option<usize> {
