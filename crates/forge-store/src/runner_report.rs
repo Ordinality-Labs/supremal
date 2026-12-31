@@ -108,7 +108,8 @@ mod tests {
         let old = SqliteStore::open(&db).unwrap();
         old.conn
             .execute_batch(
-                "DROP TABLE runner_report_deliveries;
+                "DROP TABLE IF EXISTS rate_budgets;
+              DROP TABLE runner_report_deliveries;
               DELETE FROM schema_migrations WHERE version > 18;
               PRAGMA user_version = 18;
               INSERT INTO runners (id, status, trust_class, capabilities)
