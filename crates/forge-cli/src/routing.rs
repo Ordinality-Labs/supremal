@@ -24,6 +24,7 @@ const REQUIRED_CHECKS: [&str; 5] = [
     DIRECT_CHECKS[0],
     DIRECT_CHECKS[1],
 ];
+const PLATFORM_GATES: usize = REQUIRED_CHECKS.len() - DIRECT_CHECKS.len();
 const LIMITS: &str = "PR runner placement and policy are inferred from check names; commit time substitutes for an unrecorded submission. Platform gates are used as readiness constraints, not priced as runner jobs. Missing PR starts use matching successful batch-check median run time (or elapsed time if unavailable). Prices are GitHub list rates, not invoices; capacity, startup, transfer, reliability and speed are assumptions. Landing changes model required-check readiness, not merge-queue, review or trunk delays.";
 
 fn usage() -> ExitCode {
@@ -148,6 +149,21 @@ struct Check {
     completed: u64,
 }
 
+impl Check {
+    fn timing(&self, commit: u64) -> Option<(u64, u64, Option<u64>)> {
+        let submitted = self.submitted.unwrap_or(commit);
+        let elapsed = self.completed.checked_sub(submitted)?;
+        let run = match self.started {
+            Some(started) if (submitted..=self.completed).contains(&started) => {
+                Some(self.completed - started)
+            }
+            Some(_) => return None,
+            None => None,
+        };
+        (!self.cancelled).then_some((submitted, elapsed, run))
+    }
+}
+
 #[derive(Default)]
 struct Replay {
     jobs: Vec<RecordedJob>,
@@ -245,10 +261,7 @@ fn read_events(reader: impl BufRead) -> io::Result<Replay> {
         }
     }
     for check in &checks {
-        let Some(direct) = check
-            .name
-            .checked_sub(REQUIRED_CHECKS.len() - DIRECT_CHECKS.len())
-        else {
+        let Some(direct) = check.name.checked_sub(PLATFORM_GATES) else {
             replay.excluded_checks += 1;
             continue;
         };
@@ -256,25 +269,17 @@ fn read_events(reader: impl BufRead) -> io::Result<Replay> {
             replay.excluded_checks += 1;
             continue;
         };
-        let submitted = check.submitted.unwrap_or(commit);
-        let Some(elapsed) = check
-            .completed
-            .checked_sub(submitted)
-            .filter(|_| !check.cancelled)
-        else {
+        let Some((submitted, elapsed, measured_run)) = check.timing(commit) else {
             replay.excluded_checks += 1;
             continue;
         };
-        let run = if let Some(started) = check.started {
-            if !(submitted..=check.completed).contains(&started) {
-                replay.excluded_checks += 1;
-                continue;
-            }
-            check.completed - started
-        } else {
+        let run = measured_run.unwrap_or_else(|| {
             replay.estimated_jobs += 1;
             medians[direct].map_or(elapsed, |median| median.min(elapsed))
-        };
+        });
+        let (pr, revision) = check.revision;
+        let mut landing_group_id = None;
+        let mut landing_blocked_until_secs = None;
         let mut on_critical_path = false;
         let mut slack = None;
         if let Some(gates) = required.get(&check.revision)
@@ -292,8 +297,16 @@ fn read_events(reader: impl BufRead) -> io::Result<Replay> {
                 .unwrap_or(0);
             on_critical_path = check.completed > other;
             slack = Some(check.completed.abs_diff(other));
+            landing_group_id = Some(format!("#{pr}/{revision}"));
+            landing_blocked_until_secs = gates
+                .iter()
+                .enumerate()
+                .filter_map(|(i, gate)| {
+                    gate.filter(|gate| i < PLATFORM_GATES || gate.timing(commit).is_none())
+                        .map(|gate| gate.completed)
+                })
+                .max();
         }
-        let (pr, revision) = check.revision;
         replay.jobs.push(RecordedJob {
             id: format!("#{pr}/{revision}/{}", check.sequence),
             check_name: DIRECT_CHECKS[direct].into(),
@@ -301,6 +314,8 @@ fn read_events(reader: impl BufRead) -> io::Result<Replay> {
             actual_wait_secs: elapsed - run,
             actual_run_secs: run,
             actual_destination_id: LINUX.into(),
+            landing_group_id,
+            landing_blocked_until_secs,
             on_critical_path,
             landing_slack_secs: slack,
             requirements: JobRequirements {

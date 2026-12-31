@@ -1,6 +1,6 @@
 //! Offline routing replay. All times are seconds, and prices exclude credits.
 
-use alloc::collections::BinaryHeap;
+use alloc::collections::{BTreeMap, BinaryHeap};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -62,6 +62,10 @@ pub struct RecordedJob {
     /// Time on the recorded runner, including startup and artifact transfer.
     pub actual_run_secs: u64,
     pub actual_destination_id: String,
+    /// Jobs whose latest finish determines a shared landing-readiness time.
+    pub landing_group_id: Option<String>,
+    /// Recorded finish of an unchanged prerequisite, if any, for this group.
+    pub landing_blocked_until_secs: Option<u64>,
     pub on_critical_path: bool,
     /// None means unbounded slack; for noncritical jobs, no landing impact.
     pub landing_slack_secs: Option<u64>,
@@ -160,13 +164,45 @@ impl ScenarioTotals {
         self.landing_delta_secs = self.landing_delta_secs.saturating_add(landing_delta);
     }
 
-    fn record_candidate(&mut self, candidate: &Candidate) {
+    fn record_candidate(&mut self, job: &RecordedJob, candidate: &Candidate) {
         self.record(
             candidate.predicted_wait_secs,
             candidate.occupied_secs(),
             Some(candidate.predicted_cost_micro_usd),
-            candidate.predicted_landing_delta_secs,
+            if job.landing_group_id.is_none() {
+                candidate.predicted_landing_delta_secs
+            } else {
+                0
+            },
         );
+    }
+}
+
+#[derive(Default)]
+struct LandingFinishes {
+    actual: u64,
+    current: u64,
+    routed: u64,
+    incomplete: bool,
+}
+
+impl LandingFinishes {
+    fn record(
+        &mut self,
+        job: &RecordedJob,
+        actual: u64,
+        current: Option<u64>,
+        routed: Option<u64>,
+    ) {
+        let (Some(current), Some(routed)) = (current, routed) else {
+            self.incomplete = true;
+            return;
+        };
+        let floor = job.landing_blocked_until_secs.unwrap_or(0);
+        let finish = |total| job.submitted_at_secs.saturating_add(total).max(floor);
+        self.actual = self.actual.max(finish(actual));
+        self.current = self.current.max(finish(current));
+        self.routed = self.routed.max(finish(routed));
     }
 }
 
@@ -264,7 +300,12 @@ fn landing_delta(job: &RecordedJob, actual: u64, predicted: u64) -> i64 {
     } else {
         (predicted.saturating_sub(actual).saturating_sub(slack), 0)
     };
-    i64::try_from(delay).unwrap_or(i64::MAX) - i64::try_from(saving).unwrap_or(i64::MAX)
+    signed_delta(delay, saving)
+}
+
+fn signed_delta(after: u64, before: u64) -> i64 {
+    let delta = i64::try_from(after.abs_diff(before)).unwrap_or(i64::MAX);
+    if after < before { -delta } else { delta }
 }
 
 fn cost(dest: &Destination, run: u64) -> u64 {
@@ -306,6 +347,7 @@ pub fn simulate_routing(jobs: &[RecordedJob], destinations: &[Destination]) -> S
     let mut current_placement = ScenarioTotals::default();
     let mut routed = ScenarioTotals::default();
     let mut decisions = Vec::with_capacity(jobs.len());
+    let mut landing_groups = BTreeMap::<&str, LandingFinishes>::new();
     let mut current_slots: Vec<_> = destinations.iter().map(|_| Slots::default()).collect();
     let mut routed_slots: Vec<_> = destinations.iter().map(|_| Slots::default()).collect();
     let mut jobs: Vec<_> = jobs.iter().collect();
@@ -338,6 +380,7 @@ pub fn simulate_routing(jobs: &[RecordedJob], destinations: &[Destination]) -> S
         );
         let mut candidates = Vec::new();
         let mut rejected = Vec::new();
+        let mut current_total = None;
         for (i, dest) in destinations.iter().enumerate() {
             let reasons = violations(&job.requirements, dest);
             if !reasons.is_empty() {
@@ -354,7 +397,8 @@ pub fn simulate_routing(jobs: &[RecordedJob], destinations: &[Destination]) -> S
                     job.submitted_at_secs,
                     prediction.predicted_total_secs,
                 );
-                current_placement.record_candidate(&prediction);
+                current_total = Some(prediction.predicted_total_secs);
+                current_placement.record_candidate(job, &prediction);
             }
             let reference_speed = today.map_or(10_000, |i| destinations[i].speed_factor_bps.get());
             let run = (u128::from(work) * u128::from(reference_speed))
@@ -377,13 +421,23 @@ pub fn simulate_routing(jobs: &[RecordedJob], destinations: &[Destination]) -> S
                 ))
         });
         rejected.sort_by(|a, b| a.destination_id.cmp(&b.destination_id));
+        if let Some(group) = job.landing_group_id.as_deref() {
+            landing_groups.entry(group).or_default().record(
+                job,
+                today_total,
+                current_total,
+                candidates
+                    .first()
+                    .map(|(_, best)| best.predicted_total_secs),
+            );
+        }
         let (chosen_destination_id, explanation) = if let Some((i, best)) = candidates.first() {
             routed_slots[*i].reserve(
                 destinations[*i].capacity,
                 job.submitted_at_secs,
                 best.predicted_total_secs,
             );
-            routed.record_candidate(best);
+            routed.record_candidate(job, best);
             (
                 Some(best.destination_id.clone()),
                 format!(
@@ -414,6 +468,17 @@ pub fn simulate_routing(jobs: &[RecordedJob], destinations: &[Destination]) -> S
         });
     }
 
+    for finishes in landing_groups
+        .values()
+        .filter(|finishes| !finishes.incomplete)
+    {
+        current_placement.landing_delta_secs = current_placement
+            .landing_delta_secs
+            .saturating_add(signed_delta(finishes.current, finishes.actual));
+        routed.landing_delta_secs = routed
+            .landing_delta_secs
+            .saturating_add(signed_delta(finishes.routed, finishes.actual));
+    }
     let comparable = !decisions.is_empty()
         && routed.jobs == actual.jobs
         && current_placement.jobs == actual.jobs;
@@ -482,6 +547,8 @@ mod tests {
             actual_wait_secs: 0,
             actual_run_secs: 60,
             actual_destination_id: "today".into(),
+            landing_group_id: None,
+            landing_blocked_until_secs: None,
             on_critical_path: true,
             landing_slack_secs: None,
             requirements: JobRequirements {
@@ -700,5 +767,42 @@ mod tests {
             report.recommendation,
             RoutingRecommendation::Continue { .. }
         ));
+    }
+
+    #[test]
+    fn parallel_checks_measure_the_last_finish_not_the_sum_of_candidate_deltas() {
+        let mut today = runner("today");
+        today.capacity = 2;
+        let mut fast = runner("fast");
+        fast.capacity = 2;
+        fast.speed_factor_bps = NonZeroU32::new(20_000).unwrap();
+        fast.reliability_bps += 1;
+        let destinations = [today, fast];
+
+        for (floor, expected_saving) in [(None, 50), (Some(155), 45)] {
+            let mut first = job("1");
+            first.actual_run_secs = 100;
+            first.landing_group_id = Some("pr/1".into());
+            first.landing_blocked_until_secs = floor;
+            first.landing_slack_secs = Some(10);
+            let mut second = job("2");
+            second.submitted_at_secs += 10;
+            second.actual_run_secs = 80;
+            second.on_critical_path = false;
+            second.landing_group_id = first.landing_group_id.clone();
+            second.landing_slack_secs = Some(10);
+            let report = simulate_routing(&[first, second], &destinations);
+            let candidates: Vec<_> = report
+                .decisions
+                .iter()
+                .map(|d| &d.ranked_candidates[0])
+                .collect();
+            assert!(candidates.iter().all(|c| c.destination_id == "fast"));
+            assert_eq!(candidates[0].predicted_landing_delta_secs, -10);
+            assert_eq!(candidates[1].predicted_landing_delta_secs, 0);
+            assert_eq!(report.current_placement.landing_delta_secs, 0);
+            assert_eq!(report.routed.landing_delta_secs, -expected_saving);
+            assert_eq!(report.landing_time_saved_secs, expected_saving);
+        }
     }
 }

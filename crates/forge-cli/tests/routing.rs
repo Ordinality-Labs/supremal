@@ -107,6 +107,25 @@ fn distinguishes_measured_empty_and_unreadable_replays() {
         6_000
     );
 
+    fs::write(&path, concat!(
+        r#"{"kind":"revision","number":1,"index":0,"committed_at":20}"#, "\n",
+        r#"{"kind":"pr_check","number":1,"index":0,"sequence":1,"name":"Privacy & hygiene guard","conclusion":"SUCCESS","started_at":30,"completed_at":70}"#, "\n",
+        r#"{"kind":"pr_check","number":1,"index":0,"sequence":2,"name":"Gitleaks secret scan","conclusion":"SUCCESS","started_at":30,"completed_at":65}"#, "\n",
+        r#"{"kind":"pr_check","number":1,"index":0,"sequence":3,"name":"check (linux)","conclusion":"SUCCESS","completed_at":63}"#, "\n",
+        r#"{"kind":"pr_check","number":1,"index":0,"sequence":4,"name":"check (windows)","conclusion":"SUCCESS","completed_at":61}"#, "\n",
+        r#"{"kind":"pr_check","number":1,"index":0,"sequence":5,"name":"check (macos apple silicon)","conclusion":"SUCCESS","completed_at":62}"#, "\n",
+        r#"{"kind":"pr_landed","number":1,"timestamp_ms":80000}"#, "\n",
+    )).unwrap();
+    let grouped = route(&args);
+    assert!(grouped.status.success());
+    let grouped = json(&grouped);
+    assert_eq!(grouped["data"]["routed_replay"]["landing_delta_secs"], -7);
+    assert_eq!(
+        grouped["data"]["current_placement_replay"]["landing_delta_secs"],
+        -7
+    );
+    assert_eq!(grouped["data"]["landing_time_saved_secs"], 0);
+
     fs::write(&path, "{").unwrap();
     let malformed = route(&args);
     assert_eq!(malformed.status.code(), Some(74));
