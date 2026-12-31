@@ -7,16 +7,131 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use forge_core::account::AccountId;
+use forge_core::action::ActionKind;
 use forge_store::profile::Profile;
 use forge_store::{SqliteStore, StoreError};
 use serde_json::Value;
 
 use crate::action::Dispatch;
+use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate, is_oid};
+use crate::contract::{
+    ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
+    ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
+    ListChangedRequest, RecordRef, denied_read, repository_parts, unsupported_action,
+    valid_identifier,
+};
 use crate::credentials::{CredentialStore, SystemCredentials};
 use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
     RequestPriority, RevisionRecord, TransportError, TrunkTip,
 };
+
+/// Resolve a GitHub `pull_request` test merge from the run's checkout
+/// SHA and its original event, not the check suite SHA or the current merge ref.
+pub fn resolve_pull_request_test_merge(
+    event: &Value,
+    checkout_ref: &str,
+    checkout_sha: &str,
+    object: Option<&CommitObject>,
+) -> TestedCandidate {
+    let Some(number) = event["number"].as_u64() else {
+        return TestedCandidate::default();
+    };
+    if checkout_ref != format!("refs/pull/{number}/merge") {
+        return TestedCandidate::default();
+    }
+    let base = event["pull_request"]["base"]["sha"].as_str();
+    let head = event["pull_request"]["head"]["sha"].as_str();
+    if head == Some(checkout_sha) {
+        return TestedCandidate::default();
+    }
+    let Some(object) = object else {
+        return TestedCandidate::resolve(Some(checkout_sha), None, None);
+    };
+    if object.oid != checkout_sha {
+        return TestedCandidate::resolve(Some(checkout_sha), None, None);
+    }
+    match object.parents.as_slice() {
+        [] => TestedCandidate::resolve(Some(checkout_sha), None, Some(object)),
+        [first, second]
+            if base.is_none_or(|base| base == first)
+                && head.is_none_or(|head| head == second)
+                && is_oid(second) =>
+        {
+            TestedCandidate::resolve(Some(checkout_sha), Some(first), Some(object))
+        }
+        _ => TestedCandidate::default(),
+    }
+}
+
+/// Resolve the candidate identified by a GitHub `merge_group` event.
+pub fn resolve_merge_group(
+    event: &Value,
+    checkout_sha: &str,
+    object: Option<&CommitObject>,
+) -> TestedCandidate {
+    let group = &event["merge_group"];
+    if group["head_sha"].as_str() != Some(checkout_sha) {
+        return TestedCandidate::default();
+    }
+    TestedCandidate::resolve(Some(checkout_sha), group["base_sha"].as_str(), object)
+}
+
+/// Verified checkout and metadata for one specific check run. A check run's
+/// own head SHA is not necessarily the SHA that its job checked out.
+pub struct VerifiedRun<'a> {
+    pub check_run_id: u64,
+    pub checkout_sha: &'a str,
+    pub workflow_digest: Option<&'a str>,
+    pub environment: Option<&'a str>,
+    pub attempt: Option<u32>,
+}
+
+/// Bind a native check run using metadata from the same verified run only.
+/// In particular, neither the check suite SHA nor the check name proves where
+/// the job ran or which workflow it executed.
+pub fn bind_check_run(
+    candidate: TestedCandidate,
+    run: &Value,
+    verified: Option<&VerifiedRun<'_>>,
+    reporter_trust: forge_core::ci_evidence::ReporterTrust,
+) -> forge_core::ci_evidence::CiResult {
+    let verified = verified.filter(|proof| {
+        proof.check_run_id != 0
+            && run["id"].as_u64() == Some(proof.check_run_id)
+            && is_oid(proof.checkout_sha)
+    });
+    let candidate =
+        if verified.is_some_and(|proof| candidate.commit.as_deref() == Some(proof.checkout_sha)) {
+            candidate
+        } else {
+            TestedCandidate::default()
+        };
+    candidate.bind(reported_check_run(run, verified, reporter_trust))
+}
+
+fn reported_check_run(
+    run: &Value,
+    verified: Option<&VerifiedRun<'_>>,
+    reporter_trust: forge_core::ci_evidence::ReporterTrust,
+) -> ReportedCheck {
+    ReportedCheck {
+        name: run["name"].as_str().map(str::to_owned),
+        reporter: run["app"]["id"]
+            .as_u64()
+            .filter(|id| *id != 0)
+            .map(|id| format!("github-app:{id}")),
+        conclusion: run["conclusion"].as_str().map(str::to_owned),
+        workflow_digest: verified
+            .and_then(|proof| proof.workflow_digest)
+            .map(str::to_owned),
+        environment: verified
+            .and_then(|proof| proof.environment)
+            .map(str::to_owned),
+        attempt: verified.and_then(|proof| proof.attempt),
+        reporter_trust,
+    }
+}
 
 /// Executes GraphQL queries through the installed `gh` CLI.
 ///
@@ -456,6 +571,15 @@ impl GraphQlTransport for GhCliTransport {
         // `gh` prints GraphQL JSON (including `errors`) on stdout even when exiting non-zero.
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
+
+    fn execute_for_host(&mut self, host: &str, query: &str) -> Result<String, TransportError> {
+        if !host.eq_ignore_ascii_case(self.account.instance()) {
+            return Err(TransportError::Failed(
+                "GitHub request host is outside the selected account".into(),
+            ));
+        }
+        self.execute(query)
+    }
 }
 
 fn is_offline_message(message: &str) -> bool {
@@ -482,6 +606,77 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
 
     pub fn into_inner(self) -> T {
         self.transport
+    }
+
+    /// Look up a pinned checkout SHA, never a symbolic or moving ref.
+    pub fn fetch_ci_commit(
+        &mut self,
+        scope: &ConnectorScope,
+        oid: &str,
+        now_ms: i64,
+    ) -> FetchOutcome<CommitObject> {
+        let Some((owner, repo)) = repository_parts(scope) else {
+            return denied_read("invalid GitHub repository scope", now_ms);
+        };
+        if !is_oid(oid) {
+            return denied_read("invalid CI checkout commit OID", now_ms);
+        }
+        let query = format!(
+            "query{{{CONTRACT_RATE_FIELDS} {CONTRACT_VIEWER_FIELDS} repository(owner:\"{}\",name:\"{}\"){{object(expression:\"{oid}\"){{... on Commit{{oid tree{{oid}} parents(first:3){{nodes{{oid}}}}}}}}}}}}",
+            escape_gql(owner),
+            escape_gql(repo),
+        );
+        let data = match self.contract_query(scope, &query, now_ms) {
+            Ok(data) => data,
+            Err(outcome) => return outcome,
+        };
+        let object = &data.payload["repository"]["object"];
+        if object.is_null() && data.reason.is_none() && !data.payload["repository"].is_null() {
+            return FetchOutcome::Empty {
+                fetched_at_ms: now_ms,
+            };
+        }
+        if object["oid"].as_str() != Some(oid) {
+            return denied_read(
+                "GitHub did not return the requested CI checkout commit",
+                now_ms,
+            );
+        }
+        let value = CommitObject {
+            oid: oid.to_owned(),
+            tree: object["tree"]["oid"]
+                .as_str()
+                .filter(|oid| is_oid(oid))
+                .map(str::to_owned),
+            parents: object["parents"]["nodes"]
+                .as_array()
+                .and_then(|nodes| {
+                    nodes
+                        .iter()
+                        .map(|node| {
+                            node["oid"]
+                                .as_str()
+                                .filter(|oid| is_oid(oid))
+                                .map(str::to_owned)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .unwrap_or_default(),
+        };
+        match data.reason.or_else(|| {
+            (value.tree.is_none() || value.parents.is_empty())
+                .then(|| "missing CI checkout tree or parents".to_owned())
+        }) {
+            Some(reason) => FetchOutcome::Partial {
+                value,
+                reason,
+                fetched_at_ms: now_ms,
+            },
+            None => FetchOutcome::Complete {
+                value,
+                fetched_at_ms: now_ms,
+            },
+        }
     }
 
     /// Read the trunk branch tip commit and all its check runs at foreground priority.
@@ -1024,7 +1219,15 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
             fetched_at_ms: now_ms,
         });
     };
+    parse_envelope_root(&root, target, now_ms, false)
+}
 
+fn parse_envelope_root<T>(
+    root: &Value,
+    target: &str,
+    now_ms: i64,
+    contract: bool,
+) -> ParsedEnvelope<T> {
     let data = root.get("data").cloned().unwrap_or(Value::Null);
     if data.is_null()
         && let Some(message) = root["message"].as_str()
@@ -1091,14 +1294,17 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
                 fetched_at_ms: now_ms,
             });
         }
-        if first_type == "NOT_FOUND" && data["repository"].is_null() {
+        if first_type == "NOT_FOUND"
+            && data["repository"].is_null()
+            && (!contract || errors[0]["path"][0] == "repository")
+        {
             return ParsedEnvelope::Terminal(FetchOutcome::Deleted {
                 target: target.to_owned(),
                 message,
                 fetched_at_ms: now_ms,
             });
         }
-        if !data.is_null() && !data["repository"].is_null() {
+        if !data.is_null() && (contract || !data["repository"].is_null()) {
             return ParsedEnvelope::PartialWithError {
                 data,
                 rate,
@@ -1128,6 +1334,461 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
 
 const OFFLINE_PREFIX: &str = "offline: ";
 
+const CONTRACT_RATE_FIELDS: &str = "rateLimit { cost remaining limit resetAt }";
+const CONTRACT_VIEWER_FIELDS: &str = "viewer { id databaseId login }";
+const CONTRACT_PR_FIELDS: &str =
+    "id number title state url baseRefName headRefOid updatedAt repository { id nameWithOwner }";
+
+impl<T: GraphQlTransport> Connector for GitHubConnector<T> {
+    fn id(&self) -> &str {
+        "github"
+    }
+
+    fn identify(&mut self, scope: &ConnectorScope, now_ms: i64) -> FetchOutcome<ConnectorIdentity> {
+        let query = format!("query {{ {CONTRACT_RATE_FIELDS} {CONTRACT_VIEWER_FIELDS} }}");
+        let data = match self.contract_query(scope, &query, now_ms) {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        let viewer = data.payload["viewer"].clone();
+        let Some(id) = provider_str(&viewer, "id").filter(|id| valid_identifier(id)) else {
+            return denied_read("GitHub did not return a valid viewer identity", now_ms);
+        };
+        let provider_id = self
+            .transport
+            .account_id()
+            .map_or(id, |account| account.user_id().to_owned());
+        observed(
+            ConnectorIdentity {
+                provider_id,
+                name: provider_str(&viewer, "login"),
+                raw_provider: viewer,
+            },
+            data.reason,
+            now_ms,
+        )
+    }
+
+    fn list_changed(
+        &mut self,
+        scope: &ConnectorScope,
+        request: &ListChangedRequest,
+        now_ms: i64,
+    ) -> FetchOutcome<ChangedPage> {
+        let query = match contract_list_query(scope, request) {
+            Ok(query) => query,
+            Err(error) => return denied_read(error, now_ms),
+        };
+        let mut data = match self.contract_query(scope, &query, now_ms) {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        if data.payload.get("repository") == Some(&Value::Null) && data.reason.is_none() {
+            return FetchOutcome::Deleted {
+                target: scope.repository.clone().unwrap_or_default(),
+                message: "GitHub repository not found".to_owned(),
+                fetched_at_ms: now_ms,
+            };
+        }
+        let parent = &data.payload["repository"];
+        let connection = &parent["pullRequests"];
+        let mut records = Vec::new();
+        if let Some(nodes) = connection["nodes"].as_array() {
+            for node in nodes {
+                if let Some(record) = contract_pr(node.clone(), parent, scope) {
+                    records.push(record);
+                } else {
+                    data.reason.get_or_insert_with(|| {
+                        "GitHub page contains an invalid pull request".to_owned()
+                    });
+                }
+            }
+        } else {
+            data.reason
+                .get_or_insert_with(|| "GitHub pull request page is missing".to_owned());
+        }
+
+        let page_info = &connection["pageInfo"];
+        let next_cursor = match page_info["hasNextPage"].as_bool() {
+            Some(false) => None,
+            Some(true) => {
+                let cursor = provider_str(page_info, "endCursor").filter(|cursor| {
+                    valid_identifier(cursor) && Some(cursor) != request.cursor.as_ref()
+                });
+                if cursor.is_none() {
+                    data.reason.get_or_insert_with(|| {
+                        "GitHub reported another page without an advancing cursor".to_owned()
+                    });
+                }
+                cursor
+            }
+            None => {
+                data.reason.get_or_insert_with(|| {
+                    "GitHub page has no valid pagination metadata".to_owned()
+                });
+                None
+            }
+        };
+        observed(
+            ChangedPage {
+                complete: data.reason.is_none() && next_cursor.is_none(),
+                records,
+                next_cursor,
+            },
+            data.reason,
+            now_ms,
+        )
+    }
+
+    fn read_one(
+        &mut self,
+        scope: &ConnectorScope,
+        target: &RecordRef,
+        now_ms: i64,
+    ) -> FetchOutcome<ConnectorRecord> {
+        let Some(repo) = contract_repository(scope) else {
+            return denied_read(
+                "GitHub record reads require an owner/repository scope",
+                now_ms,
+            );
+        };
+        if !valid_identifier(&target.provider_id) {
+            return denied_read("invalid GitHub provider ID", now_ms);
+        }
+        let id = escape_gql(&target.provider_id);
+        let query = format!(
+            "query {{ {CONTRACT_RATE_FIELDS} {CONTRACT_VIEWER_FIELDS} {repo} {{ id nameWithOwner }} node(id:\"{id}\") {{ __typename ... on PullRequest {{ {CONTRACT_PR_FIELDS} }} }} }}"
+        );
+        let data = match self.contract_query(scope, &query, now_ms) {
+            Ok(value) => value,
+            Err(FetchOutcome::Deleted { message, .. }) => {
+                return denied_read(
+                    format!(
+                        "GitHub could not verify the pull request in the scoped repository: {message}"
+                    ),
+                    now_ms,
+                );
+            }
+            Err(outcome) => return outcome,
+        };
+        let node = &data.payload["node"];
+        if data.payload.get("node") == Some(&Value::Null) {
+            if let Some(message) = data.node_not_found {
+                return FetchOutcome::Deleted {
+                    target: target.provider_id.clone(),
+                    message,
+                    fetched_at_ms: now_ms,
+                };
+            }
+            if data.reason.is_none() && data.payload["repository"].is_object() {
+                return FetchOutcome::Empty {
+                    fetched_at_ms: now_ms,
+                };
+            }
+        }
+        let parent = &data.payload["repository"];
+        let same_repo = match (parent["id"].as_str(), node["repository"]["id"].as_str()) {
+            (Some(expected), Some(actual)) => expected == actual,
+            _ => node["repository"]["nameWithOwner"]
+                .as_str()
+                .zip(scope.repository.as_deref())
+                .is_some_and(|(actual, expected)| actual.eq_ignore_ascii_case(expected)),
+        };
+        if !same_repo {
+            return denied_read(
+                data.reason.as_deref().unwrap_or(
+                    "GitHub did not confirm the pull request belongs to the scoped repository",
+                ),
+                now_ms,
+            );
+        }
+        match contract_pr(node.clone(), parent, scope) {
+            Some(record) if record.provider_id == target.provider_id => {
+                observed(record, data.reason, now_ms)
+            }
+            _ => denied_read(
+                data.reason
+                    .as_deref()
+                    .unwrap_or("GitHub did not return the requested pull request"),
+                now_ms,
+            ),
+        }
+    }
+
+    fn capabilities(&mut self, scope: &ConnectorScope) -> CapabilityReport {
+        use CapabilityKind::{
+            Act, Checks, DiffAndEdit, InlineComments, MergeQueue, ReadChanges, Reviews,
+        };
+        use CapabilitySupport::{LinkOnly, Native, Unsupported};
+        let available = valid_github_host(&scope.host) && repository_parts(scope).is_some();
+        CapabilityReport {
+            scope: scope.clone(),
+            entries: [
+                (
+                    ReadChanges,
+                    Native,
+                    "GitHub GraphQL pull request reads",
+                    &[][..],
+                ),
+                (Checks, Native, "GitHub commit status and checks", &[]),
+                (
+                    Reviews,
+                    LinkOnly,
+                    "open the pull request on GitHub to review",
+                    &[],
+                ),
+                (
+                    InlineComments,
+                    LinkOnly,
+                    "open the pull request on GitHub to comment",
+                    &[],
+                ),
+                (
+                    DiffAndEdit,
+                    LinkOnly,
+                    "open the pull request on GitHub to view or edit the diff",
+                    &[],
+                ),
+                (
+                    MergeQueue,
+                    Unsupported,
+                    "GitHub's native merge queue is not wired into this connector",
+                    &[],
+                ),
+                (
+                    Act(ActionKind::AddLabel),
+                    Unsupported,
+                    "the read connector does not hold the separate action transport",
+                    &["issues: write or pull requests: write"],
+                ),
+            ]
+            .into_iter()
+            .map(|(capability, support, reason, missing)| CapabilityEntry {
+                capability,
+                support: if available { support } else { Unsupported },
+                reason: if available {
+                    reason
+                } else {
+                    "a valid GitHub host and repository scope is required"
+                }
+                .to_owned(),
+                missing_permissions: if available {
+                    missing
+                        .iter()
+                        .map(|permission| (*permission).to_owned())
+                        .collect()
+                } else {
+                    vec![]
+                },
+            })
+            .collect(),
+        }
+    }
+
+    fn act(&mut self, scope: &ConnectorScope, action: &ConnectorAction) -> ActionResult {
+        unsupported_action(&self.capabilities(scope), action)
+    }
+}
+
+struct ContractData {
+    payload: Value,
+    reason: Option<String>,
+    node_not_found: Option<String>,
+}
+
+impl<T: GraphQlTransport> GitHubConnector<T> {
+    fn contract_query<R>(
+        &mut self,
+        scope: &ConnectorScope,
+        query: &str,
+        now_ms: i64,
+    ) -> Result<ContractData, FetchOutcome<R>> {
+        if !valid_github_host(&scope.host) {
+            return Err(denied_read("invalid GitHub host", now_ms));
+        }
+        if !self.budget.can_spend(1, now_ms) {
+            return Err(FetchOutcome::RateLimited {
+                remaining: self.budget.remaining_budget(),
+                reset_at: None,
+                message: "local hourly API budget exhausted".to_owned(),
+                fetched_at_ms: now_ms,
+            });
+        }
+        let raw = execute_scoped_graphql(&mut self.transport, scope, query)
+            .map_err(|error| outcome_from_transport(error, now_ms))?;
+        let root = serde_json::from_str::<Value>(&raw)
+            .map_err(|_| denied_read("invalid JSON response from GitHub GraphQL", now_ms))?;
+        let target = scope.repository.as_deref().unwrap_or(&scope.host);
+        let (payload, rate, reason) = match parse_envelope_root(&root, target, now_ms, true) {
+            ParsedEnvelope::Ok { data, rate } => (data, rate, None),
+            ParsedEnvelope::PartialWithError { data, rate, reason } => (data, rate, Some(reason)),
+            ParsedEnvelope::Terminal(outcome) => return Err(outcome),
+        };
+        if let Some(rate) = rate {
+            self.budget.record(&rate, now_ms);
+        }
+        if self.transport.account_id().is_none()
+            && let Some(account) = &scope.account
+            && !viewer_matches_account(&payload["viewer"], account)
+        {
+            return Err(denied_read(
+                "authenticated GitHub account does not match the selected account",
+                now_ms,
+            ));
+        }
+        let node_not_found = root["errors"].as_array().and_then(|errors| {
+            errors.iter().find_map(|error| {
+                if error["type"] == "NOT_FOUND" && error["path"][0] == "node" {
+                    provider_str(error, "message")
+                } else {
+                    None
+                }
+            })
+        });
+        Ok(ContractData {
+            payload,
+            reason,
+            node_not_found,
+        })
+    }
+}
+
+pub(crate) fn execute_scoped_graphql(
+    transport: &mut impl GraphQlTransport,
+    scope: &ConnectorScope,
+    query: &str,
+) -> Result<String, TransportError> {
+    if let Some(account) = transport.account_id()
+        && (account.provider() != "github"
+            || !scope.host.eq_ignore_ascii_case(account.instance())
+            || scope
+                .account
+                .as_deref()
+                .is_some_and(|selected| selected != account.user_id()))
+    {
+        return Err(TransportError::Failed(
+            "GitHub request is outside the selected account".into(),
+        ));
+    }
+    let repository = if scope.repository.is_some() {
+        Some(
+            repository_parts(scope)
+                .ok_or_else(|| TransportError::Failed("invalid GitHub repository scope".into()))?,
+        )
+    } else {
+        None
+    };
+    if let Some((owner, repo)) = repository {
+        transport.authorize_repository(owner, repo)?;
+    }
+    let result = transport.execute_for_host(&scope.host, query);
+    if let Some((owner, repo)) = repository {
+        transport.authorize_repository(owner, repo)?;
+    }
+    result
+}
+
+pub(crate) fn valid_github_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.split('.').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn contract_repository(scope: &ConnectorScope) -> Option<String> {
+    let (owner, name) = repository_parts(scope)?;
+    Some(format!(
+        "repository(owner:\"{owner}\",name:\"{name}\",followRenames:true)"
+    ))
+}
+
+pub(crate) fn contract_list_query(
+    scope: &ConnectorScope,
+    request: &ListChangedRequest,
+) -> Result<String, &'static str> {
+    let repo = contract_repository(scope)
+        .ok_or("GitHub change listing requires an owner/repository scope")?;
+    if request
+        .cursor
+        .as_deref()
+        .is_some_and(|cursor| !valid_identifier(cursor))
+    {
+        return Err("invalid GitHub page cursor");
+    }
+    let after = after_clause(request.cursor.as_deref());
+    Ok(format!(
+        "query {{ {CONTRACT_RATE_FIELDS} {CONTRACT_VIEWER_FIELDS} {repo} {{ id nameWithOwner pullRequests(first:50, orderBy:{{field:UPDATED_AT,direction:DESC}}{after}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {CONTRACT_PR_FIELDS} }} }} }} }}"
+    ))
+}
+
+pub(crate) fn viewer_matches_account(viewer: &Value, account: &str) -> bool {
+    viewer["id"].as_str() == Some(account)
+        || viewer["databaseId"]
+            .as_u64()
+            .is_some_and(|id| id.to_string() == account)
+}
+
+fn provider_str(value: &Value, key: &str) -> Option<String> {
+    value[key].as_str().map(ToOwned::to_owned)
+}
+
+fn contract_pr(node: Value, parent: &Value, scope: &ConnectorScope) -> Option<ConnectorRecord> {
+    let provider_id = provider_str(&node, "id").filter(|id| valid_identifier(id))?;
+    let number = node["number"].as_u64().filter(|number| *number > 0)?;
+    let repository = provider_str(&node["repository"], "nameWithOwner")
+        .or_else(|| provider_str(parent, "nameWithOwner"));
+    let mut renamed_from = None;
+    let mut transferred_from = None;
+    if let (Some(_), Some(previous), Some(current)) = (
+        parent["id"].as_str(),
+        scope.repository.as_deref(),
+        repository.as_deref(),
+    ) && !current.eq_ignore_ascii_case(previous)
+    {
+        let moved_owner = previous
+            .split_once('/')
+            .zip(current.split_once('/'))
+            .is_some_and(|((old, _), (new, _))| !old.eq_ignore_ascii_case(new));
+        if moved_owner {
+            transferred_from = Some(previous.to_owned());
+        } else {
+            renamed_from = Some(previous.to_owned());
+        }
+    }
+    Some(ConnectorRecord {
+        provider_id,
+        kind: "pull_request".to_owned(),
+        number: Some(number),
+        title: provider_str(&node, "title"),
+        state: provider_str(&node, "state"),
+        url: provider_str(&node, "url"),
+        updated_at: provider_str(&node, "updatedAt"),
+        repository,
+        renamed_from,
+        transferred_from,
+        raw_provider: node,
+    })
+}
+
+fn observed<T>(value: T, reason: Option<String>, now_ms: i64) -> FetchOutcome<T> {
+    match reason {
+        Some(reason) => FetchOutcome::Partial {
+            value,
+            reason,
+            fetched_at_ms: now_ms,
+        },
+        None => FetchOutcome::Complete {
+            value,
+            fetched_at_ms: now_ms,
+        },
+    }
+}
+
 fn terminal_reason<T>(outcome: FetchOutcome<T>) -> String {
     match outcome {
         FetchOutcome::Denied { message, .. }
@@ -1137,7 +1798,7 @@ fn terminal_reason<T>(outcome: FetchOutcome<T>) -> String {
     }
 }
 
-fn outcome_from_transport<T>(err: TransportError, now_ms: i64) -> FetchOutcome<T> {
+pub(crate) fn outcome_from_transport<T>(err: TransportError, now_ms: i64) -> FetchOutcome<T> {
     match err {
         TransportError::Offline(msg) => FetchOutcome::Denied {
             message: format!("{OFFLINE_PREFIX}{msg}"),
