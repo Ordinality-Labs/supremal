@@ -86,7 +86,7 @@ fn gh_cli_transport_passes_isolated_gh_config_dir_env_to_child() {
     let fake_gh = base.join("fake-gh.sh");
     std::fs::write(
         &fake_gh,
-        "#!/bin/sh\nprintf '{\"gh_config_dir\":\"%s\"}' \"$GH_CONFIG_DIR\"\n",
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"gh_config_dir\":\"%s\"}' \"$GH_CONFIG_DIR\"\n",
     )
     .unwrap();
     let mut perms = std::fs::metadata(&fake_gh).unwrap().permissions();
