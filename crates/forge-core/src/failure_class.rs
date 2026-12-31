@@ -199,7 +199,12 @@ fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
                 diagnostic: Some(diagnostic),
                 test,
             });
-        } else if let Some(class) = provider_class(diagnostic) {
+            continue;
+        }
+        for line in diagnostic.lines().map(str::trim) {
+            let Some(class) = provider_class(line) else {
+                continue;
+            };
             if provider.as_ref().is_none_or(|current: &Evidence<'_>| {
                 (explicit == Some(class) || class == FailureClass::Quota)
                     && Some(current.class) != explicit
@@ -207,12 +212,13 @@ fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
             }) {
                 provider = Some(Evidence {
                     class,
-                    signature: Some(signature),
+                    signature: Some(parse_failure_signature(attempt.check, line)),
                     diagnostic: Some(diagnostic),
                     test: false,
                 });
             }
-        } else if fallback.is_none() {
+        }
+        if fallback.is_none() {
             fallback = Some((signature, diagnostic));
         }
     }
@@ -455,6 +461,38 @@ mod tests {
             assert_eq!(failure.class, FailureClass::Code);
         }
         assert_eq!(report.failures[3].class, FailureClass::Unknown);
+    }
+
+    #[test]
+    fn infrastructure_repeat_signatures_use_the_cause_line() {
+        let report = classify(&[
+            attempt(
+                "first",
+                ExitReason::Failed,
+                &["Setup failed\n  No space left on device"],
+            ),
+            attempt(
+                "different-cause",
+                ExitReason::Failed,
+                &["Setup failed\n  Could not resolve host"],
+            ),
+            attempt(
+                "repeat",
+                ExitReason::Failed,
+                &["Restoring cache failed\n  No space left on device"],
+            ),
+        ]);
+        assert_eq!(report.failures.len(), 3);
+        for (failure, (subject, count)) in report.failures.iter().zip([
+            ("No space left on device", 2),
+            ("Could not resolve host", 1),
+            ("No space left on device", 2),
+        ]) {
+            assert_eq!(failure.class, FailureClass::Infrastructure);
+            assert_eq!(failure.signature.as_ref().unwrap().subject, subject);
+            assert_eq!(failure.matching_failures, count);
+            assert_eq!(failure.suggest_rerun(), count == 1);
+        }
     }
 
     #[test]
