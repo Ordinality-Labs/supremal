@@ -4,6 +4,7 @@
 pub mod api;
 pub mod assets;
 pub mod claims;
+pub mod git_http;
 pub mod http;
 pub mod mcp;
 pub mod packet;
