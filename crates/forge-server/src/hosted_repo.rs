@@ -81,10 +81,10 @@ pub(crate) fn reply(
     body: impl FnOnce() -> Result<Value>,
 ) -> Result<(u16, Value)> {
     use Route::*;
-    query.only(if route == List {
-        &["actor", "include_deleted"]
-    } else {
-        &["actor"]
+    query.only(match route {
+        List => &["actor", "include_deleted"],
+        Rename(..) | Archive(..) | Unarchive(..) | Delete(..) => &["actor", "expected_id"],
+        _ => &["actor"],
     })?;
     validate_owner(actor).map_err(|_| Fault::bad_request("invalid actor name"))?;
     let data = match route {
@@ -137,6 +137,19 @@ pub(crate) fn reply(
         _ => json!({}),
     };
     let mut store = SqliteStore::open(db).map_err(Fault::store)?;
+    if let Some(expected) = query.get("expected_id")
+        && let Rename(owner, name)
+        | Archive(owner, name)
+        | Unarchive(owner, name)
+        | Delete(owner, name) = route
+    {
+        let current = store
+            .get_hosted_repo(actor, &decode(owner)?, &decode(name)?)
+            .map_err(fault)?;
+        if current.repo.id.0 != expected {
+            return Err(fault(HostedRepoError::NotFound));
+        }
+    }
     let now = claims::now_ms();
     let limits = RepoLimits::default();
     let repo = match route {

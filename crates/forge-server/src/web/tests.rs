@@ -104,7 +104,9 @@ fn web_request(server: &WebServer, method: &str, path: &str, headers: &str, body
         let worker = scope.spawn(|| {
             server.handle(server.listener.accept().unwrap().0).unwrap();
         });
-        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         write!(
             stream,
             "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{headers}\r\n{body}"
@@ -148,6 +150,27 @@ fn repository_routes_use_web_session_and_origin_checks() {
     assert!(web_request(&server, "POST", "/api/repos", &headers, body).starts_with("HTTP/1.1 201"));
     assert!(request(&server, "/api/repos/local/Test", &auth).starts_with("HTTP/1.1 200"));
     assert!(request(&server, "/api/repos/local/Test", "").starts_with("HTTP/1.1 401"));
+    let current = request(&server, "/api/repos/local/Test", &auth);
+    let (_, data) = current.split_once("\r\n\r\n").unwrap();
+    let original: Value = serde_json::from_str(data).unwrap();
+    let original_id = original["data"]["repo"]["id"].as_str().unwrap();
+    assert!(
+        web_request(&server, "DELETE", "/api/repos/local/Test", &auth, "")
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(web_request(&server, "POST", "/api/repos", &headers, body).starts_with("HTTP/1.1 201"));
+    for (method, target) in [
+        ("DELETE", "/api/repos/local/Test"),
+        ("POST", "/api/repos/local/Test/archive"),
+    ] {
+        let path = format!("{target}?expected_id={original_id}");
+        assert!(web_request(&server, method, &path, &auth, "").starts_with("HTTP/1.1 404"));
+    }
+    let replacement = request(&server, "/api/repos/local/Test", &auth);
+    let (_, data) = replacement.split_once("\r\n\r\n").unwrap();
+    let replacement: Value = serde_json::from_str(data).unwrap();
+    assert_ne!(replacement["data"]["repo"]["id"], original_id);
+    assert_eq!(replacement["data"]["repo"]["state"], "active");
     forge_store::SqliteStore::open(&database)
         .unwrap()
         .create_hosted_repo(

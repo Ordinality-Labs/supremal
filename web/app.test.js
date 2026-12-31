@@ -43,9 +43,9 @@ test("Repository controls issue the corresponding local API requests", () => {
   assert.equal(call("create", [["public", "on"]])[2].visibility, "public");
   assert.deepEqual(call("show", [["address", "local/old"]]), ["/api/repos/local/old", "GET"]);
   assert.equal(call("show", [["address", "bad"]]), null);
-  assert.deepEqual(call("rename", [["new_name", "two"]]), ["/api/repos/local/one/rename", "POST", { new_name: "two" }]);
-  for (const action of ["archive", "unarchive"]) assert.deepEqual(call(action), [`/api/repos/local/one/${action}`, "POST", undefined]);
-  assert.deepEqual(call("delete"), ["/api/repos/local/one", "DELETE"]);
+  assert.deepEqual(call("rename", [["new_name", "two"]]), ["/api/repos/local/one/rename?expected_id=a1", "POST", { new_name: "two" }]);
+  for (const action of ["archive", "unarchive"]) assert.deepEqual(call(action), [`/api/repos/local/one/${action}?expected_id=a1`, "POST", undefined]);
+  assert.deepEqual(call("delete"), ["/api/repos/local/one?expected_id=a1", "DELETE"]);
   assert.deepEqual(call("restore", [["new_name", "two"]]), ["/api/repos/id/a1/restore", "POST", { new_name: "two" }]);
 });
 

@@ -3,7 +3,7 @@
   "info": {
     "title": "Supremal local API",
     "version": "1.0.0",
-    "description": "Use the literal loopback address and session token from sup serve. The Host and any Origin must match that address. Cross-origin requests are not supported."
+    "description": "Use the literal loopback address and session token from sup serve. The Host and any Origin must match that address. Cross-origin requests are not supported. When deleting, renaming, archiving, or unarchiving a hosted repository by name, pass its permanent ID as the expected_id query parameter to prevent a stale request from modifying a replacement repository."
   },
   "security": [{ "SessionToken": [] }],
   "paths": {

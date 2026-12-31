@@ -578,10 +578,11 @@ function repositoryRequest(action, fields, repo) {
     return match ? [path(match[1], match[2]), "GET"] : null;
   }
   const target = path(repo.owner, repo.name);
-  if (action === "delete") return [target, "DELETE"];
+  const expected = `?expected_id=${encodeURIComponent(repo.id)}`;
+  if (action === "delete") return [target + expected, "DELETE"];
   const name = fields.get("new_name");
   if (action === "restore") return [`${base}/id/${encodeURIComponent(repo.id)}/restore`, "POST", name ? { new_name: name } : {}];
-  return [`${target}/${action}`, "POST", action === "rename" ? { new_name: name } : undefined];
+  return [`${target}/${action}${expected}`, "POST", action === "rename" ? { new_name: name } : undefined];
 }
 
 function start() {
