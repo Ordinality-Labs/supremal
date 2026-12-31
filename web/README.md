@@ -1,6 +1,7 @@
 # Web
 
-Run `sup ui` and open the printed loopback URL. The Landing view opens
+Run `sup ui` and open the printed loopback URL. It contains the private
+session token; do not share it. The Landing view opens
 first; use the Landing and Trunk tabs to switch views. The browser makes
 no requests outside the local server.
 

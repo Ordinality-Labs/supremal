@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 mod snapshot;
 #[cfg(test)]
 mod tests;
+mod token;
 
 const INDEX: &str = include_str!("../../../web/index.html");
 const TOKENS: &str = include_str!("../../../docs/prototypes/tokens.css");
@@ -244,6 +245,7 @@ pub struct WebServer {
     listener: TcpListener,
     host: String,
     origin: String,
+    session_token: String,
     landing: String,
     trunk: String,
 }
@@ -253,17 +255,23 @@ impl WebServer {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         let host = listener.local_addr()?.to_string();
         let origin = format!("http://{host}");
+        let session_token = token::generate()?;
         Ok(Self {
             listener,
             host,
             origin,
+            session_token,
             landing: views.landing.to_json().to_string(),
             trunk: views.trunk.to_json().to_string(),
         })
     }
 
-    pub fn url(&self) -> &str {
-        &self.origin
+    pub fn session_token(&self) -> &str {
+        &self.session_token
+    }
+
+    pub fn url(&self) -> String {
+        format!("{}/?token={}", self.origin, self.session_token())
     }
 
     pub fn serve(&self) -> io::Result<()> {
@@ -300,13 +308,22 @@ impl WebServer {
                 break std::str::from_utf8(&buffer[..scan_from + end]).ok();
             }
         };
-        let (status, content_type, body) = request.map_or(BAD_REQUEST, |r| self.route(r));
+        let (status, content_type, body, start_session) =
+            request.map_or(BAD_REQUEST, |r| self.route(r));
         stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
         write!(
             stream,
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Security-Policy: {CSP}\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Security-Policy: {CSP}\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n",
             body.len()
         )?;
+        if start_session {
+            write!(
+                stream,
+                "Location: /\r\nSet-Cookie: sup_session={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+                self.session_token()
+            )?;
+        }
+        stream.write_all(b"\r\n")?;
         stream.write_all(body.as_bytes())
     }
 
@@ -320,6 +337,7 @@ impl WebServer {
         };
         let mut host = false;
         let mut origin = false;
+        let mut authorized = false;
         for line in lines {
             let Some((name, value)) = line.split_once(':') else {
                 return BAD_REQUEST;
@@ -339,13 +357,34 @@ impl WebServer {
                 && matches!(value, "cross-site" | "same-site")
             {
                 return FORBIDDEN;
+            } else if name.eq_ignore_ascii_case("authorization") {
+                authorized |= value.strip_prefix("Bearer ") == Some(self.session_token());
+            } else if name.eq_ignore_ascii_case("cookie") {
+                authorized |= value.split(';').any(|cookie| {
+                    cookie.trim().strip_prefix("sup_session=") == Some(self.session_token())
+                });
             }
         }
         if !host {
             return FORBIDDEN;
         }
+        if let Some(token) = path.strip_prefix("/?token=") {
+            return if method == "GET" && token == self.session_token() {
+                ("303 See Other", TEXT, "", true)
+            } else {
+                UNAUTHORIZED
+            };
+        }
+        if !authorized {
+            return UNAUTHORIZED;
+        }
         if method != "GET" {
-            return ("405 Method Not Allowed", TEXT, "Only GET is supported.");
+            return (
+                "405 Method Not Allowed",
+                TEXT,
+                "Only GET is supported.",
+                false,
+            );
         }
         let (content_type, body) = match path {
             "/" | "/index.html" => ("text/html; charset=utf-8", INDEX),
@@ -354,13 +393,19 @@ impl WebServer {
             "/app.js" => ("text/javascript; charset=utf-8", SCRIPT),
             "/api/v1/views/landing" => ("application/json", self.landing.as_str()),
             "/api/v1/views/trunk" => ("application/json", self.trunk.as_str()),
-            _ => return ("404 Not Found", TEXT, "Not found."),
+            _ => return ("404 Not Found", TEXT, "Not found.", false),
         };
-        ("200 OK", content_type, body)
+        ("200 OK", content_type, body, false)
     }
 }
 
-type Response<'a> = (&'static str, &'static str, &'a str);
+type Response<'a> = (&'static str, &'static str, &'a str, bool);
 const TEXT: &str = "text/plain; charset=utf-8";
-const BAD_REQUEST: Response<'static> = ("400 Bad Request", TEXT, "Invalid request.");
-const FORBIDDEN: Response<'static> = ("403 Forbidden", TEXT, "Request origin not allowed.");
+const BAD_REQUEST: Response<'static> = ("400 Bad Request", TEXT, "Invalid request.", false);
+const FORBIDDEN: Response<'static> = ("403 Forbidden", TEXT, "Request origin not allowed.", false);
+const UNAUTHORIZED: Response<'static> = (
+    "401 Unauthorized",
+    TEXT,
+    "Open the Supremal URL printed at startup.",
+    false,
+);

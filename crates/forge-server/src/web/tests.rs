@@ -33,28 +33,77 @@ fn loopback_serves_assets_and_views() {
         ("/nonexistent", TEXT, "Not found."),
     ];
     for (path, content_type, body) in paths {
-        let mut stream = TcpStream::connect(address).unwrap();
-        std::thread::scope(|scope| {
-            let worker = scope.spawn(|| {
-                server.handle(server.listener.accept().unwrap().0).unwrap();
-            });
-            stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
-            write!(stream, "GET {path} HTTP/1.1\r\nHost: {address}\r\n\r\n").unwrap();
-            let mut response = String::new();
-            stream.read_to_string(&mut response).unwrap();
-            let (head, actual_body) = response.split_once("\r\n\r\n").unwrap();
-            let status = if path == "/nonexistent" {
-                "404 Not Found"
-            } else {
-                "200 OK"
-            };
-            assert!(head.starts_with(&format!("HTTP/1.1 {status}\r\n")));
-            assert!(head.contains(&format!("\r\nContent-Type: {content_type}\r\n")));
-            assert!(head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())));
-            assert!(head.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
-            assert_eq!(actual_body, body);
-            worker.join().unwrap();
+        let headers = format!("Authorization: Bearer {}\r\n", server.session_token());
+        let response = request(&server, path, &headers);
+        let (head, actual_body) = response.split_once("\r\n\r\n").unwrap();
+        let status = if path == "/nonexistent" {
+            "404 Not Found"
+        } else {
+            "200 OK"
+        };
+        assert!(head.starts_with(&format!("HTTP/1.1 {status}\r\n")));
+        assert!(head.contains(&format!("\r\nContent-Type: {content_type}\r\n")));
+        assert!(head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())));
+        assert!(head.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+        assert_eq!(actual_body, body);
+        assert!(request(&server, path, "").starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+    }
+}
+
+fn request(server: &WebServer, path: &str, headers: &str) -> String {
+    let address = server.listener.local_addr().unwrap();
+    let mut stream = TcpStream::connect(address).unwrap();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            server.handle(server.listener.accept().unwrap().0).unwrap();
         });
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\n{headers}\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        worker.join().unwrap();
+        response
+    })
+}
+
+#[test]
+fn session_url_bootstraps_a_private_cookie_for_one_launch() {
+    let server = WebServer::bind(0, &Views::default()).unwrap();
+    let other = WebServer::bind(0, &Views::default()).unwrap();
+    let token = server.session_token();
+    assert_eq!(token.len(), 64);
+    assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(token != other.session_token());
+
+    let url = server.url();
+    let path = url.strip_prefix(&server.origin).unwrap();
+    let redirect = request(&server, path, "");
+    assert!(redirect.starts_with("HTTP/1.1 303 See Other\r\n"));
+    assert!(redirect.contains("\r\nLocation: /\r\n"));
+    assert!(redirect.contains("\r\nReferrer-Policy: no-referrer\r\n"));
+    assert!(redirect.contains(&format!(
+        "\r\nSet-Cookie: sup_session={token}; HttpOnly; SameSite=Strict; Path=/\r\n"
+    )));
+    let cookie = format!("Cookie: unrelated=1; sup_session={token}\r\n");
+    for path in [
+        "/",
+        "/app.js",
+        "/api/v1/views/landing",
+        "/api/v1/views/trunk",
+    ] {
+        assert!(request(&server, path, &cookie).starts_with("HTTP/1.1 200 OK\r\n"));
+    }
+    assert!(request(&other, "/", &cookie).starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+    let bearer = format!("Authorization: Bearer {}\r\n", other.session_token());
+    assert!(request(&server, "/", &bearer).starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+    for path in ["/?token=wrong", "/api/v1/views/trunk?token=wrong"] {
+        let response = request(&server, path, "");
+        assert!(response.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        assert!(!response.contains("Set-Cookie:"));
     }
 }
 
@@ -62,11 +111,12 @@ fn loopback_serves_assets_and_views() {
 fn rejects_other_hosts_and_origins_and_non_read_requests() {
     let server = WebServer::bind(0, &Views::default()).unwrap();
     let host = &server.host;
-    let origin = server.url();
+    let origin = &server.origin;
+    let auth = format!("Authorization: Bearer {}", server.session_token());
     assert_eq!(
         server
             .route(&format!(
-                "GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}"
+                "GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n{auth}"
             ))
             .0,
         "200 OK"
@@ -79,13 +129,15 @@ fn rejects_other_hosts_and_origins_and_non_read_requests() {
         format!("Host: {host}\r\nSec-Fetch-Site: cross-site"),
     ] {
         assert_eq!(
-            server.route(&format!("GET / HTTP/1.1\r\n{headers}")),
+            server.route(&format!("GET / HTTP/1.1\r\n{headers}\r\n{auth}")),
             FORBIDDEN,
             "{headers}"
         );
     }
     assert_eq!(
-        server.route(&format!("POST / HTTP/1.1\r\nHost: {host}")).0,
+        server
+            .route(&format!("POST / HTTP/1.1\r\nHost: {host}\r\n{auth}"))
+            .0,
         "405 Method Not Allowed"
     );
     assert_eq!(server.route("MALFORMED"), BAD_REQUEST);
