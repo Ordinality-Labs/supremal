@@ -1,9 +1,12 @@
 use std::{fmt, io, path::Path};
 
-use forge_core::vcs::{AgentRunLink, PairVerdict, RevisionRecord, UndoExplanation, VcsKind};
+use forge_core::vcs::{
+    AgentRunLink, PairVerdict, RehearsalOutcome, RevisionRecord, UndoExplanation, VcsKind,
+};
 
+use crate::jujutsu::JujutsuAdapter;
 use crate::ordinality::OrdinalityAdapter;
-use crate::{GitError, resolve_commits, run_git};
+use crate::{Comparison, GitError, RehearsalError, resolve_commits, run_git};
 
 #[derive(Debug)]
 pub enum VcsError {
@@ -18,6 +21,7 @@ pub enum VcsError {
         hint: Option<String>,
     },
     InvalidJson(String),
+    Rehearsal(RehearsalError),
     Git(GitError),
     Io(io::Error),
 }
@@ -37,7 +41,7 @@ impl fmt::Display for VcsError {
                 message,
                 hint,
             } => {
-                write!(f, "ord {command} failed ({kind}): {message}")?;
+                write!(f, "{command} failed ({kind}): {message}")?;
                 if let Some(hint) = hint {
                     write!(f, "; hint: {hint}")?;
                 }
@@ -45,7 +49,8 @@ impl fmt::Display for VcsError {
             }
             Self::InvalidJson(message) => write!(f, "invalid Ordinality JSON: {message}"),
             Self::Git(error) => error.fmt(f),
-            Self::Io(error) => write!(f, "Ordinality I/O error: {error}"),
+            Self::Rehearsal(error) => error.fmt(f),
+            Self::Io(error) => error.fmt(f),
         }
     }
 }
@@ -54,6 +59,7 @@ impl std::error::Error for VcsError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Git(error) => Some(error),
+            Self::Rehearsal(error) => Some(error),
             Self::Io(error) => Some(error),
             _ => None,
         }
@@ -77,6 +83,20 @@ pub trait VcsAdapter {
         run_id: Option<&str>,
         revisions: &[RevisionRecord],
     ) -> Result<Option<UndoExplanation>, VcsError>;
+}
+
+pub fn pair_verdict(row: &Comparison) -> PairVerdict {
+    PairVerdict {
+        left: row.left_commit.clone(),
+        right: row.right_commit.clone(),
+        outcome: if row.result.clean {
+            RehearsalOutcome::Clean
+        } else {
+            RehearsalOutcome::Conflict {
+                paths: row.result.conflict_paths.clone(),
+            }
+        },
+    }
 }
 
 pub struct GitVcsAdapter;
@@ -166,6 +186,20 @@ pub fn detect_adapter(
 ) -> Result<Box<dyn VcsAdapter>, VcsError> {
     if ord.probe(repo)? {
         Ok(Box::new(ord.clone()))
+    } else {
+        Ok(Box::new(GitVcsAdapter))
+    }
+}
+
+pub fn detect_adapter_with_jj(
+    repo: &Path,
+    ord: &OrdinalityAdapter,
+    jj: &JujutsuAdapter,
+) -> Result<Box<dyn VcsAdapter>, VcsError> {
+    if ord.probe(repo)? {
+        Ok(Box::new(ord.clone()))
+    } else if jj.probe(repo)? {
+        Ok(Box::new(jj.clone()))
     } else {
         Ok(Box::new(GitVcsAdapter))
     }

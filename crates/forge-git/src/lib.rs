@@ -5,6 +5,7 @@
 
 pub mod derived;
 pub mod diff;
+pub mod jujutsu;
 mod open_rehearsal;
 pub mod ordinality;
 pub use open_rehearsal::{
