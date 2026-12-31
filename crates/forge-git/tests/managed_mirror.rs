@@ -1,0 +1,227 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use forge_git::{GitError, ManagedMirror};
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("supremal-git-{label}-{}-{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_repo(dir: &Path) -> String {
+    git_ok(dir, &["init", "-b", "main"]);
+    git_ok(dir, &["config", "user.name", "Test"]);
+    git_ok(dir, &["config", "user.email", "test@example.invalid"]);
+    fs::write(dir.join("hello.txt"), "base\n").unwrap();
+    git_ok(dir, &["add", "hello.txt"]);
+    git_ok(dir, &["commit", "-m", "initial"]);
+    git_ok(dir, &["rev-parse", "HEAD"])
+}
+
+fn snapshot_repo(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut entries = Vec::new();
+    collect_files(dir, dir, &mut entries);
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(root, &path, out);
+        } else {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, fs::read(&path).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn user_checkout_and_hooks_stay_byte_identical_and_hostile_hooks_never_run() {
+    let root = temp_dir("hostile");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    let head = init_repo(&source);
+
+    let marker = root.join("PWNED");
+    let hook_path = source.join(".git/hooks/post-checkout");
+    fs::write(
+        &hook_path,
+        format!("#!/bin/sh\necho pwn > \"{}\"\n", marker.display()),
+    )
+    .unwrap();
+    git_ok(
+        &source,
+        &[
+            "config",
+            "core.fsmonitor",
+            &format!("echo pwn > \"{}\"", marker.display()),
+        ],
+    );
+    git_ok(
+        &source,
+        &[
+            "config",
+            "diff.external",
+            &format!("echo pwn > \"{}\"", marker.display()),
+        ],
+    );
+
+    let before = snapshot_repo(&source);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "repo1", &source).unwrap();
+    assert_eq!(mirror.rev_parse("HEAD").unwrap(), head);
+    {
+        let wt = mirror.create_worktree(&head).unwrap();
+        assert!(wt.path().join("hello.txt").exists());
+    }
+    let after = snapshot_repo(&source);
+
+    assert_eq!(before, after, "user repository was modified");
+    assert!(!marker.exists(), "hostile hook or config executed");
+    assert!(
+        fs::read_dir(mirror.worktrees_dir())
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn trial_merge_detects_clean_conflict_and_case_only_names_and_cleans_scratch() {
+    let root = temp_dir("merge");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    let base = init_repo(&source);
+
+    // Branch a: edits hello.txt and adds Foo.txt
+    git_ok(&source, &["checkout", "-b", "branch-a"]);
+    fs::write(source.join("hello.txt"), "from-a\n").unwrap();
+    fs::write(source.join("Foo.txt"), "upper\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "a"]);
+    let commit_a = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Branch b: edits hello.txt (conflict)
+    git_ok(&source, &["checkout", "-b", "branch-b", &base]);
+    fs::write(source.join("hello.txt"), "from-b\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "b"]);
+    let commit_b = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Branch c: adds foo.txt (differs only by case from Foo.txt)
+    git_ok(&source, &["checkout", "-b", "branch-c", &base]);
+    fs::write(source.join("foo.txt"), "lower\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "c"]);
+    let commit_c = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "repo2", &source).unwrap();
+
+    let conflict = mirror.trial_merge(&commit_a, &commit_b).unwrap();
+    assert!(!conflict.clean);
+    assert!(conflict.conflict_paths.contains(&"hello.txt".to_owned()));
+
+    // Clean merge with case-only filename difference works on Windows via merge-tree.
+    let case_merge = mirror.trial_merge(&commit_a, &commit_c).unwrap();
+    assert!(case_merge.clean);
+    assert!(case_merge.tree_oid.is_some());
+
+    // Scratch directory must be empty after trial merges.
+    assert!(fs::read_dir(mirror.scratch_dir()).unwrap().next().is_none());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cleans_up_stale_worktrees_and_scratch_after_crash() {
+    let root = temp_dir("crash");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    init_repo(&source);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "repo3", &source).unwrap();
+    let stale_wt = mirror.worktrees_dir().join("wt-crashed-999");
+    let stale_sc = mirror.scratch_dir().join("merge-crashed-999");
+    fs::create_dir_all(&stale_wt).unwrap();
+    fs::create_dir_all(&stale_sc).unwrap();
+    fs::write(stale_wt.join("leftover.txt"), "x").unwrap();
+    fs::write(stale_sc.join("leftover.obj"), "y").unwrap();
+
+    let reopened = ManagedMirror::ensure_from_local(&data, "repo3", &source).unwrap();
+    assert!(!stale_wt.exists());
+    assert!(!stale_sc.exists());
+    assert!(
+        fs::read_dir(reopened.worktrees_dir())
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert!(
+        fs::read_dir(reopened.scratch_dir())
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rejects_option_injection_arguments() {
+    let root = temp_dir("inject");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    init_repo(&source);
+
+    assert!(matches!(
+        ManagedMirror::ensure_from_local(&data, "../escape", &source),
+        Err(GitError::InvalidArg(_))
+    ));
+    let mirror = ManagedMirror::ensure_from_local(&data, "safe", &source).unwrap();
+    assert!(matches!(
+        mirror.create_worktree("--upload-pack=evil"),
+        Err(GitError::InvalidArg(_))
+    ));
+    assert!(matches!(
+        mirror.trial_merge("--help", "HEAD"),
+        Err(GitError::InvalidArg(_))
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}
