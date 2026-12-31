@@ -17,8 +17,6 @@ use crate::mergify::{
 };
 use crate::model::TransportError;
 
-pub(crate) const ACTIVE_GH_ACCOUNT: &str = "active gh login";
-
 pub struct QueueController<R, W, G> {
     pub read: R,
     pub write: W,
@@ -139,6 +137,7 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                                 ActionKind::PauseQueue,
                                 "queue",
                                 &reason,
+                                "Mergify queue application",
                                 generation,
                             )?;
                             let result = self
@@ -193,6 +192,7 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                                 ActionKind::ResumeQueue,
                                 "queue",
                                 reason,
+                                "Mergify queue application",
                                 generation,
                             )?;
                             let result = self
@@ -217,12 +217,14 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                             }
                         }
                         QueueAction::LabelTrunkFix { pull_request } => {
+                            self.github.authorize_for_store(store, repository)?;
                             let attempt = QueueAttempt::begin(
                                 store,
                                 observation,
                                 ActionKind::AddLabel,
                                 &format!("pull/{pull_request}"),
                                 TRUNK_FIX_LABEL,
+                                &self.github.account(),
                                 generation,
                             )?;
                             let result = self.github.add_label(
@@ -256,6 +258,7 @@ impl QueueAttempt {
         kind: ActionKind,
         subject: &str,
         effect: &str,
+        account: &str,
         generation: i64,
     ) -> Result<Self, StoreError> {
         if store.is_automation_stopped()? || store.automation_generation()? != generation {
@@ -276,12 +279,7 @@ impl QueueAttempt {
             initiator: observation.actor.to_owned(),
             agent: None,
             executor: observation.actor.to_owned(),
-            account: if kind == ActionKind::AddLabel {
-                ACTIVE_GH_ACCOUNT
-            } else {
-                "Mergify queue application"
-            }
-            .to_owned(),
+            account: account.to_owned(),
             grant_id: None,
             detail: "queue send started".to_owned(),
             created_at_ms: observation.now_ms,

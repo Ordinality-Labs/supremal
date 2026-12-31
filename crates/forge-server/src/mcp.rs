@@ -648,6 +648,9 @@ mod tests {
         let request = r#"{"log_excerpt":"Authorization: BeArEr\tabc.X-Y+Z/=; end"}"#;
         let response = dispatch_tool("forge_packet", request).unwrap();
         assert!(response.contains(r#""text":"Authorization: [REDACTED]; end""#));
+        let request = r#"{"log_excerpt":"untrusted Forgejo token eyJMockHeader.eyJMockPayload.fakeSignature; end"}"#;
+        let response = dispatch_tool("forge_packet", request).unwrap();
+        assert!(response.contains(r#""text":"untrusted Forgejo token [REDACTED]; end""#));
         assert_eq!(redact_log_secrets(""), "");
         assert_eq!(redact_log_secrets("Unicode 🦀 Bearer"), "Unicode 🦀 Bearer");
 
