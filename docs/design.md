@@ -240,11 +240,13 @@ The intent and its idempotency key are stored before anything is sent. If the re
 
 **Trunk repair, once granted:**
 
-1. Pause the queue, giving the incident as the reason.
-2. Move the repair to the front. With Mergify that is a label matched by a priority rule with `allow_checks_interruption`.
-3. When the trunk passes, resume.
+1. Use Mergify's `trunk-fix` priority rule with `allow_checks_interruption: true` to move a recognized repair to the front. An operator-configured scheduled freeze can exclude that label.
+2. An optional hard pause saves queue work during a confirmed incident while there is no ready repair. Give the incident as the reason. A hard pause blocks even priority repairs, so label a ready repair before lifting Supremal's pause. Also lift Supremal's pause if the trunk passes without a repair.
+3. Never lift a pause that cannot be attributed to Supremal. If a Supremal pause exceeds its time limit, ask the operator.
 
-Mergify's pause is `PUT /v1/repos/{owner}/{repo}/queue/pause` and needs an application key with `merge_queue_pause: write`. Whether a paused queue still lets a priority change through must be tested. If it does not, use a scheduled freeze that excludes the repair label (which may need a paid plan) or priority alone.
+Mergify uses `PUT /v1/repos/{owner}/{repo}/merge-queue/pause` to pause and `DELETE` on the same endpoint to resume, with a separate application key scoped to `merge_queue_pause: write`. Pause ownership is checked with the read key before resuming; the API does not offer a conditional delete, so operators should not replace a Supremal pause concurrently with automatic recovery. Use priority alone where that coordination is not possible.
+
+Use the same SQLite store for queue control, startup and `sup doctor` (set `SUP_STORE_PATH` to its path). The controller records the pause intent before sending it, so startup and doctor can warn about both active and unconfirmed pauses without contacting Mergify.
 
 **Refreshing a branch** happens only when a rehearsal shows a conflict, the change is close to landing, and no incident is open.
 
@@ -288,9 +290,16 @@ An **account** is a provider, an instance and that provider's permanent user ID.
 | GitHub | `gh`, with one `GH_CONFIG_DIR` per account | Device flow |
 | GitLab | `glab` | Device flow |
 | Forgejo | None | Authorization code with PKCE on a loopback address; it has no device flow |
-| Azure DevOps | `az` | Decided when the connector is built |
+| Azure DevOps | `az` | No separate flow; see [Azure DevOps authentication](azure-devops.md#authentication) |
 
-When a provider's CLI is reused, Supremal never sees the token. Direct tokens live in Windows Credential Manager, the macOS Keychain or Secret Service on Linux. The database holds only a reference.
+Supremal imports an existing GitHub CLI credential at the operator's request,
+verifies the permanent user ID, and stores its own copy in Windows Credential
+Manager, the macOS Keychain or Secret Service on Linux. It passes the
+credential to the isolated `gh` child and deletes its own copy on
+disconnect without changing the original login. The profile database holds a
+stable keyring reference per account, not the token. A profile move preserves
+that reference. Profiles created with schema 9 must upgrade at their original
+location before moving so the migration can retain their original keyring keys.
 
 Every request resolves one account from the repository binding or an explicit choice. If two would fit, it stops and asks.
 
@@ -334,6 +343,13 @@ Each role has its own small interface with operations in Supremal's terms, such 
 | Relationships (rebuildable) | Repeatable upsert, tagged with source revision | SQLite tables | CognoDB |
 | Search (rebuildable) | Same | SQLite full-text | SpannerCG for code |
 | Secrets | Protected by the operating system | System credential store | None |
+
+Local backend names are `sqlite`, `bare-git`, `filesystem`, `sqlite-tables`,
+`sqlite-fts`, and `system-credential-store`, respectively. To explicitly select a
+backend, put a section such as `"records": { "backend": "sqlite" }` in
+`storage.json` in the Supremal data directory, or set `SUPREMAL_STORAGE_CONFIG` to
+the path of another configuration file. Omitted roles use their local defaults.
+`sup doctor` reports the selected backends and whether each role is authoritative.
 
 What the alternatives need:
 

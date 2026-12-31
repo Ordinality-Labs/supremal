@@ -22,6 +22,12 @@ use self::config::{CONFIG_PATH, Config, RuleTools, is_config_path};
 pub use self::format::CapKey;
 use self::format::{Format, Table};
 
+pub(crate) fn parse_diff_rules(bytes: &[u8]) -> Result<forge_core::derived::DerivedFileConfig> {
+    Config::parse(bytes)
+        .map(|config| config.files)
+        .map_err(DerivedMergeError::InvalidConfig)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct DerivedPatch {
     pub trunk: String,
@@ -125,6 +131,15 @@ impl ManagedMirror {
         &self,
         trusted_trunk: &str,
         heads: &[&str],
+    ) -> Result<Option<DerivedPatch>> {
+        self.resolve_derived_candidate(trusted_trunk, heads, false)
+    }
+
+    pub(crate) fn resolve_derived_candidate(
+        &self,
+        trusted_trunk: &str,
+        heads: &[&str],
+        keep_empty_patch: bool,
     ) -> Result<Option<DerivedPatch>> {
         if heads.is_empty() {
             return Ok(None);
@@ -341,7 +356,7 @@ impl ManagedMirror {
                 "--",
             ],
         )?;
-        if patch.is_empty() {
+        if patch.is_empty() && !keep_empty_patch {
             return Ok(None);
         }
         Ok(Some(DerivedPatch {
@@ -729,7 +744,7 @@ impl CandidateGit<'_> {
     }
 }
 
-fn host_program(program: &str) -> Option<PathBuf> {
+pub(crate) fn host_program(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let program = if cfg!(windows) && !program.to_ascii_lowercase().ends_with(".exe") {
         format!("{program}.exe")
