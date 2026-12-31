@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use forge_core::action::ActorRole;
@@ -10,9 +10,9 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 
-use crate::{CURRENT_SCHEMA_VERSION, SqliteStore, StoreError, migrations};
+use crate::{CURRENT_SCHEMA_VERSION, SqliteStore, StoreError, automation::is_stopped, migrations};
 
-pub struct ClaimStore(Connection);
+pub struct ClaimStore(Connection, PathBuf);
 
 #[derive(Debug)]
 pub enum ClaimError {
@@ -54,7 +54,7 @@ impl SqliteStore {
                 let found = migrations::read_user_version(&conn)?;
                 if found == CURRENT_SCHEMA_VERSION {
                     conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
-                    return Ok(ClaimStore(conn));
+                    return Ok(ClaimStore(conn, path.to_owned()));
                 }
                 if found > CURRENT_SCHEMA_VERSION {
                     return Err(StoreError::SchemaTooNew {
@@ -64,7 +64,7 @@ impl SqliteStore {
                 }
             }
             match Self::open(path) {
-                Ok(store) => return Ok(ClaimStore(store.conn)),
+                Ok(store) => return Ok(ClaimStore(store.conn, store.path)),
                 Err(StoreError::WriterLocked { .. }) if started.elapsed() < timeout => {
                     std::thread::park_timeout(Duration::from_millis(10));
                 }
@@ -75,9 +75,21 @@ impl SqliteStore {
 }
 
 impl ClaimStore {
-    fn write(&mut self) -> Result<Transaction<'_>, rusqlite::Error> {
-        self.0
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+    fn write(&mut self) -> Result<Transaction<'_>, ClaimError> {
+        let path = &self.1;
+        let check = |conn: &Connection| {
+            if is_stopped(conn, path).map_err(ClaimError::Store)? {
+                Err(ClaimError::Store(StoreError::AutomationStopped))
+            } else {
+                Ok(())
+            }
+        };
+        check(&self.0)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check(&tx)?;
+        Ok(tx)
     }
 
     pub fn issue_delegation(
@@ -282,6 +294,9 @@ impl ClaimStore {
     }
 
     pub fn list_claims(&self, now_ms: i64) -> Result<Vec<Claim>, StoreError> {
+        if is_stopped(&self.0, &self.1)? {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.0.prepare(&format!(
             "{CLAIM_SELECT} WHERE expires_at_ms > ?1 ORDER BY id"
         ))?;
@@ -487,6 +502,51 @@ mod tests {
             }
             result => panic!("unexpected result: {result:?}"),
         }
+    }
+
+    #[test]
+    fn stop_hides_claims_during_cleanup_and_revokes_them_before_resume() {
+        let temp = TestDb::new("stop-claims");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let actor = agent("bot");
+        let work = work(Scope::Incident, "1");
+        let id = issue(&mut store, actor, &work, 2);
+        let claim = store.claim(actor, &work, &id, 50, || 1).unwrap();
+        store.takeover(HUMAN, claim.id, 50, || 2).unwrap();
+        let mut blocker = Connection::open(&temp.0).unwrap();
+        let tx = blocker
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        assert!(
+            SqliteStore::stop_at_path(&temp.0, 3, "oncall", "test")
+                .unwrap()
+                .is_err()
+        );
+        assert!(store.list_claims(3).unwrap().is_empty());
+        assert!(matches!(
+            store.claim(actor, &work, &id, 50, || 3),
+            Err(ClaimError::Store(StoreError::AutomationStopped))
+        ));
+        drop(tx);
+        SqliteStore::resume_at_path(&temp.0, ActorRole::Human).unwrap();
+        assert!(store.list_claims(4).unwrap().is_empty());
+        assert!(matches!(
+            store.heartbeat(HUMAN, claim.id, 50, || 4),
+            Err(ClaimError::Refused(Refusal::Inactive))
+        ));
+        assert_eq!(store.delegation(&id).unwrap().unwrap().attempts_used, 1);
+        assert_eq!(
+            store
+                .0
+                .query_row("SELECT count(*) FROM claim_takeovers", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_ne!(
+            store.claim(actor, &work, &id, 50, || 4).unwrap().id,
+            claim.id
+        );
     }
 
     #[test]

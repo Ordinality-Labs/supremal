@@ -114,6 +114,42 @@ fn sup_lists_claims_transfers_ownership_and_surfaces_incident_decision() {
 }
 
 #[test]
+fn stop_without_store_override_revokes_active_default_database_claims() {
+    let store = TestStore::new("stop-default");
+    let run = |args: &[&str], expected: i32| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .current_dir(&store.0)
+            .env_remove("SUP_STORE_PATH")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(expected), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"].clone()
+    };
+    run(&[&["delegate"][..], ISSUE].concat(), 0);
+    let claim = run(&[&["claim"][..], CLAIM].concat(), 0);
+    assert_eq!(run(&["claims"], 0)["claims"], json!([claim]));
+    let stop = run(&["stop"], 0);
+    assert_eq!(stop["stopped"], true);
+    assert_eq!(stop["revoked_claims"], 1);
+    assert_eq!(run(&["claims"], 0)["claims"], json!([]));
+    let id = claim["claim_id"].to_string();
+    run(
+        &[
+            "heartbeat",
+            "--actor",
+            "bot",
+            "--claim-id",
+            &id,
+            "--ttl-ms",
+            "300000",
+        ],
+        1,
+    );
+}
+
+#[test]
 fn sup_mcp_uses_session_identity_and_shares_cli_claims() {
     let store = TestStore::new("mcp");
     store.run("delegate", ISSUE, 0);
