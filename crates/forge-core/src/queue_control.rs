@@ -45,6 +45,7 @@ pub enum QueueActionKind {
 /// Issued by the operator; one actor can only use it on one repository.
 #[derive(Debug, Clone, Copy)]
 pub struct QueueActionGrant<'a> {
+    pub automation_generation: i64,
     pub repository: &'a str,
     pub actor: &'a str,
     pub kinds: &'a [QueueActionKind],
@@ -201,6 +202,7 @@ mod tests {
         pause: None,
     };
     const GRANT: QueueActionGrant<'static> = QueueActionGrant {
+        automation_generation: 0,
         repository: "Owner/Repo",
         actor: "forge",
         kinds: &[

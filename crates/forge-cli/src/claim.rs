@@ -7,7 +7,10 @@ use forge_server::{claims, mcp::ClaimSession};
 use forge_store::SqliteStore;
 use serde_json::{Map, Value};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, default_freshness, emit_json};
+use crate::{
+    DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, default_freshness,
+    emit_json,
+};
 
 pub fn run(command: &str, args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
@@ -100,7 +103,7 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
         return Err(Usage);
     }
     let mut store =
-        SqliteStore::open_claims(store.unwrap_or(".supremal/supremal.db")).map_err(|_| Store)?;
+        SqliteStore::open_claims(store.unwrap_or(DEFAULT_STORE_PATH)).map_err(|_| Store)?;
     if command == "mcp" {
         ClaimSession::new(store, actor)
             .serve_stdio(io::stdin().lock(), io::stdout().lock())

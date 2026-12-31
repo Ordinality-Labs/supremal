@@ -4,6 +4,7 @@ pub mod claims;
 pub mod mcp;
 pub mod packet;
 pub mod service;
+pub mod web;
 
 pub use mcp::{
     BoundedText, ChangeDecisionItem, MAX_TEXT_BYTES, MCP_PROTOCOL_VERSION, McpContext,
