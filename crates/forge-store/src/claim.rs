@@ -212,12 +212,13 @@ impl ClaimStore {
         let mut claim = active_claim(&tx, id, now)?;
         claim.require_owner(actor)?;
         let expiry = lease_expiry(now, ttl_ms)?;
-        claim.expires_at_ms = if let Some(delegation_id) = &claim.delegation_id {
+        let requested_expiry = if let Some(delegation_id) = &claim.delegation_id {
             let record = read_delegation(&tx, delegation_id)?.ok_or(Refusal::DelegationRequired)?;
             expiry.min(record.delegation.expires_at_ms)
         } else {
             expiry
         };
+        claim.expires_at_ms = claim.expires_at_ms.max(requested_expiry);
         claim.heartbeat_at_ms = now;
         tx.execute(
             "UPDATE claims SET expires_at_ms = ?1, heartbeat_at_ms = ?2 WHERE id = ?3",
@@ -445,6 +446,20 @@ mod tests {
         }
         assert_eq!(won, 1);
         assert_eq!(store.list_claims(1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn heartbeat_updates_timestamp_without_shortening_the_lease() {
+        let temp = TestDb::new("claim-heartbeat");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let owner = agent("a");
+        let work = work(Scope::Incident, "1");
+        let id = issue(&mut store, owner, &work, 1);
+        let claim = store.claim(owner, &work, &id, 30, || 1).unwrap();
+        let renewed = store.heartbeat(owner, claim.id, 1, || 10).unwrap();
+        assert_eq!(renewed.expires_at_ms, claim.expires_at_ms);
+        assert_eq!(renewed.heartbeat_at_ms, 10);
+        assert_eq!(store.list_claims(20).unwrap(), [renewed]);
     }
 
     #[test]
