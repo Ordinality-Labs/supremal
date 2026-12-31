@@ -1,5 +1,19 @@
 # Fixtures
 
+Record a GitHub change page with the selected Supremal profile, or a Mergify queue
+snapshot with `curl` and `SUP_MERGIFY_READ_KEY` (`merge_queue: read`):
+
+```sh
+sup fixture record github owner/repo --profile work --output github-page.json
+sup fixture record mergify owner/repo --output mergify-status.json
+sup fixture clean raw-response.json --output cleaned.json
+```
+
+Without `--output`, the cleaned provider response is written to stdout. The
+recorders only read from the host. Feed the cleaned JSON directly to a scripted
+provider transport to replay it. Cleaning removes known credentials and email
+addresses; review the remaining provider content before publishing a fixture.
+
 `ordinality-2026-12-28/` records the pinned Ordinality window in
 [Evidence](../docs/evidence.md):
 
