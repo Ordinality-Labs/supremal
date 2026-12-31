@@ -242,11 +242,19 @@ impl SqliteStore {
     ) -> Result<HostedRepo> {
         self.require_hosted_writer()?;
         let repo = self.owned_hosted_repo(actor, owner, name)?;
-        self.conn.execute(
+        let marker = deletion_marker(&self.ensure_hosted_root()?, &repo.id)?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "UPDATE hosted_repos SET restore_state = state, state = 'deleting',
              updated_at_ms = ?2, deleted_at_ms = ?2, purge_after_ms = ?3 WHERE id = ?1",
             params![repo.id.0, now, now.saturating_add(RECOVERY_WINDOW_MS)],
         )?;
+        use std::io::Write;
+        let mut file = fs::File::create(marker).map_err(StoreError::from)?;
+        file.write_all(&now.to_le_bytes())
+            .map_err(StoreError::from)?;
+        file.sync_all().map_err(StoreError::from)?;
+        tx.commit()?;
         self.finish_hosted_delete(&repo.id, now)?;
         self.read_deleted_repo(&repo.id)?
             .ok_or(HostedRepoError::NotFound)
@@ -293,6 +301,10 @@ impl SqliteStore {
         let key = canonical_key(name);
         ensure_available(&self.conn, &owner, &key)?;
         ensure_capacity(&self.conn, &owner, limits)?;
+        let marker = deletion_marker(&self.hosted_root(), &repo.id)?;
+        if marker.try_exists().map_err(StoreError::from)? && !self.owns_hosted_root()? {
+            return Err(root_conflict().into());
+        }
         let tx = self.conn.transaction()?;
         remove_redirect(&tx, &owner, &key)?;
         tx.execute(
@@ -300,6 +312,7 @@ impl SqliteStore {
                 updated_at_ms = ?4, deleted_at_ms = NULL, purge_after_ms = NULL WHERE id = ?1",
             params![repo.id.0, name, key, now],
         )?;
+        remove_deletion_marker(&marker)?;
         tx.commit()?;
         self.get_hosted_repo_by_id(actor, &repo.id)
     }
@@ -312,9 +325,9 @@ impl SqliteStore {
     fn purge_expired(&self, now: i64) -> std::result::Result<usize, StoreError> {
         let ids: Vec<_> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id FROM hosted_repos WHERE state = 'deleted' AND purge_after_ms < ?1",
+                "SELECT id, deleted_at_ms FROM hosted_repos WHERE state = 'deleted' AND purge_after_ms < ?1",
             )?;
-            stmt.query_map([now], |row| row.get::<_, String>(0).map(HostedRepoId))?
+            stmt.query_map([now], |row| Ok((HostedRepoId(row.get(0)?), row.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?
         };
         if !ids.is_empty() {
@@ -322,12 +335,12 @@ impl SqliteStore {
             if root.try_exists()? && !self.owns_hosted_root()? {
                 return Err(root_conflict());
             }
-            for id in &ids {
+            for (id, deleted_at) in &ids {
                 self.conn.execute(
                     "UPDATE hosted_repos SET state = 'purging' WHERE id = ?1",
                     [&id.0],
                 )?;
-                self.remove_transitional_repo(&root, id)?;
+                self.finish_hosted_purge(&root, id, *deleted_at)?;
             }
         }
         Ok(ids.len())
@@ -344,25 +357,29 @@ impl SqliteStore {
             ));
         }
         let rows: Vec<_> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, state, updated_at_ms FROM hosted_repos")?;
+            let mut stmt = self.conn.prepare(
+                "SELECT id, state, updated_at_ms, deleted_at_ms FROM hosted_repos
+                    WHERE state IN ('creating', 'deleting', 'purging')",
+            )?;
             stmt.query_map([], |row| {
                 Ok((
                     HostedRepoId(row.get(0)?),
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?
         };
         let root = self.hosted_root();
         let owned_root = self.owns_hosted_root()?;
-        for (id, state, updated) in &rows {
+        for (id, state, updated, deleted_at) in &rows {
             match state.as_str() {
                 "deleting" => self.finish_hosted_delete(id, *updated)?,
-                "creating" | "purging" if owned_root => self.remove_transitional_repo(&root, id)?,
-                "creating" | "purging" if !root.try_exists()? => {
+                "purging" if owned_root || !root.try_exists()? => {
+                    self.finish_hosted_purge(&root, id, *deleted_at)?
+                }
+                "creating" if owned_root || !root.try_exists()? => {
                     self.remove_transitional_repo(&root, id)?
                 }
                 "creating" | "purging" => return Err(root_conflict()),
@@ -558,6 +575,29 @@ impl SqliteStore {
         )?;
         Ok(())
     }
+
+    fn finish_hosted_purge(
+        &self,
+        root: &Path,
+        id: &HostedRepoId,
+        deleted_at: Option<i64>,
+    ) -> std::result::Result<(), StoreError> {
+        let marker = deletion_marker(root, id)?;
+        match fs::read(&marker) {
+            Ok(bytes) if deleted_at.is_some_and(|time| bytes == time.to_le_bytes()) => {
+                self.remove_transitional_repo(root, id)?;
+                return remove_deletion_marker(&marker);
+            }
+            Ok(_) => (),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err.into()),
+        }
+        self.conn.execute(
+            "DELETE FROM hosted_repos WHERE id = ?1 AND state = 'purging'",
+            [&id.0],
+        )?;
+        Ok(())
+    }
 }
 
 #[expect(
@@ -590,6 +630,18 @@ fn repo_path(root: &Path, id: &HostedRepoId) -> std::result::Result<PathBuf, Sto
         ));
     }
     Ok(root.join(format!("{}.git", id.0)))
+}
+
+fn deletion_marker(root: &Path, id: &HostedRepoId) -> std::result::Result<PathBuf, StoreError> {
+    Ok(repo_path(root, id)?.with_extension("deleted"))
+}
+
+fn remove_deletion_marker(marker: &Path) -> std::result::Result<(), StoreError> {
+    match fs::remove_file(marker) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn disk_size(path: &Path) -> std::result::Result<u64, StoreError> {
@@ -875,6 +927,9 @@ mod tests {
         let orphan = root.join(format!("{}.git", "0".repeat(32)));
         fs::create_dir(&orphan).unwrap();
         let now = now_ms();
+        store
+            .delete_hosted_repo("Alice", "Alice", "Purging", now)
+            .unwrap();
         for (repo, state) in [
             (&creating, "creating"),
             (&deleting, "deleting"),
@@ -904,6 +959,44 @@ mod tests {
         assert_eq!(remaining[0].id, deleting.id);
         assert_eq!(remaining[0].state, RepoState::Deleted);
         assert_eq!(remaining[0].purge_after_ms, Some(now + RECOVERY_WINDOW_MS));
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn rolling_back_a_deletion_does_not_purge_restored_git_data() {
+        let db = temp_db("hosted-restored-rollback");
+        let backup = db.with_extension("deleted.db");
+        let mut store = SqliteStore::open(&db).unwrap();
+        let limits = RepoLimits::default();
+        let repo = create(&mut store, "Restored", limits).unwrap();
+        let root = store.hosted_root();
+        let marker = deletion_marker(&root, &repo.id).unwrap();
+        let path = repo_path(&root, &repo.id).unwrap();
+        let now = now_ms();
+        store
+            .delete_hosted_repo("Alice", "Alice", "Restored", now)
+            .unwrap();
+        assert!(marker.is_file());
+        drop(store);
+        fs::copy(&db, &backup).unwrap();
+
+        let mut store = SqliteStore::open(&db).unwrap();
+        store
+            .restore_hosted_repo("Alice", RestoreTarget::Id(&repo.id), None, limits, now)
+            .unwrap();
+        assert!(!marker.exists());
+        drop(store);
+        fs::copy(&backup, &db).unwrap();
+
+        let mut store = SqliteStore::open(&db).unwrap();
+        assert_eq!(
+            store
+                .purge_expired_hosted_repos(now + RECOVERY_WINDOW_MS + 1)
+                .unwrap(),
+            1
+        );
+        assert!(path.join("HEAD").is_file());
         drop(store);
         cleanup(&db);
     }
