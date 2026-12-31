@@ -1,12 +1,15 @@
 //! Local loopback HTTP `/api/v1` service, in-process worker supervisor,
-//! read-only stdio MCP server, and background service state.
+//! read-only stdio MCP server, web UI, claims, and background service state.
 
+pub mod claims;
 pub mod discovery;
 pub mod events;
 pub mod http;
 pub mod mcp;
+pub mod packet;
 pub mod service;
 pub mod supervisor;
+pub mod web;
 
 use std::fmt;
 use std::io;
