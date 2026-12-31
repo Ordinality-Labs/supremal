@@ -108,8 +108,9 @@ mod tests {
         let old = SqliteStore::open(&db).unwrap();
         old.conn
             .execute_batch(
-                "DROP TABLE runner_report_deliveries;
-              DELETE FROM schema_migrations WHERE version = 19;
+                "DROP TABLE IF EXISTS rate_budgets;
+              DROP TABLE runner_report_deliveries;
+              DELETE FROM schema_migrations WHERE version > 18;
               PRAGMA user_version = 18;
               INSERT INTO runners (id, status, trust_class, capabilities)
               VALUES ('runner-1', 'approved', 'trusted', '{}');
@@ -130,7 +131,7 @@ mod tests {
         let mut store = SqliteStore::open(&db).unwrap();
         assert_eq!(
             store.schema_version().unwrap(),
-            RUNNER_REPORT_SCHEMA_VERSION
+            crate::CURRENT_SCHEMA_VERSION
         );
         let backup = Connection::open(crate::backup_path_for(&db, RUNNER_SCHEMA_VERSION)).unwrap();
         assert_eq!(read_user_version(&backup).unwrap(), RUNNER_SCHEMA_VERSION);
