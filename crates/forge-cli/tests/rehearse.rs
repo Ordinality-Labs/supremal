@@ -158,6 +158,22 @@ fn discovery_does_not_count_already_merged_branches_against_head_limit() {
 }
 
 #[test]
+fn next_json_errors_keep_the_queue_envelope() {
+    let repo = Repo::new();
+    for (args, code) in [
+        (&["--head", "missing-ref", "--json"][..], 74),
+        (&["--head", "--json"][..], 64),
+    ] {
+        let data = json(&repo.run("next", args, code), "next", false);
+        assert_eq!(data["items"], serde_json::json!([]));
+        assert_eq!(data["total"], 0);
+        assert_eq!(data["shown"], 0);
+        assert_eq!(data["partial"], true);
+        assert!(data["error"].is_string());
+    }
+}
+
+#[test]
 fn rehearsal_distinguishes_clean_incomplete_and_errors() {
     let repo = Repo::new();
     let empty = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);

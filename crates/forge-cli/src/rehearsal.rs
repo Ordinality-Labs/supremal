@@ -172,7 +172,12 @@ fn inputs(options: &Options<'_>) -> Result<Inputs, forge_git::GitError> {
 fn failure(command: &str, json: bool, code: u8, error: &str) -> ExitCode {
     let error = redact_secrets(error);
     if json {
-        emit_json(command, false, &json!({ "error": error }).to_string());
+        let data = if command == "next" {
+            json!({ "error": error, "items": [], "total": 0, "shown": 0, "partial": true })
+        } else {
+            json!({ "error": error })
+        };
+        emit_json(command, false, &data.to_string());
     } else {
         eprintln!("{error}");
     }
