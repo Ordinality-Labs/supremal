@@ -424,6 +424,44 @@ fn disk_full_is_clean_before_commit_and_repairable_after_commit() {
 }
 
 #[test]
+fn signed_push_rejects_stored_unsigned_commits_even_if_they_are_in_the_pack() {
+    let fixture = Fixture::new();
+    let tree = fixture.git.write_object(GitObjectKind::Tree, b"").unwrap();
+    let stored = fixture
+        .git
+        .write_object(GitObjectKind::Commit, &commit_data(&tree, "unreachable"))
+        .unwrap();
+    let mut child = command(
+        &fixture.root.join("repo.git"),
+        &["pack-objects", "--stdout"],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()
+    .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{stored}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let policy = PushPolicy {
+        require_signed_commits: true,
+        ..policy()
+    };
+    let updates = [change(OTHER, None, Some(&stored))];
+    for pack in [&[][..], output.stdout.as_slice()] {
+        assert!(matches!(
+            fixture.repo.push(
+                &Access,
+                &policy,
+                PushRequest::new("allowed", &updates, pack)
+            ),
+            Err(PushError::Policy(PolicyDenial::SignatureRequired))
+        ));
+        assert!(fixture.git.read_ref(OTHER).unwrap().is_none());
+    }
+    fixture.assert_consistent(1, 0);
+}
+
+#[test]
 fn thin_push_can_remove_a_pattern_from_an_existing_delta_base() {
     let fixture = Fixture::new();
     let dir = fixture.root.join("repo.git");

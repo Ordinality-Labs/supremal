@@ -236,21 +236,22 @@ impl PushRepository {
         point(Quarantined)?;
 
         policy.check_refs(&access, request.updates)?;
-        let mut inspected = BTreeSet::new();
+        let mut signature_verified = BTreeSet::new();
         if let Some(index) = pack.files.last() {
             let output = checked(
                 isolated(&["verify-pack", "-v", "--"])
                     .arg(quarantine.0.join("pack").join(index))
                     .output()?,
             )?;
+            let mut packed_objects = BTreeSet::new();
             for line in output_str(&output)?.lines() {
                 if let Some(oid) = line.split_ascii_whitespace().next()
                     && check_id(oid).is_ok()
                 {
-                    inspected.insert(oid.to_owned());
+                    packed_objects.insert(oid);
                 }
             }
-            let input = inspected
+            let input = packed_objects
                 .iter()
                 .map(|oid| format!("{oid}\n"))
                 .collect::<String>();
@@ -283,6 +284,7 @@ impl PushRepository {
                 }
                 if policy.require_signed_commits && kind == "commit" {
                     verify_commit(&isolated, oid)?;
+                    signature_verified.insert(oid.to_owned());
                 }
             }
         }
@@ -316,8 +318,11 @@ impl PushRepository {
             if policy.require_signed_commits {
                 for oid in output_str(&reachable)?.lines() {
                     check_id(oid)?;
+                    if signature_verified.contains(oid) {
+                        continue;
+                    }
                     let kind = checked(isolated(&["cat-file", "-t", oid]).output()?)?;
-                    if !inspected.contains(oid) && output_str(&kind)?.trim_end() == "commit" {
+                    if output_str(&kind)?.trim_end() == "commit" {
                         verify_commit(&isolated, oid)?;
                     }
                 }
