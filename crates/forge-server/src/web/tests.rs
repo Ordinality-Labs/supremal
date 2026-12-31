@@ -86,9 +86,13 @@ fn session_url_bootstraps_a_private_cookie_for_one_launch() {
     assert!(redirect.contains("\r\nLocation: /\r\n"));
     assert!(redirect.contains("\r\nReferrer-Policy: no-referrer\r\n"));
     assert!(redirect.contains(&format!(
-        "\r\nSet-Cookie: sup_session={token}; HttpOnly; SameSite=Strict; Path=/\r\n"
+        "\r\nSet-Cookie: sup_session_{}={token}; HttpOnly; SameSite=Strict; Path=/\r\n",
+        server.port
     )));
-    let cookie = format!("Cookie: unrelated=1; sup_session={token}\r\n");
+    let cookie = format!(
+        "Cookie: unrelated=1; sup_session_{}={token}\r\n",
+        server.port
+    );
     for path in [
         "/",
         "/app.js",
@@ -98,6 +102,20 @@ fn session_url_bootstraps_a_private_cookie_for_one_launch() {
         assert!(request(&server, path, &cookie).starts_with("HTTP/1.1 200 OK\r\n"));
     }
     assert!(request(&other, "/", &cookie).starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+    let shared_cookie_jar = format!(
+        "Cookie: sup_session_{}={token}; sup_session_{}={}\r\n",
+        server.port,
+        other.port,
+        other.session_token()
+    );
+    for instance in [&server, &other] {
+        assert!(
+            request(instance, "/api/v1/views/landing", &shared_cookie_jar)
+                .starts_with("HTTP/1.1 200 OK\r\n")
+        );
+    }
+    let wrong_name = format!("Cookie: sup_session_{}={token}\r\n", other.port);
+    assert!(request(&server, "/", &wrong_name).starts_with("HTTP/1.1 401 Unauthorized\r\n"));
     let bearer = format!("Authorization: Bearer {}\r\n", other.session_token());
     assert!(request(&server, "/", &bearer).starts_with("HTTP/1.1 401 Unauthorized\r\n"));
     for path in ["/?token=wrong", "/api/v1/views/trunk?token=wrong"] {

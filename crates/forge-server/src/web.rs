@@ -247,6 +247,7 @@ pub struct WebServer {
     host: String,
     origin: String,
     session_token: String,
+    session_cookie_name: String,
     landing: String,
     trunk: String,
 }
@@ -258,12 +259,14 @@ impl WebServer {
         let host = address.to_string();
         let origin = format!("http://{host}");
         let session_token = token::generate()?;
+        let session_cookie_name = format!("sup_session_{}", address.port());
         Ok(Self {
             listener,
             port: address.port(),
             host,
             origin,
             session_token,
+            session_cookie_name,
             landing: views.landing.to_json().to_string(),
             trunk: views.trunk.to_json().to_string(),
         })
@@ -322,7 +325,8 @@ impl WebServer {
         if start_session {
             write!(
                 stream,
-                "Location: /\r\nSet-Cookie: sup_session={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+                "Location: /\r\nSet-Cookie: {}={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+                self.session_cookie_name,
                 self.session_token()
             )?;
         }
@@ -362,7 +366,8 @@ impl WebServer {
                 authorized |= value.strip_prefix("Bearer ") == Some(self.session_token());
             } else if name.eq_ignore_ascii_case("cookie") {
                 authorized |= value.split(';').any(|cookie| {
-                    cookie.trim().strip_prefix("sup_session=") == Some(self.session_token())
+                    cookie.trim().split_once('=')
+                        == Some((self.session_cookie_name.as_str(), self.session_token()))
                 });
             }
         }
