@@ -1,9 +1,14 @@
 //! External forge and service integrations.
 
+pub mod account;
 pub mod github;
 pub mod mergify;
 pub mod model;
 
+pub use account::{
+    AccountHandle, AuthBinding, CancellationToken, CredentialError, CredentialStore,
+    InMemoryCredentialStore, SystemCredentialStore,
+};
 pub use github::{GhCliTransport, GitHubConnector, stale_from_cache, with_offline_fallback};
 pub use mergify::{
     BatchOutcome, DEFAULT_MERGIFY_API_VERSION, LiveQueueStatus, MERGIFY_CHECK_NAME,

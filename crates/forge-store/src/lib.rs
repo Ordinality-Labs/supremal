@@ -15,7 +15,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 pub use error::StoreError;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use records::{
-    ActionRecord, DerivedRecord, NewAction, Observation, ObservationInput, RecordKind, ViewMeta,
+    AccountGrant, AccountKey, AccountRecord, AccountState, ActionRecord, AuthMode, DerivedRecord,
+    NewAccount, NewAction, NewGrant, Observation, ObservationInput, RecordKind, ViewMeta,
     sha256_hex,
 };
 
@@ -153,6 +154,23 @@ impl SqliteStore {
         }
 
         let tx = self.conn.transaction()?;
+        let account_state: Option<String> = tx
+            .query_row(
+                "SELECT state
+                   FROM accounts
+                  WHERE provider = ?1 AND instance = ?2 AND user_id = ?3",
+                params![obs.provider, obs.instance, obs.account],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if account_state.as_deref() == Some(AccountState::Disconnected.as_str()) {
+            return Err(StoreError::AccountDisconnected {
+                provider: obs.provider.clone(),
+                instance: obs.instance.clone(),
+                account: obs.account.clone(),
+            });
+        }
+
         let latest_digest: Option<String> = tx
             .query_row(
                 "SELECT payload_digest
@@ -244,16 +262,43 @@ impl SqliteStore {
         tx.execute("DELETE FROM view_meta", [])?;
 
         for obs in &observations {
+            let is_private = observation_is_private(&obs.payload);
+            if is_private
+                && Self::is_account_private_cache_hidden_in_tx(
+                    &tx,
+                    &obs.provider,
+                    &obs.instance,
+                    &obs.account,
+                )?
+            {
+                continue;
+            }
+            let private_flag: i64 = if is_private { 1 } else { 0 };
             for record in projector(obs) {
                 let sql = format!(
-                    "INSERT INTO {} (id, source_seq, payload)
-                     VALUES (?1, ?2, ?3)
+                    "INSERT INTO {} (id, source_seq, payload, provider, instance, account, is_private)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                      ON CONFLICT(id) DO UPDATE SET
                         source_seq = excluded.source_seq,
-                        payload = excluded.payload",
+                        payload = excluded.payload,
+                        provider = excluded.provider,
+                        instance = excluded.instance,
+                        account = excluded.account,
+                        is_private = excluded.is_private",
                     record.kind.table_name()
                 );
-                tx.execute(&sql, params![record.id, record.source_seq, record.payload])?;
+                tx.execute(
+                    &sql,
+                    params![
+                        record.id,
+                        record.source_seq,
+                        record.payload,
+                        obs.provider,
+                        obs.instance,
+                        obs.account,
+                        private_flag,
+                    ],
+                )?;
             }
         }
 
@@ -298,11 +343,25 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
-    /// List all derived view records of a given [`RecordKind`] ordered by ID.
+    /// List all visible derived view records of a given [`RecordKind`] ordered by ID.
+    ///
+    /// Private cached records belonging to disconnected accounts (or accounts
+    /// with `private_cache_hidden = 1`) are always excluded.
     pub fn list_view_records(&self, kind: RecordKind) -> Result<Vec<DerivedRecord>, StoreError> {
+        let table = kind.table_name();
         let sql = format!(
-            "SELECT id, source_seq, payload FROM {} ORDER BY id ASC",
-            kind.table_name()
+            "SELECT v.id, v.source_seq, v.payload
+               FROM {table} v
+               LEFT JOIN accounts a
+                 ON a.provider = v.provider
+                AND a.instance = v.instance
+                AND a.user_id = v.account
+              WHERE NOT (
+                    v.is_private = 1
+                AND a.user_id IS NOT NULL
+                AND (a.state = 'disconnected' OR a.private_cache_hidden = 1)
+              )
+              ORDER BY v.id ASC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], |row| {
@@ -315,6 +374,338 @@ impl SqliteStore {
         })?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    fn is_account_private_cache_hidden_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        provider: &str,
+        instance: &str,
+        account: &str,
+    ) -> Result<bool, StoreError> {
+        let hidden: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT state, private_cache_hidden
+                   FROM accounts
+                  WHERE provider = ?1 AND instance = ?2 AND user_id = ?3",
+                params![provider, instance, account],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(matches!(
+            hidden,
+            Some((ref state, flag))
+                if state == AccountState::Disconnected.as_str() || flag != 0
+        ))
+    }
+
+    /// Register or update an active account in the `accounts` lifecycle table.
+    ///
+    /// Never stores raw tokens; `credential_ref` must only be a credential-store
+    /// reference or isolated CLI config directory path.
+    pub fn upsert_account(&mut self, account: &NewAccount) -> Result<AccountRecord, StoreError> {
+        if account.key.provider.is_empty()
+            || account.key.instance.is_empty()
+            || account.key.user_id.is_empty()
+            || account.profile_id.is_empty()
+        {
+            return Err(StoreError::InvalidInput(
+                "account provider, instance, user_id, and profile_id must not be empty".to_owned(),
+            ));
+        }
+
+        self.conn.execute(
+            "INSERT INTO accounts
+                (provider, instance, user_id, profile_id, auth_mode, credential_ref, state, private_cache_hidden, disconnected_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', 0, NULL)
+             ON CONFLICT(provider, instance, user_id) DO UPDATE SET
+                profile_id = excluded.profile_id,
+                auth_mode = excluded.auth_mode,
+                credential_ref = excluded.credential_ref,
+                state = 'active',
+                private_cache_hidden = 0,
+                disconnected_at_ms = NULL",
+            params![
+                account.key.provider,
+                account.key.instance,
+                account.key.user_id,
+                account.profile_id,
+                account.auth_mode.as_str(),
+                account.credential_ref,
+            ],
+        )?;
+
+        self.get_account(&account.key)?
+            .ok_or_else(|| StoreError::AccountNotFound {
+                selector: account.key.canonical_id(),
+            })
+    }
+
+    /// Fetch an account record by its canonical `(provider, instance, user_id)` key.
+    pub fn get_account(&self, key: &AccountKey) -> Result<Option<AccountRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT provider, instance, user_id, profile_id, auth_mode,
+                        credential_ref, state, private_cache_hidden, disconnected_at_ms
+                   FROM accounts
+                  WHERE provider = ?1 AND instance = ?2 AND user_id = ?3",
+                params![key.provider, key.instance, key.user_id],
+                row_to_account_record,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Resolve an account selector, accepting either canonical
+    /// `provider:instance:user_id` or an unambiguous `user_id`.
+    pub fn resolve_account(&self, selector: &str) -> Result<AccountRecord, StoreError> {
+        let trimmed = selector.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "account selector must not be empty".to_owned(),
+            ));
+        }
+
+        if let Some(key) = AccountKey::parse_canonical(trimmed) {
+            return self
+                .get_account(&key)?
+                .ok_or_else(|| StoreError::AccountNotFound {
+                    selector: trimmed.to_owned(),
+                });
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT provider, instance, user_id, profile_id, auth_mode,
+                    credential_ref, state, private_cache_hidden, disconnected_at_ms
+               FROM accounts
+              WHERE user_id = ?1
+              ORDER BY provider ASC, instance ASC, user_id ASC",
+        )?;
+        let matches = stmt
+            .query_map([trimmed], row_to_account_record)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        match matches.len() {
+            0 => Err(StoreError::AccountNotFound {
+                selector: trimmed.to_owned(),
+            }),
+            1 => Ok(matches.into_iter().next().expect("checked len == 1")),
+            _ => Err(StoreError::AmbiguousAccount {
+                selector: trimmed.to_owned(),
+                matches: matches.into_iter().map(|a| a.key.canonical_id()).collect(),
+            }),
+        }
+    }
+
+    /// List all registered accounts ordered by provider, instance, and user ID.
+    pub fn list_accounts(&self) -> Result<Vec<AccountRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT provider, instance, user_id, profile_id, auth_mode,
+                    credential_ref, state, private_cache_hidden, disconnected_at_ms
+               FROM accounts
+              ORDER BY provider ASC, instance ASC, user_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_account_record)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Soft-disconnect an account: sets `state = 'disconnected'`,
+    /// `private_cache_hidden = 1`, and records `disconnected_at_ms` (preserving
+    /// the original disconnect timestamp if already disconnected).
+    pub fn mark_account_disconnected(
+        &mut self,
+        key: &AccountKey,
+        disconnected_at_ms: i64,
+    ) -> Result<AccountRecord, StoreError> {
+        let updated = self.conn.execute(
+            "UPDATE accounts
+                SET state = 'disconnected',
+                    private_cache_hidden = 1,
+                    disconnected_at_ms = COALESCE(disconnected_at_ms, ?4)
+              WHERE provider = ?1 AND instance = ?2 AND user_id = ?3",
+            params![key.provider, key.instance, key.user_id, disconnected_at_ms],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::AccountNotFound {
+                selector: key.canonical_id(),
+            });
+        }
+        self.get_account(key)?
+            .ok_or_else(|| StoreError::AccountNotFound {
+                selector: key.canonical_id(),
+            })
+    }
+
+    /// Clear an account's stored `credential_ref` after removing direct
+    /// credentials or detaching a reused CLI login.
+    pub fn clear_account_credential_ref(&mut self, key: &AccountKey) -> Result<(), StoreError> {
+        let updated = self.conn.execute(
+            "UPDATE accounts
+                SET credential_ref = NULL
+              WHERE provider = ?1 AND instance = ?2 AND user_id = ?3",
+            params![key.provider, key.instance, key.user_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::AccountNotFound {
+                selector: key.canonical_id(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Reconnect a previously disconnected account, updating its auth mode and
+    /// credential reference and clearing the hidden private cache flag.
+    pub fn reconnect_account(
+        &mut self,
+        key: &AccountKey,
+        auth_mode: AuthMode,
+        credential_ref: Option<String>,
+    ) -> Result<AccountRecord, StoreError> {
+        let updated = self.conn.execute(
+            "UPDATE accounts
+                SET auth_mode = ?4,
+                    credential_ref = ?5,
+                    state = 'active',
+                    private_cache_hidden = 0,
+                    disconnected_at_ms = NULL
+              WHERE provider = ?1 AND instance = ?2 AND user_id = ?3",
+            params![
+                key.provider,
+                key.instance,
+                key.user_id,
+                auth_mode.as_str(),
+                credential_ref,
+            ],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::AccountNotFound {
+                selector: key.canonical_id(),
+            });
+        }
+        self.get_account(key)?
+            .ok_or_else(|| StoreError::AccountNotFound {
+                selector: key.canonical_id(),
+            })
+    }
+
+    /// Count private derived view records currently stored for `key` across all
+    /// `view_*` tables.
+    pub fn count_account_private_view_records(
+        &self,
+        key: &AccountKey,
+    ) -> Result<usize, StoreError> {
+        let mut total = 0_usize;
+        for kind in RecordKind::ALL {
+            let sql = format!(
+                "SELECT COUNT(*) FROM {}
+                  WHERE provider = ?1 AND instance = ?2 AND account = ?3 AND is_private = 1",
+                kind.table_name()
+            );
+            let count: i64 = self.conn.query_row(
+                &sql,
+                params![key.provider, key.instance, key.user_id],
+                |row| row.get(0),
+            )?;
+            total = total.saturating_add(usize::try_from(count).unwrap_or(0));
+        }
+        Ok(total)
+    }
+
+    /// Purge private derived view rows for a disconnected account across all
+    /// `view_*` tables without touching `observations`, `actions`, or other
+    /// accounts. Returns the number of hidden/removed private view rows.
+    pub fn purge_disconnected_private_views(
+        &mut self,
+        key: &AccountKey,
+    ) -> Result<usize, StoreError> {
+        let tx = self.conn.transaction()?;
+        let mut removed = 0_usize;
+        for kind in RecordKind::ALL {
+            let sql = format!(
+                "DELETE FROM {}
+                  WHERE provider = ?1 AND instance = ?2 AND account = ?3 AND is_private = 1",
+                kind.table_name()
+            );
+            let count = tx.execute(&sql, params![key.provider, key.instance, key.user_id])?;
+            removed = removed.saturating_add(count);
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Record an active grant bound to an account.
+    pub fn record_grant(&mut self, grant: &NewGrant) -> Result<(), StoreError> {
+        if grant.id.is_empty()
+            || grant.account.provider.is_empty()
+            || grant.account.instance.is_empty()
+            || grant.account.user_id.is_empty()
+        {
+            return Err(StoreError::InvalidInput(
+                "grant id and account identity fields must not be empty".to_owned(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO grants
+                (id, provider, instance, user_id, actor, action_class, repository, created_at_ms, revoked_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+            params![
+                grant.id,
+                grant.account.provider,
+                grant.account.instance,
+                grant.account.user_id,
+                grant.actor,
+                grant.action_class,
+                grant.repository,
+                grant.created_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List all currently active (non-revoked) grants for an account.
+    pub fn list_active_grants(&self, key: &AccountKey) -> Result<Vec<AccountGrant>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, provider, instance, user_id, actor, action_class,
+                    repository, created_at_ms, revoked_at_ms
+               FROM grants
+              WHERE provider = ?1 AND instance = ?2 AND user_id = ?3
+                AND revoked_at_ms IS NULL
+              ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![key.provider, key.instance, key.user_id], |row| {
+            Ok(AccountGrant {
+                id: row.get(0)?,
+                account: AccountKey {
+                    provider: row.get(1)?,
+                    instance: row.get(2)?,
+                    user_id: row.get(3)?,
+                },
+                actor: row.get(4)?,
+                action_class: row.get(5)?,
+                repository: row.get(6)?,
+                created_at_ms: row.get(7)?,
+                revoked_at_ms: row.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Revoke all active grants belonging to `key`. Returns the number of
+    /// grants revoked.
+    pub fn revoke_account_grants(
+        &mut self,
+        key: &AccountKey,
+        revoked_at_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let count = self.conn.execute(
+            "UPDATE grants
+                SET revoked_at_ms = ?4
+              WHERE provider = ?1 AND instance = ?2 AND user_id = ?3
+                AND revoked_at_ms IS NULL",
+            params![key.provider, key.instance, key.user_id, revoked_at_ms],
+        )?;
+        Ok(count)
     }
 
     /// Record an action in the separate `actions` ledger.
@@ -388,6 +779,46 @@ impl SqliteStore {
             .execute_batch(&format!("PRAGMA max_page_count = {pages};"))?;
         Ok(())
     }
+}
+
+fn observation_is_private(payload: &str) -> bool {
+    !(payload.contains(r#""visibility":"public""#)
+        || payload.contains(r#""visibility": "public""#)
+        || payload.contains(r#""private":false"#)
+        || payload.contains(r#""private": false"#))
+}
+
+fn row_to_account_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountRecord> {
+    let auth_mode_raw: String = row.get(4)?;
+    let state_raw: String = row.get(6)?;
+    let hidden_flag: i64 = row.get(7)?;
+    let auth_mode = AuthMode::parse(&auth_mode_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Text,
+            format!("unknown auth_mode: {auth_mode_raw}").into(),
+        )
+    })?;
+    let state = AccountState::parse(&state_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            6,
+            rusqlite::types::Type::Text,
+            format!("unknown account state: {state_raw}").into(),
+        )
+    })?;
+    Ok(AccountRecord {
+        key: AccountKey {
+            provider: row.get(0)?,
+            instance: row.get(1)?,
+            user_id: row.get(2)?,
+        },
+        profile_id: row.get(3)?,
+        auth_mode,
+        credential_ref: row.get(5)?,
+        state,
+        private_cache_hidden: hidden_flag != 0,
+        disconnected_at_ms: row.get(8)?,
+    })
 }
 
 #[cfg(test)]
@@ -617,6 +1048,306 @@ mod tests {
         assert_eq!(reopened.observation_count().unwrap(), 1_000);
         assert!(reopened.integrity_check().unwrap());
         drop(reopened);
+        cleanup(&db);
+    }
+
+    fn obs_for(account: &str, native_id: &str, payload: &str, at_ms: i64) -> ObservationInput {
+        ObservationInput {
+            provider: "github".to_owned(),
+            instance: "github.com".to_owned(),
+            account: account.to_owned(),
+            native_id: native_id.to_owned(),
+            observed_at_ms: at_ms,
+            occurred_at_ms: at_ms,
+            payload_digest: sha256_hex(payload.as_bytes()),
+            payload: payload.to_owned(),
+        }
+    }
+
+    #[test]
+    fn migration_v1_to_v2_creates_backup_and_backfills_view_ownership() {
+        let db = temp_db("mig-v2");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
+                CREATE TABLE observations (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    native_id TEXT NOT NULL,
+                    observed_at_ms INTEGER NOT NULL,
+                    occurred_at_ms INTEGER NOT NULL,
+                    payload_digest TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE view_meta (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    view_version INTEGER NOT NULL,
+                    last_observation_seq INTEGER NOT NULL
+                );
+                CREATE TABLE actions (
+                    id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    action_class TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    grant_id TEXT,
+                    payload TEXT NOT NULL,
+                    outcome TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                INSERT INTO observations (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+                VALUES ('github', 'github.com', 'work-1', 'pr/99', 10, 10, 'abc', '{"title":"secret-work"}');
+                INSERT INTO schema_migrations (version) VALUES (1);
+                PRAGMA user_version = 1;
+                "#,
+            )
+            .unwrap();
+            for kind in RecordKind::ALL {
+                let table = kind.table_name();
+                conn.execute_batch(&format!(
+                    "CREATE TABLE {table} (id TEXT PRIMARY KEY, source_seq INTEGER NOT NULL, payload TEXT NOT NULL);"
+                ))
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO view_proposals (id, source_seq, payload) VALUES ('pr/99', 1, '{\"title\":\"secret-work\"}')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let mut store = SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, 1).exists());
+
+        // Register work-1 and disconnect it; the backfilled v1 view row must immediately be hidden.
+        let key = AccountKey::new("github", "github.com", "work-1");
+        store
+            .upsert_account(&NewAccount {
+                key: key.clone(),
+                profile_id: "work".to_owned(),
+                auth_mode: AuthMode::Direct,
+                credential_ref: Some("cred-ref-work-1".to_owned()),
+            })
+            .unwrap();
+        assert_eq!(
+            store.list_view_records(RecordKind::Proposal).unwrap().len(),
+            1
+        );
+
+        store.mark_account_disconnected(&key, 500).unwrap();
+        assert!(
+            store
+                .list_view_records(RecordKind::Proposal)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.observation_count().unwrap(), 1);
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn disconnect_rejects_writes_hides_private_views_and_preserves_other_accounts_and_logs() {
+        let db = temp_db("disconnect-iso");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        let work = AccountKey::new("github", "github.com", "work-acct");
+        let personal = AccountKey::new("github", "github.com", "personal-acct");
+        store
+            .upsert_account(&NewAccount {
+                key: work.clone(),
+                profile_id: "work".to_owned(),
+                auth_mode: AuthMode::Direct,
+                credential_ref: Some("keychain:supremal:work".to_owned()),
+            })
+            .unwrap();
+        store
+            .upsert_account(&NewAccount {
+                key: personal.clone(),
+                profile_id: "personal".to_owned(),
+                auth_mode: AuthMode::ReusedCli,
+                credential_ref: Some("/tmp/gh-personal".to_owned()),
+            })
+            .unwrap();
+
+        store
+            .append_observation(&obs_for("work-acct", "pr/w1", r#"{"title":"work-pr"}"#, 10))
+            .unwrap();
+        store
+            .append_observation(&obs_for(
+                "personal-acct",
+                "pr/p1",
+                r#"{"title":"personal-pr"}"#,
+                20,
+            ))
+            .unwrap();
+        store
+            .record_action(&NewAction {
+                id: "act-work-1".to_owned(),
+                idempotency_key: "idem-work-1".to_owned(),
+                action_class: "A1".to_owned(),
+                state: "confirmed".to_owned(),
+                actor: "alice".to_owned(),
+                account: "work-acct".to_owned(),
+                grant_id: Some("g-1".to_owned()),
+                payload: "{}".to_owned(),
+                outcome: Some("ok".to_owned()),
+                created_at_ms: 25,
+                updated_at_ms: 26,
+            })
+            .unwrap();
+
+        let projector = |o: &Observation| {
+            vec![DerivedRecord {
+                kind: RecordKind::Proposal,
+                id: o.native_id.clone(),
+                source_seq: o.seq,
+                payload: o.payload.clone(),
+            }]
+        };
+        store.rebuild_views(1, projector).unwrap();
+        assert_eq!(
+            store.list_view_records(RecordKind::Proposal).unwrap().len(),
+            2
+        );
+
+        // Soft-disconnect work account.
+        let rec = store.mark_account_disconnected(&work, 100).unwrap();
+        assert_eq!(rec.state, AccountState::Disconnected);
+        assert!(rec.private_cache_hidden);
+        assert_eq!(rec.disconnected_at_ms, Some(100));
+
+        // Even before rebuild_views, list_view_records hides work-acct and keeps personal-acct.
+        let before_rebuild = store.list_view_records(RecordKind::Proposal).unwrap();
+        assert_eq!(before_rebuild.len(), 1);
+        assert_eq!(before_rebuild[0].id, "pr/p1");
+
+        // Late observation for disconnected account is rejected with typed error and writes no rows.
+        let err = store
+            .append_observation(&obs_for("work-acct", "pr/w2", r#"{"title":"late"}"#, 110))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::AccountDisconnected { .. }));
+        assert_eq!(store.observation_count().unwrap(), 2);
+
+        // Personal account continues accepting writes normally.
+        store
+            .append_observation(&obs_for(
+                "personal-acct",
+                "pr/p2",
+                r#"{"title":"personal-pr-2"}"#,
+                120,
+            ))
+            .unwrap();
+
+        // Rebuilding views excludes work-acct private records while keeping observations and actions intact.
+        store.rebuild_views(2, projector).unwrap();
+        let after_rebuild = store.list_view_records(RecordKind::Proposal).unwrap();
+        assert_eq!(after_rebuild.len(), 2);
+        assert!(after_rebuild.iter().all(|r| r.id.starts_with("pr/p")));
+        assert_eq!(store.observation_count().unwrap(), 3);
+        assert_eq!(store.list_actions().unwrap().len(), 1);
+
+        // Simulate crash/reopen: hidden state remains deterministic.
+        drop(store);
+        let mut reopened = SqliteStore::open(&db).unwrap();
+        assert!(reopened.integrity_check().unwrap());
+        assert_eq!(
+            reopened
+                .list_view_records(RecordKind::Proposal)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Reconnecting work account restores visibility on the next rebuild without re-fetching.
+        let restored = reopened
+            .reconnect_account(
+                &work,
+                AuthMode::Direct,
+                Some("keychain:supremal:work-v2".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(restored.state, AccountState::Active);
+        assert!(!restored.private_cache_hidden);
+        assert_eq!(restored.disconnected_at_ms, None);
+
+        reopened.rebuild_views(3, projector).unwrap();
+        let after_reconnect = reopened.list_view_records(RecordKind::Proposal).unwrap();
+        assert_eq!(after_reconnect.len(), 3);
+        assert!(after_reconnect.iter().any(|r| r.id == "pr/w1"));
+
+        drop(reopened);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn resolve_account_rejects_ambiguous_user_id_and_grants_revoke_per_account() {
+        let db = temp_db("resolve-grants");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        let gh = AccountKey::new("github", "github.com", "shared-id");
+        let gl = AccountKey::new("gitlab", "gitlab.com", "shared-id");
+        store
+            .upsert_account(&NewAccount {
+                key: gh.clone(),
+                profile_id: "work".to_owned(),
+                auth_mode: AuthMode::Direct,
+                credential_ref: Some("cred-gh".to_owned()),
+            })
+            .unwrap();
+        store
+            .upsert_account(&NewAccount {
+                key: gl.clone(),
+                profile_id: "work".to_owned(),
+                auth_mode: AuthMode::Direct,
+                credential_ref: Some("cred-gl".to_owned()),
+            })
+            .unwrap();
+
+        let err = store.resolve_account("shared-id").unwrap_err();
+        assert!(matches!(err, StoreError::AmbiguousAccount { .. }));
+        assert_eq!(
+            store
+                .resolve_account("github:github.com:shared-id")
+                .unwrap()
+                .key,
+            gh
+        );
+
+        store
+            .record_grant(&NewGrant {
+                id: "grant-gh-1".to_owned(),
+                account: gh.clone(),
+                actor: "alice".to_owned(),
+                action_class: "A1".to_owned(),
+                repository: "org/repo".to_owned(),
+                created_at_ms: 10,
+            })
+            .unwrap();
+        store
+            .record_grant(&NewGrant {
+                id: "grant-gl-1".to_owned(),
+                account: gl.clone(),
+                actor: "alice".to_owned(),
+                action_class: "A1".to_owned(),
+                repository: "org/repo".to_owned(),
+                created_at_ms: 10,
+            })
+            .unwrap();
+
+        assert_eq!(store.revoke_account_grants(&gh, 50).unwrap(), 1);
+        assert!(store.list_active_grants(&gh).unwrap().is_empty());
+        assert_eq!(store.list_active_grants(&gl).unwrap().len(), 1);
+
+        drop(store);
         cleanup(&db);
     }
 }

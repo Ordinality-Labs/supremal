@@ -1,8 +1,13 @@
 //! Local forge server, read-only stdio MCP server, and background service state.
 
+pub mod accounts;
 pub mod mcp;
 pub mod service;
 
+pub use accounts::{
+    AccountJobRegistry, DEFAULT_SHUTDOWN_TIMEOUT, DisconnectError, DisconnectSummary,
+    JobShutdownReport, disconnect_account, disconnect_account_with_projector,
+};
 pub use mcp::{
     BoundedText, MAX_TEXT_BYTES, MCP_PROTOCOL_VERSION, READ_ONLY_TOOLS, SCHEMA, bound_text,
     dispatch_tool, handle_jsonrpc_line, serve_stdio, untrusted_json,

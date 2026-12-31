@@ -16,6 +16,19 @@ pub enum StoreError {
     Migration { version: u32, message: String },
     /// Invalid input supplied by the caller.
     InvalidInput(String),
+    /// A write was rejected because the target account is disconnected.
+    AccountDisconnected {
+        provider: String,
+        instance: String,
+        account: String,
+    },
+    /// No account matched the supplied identifier.
+    AccountNotFound { selector: String },
+    /// Multiple accounts matched an unqualified account identifier.
+    AmbiguousAccount {
+        selector: String,
+        matches: Vec<String>,
+    },
     /// Filesystem error (lock file, backup, or directory access).
     Io(std::io::Error),
     /// Underlying SQLite error.
@@ -41,6 +54,22 @@ impl fmt::Display for StoreError {
                 write!(f, "failed to apply migration v{version}: {message}")
             }
             Self::InvalidInput(message) => write!(f, "invalid store input: {message}"),
+            Self::AccountDisconnected {
+                provider,
+                instance,
+                account,
+            } => write!(
+                f,
+                "account {provider}:{instance}:{account} is disconnected; refusing new writes"
+            ),
+            Self::AccountNotFound { selector } => {
+                write!(f, "account not found: {selector}")
+            }
+            Self::AmbiguousAccount { selector, matches } => write!(
+                f,
+                "account selector '{selector}' is ambiguous; matches: {}",
+                matches.join(", ")
+            ),
             Self::Io(err) => write!(f, "store I/O error: {err}"),
             Self::Sqlite(err) => write!(f, "SQLite error: {err}"),
         }

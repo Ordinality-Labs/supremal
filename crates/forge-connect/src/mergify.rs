@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use crate::account::{AccountHandle, CancellationToken};
 use crate::model::{CheckEntry, FetchOutcome, TransportError};
 
 /// Pinned `Mergify-Version` header value sent on every live API request.
@@ -94,6 +95,8 @@ pub trait MergifyHttpTransport {
 pub struct MergifyConnector<T: MergifyHttpTransport> {
     transport: Option<T>,
     api_version: String,
+    account: Option<AccountHandle>,
+    cancel: CancellationToken,
 }
 
 impl<T: MergifyHttpTransport> MergifyConnector<T> {
@@ -102,6 +105,19 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
         Self {
             transport: Some(transport),
             api_version: DEFAULT_MERGIFY_API_VERSION.to_owned(),
+            account: None,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    /// Construct a connector explicitly bound to an [`AccountHandle`] and
+    /// cooperative [`CancellationToken`].
+    pub fn with_account(transport: T, account: AccountHandle, cancel: CancellationToken) -> Self {
+        Self {
+            transport: Some(transport),
+            api_version: DEFAULT_MERGIFY_API_VERSION.to_owned(),
+            account: Some(account),
+            cancel,
         }
     }
 
@@ -110,11 +126,31 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
         Self {
             transport: None,
             api_version: DEFAULT_MERGIFY_API_VERSION.to_owned(),
+            account: None,
+            cancel: CancellationToken::new(),
         }
     }
 
     pub fn api_version(&self) -> &str {
         &self.api_version
+    }
+
+    pub fn account(&self) -> Option<&AccountHandle> {
+        self.account.as_ref()
+    }
+
+    pub fn cancellation_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    /// Teardown hook called on account disconnect: cancels in-flight work,
+    /// detaches the bound account handle, and drops the HTTP transport.
+    pub fn disconnect(&mut self) {
+        self.cancel.cancel();
+        if let Some(ref account) = self.account {
+            account.detach();
+        }
+        self.transport = None;
     }
 
     /// Fetch live queue state from `GET /v1/repos/{owner}/{repo}/merge-queue/status`.
@@ -124,6 +160,24 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
         repo: &str,
         now_ms: i64,
     ) -> FetchOutcome<LiveQueueStatus> {
+        if self.cancel.is_cancelled() {
+            return FetchOutcome::Denied {
+                message: "cancelled: account job cancelled".to_owned(),
+                fetched_at_ms: now_ms,
+            };
+        }
+        if let Some(ref account) = self.account
+            && account.is_detached()
+        {
+            return FetchOutcome::Denied {
+                message: format!(
+                    "disconnected: account {} is detached",
+                    account.canonical_id()
+                ),
+                fetched_at_ms: now_ms,
+            };
+        }
+
         let Some(ref mut transport) = self.transport else {
             return FetchOutcome::Denied {
                 message: "live state is missing: no Mergify API key configured (merge_queue: read)"
@@ -144,6 +198,18 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
             Err(TransportError::Failed(msg)) => {
                 return FetchOutcome::Denied {
                     message: msg,
+                    fetched_at_ms: now_ms,
+                };
+            }
+            Err(TransportError::Cancelled(msg)) => {
+                return FetchOutcome::Denied {
+                    message: format!("cancelled: {msg}"),
+                    fetched_at_ms: now_ms,
+                };
+            }
+            Err(TransportError::Disconnected(msg)) => {
+                return FetchOutcome::Denied {
+                    message: format!("disconnected: {msg}"),
                     fetched_at_ms: now_ms,
                 };
             }

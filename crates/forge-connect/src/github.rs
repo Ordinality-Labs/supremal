@@ -3,24 +3,72 @@
 //! Supremal never reads, stores, or logs GitHub tokens.
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
+use crate::account::{AccountHandle, CancellationToken};
 use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
     RevisionRecord, TransportError, TrunkTip,
 };
 
-/// Executes GraphQL queries through the installed `gh` CLI.
+/// Executes GraphQL queries through the installed `gh` CLI bound to a single
+/// account's isolated `GH_CONFIG_DIR` and cooperative [`CancellationToken`].
 ///
-/// The user's `gh` login owns authentication; Supremal never inspects tokens.
-pub struct GhCliTransport;
+/// The user's `gh` login owns authentication; Supremal never inspects tokens
+/// and disconnecting detaches only Supremal's reference without touching the
+/// user's global `gh` configuration or other accounts.
+pub struct GhCliTransport {
+    account: AccountHandle,
+    cancel: CancellationToken,
+    gh_bin: PathBuf,
+}
+
+impl GhCliTransport {
+    /// Construct a `gh` CLI transport bound to an explicit account handle and
+    /// cancellation token.
+    pub fn for_account(account: AccountHandle, cancel: CancellationToken) -> Self {
+        Self::with_binary(account, cancel, "gh")
+    }
+
+    /// Construct a `gh` CLI transport using a custom executable path (useful
+    /// in tests to verify `GH_CONFIG_DIR` isolation).
+    pub fn with_binary(
+        account: AccountHandle,
+        cancel: CancellationToken,
+        gh_bin: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            account,
+            cancel,
+            gh_bin: gh_bin.into(),
+        }
+    }
+
+    pub fn account(&self) -> &AccountHandle {
+        &self.account
+    }
+
+    pub fn cancellation_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+}
 
 impl GraphQlTransport for GhCliTransport {
     fn execute(&mut self, query: &str) -> Result<String, TransportError> {
+        if self.cancel.is_cancelled() {
+            return Err(TransportError::Cancelled(format!(
+                "account {} sync cancelled",
+                self.account.canonical_id()
+            )));
+        }
+        let config_dir = self.account.resolve_gh_config_dir()?;
+
         let body = serde_json::json!({ "query": query }).to_string();
-        let mut child = Command::new("gh")
+        let mut child = Command::new(&self.gh_bin)
+            .env("GH_CONFIG_DIR", config_dir)
             .args(["api", "graphql", "--input", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -37,6 +85,13 @@ impl GraphQlTransport for GhCliTransport {
         let output = child
             .wait_with_output()
             .map_err(|err| TransportError::Failed(format!("could not wait for gh: {err}")))?;
+
+        if self.cancel.is_cancelled() {
+            return Err(TransportError::Cancelled(format!(
+                "account {} sync cancelled",
+                self.account.canonical_id()
+            )));
+        }
 
         if output.stdout.is_empty() && !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -62,15 +117,76 @@ fn is_offline_message(message: &str) -> bool {
 }
 
 /// Read-only GitHub GraphQL connector with pagination, outcome classification,
-/// raw status preservation, and rate-budget enforcement.
+/// raw status preservation, rate-budget enforcement, and per-account
+/// cancellation/detachment checks.
 pub struct GitHubConnector<T: GraphQlTransport> {
     transport: T,
     pub budget: RateBudget,
+    account: Option<AccountHandle>,
+    cancel: CancellationToken,
 }
 
 impl<T: GraphQlTransport> GitHubConnector<T> {
     pub fn new(transport: T, budget: RateBudget) -> Self {
-        Self { transport, budget }
+        Self {
+            transport,
+            budget,
+            account: None,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    /// Construct a connector explicitly bound to an [`AccountHandle`] and
+    /// cooperative [`CancellationToken`].
+    pub fn with_account(
+        transport: T,
+        budget: RateBudget,
+        account: AccountHandle,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            transport,
+            budget,
+            account: Some(account),
+            cancel,
+        }
+    }
+
+    pub fn account(&self) -> Option<&AccountHandle> {
+        self.account.as_ref()
+    }
+
+    pub fn cancellation_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    /// Cancel in-flight polling and detach the bound account handle.
+    pub fn disconnect(&mut self) {
+        self.cancel.cancel();
+        if let Some(ref account) = self.account {
+            account.detach();
+        }
+    }
+
+    fn check_active<U>(&self, now_ms: i64) -> Option<FetchOutcome<U>> {
+        if self.cancel.is_cancelled() {
+            return Some(FetchOutcome::Denied {
+                message: "cancelled: account job cancelled".to_owned(),
+                fetched_at_ms: now_ms,
+            });
+        }
+        if let Some(ref account) = self.account
+            && account.is_detached()
+        {
+            return Some(FetchOutcome::Denied {
+                message: format!(
+                    "disconnected: account {} is detached",
+                    account.canonical_id()
+                ),
+                fetched_at_ms: now_ms,
+            });
+        }
+        None
     }
 
     pub fn into_inner(self) -> T {
@@ -93,6 +209,9 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         let mut partial_reason: Option<String> = None;
 
         loop {
+            if let Some(stopped) = self.check_active(now_ms) {
+                return stopped;
+            }
             if !self.budget.can_spend(1, now_ms) {
                 return if let Some(oid) = oid {
                     FetchOutcome::Partial {
@@ -258,6 +377,9 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         let mut partial_reasons = Vec::new();
 
         loop {
+            if let Some(stopped) = self.check_active(now_ms) {
+                return stopped;
+            }
             if !self.budget.can_spend(1, now_ms) {
                 return if proposals.is_empty() {
                     FetchOutcome::RateLimited {
@@ -408,6 +530,23 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         let mut collected = Vec::new();
         let mut cursor = Some(cursor);
         while let Some(cur) = cursor.take() {
+            if self.cancel.is_cancelled() {
+                return (
+                    collected,
+                    Some("cancelled: account job cancelled".to_owned()),
+                );
+            }
+            if let Some(ref account) = self.account
+                && account.is_detached()
+            {
+                return (
+                    collected,
+                    Some(format!(
+                        "disconnected: account {} is detached",
+                        account.canonical_id()
+                    )),
+                );
+            }
             if !self.budget.can_spend(1, now_ms) {
                 return (
                     collected,
@@ -641,6 +780,14 @@ fn outcome_from_transport<T>(err: TransportError, now_ms: i64) -> FetchOutcome<T
         },
         TransportError::Failed(msg) => FetchOutcome::Denied {
             message: msg,
+            fetched_at_ms: now_ms,
+        },
+        TransportError::Cancelled(msg) => FetchOutcome::Denied {
+            message: format!("cancelled: {msg}"),
+            fetched_at_ms: now_ms,
+        },
+        TransportError::Disconnected(msg) => FetchOutcome::Denied {
+            message: format!("disconnected: {msg}"),
             fetched_at_ms: now_ms,
         },
     }

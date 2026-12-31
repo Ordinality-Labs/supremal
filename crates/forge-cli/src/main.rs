@@ -1,5 +1,10 @@
 use std::env;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+use forge_connect::SystemCredentialStore;
+use forge_server::{AccountJobRegistry, DEFAULT_SHUTDOWN_TIMEOUT, disconnect_account};
+use forge_store::SqliteStore;
 
 const SCHEMA: &str = "ordinality.forge.v1";
 const EXIT_OK: u8 = 0;
@@ -60,12 +65,25 @@ fn main() -> ExitCode {
     let mut json = false;
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
+    let mut store_path: Option<PathBuf> = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--json" => json = true,
+            "--store" => {
+                if command != "account" {
+                    eprintln!("--store is only supported by account");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --store");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                store_path = Some(PathBuf::from(val));
+                i += 1;
+            }
             "--fail-on" => {
                 if command != "trunk" {
                     eprintln!("--fail-on is only supported by trunk");
@@ -122,6 +140,7 @@ fn main() -> ExitCode {
             eprintln!("Usage: {NAME} report landing [--json]");
             ExitCode::from(EXIT_USAGE)
         }
+        "account" => cmd_account(NAME, json, store_path.as_deref(), &positional),
         _ => {
             eprintln!("Unknown command: {}", redact_secrets(command));
             ExitCode::from(EXIT_USAGE)
@@ -279,6 +298,128 @@ fn cmd_report_landing(json: bool) -> ExitCode {
         );
     }
     ExitCode::from(EXIT_OK)
+}
+
+fn cmd_account(
+    bin_name: &str,
+    json: bool,
+    store_override: Option<&Path>,
+    positional: &[&str],
+) -> ExitCode {
+    let [subcommand, account_selector] = positional else {
+        if json {
+            emit_json(
+                "account disconnect",
+                false,
+                r#"{"error":"usage: sup account disconnect <account> [--store <path>] [--json]"}"#,
+            );
+        } else {
+            eprintln!("Usage: {bin_name} account disconnect <account> [--store <path>] [--json]");
+        }
+        return ExitCode::from(EXIT_USAGE);
+    };
+    if *subcommand != "disconnect" {
+        if json {
+            emit_json(
+                "account disconnect",
+                false,
+                r#"{"error":"unsupported account subcommand; expected disconnect"}"#,
+            );
+        } else {
+            eprintln!("Usage: {bin_name} account disconnect <account> [--store <path>] [--json]");
+        }
+        return ExitCode::from(EXIT_USAGE);
+    }
+
+    let db_path = store_override
+        .map(Path::to_path_buf)
+        .or_else(|| env::var_os("SUPREMAL_STORE").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(".supremal/forge.db"));
+
+    let mut store = match SqliteStore::open(&db_path) {
+        Ok(store) => store,
+        Err(err) => {
+            let safe_err = redact_secrets(&err.to_string());
+            if json {
+                emit_json(
+                    "account disconnect",
+                    false,
+                    &format!(r#"{{"error":"{}"}}"#, json_escape(&safe_err)),
+                );
+            } else {
+                eprintln!("Error opening store: {safe_err}");
+            }
+            return ExitCode::from(EXIT_UNREADABLE);
+        }
+    };
+
+    let now_ms = store
+        .list_observations()
+        .ok()
+        .and_then(|obs| obs.last().map(|o| o.observed_at_ms.saturating_add(1)))
+        .unwrap_or(1);
+
+    let mut jobs = AccountJobRegistry::new();
+    let credentials = SystemCredentialStore::default();
+    match disconnect_account(
+        &mut store,
+        &mut jobs,
+        &credentials,
+        account_selector,
+        now_ms,
+        DEFAULT_SHUTDOWN_TIMEOUT,
+    ) {
+        Ok(summary) => {
+            let canonical = json_escape(&redact_secrets(&summary.account.canonical_id()));
+            let provider = json_escape(&redact_secrets(&summary.account.provider));
+            let instance = json_escape(&redact_secrets(&summary.account.instance));
+            let user_id = json_escape(&redact_secrets(&summary.account.user_id));
+            let state = summary.state.as_str();
+            if json {
+                emit_json(
+                    "account disconnect",
+                    true,
+                    &format!(
+                        r#"{{"account":"{canonical}","provider":"{provider}","instance":"{instance}","user_id":"{user_id}","state":"{state}","disconnected_at_ms":{},"stopped_jobs":{},"timed_out_jobs":{},"revoked_grants":{},"removed_credentials":{},"cli_login_detached":{},"hidden_private_cache_records":{}}}"#,
+                        summary.disconnected_at_ms,
+                        summary.stopped_jobs,
+                        summary.timed_out_jobs,
+                        summary.revoked_grants,
+                        summary.removed_credentials,
+                        summary.cli_login_detached,
+                        summary.hidden_private_cache_records,
+                    ),
+                );
+            } else {
+                println!(
+                    "Disconnected account {} (state: {state})",
+                    redact_secrets(&summary.account.canonical_id())
+                );
+                println!("  stopped_jobs: {}", summary.stopped_jobs);
+                println!("  revoked_grants: {}", summary.revoked_grants);
+                println!("  removed_credentials: {}", summary.removed_credentials);
+                println!("  cli_login_detached: {}", summary.cli_login_detached);
+                println!(
+                    "  hidden_private_cache_records: {}",
+                    summary.hidden_private_cache_records
+                );
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(err) => {
+            let safe_err = redact_secrets(&err.to_string());
+            if json {
+                emit_json(
+                    "account disconnect",
+                    false,
+                    &format!(r#"{{"error":"{}"}}"#, json_escape(&safe_err)),
+                );
+            } else {
+                eprintln!("Error: {safe_err}");
+            }
+            ExitCode::from(EXIT_FAILED)
+        }
+    }
 }
 
 fn json_escape(input: &str) -> String {

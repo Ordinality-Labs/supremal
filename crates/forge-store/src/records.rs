@@ -163,6 +163,146 @@ pub struct ActionRecord {
     pub updated_at_ms: i64,
 }
 
+/// Canonical account identity keyed by `(provider, instance, user_id)` (Design §11).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AccountKey {
+    pub provider: String,
+    pub instance: String,
+    pub user_id: String,
+}
+
+impl AccountKey {
+    pub fn new(
+        provider: impl Into<String>,
+        instance: impl Into<String>,
+        user_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            instance: instance.into(),
+            user_id: user_id.into(),
+        }
+    }
+
+    /// Format as canonical `provider:instance:user_id`.
+    pub fn canonical_id(&self) -> String {
+        format!("{}:{}:{}", self.provider, self.instance, self.user_id)
+    }
+
+    /// Parse canonical `provider:instance:user_id`.
+    pub fn parse_canonical(value: &str) -> Option<Self> {
+        let mut parts = value.splitn(3, ':');
+        let provider = parts.next()?.trim();
+        let instance = parts.next()?.trim();
+        let user_id = parts.next()?.trim();
+        if provider.is_empty() || instance.is_empty() || user_id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            provider: provider.to_owned(),
+            instance: instance.to_owned(),
+            user_id: user_id.to_owned(),
+        })
+    }
+}
+
+/// Lifecycle state of a linked account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AccountState {
+    Active,
+    Disconnected,
+}
+
+impl AccountState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Disconnected => "disconnected",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "active" => Some(Self::Active),
+            "disconnected" => Some(Self::Disconnected),
+            _ => None,
+        }
+    }
+}
+
+/// Authentication mode for a linked account (Design §11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuthMode {
+    /// Reuses an external provider CLI login (e.g. `gh` with isolated `GH_CONFIG_DIR`).
+    ReusedCli,
+    /// Direct sign-in backed by an OS credential store reference.
+    Direct,
+}
+
+impl AuthMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReusedCli => "reused_cli",
+            Self::Direct => "direct",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "reused_cli" => Some(Self::ReusedCli),
+            "direct" => Some(Self::Direct),
+            _ => None,
+        }
+    }
+}
+
+/// Input to register or update an account in the `accounts` table.
+///
+/// `credential_ref` is an OS credential store reference or isolated CLI config
+/// path—never a raw token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAccount {
+    pub key: AccountKey,
+    pub profile_id: String,
+    pub auth_mode: AuthMode,
+    pub credential_ref: Option<String>,
+}
+
+/// Persisted account lifecycle record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRecord {
+    pub key: AccountKey,
+    pub profile_id: String,
+    pub auth_mode: AuthMode,
+    pub credential_ref: Option<String>,
+    pub state: AccountState,
+    pub private_cache_hidden: bool,
+    pub disconnected_at_ms: Option<i64>,
+}
+
+/// Input to record an active grant for an account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewGrant {
+    pub id: String,
+    pub account: AccountKey,
+    pub actor: String,
+    pub action_class: String,
+    pub repository: String,
+    pub created_at_ms: i64,
+}
+
+/// Persisted grant record tied to an account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountGrant {
+    pub id: String,
+    pub account: AccountKey,
+    pub actor: String,
+    pub action_class: String,
+    pub repository: String,
+    pub created_at_ms: i64,
+    pub revoked_at_ms: Option<i64>,
+}
+
 /// Compute a lowercase hex SHA-256 digest of `bytes` without external crates.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     const K: [u32; 64] = [

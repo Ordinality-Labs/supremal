@@ -225,13 +225,17 @@ pub struct TrunkTip {
     pub checks_complete: bool,
 }
 
-/// Error returned by a GraphQL transport.
+/// Error returned by a GraphQL or HTTP transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportError {
-    /// Network or DNS failure while contacting GitHub.
+    /// Network or DNS failure while contacting the provider.
     Offline(String),
     /// Non-zero CLI exit or protocol error.
     Failed(String),
+    /// The request was aborted because the account's cancellation token fired.
+    Cancelled(String),
+    /// The bound account has been disconnected or detached.
+    Disconnected(String),
 }
 
 impl fmt::Display for TransportError {
@@ -239,6 +243,8 @@ impl fmt::Display for TransportError {
         match self {
             Self::Offline(msg) => write!(f, "network unavailable: {msg}"),
             Self::Failed(msg) => write!(f, "transport error: {msg}"),
+            Self::Cancelled(msg) => write!(f, "request cancelled: {msg}"),
+            Self::Disconnected(msg) => write!(f, "account disconnected: {msg}"),
         }
     }
 }

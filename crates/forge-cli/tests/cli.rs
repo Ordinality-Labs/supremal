@@ -190,3 +190,153 @@ fn next_json_completes_under_200ms() {
         elapsed.as_millis()
     );
 }
+
+#[test]
+fn account_disconnect_subcommand_updates_store_and_emits_text_and_json() {
+    use forge_store::{
+        AccountKey, AccountState, AuthMode, DerivedRecord, NewAccount, NewGrant, Observation,
+        ObservationInput, RecordKind, SqliteStore, sha256_hex,
+    };
+
+    let dir = std::env::temp_dir().join(format!("supremal-cli-disconnect-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("forge.db");
+
+    {
+        let mut store = SqliteStore::open(&db_path).unwrap();
+        let work = AccountKey::new("github", "github.com", "work-cli-1");
+        let personal = AccountKey::new("github", "github.com", "personal-cli-1");
+        store
+            .upsert_account(&NewAccount {
+                key: work.clone(),
+                profile_id: "work".to_owned(),
+                auth_mode: AuthMode::ReusedCli,
+                credential_ref: Some(dir.join("gh-work").display().to_string()),
+            })
+            .unwrap();
+        store
+            .upsert_account(&NewAccount {
+                key: personal.clone(),
+                profile_id: "personal".to_owned(),
+                auth_mode: AuthMode::ReusedCli,
+                credential_ref: Some(dir.join("gh-personal").display().to_string()),
+            })
+            .unwrap();
+        store
+            .record_grant(&NewGrant {
+                id: "grant-cli-1".to_owned(),
+                account: work.clone(),
+                actor: "alice".to_owned(),
+                action_class: "A1".to_owned(),
+                repository: "corp/app".to_owned(),
+                created_at_ms: 10,
+            })
+            .unwrap();
+
+        let work_payload = r#"{"title":"work-secret-pr"}"#;
+        let personal_payload = r#"{"title":"personal-pr"}"#;
+        store
+            .append_observation(&ObservationInput {
+                provider: "github".to_owned(),
+                instance: "github.com".to_owned(),
+                account: "work-cli-1".to_owned(),
+                native_id: "pr/w1".to_owned(),
+                observed_at_ms: 10,
+                occurred_at_ms: 10,
+                payload_digest: sha256_hex(work_payload.as_bytes()),
+                payload: work_payload.to_owned(),
+            })
+            .unwrap();
+        store
+            .append_observation(&ObservationInput {
+                provider: "github".to_owned(),
+                instance: "github.com".to_owned(),
+                account: "personal-cli-1".to_owned(),
+                native_id: "pr/p1".to_owned(),
+                observed_at_ms: 20,
+                occurred_at_ms: 20,
+                payload_digest: sha256_hex(personal_payload.as_bytes()),
+                payload: personal_payload.to_owned(),
+            })
+            .unwrap();
+        store
+            .rebuild_views(1, |o: &Observation| {
+                vec![DerivedRecord {
+                    kind: RecordKind::Proposal,
+                    id: o.native_id.clone(),
+                    source_seq: o.seq,
+                    payload: o.payload.clone(),
+                }]
+            })
+            .unwrap();
+    }
+
+    let db_str = db_path.to_str().unwrap();
+    let out = run(&[
+        "account",
+        "disconnect",
+        "work-cli-1",
+        "--store",
+        db_str,
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let body = String::from_utf8(out.stdout).unwrap();
+    assert!(body.contains(r#""schema":"ordinality.forge.v1""#));
+    assert!(body.contains(r#""command":"account disconnect""#));
+    assert!(body.contains(r#""ok":true"#));
+    assert!(body.contains(r#""state":"disconnected""#));
+    assert!(body.contains(r#""revoked_grants":1"#));
+    assert!(body.contains(r#""cli_login_detached":true"#));
+    assert!(body.contains(r#""hidden_private_cache_records":1"#));
+
+    // Re-running in text mode succeeds idempotently.
+    let text_out = run(&[
+        "account",
+        "disconnect",
+        "github:github.com:work-cli-1",
+        "--store",
+        db_str,
+    ]);
+    assert_eq!(text_out.status.code(), Some(0));
+    let text_body = String::from_utf8(text_out.stdout).unwrap();
+    assert!(text_body.contains("Disconnected account github:github.com:work-cli-1"));
+    assert!(text_body.contains("revoked_grants: 0"));
+
+    // Verify store state: work disconnected, grants revoked, views hidden, personal & observations intact.
+    let store = SqliteStore::open_readonly(&db_path).unwrap();
+    let work_rec = store
+        .get_account(&AccountKey::new("github", "github.com", "work-cli-1"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(work_rec.state, AccountState::Disconnected);
+    assert!(work_rec.private_cache_hidden);
+    assert_eq!(work_rec.credential_ref, None);
+    assert!(store.list_active_grants(&work_rec.key).unwrap().is_empty());
+    let views = store.list_view_records(RecordKind::Proposal).unwrap();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].id, "pr/p1");
+    assert_eq!(store.observation_count().unwrap(), 2);
+
+    // Usage errors exit 64; missing account exits 1.
+    assert_eq!(run(&["account"]).status.code(), Some(64));
+    assert_eq!(run(&["account", "disconnect"]).status.code(), Some(64));
+    let missing = run(&[
+        "account",
+        "disconnect",
+        "unknown-acct",
+        "--store",
+        db_str,
+        "--json",
+    ]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        String::from_utf8(missing.stdout)
+            .unwrap()
+            .contains(r#""ok":false"#)
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
