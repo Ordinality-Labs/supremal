@@ -1,45 +1,80 @@
 "use strict";
 
+const catalog = typeof module !== "undefined" ? require("./messages.js") : globalThis.SUPREMAL_MESSAGES;
+function t(key, params = {}) {
+  return catalog[key].replace(/\{(\w+)\}/g, (_, name) => String(params[name]));
+}
+
 const BUCKETS = [
-  ["decide", "Decide · Needs a decision", "!", "caution"],
-  ["repair", "Repair · Needs a fix", "×", "negative"],
-  ["wait", "Wait · Blocked or in progress", "…", "neutral"],
-  ["unknown", "Unknown · Not enough evidence", "?", "neutral"],
+  ["decide", "decide", "!", "caution"],
+  ["repair", "repair", "×", "negative"],
+  ["wait", "wait", "…", "neutral"],
+  ["unknown", "unknownBucket", "?", "neutral"],
 ];
 const VERDICTS = new Map([
-  ["working", ["Working", "✓", "positive"]],
-  ["broken", ["Broken", "×", "negative"]],
-  ["unknown", ["Unknown", "?", "neutral"]],
-  ["pass", ["Pass", "✓", "positive"]],
-  ["fail", ["Fail", "×", "negative"]],
-  ["not_evaluated", ["Not evaluated", "–", "neutral"]],
+  ["working", ["working", "✓", "positive"]],
+  ["broken", ["broken", "×", "negative"]],
+  ["unknown", ["unknown", "?", "neutral"]],
+  ["pass", ["pass", "✓", "positive"]],
+  ["fail", ["fail", "×", "negative"]],
+  ["not_evaluated", ["notEvaluated", "–", "neutral"]],
 ]);
+const SECTIONS = [
+  ["trunkState", "openIncident", "changes"],
+  ["verdicts", "breakages", "exposure"],
+];
 const LOCAL_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+const BIDI_NAMES = {
+  "061C": "ALM", "200E": "LRM", "200F": "RLM", "202A": "LRE", "202B": "RLE",
+  "202C": "PDF", "202D": "LRO", "202E": "RLO", "2066": "LRI", "2067": "RLI",
+  "2068": "FSI", "2069": "PDI",
+};
 
 function escapeHtml(value) {
   const escapes = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-  return String(value ?? "Unknown").replace(/[&<>"']/g, character => escapes[character]);
+  return String(value ?? t("unknown")).replace(/[&<>"']/g, character => escapes[character]);
+}
+
+function bidiInfo(character) {
+  const hex = character.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0");
+  return { point: `U+${hex}`, name: BIDI_NAMES[hex] };
+}
+
+function plainText(value) {
+  return String(value ?? t("unknown")).replace(BIDI, character => `[${t("bidiControl", bidiInfo(character))}]`);
+}
+
+function safeText(value) {
+  const html = escapeHtml(value).replace(BIDI, character => {
+    const info = bidiInfo(character);
+    const description = escapeHtml(t("bidiControl", info));
+    return `<span class="bidi-mark" dir="ltr" title="${description}" aria-label="${description}"><span aria-hidden="true">${info.point}</span><span class="sr-only">${description}</span></span>`;
+  });
+  return `<bdi dir="auto">${html}</bdi>`;
 }
 
 function code(value) {
-  return value == null ? "Unknown" : `<code><bdi>${escapeHtml(value)}</bdi></code>`;
+  return value == null ? t("unknown") : `<code>${safeText(value)}</code>`;
 }
 
-function formatAge(timestamp, now = Date.now()) {
-  if (!Number.isFinite(timestamp)) return "Time unknown";
+function formatAge(timestamp, now = Date.now(), { showUtc = false } = {}) {
+  if (!Number.isFinite(timestamp)) return t("timeUnknown");
   const date = new Date(timestamp);
-  if (!Number.isFinite(date.getTime())) return "Time unknown";
+  if (!Number.isFinite(date.getTime())) return t("timeUnknown");
   const seconds = Math.max(0, Math.floor((now - timestamp) / 1000));
-  let relative = "Just now";
-  if (seconds >= 86400) relative = `${Math.floor(seconds / 86400)}d ago`;
-  else if (seconds >= 3600) relative = `${Math.floor(seconds / 3600)}h ago`;
-  else if (seconds >= 60) relative = `${Math.floor(seconds / 60)}m ago`;
+  let age = t("justNow");
+  if (seconds >= 86400) age = t("daysAgo", { count: Math.floor(seconds / 86400) });
+  else if (seconds >= 3600) age = t("hoursAgo", { count: Math.floor(seconds / 3600) });
+  else if (seconds >= 60) age = t("minutesAgo", { count: Math.floor(seconds / 60) });
   const utc = date.toISOString();
-  return `<time datetime="${utc}" title="${utc} (UTC)">${relative} · ${escapeHtml(LOCAL_TIME.format(date))}<span class="sr-only"> local time; ${utc} (UTC)</span></time>`;
+  const detail = escapeHtml(t("utcTime", { time: utc }));
+  const local = escapeHtml(t("localAge", { age, time: LOCAL_TIME.format(date) }));
+  return `<time datetime="${utc}" title="${detail}">${local}<span class="sr-only">${t("timeDetail", { utc: detail })}</span>${showUtc ? `<span class="utc" aria-hidden="true"> · ${detail}</span>` : ""}</time>`;
 }
 
-function label([text, glyph, tone]) {
-  return `<span class="status state-${tone}"><span aria-hidden="true">${glyph}</span> ${text}</span>`;
+function label([key, glyph, tone]) {
+  return `<span class="status state-${tone}"><span aria-hidden="true">${glyph}</span> ${t(key)}</span>`;
 }
 
 function verdict(value) {
@@ -47,118 +82,183 @@ function verdict(value) {
 }
 
 function fields(entries) {
-  return `<dl class="fields">${entries.map(([name, value]) => `<div><dt>${name}</dt><dd>${value}</dd></div>`).join("")}</dl>`;
+  return `<dl class="fields">${entries.map(([key, value]) => `<div><dt>${t(key)}</dt><dd>${value}</dd></div>`).join("")}</dl>`;
 }
 
 function batchRan(value) {
-  return value === true ? "Yes" : value === false ? "No" : "Unknown";
+  return t(value === true ? "yes" : value === false ? "no" : "unknown");
 }
 
-function notice(text, glyph, tone, detail, retry = false) {
-  return `<div class="notice state-${tone}">${label([text, glyph, tone])}<p>${detail}</p>${retry ? '<button type="button" class="retry">Retry</button>' : ""}</div>`;
+function notice(key, glyph, tone, detail, retry = false) {
+  return `<div class="notice state-${tone}">${label([key, glyph, tone])}<p>${detail}</p>${retry ? `<button type="button" class="retry">${t("retry")}</button>` : ""}</div>`;
 }
 
 function renderStatus(data, { offline = false, loading = false } = {}) {
   if (offline || data?.data_status === "offline") {
     const lastKnown = data && data.data_status !== "empty";
-    return notice("Offline", "×", "negative", lastKnown
-      ? "Showing last-known observations. They may be out of date."
-      : "No observations are available offline. Check that Supremal is running and retry.", true);
+    return notice("offline", "×", "negative", t(lastKnown ? "offlineCached" : "offlineEmpty"), true);
   }
-  if (loading && !data) return notice("Loading", "…", "neutral", "Reading local observations.");
+  if (loading && !data) return notice("loading", "…", "neutral", t("reading"));
   if (data?.data_status === "empty") {
-    return notice("No observations yet", "○", "neutral", "There is no local data to show. Load a view snapshot to see trunk health, open changes, and incidents.");
+    return notice("noObservations", "○", "neutral", t("emptyObservations"));
   }
   if (data?.data_status === "partial") {
-    const sources = data.missing_sources.map(escapeHtml).join(", ");
-    return notice("Partial data", "!", "caution", sources ? `Missing or stale: ${sources}.` : "Some sources are missing or stale.");
+    const sources = data.missing_sources.map(safeText).join(", ");
+    return notice("partial", "!", "caution", sources ? t("missingSources", { sources }) : t("unknownSources"));
   }
   return "";
 }
 
-function renderLanding(data, now = Date.now()) {
+function sectionHeading(key, className = "") {
+  return `<h2 id="${key}-heading" tabindex="-1"${className ? ` class="${className}"` : ""}>${t(key)}</h2>`;
+}
+
+function renderLanding(data, now = Date.now(), options) {
   if (!data || data.data_status === "empty") return "";
   const trunk = data.trunk;
   const incident = data.open_incident;
   const groups = new Map(data.groups.map(group => [group.bucket, group.changes]));
   const summary = trunk ? fields([
-    ["Branch", code(trunk.branch)], ["Commit", code(trunk.commit)],
-    ["Checks", `${escapeHtml(trunk.passed)} passed · ${escapeHtml(trunk.failed)} failed · ${escapeHtml(trunk.not_evaluated)} not evaluated`],
-    ["Updated", formatAge(trunk.age, now)],
-  ]) : '<p class="muted">No trunk verdict available.</p>';
+    ["branch", code(trunk.branch)], ["commit", code(trunk.commit)],
+    ["checks", t("checkTotals", { passed: escapeHtml(trunk.passed), failed: escapeHtml(trunk.failed), notEvaluated: escapeHtml(trunk.not_evaluated) })],
+    ["updated", formatAge(trunk.age, now, options)],
+  ]) : `<p class="muted">${t("noTrunkVerdict")}</p>`;
   const openIncident = incident ? fields([
-    ["Incident", code(incident.id)], ["Failing check", escapeHtml(incident.check)],
-    ["Culprit landing / PR", code(incident.culprit_landing)], ["Batch", code(incident.batch)],
-    ["Batch ran check", batchRan(incident.batch_ran_check)], ["Affected changes", escapeHtml(incident.affected_count)],
-    ["Opened", formatAge(incident.age, now)],
-  ]) : `<p class="muted">${data.data_status === "ready" ? "No open incident." : "No open incident in the available data."}</p>`;
+    ["incident", code(incident.id)], ["failingCheck", safeText(incident.check)],
+    ["culprit", code(incident.culprit_landing)], ["batch", code(incident.batch)],
+    ["batchRan", batchRan(incident.batch_ran_check)], ["affected", escapeHtml(incident.affected_count)],
+    ["opened", formatAge(incident.age, now, options)],
+  ]) : `<p class="muted">${t(data.data_status === "ready" ? "noIncident" : "noKnownIncident")}</p>`;
   return `
     <div class="overview">
-      <section class="notice state-${verdict(trunk?.verdict)[2]}">
-        <h2>Trunk state</h2>${label(verdict(trunk?.verdict))}${summary}
+      <section class="notice state-${verdict(trunk?.verdict)[2]}" aria-labelledby="trunkState-heading">
+        ${sectionHeading("trunkState")}${label(verdict(trunk?.verdict))}${summary}
       </section>
-      <section class="card"><h2>Open incident</h2>${openIncident}</section>
+      <section class="card" aria-labelledby="openIncident-heading">${sectionHeading("openIncident")}${openIncident}</section>
     </div>
-    <section aria-labelledby="change-heading">
-      <h2 class="section-title" id="change-heading">Changes by next step</h2>
+    <section aria-labelledby="changes-heading">
+      ${sectionHeading("changes", "section-title")}
       <div class="sections">${BUCKETS.map(([key, text, glyph, tone]) => {
         const rows = groups.get(key) ?? [];
-        return `<section class="card bucket">
-          <h3>${label([text, glyph, tone])}<span class="count">(${rows.length})</span></h3>
+        return `<section class="card bucket" aria-labelledby="${key}-heading">
+          <h3 id="${key}-heading">${label([text, glyph, tone])}<span class="count">${t("groupCount", { count: rows.length })}</span></h3>
           ${rows.length ? `<ul class="rows" role="list">${rows.map(row => `<li class="change">
-            <div><strong><bdi>${escapeHtml(row.change)}</bdi></strong>
-            <span class="meta">Account: <bdi>${escapeHtml(row.account)}</bdi></span>
-            <span class="meta">Repository: <bdi>${escapeHtml(row.repository)}</bdi></span></div>
-            <div>${escapeHtml(row.reason)}</div><div class="meta">${formatAge(row.age, now)}</div>
-          </li>`).join("")}</ul>` : '<p class="muted">No changes in this group.</p>'}
+            <div><strong>${safeText(row.change)}</strong>
+            <span class="meta">${t("rowAccount", { account: safeText(row.account) })}</span>
+            <span class="meta">${t("rowRepository", { repository: safeText(row.repository) })}</span></div>
+            <div>${safeText(row.reason)}</div><div class="meta">${formatAge(row.age, now, options)}</div>
+          </li>`).join("")}</ul>` : `<p class="muted">${t("noChanges")}</p>`}
         </section>`;
       }).join("")}</div>
     </section>`;
 }
 
-function renderTrunk(data, now = Date.now()) {
+function renderTrunk(data, now = Date.now(), options) {
   if (!data || data.data_status === "empty") return "";
   const sourceFields = row => [
-    ["Account", escapeHtml(row.account)], ["Repository", escapeHtml(row.repository)],
-    ["Reason", escapeHtml(row.reason)], ["Age", formatAge(row.age, now)],
+    ["account", safeText(row.account)], ["repository", safeText(row.repository)],
+    ["reason", safeText(row.reason)], ["age", formatAge(row.age, now, options)],
   ];
-  const renderList = (title, rows, renderRow, empty) => `<section class="card"><h2>${title}</h2>
-    ${rows.length ? `<ul class="rows" role="list">${rows.map(row => `<li>${renderRow(row)}</li>`).join("")}</ul>` : `<p class="muted">${empty}</p>`}
+  const renderList = (key, rows, renderRow, empty) => `<section class="card" aria-labelledby="${key}-heading">${sectionHeading(key)}
+    ${rows.length ? `<ul class="rows" role="list">${rows.map(row => `<li>${renderRow(row)}</li>`).join("")}</ul>` : `<p class="muted">${t(empty)}</p>`}
     </section>`;
-  return renderList("Check verdicts", data.checks, check => `
-    <h3><bdi>${escapeHtml(check.name)}</bdi></h3>
+  return renderList("verdicts", data.checks, check => `
+    <h3>${safeText(check.name)}</h3>
     ${label(verdict(check.verdict))}${fields(sourceFields(check))}
-    ${check.history.length ? `<ul class="history" role="list" aria-label="Recent commit history">${check.history.map(entry => {
-      const [text, glyph, tone] = verdict(entry.verdict);
-      const shortCommit = Array.from(entry.commit).slice(0, 12).join("");
-      return `<li class="history-mark state-${tone}" title="${escapeHtml(entry.commit)}: ${text}">
+    ${check.history.length ? `<ul class="history" role="list" aria-label="${escapeHtml(t("recentHistory"))}">${check.history.map(entry => {
+      const [key, glyph, tone] = verdict(entry.verdict);
+      const text = t(key);
+      const shortCommit = entry.commit.search(BIDI) < 0 ? Array.from(entry.commit).slice(0, 12).join("") : entry.commit;
+      return `<li class="history-mark state-${tone}" title="${escapeHtml(t("commitTitle", { commit: plainText(entry.commit), verdict: text }))}">
         <span class="history-visible" aria-hidden="true">${code(shortCommit)} ${glyph} ${text}</span>
-        <span class="sr-only">Commit ${escapeHtml(entry.commit)}: ${text}. ${formatAge(entry.age, now)}</span>
+        <span class="sr-only">${t("commitHistoryItem", { commit: safeText(entry.commit), verdict: text, age: formatAge(entry.age, now) })}</span>
+        ${options?.showUtc ? `<span class="history-time" aria-hidden="true">${formatAge(entry.age, now, options)}</span>` : ""}
       </li>`;
-    }).join("")}</ul>` : '<p class="meta">No recent commits recorded.</p>'}`,
-  "No check verdicts recorded.") +
-  renderList("Past breakages", data.breakages, entry => `
-    <h3>Incident <bdi>${escapeHtml(entry.id)}</bdi></h3>${fields([
-      ["Check", escapeHtml(entry.check)], ["Culprit landing / PR", code(entry.culprit_landing)],
-      ["Batch", code(entry.batch)], ["Batch ran check", batchRan(entry.batch_ran_check)],
-      ["Repairing change", code(entry.repairing_change)], ["Status", escapeHtml(entry.status)],
+    }).join("")}</ul>` : `<p class="meta">${t("noRecentCommits")}</p>`}`,
+  "noChecks") +
+  renderList("breakages", data.breakages, entry => `
+    <h3>${t("incidentHeading", { id: safeText(entry.id) })}</h3>${fields([
+      ["check", safeText(entry.check)], ["culprit", code(entry.culprit_landing)],
+      ["batch", code(entry.batch)], ["batchRan", batchRan(entry.batch_ran_check)],
+      ["repairingChange", code(entry.repairing_change)], ["status", safeText(entry.status)],
       ...sourceFields(entry),
-    ])}`, "No past breakages recorded.") +
-  renderList("Exposure report", data.exposure, entry => `
-    <h3><bdi>${escapeHtml(entry.check)}</bdi></h3>
-    ${fields([["Skipped path patterns", entry.skipped_paths.length ? entry.skipped_paths.map(code).join(", ") : "None recorded"],
-      ...sourceFields(entry)])}`, "No landing batches are known to skip checks required on trunk.");
+    ])}`, "noBreakages") +
+  renderList("exposure", data.exposure, entry => `
+    <h3>${safeText(entry.check)}</h3>
+    ${fields([["skippedPaths", entry.skipped_paths.length ? entry.skipped_paths.map(code).join(", ") : t("noneRecorded")],
+      ...sourceFields(entry)])}`, "noExposure");
+}
+
+const DIFF_LINES = new Map([
+  ["add", ["addedLine", "+", "positive"]],
+  ["remove", ["removedLine", "−", "negative"]],
+  ["context", ["contextLine", " ", "neutral"]],
+]);
+
+function renderDiff({ path, hunks = [] }) {
+  let additions = 0;
+  let deletions = 0;
+  const markup = hunks.map(({ header, lines }) => {
+    const rows = lines.map(({ kind, oldLine, newLine, text }) => {
+      const [key, sign, tone] = DIFF_LINES.get(kind) ?? DIFF_LINES.get("context");
+      if (kind === "add") additions++;
+      if (kind === "remove") deletions++;
+      const number = escapeHtml((kind === "remove" ? oldLine : newLine ?? oldLine) ?? "");
+      return `<li class="diff-line state-${tone}"><span class="sr-only">${t(key, { number })}: </span><span aria-hidden="true">${escapeHtml(oldLine ?? "")}</span><span aria-hidden="true">${escapeHtml(newLine ?? "")}</span><span aria-hidden="true">${sign}</span><code>${safeText(text ?? "")}</code></li>`;
+    }).join("");
+    return `<h3><code>${safeText(header)}</code></h3>${rows ? `<ul class="diff-lines" role="list">${rows}</ul>` : `<p>${t("noDiff")}</p>`}`;
+  }).join("");
+  return `<section class="card diff" role="region" aria-label="${escapeHtml(t("diff", { path: plainText(path) }))}">
+    <h2>${t("diff", { path: code(path) })}</h2>
+    <p>${t("diffSummary", { additions, deletions })}</p>
+    ${markup || `<p>${t("noDiff")}</p>`}
+  </section>`;
+}
+
+function globalShortcut(event) {
+  if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey) return;
+  const key = event.key.toLowerCase();
+  if (key === "k" && (event.ctrlKey !== event.metaKey)) return "palette";
+  if (event.ctrlKey || event.metaKey || event.target?.isContentEditable ||
+      event.target?.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
+  return ({ "1": "landing", "2": "trunk", r: "refresh", u: "utc" })[key];
+}
+
+function filterCommands(commands, value) {
+  const terms = value.toLocaleLowerCase().trim().split(/\s+/);
+  return commands.filter(command => terms.every(term => command.label.toLocaleLowerCase().includes(term)));
 }
 
 function start() {
+  for (const element of document.querySelectorAll("[data-message]")) element.textContent = t(element.dataset.message);
+  for (const element of document.querySelectorAll("[data-label]")) element.setAttribute("aria-label", t(element.dataset.label));
   const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
   const panels = tabs.map(tab => document.getElementById(tab.getAttribute("aria-controls")));
   const skipLink = document.querySelector(".skip");
+  const announcer = document.getElementById("live-announcer");
+  const utcButton = document.getElementById("utc-toggle");
+  const commandsButton = document.getElementById("commands-button");
+  const dialog = document.getElementById("command-palette");
+  const search = document.getElementById("command-search");
+  const list = document.getElementById("command-options");
+  const matches = document.getElementById("command-matches");
+  const closeButton = document.getElementById("command-close");
+  const characterShortcuts = document.getElementById("character-shortcuts");
+  const paletteFocus = [search, characterShortcuts, closeButton];
   const cache = new Map();
   const pending = new Set();
   const failures = new Set();
   const renderers = [renderLanding, renderTrunk];
   let active = 0;
+  let showUtc = false;
+  let returnFocus;
+  let returnFocusId;
+  let results = [];
+  let selected = -1;
+
+  function announce(key, params) {
+    announcer.textContent = t(key, params);
+  }
 
   function paint() {
     const panel = panels[active];
@@ -172,18 +272,27 @@ function start() {
     });
     if (status.innerHTML !== markup) status.innerHTML = markup;
     const retry = status.querySelector(".retry");
-    if (retry) retry.onclick = () => load(active);
+    if (retry) retry.onclick = () => load(active, true);
     if (retryWasFocused && oldRetry !== retry) (retry ?? panel).focus();
-    panel.querySelector(".content").innerHTML = renderers[active](data);
+    const content = panel.querySelector(".content");
+    const markupView = renderers[active](data, Date.now(), { showUtc });
+    if (content.innerHTML !== markupView) {
+      const focused = content.contains(document.activeElement) ? document.activeElement : null;
+      content.innerHTML = markupView;
+      if (focused) (document.getElementById(focused.id) ?? panel).focus();
+    }
   }
 
-  async function load(index) {
+  async function load(index, refresh = false) {
     if (pending.has(index)) return;
     pending.add(index);
     paint();
     try {
       const response = await fetch(`/api/v1/views/${tabs[index].dataset.view}`, { cache: "no-store" });
-      if (!response.ok) throw new Error("Cannot read local view");
+      if (!response.ok) {
+        failures.add(index);
+        return;
+      }
       const data = await response.json();
       cache.set(index, data);
       failures.delete(index);
@@ -191,11 +300,18 @@ function start() {
       failures.add(index);
     } finally {
       pending.delete(index);
-      if (index === active) paint();
+      if (index === active) {
+        paint();
+        const offline = !navigator.onLine || failures.has(index) || cache.get(index)?.data_status === "offline";
+        announce(offline ? (refresh ? "viewRefreshFailed" : "viewLoadFailed")
+          : (refresh ? "viewRefreshed" : "viewLoaded"), { view: t(tabs[index].dataset.view) });
+        if (dialog.open) updateCommands();
+      }
     }
   }
 
   function select(index, focus = false) {
+    const changed = active !== index;
     const restoreFocus = active !== index &&
       (tabs[active] === document.activeElement || panels[active].contains(document.activeElement));
     active = index;
@@ -204,10 +320,14 @@ function start() {
       tab.tabIndex = i === active ? 0 : -1;
       panels[i].hidden = i !== active;
     });
-    document.title = `${tabs[active].textContent} · Supremal`;
+    skipLink.href = `#${panels[active].id}`;
+    const view = t(tabs[active].dataset.view);
+    document.title = t("viewTitle", { view });
+    if (changed) announce("viewChanged", { view });
     if (focus || restoreFocus) tabs[active].focus();
     paint();
     if (!cache.has(active) || failures.has(active)) void load(active);
+    if (dialog.open) updateCommands();
   }
 
   function navigate(index) {
@@ -221,6 +341,129 @@ function start() {
     if (index < 0) history.replaceState(null, "", "#/landing");
     select(Math.max(index, 0));
   }
+
+  function toggleUtc() {
+    showUtc = !showUtc;
+    utcButton.setAttribute("aria-pressed", String(showUtc));
+    paint();
+    announce(showUtc ? "utcOn" : "utcOff");
+  }
+
+  function commands() {
+    const views = tabs.map((tab, index) => ({
+      label: t("switchView", { view: t(tab.dataset.view) }),
+      run: () => navigate(index),
+    }));
+    const sections = SECTIONS[active].flatMap(key => {
+      const id = `${key}-heading`;
+      return document.getElementById(id) ? [{
+        label: t("jumpTo", { section: t(key) }),
+        run: () => document.getElementById(id)?.focus(),
+      }] : [];
+    });
+    return [...views, ...sections,
+      { label: t("refresh"), run: () => load(active, true) },
+      { label: t("toggleUtc"), run: toggleUtc },
+    ];
+  }
+
+  function highlight(index, scroll = false) {
+    selected = index;
+    Array.from(list.children).forEach((option, i) => option.setAttribute("aria-selected", String(i === index)));
+    const option = list.children[index];
+    if (option) {
+      search.setAttribute("aria-activedescendant", option.id);
+      if (scroll) option.scrollIntoView({ block: "nearest" });
+    } else search.removeAttribute("aria-activedescendant");
+  }
+
+  function updateCommands() {
+    const filtered = filterCommands(commands(), search.value);
+    if (matches.textContent && filtered.length === results.length &&
+        filtered.every((command, index) => command.label === results[index].label)) return;
+    results = filtered;
+    list.replaceChildren(...results.map((command, index) => {
+      const option = document.createElement("li");
+      option.id = `command-option-${index}`;
+      option.setAttribute("role", "option");
+      option.textContent = command.label;
+      option.addEventListener("click", () => execute(index));
+      return option;
+    }));
+    highlight(results.length ? 0 : -1);
+    list.scrollTop = 0;
+    const count = results.length;
+    const message = t(count === 0 ? "noMatches" : count === 1 ? "oneMatch" : "matches", { count });
+    if (matches.textContent !== message) matches.textContent = message;
+  }
+
+  function openPalette() {
+    if (dialog.open) return;
+    returnFocus = document.activeElement;
+    returnFocusId = returnFocus?.id;
+    search.value = "";
+    dialog.showModal();
+    search.focus();
+    updateCommands();
+  }
+
+  function closePalette() {
+    dialog.close();
+    const previous = returnFocus?.isConnected ? returnFocus : document.getElementById(returnFocusId);
+    const target = previous && !previous.closest("[hidden]") ? previous : commandsButton;
+    target.focus();
+    returnFocus = null;
+    returnFocusId = null;
+    matches.textContent = "";
+  }
+
+  function execute(index) {
+    const command = results[index];
+    if (!command) return;
+    closePalette();
+    command.run();
+  }
+
+  commandsButton.addEventListener("click", openPalette);
+  utcButton.addEventListener("click", toggleUtc);
+  closeButton.addEventListener("click", closePalette);
+  dialog.addEventListener("cancel", event => {
+    event.preventDefault();
+    closePalette();
+  });
+  search.addEventListener("input", updateCommands);
+  dialog.addEventListener("keydown", event => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === "Tab") {
+      event.preventDefault();
+      const index = paletteFocus.indexOf(document.activeElement);
+      const next = index < 0 ? 0 : (index + (event.shiftKey ? -1 : 1) + paletteFocus.length) % paletteFocus.length;
+      paletteFocus[next].focus();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      closePalette();
+    } else if (event.target === search && results.length) {
+      const count = results.length;
+      const next = { ArrowDown: (selected + 1) % count, ArrowUp: (selected + count - 1) % count, Home: 0, End: count - 1 };
+      if (Object.hasOwn(next, event.key)) {
+        event.preventDefault();
+        highlight(next[event.key], true);
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        execute(selected);
+      }
+    }
+  });
+  document.addEventListener("keydown", event => {
+    if (dialog.open || event.repeat) return;
+    const shortcut = globalShortcut(event);
+    if (!shortcut || (shortcut !== "palette" && !characterShortcuts.checked)) return;
+    event.preventDefault();
+    if (shortcut === "palette") openPalette();
+    else if (shortcut === "refresh") void load(active, true);
+    else if (shortcut === "utc") toggleUtc();
+    else navigate(tabs.findIndex(tab => tab.dataset.view === shortcut));
+  });
 
   tabs.forEach((tab, index) => {
     tab.addEventListener("click", () => navigate(index));
@@ -245,5 +488,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, start };
 else start();

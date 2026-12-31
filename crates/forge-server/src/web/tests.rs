@@ -6,14 +6,15 @@ fn snapshot() -> Value {
 
 #[test]
 fn embedded_assets_are_local() {
-    for asset in [INDEX, TOKENS, CSS, SCRIPT] {
+    for asset in [INDEX, TOKENS, CSS, MESSAGES, SCRIPT] {
         assert!(!asset.trim().is_empty());
         assert!(!asset.contains("http://"));
         assert!(!asset.contains("https://"));
     }
-    for asset in ["/tokens.css", "/app.css", "/app.js"] {
+    for asset in ["/tokens.css", "/app.css", "/messages.js", "/app.js"] {
         assert!(INDEX.contains(asset));
     }
+    assert!(INDEX.find("/messages.js").unwrap() < INDEX.find("/app.js").unwrap());
 }
 
 #[test]
@@ -27,6 +28,7 @@ fn loopback_serves_assets_and_views() {
         ("/index.html", "text/html; charset=utf-8", INDEX),
         ("/tokens.css", "text/css; charset=utf-8", TOKENS),
         ("/app.css", "text/css; charset=utf-8", CSS),
+        ("/messages.js", "text/javascript; charset=utf-8", MESSAGES),
         ("/app.js", "text/javascript; charset=utf-8", SCRIPT),
         ("/api/v1/views/landing", "application/json", &server.landing),
         ("/api/v1/views/trunk", "application/json", &server.trunk),
@@ -95,6 +97,7 @@ fn session_url_bootstraps_a_private_cookie_for_one_launch() {
     );
     for path in [
         "/",
+        "/messages.js",
         "/app.js",
         "/api/v1/views/landing",
         "/api/v1/views/trunk",
