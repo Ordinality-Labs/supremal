@@ -566,7 +566,7 @@ mod tests {
         drop(conn);
 
         let store = crate::SqliteStore::open(&db).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 12);
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert!(backup_path_for(&db, 11).exists());
         assert!(store.credential_refs().unwrap().is_empty());
         assert_eq!(
