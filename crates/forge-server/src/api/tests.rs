@@ -95,6 +95,60 @@ fn github_actions_require_a_profile_and_permanent_account_id() {
 }
 
 #[test]
+fn hosted_repo_reads_allow_session_actor_names_with_spaces() {
+    use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
+    use forge_store::hosted_repo::NewHostedRepo;
+
+    let db = Database::new();
+    let profile = forge_store::profile::Profile::new(db.0.parent().unwrap(), "work").unwrap();
+    let server = Server::bind_with_actions(
+        "127.0.0.1:0".parse().unwrap(),
+        profile.database(),
+        ActionIdentity {
+            actor: "Alice Smith".into(),
+            account: "GitHub:GitHub.com:42".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(get(&server, "/v1/repos")["data"]["items"], json!([]));
+
+    let mut store = SqliteStore::open(profile.database()).unwrap();
+    for (name, visibility) in [
+        ("Public", RepoVisibility::Public),
+        ("Private", RepoVisibility::Private),
+    ] {
+        store
+            .create_hosted_repo(
+                "alice",
+                NewHostedRepo {
+                    owner: "alice",
+                    name,
+                    visibility,
+                    description: "",
+                },
+                RepoLimits::default(),
+                claims::now_ms(),
+            )
+            .unwrap();
+    }
+    drop(store);
+
+    let list = get(&server, "/v1/repos");
+    assert_eq!(list["data"]["actor"], "Alice Smith");
+    assert_eq!(list["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"]["items"][0]["name"], "Public");
+    assert_eq!(
+        get(&server, "/v1/repos/alice/Public")["data"]["repo"]["name"],
+        "Public"
+    );
+    let (status, _, _) = request(
+        &server,
+        &format!("{}\r\n", head(&server, "GET", "/v1/repos/alice/Private")),
+    );
+    assert_eq!(status, 404);
+}
+
+#[test]
 fn nonblocking_accepted_socket_waits_for_the_rest_of_a_request() {
     let db = Database::new();
     let server = db.bind();

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use forge_core::hosted_repo::{
-    HostedRepo, HostedRepoId, RepoLimits, RepoRuleError, RepoVisibility, validate_owner,
+    HostedRepo, HostedRepoId, RepoLimits, RepoRuleError, RepoVisibility,
 };
 use forge_store::SqliteStore;
 use forge_store::hosted_repo::{HostedRepoError, NewHostedRepo, RestoreTarget};
@@ -86,7 +86,6 @@ pub(crate) fn reply(
         Rename(..) | Archive(..) | Unarchive(..) | Delete(..) => &["actor", "expected_id"],
         _ => &["actor"],
     })?;
-    validate_owner(actor).map_err(|_| Fault::bad_request("invalid actor name"))?;
     let data = match route {
         List => {
             let include_deleted = match query.get("include_deleted") {
