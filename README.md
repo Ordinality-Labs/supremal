@@ -49,6 +49,33 @@ Check that a pause still belongs to Supremal before resuming that queue on the
 host. Use interactive `sup resume` to reenable automation; revoked grants and
 claims are not restored.
 
+## Claim work
+
+Claims use `.supremal/supremal.db` in the current directory by default. Pass
+`--store PATH` to share a specific local database. For example:
+
+```sh
+sup delegate --human oncall --agent repair-bot --delegation-id repair-42 --scope incident --repository org/repo --target 42 --ttl-ms 600000 --max-attempts 2
+sup claim --actor repair-bot --delegation-id repair-42 --scope incident --repository org/repo --target 42 --ttl-ms 30000 --json
+sup claims --json
+sup heartbeat --actor repair-bot --claim-id 1 --ttl-ms 30000
+sup release --actor repair-bot --claim-id 1
+sup takeover --human oncall --claim-id 1 --ttl-ms 30000
+```
+
+Release and takeover are alternatives for an active claim. Use the ID returned
+by `sup claim`. Incident reservations consume one repair attempt even if
+released or left to expire. A third attempt reports `decision_required`.
+Claims on changes (`--scope change`) are advisory. A heartbeat extends a claim
+without consuming another attempt, but never past the delegation's expiry.
+
+`sup mcp --actor repair-bot` exposes the same claims, heartbeats, releases and
+active-claim list over stdio. Its identity is bound at launch, not by MCP tool
+arguments. Use `sup mcp --human NAME` for a human-operated session with takeover
+authority. Run human administration commands from a trusted local environment
+and keep untrusted clients out of the operator's shell and database. Claims
+coordinate work; they do not grant permission for host writes.
+
 ## Suggest a landing order
 
 `sup suggest order [--input FILE] [--json]` gives read-only advice from a local

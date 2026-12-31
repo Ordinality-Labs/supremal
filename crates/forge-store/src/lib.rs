@@ -4,6 +4,7 @@
 //! added in F5 without leaking SQLite details.
 
 mod automation;
+pub mod claim;
 pub mod error;
 pub mod migrations;
 mod queue_pauses;

@@ -114,7 +114,11 @@ fn persist_stop(
         params![at_ms, operator, reason],
     )?;
     let revoked_grants = tx.execute("DELETE FROM action_grants", [])?;
-    let revoked_claims = tx.execute("DELETE FROM view_claims", [])?;
+    let revoked_claims = tx.execute("DELETE FROM view_claims", [])?
+        + tx.execute(
+            "UPDATE claims SET expires_at_ms = ?1 WHERE expires_at_ms > ?2",
+            params![i64::MIN, at_ms],
+        )?;
     tx.execute(
         "INSERT INTO action_log (action_id, idempotency_key, event_kind, state, initiator,
             agent, executor, account, grant_id, detail, created_at_ms)
@@ -156,6 +160,15 @@ pub(crate) fn claim_is_current(
         )?)
 }
 
+pub(crate) fn is_stopped(conn: &Connection, path: &Path) -> Result<bool, StoreError> {
+    Ok(marker(path).try_exists()?
+        || conn.query_row(
+            "SELECT stopped FROM automation_state WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )?)
+}
+
 impl SqliteStore {
     pub fn new_action_id(&self) -> Result<String, StoreError> {
         Ok(self
@@ -164,12 +177,7 @@ impl SqliteStore {
     }
 
     pub fn is_automation_stopped(&self) -> Result<bool, StoreError> {
-        Ok(marker(&self.path).try_exists()?
-            || self.conn.query_row(
-                "SELECT stopped FROM automation_state WHERE singleton = 1",
-                [],
-                |row| row.get(0),
-            )?)
+        is_stopped(&self.conn, &self.path)
     }
 
     pub fn automation_generation(&self) -> Result<i64, StoreError> {
