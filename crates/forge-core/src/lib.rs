@@ -26,6 +26,7 @@ pub mod report;
 pub mod result_applicability;
 pub mod review;
 pub mod routing;
+pub mod runner;
 pub mod sim;
 pub mod trunk;
 pub mod vcs;
