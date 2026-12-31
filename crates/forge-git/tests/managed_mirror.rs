@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -6,8 +8,9 @@ use std::{collections::HashMap, time::Duration};
 
 use forge_git::{
     ActionClass, CacheKey, CheckVerdict, CommandTemplate, GitError, LandingComparison,
-    ManagedMirror, MergeKind, NotEvaluatedReason, RebuildSpec, RehearsalCache, RehearsalLimits,
-    TrialMergeResult, rehearse,
+    ManagedMirror, MergeKind, NotEvaluatedReason, PrHeadFetchResult, RebuildSpec, RehearsalCache,
+    RehearsalLimits, RemoteAuth, TrialMergeResult, pr_head_ref, rehearse, safe_git_command,
+    safe_git_command_with_auth,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -562,6 +565,22 @@ fn rejects_option_injection_arguments() {
         mirror.trial_merge("--help", "HEAD"),
         Err(GitError::InvalidArg(_))
     ));
+    assert!(matches!(
+        mirror.fetch_remote_pr_heads("--upload-pack=evil", &[1], &RemoteAuth::Anonymous),
+        Err(GitError::InvalidArg(_))
+    ));
+    assert!(matches!(
+        mirror.fetch_remote_pr_heads("", &[1], &RemoteAuth::Anonymous),
+        Err(GitError::InvalidArg(_))
+    ));
+    assert!(matches!(
+        mirror.fetch_remote_pr_heads(
+            "https://example.invalid/repo.git\n--bad",
+            &[1],
+            &RemoteAuth::Anonymous
+        ),
+        Err(GitError::InvalidArg(_))
+    ));
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1060,6 +1079,127 @@ fn rehearsal_session_refuses_timeout_missing_separation_and_tool_path_edits_as_n
 }
 
 #[test]
+fn fetches_remote_pr_heads_runs_trial_merge_and_preserves_refs_on_local_refresh() {
+    let root = temp_dir("pr-heads");
+    let source = root.join("source");
+    let remote = root.join("remote.git");
+    let fork = root.join("fork");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    let base = init_repo(&source);
+
+    // Create a bare remote fixture initialized from the local checkout.
+    git_ok(
+        &root,
+        &[
+            "clone",
+            "--bare",
+            &source.to_string_lossy(),
+            &remote.to_string_lossy(),
+        ],
+    );
+
+    // Create two unfetched fork PR heads and publish them only as refs/pull/<n>/head on the remote.
+    git_ok(
+        &root,
+        &["clone", &remote.to_string_lossy(), &fork.to_string_lossy()],
+    );
+    git_ok(&fork, &["config", "user.name", "Fork Author"]);
+    git_ok(&fork, &["config", "user.email", "fork@example.invalid"]);
+
+    // PR 12: edits hello.txt (will conflict with PR 13).
+    git_ok(&fork, &["checkout", "-b", "pr-12", &base]);
+    fs::write(fork.join("hello.txt"), "from-pr-12\n").unwrap();
+    git_ok(&fork, &["add", "hello.txt"]);
+    git_ok(&fork, &["commit", "-m", "pr 12"]);
+    let pr12_oid = git_ok(&fork, &["rev-parse", "HEAD"]);
+    git_ok(&fork, &["push", "origin", "HEAD:refs/pull/12/head"]);
+
+    // PR 13: also edits hello.txt (conflicts with PR 12).
+    git_ok(&fork, &["checkout", "-b", "pr-13", &base]);
+    fs::write(fork.join("hello.txt"), "from-pr-13\n").unwrap();
+    git_ok(&fork, &["add", "hello.txt"]);
+    git_ok(&fork, &["commit", "-m", "pr 13"]);
+    let pr13_oid = git_ok(&fork, &["rev-parse", "HEAD"]);
+    git_ok(&fork, &["push", "origin", "HEAD:refs/pull/13/head"]);
+
+    // PR 14: adds an independent file (clean merge with PR 12).
+    git_ok(&fork, &["checkout", "-b", "pr-14", &base]);
+    fs::write(fork.join("extra.txt"), "from-pr-14\n").unwrap();
+    git_ok(&fork, &["add", "extra.txt"]);
+    git_ok(&fork, &["commit", "-m", "pr 14"]);
+    let pr14_oid = git_ok(&fork, &["rev-parse", "HEAD"]);
+    git_ok(&fork, &["push", "origin", "HEAD:refs/pull/14/head"]);
+
+    // Track an obsolete ref in local source to verify local refresh still prunes stale refs.
+    let obsolete = "refs/remotes/origin/obsolete";
+    git_ok(&source, &["update-ref", obsolete, &base]);
+
+    let source_before = snapshot_repo(&source);
+    let mirror = ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+
+    // Empty PR list returns empty result immediately.
+    let remote_str = remote.to_string_lossy().into_owned();
+    let empty = mirror
+        .fetch_remote_pr_heads(&remote_str, &[], &RemoteAuth::Anonymous)
+        .unwrap();
+    assert_eq!(empty, PrHeadFetchResult::default());
+
+    // Fetch PR heads (with a duplicate number to verify deduplication).
+    let fetched = mirror
+        .fetch_remote_pr_heads(&remote_str, &[12, 13, 14, 12], &RemoteAuth::Anonymous)
+        .unwrap();
+    assert_eq!(
+        fetched,
+        PrHeadFetchResult {
+            fetched: BTreeMap::from([
+                (12, pr12_oid.clone()),
+                (13, pr13_oid.clone()),
+                (14, pr14_oid.clone()),
+            ]),
+            missing: Vec::new(),
+        }
+    );
+
+    // Fetched heads live under refs/supremal/pull/<n>/head and work with trial_merge.
+    assert_eq!(mirror.rev_parse(&pr_head_ref(12)).unwrap(), pr12_oid);
+    assert_eq!(mirror.rev_parse(&pr_head_ref(13)).unwrap(), pr13_oid);
+    assert_eq!(mirror.rev_parse(&pr_head_ref(14)).unwrap(), pr14_oid);
+
+    let conflict = mirror.trial_merge(&pr12_oid, &pr13_oid).unwrap();
+    assert!(!conflict.clean);
+    assert!(conflict.conflict_paths.contains(&"hello.txt".to_owned()));
+
+    let clean = mirror.trial_merge(&pr12_oid, &pr14_oid).unwrap();
+    assert!(clean.clean);
+    assert!(clean.tree_oid.is_some());
+
+    // User checkout must remain byte-identical after mirror creation and remote fetch (R7.5).
+    assert_eq!(source_before, snapshot_repo(&source));
+
+    // Advance local source and delete obsolete ref, then refresh via ensure_from_local.
+    git_ok(&source, &["commit", "--allow-empty", "-m", "advance main"]);
+    let new_main = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["update-ref", "-d", obsolete]);
+
+    let reopened = ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+    assert_eq!(reopened.rev_parse("refs/heads/main").unwrap(), new_main);
+    assert!(
+        reopened.rev_parse(obsolete).is_err(),
+        "stale local/origin refs must still be pruned"
+    );
+    assert_eq!(
+        reopened.rev_parse(&pr_head_ref(12)).unwrap(),
+        pr12_oid,
+        "fetched PR refs must be preserved across local refreshes"
+    );
+    assert_eq!(reopened.rev_parse(&pr_head_ref(13)).unwrap(), pr13_oid);
+    assert_eq!(reopened.rev_parse(&pr_head_ref(14)).unwrap(), pr14_oid);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn rehearsal_session_bounds_output_and_rejects_invalid_derived_paths() {
     let root = temp_dir("session-bounds");
     let source = root.join("source");
@@ -1117,4 +1257,170 @@ fn rehearsal_session_bounds_output_and_rejects_invalid_derived_paths() {
 
     drop(session);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fetch_remote_pr_heads_reports_missing_refs_and_propagates_remote_errors() {
+    let root = temp_dir("pr-missing");
+    let source = root.join("source");
+    let remote = root.join("remote.git");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    let base = init_repo(&source);
+
+    git_ok(
+        &root,
+        &[
+            "clone",
+            "--bare",
+            &source.to_string_lossy(),
+            &remote.to_string_lossy(),
+        ],
+    );
+    git_ok(&remote, &["update-ref", "refs/pull/7/head", &base]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+    let remote_str = remote.to_string_lossy().into_owned();
+
+    // Mixed batch: PR 7 exists, PR 99 does not.
+    let partial = mirror
+        .fetch_remote_pr_heads(&remote_str, &[7, 99], &RemoteAuth::Anonymous)
+        .unwrap();
+    assert_eq!(
+        partial,
+        PrHeadFetchResult {
+            fetched: BTreeMap::from([(7, base.clone())]),
+            missing: vec![99],
+        }
+    );
+    assert_eq!(mirror.rev_parse(&pr_head_ref(7)).unwrap(), base);
+    assert!(mirror.rev_parse(&pr_head_ref(99)).is_err());
+
+    // Single missing PR deletes any previously fetched stale ref and reports missing.
+    git_ok(&remote, &["update-ref", "-d", "refs/pull/7/head"]);
+    let gone = mirror
+        .fetch_remote_pr_heads(&remote_str, &[7], &RemoteAuth::Anonymous)
+        .unwrap();
+    assert_eq!(
+        gone,
+        PrHeadFetchResult {
+            fetched: BTreeMap::new(),
+            missing: vec![7],
+        }
+    );
+    assert!(mirror.rev_parse(&pr_head_ref(7)).is_err());
+
+    // Non-missing-ref errors (e.g. nonexistent remote) propagate directly.
+    let missing_remote = root.join("does-not-exist.git");
+    assert!(matches!(
+        mirror.fetch_remote_pr_heads(
+            &missing_remote.to_string_lossy(),
+            &[7],
+            &RemoteAuth::Anonymous,
+        ),
+        Err(GitError::CommandFailed { .. })
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
+    let args_of = |cmd: &Command| -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    };
+    let env_map = |cmd: &Command| -> BTreeMap<String, Option<String>> {
+        cmd.get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    };
+
+    // Local / anonymous mode keeps credential.helper empty and strips credential env vars.
+    let anon = safe_git_command(None, &["status"], None, false);
+    let anon_args = args_of(&anon);
+    assert!(anon_args.contains(&"credential.helper=".to_owned()));
+    assert!(!anon_args.contains(&"credential.helper=!gh auth git-credential".to_owned()));
+    assert!(anon_args.contains(&"core.fsmonitor=false".to_owned()));
+    assert!(anon_args.contains(&"submodule.recurse=false".to_owned()));
+    let anon_envs = env_map(&anon);
+    assert_eq!(
+        anon_envs.get("GIT_CONFIG_NOSYSTEM"),
+        Some(&Some("1".to_owned()))
+    );
+    assert_eq!(
+        anon_envs.get("GIT_TERMINAL_PROMPT"),
+        Some(&Some("0".to_owned()))
+    );
+    assert_eq!(anon_envs.get("GH_TOKEN"), Some(&None));
+    assert_eq!(anon_envs.get("GITHUB_TOKEN"), Some(&None));
+    assert_eq!(anon_envs.get("GH_CONFIG_DIR"), Some(&None));
+    assert_eq!(anon_envs.get("GIT_ASKPASS"), Some(&None));
+    assert_eq!(anon_envs.get("SSH_ASKPASS"), Some(&None));
+
+    // InheritEnv mode preserves allow_credentials=true behavior without enabling gh helper.
+    let inherit = safe_git_command(None, &["fetch"], None, true);
+    let inherit_args = args_of(&inherit);
+    assert!(inherit_args.contains(&"credential.helper=".to_owned()));
+    assert!(!inherit_args.contains(&"credential.helper=!gh auth git-credential".to_owned()));
+    let inherit_envs = env_map(&inherit);
+    assert!(!inherit_envs.contains_key("GH_TOKEN"));
+    assert!(!inherit_envs.contains_key("GITHUB_TOKEN"));
+
+    // GhCli without explicit config_dir enables the gh credential helper and keeps hardening.
+    let gh_default = safe_git_command_with_auth(
+        None,
+        &["fetch"],
+        None,
+        &RemoteAuth::GhCli { config_dir: None },
+    );
+    let gh_default_args = args_of(&gh_default);
+    let reset_pos = gh_default_args
+        .iter()
+        .position(|a| a == "credential.helper=")
+        .expect("credential.helper reset must precede gh helper");
+    let gh_pos = gh_default_args
+        .iter()
+        .position(|a| a == "credential.helper=!gh auth git-credential")
+        .expect("gh credential helper must be configured");
+    assert!(reset_pos < gh_pos);
+    assert!(gh_default_args.contains(&"filter.lfs.clean=".to_owned()));
+    assert!(gh_default_args.contains(&"submodule.recurse=false".to_owned()));
+    let gh_default_envs = env_map(&gh_default);
+    assert_eq!(
+        gh_default_envs.get("GIT_CONFIG_NOSYSTEM"),
+        Some(&Some("1".to_owned()))
+    );
+    assert!(gh_default_envs.contains_key("GIT_CONFIG_GLOBAL"));
+    assert!(!gh_default_envs.contains_key("GH_CONFIG_DIR"));
+    assert_eq!(gh_default_envs.get("GIT_ASKPASS"), Some(&None));
+    assert_eq!(gh_default_envs.get("SSH_ASKPASS"), Some(&None));
+
+    // GhCli with explicit config_dir sets GH_CONFIG_DIR and clears ambient token overrides.
+    let acct_dir = PathBuf::from("/tmp/supremal-account-gh-config");
+    let gh_scoped = safe_git_command_with_auth(
+        None,
+        &["fetch"],
+        None,
+        &RemoteAuth::GhCli {
+            config_dir: Some(acct_dir.clone()),
+        },
+    );
+    let gh_scoped_envs = env_map(&gh_scoped);
+    assert_eq!(
+        gh_scoped_envs
+            .get("GH_CONFIG_DIR")
+            .and_then(|v| v.as_deref()),
+        Some(OsStr::new(&acct_dir).to_string_lossy().as_ref())
+    );
+    assert_eq!(gh_scoped_envs.get("GH_TOKEN"), Some(&None));
+    assert_eq!(gh_scoped_envs.get("GITHUB_TOKEN"), Some(&None));
+    assert_eq!(gh_scoped_envs.get("GIT_ASKPASS"), Some(&None));
+    assert_eq!(gh_scoped_envs.get("SSH_ASKPASS"), Some(&None));
 }
