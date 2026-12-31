@@ -44,6 +44,7 @@ impl SqliteStore {
     /// Claims use short SQLite write transactions, not the long-lived observation
     /// writer lock. Only schema creation and upgrades require that lock.
     pub fn open_claims(path: impl AsRef<Path>) -> Result<ClaimStore, StoreError> {
+        Self::descriptor().validate()?;
         let path = path.as_ref();
         let timeout = Duration::from_secs(5);
         let started = Instant::now();
