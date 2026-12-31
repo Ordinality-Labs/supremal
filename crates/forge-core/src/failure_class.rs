@@ -175,18 +175,7 @@ fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
         }
         let signature = parse_failure_signature(attempt.check, diagnostic);
         let test = !signature.subject.is_empty()
-            && (signature.kind == "nextest-fail"
-                || (signature.kind == "unittest-fail"
-                    && diagnostic.starts_with("FAIL: ")
-                    && signature
-                        .subject
-                        .split_once(" (")
-                        .is_some_and(|(name, remainder)| {
-                            !name.is_empty()
-                                && remainder
-                                    .split_once(')')
-                                    .is_some_and(|(test_case, _)| !test_case.is_empty())
-                        })));
+            && matches!(signature.kind, "nextest-fail" | "unittest-fail");
         if test
             || matches!(
                 signature.kind,

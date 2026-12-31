@@ -272,24 +272,50 @@ pub fn parse_nextest_signature<'a>(check: &'a str, line: &'a str) -> Option<Fail
     })
 }
 
-/// Parse Python unittest lines like `"FAIL: test_name (module.TestCase)"`.
+/// Parse Python unittest failures, including subtests with a clipped parameter suffix.
 pub fn parse_python_unittest_signature<'a>(
     check: &'a str,
     line: &'a str,
 ) -> Option<FailureSignature<'a>> {
-    let rest = line
-        .strip_prefix("FAIL: ")
-        .or_else(|| line.strip_prefix("FAILED: "))?;
+    let subject = line.strip_prefix("FAIL: ")?.trim();
+    let (name, remainder) = subject.split_once(" (")?;
+    let (test_case, _) = remainder.split_once(')')?;
+    if name.is_empty() || test_case.is_empty() {
+        return None;
+    }
     Some(FailureSignature {
         check,
         kind: "unittest-fail",
-        subject: rest.trim().into(),
+        subject: subject.into(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_a_unittest_subtest_when_only_its_parameters_are_clipped() {
+        let subjects = [
+            "test_macos_rust_scope_and_workflow_contract (scripts.automation.test_ci_scope_workflow_contracts.CiScopeWorkflowContractsTest.test_macos_rust_scope_and_workflow_contract) (target_os_macos_file='crates/pqvcs-cli-git/src/git/w",
+            "test_automation_suite_referenced_non_rust_paths_classify_as_automation (scripts.automation.test_ci_scope_automation_runner.CiScopeAutomationRunnerTest.test_automation_suite_referenced_non_rust_paths_classify_as_automation) (",
+            "test_paths (scripts.TestCases.test_paths) (path='crates/example')",
+        ];
+        for subject in subjects {
+            let diagnostic = alloc::format!("FAIL: {subject}");
+            let signature = parse_failure_signature("linux", &diagnostic);
+            assert_eq!(signature.kind, "unittest-fail");
+            assert_eq!(signature.subject, subject);
+        }
+        assert!(
+            parse_python_unittest_signature("linux", "FAIL: test_paths (scripts.TestCases")
+                .is_none()
+        );
+        assert!(
+            parse_python_unittest_signature("linux", "FAILED: static guardrail unit tests")
+                .is_none()
+        );
+    }
 
     #[test]
     fn same_ratchet_failure_with_different_line_counts_gives_one_signature() {
