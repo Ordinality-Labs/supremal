@@ -301,8 +301,21 @@ fn output_rehearsal(
         .chain(&report.pairs)
         .filter(|row| !row.result.clean)
         .count();
+    let ord_conflicts = ord.is_some_and(|ord| {
+        ord.pairs
+            .iter()
+            .any(|pair| matches!(pair.outcome, RehearsalOutcome::Conflict { .. }))
+    });
+    let disagreements = ord.is_some_and(|ord| !ord.disagreements.is_empty());
     let (status, description) = if !complete {
         ("incomplete", "incomplete")
+    } else if conflicts == 0 && ord_conflicts {
+        (
+            "conflicts",
+            "Git clean text merge, Ordinality reported conflicts",
+        )
+    } else if disagreements {
+        ("conflicts", "conflicts; Git and Ordinality disagree")
     } else if conflicts > 0 {
         ("conflicts", "conflicts")
     } else {

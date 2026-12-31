@@ -181,15 +181,19 @@ fn exhausted_rehearsal_budget_skips_ordinality() {
     );
 }
 
-#[test]
-fn shows_ordinality_alongside_git_only_for_colocated_repositories() {
+fn repo_with_clean_git_pair() -> Repo {
     let repo = Repo::new();
     repo.branch("first", "first\n");
     repo.git(&["checkout", "-b", "second", "main"]);
     fs::write(repo.0.join("other.txt"), "other\n").unwrap();
     repo.git(&["add", "other.txt"]);
     repo.git(&["commit", "-m", "second"]);
+    repo
+}
 
+#[test]
+fn plain_git_omits_ordinality_fields() {
+    let repo = Repo::new();
     let plain = json(
         &run_with_mock_ord(&repo, "plain", &["--json"], 0),
         "rehearse",
@@ -197,20 +201,38 @@ fn shows_ordinality_alongside_git_only_for_colocated_repositories() {
     );
     assert!(plain.get("ord_rehearsal").is_none());
     assert!(plain.get("disagreements").is_none());
+}
 
+#[test]
+fn shows_ordinality_alongside_git_only_for_colocated_repositories() {
+    let repo = repo_with_clean_git_pair();
     let data = json(
         &run_with_mock_ord(&repo, "colocated", &["--json"], 0),
         "rehearse",
         true,
     );
-    assert_eq!(plain["pairs"], data["pairs"]);
+    assert_eq!(data["status"], "conflicts");
+    assert_eq!(data["pairs"][0]["clean"], true);
     assert_eq!(data["ord_rehearsal"][0]["outcome"]["status"], "conflict");
     assert_eq!(data["disagreements"][0]["kind"], "git_clean_vcs_conflict");
     assert_eq!(data["disagreements"][0]["ord"]["paths"][0], "a.txt");
+}
+
+#[test]
+fn ordinality_conflict_prevents_a_clean_text_summary() {
+    let repo = repo_with_clean_git_pair();
     let text = String::from_utf8(run_with_mock_ord(&repo, "colocated", &[], 0).stdout).unwrap();
+    let summary = text.lines().next().unwrap();
+    assert!(!summary.starts_with("Rehearsal: clean text merge"));
+    assert!(summary.starts_with("Rehearsal: Git clean text merge, Ordinality reported conflicts"));
     assert!(text.contains("Ordinality rehearsal: 1 pair(s)."));
     assert!(text.contains("Git clean; ord conflict (a.txt)."));
+}
 
+#[test]
+fn ordinality_with_no_eligible_pairs_returns_empty_comparison() {
+    let repo = Repo::new();
+    repo.branch("first", "first\n");
     let empty = json(
         &run_with_mock_ord(&repo, "colocated", &["--json", "--head", "first"], 0),
         "rehearse",
@@ -218,7 +240,11 @@ fn shows_ordinality_alongside_git_only_for_colocated_repositories() {
     );
     assert_eq!(empty["ord_rehearsal"], serde_json::json!([]));
     assert_eq!(empty["disagreements"], serde_json::json!([]));
+}
 
+#[test]
+fn missing_ordinality_verdicts_mark_the_report_incomplete() {
+    let repo = repo_with_clean_git_pair();
     let incomplete = json(
         &run_with_mock_ord(&repo, "pair-incomplete", &["--json"], 2),
         "rehearse",
@@ -227,7 +253,11 @@ fn shows_ordinality_alongside_git_only_for_colocated_repositories() {
     assert_eq!(incomplete["status"], "incomplete");
     assert_eq!(incomplete["coverage"]["complete"], true);
     assert_eq!(incomplete["disagreements"][0]["kind"], "engine_error");
+}
 
+#[test]
+fn sup_refuses_unknown_ordinality_schema() {
+    let repo = Repo::new();
     let unknown = json(
         &run_with_mock_ord(&repo, "unknown", &["--json"], 1),
         "rehearse",
