@@ -336,7 +336,7 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
         12 => {
             let tx = conn.transaction()?;
             tx.execute_batch(
-                "CREATE TABLE credential_refs (
+                "CREATE TABLE IF NOT EXISTS credential_refs (
                     id TEXT PRIMARY KEY NOT NULL,
                     provider TEXT NOT NULL,
                     instance TEXT NOT NULL,
