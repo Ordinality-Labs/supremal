@@ -1,4 +1,5 @@
 use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -7,7 +8,11 @@ use forge_core::action::ActorRole;
 use forge_store::SqliteStore;
 use serde_json::json;
 
-use super::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, SCHEMA, redact_secrets};
+use super::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, SCHEMA, redact_secrets};
+
+fn automation_store_path() -> PathBuf {
+    SqliteStore::configured_path().unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH))
+}
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
     let mut json = false;
@@ -27,22 +32,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             _ => return usage(),
         }
     }
-    let Some(path) = SqliteStore::configured_path() else {
-        if json {
-            println!(
-                "{}",
-                json!({
-                    "schema": SCHEMA, "command": "stop",
-                    "data": {"stopped": false, "status": "not_configured", "actions": [], "paused_queues": []}
-                })
-            );
-        } else {
-            println!(
-                "No automation store configured. Set SUP_STORE_PATH to stop a running installation."
-            );
-        }
-        return ExitCode::from(EXIT_OK);
-    };
+    let path = automation_store_path();
     let reason = reason.map_or_else(
         || "stopped by local operator".to_owned(),
         |value| redact_secrets(value),
@@ -144,10 +134,7 @@ pub(crate) fn resume(args: &[String]) -> ExitCode {
         eprintln!("Usage: sup resume (requires interactive confirmation)");
         return ExitCode::from(EXIT_USAGE);
     }
-    let Some(path) = SqliteStore::configured_path() else {
-        eprintln!("Set SUP_STORE_PATH to the automation store to resume.");
-        return ExitCode::from(EXIT_FAILED);
-    };
+    let path = automation_store_path();
     print!("Turn automation back on? Type 'resume' to confirm: ");
     let mut answer = String::new();
     if io::stdout().flush().is_err()

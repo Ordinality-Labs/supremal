@@ -74,17 +74,23 @@ fn stop_rejects_a_missing_configured_database_without_creating_a_latch() {
 }
 
 #[test]
-fn unconfigured_stop_does_not_claim_an_installation_was_stopped() {
+fn stop_rejects_a_missing_default_database_without_creating_it() {
+    let root =
+        std::env::temp_dir().join(format!("sup-missing-default-stop-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&root)
         .env_remove("SUP_STORE_PATH")
         .args(["stop", "--json"])
         .output()
         .unwrap();
-    assert!(output.status.success());
+    assert_eq!(output.status.code(), Some(1));
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(json["data"]["status"], "not_configured");
-    assert_eq!(json["data"]["stopped"], false);
-    assert_eq!(json["data"]["actions"], serde_json::json!([]));
+    let error = json["data"]["error"].as_str().unwrap();
+    assert!(error.contains(".supremal/supremal.db"), "{error}");
+    assert!(error.contains("does not exist"), "{error}");
+    assert!(!root.join(".supremal").exists());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

@@ -39,9 +39,11 @@ See [merge gate setup](docs/merge-gate.md) for the required checks and repositor
 
 ## Stop automation
 
-Point `SUP_STORE_PATH` at the database used by the automation service, then run
-`sup stop` (optionally `--reason <text>` or `--json`). The stop survives a
-restart and does not depend on reaching the service or the host. The report
+`sup stop` and `sup resume` use `.supremal/supremal.db` in the current directory
+by default, like `sup claim`. Set `SUP_STORE_PATH` to the database used by the
+automation service if it uses a different path. Both commands require an
+existing store. Run `sup stop` (optionally `--reason <text>` or `--json`). The stop
+survives a restart and does not depend on reaching the service or the host. The report
 lists recorded sends, uncertain outcomes, and any pauses Supremal recorded.
 Mergify read-back uses the optional `SUP_MERGIFY_READ_KEY` with queue read
 access. With no key or no connection, unconfirmed Mergify outcomes stay unknown.
