@@ -41,8 +41,10 @@ name = "forge-cli"
 version = "0.1.0"
 dependencies = [
  "forge-connect",
+ "forge-core",
  "forge-server",
  "forge-store",
+ "serde_json",
 ]
 
 [[package]]

@@ -3,12 +3,15 @@ name = "forge-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
 repository.workspace = true
 
 [dependencies]
 forge-connect = { path = "../forge-connect" }
+forge-core = { path = "../forge-core" }
 forge-server = { path = "../forge-server" }
 forge-store = { path = "../forge-store" }
+serde_json = "=1.0.158"
 
 [lints]
 workspace = true
