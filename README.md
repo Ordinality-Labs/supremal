@@ -53,6 +53,49 @@ cargo run -p forge-cli -- --version --json
 
 See [merge gate setup](docs/merge-gate.md) for the required checks and repository settings.
 
+## Serve Git
+
+`sup serve --git` serves bare repositories to ordinary Git clients. An
+existing bare repository at `PATH/team/project.git` is available as
+`/team/project.git`. Repository names are case-sensitive; use letters, digits,
+dots, hyphens and underscores in each path segment. Manage the repository
+root and Git configuration as trusted server files.
+
+```sh
+sup serve --git --repos-dir PATH --bind 127.0.0.1:8443 \
+  --tls-cert chain.pem --tls-key key.pem \
+  --token-file tokens.json --access-log git-access.jsonl
+git clone https://127.0.0.1:8443/team/project.git
+```
+
+The certificate file is a PEM certificate chain, and the key file is an
+unencrypted PKCS#8 PEM private key. Trust the issuing CA on clients. Plain HTTP
+is allowed only on loopback. HTTPS uses the operating system TLS stack on
+Windows and macOS and requires OpenSSL on Linux. On Windows, put the leaf
+certificate first and use an RSA private key: the Schannel PEM loader does not
+support ECDSA keys. Supremal loads only the leaf on Windows; ensure any required
+intermediate certificates are available separately for chain building.
+
+The token file is a JSON array with `id`, `user`, `repo` (for example,
+`team/project`), `secret`, `allowed_action` (`read` or `write`), and
+`expires_at_ms` (Unix milliseconds) for each record. Keep the file private, use
+unique random secrets, and restart the server to reload credentials. Without
+a token file, no requests are authorized. For HTTP Basic, enter the
+configured user and use the secret as the password; avoid putting secrets in
+remote URLs. Bearer authentication also works. Writes include read access.
+
+Access logs are JSON Lines (stderr by default); they include the authenticated
+identity and route template, not request headers or raw request targets.
+Use `--max-concurrent-per-user`, `--transfer-timeout-secs`, and
+`--max-memory-mb` to tune the defaults of four transfers per user, five
+minutes per connection, and a 64 MiB Git packing and pack-cache budget.
+The memory budget is not an operating-system process memory limit.
+RPC request bodies are staged in temporary files so Git can read the request
+while its response streams to the client. The default 1 GiB limit applies per
+request and across all active staging files; the server returns HTTP 503 when
+the shared staging budget is full.
+`--json` prints the startup address and URL as JSON.
+
 ## Budget CI and agent jobs
 
 Use `sup budget` to set and check spending limits in the local SQLite store.

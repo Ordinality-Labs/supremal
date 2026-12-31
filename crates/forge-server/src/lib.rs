@@ -5,6 +5,7 @@ pub mod api;
 pub mod claims;
 pub mod discovery;
 pub mod events;
+pub mod git_http;
 pub mod http;
 pub mod mcp;
 pub mod packet;
