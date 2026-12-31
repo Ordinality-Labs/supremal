@@ -33,7 +33,7 @@ fn profile_fetch_upgrades_schema_nine_before_reading_the_credential() {
     conn.execute_batch(
         "ALTER TABLE profile_accounts DROP COLUMN credential_key;
          ALTER TABLE profile_accounts ADD COLUMN credential_owned INTEGER NOT NULL DEFAULT 1;
-         DELETE FROM schema_migrations WHERE version = 10;
+         DELETE FROM schema_migrations WHERE version > 9;
          PRAGMA user_version = 9;",
     )
     .unwrap();

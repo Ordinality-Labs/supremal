@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 10;
+pub const CURRENT_SCHEMA_VERSION: u32 = 11;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -280,39 +280,56 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
         }
         8 => {
             let tx = conn.transaction()?;
+            create_api_events(&tx)?;
             tx.execute_batch(
-                "CREATE TABLE profile_accounts (
-                    id TEXT PRIMARY KEY,
-                    provider TEXT NOT NULL,
-                    instance TEXT NOT NULL,
-                    active INTEGER NOT NULL CHECK (active IN (0, 1))
-                );
-                CREATE INDEX profile_accounts_host ON profile_accounts (provider, instance, active);
-                CREATE TABLE repository_bindings (
-                    provider TEXT NOT NULL,
-                    instance TEXT NOT NULL,
-                    repository TEXT NOT NULL,
-                    account TEXT NOT NULL REFERENCES profile_accounts(id),
-                    PRIMARY KEY (provider, instance, repository)
-                );
-                CREATE TABLE repository_cache (
-                    account TEXT NOT NULL REFERENCES profile_accounts(id),
-                    repository TEXT NOT NULL,
-                    payload TEXT NOT NULL,
-                    PRIMARY KEY (account, repository)
-                );
-                INSERT INTO schema_migrations (version) VALUES (8);
-                PRAGMA user_version = 8;",
+                "INSERT INTO schema_migrations (version) VALUES (8);
+                 PRAGMA user_version = 8;",
             )?;
             tx.commit()
         }
         9 => {
             let tx = conn.transaction()?;
             tx.execute_batch(
-                "ALTER TABLE profile_accounts ADD COLUMN credential_owned INTEGER NOT NULL
+                "CREATE TABLE IF NOT EXISTS profile_accounts (
+                    id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    active INTEGER NOT NULL CHECK (active IN (0, 1))
+                );
+                CREATE INDEX IF NOT EXISTS profile_accounts_host ON profile_accounts (provider, instance, active);
+                CREATE TABLE IF NOT EXISTS repository_bindings (
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    account TEXT NOT NULL REFERENCES profile_accounts(id),
+                    PRIMARY KEY (provider, instance, repository)
+                );
+                CREATE TABLE IF NOT EXISTS repository_cache (
+                    account TEXT NOT NULL REFERENCES profile_accounts(id),
+                    repository TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (account, repository)
+                );
+                ALTER TABLE profile_accounts ADD COLUMN credential_owned INTEGER NOT NULL
                     DEFAULT 0 CHECK (credential_owned IN (0, 1));
                 INSERT INTO schema_migrations (version) VALUES (9);
                 PRAGMA user_version = 9;",
+            )?;
+            tx.commit()
+        }
+        11 => {
+            let tx = conn.transaction()?;
+            let has_api_events: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'api_events')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_api_events {
+                create_api_events(&tx)?;
+            }
+            tx.execute_batch(
+                "INSERT INTO schema_migrations (version) VALUES (11);
+                 PRAGMA user_version = 11;",
             )?;
             tx.commit()
         }
@@ -320,6 +337,26 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             "unknown migration version {other}"
         ))),
     }
+}
+
+fn create_api_events(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE api_events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL,
+            source_seq INTEGER NOT NULL
+        );
+        INSERT INTO api_events (kind, source_seq)
+            SELECT 'observation', seq FROM observations ORDER BY seq;
+        INSERT INTO api_events (kind, source_seq)
+            SELECT 'action', seq FROM action_log ORDER BY seq;
+        CREATE TRIGGER api_observation_event AFTER INSERT ON observations BEGIN
+            INSERT INTO api_events (kind, source_seq) VALUES ('observation', NEW.seq);
+        END;
+        CREATE TRIGGER api_action_event AFTER INSERT ON action_log BEGIN
+            INSERT INTO api_events (kind, source_seq) VALUES ('action', NEW.seq);
+        END;",
+    )
 }
 
 fn create_action_ledger(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -367,6 +404,12 @@ mod tests {
         for version in 1..=9 {
             apply_migration(&mut conn, version).unwrap();
         }
+        conn.execute_batch(
+            "DROP TRIGGER api_observation_event;
+             DROP TRIGGER api_action_event;
+             DROP TABLE api_events;
+             INSERT INTO observations VALUES (1, 'github', 'github.com', 'bot', 'pull/42', 1, 1, 'digest', '{}');",
+        ).unwrap();
         let account = forge_core::account::AccountId::new("github", "github.com", "42").unwrap();
         conn.execute(
             "INSERT INTO profile_accounts VALUES (?1, 'github', 'github.com', 1, 1)",
@@ -385,6 +428,9 @@ mod tests {
             store.account_credential_key(&account).unwrap(),
             Some(sha256_hex(&legacy))
         );
+        let events = store.api_events_after(0, 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].changed_id, "pull/42");
         drop(store);
         crate::tests::cleanup(&db);
     }
@@ -412,6 +458,48 @@ mod tests {
                 .host_paused_at
                 .as_deref(),
             Some("host time")
+        );
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_eight_backfills_events_without_resetting_automation_state() {
+        let db = crate::tests::temp_db("migration-eight");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=7 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "UPDATE automation_state SET stopped = 1, generation = 3 WHERE singleton = 1;
+             INSERT INTO observations VALUES (1, 'github', 'github.com', 'bot', 'pull/42', 1, 1, 'digest', '{}');
+             INSERT INTO action_log VALUES (1, 'action-1', 'key', 'confirmed', 'confirmed',
+                 'bot', NULL, 'sup', 'login', NULL, 'confirmed', 2);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert!(store.is_automation_stopped().unwrap());
+        assert_eq!(store.automation_generation().unwrap(), 3);
+        assert!(backup_path_for(&db, 7).exists());
+        let events = store.api_events_after(0, 10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            (
+                events[0].seq,
+                events[0].kind.as_str(),
+                events[0].changed_id.as_str()
+            ),
+            (1, "observation", "pull/42")
+        );
+        assert_eq!(
+            (
+                events[1].seq,
+                events[1].kind.as_str(),
+                events[1].changed_id.as_str()
+            ),
+            (2, "action", "action-1")
         );
         drop(store);
         crate::tests::cleanup(&db);
