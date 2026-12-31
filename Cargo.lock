@@ -48,6 +48,8 @@ dependencies = [
 name = "forge-connect"
 version = "0.1.0"
 dependencies = [
+ "forge-core",
+ "forge-store",
  "serde_json",
 ]
 

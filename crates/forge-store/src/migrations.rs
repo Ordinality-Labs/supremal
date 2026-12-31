@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -54,7 +54,7 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
     Ok(())
 }
 
-fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::Error> {
+pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::Error> {
     match version {
         1 => {
             let tx = conn.transaction()?;
@@ -120,6 +120,43 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
             tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
             tx.commit()?;
             Ok(())
+        }
+        2 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE action_grants (
+                    id TEXT PRIMARY KEY,
+                    actor TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    max_class TEXT NOT NULL,
+                    kinds TEXT NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    rate_limit_count INTEGER NOT NULL,
+                    rate_limit_window_ms INTEGER NOT NULL,
+                    issued_by TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE action_log (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    action_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    event_kind TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    initiator TEXT NOT NULL,
+                    agent TEXT,
+                    executor TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    grant_id TEXT,
+                    detail TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX idx_action_log_action ON action_log (action_id, seq);
+                CREATE INDEX idx_action_log_grant_sends ON action_log (grant_id, created_at_ms)
+                    WHERE state = 'sending';
+                INSERT INTO schema_migrations (version) VALUES (2);
+                PRAGMA user_version = 2;",
+            )?;
+            tx.commit()
         }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
