@@ -3,18 +3,28 @@
 //! All APIs speak in Supremal's own record types so additional backends can be
 //! added in F5 without leaking SQLite details.
 
+mod automation;
+pub mod ci_evidence;
+pub mod claim;
+mod credentials;
 pub mod error;
 pub mod migrations;
+pub mod profile;
+mod queue_pauses;
 pub mod records;
 mod rehearsal;
+pub mod result_applicability;
+pub mod review;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
+pub use automation::{AutomationFence, StopStoreSummary};
 pub use error::StoreError;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
+pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
 pub use records::{
     ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
     Observation, ObservationInput, RecordKind, ViewMeta, sha256_hex,
@@ -66,6 +76,14 @@ pub struct SqliteStore {
     _writer_lock: Option<WriterLock>,
 }
 
+pub struct ApiEvent {
+    pub seq: i64,
+    pub kind: String,
+    pub source_seq: i64,
+    pub changed_id: String,
+    pub state: Option<String>,
+}
+
 impl SqliteStore {
     /// Open the store for reading and writing, acquiring the single-writer lock.
     ///
@@ -73,6 +91,12 @@ impl SqliteStore {
     /// [`CURRENT_SCHEMA_VERSION`] without modifying them.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
+        #[cfg(unix)]
+        let profile = profile::Profile::from_database(&path);
+        #[cfg(unix)]
+        if let Some(profile) = &profile {
+            profile.secure_directory()?;
+        }
         let writer_lock = WriterLock::acquire(&path)?;
 
         // Check version read-only first when the file already exists so a newer
@@ -88,6 +112,10 @@ impl SqliteStore {
             }
         }
 
+        #[cfg(unix)]
+        if let Some(profile) = &profile {
+            profile.secure_database_files()?;
+        }
         let mut conn = Connection::open(&path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -96,11 +124,13 @@ impl SqliteStore {
         )?;
         migrations::migrate(&mut conn, &path)?;
 
-        Ok(Self {
+        let mut store = Self {
             conn,
             path,
             _writer_lock: Some(writer_lock),
-        })
+        };
+        store.finish_pending_stop()?;
+        Ok(store)
     }
 
     /// Open the store read-only without acquiring the writer lock.
@@ -224,6 +254,35 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
+    /// Read a bounded, ordered segment of the committed API change feed.
+    pub fn api_events_after(&self, after: i64, limit: u32) -> Result<Vec<ApiEvent>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.seq, e.kind, e.source_seq, COALESCE(a.action_id, o.native_id), a.state
+               FROM api_events e
+               LEFT JOIN action_log a ON e.kind = 'action' AND a.seq = e.source_seq
+               LEFT JOIN observations o ON e.kind = 'observation' AND o.seq = e.source_seq
+              WHERE e.seq > ?1 ORDER BY e.seq LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after, limit], |row| {
+            Ok(ApiEvent {
+                seq: row.get(0)?,
+                kind: row.get(1)?,
+                source_seq: row.get(2)?,
+                changed_id: row.get(3)?,
+                state: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn latest_api_event(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM api_events", [], |row| {
+                row.get(0)
+            })?)
+    }
+
     /// Clear all derived view tables and rebuild them atomically by replaying
     /// the observation log through the versioned `projector` function.
     ///
@@ -247,6 +306,11 @@ impl SqliteStore {
 
         for obs in &observations {
             for record in projector(obs) {
+                if record.kind == RecordKind::Claim
+                    && !automation::claim_is_current(&tx, &self.path, obs.seq)?
+                {
+                    continue;
+                }
                 let sql = format!(
                     "INSERT INTO {} (id, source_seq, payload)
                      VALUES (?1, ?2, ?3)
@@ -302,6 +366,9 @@ impl SqliteStore {
 
     /// List all derived view records of a given [`RecordKind`] ordered by ID.
     pub fn list_view_records(&self, kind: RecordKind) -> Result<Vec<DerivedRecord>, StoreError> {
+        if kind == RecordKind::Claim && self.is_automation_stopped()? {
+            return Ok(Vec::new());
+        }
         let sql = format!(
             "SELECT id, source_seq, payload FROM {} ORDER BY id ASC",
             kind.table_name()
@@ -365,24 +432,7 @@ impl SqliteStore {
         entry: &NewActionLogEntry,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
-        let changed = tx.execute(
-            "UPDATE actions SET state = ?1, outcome = ?2, updated_at_ms = ?3
-              WHERE id = ?4 AND idempotency_key = ?5 AND state = ?6",
-            params![
-                entry.state,
-                outcome,
-                entry.created_at_ms,
-                entry.action_id,
-                entry.idempotency_key,
-                previous_state
-            ],
-        )?;
-        if changed != 1 {
-            return Err(StoreError::InvalidInput(
-                "action state or identity does not match".to_owned(),
-            ));
-        }
-        insert_action_log(&tx, entry)?;
+        update_action_with_log(&tx, previous_state, outcome, entry)?;
         tx.commit()?;
         Ok(())
     }
@@ -398,11 +448,23 @@ impl SqliteStore {
     }
 
     pub fn save_grant(&mut self, grant: &GrantRecord) -> Result<(), StoreError> {
-        self.conn.execute(
+        self.save_grant_for_generation(grant, self.automation_generation()?)
+    }
+
+    pub fn save_grant_for_generation(
+        &mut self,
+        grant: &GrantRecord,
+        generation: i64,
+    ) -> Result<(), StoreError> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped);
+        }
+        let changed = self.conn.execute(
             "INSERT INTO action_grants
                 (id, actor, repository, max_class, kinds, expires_at_ms, rate_limit_count,
                  rate_limit_window_ms, issued_by, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+             FROM automation_state WHERE singleton = 1 AND NOT stopped AND generation = ?11
              ON CONFLICT(id) DO UPDATE SET
                 actor = excluded.actor, repository = excluded.repository,
                 max_class = excluded.max_class, kinds = excluded.kinds,
@@ -410,12 +472,18 @@ impl SqliteStore {
                 rate_limit_window_ms = excluded.rate_limit_window_ms, issued_by = excluded.issued_by",
             params![grant.id, grant.actor, grant.repository, grant.max_class, grant.kinds,
                 grant.expires_at_ms, grant.rate_limit_count, grant.rate_limit_window_ms,
-                grant.issued_by, grant.created_at_ms],
+                grant.issued_by, grant.created_at_ms, generation],
         )?;
+        if changed != 1 {
+            return Err(StoreError::AutomationStopped);
+        }
         Ok(())
     }
 
     pub fn get_grant(&self, id: &str) -> Result<Option<GrantRecord>, StoreError> {
+        if self.is_automation_stopped()? {
+            return Ok(None);
+        }
         Ok(self
             .conn
             .query_row(&format!("{GRANT_SELECT} WHERE id = ?1"), [id], grant_row)
@@ -423,6 +491,9 @@ impl SqliteStore {
     }
 
     pub fn list_grants(&self) -> Result<Vec<GrantRecord>, StoreError> {
+        if self.is_automation_stopped()? {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare(&format!("{GRANT_SELECT} ORDER BY id"))?;
         Ok(stmt.query_map([], grant_row)?.collect::<Result<_, _>>()?)
     }
@@ -552,6 +623,32 @@ fn insert_action(conn: &Connection, action: &NewAction) -> Result<(), StoreError
         ],
     )?;
     Ok(())
+}
+
+fn update_action_with_log(
+    conn: &Connection,
+    previous_state: &str,
+    outcome: Option<&str>,
+    entry: &NewActionLogEntry,
+) -> Result<(), StoreError> {
+    let changed = conn.execute(
+        "UPDATE actions SET state = ?1, outcome = ?2, updated_at_ms = ?3
+          WHERE id = ?4 AND idempotency_key = ?5 AND state = ?6",
+        params![
+            entry.state,
+            outcome,
+            entry.created_at_ms,
+            entry.action_id,
+            entry.idempotency_key,
+            previous_state
+        ],
+    )?;
+    if changed != 1 {
+        return Err(StoreError::InvalidInput(
+            "action state or identity does not match".to_owned(),
+        ));
+    }
+    insert_action_log(conn, entry)
 }
 
 fn insert_action_log(conn: &Connection, entry: &NewActionLogEntry) -> Result<(), StoreError> {
