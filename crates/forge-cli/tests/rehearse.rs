@@ -143,6 +143,21 @@ fn discovery_skips_unrelated_local_branches() {
 }
 
 #[test]
+fn discovery_does_not_count_already_merged_branches_against_head_limit() {
+    let repo = Repo::new();
+    repo.git(&["branch", "already-merged"]);
+    repo.git(&["commit", "--allow-empty", "-m", "Move trunk"]);
+    repo.branch("open", "open\n");
+    let data = json(
+        &repo.run("rehearse", &["--max-heads", "1", "--json"], 0),
+        "rehearse",
+        true,
+    );
+    assert_eq!(data["coverage"]["heads_total"], 1);
+    assert_eq!(data["trunk"][0]["right"], "open");
+}
+
+#[test]
 fn rehearsal_distinguishes_clean_incomplete_and_errors() {
     let repo = Repo::new();
     let empty = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);

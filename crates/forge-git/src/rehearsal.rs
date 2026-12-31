@@ -146,13 +146,19 @@ fn command_error(args: &[&str], stderr: impl Into<String>) -> GitError {
     }
 }
 
-/// Return full local branch ref names and their commit IDs in refname order.
-pub fn local_heads(repo: &Path) -> Result<Vec<(String, String)>, GitError> {
-    let args = [
-        "for-each-ref",
-        "--format=%(objectname) %(refname)",
-        "refs/heads/",
-    ];
+/// Return full local branch ref names and commit IDs in refname order,
+/// excluding branches already merged into the supplied trunk, if any.
+pub fn local_heads(repo: &Path, trunk: Option<&str>) -> Result<Vec<(String, String)>, GitError> {
+    let mut args = vec!["for-each-ref", "--format=%(objectname) %(refname)"];
+    if let Some(trunk) = trunk {
+        if !is_oid(trunk.as_bytes()) {
+            return Err(GitError::InvalidArg(
+                "branch discovery requires a full trunk commit ID".into(),
+            ));
+        }
+        args.extend(["--no-merged", trunk]);
+    }
+    args.push("refs/heads/");
     let out = checked_output(&args, run_git(Some(repo), &args, None, false)?)?;
     String::from_utf8_lossy(&out)
         .lines()

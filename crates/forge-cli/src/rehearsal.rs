@@ -127,17 +127,16 @@ type Labels = HashMap<String, String>;
 type Inputs = (String, Vec<String>, Labels);
 
 fn inputs(options: &Options<'_>) -> Result<Inputs, forge_git::GitError> {
-    let mut branches = Vec::new();
-    if options.trunk.is_none() || options.heads.is_empty() {
-        branches = forge_git::local_heads(options.repo)?;
-    }
-    let trunk_ref = options.trunk.unwrap_or_else(|| {
+    let trunk_ref = if let Some(trunk) = options.trunk {
+        trunk
+    } else {
+        let branches = forge_git::local_heads(options.repo, None)?;
         if branches.iter().any(|(name, _)| name == "refs/heads/main") {
             "refs/heads/main"
         } else {
             "HEAD"
         }
-    });
+    };
     let mut revs = vec![trunk_ref];
     revs.extend(&options.heads);
     let commits = forge_git::resolve_commits(options.repo, &revs)?;
@@ -145,8 +144,8 @@ fn inputs(options: &Options<'_>) -> Result<Inputs, forge_git::GitError> {
     let trunk = commits.next().expect("trunk");
     let candidates: Vec<_> = if options.heads.is_empty() {
         let mut discovered = Vec::new();
-        for (name, oid) in branches {
-            if oid != trunk && forge_git::share_history(options.repo, &trunk, &oid)? {
+        for (name, oid) in forge_git::local_heads(options.repo, Some(&trunk))? {
+            if forge_git::share_history(options.repo, &trunk, &oid)? {
                 discovered.push((name.trim_start_matches("refs/heads/").to_owned(), oid));
             }
         }

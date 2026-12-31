@@ -5,8 +5,9 @@ The single-machine core is open source under [Apache-2.0](LICENSE). Team and hos
 
 ## Rehearse open changes
 
-`sup rehearse --repo .` checks local branch heads against `main` (or `HEAD` if
-there is no local `main`), then compares heads that passed that check. To choose
+`sup rehearse --repo .` checks unmerged local branch heads that share history with
+`main` (or `HEAD` if there is no local `main`), then compares heads that passed
+that check. To choose
 revisions, pass `--trunk <rev>` and repeat `--head <rev>`. Use `--db <path>` to
 reuse comparisons for unchanged commits across runs. The default limits are 200
 heads and 60 seconds; use `--max-heads` and `--timeout-secs` to override them.
