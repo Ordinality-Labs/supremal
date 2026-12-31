@@ -1045,3 +1045,109 @@ fn derived_preview_emits_envelope_for_resolved_noop_and_refused_cases() {
     // Source repository stayed completely read-only.
     assert_eq!(git(&["status", "--porcelain"]), "");
 }
+
+#[test]
+fn rehearse_without_observations_emits_v1_envelope_and_exits_0() {
+    let text = run(&["rehearse"]);
+    assert_eq!(text.status.code(), Some(0));
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    assert!(stdout.contains("Advisory only."));
+    assert!(stdout.contains("No rehearsal observations available."));
+
+    let json = run(&["rehearse", "--json"]);
+    assert_eq!(json.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(body["schema"], "ordinality.forge.v1");
+    assert_eq!(body["command"], "rehearse");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["advisory"], true);
+    assert_eq!(body["data"]["incomplete"], false);
+    assert_eq!(body["data"]["independent"], serde_json::json!([]));
+    assert_eq!(body["data"]["ordered"], serde_json::json!([]));
+    assert_eq!(body["data"]["unrehearsed"], serde_json::json!([]));
+}
+
+#[test]
+fn rehearse_exits_2_when_unrehearsed_changes_exist_and_redacts_secrets() {
+    let seeded = concat!("ghp_", "mockRehearseToken0123456789");
+    let snapshot = serde_json::json!({
+        "changes": [
+            {"id": "indep-1", "diff_size": 12, "rehearsal": {"state": "rehearsed"}},
+            {"id": "hub", "agent": "bot-a", "diff_size": 40, "rehearsal": {"state": "rehearsed"}},
+            {"id": "leaf-a", "agent": "bot-a", "diff_size": 30, "rehearsal": {"state": "rehearsed"}},
+            {"id": "leaf-b", "agent": "bot-b", "diff_size": 15, "rehearsal": {"state": "rehearsed"}},
+            {"id": format!("skipped-{seeded}"), "diff_size": 10, "rehearsal": {"state": "unrehearsed", "kind": "timeout", "limit_secs": 60}}
+        ],
+        "conflicts": [
+            {"change_a": "hub", "change_b": "leaf-a", "paths": ["scripts/ci-scope.sh"]},
+            {"change_a": "hub", "change_b": "leaf-b", "paths": ["scripts/file-size-ratchet-baseline.json"]}
+        ],
+        "derived_files": [
+            {"path": "scripts/file-size-ratchet-baseline.json", "rule": "add_differences"}
+        ]
+    });
+
+    let path = std::env::temp_dir().join(format!("sup-rehearse-test-{}.json", std::process::id()));
+    std::fs::write(&path, snapshot.to_string()).unwrap();
+    let path_str = path.to_str().unwrap();
+
+    let json = run(&["rehearse", "--input", path_str, "--json"]);
+    let text = run(&["rehearse", "--input", path_str]);
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(json.status.code(), Some(2));
+    assert_eq!(text.status.code(), Some(2));
+
+    let raw_json = String::from_utf8(json.stdout).unwrap();
+    assert!(!raw_json.contains(seeded));
+    assert!(raw_json.contains("[REDACTED]"));
+
+    let body: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(body["schema"], "ordinality.forge.v1");
+    assert_eq!(body["command"], "rehearse");
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["data"]["advisory"], true);
+    assert_eq!(body["data"]["incomplete"], true);
+    assert_eq!(body["data"]["independent"][0]["id"], "indep-1");
+    assert_eq!(body["data"]["independent"][0]["delay"], 0);
+    assert_eq!(body["data"]["ordered"][0]["id"], "leaf-b");
+    assert_eq!(body["data"]["ordered"][1]["id"], "leaf-a");
+    assert_eq!(body["data"]["ordered"][2]["id"], "hub");
+    assert_eq!(
+        body["data"]["derived_file_suggestions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        body["data"]["combine_suggestions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(body["data"]["unrehearsed"][0]["reason_code"], "timeout");
+}
+
+#[test]
+fn rehearse_rejects_bad_arguments_and_unreadable_input() {
+    for args in [
+        &["rehearse", "extra"][..],
+        &["rehearse", "--input", "--json"][..],
+        &["rehearse", "--unknown"][..],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(64));
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .contains("Usage: sup rehearse")
+        );
+    }
+    let missing = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/nonexistent.json");
+    let out = run(&["rehearse", "--input", missing, "--json"]);
+    assert_eq!(out.status.code(), Some(74));
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+}
