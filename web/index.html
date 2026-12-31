@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Supremal</title>
+  <link rel="stylesheet" href="/tokens.css">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/messages.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#landing-panel" data-message="skip"></a>
+  <header class="masthead">
+    <div class="frame masthead-inner">
+      <div class="wordmark"><span aria-hidden="true">◆</span> <strong data-message="brand"></strong></div>
+      <div role="tablist" data-label="forgeViews">
+        <button type="button" role="tab" id="landing-tab" aria-controls="landing-panel" aria-selected="true" data-view="landing" data-message="landing"></button>
+        <button type="button" role="tab" id="trunk-tab" aria-controls="trunk-panel" aria-selected="false" data-view="trunk" data-message="trunk" tabindex="-1"></button>
+        <button type="button" role="tab" id="reviews-tab" aria-controls="reviews-panel" aria-selected="false" data-view="reviews" data-message="reviews" tabindex="-1"></button>
+      </div>
+      <div class="toolbar" role="group" data-label="viewControls">
+        <button type="button" id="commands-button" aria-haspopup="dialog" aria-controls="command-palette" aria-keyshortcuts="Control+K Meta+K" data-message="commands"></button>
+        <button type="button" id="utc-toggle" aria-pressed="false" data-message="showUtc"></button>
+      </div>
+    </div>
+  </header>
+  <main class="frame">
+    <div id="landing-panel" role="tabpanel" aria-labelledby="landing-tab" tabindex="0">
+      <h1 data-message="landing"></h1>
+      <div class="view-status"></div>
+      <div class="content"><noscript>Enable JavaScript to display local forge observations.</noscript></div>
+    </div>
+    <div id="trunk-panel" role="tabpanel" aria-labelledby="trunk-tab" tabindex="0" hidden>
+      <h1 data-message="trunk"></h1>
+      <div class="view-status"></div>
+      <div class="content"></div>
+    </div>
+    <div id="reviews-panel" role="tabpanel" aria-labelledby="reviews-tab" tabindex="0" hidden>
+      <h1 data-message="reviews"></h1>
+      <div class="view-status"></div>
+      <div class="content"></div>
+    </div>
+  </main>
+  <div id="live-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+  <dialog id="command-palette" role="dialog" aria-modal="true" aria-labelledby="command-title">
+    <h2 id="command-title" data-message="commands"></h2>
+    <label for="command-search" data-message="searchCommands"></label>
+    <input id="command-search" type="text" role="combobox" aria-expanded="true" aria-controls="command-options" aria-autocomplete="list" autocomplete="off">
+    <p id="command-matches" role="status" aria-live="polite" aria-atomic="true"></p>
+    <ul id="command-options" role="listbox" data-label="matchingCommands"></ul>
+    <label><input id="character-shortcuts" type="checkbox" checked> <span data-message="enableCharacterShortcuts"></span></label>
+    <button type="button" id="command-close" data-message="close"></button>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,322 @@
+use super::*;
+
+fn snapshot() -> Value {
+    serde_json::from_str(include_str!("../../../../fixtures/ui-view.json")).unwrap()
+}
+
+#[test]
+fn embedded_assets_are_local() {
+    for asset in [INDEX, TOKENS, CSS, MESSAGES, SCRIPT] {
+        assert!(!asset.trim().is_empty());
+        assert!(!asset.contains("http://"));
+        assert!(!asset.contains("https://"));
+    }
+    for asset in ["/tokens.css", "/app.css", "/messages.js", "/app.js"] {
+        assert!(INDEX.contains(asset));
+    }
+    assert!(INDEX.find("/messages.js").unwrap() < INDEX.find("/app.js").unwrap());
+}
+
+#[test]
+fn loopback_serves_assets_and_views() {
+    let views = Views::from_json(&snapshot()).unwrap();
+    let server = WebServer::bind(0, &views).unwrap();
+    let address = server.listener.local_addr().unwrap();
+    assert_eq!(address.ip(), Ipv4Addr::LOCALHOST);
+    let paths = [
+        ("/", "text/html; charset=utf-8", INDEX),
+        ("/index.html", "text/html; charset=utf-8", INDEX),
+        ("/tokens.css", "text/css; charset=utf-8", TOKENS),
+        ("/app.css", "text/css; charset=utf-8", CSS),
+        ("/messages.js", "text/javascript; charset=utf-8", MESSAGES),
+        ("/app.js", "text/javascript; charset=utf-8", SCRIPT),
+        ("/api/v1/views/landing", "application/json", &server.landing),
+        ("/api/v1/views/trunk", "application/json", &server.trunk),
+        ("/api/v1/views/reviews", "application/json", "null"),
+        ("/api/diff", "application/json", "null"),
+        ("/api/views", "application/json", &server.views),
+        ("/nonexistent", TEXT, "Not found."),
+    ];
+    for (path, content_type, body) in paths {
+        let headers = format!("Authorization: Bearer {}\r\n", server.session_token());
+        let response = request(&server, path, &headers);
+        let (head, actual_body) = response.split_once("\r\n\r\n").unwrap();
+        let status = if path == "/nonexistent" {
+            "404 Not Found"
+        } else {
+            "200 OK"
+        };
+        assert!(head.starts_with(&format!("HTTP/1.1 {status}\r\n")));
+        assert!(head.contains(&format!("\r\nContent-Type: {content_type}\r\n")));
+        assert!(head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())));
+        assert!(head.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+        assert_eq!(actual_body, body);
+        assert!(request(&server, path, "").starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+    }
+}
+
+#[test]
+fn review_diff_round_trips_and_uses_the_same_authenticated_views_and_csp() {
+    let mut view = snapshot();
+    let diff = json!({
+        "base_rev": "trunk",
+        "head_rev": "head",
+        "compared_against_rev": "reviewed",
+        "trunk_changes_removed": true,
+        "files": [{"path": "<svg onload=alert(1)>", "hunks": []}],
+        "comments": [],
+    });
+    view["diff"] = diff.clone();
+    let parsed = Views::from_json(&view).unwrap();
+    assert_eq!(parsed.to_json(), view);
+    let server = WebServer::bind(0, &parsed).unwrap();
+    let headers = format!("Authorization: Bearer {}\r\n", server.session_token());
+    for (path, expected) in [
+        ("/api/views", &view),
+        ("/api/diff", &diff),
+        ("/api/v1/views/reviews", &diff),
+    ] {
+        assert!(request(&server, path, "").starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        let response = request(&server, path, &headers);
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(headers.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+        assert_eq!(&serde_json::from_str::<Value>(body).unwrap(), expected);
+    }
+    view["diff"]["files"] = json!("not an array");
+    assert_eq!(
+        Views::from_json(&view).unwrap_err(),
+        "expected a review diff with revisions and files"
+    );
+}
+
+fn request(server: &WebServer, path: &str, headers: &str) -> String {
+    let address = server.listener.local_addr().unwrap();
+    let mut stream = TcpStream::connect(address).unwrap();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            server.handle(server.listener.accept().unwrap().0).unwrap();
+        });
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\n{headers}\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        worker.join().unwrap();
+        response
+    })
+}
+
+#[test]
+fn session_url_bootstraps_a_private_cookie_for_one_launch() {
+    let server = WebServer::bind(0, &Views::default()).unwrap();
+    let other = WebServer::bind(0, &Views::default()).unwrap();
+    let token = server.session_token();
+    assert_eq!(token.len(), 64);
+    assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(token != other.session_token());
+
+    let url = server.url();
+    let path = url.strip_prefix(&server.origin).unwrap();
+    let redirect = request(&server, path, "");
+    assert!(redirect.starts_with("HTTP/1.1 303 See Other\r\n"));
+    assert!(redirect.contains("\r\nLocation: /\r\n"));
+    assert!(redirect.contains("\r\nReferrer-Policy: no-referrer\r\n"));
+    assert!(redirect.contains(&format!(
+        "\r\nSet-Cookie: sup_session_{}={token}; HttpOnly; SameSite=Strict; Path=/\r\n",
+        server.port
+    )));
+    let cookie = format!(
+        "Cookie: unrelated=1; sup_session_{}={token}\r\n",
+        server.port
+    );
+    for path in [
+        "/",
+        "/messages.js",
+        "/app.js",
+        "/api/v1/views/landing",
+        "/api/v1/views/trunk",
+    ] {
+        assert!(request(&server, path, &cookie).starts_with("HTTP/1.1 200 OK\r\n"));
+    }
+    assert!(request(&other, "/", &cookie).starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+    let shared_cookie_jar = format!(
+        "Cookie: sup_session_{}={token}; sup_session_{}={}\r\n",
+        server.port,
+        other.port,
+        other.session_token()
+    );
+    for instance in [&server, &other] {
+        assert!(
+            request(instance, "/api/v1/views/landing", &shared_cookie_jar)
+                .starts_with("HTTP/1.1 200 OK\r\n")
+        );
+    }
+    let wrong_name = format!("Cookie: sup_session_{}={token}\r\n", other.port);
+    assert!(request(&server, "/", &wrong_name).starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+    let bearer = format!("Authorization: Bearer {}\r\n", other.session_token());
+    assert!(request(&server, "/", &bearer).starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+    for path in ["/?token=wrong", "/api/v1/views/trunk?token=wrong"] {
+        let response = request(&server, path, "");
+        assert!(response.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        assert!(!response.contains("Set-Cookie:"));
+    }
+}
+
+#[test]
+fn rejects_other_hosts_and_origins_and_non_read_requests() {
+    let server = WebServer::bind(0, &Views::default()).unwrap();
+    let host = &server.host;
+    let origin = &server.origin;
+    let auth = format!("Authorization: Bearer {}", server.session_token());
+    assert_eq!(
+        server
+            .route(&format!(
+                "GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n{auth}"
+            ))
+            .0,
+        "200 OK"
+    );
+    for headers in [
+        "Accept: */*".into(),
+        "Host: another.invalid".into(),
+        format!("Host: {host}\r\nOrigin: http://another.invalid"),
+        format!("Host: {host}\r\nHost: {host}"),
+        format!("Host: {host}\r\nSec-Fetch-Site: cross-site"),
+    ] {
+        assert_eq!(
+            server.route(&format!("GET / HTTP/1.1\r\n{headers}\r\n{auth}")),
+            FORBIDDEN,
+            "{headers}"
+        );
+    }
+    assert_eq!(
+        server
+            .route(&format!("POST / HTTP/1.1\r\nHost: {host}\r\n{auth}"))
+            .0,
+        "405 Method Not Allowed"
+    );
+    assert_eq!(server.route("MALFORMED"), BAD_REQUEST);
+}
+
+#[test]
+fn port_80_accepts_default_port_forms_only_for_matching_loopback_hosts() {
+    let mut server = WebServer::bind(0, &Views::default()).unwrap();
+    server.port = 80;
+    let auth = format!("Authorization: Bearer {}", server.session_token());
+    let status = |host: &str, origin: &str| {
+        server
+            .route(&format!(
+                "GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n{auth}"
+            ))
+            .0
+    };
+    for (bare, explicit) in [
+        ("127.0.0.1", "127.0.0.1:80"),
+        ("localhost", "localhost:80"),
+        ("[::1]", "[::1]:80"),
+    ] {
+        for host in [bare, explicit] {
+            for authority in [bare, explicit] {
+                assert_eq!(status(host, &format!("http://{authority}")), "200 OK");
+            }
+        }
+    }
+    for (host, origin) in [
+        ("127.0.0.1:8080", "http://127.0.0.1"),
+        ("127.0.0.1", "http://127.0.0.1:8080"),
+        ("localhost", "http://127.0.0.1"),
+        (
+            "localhost.attacker.invalid",
+            "http://localhost.attacker.invalid:80",
+        ),
+        ("[::1]", "https://[::1]"),
+    ] {
+        assert_eq!(status(host, origin), "403 Forbidden");
+    }
+}
+
+#[test]
+fn landing_prioritizes_groups_and_retains_required_row_data() {
+    let mut fixture = snapshot();
+    fixture["landing"]["groups"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    let view = Views::from_json(&fixture).unwrap().landing.to_json();
+    let groups = view["groups"].as_array().unwrap();
+    let names: Vec<_> = groups
+        .iter()
+        .map(|group| group["bucket"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["decide", "repair", "wait", "unknown"]);
+    for group in groups {
+        assert_eq!(group["count"], 1);
+        for field in ["change", "account", "repository", "reason", "age"] {
+            assert!(group["changes"][0].get(field).is_some(), "{field}");
+        }
+    }
+    assert_eq!(groups[0]["changes"][0]["account"], "工程 & QA");
+    assert_eq!(view["trunk"]["verdict"], "broken");
+    assert_eq!(view["open_incident"]["id"], "INC-42");
+    assert_eq!(view["open_incident"]["batch_ran_check"], false);
+}
+
+#[test]
+fn trunk_preserves_verdict_history_breakages_and_exposure() {
+    let fixture = snapshot();
+    let view = Views::from_json(&fixture).unwrap().trunk.to_json();
+    assert_eq!(view, fixture["trunk"]);
+    assert_eq!(view["checks"][0]["verdict"], "fail");
+    assert_eq!(view["checks"][0]["history"][2]["verdict"], "not_evaluated");
+    assert_eq!(view["breakages"][0]["repairing_change"], "PR #206");
+    assert_eq!(view["exposure"][0]["skipped_paths"][0], "docs/**");
+}
+
+#[test]
+fn distinguishes_empty_partial_offline_and_invalid_data() {
+    let empty = Views::default().to_json();
+    assert_eq!(empty["landing"]["data_status"], "empty");
+    assert_eq!(empty["trunk"]["data_status"], "empty");
+    assert_eq!(empty["landing"]["trunk"], Value::Null);
+    assert_eq!(empty["landing"]["groups"][0]["count"], 0);
+    assert_eq!(empty["trunk"]["checks"], json!([]));
+    assert_eq!(Views::from_json(&empty).unwrap().to_json(), empty);
+    let mut fixture = snapshot();
+    fixture["landing"]["data_status"] = json!("partial");
+    fixture["landing"]["missing_sources"] = json!(["queue"]);
+    fixture["trunk"]["data_status"] = json!("offline");
+    assert_eq!(Views::from_json(&fixture).unwrap().to_json(), fixture);
+    fixture["trunk"]["data_status"] = json!("typo");
+    assert_eq!(
+        Views::from_json(&fixture).unwrap_err(),
+        "invalid data status"
+    );
+}
+
+#[test]
+fn builds_and_serializes_200_rows_under_budget() {
+    let mut fixture = snapshot();
+    let groups = fixture["landing"]["groups"].as_array_mut().unwrap();
+    for group in groups {
+        let row = group["changes"][0].clone();
+        group["changes"] = json!(vec![row; 50]);
+    }
+    let mut times = Vec::new();
+    for _ in 0..20 {
+        let start = Instant::now();
+        let view = Views::from_json(&fixture).unwrap().landing.to_json();
+        let body = view.to_string();
+        times.push(start.elapsed());
+        assert_eq!(body.matches("\"account\"").count(), 200);
+    }
+    times.sort_unstable();
+    let p95 = times[18];
+    assert!(
+        p95 < Duration::from_secs(1),
+        "200-row build and serialization p95: {p95:?}"
+    );
+}
