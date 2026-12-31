@@ -157,7 +157,7 @@ pub(crate) fn resume(args: &[String]) -> ExitCode {
         eprintln!("Automation was not resumed.");
         return ExitCode::from(EXIT_FAILED);
     }
-    match SqliteStore::open(path).and_then(|mut store| store.resume_automation(ActorRole::Human)) {
+    match SqliteStore::resume_at_path(&path, ActorRole::Human) {
         Ok(()) => {
             println!("Automation enabled. Revoked grants and claims were not restored.");
             ExitCode::from(EXIT_OK)

@@ -298,6 +298,12 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Use the same bounded SQLite control connection as stop, without opening
+    /// another service writer or running migrations.
+    pub fn resume_at_path(path: &Path, role: ActorRole) -> Result<(), StoreError> {
+        Self::open_stop_report(path)?.resume_automation(role)
+    }
+
     /// The caller must authenticate the local operator before invoking this.
     pub fn resume_automation(&mut self, role: ActorRole) -> Result<(), StoreError> {
         validate_automation_resume(role)
@@ -330,6 +336,22 @@ impl SqliteStore {
 mod tests {
     use super::*;
     use crate::{DerivedRecord, ObservationInput, RecordKind};
+
+    #[test]
+    fn human_can_resume_without_releasing_the_service_writer() {
+        let db = crate::tests::temp_db("resume-service-writer");
+        let store = SqliteStore::open(&db).unwrap();
+        SqliteStore::stop_at_path(&db, 42, "operator", "test")
+            .unwrap()
+            .unwrap();
+        assert!(SqliteStore::resume_at_path(&db, ActorRole::Agent).is_err());
+        assert!(store.is_automation_stopped().unwrap());
+        SqliteStore::resume_at_path(&db, ActorRole::Human).unwrap();
+        assert!(!store.is_automation_stopped().unwrap());
+        drop(store);
+        let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
+        crate::tests::cleanup(&db);
+    }
 
     #[test]
     fn locked_sqlite_defers_cleanup_but_never_reenables_automation() {
