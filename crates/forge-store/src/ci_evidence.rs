@@ -122,6 +122,7 @@ mod tests {
              DROP TABLE push_record_refs;
              DROP TABLE push_records;
              DROP TABLE repo_refs;
+             DROP TABLE runner_report_deliveries;
              DROP TABLE runner_job_logs;
              DROP TABLE runner_jobs;
              DROP TABLE runners;

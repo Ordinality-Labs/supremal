@@ -10,7 +10,8 @@ use crate::records::{RecordKind, sha256_hex};
 /// Current schema version understood by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = PUSH_SCHEMA_VERSION;
 
-const PUSH_SCHEMA_VERSION: u32 = 19;
+const PUSH_SCHEMA_VERSION: u32 = 20;
+pub(crate) const RUNNER_REPORT_SCHEMA_VERSION: u32 = 19;
 pub(crate) const RUNNER_SCHEMA_VERSION: u32 = 18;
 const BUDGET_SCHEMA_VERSION: u32 = 17;
 pub(crate) const DISPATCH_RUNS_SCHEMA_VERSION: u32 = 16;
@@ -547,6 +548,23 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        RUNNER_REPORT_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE runner_report_deliveries (
+                    stream_id TEXT NOT NULL,
+                    attempt INTEGER NOT NULL CHECK (attempt > 0),
+                    payload_id TEXT NOT NULL,
+                    tries INTEGER NOT NULL CHECK (tries > 0),
+                    delivered INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0, 1)),
+                    last_error TEXT,
+                    PRIMARY KEY (stream_id, attempt)
+                );
+                INSERT INTO schema_migrations (version) VALUES (19);
+                PRAGMA user_version = 19;",
+            )?;
+            tx.commit()
+        }
         PUSH_SCHEMA_VERSION => {
             let tx = conn.transaction()?;
             tx.execute_batch(
@@ -576,8 +594,8 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                     kind TEXT NOT NULL CHECK (kind IN ('notify', 'index')),
                     PRIMARY KEY (push_id, kind)
                 );
-                INSERT INTO schema_migrations (version) VALUES (19);
-                PRAGMA user_version = 19;",
+                INSERT INTO schema_migrations (version) VALUES (20);
+                PRAGMA user_version = 20;",
             )?;
             tx.commit()
         }
@@ -964,6 +982,7 @@ mod tests {
              DROP TABLE push_record_refs;
              DROP TABLE push_records;
              DROP TABLE repo_refs;
+             DROP TABLE runner_report_deliveries;
              DROP TABLE runner_job_logs;
              DROP TABLE runner_jobs;
              DROP TABLE runners;
