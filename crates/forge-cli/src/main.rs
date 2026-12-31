@@ -126,15 +126,12 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    if command != "doctor" {
-        match forge_store::queue_pause_warnings() {
-            Ok(warnings) => {
-                for warning in warnings {
-                    eprintln!("WARNING: {}. Run sup doctor.", redact_secrets(&warning));
-                }
-            }
-            Err(_) => eprintln!("WARNING: could not read queue pause state. Run sup doctor."),
-        }
+    if matches!(command, "init" | "trunk" | "next" | "incident")
+        || (command == "why" && !positional.is_empty())
+        || (command == "suggest" && positional == ["order"])
+        || (command == "report" && positional == ["landing"])
+    {
+        warn_on_startup_pause();
     }
 
     match command {
@@ -155,6 +152,17 @@ fn main() -> ExitCode {
             eprintln!("Unknown command: {}", redact_secrets(command));
             ExitCode::from(EXIT_USAGE)
         }
+    }
+}
+
+fn warn_on_startup_pause() {
+    match forge_store::queue_pause_warnings() {
+        Ok(warnings) => {
+            for warning in warnings {
+                eprintln!("WARNING: {}. Run sup doctor.", redact_secrets(&warning));
+            }
+        }
+        Err(_) => eprintln!("WARNING: could not read queue pause state. Run sup doctor."),
     }
 }
 

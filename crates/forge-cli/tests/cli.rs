@@ -63,6 +63,44 @@ fn startup_and_doctor_warn_about_an_uncleared_pause() {
 }
 
 #[test]
+fn rehearsal_commands_warn_on_startup_but_usage_and_version_stay_quiet() {
+    let root = std::env::temp_dir().join(format!("sup-rehearse-pause-{}", std::process::id()));
+    let path = root.join("forge.db");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .env("SUP_STORE_PATH", &path)
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let mut store = forge_store::SqliteStore::open(&path).unwrap();
+    store
+        .record_queue_pause("owner/repo", "incident", 100)
+        .unwrap();
+    for args in [
+        &["rehearse", "--repo", "missing", "--json"][..],
+        &["next", "--head", "repair", "--repo", "missing", "--json"][..],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(74));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("WARNING: owner/repo"));
+        let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(data["command"], args[0]);
+    }
+    for args in [
+        &[][..],
+        &["--version", "--json"][..],
+        &["rehearse", "--invalid"][..],
+        &["next", "--head"][..],
+    ] {
+        assert!(!String::from_utf8_lossy(&run(args).stderr).contains("WARNING:"));
+    }
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn all_six_commands_emit_valid_envelope_json_and_text() {
     let cases = [
         (&["init"][..], "init"),
