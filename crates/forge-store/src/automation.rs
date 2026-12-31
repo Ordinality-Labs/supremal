@@ -304,16 +304,24 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Use the same bounded SQLite control connection as stop, without opening
-    /// another service writer or running migrations.
+    /// Use the bounded control connection for a current store. A latched
+    /// legacy store needs the normal writer open to migrate and revoke first.
     pub fn resume_at_path(path: &Path, role: ActorRole) -> Result<(), StoreError> {
-        Self::open_stop_report(path)?.resume_automation(role)
+        require_human_resume(role)?;
+        let mut store = Self::open_stop_report(path)?;
+        if store.schema_version()? < crate::CURRENT_SCHEMA_VERSION {
+            if !marker(path).try_exists()? {
+                return Ok(());
+            }
+            drop(store);
+            store = Self::open(path)?;
+        }
+        store.resume_automation(role)
     }
 
     /// The caller must authenticate the local operator before invoking this.
     pub fn resume_automation(&mut self, role: ActorRole) -> Result<(), StoreError> {
-        validate_automation_resume(role)
-            .map_err(|_| StoreError::InvalidInput("a person must resume automation".to_owned()))?;
+        require_human_resume(role)?;
         let _fence = exclusive_fence(&self.path)?;
         if self.is_automation_stopped()? {
             // Finish any deferred cleanup before reopening the fence.
@@ -338,6 +346,11 @@ impl SqliteStore {
     }
 }
 
+fn require_human_resume(role: ActorRole) -> Result<(), StoreError> {
+    validate_automation_resume(role)
+        .map_err(|_| StoreError::InvalidInput("a person must resume automation".to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +369,51 @@ mod tests {
         assert!(!store.is_automation_stopped().unwrap());
         drop(store);
         let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn human_can_resume_a_latched_v5_store_and_revoke_old_grants() {
+        let db = crate::tests::temp_db("resume-v5");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=5 {
+            crate::migrations::apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO action_grants (id, actor, repository, max_class, kinds, expires_at_ms,
+                rate_limit_count, rate_limit_window_ms, issued_by, created_at_ms)
+             VALUES ('old', 'agent', 'owner/repo', 'A1', '[]', 100, 1, 100, 'operator', 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(
+            SqliteStore::stop_at_path(&db, 42, "operator", "legacy")
+                .unwrap()
+                .is_err()
+        );
+        assert!(marker(&db).exists());
+        assert!(SqliteStore::resume_at_path(&db, ActorRole::Agent).is_err());
+        assert_eq!(
+            SqliteStore::open_stop_report(&db)
+                .unwrap()
+                .schema_version()
+                .unwrap(),
+            5
+        );
+
+        SqliteStore::resume_at_path(&db, ActorRole::Human).unwrap();
+        assert!(!marker(&db).exists());
+        let store = SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(
+            store.schema_version().unwrap(),
+            crate::CURRENT_SCHEMA_VERSION
+        );
+        assert!(!store.is_automation_stopped().unwrap());
+        assert!(store.get_grant("old").unwrap().is_none());
+        assert!(crate::backup_path_for(&db, 5).exists());
+        drop(store);
         crate::tests::cleanup(&db);
     }
 
