@@ -450,16 +450,16 @@ impl PushRepository {
                     let files = serde_json::from_str::<Vec<String>>(&files)
                         .map_err(|error| backend(error.to_string()))?;
                     let pack = objects.join("pack");
-                    for name in files.iter().rev() {
-                        remove_if_exists(&pack.join(name))?;
+                    if !self.pack_is_reachable(&pack, &files)? {
+                        for name in files.iter().rev() {
+                            remove_if_exists(&pack.join(name))?;
+                        }
+                        sync_dir(&pack)?;
                     }
-                    sync_dir(&pack)?;
                     db.execute("DELETE FROM push_records WHERE id = ?1", [id])?;
                 }
                 Publication::Diverged => {
-                    return Err(backend(
-                        "pending publication disagrees with the Git ref transaction",
-                    ));
+                    db.execute("DELETE FROM push_records WHERE id = ?1", [id])?;
                 }
             }
         }
@@ -476,6 +476,30 @@ impl PushRepository {
             tx.commit()?;
         }
         Ok(git_refs)
+    }
+
+    fn pack_is_reachable(&self, directory: &Path, files: &[String]) -> Result<bool, StoreError> {
+        let Some(name) = files.first() else {
+            return Ok(false);
+        };
+        let pack = directory.join(name).with_extension("pack");
+        let index = pack.with_extension("idx");
+        if !pack.try_exists()? || !index.try_exists()? {
+            return Ok(false);
+        }
+        let mut command = self.git.command(&["verify-pack", "-v", "--"]);
+        let objects = checked(command.arg(index).output()?)?;
+        let packed = output_str(&objects)?
+            .lines()
+            .filter_map(|line| line.split_ascii_whitespace().next())
+            .filter(|oid| check_id(oid).is_ok())
+            .collect::<BTreeSet<_>>();
+        let reachable = self
+            .git
+            .run(&["rev-list", "--all", "--objects", "--no-object-names"])?;
+        Ok(output_str(&reachable)?
+            .lines()
+            .any(|oid| packed.contains(oid)))
     }
 }
 

@@ -424,6 +424,91 @@ fn disk_full_is_clean_before_commit_and_repairable_after_commit() {
 }
 
 #[test]
+fn recovery_keeps_objects_used_after_refs_are_edited() {
+    let fixture = Fixture::new();
+    let receipt = fixture
+        .repo
+        .push_with_checkpoints(
+            &Access,
+            &policy(),
+            PushRequest::new("allowed", &fixture.updates(), &fixture.pack),
+            |at| {
+                if at == PushCheckpoint::Record {
+                    Err(io::ErrorKind::StorageFull.into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+    assert!(receipt.record_pending);
+    let saved = "refs/heads/saved";
+    fixture
+        .git
+        .update_ref_if_expected(saved, None, &fixture.next)
+        .unwrap();
+    fixture
+        .git
+        .update_ref_if_expected(MAIN, Some(&fixture.next), &fixture.commit)
+        .unwrap();
+    let git = fixture.root.join("repo.git");
+    assert!(
+        command(&git, &["update-ref", "-d", OTHER, &fixture.next])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    fixture.repo.repair_from_git().unwrap();
+    assert_eq!(
+        fixture.git.read_object(&fixture.next).unwrap().kind,
+        GitObjectKind::Commit
+    );
+    fixture.assert_consistent(2, 0);
+}
+
+#[test]
+fn recovery_reconciles_divergent_refs_and_allows_another_push() {
+    let fixture = Fixture::new();
+    let receipt = fixture
+        .repo
+        .push_with_checkpoints(
+            &Access,
+            &policy(),
+            PushRequest::new("allowed", &fixture.updates(), &fixture.pack),
+            |at| {
+                if at == PushCheckpoint::Record {
+                    Err(io::ErrorKind::StorageFull.into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+    assert!(receipt.record_pending);
+    fixture
+        .git
+        .update_ref_if_expected(MAIN, Some(&fixture.next), &fixture.commit)
+        .unwrap();
+
+    fixture.repo.repair_from_git().unwrap();
+    fixture.assert_consistent(2, 0);
+    fixture
+        .repo
+        .push(
+            &Access,
+            &policy(),
+            PushRequest::new(
+                "allowed",
+                &[change(MAIN, Some(&fixture.commit), Some(&fixture.next))],
+                &[],
+            ),
+        )
+        .unwrap();
+    fixture.assert_consistent(3, 2);
+}
+
+#[test]
 fn crash_child() {
     let Some(root) = std::env::var_os("SUP_PUSH_CRASH_ROOT") else {
         return;
