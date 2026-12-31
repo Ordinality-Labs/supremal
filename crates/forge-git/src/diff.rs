@@ -80,11 +80,14 @@ pub fn compare_since_last_review(
         } else if !new.iter().any(|current| {
             current.old_path.as_deref() == Some(&file.path)
                 || file.old_path.is_some() && current.old_path == file.old_path
-        }) && same_entry(repo, &old_head_id, &new_base_id, &file.path)?
-            && file.old_path.as_ref().map_or(Ok(true), |path| {
-                same_entry(repo, &old_head_id, &new_base_id, path)
-            })?
-        {
+        }) && adopted_by_trunk(
+            repo,
+            &old_base_id,
+            &old_head_id,
+            &new_base_id,
+            &new_head_id,
+            file,
+        )? {
             unchanged.insert(file.path.clone());
         }
     }
@@ -116,21 +119,50 @@ pub fn compare_since_last_review(
     Ok(review)
 }
 
-fn same_entry(repo: &Path, left: &str, right: &str, path: &str) -> Result<bool, DiffError> {
-    fn entry(repo: &Path, rev: &str, path: &str) -> Result<Vec<u8>, DiffError> {
-        let args = [
-            "--literal-pathspecs",
-            "ls-tree",
-            "-z",
-            "--full-tree",
-            rev,
-            "--",
-            path,
-        ];
-        checked(&args, git(repo, &args).output()?)
+fn adopted_by_trunk(
+    repo: &Path,
+    old_base: &str,
+    old_head: &str,
+    new_base: &str,
+    new_head: &str,
+    file: &FileDiff,
+) -> Result<bool, DiffError> {
+    let adopted_removal = |path: &str| -> Result<bool, DiffError> {
+        Ok(!tree_entry(repo, old_base, path)?.is_empty()
+            && tree_entry(repo, old_head, path)?.is_empty()
+            && tree_entry(repo, new_base, path)?.is_empty()
+            && tree_entry(repo, new_head, path)?.is_empty())
+    };
+    if file.change_kind == FileChangeKind::Deleted {
+        return adopted_removal(&file.path);
     }
-    let left = entry(repo, left, path)?;
-    Ok(!left.is_empty() && left == entry(repo, right, path)?)
+    if !same_entry(repo, old_head, new_base, &file.path)?
+        || !same_entry(repo, old_head, new_head, &file.path)?
+    {
+        return Ok(false);
+    }
+    match &file.change_kind {
+        FileChangeKind::Renamed { from, .. } => adopted_removal(from),
+        _ => Ok(true),
+    }
+}
+
+fn tree_entry(repo: &Path, rev: &str, path: &str) -> Result<Vec<u8>, DiffError> {
+    let args = [
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        "--full-tree",
+        rev,
+        "--",
+        path,
+    ];
+    checked(&args, git(repo, &args).output()?)
+}
+
+fn same_entry(repo: &Path, left: &str, right: &str, path: &str) -> Result<bool, DiffError> {
+    let left = tree_entry(repo, left, path)?;
+    Ok(!left.is_empty() && left == tree_entry(repo, right, path)?)
 }
 
 pub fn read_derived_config(repo: &Path, revision: &str) -> Result<DerivedFileConfig, DiffError> {
@@ -358,6 +390,8 @@ fn anchor_contents(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Write;
+    use std::process::Stdio;
     use std::sync::atomic::Ordering;
 
     use forge_core::diff::{CommentPlacement, CommentSide, DiffLineKind, to_split_rows};
@@ -574,27 +608,73 @@ mod tests {
         assert!(!same_entry(&repo.0.path, &reviewed, &trunk, "missing").unwrap());
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn trunk_adopts_a_deletion_and_rename_but_does_not_adopt_a_reverted_deletion() {
+        let repo = Repo::new();
+        repo.put("deleted", "adopted deletion\n");
+        repo.put("restored", "reverted deletion\n");
+        repo.put("source", "renamed content\n");
+        let base = repo.commit();
+        repo.git(&["checkout", "-b", "review"]);
+        repo.git(&["rm", "deleted", "restored"]);
+        repo.git(&["mv", "source", "target"]);
+        let reviewed = repo.commit();
+        repo.git(&["checkout", "main"]);
+        repo.git(&["rm", "deleted"]);
+        repo.git(&["mv", "source", "target"]);
+        let trunk = repo.commit();
+        let result = repo.since(&base, &reviewed, &trunk, &[]);
+        assert_eq!(result.total_files, 1);
+        assert_eq!(result.files[0].path, "restored");
+        assert_eq!(result.files[0].change_kind, FileChangeKind::Added);
+    }
+
     #[test]
     fn reports_reverted_non_utf8_path_when_both_tree_lookups_miss() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-
         let repo = Repo::new();
         repo.put("base", "base\n");
         let base = repo.commit();
-        repo.git(&["checkout", "-b", "review"]);
-        fs::write(
-            repo.0.path.join(OsStr::from_bytes(b"reverted-\xff")),
-            b"reviewed\n",
-        )
+        let mut entries = repo.git(&["ls-tree", "-z", &base]);
+        let blob = String::from_utf8(repo.git(&["hash-object", "-w", "base"])).unwrap();
+        entries.extend_from_slice(format!("100644 blob {}\treverted-", blob.trim()).as_bytes());
+        entries.extend_from_slice(b"\xff\0");
+        let args = ["mktree", "-z"];
+        let mut child = git(&repo.0.path, &args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&entries).unwrap();
+        let tree =
+            String::from_utf8(checked(&args, child.wait_with_output().unwrap()).unwrap()).unwrap();
+        let reviewed = String::from_utf8(repo.git(&[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            &base,
+            "-m",
+            "review fixture",
+        ]))
         .unwrap();
-        let reviewed = repo.commit();
-        repo.git(&["checkout", "main"]);
-        let result = repo.since(&base, &reviewed, &base, &[]);
+        let result = repo.since(&base, reviewed.trim(), &base, &[]);
         assert_eq!(result.total_files, 1);
         assert_eq!(result.files[0].path, "reverted-\u{fffd}");
         assert_eq!(result.files[0].change_kind, FileChangeKind::Deleted);
+        let result = compare_since_last_review(
+            &repo.0.path,
+            reviewed.trim(),
+            &base,
+            reviewed.trim(),
+            reviewed.trim(),
+            &DerivedFileConfig::default(),
+            &DiffLimits::default(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.total_files, 1);
+        assert_eq!(result.files[0].path, "reverted-\u{fffd}");
+        assert_eq!(result.files[0].change_kind, FileChangeKind::Added);
     }
 
     #[test]
