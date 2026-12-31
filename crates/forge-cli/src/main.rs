@@ -204,7 +204,7 @@ fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
             };
             emit_json("why", false, data);
         } else {
-            eprintln!("Usage: ord-forge why <change> [--json]");
+            eprintln!("Usage: sup why <change> [--json]");
         }
         return ExitCode::from(EXIT_USAGE);
     };
@@ -241,7 +241,7 @@ fn cmd_incident(json: bool) -> ExitCode {
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {
-    let findings = r#"[{"check":"stalled_reads","status":"ok","value":"0","next_step":"none"},{"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"},{"check":"disk_use","status":"ok","value":"0B","next_step":"none"},{"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run ord-forge init to configure a repository"},{"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}]"#;
+    let findings = r#"[{"check":"stalled_reads","status":"ok","value":"0","next_step":"none"},{"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"},{"check":"disk_use","status":"ok","value":"0B","next_step":"none"},{"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run sup init to configure a repository"},{"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}]"#;
     if json {
         emit_json(
             "doctor",
@@ -254,7 +254,7 @@ fn cmd_doctor(json: bool) -> ExitCode {
         println!("  unevaluated_checks: ok (0) -> next: none");
         println!("  disk_use: ok (0B) -> next: none");
         println!(
-            "  api_allowance_left: unknown (not_connected) -> next: run ord-forge init to configure a repository"
+            "  api_allowance_left: unknown (not_connected) -> next: run sup init to configure a repository"
         );
         println!("  endpoints_contacted: ok (none) -> next: none");
     }
