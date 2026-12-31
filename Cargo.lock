@@ -39,6 +39,13 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 [[package]]
 name = "forge-cli"
 version = "0.1.0"
+dependencies = [
+ "forge-query",
+ "forge-server",
+ "forge-store",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "forge-connect"
@@ -56,8 +63,25 @@ name = "forge-git"
 version = "0.1.0"
 
 [[package]]
+name = "forge-query"
+version = "0.1.0"
+dependencies = [
+ "forge-core",
+ "forge-git",
+ "forge-store",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "forge-server"
 version = "0.1.0"
+dependencies = [
+ "forge-core",
+ "forge-query",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "forge-store"
@@ -127,6 +151,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde"
+version = "1.0.230"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
+dependencies = [
+ "serde_core",
+ "serde_derive",
+]
+
+[[package]]
 name = "serde_core"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -157,15 +191,6 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
-]
-
-[[package]]
-name = "serde"
-version = "1.0.230"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
-dependencies = [
- "serde_core",
 ]
 
 [[package]]

@@ -1,12 +1,35 @@
 use std::env;
+use std::io::{self, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-const SCHEMA: &str = "ordinality.forge.v1";
+use forge_query::clock::{Clock, FixedClock};
+use forge_query::model::Envelope;
+use forge_query::sanitize::redact_secrets;
+use forge_query::{OfflineQueryEngine, QueryConfig};
+use forge_server::http::LoopbackServer;
+use forge_server::mcp;
+use forge_store::SqliteStore;
+use serde_json::json;
+
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
 const EXIT_INCOMPLETE: u8 = 2;
 const EXIT_USAGE: u8 = 64;
 const EXIT_UNREADABLE: u8 = 74;
+
+struct WallClock;
+
+impl Clock for WallClock {
+    #[allow(clippy::disallowed_methods)]
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+}
 
 fn main() -> ExitCode {
     const NAME: &str = env!("CARGO_BIN_NAME");
@@ -20,26 +43,27 @@ fn main() -> ExitCode {
         eprintln!("Invalid argument: arguments must be valid UTF-8");
         return ExitCode::from(EXIT_USAGE);
     };
+
     if args.is_empty() {
         println!("Usage: {NAME} --version [--json]");
         return ExitCode::from(EXIT_OK);
     }
 
-    // Preserve exact legacy --version [--json] behavior.
+    // Preserve exact --version [--json] behavior.
     if args.iter().any(|a| a == "--version") {
         let mut version = false;
-        let mut json = false;
+        let mut json_flag = false;
         for arg in &args {
             match arg.as_str() {
                 "--version" if !version => version = true,
-                "--json" if !json => json = true,
+                "--json" if !json_flag => json_flag = true,
                 _ => {
                     eprintln!("Usage: {NAME} --version [--json]");
                     return ExitCode::from(EXIT_FAILED);
                 }
             }
         }
-        match (version, json) {
+        match (version, json_flag) {
             (true, true) => println!(r#"{{"name":"{NAME}","version":"{VERSION}"}}"#),
             (true, false) => println!("{NAME} {VERSION}"),
             _ => {
@@ -57,15 +81,22 @@ fn main() -> ExitCode {
     }
     let rest = &args[1..];
 
-    let mut json = false;
+    let mut json_flag = false;
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
-    let mut positional: Vec<&str> = Vec::new();
+    let mut store_path: Option<PathBuf> = None;
+    let mut repo_path: Option<PathBuf> = None;
+    let mut mirror_dir: Option<PathBuf> = None;
+    let mut now_ms_override: Option<u64> = None;
+    let mut base_rev: Option<String> = None;
+    let mut bind_addr: Option<String> = None;
+    let mut token_override: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
-            "--json" => json = true,
+            "--json" => json_flag = true,
             "--fail-on" => {
                 if command != "trunk" {
                     eprintln!("--fail-on is only supported by trunk");
@@ -101,22 +132,114 @@ fn main() -> ExitCode {
                 }
                 i += 1;
             }
+            "--store" => {
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --store");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                store_path = Some(PathBuf::from(val));
+                i += 1;
+            }
+            "--repo" => {
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --repo");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                repo_path = Some(PathBuf::from(val));
+                i += 1;
+            }
+            "--mirror-dir" => {
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --mirror-dir");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                mirror_dir = Some(PathBuf::from(val));
+                i += 1;
+            }
+            "--now-ms" => {
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --now-ms");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                match val.parse::<u64>() {
+                    Ok(ms) => now_ms_override = Some(ms),
+                    Err(_) => {
+                        eprintln!("Invalid --now-ms value: {}", redact_secrets(val));
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                }
+                i += 1;
+            }
+            "--base" => {
+                if command != "rehearse" {
+                    eprintln!("--base is only supported by rehearse");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --base");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                base_rev = Some(val.clone());
+                i += 1;
+            }
+            "--bind" => {
+                if command != "serve" {
+                    eprintln!("--bind is only supported by serve");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --bind");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                bind_addr = Some(val.clone());
+                i += 1;
+            }
+            "--token" => {
+                if command != "serve" {
+                    eprintln!("--token is only supported by serve");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --token");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                token_override = Some(val.clone());
+                i += 1;
+            }
             other if other.starts_with('-') => {
                 eprintln!("Usage: {NAME} --version [--json]");
                 return ExitCode::from(EXIT_FAILED);
             }
-            other => positional.push(other),
+            other => positional.push(other.to_owned()),
         }
         i += 1;
     }
 
+    let resolved_store = resolve_store_path(store_path.clone());
+    let clock = resolve_clock(now_ms_override);
+    let engine = OfflineQueryEngine::new(
+        QueryConfig {
+            store_path: resolved_store,
+            mirror_data_dir: mirror_dir,
+            repo_path,
+            ..QueryConfig::default()
+        },
+        clock,
+    );
+
     match command {
-        "init" => cmd_init(json),
-        "trunk" => cmd_trunk(json, fail_on_broken),
-        "next" => cmd_next(json, limit),
-        "why" => cmd_why(json, &positional),
-        "incident" => cmd_incident(json),
-        "doctor" => cmd_doctor(json),
+        "init" => cmd_init(json_flag, store_path),
+        "trunk" => cmd_trunk(&engine, json_flag, fail_on_broken),
+        "next" => cmd_next(&engine, json_flag, limit),
+        "why" => cmd_why(&engine, json_flag, &positional),
+        "incident" => cmd_incident(&engine, json_flag),
+        "rehearse" => cmd_rehearse(&engine, json_flag, base_rev.as_deref(), &positional),
+        "doctor" => cmd_doctor(&engine, json_flag),
+        "mcp" => cmd_mcp(&engine),
+        "serve" => cmd_serve(engine, bind_addr.as_deref(), token_override),
+        "enqueue" | "push" | "land" | "grant" | "merge" | "apply" => {
+            cmd_refuse_write(&engine, command, json_flag)
+        }
         _ => {
             eprintln!("Unknown command: {}", redact_secrets(command));
             ExitCode::from(EXIT_USAGE)
@@ -124,172 +247,285 @@ fn main() -> ExitCode {
     }
 }
 
-fn emit_json(command: &str, ok: bool, data_json: &str) {
-    println!(r#"{{"schema":"{SCHEMA}","command":"{command}","ok":{ok},"data":{data_json}}}"#);
+fn resolve_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    if let Ok(env_path) = env::var("SUP_STORE")
+        && !env_path.is_empty()
+    {
+        return Some(PathBuf::from(env_path));
+    }
+    let default_path = PathBuf::from(".supremal").join("forge.db");
+    default_path.exists().then_some(default_path)
 }
 
-fn cmd_init(json: bool) -> ExitCode {
-    if json {
-        emit_json(
+fn resolve_clock(explicit_ms: Option<u64>) -> Arc<dyn Clock> {
+    if let Some(ms) = explicit_ms {
+        return Arc::new(FixedClock::new(ms));
+    }
+    if let Ok(val) = env::var("SUP_NOW_MS")
+        && let Ok(ms) = val.parse::<u64>()
+    {
+        return Arc::new(FixedClock::new(ms));
+    }
+    Arc::new(WallClock)
+}
+
+fn emit_envelope<T: serde::Serialize>(env: &Envelope<T>) {
+    println!(
+        "{}",
+        serde_json::to_string(env).unwrap_or_else(|_| "{}".to_owned())
+    );
+}
+
+fn cmd_init(json_flag: bool, explicit_store: Option<PathBuf>) -> ExitCode {
+    if let Some(path) = explicit_store.or_else(|| env::var("SUP_STORE").ok().map(PathBuf::from))
+        && let Err(err) = SqliteStore::open(&path)
+    {
+        if json_flag {
+            emit_envelope(&Envelope::err(
+                "init",
+                json!({"error": redact_secrets(&err.to_string())}),
+            ));
+        } else {
+            eprintln!(
+                "Failed to initialize store: {}",
+                redact_secrets(&err.to_string())
+            );
+        }
+        return ExitCode::from(EXIT_FAILED);
+    }
+
+    if json_flag {
+        emit_envelope(&Envelope::ok(
             "init",
-            true,
-            r#"{"status":"ready","store":"sqlite","telemetry":false}"#,
-        );
+            json!({"status": "ready", "store": "sqlite", "telemetry": false}),
+        ));
     } else {
         println!("Supremal initialized (local SQLite store, telemetry disabled).");
     }
     ExitCode::from(EXIT_OK)
 }
 
-fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
-    // Trunk health defaults to unknown until a repository store is populated.
-    let health = "unknown";
-    let host_gate = "unknown";
-    let exit = if fail_on_broken && health == "broken" {
+fn cmd_trunk(engine: &OfflineQueryEngine, json_flag: bool, fail_on_broken: bool) -> ExitCode {
+    let data = engine.query_trunk();
+    let exit = if fail_on_broken && data.health == "broken" {
         EXIT_FAILED
     } else {
         EXIT_OK
     };
 
-    if json {
-        emit_json(
-            "trunk",
-            true,
-            &format!(
-                r#"{{"health":"{health}","host_gate":"{host_gate}","checks":[],"reason":"no_observations"}}"#
-            ),
-        );
+    if json_flag {
+        emit_envelope(&Envelope::ok("trunk", data));
     } else {
-        println!("Trunk: {health} (host gate: {host_gate}, reason: no observations yet)");
+        println!(
+            "Trunk: {} (host gate: {}, reason: {}, data age: {})",
+            data.health, data.host_gate, data.reason, data.data_age.age_label
+        );
+        for check in &data.checks {
+            println!(
+                "  {}: {} [{}] ({})",
+                check.name, check.verdict, check.basis, check.age_label
+            );
+        }
     }
     ExitCode::from(exit)
 }
 
-fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
-    let total_items = 0_usize;
-    let partial = limit.is_some_and(|n| total_items > n);
-    let shown = limit.map_or(total_items, |n| n.min(total_items));
-
-    // When a caller asks for a strict subset smaller than a synthetic/large run
-    // or explicitly hits a cap, report partial=true and exit 2.
-    let hit_limit = partial;
+fn cmd_next(engine: &OfflineQueryEngine, json_flag: bool, limit: Option<usize>) -> ExitCode {
+    let data = engine.query_next(limit);
+    let hit_limit = data.partial;
     let exit = if hit_limit { EXIT_INCOMPLETE } else { EXIT_OK };
 
-    if json {
-        emit_json(
-            "next",
-            !hit_limit,
-            &format!(
-                r#"{{"items":[],"total":{total_items},"shown":{shown},"partial":{hit_limit}}}"#
-            ),
-        );
+    if json_flag {
+        let env = if hit_limit {
+            Envelope::err("next", data)
+        } else {
+            Envelope::ok("next", data)
+        };
+        emit_envelope(&env);
     } else {
-        println!("Next steps: {shown} of {total_items} open changes (partial: {hit_limit}).");
+        println!(
+            "Next steps: {} of {} open changes (partial: {}, data age: {}).",
+            data.shown, data.total, data.partial, data.data_age.age_label
+        );
+        for item in &data.items {
+            println!(
+                "  {} -> {} ({}) [age: {}]",
+                item.change_id, item.step, item.reason_code, item.age_label
+            );
+        }
     }
     ExitCode::from(exit)
 }
 
-fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
+fn cmd_why(engine: &OfflineQueryEngine, json_flag: bool, changes: &[String]) -> ExitCode {
     let [raw_change] = changes else {
-        if json {
-            let data = if changes.is_empty() {
-                r#"{"error":"missing change identifier"}"#
+        if json_flag {
+            let msg = if changes.is_empty() {
+                "missing change identifier"
             } else {
-                r#"{"error":"expected exactly one change identifier"}"#
+                "expected exactly one change identifier"
             };
-            emit_json("why", false, data);
+            emit_envelope(&Envelope::err("why", json!({"error": msg})));
         } else {
-            eprintln!("Usage: ord-forge why <change> [--json]");
+            eprintln!("Usage: sup why <change> [--json]");
         }
         return ExitCode::from(EXIT_USAGE);
     };
 
-    let safe_change = json_escape(&redact_secrets(raw_change));
+    let safe_change = redact_secrets(raw_change);
     if safe_change.is_empty() {
         return ExitCode::from(EXIT_UNREADABLE);
     }
 
-    if json {
-        emit_json(
-            "why",
-            true,
-            &format!(
-                r#"{{"change":"{safe_change}","step":"unknown","reason_code":"data_missing_or_stale","do_not_push":false}}"#
-            ),
+    let data = engine.query_why(raw_change);
+    if json_flag {
+        emit_envelope(&Envelope::ok("why", data));
+    } else {
+        println!(
+            "Change {}: {} ({} — {}, age: {}).",
+            data.change, data.step, data.reason_code, data.message, data.age_label
+        );
+    }
+    ExitCode::from(EXIT_OK)
+}
+
+fn cmd_incident(engine: &OfflineQueryEngine, json_flag: bool) -> ExitCode {
+    let data = engine.query_incidents();
+    if json_flag {
+        emit_envelope(&Envelope::ok("incident", data));
+    } else if data.open_incidents.is_empty() {
+        println!(
+            "Open incidents: none (data age: {}).",
+            data.data_age.age_label
         );
     } else {
         println!(
-            "Change {}: unknown (data_missing_or_stale — no observations recorded yet).",
-            redact_secrets(raw_change)
+            "Open incidents: {} (data age: {})",
+            data.open_incidents.len(),
+            data.data_age.age_label
         );
+        for inc in &data.open_incidents {
+            println!(
+                "  {} [{}] {}:{} ({}) age: {}",
+                inc.id,
+                inc.attribution,
+                inc.signature.check,
+                inc.signature.kind,
+                inc.signature.subject,
+                inc.age_label
+            );
+        }
     }
     ExitCode::from(EXIT_OK)
 }
 
-fn cmd_incident(json: bool) -> ExitCode {
-    if json {
-        emit_json("incident", true, r#"{"open_incidents":[]}"#);
-    } else {
-        println!("Open incidents: none.");
+fn cmd_rehearse(
+    engine: &OfflineQueryEngine,
+    json_flag: bool,
+    base: Option<&str>,
+    heads: &[String],
+) -> ExitCode {
+    match engine.query_rehearse(base, heads) {
+        Ok(data) => {
+            let exit = if data.limit_hit {
+                EXIT_INCOMPLETE
+            } else {
+                EXIT_OK
+            };
+            if json_flag {
+                emit_envelope(&Envelope::ok("rehearse", data));
+            } else {
+                println!(
+                    "Rehearsal (base {}): clean={}, covered={}, limit_hit={}, data age: {}",
+                    data.base, data.clean, data.covered, data.limit_hit, data.data_age.age_label
+                );
+                for entry in &data.results {
+                    println!(
+                        "  {} -> {}",
+                        entry.head,
+                        if entry.clean { "clean" } else { "conflict" }
+                    );
+                }
+            }
+            ExitCode::from(exit)
+        }
+        Err(err) => {
+            if json_flag {
+                emit_envelope(&Envelope::err(
+                    "rehearse",
+                    json!({"error": redact_secrets(&err)}),
+                ));
+            } else {
+                eprintln!("Rehearsal failed: {}", redact_secrets(&err));
+            }
+            ExitCode::from(EXIT_UNREADABLE)
+        }
     }
-    ExitCode::from(EXIT_OK)
 }
 
-fn cmd_doctor(json: bool) -> ExitCode {
-    let findings = r#"[{"check":"stalled_reads","status":"ok","value":"0","next_step":"none"},{"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"},{"check":"disk_use","status":"ok","value":"0B","next_step":"none"},{"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run ord-forge init to configure a repository"},{"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}]"#;
-    if json {
-        emit_json(
-            "doctor",
-            true,
-            &format!(r#"{{"telemetry":false,"endpoints_contacted":[],"findings":{findings}}}"#),
-        );
+fn cmd_doctor(engine: &OfflineQueryEngine, json_flag: bool) -> ExitCode {
+    let data = engine.query_doctor();
+    if json_flag {
+        emit_envelope(&Envelope::ok("doctor", data));
     } else {
-        println!("Doctor (telemetry: off, endpoints contacted: none)");
-        println!("  stalled_reads: ok (0) -> next: none");
-        println!("  unevaluated_checks: ok (0) -> next: none");
-        println!("  disk_use: ok (0B) -> next: none");
         println!(
-            "  api_allowance_left: unknown (not_connected) -> next: run ord-forge init to configure a repository"
+            "Doctor (telemetry: off, endpoints contacted: none, data age: {})",
+            data.data_age.age_label
         );
-        println!("  endpoints_contacted: ok (none) -> next: none");
+        for f in &data.findings {
+            println!(
+                "  {}: {} ({}) -> next: {}",
+                f.check, f.status, f.value, f.next_step
+            );
+        }
     }
     ExitCode::from(EXIT_OK)
 }
 
-fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
+fn cmd_mcp(engine: &OfflineQueryEngine) -> ExitCode {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    if let Err(err) = mcp::serve_stdio(engine, stdin.lock(), stdout.lock()) {
+        eprintln!("MCP server error: {err}");
+        return ExitCode::from(EXIT_FAILED);
     }
-    out
+    ExitCode::from(EXIT_OK)
 }
 
-/// Scrub common token/secret prefixes so seeded secrets never appear in output.
-fn redact_secrets(input: &str) -> String {
-    const PREFIXES: [&str; 7] = [
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-    ];
-    let mut out = input.to_owned();
-    for prefix in PREFIXES {
-        while let Some(start) = out.find(prefix) {
-            let end = out[start..]
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-                .map_or(out.len(), |offset| start + offset);
-            out.replace_range(start..end, "[REDACTED]");
+fn cmd_serve(engine: OfflineQueryEngine, bind: Option<&str>, token: Option<String>) -> ExitCode {
+    let addr_str = bind.unwrap_or("127.0.0.1:8787");
+    let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+        eprintln!("Invalid --bind address: {}", redact_secrets(addr_str));
+        return ExitCode::from(EXIT_USAGE);
+    };
+    let server = match LoopbackServer::bind(addr, Arc::new(engine), token) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Failed to start loopback server: {err}");
+            return ExitCode::from(EXIT_FAILED);
         }
+    };
+    println!(
+        "Supremal offline server listening on http://{} (read-only loopback)",
+        server.local_addr()
+    );
+    let _ = io::stdout().flush();
+    server.serve_forever();
+    ExitCode::from(EXIT_OK)
+}
+
+fn cmd_refuse_write(engine: &OfflineQueryEngine, operation: &str, json_flag: bool) -> ExitCode {
+    let refusal = engine.refuse_offline_write(operation);
+    if json_flag {
+        emit_envelope(&Envelope::err("write", refusal));
+    } else {
+        eprintln!(
+            "Refused ({}): {} (queued: false, data age: {})",
+            refusal.code, refusal.reason, refusal.data_age.age_label
+        );
     }
-    out
+    ExitCode::from(EXIT_FAILED)
 }
