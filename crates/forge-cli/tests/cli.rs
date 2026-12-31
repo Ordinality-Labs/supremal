@@ -287,3 +287,254 @@ fn next_json_completes_under_200ms() {
         elapsed.as_millis()
     );
 }
+
+fn temp_store_path(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("supremal-cli-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("supremal.db")
+}
+
+fn make_obs(native_id: &str, payload: &str, at_ms: i64) -> forge_store::ObservationInput {
+    forge_store::ObservationInput {
+        provider: "github".to_owned(),
+        instance: "github.com".to_owned(),
+        account: "acct-1".to_owned(),
+        native_id: native_id.to_owned(),
+        observed_at_ms: at_ms,
+        occurred_at_ms: at_ms,
+        payload_digest: forge_store::sha256_hex(payload.as_bytes()),
+        payload: payload.to_owned(),
+    }
+}
+
+/// Validate a JSON instance against the subset of JSON Schema Draft 2020-12
+/// used in `docs/schemas/*.schema.json`.
+fn validate_against_schema(instance: &serde_json::Value, schema: &serde_json::Value, path: &str) {
+    if let Some(expected_const) = schema.get("const") {
+        assert_eq!(
+            instance, expected_const,
+            "schema const mismatch at {path}: got {instance}, expected {expected_const}"
+        );
+    }
+    if let Some(enum_vals) = schema.get("enum").and_then(serde_json::Value::as_array) {
+        assert!(
+            enum_vals.contains(instance),
+            "schema enum mismatch at {path}: got {instance}, expected one of {enum_vals:?}"
+        );
+    }
+    if let Some(ty) = schema.get("type") {
+        let allowed: Vec<&str> = match ty {
+            serde_json::Value::String(s) => vec![s.as_str()],
+            serde_json::Value::Array(arr) => {
+                arr.iter().filter_map(serde_json::Value::as_str).collect()
+            }
+            _ => Vec::new(),
+        };
+        let actual = match instance {
+            serde_json::Value::Null => "null",
+            serde_json::Value::Bool(_) => "boolean",
+            serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+            serde_json::Value::Number(_) => "number",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Array(_) => "array",
+            serde_json::Value::Object(_) => "object",
+        };
+        assert!(
+            allowed.contains(&actual),
+            "schema type mismatch at {path}: got {actual} ({instance}), allowed {allowed:?}"
+        );
+    }
+    if let Some(min_len) = schema.get("minLength").and_then(serde_json::Value::as_u64)
+        && let Some(s) = instance.as_str()
+    {
+        assert!(
+            (s.len() as u64) >= min_len,
+            "schema minLength mismatch at {path}: len {} < {min_len}",
+            s.len()
+        );
+    }
+    if let Some(min) = schema.get("minimum").and_then(serde_json::Value::as_i64)
+        && let Some(n) = instance.as_i64()
+    {
+        assert!(n >= min, "schema minimum mismatch at {path}: {n} < {min}");
+    }
+    if let Some(max) = schema.get("maximum").and_then(serde_json::Value::as_i64)
+        && let Some(n) = instance.as_i64()
+    {
+        assert!(n <= max, "schema maximum mismatch at {path}: {n} > {max}");
+    }
+    if let Some(obj) = instance.as_object() {
+        if let Some(required) = schema.get("required").and_then(serde_json::Value::as_array) {
+            for key in required.iter().filter_map(serde_json::Value::as_str) {
+                assert!(
+                    obj.contains_key(key),
+                    "schema missing required key `{key}` at {path} in {instance}"
+                );
+            }
+        }
+        if let Some(props) = schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (k, subschema) in props {
+                if let Some(v) = obj.get(k) {
+                    validate_against_schema(v, subschema, &format!("{path}.{k}"));
+                }
+            }
+        }
+    }
+    if let Some(arr) = instance.as_array()
+        && let Some(item_schema) = schema.get("items")
+    {
+        for (idx, item) in arr.iter().enumerate() {
+            validate_against_schema(item, item_schema, &format!("{path}[{idx}]"));
+        }
+    }
+}
+
+#[test]
+fn incident_and_next_read_projected_views_and_validate_against_schemas() {
+    let db_path = temp_store_path("incident-next");
+    let mut store = forge_store::SqliteStore::open(&db_path).unwrap();
+    store
+        .append_observation(&make_obs(
+            "trunk/verdict/1",
+            r#"{"kind":"trunk_verdict","trunk_sha":"trunk-1","check":"check (linux static)","verdict":"fail","diagnostic":"ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900","first_bad_landing":{"commit_sha":"trunk-1","pr_number":4568,"batch_number":4631,"check_ran_in_batch":false,"skipped_check_jobs":2}}"#,
+            1_000,
+        ))
+        .unwrap();
+    store
+        .append_observation(&make_obs(
+            "pr/5092",
+            r#"{"kind":"change","pr_number":5092,"head_sha":"sha-5092-1741","state":"open","queued":true,"evidence_age_ms":400}"#,
+            1_100,
+        ))
+        .unwrap();
+    store
+        .append_observation(&make_obs(
+            "pr/6000",
+            r#"{"kind":"change","pr_number":6000,"head_sha":"sha-6000-1","state":"open","queued":true,"evidence_age_ms":400}"#,
+            1_200,
+        ))
+        .unwrap();
+    store
+        .append_observation(&make_obs(
+            "repair/5092",
+            r#"{"kind":"repair_check","check":"file-size-ratchet","pr_number":5092,"pr_head_sha":"sha-5092-1741","trunk_tip_sha":"trunk-1","verdict":"pass","verified_at_ms":1500}"#,
+            1_500,
+        ))
+        .unwrap();
+    store.rebuild_incident_views().unwrap();
+    // Keep `store` alive while CLI reads via open_readonly to prove lock-free reads work!
+
+    let db_arg = db_path.to_str().unwrap();
+    let incident_schema: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/schemas/incident.schema.json"
+    )))
+    .unwrap();
+    let next_schema: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/schemas/next.schema.json"
+    )))
+    .unwrap();
+
+    // 1. sup incident --store <db> --json
+    let inc_out = run(&["incident", "--store", db_arg, "--json"]);
+    assert_eq!(inc_out.status.code(), Some(0));
+    let inc_json: serde_json::Value = serde_json::from_slice(&inc_out.stdout).unwrap();
+    validate_against_schema(&inc_json, &incident_schema, "$");
+    let open = inc_json["data"]["open_incidents"].as_array().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0]["cause"]["check"], "file-size-ratchet");
+    assert_eq!(open[0]["repair"]["pr_number"], 5092);
+    assert_eq!(open[0]["repair"]["pr_head_sha"], "sha-5092-1741");
+    assert_eq!(open[0]["repair"]["trunk_tip_sha"], "trunk-1");
+
+    // Human-readable text for sup incident
+    let inc_text = run(&["incident", "--store", db_arg]);
+    assert_eq!(inc_text.status.code(), Some(0));
+    let inc_text_str = String::from_utf8(inc_text.stdout).unwrap();
+    assert!(inc_text_str.contains("file-size-ratchet"));
+    assert!(inc_text_str.contains("PR #5092"));
+
+    // 2. sup next --store <db> --json
+    let next_out = run(&["next", "--store", db_arg, "--json"]);
+    assert_eq!(next_out.status.code(), Some(0));
+    let next_json: serde_json::Value = serde_json::from_slice(&next_out.stdout).unwrap();
+    validate_against_schema(&next_json, &next_schema, "$");
+    let items = next_json["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["pr_number"], 5092);
+    assert_eq!(items[0]["step"], "decide");
+    assert_eq!(items[0]["reason_code"], "repairs_open_incident");
+    assert_eq!(items[0]["actor"], "maintainer");
+    assert_eq!(items[0]["do_not_push"], true);
+    assert_eq!(items[0]["repairs_open_incident"], true);
+
+    assert_eq!(items[1]["pr_number"], 6000);
+    assert_eq!(items[1]["step"], "wait");
+    assert_eq!(items[1]["reason_code"], "open_incident");
+    assert_eq!(items[1]["do_not_push"], true);
+    assert_eq!(items[1]["repairs_open_incident"], false);
+
+    // 3. --limit 1 returns partial=true and exit 2
+    let limited = run(&["next", "--store", db_arg, "--limit", "1", "--json"]);
+    assert_eq!(limited.status.code(), Some(2));
+    let limited_json: serde_json::Value = serde_json::from_slice(&limited.stdout).unwrap();
+    validate_against_schema(&limited_json, &next_schema, "$");
+    assert_eq!(limited_json["ok"], false);
+    assert_eq!(limited_json["data"]["partial"], true);
+    assert_eq!(limited_json["data"]["shown"], 1);
+    assert_eq!(limited_json["data"]["total"], 2);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+}
+
+#[test]
+fn next_json_with_200_open_changes_stays_under_200ms_budget() {
+    let db_path = temp_store_path("perf-200");
+    let mut store = forge_store::SqliteStore::open(&db_path).unwrap();
+    store
+        .append_observation(&make_obs(
+            "trunk/verdict/1",
+            r#"{"kind":"trunk_verdict","trunk_sha":"trunk-200","check":"file-size-ratchet","verdict":"fail","diagnostic":"ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900"}"#,
+            1_000,
+        ))
+        .unwrap();
+    for i in 1..=200_u64 {
+        let payload = format!(
+            r#"{{"kind":"change","pr_number":{i},"head_sha":"sha-{i}","state":"open","queued":true,"evidence_age_ms":100}}"#
+        );
+        store
+            .append_observation(&make_obs(&format!("pr/{i}"), &payload, 1_000 + i as i64))
+            .unwrap();
+    }
+    store
+        .append_observation(&make_obs(
+            "repair/42",
+            r#"{"kind":"repair_check","check":"file-size-ratchet","pr_number":42,"pr_head_sha":"sha-42","trunk_tip_sha":"trunk-200","verdict":"pass","verified_at_ms":2000}"#,
+            2_000,
+        ))
+        .unwrap();
+    store.rebuild_incident_views().unwrap();
+    drop(store);
+
+    let db_arg = db_path.to_str().unwrap();
+    let start = Instant::now();
+    let out = run(&["next", "--store", db_arg, "--json"]);
+    let elapsed = start.elapsed();
+    assert_eq!(out.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["data"]["total"], 200);
+    assert_eq!(body["data"]["shown"], 200);
+    assert!(
+        elapsed.as_millis() < 200,
+        "next --json with 200 open changes took {}ms (budget 200ms)",
+        elapsed.as_millis()
+    );
+
+    let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+}

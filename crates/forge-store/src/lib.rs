@@ -5,15 +5,21 @@
 
 pub mod error;
 pub mod migrations;
+pub mod projector;
 pub mod records;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
+use forge_core::incident::Incident;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub use error::StoreError;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
+pub use projector::{
+    INCIDENT_VIEW_VERSION, IncidentViewProjector, ProjectedChange, deserialize_incident,
+    deserialize_projected_change, serialize_incident, serialize_projected_change,
+};
 pub use records::{
     ActionRecord, DerivedRecord, NewAction, Observation, ObservationInput, RecordKind, ViewMeta,
     sha256_hex,
@@ -229,10 +235,10 @@ impl SqliteStore {
     pub fn rebuild_views<F>(
         &mut self,
         view_version: u32,
-        projector: F,
+        mut projector: F,
     ) -> Result<ViewMeta, StoreError>
     where
-        F: Fn(&Observation) -> Vec<DerivedRecord>,
+        F: FnMut(&Observation) -> Vec<DerivedRecord>,
     {
         let observations = self.list_observations()?;
         let last_seq = observations.last().map_or(0, |o| o.seq);
@@ -315,6 +321,83 @@ impl SqliteStore {
         })?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    /// Rebuild derived incident, change, and trunk views atomically from the
+    /// observation log using [`IncidentViewProjector`].
+    pub fn rebuild_incident_views(&mut self) -> Result<ViewMeta, StoreError> {
+        let mut projector = IncidentViewProjector::new();
+        self.rebuild_views(INCIDENT_VIEW_VERSION, |obs| projector.project(obs))
+    }
+
+    /// Load all projected incidents from `view_incidents` ordered by ID.
+    ///
+    /// Safe to call on stores opened with [`Self::open_readonly`].
+    pub fn list_incidents(&self) -> Result<Vec<Incident>, StoreError> {
+        let records = self.list_view_records(RecordKind::Incident)?;
+        records
+            .iter()
+            .map(|r| deserialize_incident(&r.payload))
+            .collect()
+    }
+
+    /// Load only currently open projected incidents from `view_incidents`.
+    ///
+    /// Safe to call on stores opened with [`Self::open_readonly`].
+    pub fn list_open_incidents(&self) -> Result<Vec<Incident>, StoreError> {
+        Ok(self
+            .list_incidents()?
+            .into_iter()
+            .filter(Incident::is_open)
+            .collect())
+    }
+
+    /// Load all projected changes from `view_changes` ordered by PR number,
+    /// then change ID.
+    ///
+    /// Safe to call on stores opened with [`Self::open_readonly`].
+    pub fn list_projected_changes(&self) -> Result<Vec<ProjectedChange>, StoreError> {
+        let records = self.list_view_records(RecordKind::Change)?;
+        let mut changes = records
+            .iter()
+            .map(|r| deserialize_projected_change(&r.payload))
+            .collect::<Result<Vec<_>, _>>()?;
+        changes.sort_by(|a, b| a.pr_number.cmp(&b.pr_number).then_with(|| a.id.cmp(&b.id)));
+        Ok(changes)
+    }
+
+    /// Load only currently open projected changes from `view_changes`.
+    ///
+    /// Safe to call on stores opened with [`Self::open_readonly`].
+    pub fn list_open_changes(&self) -> Result<Vec<ProjectedChange>, StoreError> {
+        Ok(self
+            .list_projected_changes()?
+            .into_iter()
+            .filter(ProjectedChange::is_open)
+            .collect())
+    }
+
+    /// Return the current projected trunk tip SHA, if recorded in `view_repositories`.
+    ///
+    /// Safe to call on stores opened with [`Self::open_readonly`].
+    pub fn current_trunk_tip_sha(&self) -> Result<Option<String>, StoreError> {
+        let payload: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload FROM view_repositories WHERE id = 'trunk'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        let value: serde_json::Value = serde_json::from_str(&payload)
+            .map_err(|err| StoreError::InvalidInput(format!("invalid trunk view JSON: {err}")))?;
+        Ok(value
+            .get("trunk_tip_sha")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned))
     }
 
     /// Record an action in the separate `actions` ledger.
@@ -617,6 +700,155 @@ mod tests {
         assert_eq!(reopened.observation_count().unwrap(), 1_000);
         assert!(reopened.integrity_check().unwrap());
         drop(reopened);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn rebuild_incident_views_is_deterministic_across_repair_invalidation_and_closure() {
+        use forge_core::incident::IncidentStatus;
+        use forge_core::next_step::{NextStep, decide_next_step};
+        use forge_core::trunk::CheckVerdict;
+
+        let db = temp_db("incident-projector");
+        let mut store = SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 1);
+
+        // 1. Trunk breaks with file-size-ratchet failure.
+        store
+            .append_observation(&obs(
+                "trunk/verdict/1",
+                r#"{"kind":"trunk_verdict","trunk_sha":"trunk-1","check":"check (linux static)","verdict":"fail","diagnostic":"ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900","first_bad_landing":{"commit_sha":"trunk-1","pr_number":4568,"batch_number":4631,"check_ran_in_batch":false,"skipped_check_jobs":2}}"#,
+                1_000,
+            ))
+            .unwrap();
+        // 2. Two open PRs: #5092 at rev 17:41 and #6000 unrelated.
+        store
+            .append_observation(&obs(
+                "pr/5092",
+                r#"{"kind":"change","pr_number":5092,"head_sha":"sha-5092-1741","state":"open","queued":true,"evidence_age_ms":500}"#,
+                1_100,
+            ))
+            .unwrap();
+        store
+            .append_observation(&obs(
+                "pr/6000",
+                r#"{"kind":"change","pr_number":6000,"head_sha":"sha-6000-1","state":"open","queued":true,"evidence_age_ms":500}"#,
+                1_200,
+            ))
+            .unwrap();
+        // 3. Repair check passes for #5092 @ 17:41 against trunk-1.
+        store
+            .append_observation(&obs(
+                "repair/5092/1741",
+                r#"{"kind":"repair_check","check":"file-size-ratchet","pr_number":5092,"pr_head_sha":"sha-5092-1741","trunk_tip_sha":"trunk-1","verdict":"pass","verified_at_ms":1500}"#,
+                1_500,
+            ))
+            .unwrap();
+
+        let meta1 = store.rebuild_incident_views().unwrap();
+        // Open read-only while writer still holds lock!
+        let reader = SqliteStore::open_readonly(&db).unwrap();
+        let open_incidents1 = reader.list_open_incidents().unwrap();
+        let open_changes1 = reader.list_open_changes().unwrap();
+        let trunk_tip1 = reader.current_trunk_tip_sha().unwrap().unwrap();
+        assert_eq!(trunk_tip1, "trunk-1");
+        assert_eq!(open_incidents1.len(), 1);
+        let inc = &open_incidents1[0];
+        assert_eq!(inc.signature.check, "file-size-ratchet");
+        assert_eq!(inc.signature.kind, "over-baseline");
+        assert_eq!(inc.signature.subject, "docs/prototypes/app.js");
+        let repair = inc.repair.as_ref().expect("repair should be attached");
+        assert_eq!(repair.pr_number, 5092);
+        assert_eq!(repair.pr_head_sha, "sha-5092-1741");
+        assert_eq!(repair.trunk_tip_sha, "trunk-1");
+
+        // PR #5092 gets Row 4 Decide; PR #6000 gets Row 5 Wait.
+        assert_eq!(open_changes1.len(), 2);
+        let d5092 =
+            decide_next_step(&open_changes1[0].to_change_state(&open_incidents1, &trunk_tip1));
+        assert_eq!(d5092.step, NextStep::Decide);
+        assert_eq!(d5092.reason_code, "repairs_open_incident");
+        assert!(d5092.do_not_push);
+        let d6000 =
+            decide_next_step(&open_changes1[1].to_change_state(&open_incidents1, &trunk_tip1));
+        assert_eq!(d6000.step, NextStep::Wait);
+        assert_eq!(d6000.reason_code, "open_incident");
+
+        // Rebuild again after clear_views -> identical output.
+        drop(reader);
+        store.clear_views().unwrap();
+        let meta2 = store.rebuild_incident_views().unwrap();
+        assert_eq!(meta1, meta2);
+        assert_eq!(store.list_open_incidents().unwrap(), open_incidents1);
+        assert_eq!(store.list_open_changes().unwrap(), open_changes1);
+
+        // 4. PR #5092 receives a new commit -> stale repair is cleared.
+        store
+            .append_observation(&obs(
+                "pr/5092",
+                r#"{"kind":"change","pr_number":5092,"head_sha":"sha-5092-1800","state":"open","queued":true,"evidence_age_ms":500}"#,
+                2_000,
+            ))
+            .unwrap();
+        store.rebuild_incident_views().unwrap();
+        let after_pr_push = store.list_open_incidents().unwrap();
+        assert_eq!(after_pr_push.len(), 1);
+        assert!(after_pr_push[0].repair.is_none());
+
+        // 5. Re-verify #5092 @ 1800, then advance trunk -> stale repair is cleared again.
+        store
+            .append_observation(&obs(
+                "repair/5092/1800",
+                r#"{"kind":"repair_check","check":"file-size-ratchet","pr_number":5092,"pr_head_sha":"sha-5092-1800","trunk_tip_sha":"trunk-1","verdict":"pass","verified_at_ms":2100}"#,
+                2_100,
+            ))
+            .unwrap();
+        store.rebuild_incident_views().unwrap();
+        assert!(store.list_open_incidents().unwrap()[0].repair.is_some());
+
+        store
+            .append_observation(&obs(
+                "trunk/tip/2",
+                r#"{"kind":"trunk_commit","trunk_sha":"trunk-2"}"#,
+                2_200,
+            ))
+            .unwrap();
+        store.rebuild_incident_views().unwrap();
+        assert_eq!(
+            store.current_trunk_tip_sha().unwrap().as_deref(),
+            Some("trunk-2")
+        );
+        assert!(store.list_open_incidents().unwrap()[0].repair.is_none());
+
+        // 6. Skipped/not_evaluated trunk verdict leaves incident open.
+        store
+            .append_observation(&obs(
+                "trunk/verdict/2",
+                r#"{"kind":"trunk_verdict","trunk_sha":"trunk-2","check":"file-size-ratchet","verdict":"not_evaluated"}"#,
+                2_300,
+            ))
+            .unwrap();
+        store.rebuild_incident_views().unwrap();
+        assert_eq!(store.list_open_incidents().unwrap().len(), 1);
+
+        // 7. Explicit Pass on trunk closes the incident.
+        store
+            .append_observation(&obs(
+                "trunk/verdict/3",
+                r#"{"kind":"trunk_verdict","trunk_sha":"trunk-3","check":"file-size-ratchet","verdict":"pass"}"#,
+                2_400,
+            ))
+            .unwrap();
+        store.rebuild_incident_views().unwrap();
+        assert!(store.list_open_incidents().unwrap().is_empty());
+        let all = store.list_incidents().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].status, IncidentStatus::Closed);
+        assert_eq!(all[0].closing_verdict, Some(CheckVerdict::Pass));
+        assert_eq!(all[0].closing_trunk_sha.as_deref(), Some("trunk-3"));
+
+        drop(store);
         cleanup(&db);
     }
 }

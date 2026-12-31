@@ -1,5 +1,11 @@
 use std::env;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+use forge_core::incident::Incident;
+use forge_core::next_step::decide_next_step;
+use forge_store::SqliteStore;
+use serde_json::{Value, json};
 
 mod suggest;
 
@@ -62,6 +68,7 @@ fn main() -> ExitCode {
     let mut json = false;
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
+    let mut store_path: Option<&str> = None;
     let mut input = None;
     let mut positional: Vec<&str> = Vec::new();
 
@@ -112,6 +119,18 @@ fn main() -> ExitCode {
                 }
                 i += 1;
             }
+            "--store" => {
+                if !matches!(command, "incident" | "next") {
+                    eprintln!("--store is only supported by incident and next");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --store");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                store_path = Some(val.as_str());
+                i += 1;
+            }
             other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
             other if other.starts_with('-') => {
                 eprintln!("Usage: {NAME} --version [--json]");
@@ -125,9 +144,9 @@ fn main() -> ExitCode {
     match command {
         "init" => cmd_init(json),
         "trunk" => cmd_trunk(json, fail_on_broken),
-        "next" => cmd_next(json, limit),
+        "next" => cmd_next(json, limit, store_path),
         "why" => cmd_why(json, &positional),
-        "incident" => cmd_incident(json),
+        "incident" => cmd_incident(json, store_path),
         "doctor" => cmd_doctor(json),
         "suggest" if positional == ["order"] => suggest::run(json, input),
         "suggest" => suggest::usage(),
@@ -184,28 +203,161 @@ fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
     ExitCode::from(exit)
 }
 
-fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
-    let total_items = 0_usize;
+fn resolve_store_path(cli_store: Option<&str>) -> Option<(PathBuf, bool)> {
+    if let Some(path) = cli_store {
+        return Some((PathBuf::from(path), true));
+    }
+    if let Ok(env_path) = env::var("SUPREMAL_STORE")
+        && !env_path.is_empty()
+    {
+        return Some((PathBuf::from(env_path), true));
+    }
+    let default_path = Path::new(".supremal/supremal.db");
+    default_path
+        .exists()
+        .then(|| (default_path.to_path_buf(), false))
+}
+
+fn open_store_readonly(
+    command: &str,
+    json: bool,
+    cli_store: Option<&str>,
+) -> Result<Option<SqliteStore>, ExitCode> {
+    let Some((path, explicit)) = resolve_store_path(cli_store) else {
+        return Ok(None);
+    };
+    match SqliteStore::open_readonly(&path) {
+        Ok(store) => Ok(Some(store)),
+        Err(err) if explicit => {
+            let msg = redact_secrets(&format!("cannot open store: {err}"));
+            if json {
+                emit_json(command, false, &json!({ "error": msg }).to_string());
+            } else {
+                eprintln!("{msg}");
+            }
+            Err(ExitCode::from(EXIT_UNREADABLE))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn incident_to_json(inc: &Incident) -> Value {
+    let first_bad_landing = inc.first_bad_landing.as_ref().map(|landing| {
+        json!({
+            "commit_sha": redact_secrets(&landing.commit_sha),
+            "pr_number": landing.pr_number,
+            "batch_number": landing.batch_number,
+            "check_ran_in_batch": landing.check_ran_in_batch,
+            "skipped_check_jobs": landing.skipped_check_jobs,
+        })
+    });
+    let repair = inc.repair.as_ref().map(|r| {
+        json!({
+            "pr_number": r.pr_number,
+            "pr_head_sha": redact_secrets(&r.pr_head_sha),
+            "trunk_tip_sha": redact_secrets(&r.trunk_tip_sha),
+            "verified_at_ms": r.verified_at_ms,
+        })
+    });
+    json!({
+        "id": redact_secrets(&inc.id),
+        "status": inc.status.as_str(),
+        "cause": {
+            "check": redact_secrets(&inc.signature.check),
+            "kind": redact_secrets(&inc.signature.kind),
+            "subject": redact_secrets(&inc.signature.subject),
+        },
+        "opened_at_ms": inc.opened_at_ms,
+        "first_bad_landing": first_bad_landing,
+        "repair": repair,
+    })
+}
+
+fn cmd_next(json: bool, limit: Option<usize>, store_path: Option<&str>) -> ExitCode {
+    let store = match open_store_readonly("next", json, store_path) {
+        Ok(store) => store,
+        Err(code) => return code,
+    };
+
+    let (open_incidents, open_changes, trunk_tip) = if let Some(store) = store {
+        let Ok(incidents) = store.list_open_incidents() else {
+            return store_read_error("next", json, "failed to read incidents view");
+        };
+        let Ok(changes) = store.list_open_changes() else {
+            return store_read_error("next", json, "failed to read changes view");
+        };
+        let Ok(trunk_tip) = store.current_trunk_tip_sha() else {
+            return store_read_error("next", json, "failed to read trunk view");
+        };
+        (incidents, changes, trunk_tip.unwrap_or_default())
+    } else {
+        (Vec::new(), Vec::new(), String::new())
+    };
+
+    let total_items = open_changes.len();
     let partial = limit.is_some_and(|n| total_items > n);
     let shown = limit.map_or(total_items, |n| n.min(total_items));
-
-    // When a caller asks for a strict subset smaller than a synthetic/large run
-    // or explicitly hits a cap, report partial=true and exit 2.
     let hit_limit = partial;
     let exit = if hit_limit { EXIT_INCOMPLETE } else { EXIT_OK };
 
+    let mut items_json = Vec::with_capacity(shown);
+    let mut text_lines = Vec::with_capacity(shown);
+    for change in open_changes.iter().take(shown) {
+        let state = change.to_change_state(&open_incidents, &trunk_tip);
+        let decision = decide_next_step(&state);
+        let safe_change = redact_secrets(&change.id);
+        let safe_head = redact_secrets(&change.head_sha);
+        items_json.push(json!({
+            "change": safe_change,
+            "pr_number": change.pr_number,
+            "head_sha": safe_head,
+            "rule_order": decision.rule_order,
+            "step": decision.step.as_str(),
+            "reason_code": decision.reason_code,
+            "message": decision.message,
+            "actor": decision.actor.as_str(),
+            "do_not_push": decision.do_not_push,
+            "repairs_open_incident": state.repairs_open_incident,
+            "incident_open": state.incident_open,
+            "evidence_age_ms": decision.evidence_age_ms,
+        }));
+        text_lines.push(format!(
+            "  {} (PR #{} @ {}): {} [{}] actor={} do_not_push={} — {}",
+            safe_change,
+            change.pr_number,
+            safe_head,
+            decision.step.as_str(),
+            decision.reason_code,
+            decision.actor.as_str(),
+            decision.do_not_push,
+            decision.message,
+        ));
+    }
+
     if json {
-        emit_json(
-            "next",
-            !hit_limit,
-            &format!(
-                r#"{{"items":[],"total":{total_items},"shown":{shown},"partial":{hit_limit}}}"#
-            ),
-        );
+        let data = json!({
+            "items": items_json,
+            "total": total_items,
+            "shown": shown,
+            "partial": hit_limit,
+        });
+        emit_json("next", !hit_limit, &data.to_string());
     } else {
         println!("Next steps: {shown} of {total_items} open changes (partial: {hit_limit}).");
+        for line in text_lines {
+            println!("{line}");
+        }
     }
     ExitCode::from(exit)
+}
+
+fn store_read_error(command: &str, json: bool, message: &str) -> ExitCode {
+    if json {
+        emit_json(command, false, &json!({ "error": message }).to_string());
+    } else {
+        eprintln!("{message}");
+    }
+    ExitCode::from(EXIT_UNREADABLE)
 }
 
 fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
@@ -245,11 +397,49 @@ fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
-fn cmd_incident(json: bool) -> ExitCode {
-    if json {
-        emit_json("incident", true, r#"{"open_incidents":[]}"#);
+fn cmd_incident(json: bool, store_path: Option<&str>) -> ExitCode {
+    let store = match open_store_readonly("incident", json, store_path) {
+        Ok(store) => store,
+        Err(code) => return code,
+    };
+
+    let open_incidents = if let Some(store) = store {
+        let Ok(incidents) = store.list_open_incidents() else {
+            return store_read_error("incident", json, "failed to read incidents view");
+        };
+        incidents
     } else {
+        Vec::new()
+    };
+
+    if json {
+        let payload = json!({
+            "open_incidents": open_incidents.iter().map(incident_to_json).collect::<Vec<_>>(),
+        });
+        emit_json("incident", true, &payload.to_string());
+    } else if open_incidents.is_empty() {
         println!("Open incidents: none.");
+    } else {
+        println!("Open incidents ({}):", open_incidents.len());
+        for inc in &open_incidents {
+            let repair_summary = match &inc.repair {
+                Some(r) => format!(
+                    "repair: PR #{} (head {}, trunk {})",
+                    r.pr_number,
+                    redact_secrets(&r.pr_head_sha),
+                    redact_secrets(&r.trunk_tip_sha)
+                ),
+                None => "repair: none".to_owned(),
+            };
+            println!(
+                "  {} [{} / {} / {}] {}",
+                redact_secrets(&inc.id),
+                redact_secrets(&inc.signature.check),
+                redact_secrets(&inc.signature.kind),
+                redact_secrets(&inc.signature.subject),
+                repair_summary,
+            );
+        }
     }
     ExitCode::from(EXIT_OK)
 }

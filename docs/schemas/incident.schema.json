@@ -11,7 +11,79 @@
       "type": "object",
       "required": ["open_incidents"],
       "properties": {
-        "open_incidents": { "type": "array" }
+        "open_incidents": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "status",
+              "cause",
+              "opened_at_ms",
+              "first_bad_landing",
+              "repair"
+            ],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "status": { "enum": ["open", "closed"] },
+              "cause": {
+                "type": "object",
+                "required": ["check", "kind", "subject"],
+                "properties": {
+                  "check": { "type": "string" },
+                  "kind": { "type": "string" },
+                  "subject": { "type": "string" }
+                }
+              },
+              "opened_at_ms": { "type": "integer", "minimum": 0 },
+              "first_bad_landing": {
+                "type": ["object", "null"],
+                "required": [
+                  "commit_sha",
+                  "pr_number",
+                  "batch_number",
+                  "check_ran_in_batch",
+                  "skipped_check_jobs"
+                ],
+                "properties": {
+                  "commit_sha": { "type": "string" },
+                  "pr_number": { "type": ["integer", "null"], "minimum": 0 },
+                  "batch_number": { "type": ["integer", "null"], "minimum": 0 },
+                  "check_ran_in_batch": { "type": "boolean" },
+                  "skipped_check_jobs": { "type": "integer", "minimum": 0 }
+                }
+              },
+              "repair": {
+                "type": ["object", "null"],
+                "required": [
+                  "pr_number",
+                  "pr_head_sha",
+                  "trunk_tip_sha",
+                  "verified_at_ms"
+                ],
+                "properties": {
+                  "pr_number": { "type": "integer", "minimum": 0 },
+                  "pr_head_sha": { "type": "string", "minLength": 1 },
+                  "trunk_tip_sha": { "type": "string", "minLength": 1 },
+                  "verified_at_ms": { "type": "integer", "minimum": 0 }
+                }
+              }
+            }
+          }
+        },
+        "untrusted_context": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["trust", "source", "truncated", "text"],
+            "properties": {
+              "trust": { "const": "untrusted" },
+              "source": { "type": "string" },
+              "truncated": { "type": "boolean" },
+              "text": { "type": "string" }
+            }
+          }
+        }
       }
     }
   }

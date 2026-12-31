@@ -3,8 +3,10 @@
 extern crate alloc;
 
 use alloc::borrow::Cow;
-use alloc::string::String;
+use alloc::format;
+use alloc::string::{String, ToString};
 
+use crate::culprit::RepairOutcome;
 use crate::trunk::CheckVerdict;
 
 /// Reduced failure identity: `(check, kind, subject)`.
@@ -13,6 +15,266 @@ pub struct FailureSignature<'a> {
     pub check: &'a str,
     pub kind: &'a str,
     pub subject: Cow<'a, str>,
+}
+
+/// Owned failure signature `(check, kind, subject)` for persisted incident records.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OwnedFailureSignature {
+    pub check: String,
+    pub kind: String,
+    pub subject: String,
+}
+
+impl OwnedFailureSignature {
+    /// Construct an owned failure signature from a borrowed [`FailureSignature`].
+    pub fn from_signature(signature: &FailureSignature<'_>) -> Self {
+        Self {
+            check: signature.check.to_string(),
+            kind: signature.kind.to_string(),
+            subject: signature.subject.as_ref().to_string(),
+        }
+    }
+
+    /// Borrow this owned signature as a [`FailureSignature`].
+    pub fn as_borrowed(&self) -> FailureSignature<'_> {
+        FailureSignature {
+            check: self.check.as_str(),
+            kind: self.kind.as_str(),
+            subject: Cow::Borrowed(self.subject.as_str()),
+        }
+    }
+}
+
+impl From<FailureSignature<'_>> for OwnedFailureSignature {
+    fn from(signature: FailureSignature<'_>) -> Self {
+        Self::from_signature(&signature)
+    }
+}
+
+/// Deterministic incident identifier derived from a failure signature so that
+/// Supremal opens at most one active incident per cause signature.
+pub fn incident_id_for_signature(signature: &FailureSignature<'_>) -> String {
+    format!(
+        "inc:{}:{}:{}",
+        signature.check, signature.kind, signature.subject
+    )
+}
+
+/// Lifecycle state of an [`Incident`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncidentStatus {
+    Open,
+    Closed,
+}
+
+impl IncidentStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// Metadata identifying the first bad trunk landing for an incident.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstBadLanding {
+    pub commit_sha: String,
+    pub pr_number: Option<u64>,
+    pub batch_number: Option<u64>,
+    pub check_ran_in_batch: bool,
+    pub skipped_check_jobs: usize,
+}
+
+/// Verified repair PR pinned to both the PR head SHA and the trunk tip SHA
+/// against which the merged tree passed the failing check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairAttachment {
+    pub pr_number: u64,
+    pub pr_head_sha: String,
+    pub trunk_tip_sha: String,
+    pub verified_at_ms: u64,
+}
+
+/// Pure incident aggregate tracking cause, status, first bad landing,
+/// revision-pinned repair attachment, and closing verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Incident {
+    pub id: String,
+    pub signature: OwnedFailureSignature,
+    pub status: IncidentStatus,
+    pub opened_at_ms: u64,
+    pub first_bad_landing: Option<FirstBadLanding>,
+    pub repair: Option<RepairAttachment>,
+    pub closing_verdict: Option<CheckVerdict>,
+    pub closing_trunk_sha: Option<String>,
+    pub closed_at_ms: Option<u64>,
+}
+
+impl Incident {
+    /// Open a new incident for `signature`.
+    pub fn open(
+        signature: FailureSignature<'_>,
+        opened_at_ms: u64,
+        first_bad_landing: Option<FirstBadLanding>,
+    ) -> Self {
+        open_incident(signature, opened_at_ms, first_bad_landing)
+    }
+
+    /// Returns true while the incident is open.
+    pub const fn is_open(&self) -> bool {
+        matches!(self.status, IncidentStatus::Open)
+    }
+
+    /// Returns true only when this incident is open and has a verified repair
+    /// pinned to the exact `(pr_number, pr_head_sha, trunk_tip_sha)` tuple.
+    pub fn has_valid_repair_for(
+        &self,
+        pr_number: u64,
+        pr_head_sha: &str,
+        trunk_tip_sha: &str,
+    ) -> bool {
+        if !self.is_open() || pr_head_sha.is_empty() || trunk_tip_sha.is_empty() {
+            return false;
+        }
+        let Some(repair) = &self.repair else {
+            return false;
+        };
+        repair.pr_number == pr_number
+            && repair.pr_head_sha == pr_head_sha
+            && repair.trunk_tip_sha == trunk_tip_sha
+    }
+}
+
+/// Open a new [`Incident`] for a failure signature.
+pub fn open_incident(
+    signature: FailureSignature<'_>,
+    opened_at_ms: u64,
+    first_bad_landing: Option<FirstBadLanding>,
+) -> Incident {
+    Incident {
+        id: incident_id_for_signature(&signature),
+        signature: OwnedFailureSignature::from_signature(&signature),
+        status: IncidentStatus::Open,
+        opened_at_ms,
+        first_bad_landing,
+        repair: None,
+        closing_verdict: None,
+        closing_trunk_sha: None,
+        closed_at_ms: None,
+    }
+}
+
+/// Attach a revision-pinned repair to an open incident only when the merged
+/// tree explicitly passed the failing check (`CheckVerdict::Pass`).
+///
+/// Non-passing verdicts (`Fail`, `NotEvaluated`), closed incidents, or empty
+/// revision SHAs leave the incident unchanged.
+pub fn attach_repair(
+    incident: &Incident,
+    pr_number: u64,
+    pr_head_sha: &str,
+    trunk_tip_sha: &str,
+    verdict: CheckVerdict,
+    verified_at_ms: u64,
+) -> Incident {
+    let mut updated = incident.clone();
+    if !updated.is_open()
+        || !matches!(verdict, CheckVerdict::Pass)
+        || pr_head_sha.is_empty()
+        || trunk_tip_sha.is_empty()
+    {
+        return updated;
+    }
+    updated.repair = Some(RepairAttachment {
+        pr_number,
+        pr_head_sha: pr_head_sha.to_string(),
+        trunk_tip_sha: trunk_tip_sha.to_string(),
+        verified_at_ms,
+    });
+    updated
+}
+
+/// Attach a repair from a [`RepairOutcome`] produced by [`crate::culprit::find_repair`].
+pub fn attach_repair_from_outcome(
+    incident: &Incident,
+    outcome: RepairOutcome<&str>,
+    trunk_tip_sha: &str,
+    verified_at_ms: u64,
+) -> Incident {
+    match outcome {
+        RepairOutcome::Found {
+            pr_number,
+            revision,
+        } => attach_repair(
+            incident,
+            pr_number,
+            revision,
+            trunk_tip_sha,
+            CheckVerdict::Pass,
+            verified_at_ms,
+        ),
+        RepairOutcome::NoneFound { .. } => incident.clone(),
+    }
+}
+
+/// Clear an attached repair if either the current trunk tip SHA or the repair
+/// PR's current head SHA no longer matches the pinned revision.
+pub fn invalidate_stale_repair(
+    incident: &Incident,
+    current_trunk_tip_sha: Option<&str>,
+    current_pr_head_sha: Option<&str>,
+) -> Incident {
+    let mut updated = incident.clone();
+    if let Some(repair) = &updated.repair {
+        let trunk_moved = current_trunk_tip_sha.is_some_and(|sha| sha != repair.trunk_tip_sha);
+        let pr_moved = current_pr_head_sha.is_some_and(|sha| sha != repair.pr_head_sha);
+        if trunk_moved || pr_moved {
+            updated.repair = None;
+        }
+    }
+    updated
+}
+
+/// Clear an attached repair when the trunk tip advances to a different SHA.
+pub fn invalidate_repair_on_trunk_move(incident: &Incident, new_trunk_tip_sha: &str) -> Incident {
+    invalidate_stale_repair(incident, Some(new_trunk_tip_sha), None)
+}
+
+/// Clear an attached repair when the repairing PR's head SHA changes.
+pub fn invalidate_repair_on_pr_update(
+    incident: &Incident,
+    pr_number: u64,
+    new_pr_head_sha: &str,
+) -> Incident {
+    if incident
+        .repair
+        .as_ref()
+        .is_some_and(|r| r.pr_number == pr_number)
+    {
+        invalidate_stale_repair(incident, None, Some(new_pr_head_sha))
+    } else {
+        incident.clone()
+    }
+}
+
+/// Close an open incident only when [`should_close_incident`] returns true
+/// (explicit [`CheckVerdict::Pass`] on a later trunk commit).
+pub fn close_incident(
+    incident: &Incident,
+    later_trunk_verdict: CheckVerdict,
+    trunk_sha: &str,
+    closed_at_ms: u64,
+) -> Incident {
+    let mut updated = incident.clone();
+    if updated.is_open() && should_close_incident(later_trunk_verdict) {
+        updated.status = IncidentStatus::Closed;
+        updated.closing_verdict = Some(later_trunk_verdict);
+        updated.closing_trunk_sha = Some(trunk_sha.to_string());
+        updated.closed_at_ms = Some(closed_at_ms);
+        updated.repair = None;
+    }
+    updated
 }
 
 /// Cause attribution for a failed queue batch, in strict Design §5 precedence.
@@ -456,5 +718,147 @@ mod tests {
         assert!(!should_close_incident(CheckVerdict::NotEvaluated));
         assert!(!should_close_incident(CheckVerdict::Fail));
         assert!(should_close_incident(CheckVerdict::Pass));
+    }
+
+    #[test]
+    fn incident_aggregate_opens_one_id_per_signature_and_attaches_pinned_5092_repair() {
+        use crate::culprit::{RepairCandidate, find_repair};
+
+        let sig_a = parse_failure_signature(
+            "check (linux static)",
+            "ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900",
+        );
+        let sig_b = parse_failure_signature(
+            "check (linux static)",
+            "ERROR: docs/prototypes/app.js: 950 lines exceeds allowlist cap 900",
+        );
+        let landing = FirstBadLanding {
+            commit_sha: "trunk-bad-1".into(),
+            pr_number: Some(4568),
+            batch_number: Some(4631),
+            check_ran_in_batch: false,
+            skipped_check_jobs: 2,
+        };
+        let inc_a = open_incident(sig_a, 1_000, Some(landing.clone()));
+        let inc_b = open_incident(sig_b, 2_000, Some(landing));
+        assert_eq!(inc_a.id, inc_b.id);
+        assert!(inc_a.is_open());
+        assert!(inc_a.repair.is_none());
+
+        // Reject 17:38 when it fails or is not evaluated.
+        let rejected_fail = attach_repair(
+            &inc_a,
+            5092,
+            "sha-5092-1738",
+            "trunk-bad-1",
+            CheckVerdict::Fail,
+            1_500,
+        );
+        assert!(rejected_fail.repair.is_none());
+        let rejected_skipped = attach_repair(
+            &inc_a,
+            5092,
+            "sha-5092-1738",
+            "trunk-bad-1",
+            CheckVerdict::NotEvaluated,
+            1_600,
+        );
+        assert!(rejected_skipped.repair.is_none());
+
+        // find_repair selects PR #5092 revision 17:41 and attaches pinned to trunk + PR head.
+        let candidates = [
+            RepairCandidate {
+                pr_number: 5092,
+                revision: "sha-5092-1741",
+                touches_failing_file: true,
+            },
+            RepairCandidate {
+                pr_number: 5092,
+                revision: "sha-5092-1738",
+                touches_failing_file: true,
+            },
+        ];
+        let outcome = find_repair(&candidates, |c| {
+            if c.revision == "sha-5092-1741" {
+                CheckVerdict::Pass
+            } else {
+                CheckVerdict::Fail
+            }
+        });
+        let attached = attach_repair_from_outcome(&inc_a, outcome, "trunk-bad-1", 2_000);
+        assert_eq!(
+            attached.repair,
+            Some(RepairAttachment {
+                pr_number: 5092,
+                pr_head_sha: "sha-5092-1741".into(),
+                trunk_tip_sha: "trunk-bad-1".into(),
+                verified_at_ms: 2_000,
+            })
+        );
+        assert!(attached.has_valid_repair_for(5092, "sha-5092-1741", "trunk-bad-1"));
+        assert!(!attached.has_valid_repair_for(5092, "sha-5092-1738", "trunk-bad-1"));
+        assert!(!attached.has_valid_repair_for(5092, "sha-5092-1741", "trunk-bad-2"));
+    }
+
+    #[test]
+    fn incident_invalidates_repair_when_trunk_or_pr_head_moves_and_closes_only_on_pass() {
+        let sig = parse_failure_signature("check", "ERROR: src/lib.rs: 920 lines exceeds cap 900");
+        let inc = open_incident(sig, 1_000, None);
+        let pinned = attach_repair(
+            &inc,
+            5092,
+            "sha-5092-1741",
+            "trunk-1",
+            CheckVerdict::Pass,
+            1_500,
+        );
+        assert!(pinned.repair.is_some());
+
+        // Moving trunk tip clears repair.
+        let trunk_moved = invalidate_repair_on_trunk_move(&pinned, "trunk-2");
+        assert!(trunk_moved.repair.is_none());
+        // Same trunk tip preserves repair.
+        assert!(
+            invalidate_repair_on_trunk_move(&pinned, "trunk-1")
+                .repair
+                .is_some()
+        );
+
+        // Moving PR head clears repair; unrelated PR move preserves repair.
+        assert!(
+            invalidate_repair_on_pr_update(&pinned, 9999, "other-sha")
+                .repair
+                .is_some()
+        );
+        let pr_moved = invalidate_repair_on_pr_update(&pinned, 5092, "sha-5092-1800");
+        assert!(pr_moved.repair.is_none());
+
+        // Skipped / failed trunk verdicts leave the incident open.
+        let still_open_skip = close_incident(&pinned, CheckVerdict::NotEvaluated, "trunk-2", 3_000);
+        assert!(still_open_skip.is_open());
+        assert_eq!(still_open_skip.closing_verdict, None);
+
+        let still_open_fail = close_incident(&pinned, CheckVerdict::Fail, "trunk-2", 3_100);
+        assert!(still_open_fail.is_open());
+
+        // Explicit Pass closes the incident and clears repair attachment.
+        let closed = close_incident(&pinned, CheckVerdict::Pass, "trunk-3", 4_000);
+        assert!(!closed.is_open());
+        assert_eq!(closed.status, IncidentStatus::Closed);
+        assert_eq!(closed.closing_verdict, Some(CheckVerdict::Pass));
+        assert_eq!(closed.closing_trunk_sha.as_deref(), Some("trunk-3"));
+        assert_eq!(closed.closed_at_ms, Some(4_000));
+        assert!(closed.repair.is_none());
+
+        // Cannot attach a repair to an already closed incident.
+        let after_close = attach_repair(
+            &closed,
+            5092,
+            "sha-5092-1741",
+            "trunk-3",
+            CheckVerdict::Pass,
+            5_000,
+        );
+        assert!(after_close.repair.is_none());
     }
 }

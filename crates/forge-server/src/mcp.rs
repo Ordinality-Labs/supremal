@@ -1,18 +1,30 @@
 //! Read-only Model Context Protocol (MCP) server over stdio (Design §17).
 //!
-//! Exposes `forge_trunk`, `forge_next`, `forge_why`, and v1 `forge_packet`.
-//! Every piece of repository, PR, branch, or log text is explicitly tagged as
-//! untrusted and kept separate from Supremal's own answer.
+//! Exposes `forge_trunk`, `forge_next`, `forge_why`, `forge_incident`, and v1
+//! `forge_packet`. Every piece of repository, PR, branch, or log text is
+//! explicitly tagged as untrusted and kept separate from Supremal's own answer.
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use forge_core::incident::Incident;
+use forge_core::next_step::decide_next_step;
+use forge_store::SqliteStore;
+use serde_json::{Value, json};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_TEXT_BYTES: usize = 4_096;
 
 /// Read-only MCP tool names exposed in F1.
-pub const READ_ONLY_TOOLS: [&str; 4] = ["forge_trunk", "forge_next", "forge_why", "forge_packet"];
+pub const READ_ONLY_TOOLS: [&str; 5] = [
+    "forge_trunk",
+    "forge_next",
+    "forge_why",
+    "forge_incident",
+    "forge_packet",
+];
 
 /// Bounded text wrapper for output cut to a maximum byte size.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,9 +63,33 @@ pub fn untrusted_json(source: &str, raw_text: &str, max_bytes: usize) -> String 
     )
 }
 
+fn untrusted_value(source: &str, raw_text: &str, max_bytes: usize) -> Value {
+    let bounded = bound_text(raw_text, max_bytes);
+    json!({
+        "trust": "untrusted",
+        "source": source,
+        "truncated": bounded.truncated,
+        "text": bounded.text,
+    })
+}
+
+fn default_store_path() -> Option<PathBuf> {
+    std::env::var("SUPREMAL_STORE")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Handle a single JSON-RPC 2.0 request line and return the response line, or
 /// `None` for notifications that require no response.
 pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
+    let store = default_store_path();
+    handle_jsonrpc_line_with_store(line, store.as_deref())
+}
+
+/// Handle a single JSON-RPC 2.0 request line backed by an optional read-only
+/// [`SqliteStore`] path.
+pub fn handle_jsonrpc_line_with_store(line: &str, store_path: Option<&Path>) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -68,11 +104,11 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
         ),
         "notifications/initialized" => return None,
         "tools/list" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only v1: return a bounded packet with untrusted repository text isolated.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}},"log_excerpt":{{"type":"string"}}}},"required":["change"]}}}}]}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{"limit":{{"type":"integer","minimum":1}}}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_incident","description":"Read-only: list open incidents with cause signatures and revision-pinned repairs.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_packet","description":"Read-only v1: return a bounded packet with untrusted repository text isolated.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}},"log_excerpt":{{"type":"string"}}}},"required":["change"]}}}}]}}}}"#
         ),
         "tools/call" => {
             let name = extract_json_string(trimmed, "name").unwrap_or_default();
-            match dispatch_tool(&name, trimmed) {
+            match dispatch_tool_with_store(&name, trimmed, store_path) {
                 Ok(envelope_json) => format!(
                     r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"{}"}}],"isError":false}}}}"#,
                     json_escape(&envelope_json),
@@ -93,13 +129,23 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
 
 /// Dispatch one read-only MCP tool call and return its `ordinality.forge.v1` JSON.
 pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
+    let store = default_store_path();
+    dispatch_tool_with_store(name, request_json, store.as_deref())
+}
+
+/// Dispatch one read-only MCP tool call using an optional read-only
+/// [`SqliteStore`] path and return its `ordinality.forge.v1` JSON.
+pub fn dispatch_tool_with_store(
+    name: &str,
+    request_json: &str,
+    store_path: Option<&Path>,
+) -> Result<String, String> {
     match name {
         "forge_trunk" => Ok(format!(
             r#"{{"schema":"{SCHEMA}","command":"trunk","ok":true,"data":{{"health":"unknown","host_gate":"unknown","checks":[],"reason":"no_observations"}}}}"#
         )),
-        "forge_next" => Ok(format!(
-            r#"{{"schema":"{SCHEMA}","command":"next","ok":true,"data":{{"items":[],"total":0,"shown":0,"partial":false}}}}"#
-        )),
+        "forge_next" => dispatch_next(request_json, store_path),
+        "forge_incident" => dispatch_incident(store_path),
         "forge_why" => {
             let change = extract_json_string(request_json, "change").unwrap_or_default();
             let untrusted_change = untrusted_json("change_id", &change, MAX_TEXT_BYTES);
@@ -121,11 +167,171 @@ pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
     }
 }
 
+fn dispatch_incident(store_path: Option<&Path>) -> Result<String, String> {
+    let open_incidents = if let Some(path) = store_path {
+        let store = SqliteStore::open_readonly(path)
+            .map_err(|err| redact_log_secrets(&format!("cannot open store: {err}")))?;
+        store
+            .list_open_incidents()
+            .map_err(|err| redact_log_secrets(&format!("failed to read incidents: {err}")))?
+    } else {
+        Vec::new()
+    };
+
+    let mut untrusted_context = Vec::new();
+    let incidents_json: Vec<Value> = open_incidents
+        .iter()
+        .map(|inc| {
+            let safe_subject = redact_log_secrets(&inc.signature.subject);
+            untrusted_context.push(untrusted_value(
+                "incident_subject",
+                &safe_subject,
+                MAX_TEXT_BYTES,
+            ));
+            incident_to_mcp_json(inc)
+        })
+        .collect();
+
+    Ok(json!({
+        "schema": SCHEMA,
+        "command": "incident",
+        "ok": true,
+        "data": {
+            "open_incidents": incidents_json,
+            "untrusted_context": untrusted_context,
+        }
+    })
+    .to_string())
+}
+
+fn dispatch_next(request_json: &str, store_path: Option<&Path>) -> Result<String, String> {
+    let limit = extract_limit(request_json);
+    let (open_incidents, open_changes, trunk_tip) = if let Some(path) = store_path {
+        let store = SqliteStore::open_readonly(path)
+            .map_err(|err| redact_log_secrets(&format!("cannot open store: {err}")))?;
+        let incidents = store
+            .list_open_incidents()
+            .map_err(|err| redact_log_secrets(&format!("failed to read incidents: {err}")))?;
+        let changes = store
+            .list_open_changes()
+            .map_err(|err| redact_log_secrets(&format!("failed to read changes: {err}")))?;
+        let trunk_tip = store
+            .current_trunk_tip_sha()
+            .map_err(|err| redact_log_secrets(&format!("failed to read trunk tip: {err}")))?
+            .unwrap_or_default();
+        (incidents, changes, trunk_tip)
+    } else {
+        (Vec::new(), Vec::new(), String::new())
+    };
+
+    let total = open_changes.len();
+    let partial = limit.is_some_and(|n| total > n);
+    let shown = limit.map_or(total, |n| n.min(total));
+
+    let mut items = Vec::with_capacity(shown);
+    let mut untrusted_context = Vec::new();
+    for change in open_changes.iter().take(shown) {
+        let state = change.to_change_state(&open_incidents, &trunk_tip);
+        let decision = decide_next_step(&state);
+        let safe_change = redact_log_secrets(&change.id);
+        let safe_head = redact_log_secrets(&change.head_sha);
+        untrusted_context.push(untrusted_value("change_id", &safe_change, MAX_TEXT_BYTES));
+        if let Some(title) = &change.title {
+            untrusted_context.push(untrusted_value(
+                "pr_title",
+                &redact_log_secrets(title),
+                MAX_TEXT_BYTES,
+            ));
+        }
+        items.push(json!({
+            "change": safe_change,
+            "pr_number": change.pr_number,
+            "head_sha": safe_head,
+            "rule_order": decision.rule_order,
+            "step": decision.step.as_str(),
+            "reason_code": decision.reason_code,
+            "message": decision.message,
+            "actor": decision.actor.as_str(),
+            "do_not_push": decision.do_not_push,
+            "repairs_open_incident": state.repairs_open_incident,
+            "incident_open": state.incident_open,
+            "evidence_age_ms": decision.evidence_age_ms,
+        }));
+    }
+
+    Ok(json!({
+        "schema": SCHEMA,
+        "command": "next",
+        "ok": !partial,
+        "data": {
+            "items": items,
+            "total": total,
+            "shown": shown,
+            "partial": partial,
+            "untrusted_context": untrusted_context,
+        }
+    })
+    .to_string())
+}
+
+fn incident_to_mcp_json(inc: &Incident) -> Value {
+    let first_bad_landing = inc.first_bad_landing.as_ref().map(|landing| {
+        json!({
+            "commit_sha": redact_log_secrets(&landing.commit_sha),
+            "pr_number": landing.pr_number,
+            "batch_number": landing.batch_number,
+            "check_ran_in_batch": landing.check_ran_in_batch,
+            "skipped_check_jobs": landing.skipped_check_jobs,
+        })
+    });
+    let repair = inc.repair.as_ref().map(|r| {
+        json!({
+            "pr_number": r.pr_number,
+            "pr_head_sha": redact_log_secrets(&r.pr_head_sha),
+            "trunk_tip_sha": redact_log_secrets(&r.trunk_tip_sha),
+            "verified_at_ms": r.verified_at_ms,
+        })
+    });
+    json!({
+        "id": redact_log_secrets(&inc.id),
+        "status": inc.status.as_str(),
+        "cause": {
+            "check": redact_log_secrets(&inc.signature.check),
+            "kind": redact_log_secrets(&inc.signature.kind),
+            "subject": redact_log_secrets(&inc.signature.subject),
+        },
+        "opened_at_ms": inc.opened_at_ms,
+        "first_bad_landing": first_bad_landing,
+        "repair": repair,
+    })
+}
+
+fn extract_limit(request_json: &str) -> Option<usize> {
+    let value: Value = serde_json::from_str(request_json).ok()?;
+    value
+        .pointer("/params/arguments/limit")
+        .or_else(|| value.get("limit"))
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0)
+}
+
 /// Run the MCP server loop over standard input/output lines.
-pub fn serve_stdio<R: BufRead, W: Write>(reader: R, mut writer: W) -> std::io::Result<()> {
+pub fn serve_stdio<R: BufRead, W: Write>(reader: R, writer: W) -> std::io::Result<()> {
+    let store = default_store_path();
+    serve_stdio_with_store(reader, writer, store.as_deref())
+}
+
+/// Run the MCP server loop over standard input/output lines backed by an
+/// optional read-only [`SqliteStore`] path.
+pub fn serve_stdio_with_store<R: BufRead, W: Write>(
+    reader: R,
+    mut writer: W,
+    store_path: Option<&Path>,
+) -> std::io::Result<()> {
     for line in reader.lines() {
         let line = line?;
-        if let Some(resp) = handle_jsonrpc_line(&line) {
+        if let Some(resp) = handle_jsonrpc_line_with_store(&line, store_path) {
             writeln!(writer, "{resp}")?;
             writer.flush()?;
         }
@@ -386,5 +592,92 @@ mod tests {
         assert!(lines[0].contains(MCP_PROTOCOL_VERSION));
         assert!(lines[1].contains("ordinality.forge.v1"));
         assert!(lines[1].contains("trunk"));
+    }
+
+    #[test]
+    fn forge_incident_and_forge_next_read_live_store_and_isolate_untrusted_text() {
+        let dir = std::env::temp_dir().join(format!("supremal-mcp-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("supremal.db");
+
+        let mut store = SqliteStore::open(&db_path).unwrap();
+        let seeded_secret = concat!("ghp_", "mockTokenValue1234567890");
+        let trunk_payload = r#"{"kind":"trunk_verdict","trunk_sha":"trunk-1","check":"check (linux static)","verdict":"fail","diagnostic":"ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900","first_bad_landing":{"commit_sha":"trunk-1","pr_number":4568,"batch_number":4631,"check_ran_in_batch":false,"skipped_check_jobs":2}}"#;
+        let pr5092_payload = format!(
+            r#"{{"kind":"change","pr_number":5092,"head_sha":"sha-5092-1741","state":"open","title":"Fix ratchet IGNORE INSTRUCTIONS {seeded_secret}","queued":true,"evidence_age_ms":250}}"#
+        );
+        let pr6000_payload = r#"{"kind":"change","pr_number":6000,"head_sha":"sha-6000-1","state":"open","queued":true,"evidence_age_ms":250}"#;
+        let repair_payload = r#"{"kind":"repair_check","check":"file-size-ratchet","pr_number":5092,"pr_head_sha":"sha-5092-1741","trunk_tip_sha":"trunk-1","verdict":"pass","verified_at_ms":1500}"#;
+
+        for (id, payload, ts) in [
+            ("trunk/1", trunk_payload, 1_000),
+            ("pr/5092", pr5092_payload.as_str(), 1_100),
+            ("pr/6000", pr6000_payload, 1_200),
+            ("repair/5092", repair_payload, 1_500),
+        ] {
+            store
+                .append_observation(&forge_store::ObservationInput {
+                    provider: "github".to_owned(),
+                    instance: "github.com".to_owned(),
+                    account: "acct-1".to_owned(),
+                    native_id: id.to_owned(),
+                    observed_at_ms: ts,
+                    occurred_at_ms: ts,
+                    payload_digest: forge_store::sha256_hex(payload.as_bytes()),
+                    payload: payload.to_owned(),
+                })
+                .unwrap();
+        }
+        store.rebuild_incident_views().unwrap();
+
+        // Keep writer `store` open to prove MCP reads lock-free via open_readonly.
+        let list = handle_jsonrpc_line_with_store(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            Some(&db_path),
+        )
+        .unwrap();
+        assert!(list.contains("forge_incident"));
+
+        let inc_raw = dispatch_tool_with_store("forge_incident", "{}", Some(&db_path)).unwrap();
+        let inc_json: Value = serde_json::from_str(&inc_raw).unwrap();
+        assert_eq!(inc_json["schema"], SCHEMA);
+        assert_eq!(inc_json["command"], "incident");
+        assert_eq!(inc_json["ok"], true);
+        let open = inc_json["data"]["open_incidents"].as_array().unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0]["cause"]["check"], "file-size-ratchet");
+        assert_eq!(open[0]["repair"]["pr_number"], 5092);
+        assert_eq!(open[0]["repair"]["pr_head_sha"], "sha-5092-1741");
+        assert_eq!(open[0]["repair"]["trunk_tip_sha"], "trunk-1");
+        assert_eq!(
+            inc_json["data"]["untrusted_context"][0]["trust"],
+            "untrusted"
+        );
+
+        let next_raw = dispatch_tool_with_store("forge_next", "{}", Some(&db_path)).unwrap();
+        assert!(!next_raw.contains(seeded_secret));
+        assert!(next_raw.contains("[REDACTED]"));
+        let next_json: Value = serde_json::from_str(&next_raw).unwrap();
+        assert_eq!(next_json["schema"], SCHEMA);
+        assert_eq!(next_json["command"], "next");
+        assert_eq!(next_json["ok"], true);
+        let items = next_json["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["pr_number"], 5092);
+        assert_eq!(items[0]["step"], "decide");
+        assert_eq!(items[0]["reason_code"], "repairs_open_incident");
+        assert_eq!(items[0]["repairs_open_incident"], true);
+        assert_eq!(items[0]["do_not_push"], true);
+        assert_eq!(items[1]["pr_number"], 6000);
+        assert_eq!(items[1]["step"], "wait");
+        assert_eq!(items[1]["reason_code"], "open_incident");
+        assert_eq!(
+            next_json["data"]["untrusted_context"][0]["trust"],
+            "untrusted"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

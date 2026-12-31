@@ -1,5 +1,7 @@
 //! Pure, `#![no_std]` next-step decision table for open changes (Design §6).
 
+use crate::incident::{Incident, IncidentStatus};
+
 /// Exactly one recommended action for an open change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NextStep {
@@ -9,12 +11,35 @@ pub enum NextStep {
     Unknown,
 }
 
+impl NextStep {
+    /// Canonical lowercase name used in CLI and MCP JSON payloads.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wait => "wait",
+            Self::Repair => "repair",
+            Self::Decide => "decide",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Who or what can act on the next step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Actor {
     Agent,
     Maintainer,
     None,
+}
+
+impl Actor {
+    /// Canonical lowercase name used in CLI and MCP JSON payloads.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Maintainer => "maintainer",
+            Self::None => "none",
+        }
+    }
 }
 
 /// Stable rule metadata for each row of the Design §6 decision table.
@@ -134,6 +159,59 @@ const fn from_rule(rule: DecisionRule, evidence_age_ms: u64, queued: bool) -> Ne
     }
 }
 
+/// Incident flags derived for one open change from active incidents and the
+/// current trunk tip and PR head revisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncidentNextStepFlags {
+    pub incident_open: bool,
+    pub repairs_open_incident: bool,
+}
+
+/// Derive `incident_open` and `repairs_open_incident` from `incidents` and
+/// exact current revision SHAs.
+///
+/// Only open incidents set `incident_open`, and only a repair attachment pinned
+/// to both `pr_head_sha` and `current_trunk_tip_sha` sets
+/// `repairs_open_incident`.
+pub fn derive_incident_flags(
+    incidents: &[Incident],
+    pr_number: u64,
+    pr_head_sha: &str,
+    current_trunk_tip_sha: &str,
+) -> IncidentNextStepFlags {
+    let mut incident_open = false;
+    let mut repairs_open_incident = false;
+    for incident in incidents {
+        if incident.status == IncidentStatus::Open {
+            incident_open = true;
+            if incident.has_valid_repair_for(pr_number, pr_head_sha, current_trunk_tip_sha) {
+                repairs_open_incident = true;
+            }
+        }
+    }
+    IncidentNextStepFlags {
+        incident_open,
+        repairs_open_incident,
+    }
+}
+
+/// Apply derived incident flags onto `state` so [`decide_next_step`] evaluates
+/// Row 4 (`Decide`) and Row 5 (`Wait`) from live incident records.
+pub fn apply_incident_state(
+    state: ChangeState,
+    incidents: &[Incident],
+    pr_number: u64,
+    pr_head_sha: &str,
+    current_trunk_tip_sha: &str,
+) -> ChangeState {
+    let flags = derive_incident_flags(incidents, pr_number, pr_head_sha, current_trunk_tip_sha);
+    ChangeState {
+        incident_open: flags.incident_open,
+        repairs_open_incident: flags.repairs_open_incident,
+        ..state
+    }
+}
+
 /// Return the single first-matching rule from [`NEXT_STEP_TABLE`] for `state`.
 pub const fn decide_next_step(state: &ChangeState) -> NextStepDecision {
     let idx = if state.data_missing_or_stale {
@@ -159,6 +237,8 @@ pub const fn decide_next_step(state: &ChangeState) -> NextStepDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::incident::{attach_repair, close_incident, open_incident, parse_failure_signature};
+    use crate::trunk::CheckVerdict;
 
     fn base_state() -> ChangeState {
         ChangeState {
@@ -260,5 +340,86 @@ mod tests {
         assert_eq!(q.reason_code, "queued_or_running");
         assert!(q.do_not_push);
         assert!(q.message.contains("loses its place"));
+    }
+
+    #[test]
+    fn derives_row4_decide_only_for_exact_pinned_repair_revision() {
+        let sig = parse_failure_signature(
+            "check (linux static)",
+            "ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900",
+        );
+        let inc = open_incident(sig, 1_000, None);
+        let inc_with_repair = attach_repair(
+            &inc,
+            5092,
+            "sha-5092-1741",
+            "trunk-tip-1",
+            CheckVerdict::Pass,
+            1_500,
+        );
+        let incidents = [inc_with_repair.clone()];
+
+        // Matching PR #5092 revision 17:41 and trunk-tip-1 -> Row 4 Decide.
+        let repair_state = apply_incident_state(
+            base_state(),
+            &incidents,
+            5092,
+            "sha-5092-1741",
+            "trunk-tip-1",
+        );
+        assert!(repair_state.incident_open);
+        assert!(repair_state.repairs_open_incident);
+        let d_repair = decide_next_step(&repair_state);
+        assert_eq!(d_repair.rule_order, 4);
+        assert_eq!(d_repair.step, NextStep::Decide);
+        assert_eq!(d_repair.reason_code, "repairs_open_incident");
+        assert_eq!(d_repair.actor, Actor::Maintainer);
+        assert!(d_repair.do_not_push);
+
+        // Older PR #5092 revision 17:38 -> Row 5 Wait.
+        let old_rev_state = apply_incident_state(
+            base_state(),
+            &incidents,
+            5092,
+            "sha-5092-1738",
+            "trunk-tip-1",
+        );
+        assert!(old_rev_state.incident_open);
+        assert!(!old_rev_state.repairs_open_incident);
+        let d_old = decide_next_step(&old_rev_state);
+        assert_eq!(d_old.rule_order, 5);
+        assert_eq!(d_old.step, NextStep::Wait);
+        assert_eq!(d_old.reason_code, "open_incident");
+
+        // Trunk advanced -> stale repair -> Row 5 Wait.
+        let moved_trunk_state = apply_incident_state(
+            base_state(),
+            &incidents,
+            5092,
+            "sha-5092-1741",
+            "trunk-tip-2",
+        );
+        assert!(!moved_trunk_state.repairs_open_incident);
+        assert_eq!(decide_next_step(&moved_trunk_state).rule_order, 5);
+
+        // Unrelated PR -> Row 5 Wait.
+        let other_pr_state =
+            apply_incident_state(base_state(), &incidents, 6000, "sha-6000", "trunk-tip-1");
+        assert!(other_pr_state.incident_open);
+        assert!(!other_pr_state.repairs_open_incident);
+        assert_eq!(decide_next_step(&other_pr_state).rule_order, 5);
+
+        // Closed incident clears both flags -> Row 8 Wait (queued_or_running).
+        let closed = [close_incident(
+            &inc_with_repair,
+            CheckVerdict::Pass,
+            "trunk-tip-2",
+            2_000,
+        )];
+        let after_close =
+            apply_incident_state(base_state(), &closed, 5092, "sha-5092-1741", "trunk-tip-2");
+        assert!(!after_close.incident_open);
+        assert!(!after_close.repairs_open_incident);
+        assert_eq!(decide_next_step(&after_close).rule_order, 8);
     }
 }
