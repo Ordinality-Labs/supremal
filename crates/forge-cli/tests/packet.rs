@@ -275,7 +275,7 @@ fn incident_packet_bounds_context_and_protects_other_branches() {
         "ghp_mockIncident",
         "privatePemBody",
         "fakeBearer",
-        "sk-mockApp",
+        "sk-mockApp0123456789",
     ];
     fs::write(&path, json!({
         "incident":secrets[0], "revision":"revision", "base":"base", "failure_kind":"trunk_incident",
