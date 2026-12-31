@@ -360,22 +360,6 @@ impl SqliteStore {
                 _ => (),
             }
         }
-        if owned_root {
-            let known: std::collections::HashSet<_> =
-                rows.iter().map(|(id, _, _)| id.0.as_str()).collect();
-            for entry in fs::read_dir(&root)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                if name
-                    .to_str()
-                    .and_then(|name| name.strip_suffix(".git"))
-                    .is_some_and(|id| valid_id(id) && !known.contains(id))
-                    && entry.file_type()?.is_dir()
-                {
-                    fs::remove_dir_all(entry.path())?;
-                }
-            }
-        }
         Ok(())
     }
 
@@ -842,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_resolves_interrupted_lifecycles_and_removes_orphans() {
+    fn startup_resolves_interrupted_lifecycles_and_preserves_unknown_directories() {
         let db = temp_db("hosted-reconcile");
         let mut store = SqliteStore::open(&db).unwrap();
         let limits = RepoLimits::default();
@@ -870,7 +854,7 @@ mod tests {
         drop(store);
         let store = SqliteStore::open(&db).unwrap();
         assert!(!partial.exists());
-        assert!(!orphan.exists());
+        assert!(orphan.is_dir());
         assert!(!repo_path(&root, &purging.id).unwrap().exists());
         assert!(
             repo_path(&root, &deleting.id)
@@ -883,6 +867,26 @@ mod tests {
         assert_eq!(remaining[0].id, deleting.id);
         assert_eq!(remaining[0].state, RepoState::Deleted);
         assert_eq!(remaining[0].purge_after_ms, Some(10 + RECOVERY_WINDOW_MS));
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn restoring_an_older_database_preserves_newer_git_data() {
+        let db = temp_db("hosted-rollback");
+        let backup = db.with_extension("pre-create.db");
+        drop(SqliteStore::open(&db).unwrap());
+        fs::copy(&db, &backup).unwrap();
+
+        let mut store = SqliteStore::open(&db).unwrap();
+        let repo = create(&mut store, "Newer", RepoLimits::default()).unwrap();
+        let path = repo_path(&store.hosted_root(), &repo.id).unwrap();
+        drop(store);
+
+        fs::copy(&backup, &db).unwrap();
+        let store = SqliteStore::open(&db).unwrap();
+        assert!(store.list_hosted_repos("Alice", true).unwrap().is_empty());
+        assert!(path.join("HEAD").is_file());
         drop(store);
         cleanup(&db);
     }
