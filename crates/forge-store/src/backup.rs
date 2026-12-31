@@ -593,7 +593,7 @@ fn prune_old_backups(
 fn create_private_file(path: &Path) -> Result<File, StoreError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let file = fs::OpenOptions::new()
             .write(true)
             .create(true)
