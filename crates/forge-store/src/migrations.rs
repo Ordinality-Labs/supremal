@@ -8,10 +8,12 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 15;
+pub const CURRENT_SCHEMA_VERSION: u32 = BUDGET_SCHEMA_VERSION;
 
 pub(crate) const CI_EVIDENCE_SCHEMA_VERSION: u32 = 14;
 pub(crate) const REVIEW_SCHEMA_VERSION: u32 = 13;
+pub(crate) const RESULT_APPLICABILITY_SCHEMA_VERSION: u32 = 15;
+const BUDGET_SCHEMA_VERSION: u32 = 16;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -404,7 +406,30 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
-        15 => {
+        RESULT_APPLICABILITY_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE check_input_declarations (
+                    check_name TEXT NOT NULL PRIMARY KEY,
+                    declaration TEXT NOT NULL,
+                    history TEXT NOT NULL,
+                    reuse_enabled INTEGER NOT NULL DEFAULT 0 CHECK (reuse_enabled IN (0, 1))
+                );
+                CREATE TABLE result_reuse_log (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    check_name TEXT NOT NULL,
+                    source_result_id TEXT NOT NULL,
+                    source_tree TEXT NOT NULL,
+                    target_tree TEXT NOT NULL,
+                    matched_inputs TEXT NOT NULL
+                );
+                CREATE INDEX idx_result_reuse_log_check ON result_reuse_log (check_name, seq);
+                INSERT INTO schema_migrations (version) VALUES (15);
+                PRAGMA user_version = 15;",
+            )?;
+            tx.commit()
+        }
+        BUDGET_SCHEMA_VERSION => {
             let tx = conn.transaction()?;
             tx.execute_batch(
                 "CREATE TABLE spending_budgets (
@@ -449,8 +474,8 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                     WHERE state IN ('reserved', 'settled');
                 CREATE INDEX spending_jobs_holds ON spending_jobs (provider, account)
                     WHERE state = 'reserved';
-                INSERT INTO schema_migrations (version) VALUES (15);
-                PRAGMA user_version = 15;",
+                INSERT INTO schema_migrations (version) VALUES (16);
+                PRAGMA user_version = 16;",
             )?;
             tx.commit()
         }
@@ -544,8 +569,33 @@ mod tests {
         drop(conn);
         assert_empty(12);
 
+        let mut conn = Connection::open(&db).unwrap();
+        apply_migration(&mut conn, REVIEW_SCHEMA_VERSION).unwrap();
+        apply_migration(&mut conn, CI_EVIDENCE_SCHEMA_VERSION).unwrap();
+        conn.execute(
+            "INSERT INTO ci_results (provider, instance, repository, reporter_trust)
+                VALUES ('github', 'github.com', 'owner/repo', 'unknown')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let reader = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert!(reader.check_input_declaration("lint").unwrap().is_none());
+        assert!(!reader.result_reuse_policy("lint").unwrap().enabled);
+        assert!(reader.result_reuse_log(None).unwrap().is_empty());
+        assert_eq!(reader.schema_version().unwrap(), CI_EVIDENCE_SCHEMA_VERSION);
+        drop(reader);
+
         let store = crate::SqliteStore::open(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT count(*) FROM ci_results", [], |row| row
+                    .get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
         assert!(store.list_review_items().unwrap().is_empty());
         assert!(store.list_review_drafts().unwrap().is_empty());
         drop(store);
