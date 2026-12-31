@@ -1,6 +1,7 @@
 use std::env;
 use std::process::ExitCode;
 
+mod packet;
 mod refresh;
 mod rehearsal;
 mod suggest;
@@ -60,6 +61,9 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_FAILED);
     }
     let rest = &args[1..];
+    if command == "packet" {
+        return packet::run(rest);
+    }
     if command == "refresh" {
         return refresh::run(rest);
     }
