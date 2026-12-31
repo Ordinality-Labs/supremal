@@ -1,0 +1,287 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+use forge_connect::{
+    CheckEntry, DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector, GraphQlTransport,
+    OPEN_CHANGES_POLL_INTERVAL_MS, RateBudget, RateLimitSnapshot, RevisionRecord,
+    TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, stale_from_cache,
+};
+
+struct MockTransport {
+    responses: VecDeque<Result<String, TransportError>>,
+}
+
+impl MockTransport {
+    fn from_responses(responses: impl IntoIterator<Item = Result<String, TransportError>>) -> Self {
+        Self {
+            responses: responses.into_iter().collect(),
+        }
+    }
+}
+
+impl GraphQlTransport for MockTransport {
+    fn execute(&mut self, _query: &str) -> Result<String, TransportError> {
+        self.responses
+            .pop_front()
+            .unwrap_or_else(|| Err(TransportError::Failed("no mock response left".to_owned())))
+    }
+}
+
+fn fixture(name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/github")
+        .join(name);
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn recorded_fixtures_classify_all_six_outcomes() {
+    // 1. Empty
+    let mut c = GitHubConnector::new(
+        MockTransport::from_responses([Ok(fixture("empty.json"))]),
+        RateBudget::default_at(0),
+    );
+    let out = c.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000);
+    assert!(matches!(out, FetchOutcome::Empty { .. }));
+
+    // 2. Partial
+    let mut c = GitHubConnector::new(
+        MockTransport::from_responses([Ok(fixture("partial.json"))]),
+        RateBudget::default_at(0),
+    );
+    let out = c.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000);
+    assert!(matches!(out, FetchOutcome::Partial { .. }));
+    if let FetchOutcome::Partial { value, reason, .. } = out {
+        assert_eq!(value.len(), 1);
+        assert!(reason.contains("Something went wrong"));
+    }
+
+    // 3. Denied
+    let mut c = GitHubConnector::new(
+        MockTransport::from_responses([Ok(fixture("denied.json"))]),
+        RateBudget::default_at(0),
+    );
+    let out = c.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000);
+    assert!(matches!(out, FetchOutcome::Denied { .. }));
+
+    // 4. Deleted
+    let mut c = GitHubConnector::new(
+        MockTransport::from_responses([Ok(fixture("deleted.json"))]),
+        RateBudget::default_at(0),
+    );
+    let out = c.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000);
+    assert!(matches!(out, FetchOutcome::Deleted { .. }));
+
+    // 5. Rate-limited
+    let mut c = GitHubConnector::new(
+        MockTransport::from_responses([Ok(fixture("rate_limited.json"))]),
+        RateBudget::default_at(0),
+    );
+    let out = c.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000);
+    assert!(matches!(
+        out,
+        FetchOutcome::RateLimited { remaining: 0, .. }
+    ));
+
+    // 6. Stale (offline cache with age)
+    let stale = stale_from_cache(vec!["cached"], 10_000, 75_000, "network is unreachable");
+    assert!(matches!(stale, FetchOutcome::Stale { age_ms: 65_000, .. }));
+}
+
+#[test]
+fn preserves_unknown_future_github_statuses_verbatim() {
+    let mut c = GitHubConnector::new(
+        MockTransport::from_responses([Ok(fixture("unknown_status.json"))]),
+        RateBudget::default_at(0),
+    );
+    let out = c.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000);
+    let FetchOutcome::Complete { value, .. } = out else {
+        panic!("expected Complete, got {out:?}");
+    };
+    assert_eq!(value[0].state, "AWAITING_AUTO_QUEUE");
+    assert_eq!(value[0].checks[0].status.as_deref(), Some("WAITING_QUOTA"));
+    assert_eq!(
+        value[0].checks[0].conclusion.as_deref(),
+        Some("SUPERSEDED_BY_NEWER")
+    );
+}
+
+#[test]
+fn follows_check_pagination_beyond_100_checks() {
+    let first_100: Vec<serde_json::Value> = (0..100)
+        .map(|i| {
+            serde_json::json!({
+                "__typename": "CheckRun",
+                "name": format!("check-{i}"),
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS"
+            })
+        })
+        .collect();
+    let page1 = serde_json::json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4999, "limit": 5000, "resetAt": "2026-12-31T04:00:00Z"},
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [{
+                        "id": "PR_1",
+                        "number": 1,
+                        "title": "Many checks",
+                        "state": "OPEN",
+                        "url": "https://example/1",
+                        "baseRefName": "main",
+                        "updatedAt": "2026-12-30T00:00:00Z",
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": "deadbeef",
+                                    "committedDate": "2026-12-30T00:00:00Z",
+                                    "statusCheckRollup": {
+                                        "contexts": {
+                                            "pageInfo": {"hasNextPage": true, "endCursor": "CUR_100"},
+                                            "nodes": first_100
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        }
+    })
+    .to_string();
+    let page2 = serde_json::json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4998, "limit": 5000, "resetAt": "2026-12-31T04:00:00Z"},
+            "repository": {
+                "object": {
+                    "statusCheckRollup": {
+                        "contexts": {
+                            "pageInfo": {"hasNextPage": false, "endCursor": null},
+                            "nodes": [{
+                                "__typename": "CheckRun",
+                                "name": "check-100",
+                                "status": "COMPLETED",
+                                "conclusion": "FAILURE"
+                            }]
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let mut c = GitHubConnector::new(
+        MockTransport::from_responses([Ok(page1), Ok(page2)]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete { value, .. } =
+        c.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000)
+    else {
+        panic!("expected Complete");
+    };
+    assert_eq!(value[0].checks.len(), 101);
+    assert!(value[0].checks_complete);
+    assert_eq!(value[0].checks[100].name, "check-100");
+    assert_eq!(value[0].checks[100].conclusion.as_deref(), Some("FAILURE"));
+}
+
+#[test]
+fn force_push_keeps_replaced_revision_and_its_checks() {
+    let mut history = vec![RevisionRecord {
+        oid: "old-sha".to_owned(),
+        committed_at: Some("2026-12-30T01:00:00Z".to_owned()),
+        replaced_by: None,
+        checks: vec![CheckEntry {
+            name: "check (linux)".to_owned(),
+            title: None,
+            status: Some("COMPLETED".to_owned()),
+            conclusion: Some("FAILURE".to_owned()),
+            started_at: None,
+            completed_at: None,
+        }],
+        checks_complete: true,
+    }];
+
+    merge_revisions(
+        &mut history,
+        RevisionRecord {
+            oid: "new-sha".to_owned(),
+            committed_at: Some("2026-12-30T01:05:00Z".to_owned()),
+            replaced_by: None,
+            checks: vec![CheckEntry {
+                name: "check (linux)".to_owned(),
+                title: None,
+                status: Some("COMPLETED".to_owned()),
+                conclusion: Some("SUCCESS".to_owned()),
+                started_at: None,
+                completed_at: None,
+            }],
+            checks_complete: true,
+        },
+    );
+
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].oid, "old-sha");
+    assert_eq!(history[0].replaced_by.as_deref(), Some("new-sha"));
+    assert_eq!(history[0].checks[0].conclusion.as_deref(), Some("FAILURE"));
+    assert_eq!(history[1].oid, "new-sha");
+    assert!(history[1].replaced_by.is_none());
+}
+
+#[test]
+fn polling_200_open_changes_stays_under_1000_points_per_hour_and_backs_off() {
+    let mut budget = RateBudget::default_at(0);
+    assert_eq!(TRUNK_POLL_INTERVAL_MS, 30_000);
+    assert_eq!(OPEN_CHANGES_POLL_INTERVAL_MS, 60_000);
+
+    // 1 hour: 120 trunk reads (1 pt) + 60 open-changes sweeps (4 pages x 1 pt for 200 PRs).
+    for minute in 0..60_i64 {
+        let now_ms = minute * 60_000;
+        for _ in 0..2 {
+            assert!(budget.can_spend(1, now_ms));
+            budget.record(
+                &RateLimitSnapshot {
+                    cost: 1,
+                    remaining: 4_500,
+                    limit: 5_000,
+                    reset_at: None,
+                },
+                now_ms,
+            );
+        }
+        for _ in 0..4 {
+            assert!(budget.can_spend(1, now_ms));
+            budget.record(
+                &RateLimitSnapshot {
+                    cost: 1,
+                    remaining: 4_500,
+                    limit: 5_000,
+                    reset_at: None,
+                },
+                now_ms,
+            );
+        }
+    }
+
+    assert_eq!(budget.spent(), 360);
+    assert!(budget.spent() < DEFAULT_HOURLY_BUDGET);
+    assert_eq!(budget.slowdown_factor(), 1);
+
+    // Simulate low remaining budget -> slowdown activates.
+    budget.record(
+        &RateLimitSnapshot {
+            cost: 400,
+            remaining: 4_000,
+            limit: 5_000,
+            reset_at: None,
+        },
+        3_500_000,
+    );
+    assert_eq!(budget.slowdown_factor(), 2);
+    assert_eq!(budget.next_trunk_poll_ms(), 60_000);
+    assert_eq!(budget.next_open_changes_poll_ms(), 120_000);
+}
