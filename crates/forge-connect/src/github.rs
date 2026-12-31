@@ -482,6 +482,25 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
     };
 
     let data = root.get("data").cloned().unwrap_or(Value::Null);
+    if data.is_null()
+        && let Some(message) = root["message"].as_str()
+        && root["errors"].as_array().is_none_or(Vec::is_empty)
+    {
+        let outcome = if message.to_ascii_lowercase().contains("rate limit") {
+            FetchOutcome::RateLimited {
+                remaining: 0,
+                reset_at: None,
+                message: message.to_owned(),
+                fetched_at_ms: now_ms,
+            }
+        } else {
+            FetchOutcome::Denied {
+                message: message.to_owned(),
+                fetched_at_ms: now_ms,
+            }
+        };
+        return ParsedEnvelope::Terminal(outcome);
+    }
     let rate = data.get("rateLimit").and_then(|rl| {
         Some(RateLimitSnapshot {
             cost: u32::try_from(rl.get("cost")?.as_u64()?).ok()?,

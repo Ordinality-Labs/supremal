@@ -35,6 +35,26 @@ fn fixture(name: &str) -> String {
 }
 
 #[test]
+fn http_error_messages_are_not_repository_deletion() {
+    for (message, expected) in [
+        ("Bad credentials", "denied"),
+        ("Not Found", "denied"),
+        ("API rate limit exceeded", "rate_limited"),
+    ] {
+        let body = serde_json::json!({"message": message}).to_string();
+        let mut connector = GitHubConnector::new(
+            MockTransport::from_responses([Ok(body.clone()), Ok(body)]),
+            RateBudget::default_at(0),
+        );
+        assert_eq!(
+            connector.fetch_trunk_tip("o", "r", "main", 0).kind(),
+            expected
+        );
+        assert_eq!(connector.fetch_open_changes("o", "r", 0).kind(), expected);
+    }
+}
+
+#[test]
 fn recorded_fixtures_classify_all_six_outcomes() {
     // 1. Empty
     let mut c = GitHubConnector::new(
