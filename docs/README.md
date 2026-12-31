@@ -5,4 +5,4 @@
 - [Evidence](evidence.md): the Ordinality replay and what it showed about landing time.
 - [Baseline](baseline.md): the pre-fix time-to-verified-landing baseline and Design section 19 status (ORD-7).
 
-See also [merge gate setup](merge-gate.md).
+See also [merge gate setup](merge-gate.md) and [sandboxed checks](sandbox.md).
