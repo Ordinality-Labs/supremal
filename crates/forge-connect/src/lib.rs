@@ -2,6 +2,9 @@
 
 pub mod account;
 pub mod action;
+pub mod auth;
+mod credentials;
+pub mod forgejo;
 pub mod github;
 pub mod mergify;
 pub mod model;
@@ -11,6 +14,11 @@ pub mod stop;
 pub use account::{
     AccountHandle, AuthBinding, CancellationToken, CredentialError, CredentialStore,
     InMemoryCredentialStore, SystemCredentialStore,
+};
+pub use forgejo::{
+    CapabilityEntry, CapabilitySupport, CommentRecord, CommentSide, CurlForgejoTransport,
+    ForgeFlavor, ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, HostCapabilities,
+    HostIdentity, RepositoryRecord, ReviewRecord, UnsupportedActionError, detect_flavor,
 };
 pub use github::{GhCliTransport, GitHubConnector, stale_from_cache, with_offline_fallback};
 pub use mergify::{

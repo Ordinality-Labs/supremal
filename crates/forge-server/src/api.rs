@@ -56,7 +56,8 @@ impl Server {
         db: impl AsRef<Path>,
         identity: ActionIdentity,
     ) -> io::Result<Self> {
-        Self::start(addr, db.as_ref(), Some(actions::Actions::github(identity)))
+        let db = db.as_ref();
+        Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
     }
 
     fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
