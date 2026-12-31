@@ -82,11 +82,83 @@ where
                 low = mid + 1;
             }
             None => {
-                // Step toward the newer half conservatively when unevaluated.
-                if mid == high {
-                    break;
+                // Probe outward from mid within [low, high] to find the nearest
+                // evaluated commit without discarding either side of the bracket.
+                let mut left_none = mid;
+                let mut right_none = mid;
+                let mut offset = 1_usize;
+                let mut found: Option<(usize, bool)> = None;
+
+                loop {
+                    let can_left = mid - low >= offset;
+                    let can_right = high - mid >= offset;
+                    if !can_left && !can_right {
+                        break;
+                    }
+
+                    if can_left {
+                        let cand = mid - offset;
+                        probes += 1;
+                        match is_bad(cand) {
+                            Some(bad) => {
+                                found = Some((cand, bad));
+                                break;
+                            }
+                            None => {
+                                left_none = cand;
+                            }
+                        }
+                    }
+
+                    if can_right {
+                        let cand = mid + offset;
+                        probes += 1;
+                        match is_bad(cand) {
+                            Some(bad) => {
+                                found = Some((cand, bad));
+                                break;
+                            }
+                            None => {
+                                right_none = cand;
+                            }
+                        }
+                    }
+
+                    offset += 1;
                 }
-                low = mid + 1;
+
+                match found {
+                    Some((cand, true)) => {
+                        first_bad = Some(cand);
+                        if cand < mid {
+                            if cand == low {
+                                break;
+                            }
+                            high = cand - 1;
+                        } else {
+                            if left_none <= low {
+                                break;
+                            }
+                            high = left_none - 1;
+                        }
+                    }
+                    Some((cand, false)) => {
+                        if cand < mid {
+                            if right_none >= high {
+                                break;
+                            }
+                            low = right_none + 1;
+                        } else {
+                            if cand >= high {
+                                break;
+                            }
+                            low = cand + 1;
+                        }
+                    }
+                    None => {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -194,6 +266,151 @@ mod tests {
             "expected logarithmic probes, got {}",
             res.probes
         );
+    }
+
+    #[test]
+    fn bisect_finds_earlier_culprit_when_midpoint_is_unevaluated_32() {
+        let len = 32;
+        let culprit = 10;
+        let unevaluated = 15;
+        let mut seen = [false; 32];
+        let res = find_first_bad(len, |i| {
+            assert!(!seen[i], "index {i} was probed more than once");
+            seen[i] = true;
+            if i == unevaluated {
+                None
+            } else {
+                Some(i >= culprit)
+            }
+        });
+        assert_eq!(res.strategy, SearchStrategy::Bisect);
+        assert_eq!(res.first_bad_index, Some(culprit));
+    }
+
+    #[test]
+    fn bisect_finds_earlier_culprit_when_midpoint_is_unevaluated_454() {
+        let len = 454;
+        let culprit = 200;
+        let unevaluated = 226;
+        let mut seen = [false; 454];
+        let res = find_first_bad(len, |i| {
+            assert!(!seen[i], "index {i} was probed more than once");
+            seen[i] = true;
+            if i == unevaluated {
+                None
+            } else {
+                Some(i >= culprit)
+            }
+        });
+        assert_eq!(res.strategy, SearchStrategy::Bisect);
+        assert_eq!(res.first_bad_index, Some(culprit));
+    }
+
+    #[test]
+    fn bisect_handles_multi_commit_unevaluated_bands_without_reprobing() {
+        // Unevaluated band [10..=20] spans the midpoint 15; culprit at 8 is earlier.
+        let len = 32;
+        let mut seen = [false; 32];
+        let res = find_first_bad(len, |i| {
+            assert!(!seen[i], "index {i} was probed more than once");
+            seen[i] = true;
+            if (10..=20).contains(&i) {
+                None
+            } else {
+                Some(i >= 8)
+            }
+        });
+        assert_eq!(res.strategy, SearchStrategy::Bisect);
+        assert_eq!(res.first_bad_index, Some(8));
+
+        // Unevaluated band [10..=20] starts at the true transition; first evaluated bad is 21.
+        let mut seen = [false; 32];
+        let res = find_first_bad(len, |i| {
+            assert!(!seen[i], "index {i} was probed more than once");
+            seen[i] = true;
+            if (10..=20).contains(&i) {
+                None
+            } else {
+                Some(i >= 10)
+            }
+        });
+        assert_eq!(res.strategy, SearchStrategy::Bisect);
+        assert_eq!(res.first_bad_index, Some(21));
+
+        // Unevaluated band [12..=18] with evaluated bad found on the right side first (at 19)
+        // when the left side is unevaluated out to 11.
+        let mut seen = [false; 32];
+        let res = find_first_bad(len, |i| {
+            assert!(!seen[i], "index {i} was probed more than once");
+            seen[i] = true;
+            if (11..=18).contains(&i) {
+                None
+            } else {
+                Some(i >= 19)
+            }
+        });
+        assert_eq!(res.strategy, SearchStrategy::Bisect);
+        assert_eq!(res.first_bad_index, Some(19));
+    }
+
+    #[test]
+    fn bisect_handles_all_unevaluated_history() {
+        let len = 32;
+        let mut seen = [false; 32];
+        let res = find_first_bad(len, |i| {
+            assert!(!seen[i], "index {i} was probed more than once");
+            seen[i] = true;
+            None
+        });
+        assert_eq!(res.strategy, SearchStrategy::Bisect);
+        assert_eq!(res.first_bad_index, None);
+        assert_eq!(res.probes, len);
+    }
+
+    #[test]
+    fn bisect_handles_boundary_culprits_with_unevaluated_midpoints() {
+        let len = 32;
+
+        // Culprit at index 0 with unevaluated midpoint.
+        let mut seen = [false; 32];
+        let res = find_first_bad(len, |i| {
+            assert!(!seen[i], "index {i} was probed more than once");
+            seen[i] = true;
+            if i == 15 { None } else { Some(true) }
+        });
+        assert_eq!(res.strategy, SearchStrategy::Bisect);
+        assert_eq!(res.first_bad_index, Some(0));
+
+        // Culprit at index 0 when every other commit is unevaluated.
+        let mut seen = [false; 32];
+        let res = find_first_bad(len, |i| {
+            assert!(!seen[i], "index {i} was probed more than once");
+            seen[i] = true;
+            if i == 0 { Some(true) } else { None }
+        });
+        assert_eq!(res.strategy, SearchStrategy::Bisect);
+        assert_eq!(res.first_bad_index, Some(0));
+
+        // Culprit at len - 1 with unevaluated midpoint.
+        let mut seen = [false; 32];
+        let res = find_first_bad(len, |i| {
+            assert!(!seen[i], "index {i} was probed more than once");
+            seen[i] = true;
+            if i == 15 { None } else { Some(i == len - 1) }
+        });
+        assert_eq!(res.strategy, SearchStrategy::Bisect);
+        assert_eq!(res.first_bad_index, Some(len - 1));
+
+        // Culprit at len - 1 when every other commit is unevaluated.
+        let mut seen = [false; 32];
+        let res = find_first_bad(len, |i| {
+            assert!(!seen[i], "index {i} was probed more than once");
+            seen[i] = true;
+            if i == len - 1 { Some(true) } else { None }
+        });
+        assert_eq!(res.strategy, SearchStrategy::Bisect);
+        assert_eq!(res.first_bad_index, Some(len - 1));
+        assert_eq!(res.probes, len);
     }
 
     #[test]
