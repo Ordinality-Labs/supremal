@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+pub mod rehearsal;
+pub use rehearsal::{QueuedHead, TrunkCheckCommand};
+
+pub(crate) static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Errors returned by [`ManagedMirror`] operations.
 #[derive(Debug)]
@@ -187,7 +190,7 @@ impl ManagedMirror {
         Ok(())
     }
 
-    fn open_disposable_lease(&self) -> Result<fs::File, GitError> {
+    pub(crate) fn open_disposable_lease(&self) -> Result<fs::File, GitError> {
         open_lock_file(&self.mirror_dir.with_extension("disposable.lock"))
     }
 
@@ -349,9 +352,9 @@ impl Drop for WorktreeGuard {
     }
 }
 
-struct ScratchGuard {
-    path: PathBuf,
-    _lease: fs::File,
+pub(crate) struct ScratchGuard {
+    pub(crate) path: PathBuf,
+    pub(crate) _lease: fs::File,
 }
 
 impl Drop for ScratchGuard {
@@ -471,7 +474,7 @@ pub fn safe_git_command(
     cmd
 }
 
-fn run_git(
+pub(crate) fn run_git(
     cwd: Option<&Path>,
     args: &[&str],
     scratch_objects: Option<(&Path, &Path)>,
@@ -496,7 +499,7 @@ fn validate_safe_name(field: &str, value: &str) -> Result<(), GitError> {
     Ok(())
 }
 
-fn validate_safe_rev(field: &str, value: &str) -> Result<(), GitError> {
+pub(crate) fn validate_safe_rev(field: &str, value: &str) -> Result<(), GitError> {
     if value.is_empty() || value.starts_with('-') || value.contains('\0') {
         return Err(GitError::InvalidArg(format!(
             "{field} must not be empty or start with '-'"
@@ -521,7 +524,7 @@ fn remove_children(dir: &Path) -> Result<(), GitError> {
     Ok(())
 }
 
-fn remove_dir_force(path: &Path) -> Result<(), GitError> {
+pub(crate) fn remove_dir_force(path: &Path) -> Result<(), GitError> {
     if !path.exists() {
         return Ok(());
     }

@@ -64,7 +64,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
 
     let response = match method.as_str() {
         "initialize" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"{MCP_PROTOCOL_VERSION}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"ord-forge","version":"0.1.0"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"{MCP_PROTOCOL_VERSION}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"sup","version":"0.1.0"}}}}}}"#
         ),
         "notifications/initialized" => return None,
         "tools/list" => format!(
