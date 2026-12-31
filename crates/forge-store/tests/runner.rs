@@ -349,7 +349,7 @@ fn an_expired_job_does_not_starve_jobs_that_have_never_been_leased() {
 }
 
 #[test]
-fn a_fork_publish_job_cannot_lease_even_if_marked_approved() {
+fn enqueue_rejects_publish_jobs_below_protected_trust_even_if_marked_approved() {
     let fixture = Fixture::new();
     let mut store = fixture.store();
     runner(&mut store, "fork-runner", TrustClass::Untrusted);
@@ -360,7 +360,20 @@ fn a_fork_publish_job_cannot_lease_even_if_marked_approved() {
         &ChangeRequest::default(),
         true,
     );
-    store.enqueue_runner_job(fork).unwrap();
+    let mut trusted = job("trusted-publish", true);
+    trusted.policy = resolve_job_policy(
+        &policy(TrustClass::Trusted),
+        &ChangeRequest::default(),
+        false,
+    );
+    for spec in [fork, trusted] {
+        let id = spec.id.clone();
+        assert!(matches!(
+            store.enqueue_runner_job(spec),
+            Err(RunnerStoreError::Domain(RunnerError::InvalidJob))
+        ));
+        assert!(store.get_runner_job(&id).unwrap().is_none());
+    }
     let mut unapproved = job("unapproved", true);
     unapproved.protected_approved = false;
     store.enqueue_runner_job(unapproved).unwrap();

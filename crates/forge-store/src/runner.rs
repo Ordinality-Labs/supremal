@@ -154,6 +154,7 @@ impl SqliteStore {
             || policy.checks.iter().any(String::is_empty)
             || !valid_constraints(&policy.runner)
             || policy.budget.max_duration_secs == 0
+            || !spec.has_required_publish_trust()
             || (policy.trust_class == forge_core::routing::TrustClass::Untrusted
                 && !policy.secrets.is_empty())
         {

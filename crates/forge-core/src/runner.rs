@@ -169,6 +169,10 @@ pub struct JobSpec {
 }
 
 impl JobSpec {
+    pub fn has_required_publish_trust(&self) -> bool {
+        !self.publishes || self.policy.effective.trust_class == TrustClass::Protected
+    }
+
     pub fn isolation(&self) -> JobIsolationSpec {
         JobIsolationSpec::for_trust_class(
             self.policy.effective.trust_class,
@@ -273,7 +277,7 @@ pub fn lease_eligible(runner: &RunnerRecord, job: &JobSpec) -> bool {
     let policy = &job.policy.effective;
     runner.status == RunnerStatus::Approved
         && runner.trust_class == policy.trust_class
-        && (!job.publishes || policy.trust_class == TrustClass::Protected)
+        && job.has_required_publish_trust()
         && runner.capabilities.platform == policy.runner.platform
         && runner.capabilities.arch == policy.runner.arch
         && policy
