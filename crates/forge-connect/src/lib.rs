@@ -3,6 +3,7 @@
 pub mod account;
 pub mod action;
 pub mod auth;
+pub mod azure_devops;
 pub mod ci_evidence;
 pub mod contract;
 mod credentials;
@@ -20,6 +21,7 @@ pub use account::{
     AccountHandle, AuthBinding, CancellationToken, CredentialError, CredentialStore,
     InMemoryCredentialStore, SystemCredentialStore,
 };
+pub use azure_devops::AzureDevOpsConnector;
 pub use contract::{
     ActionResult, CapabilityDenial, CapabilityEntry as ConnectorCapabilityEntry, CapabilityKind,
     CapabilityReport, CapabilitySupport as ConnectorCapabilitySupport, ChangedPage, Connector,
