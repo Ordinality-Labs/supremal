@@ -8,6 +8,7 @@ repository.workspace = true
 default-run = "sup"
 
 [dependencies]
+flate2 = "=1.1.1"
 forge-connect = { path = "../forge-connect" }
 forge-core = { path = "../forge-core" }
 forge-git = { path = "../forge-git" }
