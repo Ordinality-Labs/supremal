@@ -1,13 +1,16 @@
 //! Local Supremal server: read-only stdio MCP, claim sessions, loopback HTTP `/api/v1`,
 //! embedded Preact web UI assets, embedded static views, and background service state.
 
+pub mod api;
 pub mod assets;
 pub mod claims;
 pub mod http;
 pub mod mcp;
 pub mod packet;
 pub mod service;
+pub mod views;
 pub mod web;
+pub mod why;
 
 pub use mcp::{
     BoundedText, MAX_TEXT_BYTES, MCP_PROTOCOL_VERSION, READ_ONLY_TOOLS, SCHEMA, bound_text,

@@ -11,6 +11,7 @@ use forge_query::sanitize::redact_secrets;
 use forge_query::{OfflineQueryEngine, QueryConfig};
 use forge_server::http::LoopbackServer;
 use forge_server::mcp;
+use forge_server::views;
 use forge_store::SqliteStore;
 use serde_json::json;
 
@@ -18,9 +19,11 @@ mod claim;
 mod packet;
 mod refresh;
 mod rehearsal;
+mod serve;
 mod stop;
 mod suggest;
 mod web;
+mod why;
 
 const SCHEMA: &str = "ordinality.forge.v1";
 const DEFAULT_STORE_PATH: &str = ".supremal/supremal.db";
@@ -96,6 +99,15 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_FAILED);
     }
     let rest = &args[1..];
+    let uses_offline_serve = rest.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--store" | "--now-ms" | "--token" | "--mirror-dir"
+        )
+    });
+    if command == "serve" && !uses_offline_serve {
+        return serve::run(rest);
+    }
     if matches!(
         command,
         "claim" | "claims" | "delegate" | "heartbeat" | "release" | "takeover"
@@ -128,6 +140,8 @@ fn main() -> ExitCode {
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
     let mut input: Option<&str> = None;
+    let mut events: Option<&str> = None;
+    let mut html: Option<&str> = None;
     let mut store_path: Option<PathBuf> = None;
     let mut repo_path: Option<PathBuf> = None;
     let mut mirror_dir: Option<PathBuf> = None;
@@ -141,6 +155,23 @@ fn main() -> ExitCode {
     while i < rest.len() {
         match rest[i].as_str() {
             "--json" => json_flag = true,
+            flag @ ("--events" | "--html") if command == "why" => {
+                let target = if flag == "--events" {
+                    &mut events
+                } else {
+                    &mut html
+                };
+                let Some(path) = rest.get(i + 1).filter(|path| {
+                    !path.is_empty()
+                        && (!path.starts_with('-') || (flag == "--html" && *path == "-"))
+                }) else {
+                    return why::usage();
+                };
+                if target.replace(path.as_str()).is_some() {
+                    return why::usage();
+                }
+                i += 1;
+            }
             "--input" if command == "suggest" && input.is_none() => {
                 let Some(path) = rest.get(i + 1).filter(|path| !path.starts_with('-')) else {
                     return suggest::usage();
@@ -292,6 +323,10 @@ fn main() -> ExitCode {
         "init" => cmd_init(json_flag, store_path),
         "trunk" => cmd_trunk(&engine, json_flag, fail_on_broken),
         "next" => cmd_next(&engine, json_flag, limit),
+        "why" if events.is_some() || html.is_some() => {
+            let refs: Vec<&str> = positional.iter().map(String::as_str).collect();
+            why::run(json_flag, &refs, events, html)
+        }
         "why" => cmd_why(&engine, json_flag, &positional),
         "incident" => cmd_incident(&engine, json_flag),
         "rehearse" => cmd_rehearse(&engine, json_flag, base_rev.as_deref(), &positional),
@@ -323,6 +358,9 @@ fn resolve_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
         && !env_path.is_empty()
     {
         return Some(PathBuf::from(env_path));
+    }
+    if let Some(configured) = SqliteStore::configured_path() {
+        return Some(configured);
     }
     let default_path = PathBuf::from(".supremal").join("forge.db");
     default_path.exists().then_some(default_path)
@@ -443,19 +481,23 @@ fn cmd_next(engine: &OfflineQueryEngine, json_flag: bool, limit: Option<usize>) 
     ExitCode::from(exit)
 }
 
+pub(crate) fn why_arg_error(json_flag: bool, count: usize) -> ExitCode {
+    if json_flag {
+        let msg = if count == 0 {
+            "missing change identifier"
+        } else {
+            "expected exactly one change identifier"
+        };
+        emit_envelope(&Envelope::err("why", json!({"error": msg})));
+    } else {
+        eprintln!("Usage: sup why <change> [--json]");
+    }
+    ExitCode::from(EXIT_USAGE)
+}
+
 fn cmd_why(engine: &OfflineQueryEngine, json_flag: bool, changes: &[String]) -> ExitCode {
     let [raw_change] = changes else {
-        if json_flag {
-            let msg = if changes.is_empty() {
-                "missing change identifier"
-            } else {
-                "expected exactly one change identifier"
-            };
-            emit_envelope(&Envelope::err("why", json!({"error": msg})));
-        } else {
-            eprintln!("Usage: sup why <change> [--json]");
-        }
-        return ExitCode::from(EXIT_USAGE);
+        return why_arg_error(json_flag, changes.len());
     };
 
     let safe_change = redact_secrets(raw_change);
@@ -592,28 +634,7 @@ fn cmd_doctor(engine: &OfflineQueryEngine, json_flag: bool) -> ExitCode {
 
 fn cmd_report_landing(json_flag: bool) -> ExitCode {
     if json_flag {
-        emit_envelope(&Envelope::ok(
-            "report landing",
-            json!({
-                "merged": {"count": 0, "median_minutes": null, "p90_minutes": null},
-                "open": {"count": 0, "median_minutes": null, "p90_minutes": null},
-                "abandoned": {"count": 0, "median_minutes": null, "p90_minutes": null},
-                "breakdown": {
-                    "broken_trunk_secs": 0,
-                    "queue_secs": 0,
-                    "ci_secs": 0,
-                    "repair_secs": 0,
-                    "review_secs": 0
-                },
-                "largest_cause": "none",
-                "caveat": "Concurrent waiting overlaps across changes and must not be read as working hours or proven savings.",
-                "data_limits": [
-                    "Does not show when an agent started working before first publication.",
-                    "Commit timestamps stand in for push times when push events are absent.",
-                    "Review timing is unmeasured when review events are absent."
-                ]
-            }),
-        ));
+        emit_json("report landing", true, views::LANDING_REPORT_DATA);
     } else {
         println!("Landing report: no observations recorded yet.");
         println!("  largest_cause: none");

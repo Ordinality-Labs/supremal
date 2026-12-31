@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::claims;
 use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json};
+use crate::why::{WhyReplay, render_change_json};
 pub const SCHEMA: &str = "ordinality.forge.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_TEXT_BYTES: usize = MAX_UNTRUSTED_BYTES;
@@ -190,6 +191,15 @@ pub fn dispatch_tool(
     name: &str,
     args: &Value,
 ) -> Result<String, String> {
+    dispatch_with_replay(engine, name, args, None)
+}
+
+fn dispatch_with_replay(
+    engine: &OfflineQueryEngine,
+    name: &str,
+    args: &Value,
+    replay: Option<&WhyReplay>,
+) -> Result<String, String> {
     match name {
         "forge_trunk" => {
             let env = Envelope::ok("trunk", engine.query_trunk());
@@ -212,9 +222,16 @@ pub fn dispatch_tool(
         }
         "forge_why" => {
             let change = args
-                .get("change")
+                .get("params")
+                .and_then(|params| params.get("arguments"))
+                .and_then(|arguments| arguments.get("change"))
+                .or_else(|| args.get("change"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            if let Some(replay) = replay {
+                let explanation = replay.explain(change);
+                return Ok(render_change_json(&explanation));
+            }
             let env = Envelope::ok("why", engine.query_why(change));
             serde_json::to_string(&env).map_err(|e| e.to_string())
         }
@@ -291,6 +308,7 @@ pub struct ClaimSession<'a> {
     store: ClaimStore,
     actor: Actor<'a>,
     engine: OfflineQueryEngine,
+    why_replay: Option<WhyReplay>,
 }
 
 impl<'a> ClaimSession<'a> {
@@ -299,7 +317,13 @@ impl<'a> ClaimSession<'a> {
             store,
             actor,
             engine: OfflineQueryEngine::new(QueryConfig::default(), Arc::new(FixedClock::new(0))),
+            why_replay: None,
         }
+    }
+
+    pub fn with_why_replay(mut self, replay: WhyReplay) -> Self {
+        self.why_replay = Some(replay);
+        self
     }
 
     pub fn handle_jsonrpc_line(&mut self, line: &str) -> Option<String> {
@@ -359,7 +383,7 @@ impl<'a> ClaimSession<'a> {
                     let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
                     (envelope.to_string(), !ok)
                 } else {
-                    match dispatch_tool(&self.engine, name, args) {
+                    match dispatch_with_replay(&self.engine, name, args, self.why_replay.as_ref()) {
                         Ok(data) => (data, false),
                         Err(error) => (error, true),
                     }
@@ -582,6 +606,25 @@ mod tests {
 
         let wrapped = untrusted_json("job_log", &big, MAX_TEXT_BYTES);
         assert!(wrapped.contains(r#""truncated":true"#));
+    }
+
+    #[test]
+    fn why_uses_only_host_configured_replay_and_top_level_tool_arguments() {
+        let engine = empty_engine();
+        let replay = WhyReplay::read(std::io::Cursor::new(
+            r#"{"kind":"pr_landed","number":42,"timestamp_ms":1,"sequence":0}"#,
+        ))
+        .unwrap();
+        let request: Value = serde_json::from_str(
+            r#"{"params":{"arguments":{"nested":{"change":"99"},"change":"42","events":"not-a-host-configured-path"}}}"#,
+        )
+        .unwrap();
+        let without_replay = dispatch_tool(&engine, "forge_why", &request).unwrap();
+        assert!(without_replay.contains(r#""step":"unknown""#));
+        let with_replay =
+            dispatch_with_replay(&engine, "forge_why", &request, Some(&replay)).unwrap();
+        assert!(with_replay.contains("\"reason_code\":\"landed\""));
+        assert!(with_replay.contains("\"text\":\"#42\""));
     }
 
     #[test]

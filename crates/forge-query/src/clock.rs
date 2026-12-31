@@ -87,7 +87,7 @@ impl DataAge {
             }
             None => Self {
                 observed_at_ms: None,
-                now_ms,
+                now_ms: 0,
                 age_ms: None,
                 age_label: "no observations".to_owned(),
                 stale: true,
