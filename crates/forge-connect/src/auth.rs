@@ -317,7 +317,7 @@ fn verify_account_on_host(
         Provider::Forgejo => cfg.url("/api/v1/user"),
     };
     let response = http.request(OAuthRequest::get(&url, Some(&tokens.access)))?;
-    if matches!(response.status, 401 | 403) {
+    if response.status == 401 || (response.status == 403 && cfg.provider != Provider::GitHub) {
         return Ok(None);
     }
     let value = response.success()?;

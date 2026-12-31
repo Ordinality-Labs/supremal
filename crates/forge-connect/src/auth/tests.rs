@@ -122,6 +122,55 @@ fn assert_clean(text: &str) {
     }
 }
 
+fn stored_account(
+    provider: Provider,
+    refresh: Option<&str>,
+) -> (CredentialRef, InMemoryCredentialStore) {
+    let cfg = config(provider);
+    let tokens = Tokens::from_response(&token(ACCESS, refresh), &cfg.scopes(), 0, None).unwrap();
+    let mut secrets = InMemoryCredentialStore::default();
+    let row = CredentialRef {
+        id: "test-reference".to_owned(),
+        provider,
+        instance: cfg.instance.clone(),
+        provider_user_id: "42".to_owned(),
+        login: "test-user".to_owned(),
+        scopes: cfg.scopes(),
+        store_backend: secrets.backend().to_owned(),
+        status: CredentialStatus::Active,
+        expires_at_ms: tokens.expires_at_ms,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    };
+    secrets.put(&row.id, &tokens.encode(&cfg)).unwrap();
+    (row, secrets)
+}
+
+#[test]
+fn github_forbidden_does_not_revoke_credentials() {
+    let (mut row, mut secrets) = stored_account(Provider::GitHub, None);
+    let before = row.clone();
+    let mut http = Script::default();
+    http.reply(403, json!({"message":"API rate limit exceeded"}));
+    http.reply(
+        403,
+        json!({"message":"Resource not accessible by integration"}),
+    );
+    http.reply(200, json!({"id":42, "login":"test-user"}));
+    for _ in 0..2 {
+        assert!(matches!(
+            ensure_valid_token(&mut row, &mut http, &mut secrets, &Clock::default()),
+            Err(AuthError::RequestFailed)
+        ));
+        assert_eq!(row, before);
+    }
+    assert!(
+        ensure_valid_token(&mut row, &mut http, &mut secrets, &Clock::default())
+            .unwrap()
+            .is_some()
+    );
+}
+
 #[test]
 fn both_device_grants_honor_pending_and_slow_down_and_reject_denials() {
     for provider in [Provider::GitHub, Provider::GitLab] {
