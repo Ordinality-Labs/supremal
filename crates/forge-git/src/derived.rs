@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::Ordering;
 
-use forge_core::derived::{InvalidBudget, LooserCap, add_differences, check_looseness};
+use forge_core::derived::{
+    DerivedFileConfig, InvalidBudget, LooserCap, add_differences, check_looseness,
+};
 
 use crate::{
     GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, null_device, safe_git_command,
@@ -112,6 +114,34 @@ impl From<std::io::Error> for DerivedMergeError {
 type Result<T> = std::result::Result<T, DerivedMergeError>;
 
 impl ManagedMirror {
+    /// Load repository derived-file rules exclusively from the trusted trunk commit.
+    pub fn load_derived_config(&self, trusted_trunk: &str) -> Result<DerivedFileConfig> {
+        let lease = self.open_disposable_lease()?;
+        lease.lock_shared()?;
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = self
+            .scratch_dir
+            .join(format!("derived-cfg-{}-{id}", std::process::id()));
+        fs::create_dir(&path)?;
+        let scratch = ScratchGuard {
+            path,
+            _lease: lease,
+        };
+        let git = CandidateGit {
+            mirror: &self.mirror_dir,
+            objects: &scratch.path,
+            alternate: self.mirror_dir.join("objects"),
+        };
+        let trunk = git.commit_oid(trusted_trunk)?;
+        let config = match git.blob(&trunk, CONFIG_PATH)? {
+            Some(blob) => {
+                Config::parse(&git.read_blob(&blob)?).map_err(DerivedMergeError::InvalidConfig)?
+            }
+            None => Config::default(),
+        };
+        Ok(config.files)
+    }
+
     /// Trial-merge heads in order, then build and check the affected derived files.
     /// Each independent head's delta is measured from its unique merge base
     /// with trunk. Heads already contained by another head are counted once.

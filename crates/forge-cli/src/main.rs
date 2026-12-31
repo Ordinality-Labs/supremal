@@ -1,6 +1,7 @@
 use std::env;
 use std::process::ExitCode;
 
+mod derived;
 mod suggest;
 
 const SCHEMA: &str = "ordinality.forge.v1";
@@ -63,6 +64,8 @@ fn main() -> ExitCode {
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
     let mut input = None;
+    let mut repo = None;
+    let mut trunk = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
@@ -77,6 +80,22 @@ fn main() -> ExitCode {
                 i += 1;
             }
             "--input" if command == "suggest" => return suggest::usage(),
+            "--repo" if command == "derived" && repo.is_none() => {
+                let Some(path) = rest.get(i + 1).filter(|path| !path.starts_with('-')) else {
+                    return derived::usage();
+                };
+                repo = Some(path.as_str());
+                i += 1;
+            }
+            "--repo" if command == "derived" => return derived::usage(),
+            "--trunk" if command == "derived" && trunk.is_none() => {
+                let Some(rev) = rest.get(i + 1).filter(|rev| !rev.starts_with('-')) else {
+                    return derived::usage();
+                };
+                trunk = Some(rev.as_str());
+                i += 1;
+            }
+            "--trunk" if command == "derived" => return derived::usage(),
             "--fail-on" => {
                 if command != "trunk" {
                     eprintln!("--fail-on is only supported by trunk");
@@ -113,6 +132,7 @@ fn main() -> ExitCode {
                 i += 1;
             }
             other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
+            other if other.starts_with('-') && command == "derived" => return derived::usage(),
             other if other.starts_with('-') => {
                 eprintln!("Usage: {NAME} --version [--json]");
                 return ExitCode::from(EXIT_FAILED);
@@ -129,6 +149,10 @@ fn main() -> ExitCode {
         "why" => cmd_why(json, &positional),
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
+        "derived" if positional.first().copied() == Some("preview") => {
+            derived::run(json, repo, trunk, &positional[1..])
+        }
+        "derived" => derived::usage(),
         "suggest" if positional == ["order"] => suggest::run(json, input),
         "suggest" => suggest::usage(),
         "report" if positional == ["landing"] => cmd_report_landing(json),

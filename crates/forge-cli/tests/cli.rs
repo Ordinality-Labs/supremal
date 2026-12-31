@@ -287,3 +287,234 @@ fn next_json_completes_under_200ms() {
         elapsed.as_millis()
     );
 }
+
+#[test]
+fn derived_preview_emits_envelope_for_resolved_noop_and_refused_cases() {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_CLI_REPO: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_CLI_REPO.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "supremal-cli-derived-test-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Cleanup(root.clone());
+
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let baseline = "scripts/file-size-ratchet-baseline.json";
+    let base_text: String = (0..1000).map(|n| format!("line {n}\n")).collect();
+
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["config", "core.autocrlf", "false"]);
+
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    fs::write(root.join("large.txt"), &base_text).unwrap();
+    fs::write(root.join("source.txt"), "original\n").unwrap();
+    fs::write(root.join("check.py"), "pass\n").unwrap();
+    fs::write(
+        root.join("generate_loose.py"),
+        "import pathlib, sys\ntree = pathlib.Path(sys.argv[1])\nprint('{\"total\": 99}' if (tree / 'trigger_loose.txt').exists() else '{\"total\": 1}')\n",
+    )
+    .unwrap();
+    fs::write(root.join("counts.json"), r#"{"total": 1}"#).unwrap();
+    fs::write(
+        root.join(baseline),
+        "{\n  \"max_lines\": 800,\n  \"allowlist\": {\n    \"large.txt\": 1000\n  },\n  \"test_allowlist\": {},\n  \"inline_test_allowlist\": {}\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".supremal.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "derived_files": [
+                {
+                    "path": baseline,
+                    "rule": "add_differences",
+                    "format": "file_size_ratchet",
+                    "check": [python, "{tool}/check.py", "{tree}", "{path}"]
+                },
+                {
+                    "path": "counts.json",
+                    "rule": "regenerate",
+                    "check": [python, "{tool}/check.py", "{tree}", "{path}"],
+                    "generate": [python, "{tool}/generate_loose.py", "{tree}"]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    git(&["add", "--all"]);
+    git(&["commit", "-m", "trunk"]);
+    let trunk_oid = git(&["rev-parse", "HEAD"]);
+
+    // Left and right both edit large.txt and conflict only in the baseline.
+    git(&["switch", "-c", "left"]);
+    fs::write(
+        root.join("large.txt"),
+        format!("left 1\nleft 2\n{base_text}"),
+    )
+    .unwrap();
+    fs::write(
+        root.join(baseline),
+        "{\n  \"max_lines\": 800,\n  \"allowlist\": {\n    \"large.txt\": 1002\n  },\n  \"test_allowlist\": {},\n  \"inline_test_allowlist\": {}\n}\n",
+    )
+    .unwrap();
+    git(&["add", "--all"]);
+    git(&["commit", "-m", "left"]);
+
+    git(&["switch", "-c", "right", "main"]);
+    fs::write(root.join("large.txt"), format!("{base_text}right 1\n")).unwrap();
+    fs::write(
+        root.join(baseline),
+        "{\n  \"max_lines\": 800,\n  \"allowlist\": {\n    \"large.txt\": 1001\n  },\n  \"test_allowlist\": {},\n  \"inline_test_allowlist\": {}\n}\n",
+    )
+    .unwrap();
+    git(&["add", "--all"]);
+    git(&["commit", "-m", "right"]);
+
+    // Source conflict branches.
+    git(&["switch", "-c", "src-a", "main"]);
+    fs::write(root.join("source.txt"), "a\n").unwrap();
+    git(&["add", "--all"]);
+    git(&["commit", "-m", "src-a"]);
+
+    git(&["switch", "-c", "src-b", "main"]);
+    fs::write(root.join("source.txt"), "b\n").unwrap();
+    git(&["add", "--all"]);
+    git(&["commit", "-m", "src-b"]);
+
+    // Looser regenerated cap branch.
+    git(&["switch", "-c", "loose", "main"]);
+    fs::write(root.join("trigger_loose.txt"), "1\n").unwrap();
+    fs::write(root.join("counts.json"), r#"{"total": 2}"#).unwrap();
+    git(&["add", "--all"]);
+    git(&["commit", "-m", "loose"]);
+
+    // No-op branch (no derived file changed, no trigger).
+    git(&["switch", "-c", "clean-noop", "main"]);
+    fs::write(root.join("unrelated.txt"), "hello\n").unwrap();
+    git(&["add", "--all"]);
+    git(&["commit", "-m", "clean-noop"]);
+
+    let repo_arg = root.to_str().unwrap();
+
+    // 1. Order-independent resolved preview.
+    let fwd = run(&[
+        "derived", "preview", "--repo", repo_arg, "--trunk", "main", "left", "right", "--json",
+    ]);
+    assert_eq!(fwd.status.code(), Some(0));
+    let fwd_json: serde_json::Value = serde_json::from_slice(&fwd.stdout).unwrap();
+    assert_eq!(fwd_json["schema"], "ordinality.forge.v1");
+    assert_eq!(fwd_json["command"], "derived preview");
+    assert_eq!(fwd_json["ok"], true);
+    assert_eq!(fwd_json["data"]["read_only"], true);
+    assert_eq!(fwd_json["data"]["status"], "resolved");
+    assert_eq!(fwd_json["data"]["trunk"], trunk_oid);
+    assert_eq!(
+        fwd_json["data"]["matched_rules"],
+        serde_json::json!([
+            {"path": "counts.json", "rule": "regenerate"},
+            {"path": baseline, "rule": "add_differences"},
+        ])
+    );
+    assert!(
+        fwd_json["data"]["patch"]
+            .as_str()
+            .unwrap()
+            .contains("\"large.txt\": 1003")
+    );
+
+    let rev = run(&[
+        "derived", "preview", "--repo", repo_arg, "--trunk", "main", "right", "left", "--json",
+    ]);
+    assert_eq!(rev.status.code(), Some(0));
+    let rev_json: serde_json::Value = serde_json::from_slice(&rev.stdout).unwrap();
+    assert_eq!(fwd_json, rev_json);
+
+    // Text mode works as well.
+    let text = run(&[
+        "derived", "preview", "--repo", repo_arg, "--trunk", "main", "left", "right",
+    ]);
+    assert_eq!(text.status.code(), Some(0));
+    let text_out = String::from_utf8(text.stdout).unwrap();
+    assert!(text_out.contains("Derived preview (read-only): resolved 2 file(s)"));
+    assert!(text_out.contains("add_differences"));
+
+    // No-op when head equals trunk.
+    let noop = run(&[
+        "derived", "preview", "--repo", repo_arg, "--trunk", "main", "main", "--json",
+    ]);
+    assert_eq!(noop.status.code(), Some(0));
+    let noop_json: serde_json::Value = serde_json::from_slice(&noop.stdout).unwrap();
+    assert_eq!(noop_json["ok"], true);
+    assert_eq!(noop_json["data"]["status"], "no_changes");
+
+    // 2. Unconfigured source conflict is refused.
+    let uncfg = run(&[
+        "derived", "preview", "--repo", repo_arg, "--trunk", "main", "src-a", "src-b", "--json",
+    ]);
+    assert_eq!(uncfg.status.code(), Some(1));
+    let uncfg_json: serde_json::Value = serde_json::from_slice(&uncfg.stdout).unwrap();
+    assert_eq!(uncfg_json["ok"], false);
+    assert_eq!(uncfg_json["data"]["status"], "refused");
+    assert_eq!(uncfg_json["data"]["reason_code"], "unconfigured_conflict");
+    assert_eq!(uncfg_json["data"]["path"], "source.txt");
+
+    // 3. Loosened limit is refused with structured violations.
+    let loose = run(&[
+        "derived", "preview", "--repo", repo_arg, "--trunk", "main", "loose", "--json",
+    ]);
+    assert_eq!(loose.status.code(), Some(1));
+    let loose_json: serde_json::Value = serde_json::from_slice(&loose.stdout).unwrap();
+    assert_eq!(loose_json["ok"], false);
+    assert_eq!(loose_json["data"]["status"], "refused");
+    assert_eq!(loose_json["data"]["reason_code"], "loosened_limit");
+    assert_eq!(loose_json["data"]["path"], "counts.json");
+    assert_eq!(
+        loose_json["data"]["violations"],
+        serde_json::json!([{"key": ["total"], "allowed": 2, "proposed": 99}])
+    );
+
+    // 4. Usage and unreadable repo errors.
+    assert_eq!(run(&["derived"]).status.code(), Some(64));
+    assert_eq!(run(&["derived", "preview"]).status.code(), Some(64));
+    let missing = root.join("does-not-exist");
+    let unreadable = run(&[
+        "derived",
+        "preview",
+        "--repo",
+        missing.to_str().unwrap(),
+        "left",
+        "--json",
+    ]);
+    assert_eq!(unreadable.status.code(), Some(74));
+
+    // Source repository stayed completely read-only.
+    assert_eq!(git(&["status", "--porcelain"]), "");
+}

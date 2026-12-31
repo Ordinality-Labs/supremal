@@ -1,9 +1,13 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use forge_core::derived::LooserCap;
+use forge_core::derived::{
+    DerivedFileConfig, DerivedFileRule, DerivedRefusal, DerivedRuleKind, LooserCap, NumericTable,
+    add_differences, check_looseness,
+};
 use forge_git::ManagedMirror;
 use forge_git::derived::{DerivedMergeError, DerivedPatch};
 use serde_json::{Value, json};
@@ -466,6 +470,108 @@ fn duplicate_nested_caps_are_not_silently_discarded() {
         mirror.resolve_derived_files("main", &["change"]),
         Err(DerivedMergeError::InvalidTable { detail, .. }) if detail.contains("duplicate")
     ));
+}
+
+#[test]
+fn recorded_window_baseline_only_conflicts_match_add_differences_deterministically() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/ordinality-2026-12-28/events.jsonl.gz");
+    let output = Command::new(python())
+        .args([
+            "-c",
+            "import gzip, sys; sys.stdout.buffer.write(gzip.open(sys.argv[1], 'rb').read())",
+            fixture.to_str().unwrap(),
+        ])
+        .output()
+        .expect("decompress recorded window fixture");
+    assert!(
+        output.status.success(),
+        "failed to decompress fixture: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+
+    let policy = DerivedFileConfig {
+        files: vec![DerivedFileRule {
+            path: BASELINE.into(),
+            kind: DerivedRuleKind::AddDifferences,
+        }],
+    };
+
+    let mut total_conflicts = 0usize;
+    let mut hits_baseline = 0usize;
+    let mut baseline_only_conflicts = 0usize;
+    let mut baseline_only_prs = BTreeSet::new();
+
+    for line in text.lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        if event.get("kind").and_then(Value::as_str) != Some("conflict_replay") {
+            continue;
+        }
+        total_conflicts += 1;
+        let paths: Vec<&str> = event["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        if paths.contains(&BASELINE) {
+            hits_baseline += 1;
+        }
+
+        let plan_a = policy.evaluate_conflicts(paths.iter().copied());
+        let plan_b = policy.evaluate_conflicts(paths.iter().rev().copied());
+        assert_eq!(
+            plan_a, plan_b,
+            "conflict classification must be deterministic"
+        );
+
+        if paths == [BASELINE] {
+            baseline_only_conflicts += 1;
+            baseline_only_prs.insert(event["number"].as_u64().unwrap());
+            assert!(plan_a.is_resolvable());
+            assert_eq!(
+                plan_a.matched,
+                [DerivedFileRule {
+                    path: BASELINE.into(),
+                    kind: DerivedRuleKind::AddDifferences,
+                }]
+            );
+            assert!(plan_a.refused.is_empty());
+
+            // Verify deterministic, order-independent add_differences for this conflict replay.
+            let pr_num = event["number"].as_u64().unwrap();
+            let trunk = NumericTable::from([
+                ("max_lines", 800u64),
+                ("allowlist:src/shared.rs", 1000 + (pr_num % 50)),
+            ]);
+            let head_a = NumericTable::from([
+                ("max_lines", 800u64),
+                ("allowlist:src/shared.rs", 1000 + (pr_num % 50) + 3),
+            ]);
+            let head_b = NumericTable::from([
+                ("max_lines", 800u64),
+                ("allowlist:src/shared.rs", 1000 + (pr_num % 50) + 2),
+            ]);
+            let merged_ab =
+                add_differences(&trunk, &[(&trunk, &head_a), (&trunk, &head_b)]).unwrap();
+            let merged_ba =
+                add_differences(&trunk, &[(&trunk, &head_b), (&trunk, &head_a)]).unwrap();
+            assert_eq!(merged_ab, merged_ba);
+            assert_eq!(check_looseness(&merged_ab, &merged_ba), Ok(()));
+        } else {
+            assert!(!plan_a.is_resolvable());
+            assert!(!plan_a.refused.is_empty());
+            for refusal in &plan_a.refused {
+                assert!(matches!(refusal, DerivedRefusal::UnlistedPath { .. }));
+            }
+        }
+    }
+
+    assert_eq!(total_conflicts, 96);
+    assert_eq!(hits_baseline, 24);
+    assert_eq!(baseline_only_conflicts, 13);
+    assert_eq!(baseline_only_prs.len(), 6);
 }
 
 fn large_file() -> String {
