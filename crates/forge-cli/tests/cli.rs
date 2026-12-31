@@ -31,7 +31,11 @@ fn profile_fetch_upgrades_schema_nine_before_reading_the_credential() {
     drop(store);
     let conn = rusqlite::Connection::open(profile.database()).unwrap();
     conn.execute_batch(
-        "ALTER TABLE profile_accounts DROP COLUMN credential_key;
+        "DROP TABLE ci_results;
+         DROP TABLE review_items;
+         DROP TABLE review_drafts;
+         DROP TABLE credential_refs;
+         ALTER TABLE profile_accounts DROP COLUMN credential_key;
          ALTER TABLE profile_accounts ADD COLUMN credential_owned INTEGER NOT NULL DEFAULT 1;
          DELETE FROM schema_migrations WHERE version > 9;
          PRAGMA user_version = 9;",

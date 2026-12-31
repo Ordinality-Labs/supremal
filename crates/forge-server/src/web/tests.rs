@@ -6,14 +6,15 @@ fn snapshot() -> Value {
 
 #[test]
 fn embedded_assets_are_local() {
-    for asset in [INDEX, TOKENS, CSS, SCRIPT] {
+    for asset in [INDEX, TOKENS, CSS, MESSAGES, SCRIPT] {
         assert!(!asset.trim().is_empty());
         assert!(!asset.contains("http://"));
         assert!(!asset.contains("https://"));
     }
-    for asset in ["/tokens.css", "/app.css", "/app.js"] {
+    for asset in ["/tokens.css", "/app.css", "/messages.js", "/app.js"] {
         assert!(INDEX.contains(asset));
     }
+    assert!(INDEX.find("/messages.js").unwrap() < INDEX.find("/app.js").unwrap());
 }
 
 #[test]
@@ -27,9 +28,13 @@ fn loopback_serves_assets_and_views() {
         ("/index.html", "text/html; charset=utf-8", INDEX),
         ("/tokens.css", "text/css; charset=utf-8", TOKENS),
         ("/app.css", "text/css; charset=utf-8", CSS),
+        ("/messages.js", "text/javascript; charset=utf-8", MESSAGES),
         ("/app.js", "text/javascript; charset=utf-8", SCRIPT),
         ("/api/v1/views/landing", "application/json", &server.landing),
         ("/api/v1/views/trunk", "application/json", &server.trunk),
+        ("/api/v1/views/reviews", "application/json", "null"),
+        ("/api/diff", "application/json", "null"),
+        ("/api/views", "application/json", &server.views),
         ("/nonexistent", TEXT, "Not found."),
     ];
     for (path, content_type, body) in paths {
@@ -48,6 +53,41 @@ fn loopback_serves_assets_and_views() {
         assert_eq!(actual_body, body);
         assert!(request(&server, path, "").starts_with("HTTP/1.1 401 Unauthorized\r\n"));
     }
+}
+
+#[test]
+fn review_diff_round_trips_and_uses_the_same_authenticated_views_and_csp() {
+    let mut view = snapshot();
+    let diff = json!({
+        "base_rev": "trunk",
+        "head_rev": "head",
+        "compared_against_rev": "reviewed",
+        "trunk_changes_removed": true,
+        "files": [{"path": "<svg onload=alert(1)>", "hunks": []}],
+        "comments": [],
+    });
+    view["diff"] = diff.clone();
+    let parsed = Views::from_json(&view).unwrap();
+    assert_eq!(parsed.to_json(), view);
+    let server = WebServer::bind(0, &parsed).unwrap();
+    let headers = format!("Authorization: Bearer {}\r\n", server.session_token());
+    for (path, expected) in [
+        ("/api/views", &view),
+        ("/api/diff", &diff),
+        ("/api/v1/views/reviews", &diff),
+    ] {
+        assert!(request(&server, path, "").starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        let response = request(&server, path, &headers);
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(headers.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+        assert_eq!(&serde_json::from_str::<Value>(body).unwrap(), expected);
+    }
+    view["diff"]["files"] = json!("not an array");
+    assert_eq!(
+        Views::from_json(&view).unwrap_err(),
+        "expected a review diff with revisions and files"
+    );
 }
 
 fn request(server: &WebServer, path: &str, headers: &str) -> String {
@@ -95,6 +135,7 @@ fn session_url_bootstraps_a_private_cookie_for_one_launch() {
     );
     for path in [
         "/",
+        "/messages.js",
         "/app.js",
         "/api/v1/views/landing",
         "/api/v1/views/trunk",
