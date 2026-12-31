@@ -1,6 +1,7 @@
 //! External forge and service integrations.
 
 pub mod action;
+mod credentials;
 pub mod github;
 pub mod mergify;
 pub mod model;
