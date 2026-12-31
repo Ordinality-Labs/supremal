@@ -133,6 +133,39 @@ fn lifecycle_fork_policy_and_fenced_runner_commands() {
 }
 
 #[test]
+fn status_expires_build_leases_and_marks_expired_publishes_uncertain() {
+    let fixture = Fixture::new();
+    let run = |args: &[&str]| fixture.run(args, 0);
+    for (id, trust, publishes) in [
+        ("build", "untrusted", false),
+        ("release", "protected", true),
+    ] {
+        run(&["register", id, trust, "linux", "x86_64"]);
+        run(&["approve", id]);
+        fixture.write_json("trunk.json", json!({
+            "id": id, "repository": "owner/repo", "publishes": publishes, "protected_approved": publishes,
+            "policy": {
+                "checks": ["build"], "trust_class": trust,
+                "runner": {"platform": "linux", "arch": "x86_64"},
+                "budget": {"max_duration_secs": 10, "max_cost_micro_usd": 4}
+            }
+        }));
+        run(&["enqueue", "trunk.json"]);
+        let mut store = forge_store::SqliteStore::open(fixture.0.join("runner.db")).unwrap();
+        assert!(store.lease_runner_job(id, 1, 10).unwrap().is_some());
+    }
+    assert_eq!(run(&["status", "release"])["status"], "uncertain");
+    assert_eq!(run(&["status", "build"])["status"], "queued");
+    let mut store = forge_store::SqliteStore::open(fixture.0.join("runner.db")).unwrap();
+    assert!(store.lease_runner_job("build", 12, 10).unwrap().is_some());
+    drop(store);
+    let all = run(&["status"]);
+    assert_eq!(all[0]["status"], "queued");
+    assert_eq!(all[0]["current_fence"], 2);
+    assert_eq!(all[1]["status"], "uncertain");
+}
+
+#[test]
 fn invalid_usage_and_missing_trunk_input_have_structured_errors() {
     let fixture = Fixture::new();
     assert_eq!(

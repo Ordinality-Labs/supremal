@@ -179,13 +179,21 @@ fn execute(args: &[String]) -> Result<Value, Error> {
                 JobResultSubmission { outcome, artifacts },
             )?))
         }
-        ("status", []) => Ok(Value::Array(
-            open()?.list_runner_jobs()?.iter().map(wire::job).collect(),
-        )),
-        ("status", [id]) => Ok(open()?
-            .get_runner_job(id)?
-            .as_ref()
-            .map_or(Value::Null, wire::job)),
+        ("status", []) => {
+            let mut store = open()?;
+            store.expire_runner_leases(now_ms()?)?;
+            Ok(Value::Array(
+                store.list_runner_jobs()?.iter().map(wire::job).collect(),
+            ))
+        }
+        ("status", [id]) => {
+            let mut store = open()?;
+            store.expire_runner_leases(now_ms()?)?;
+            Ok(store
+                .get_runner_job(id)?
+                .as_ref()
+                .map_or(Value::Null, wire::job))
+        }
         _ => Err(Error::Usage),
     }
 }

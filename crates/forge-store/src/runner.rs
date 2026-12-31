@@ -4,8 +4,8 @@ mod blobs;
 pub mod wire;
 
 use forge_core::runner::{
-    JobLease, JobResultSubmission, JobSpec, JobStatus, LogChunk, RunnerError, RunnerRecord,
-    RunnerStatus, expired_job_status, lease_deadline, lease_eligible, validate_lease,
+    HashedBlobRef, JobLease, JobResultSubmission, JobSpec, JobStatus, LogChunk, RunnerError,
+    RunnerRecord, RunnerStatus, expired_job_status, lease_deadline, lease_eligible, validate_lease,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -187,6 +187,10 @@ impl SqliteStore {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn expire_runner_leases(&mut self, now_ms: u64) -> Result<()> {
+        expire_timed_out_leases(&self.conn, now_ms)
+    }
+
     pub fn lease_runner_job(
         &mut self,
         runner_id: &str,
@@ -198,10 +202,10 @@ impl SqliteStore {
         if runner.status != RunnerStatus::Approved {
             return Err(RunnerError::IneligibleRunner.into());
         }
-        expire_leases(&tx, "expires_at_ms <= ?1", [sql_ms(now_ms)?])?;
+        expire_timed_out_leases(&tx, now_ms)?;
         let candidate = {
             let mut stmt = tx.prepare(&format!(
-                "{SELECT_JOBS} WHERE status = 'queued' ORDER BY seq"
+                "{SELECT_JOBS} WHERE status = 'queued' ORDER BY current_fence, seq, id"
             ))?;
             let mut rows = stmt.query([])?;
             let mut candidate = None;
@@ -297,17 +301,31 @@ impl SqliteStore {
 
     pub fn list_runner_logs(&self, claim: LeaseClaim<'_>, now_ms: u64) -> Result<Vec<LogChunk>> {
         active_lease(&self.conn, claim, now_ms)?;
-        let mut stmt = self.conn.prepare(
-            "SELECT stream, text FROM runner_job_logs WHERE job_id = ?1 AND fence = ?2 ORDER BY seq",
-        )?;
-        Ok(stmt
-            .query_map((claim.job_id, signed_fence(claim.fence)?), |row| {
-                Ok(LogChunk {
-                    stream: parse_text(row, 0, wire::parse_stream)?,
-                    text: row.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?)
+        read_logs(&self.conn, claim.job_id, claim.fence)
+    }
+
+    /// Read the final attempt's logs from the trusted local operator interface.
+    pub fn list_finished_runner_logs(&self, job_id: &str) -> Result<Vec<LogChunk>> {
+        let job = finished_job(&self.conn, job_id)?;
+        read_logs(&self.conn, job_id, job.current_fence)
+    }
+
+    /// Read a submitted artifact from the trusted local operator interface.
+    pub fn read_finished_runner_artifact(
+        &self,
+        job_id: &str,
+        artifact: &HashedBlobRef,
+    ) -> Result<Option<Vec<u8>>> {
+        let job = finished_job(&self.conn, job_id)?;
+        if !job
+            .result
+            .as_ref()
+            .is_some_and(|result| result.artifacts.contains(artifact))
+        {
+            return Ok(None);
+        }
+        let blobs = IsolatedBlobStore::new(self.runner_blob_root(), &job.spec, job.current_fence);
+        Ok(Some(blobs.read_artifact(artifact)?))
     }
 
     pub fn submit_runner_result(
@@ -320,7 +338,7 @@ impl SqliteStore {
         let root = self.runner_blob_root();
         let tx = self.conn.transaction()?;
         let (mut job, lease) = active_lease(&tx, claim, now_ms)?;
-        let blobs = IsolatedBlobStore::new(root, &job.spec, &lease);
+        let blobs = IsolatedBlobStore::new(root, &job.spec, lease.fence);
         for artifact in &result.artifacts {
             blobs.read_artifact(artifact)?;
         }
@@ -359,7 +377,7 @@ impl SqliteStore {
         Ok(IsolatedBlobStore::new(
             self.runner_blob_root(),
             &job.spec,
-            &lease,
+            lease.fence,
         ))
     }
 
@@ -382,6 +400,32 @@ fn sql_ms(ms: u64) -> Result<i64> {
 
 fn signed_fence(fence: u64) -> Result<i64> {
     i64::try_from(fence).map_err(|_| RunnerError::StaleFence.into())
+}
+
+fn finished_job(conn: &Connection, id: &str) -> Result<RunnerJob> {
+    let job = get_job(conn, id)?.ok_or(RunnerError::UnknownJob)?;
+    if !matches!(job.status, JobStatus::Completed | JobStatus::Failed) {
+        return Err(RunnerError::JobNotFinished.into());
+    }
+    Ok(job)
+}
+
+fn read_logs(conn: &Connection, job_id: &str, fence: u64) -> Result<Vec<LogChunk>> {
+    let mut stmt = conn.prepare(
+        "SELECT stream, text FROM runner_job_logs WHERE job_id = ?1 AND fence = ?2 ORDER BY seq",
+    )?;
+    Ok(stmt
+        .query_map((job_id, signed_fence(fence)?), |row| {
+            Ok(LogChunk {
+                stream: parse_text(row, 0, wire::parse_stream)?,
+                text: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn expire_timed_out_leases(conn: &Connection, now_ms: u64) -> Result<()> {
+    expire_leases(conn, "expires_at_ms <= ?1", [sql_ms(now_ms)?])
 }
 
 fn expire_leases(conn: &Connection, predicate: &str, args: impl rusqlite::Params) -> Result<()> {

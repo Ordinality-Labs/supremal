@@ -234,6 +234,7 @@ pub enum RunnerError {
     DuplicateRunner,
     UnknownJob,
     DuplicateJob,
+    JobNotFinished,
     InvalidTransition,
     IneligibleRunner,
     InactiveLease,
@@ -252,6 +253,7 @@ impl fmt::Display for RunnerError {
             Self::DuplicateRunner => "runner already exists",
             Self::UnknownJob => "unknown job",
             Self::DuplicateJob => "job already exists",
+            Self::JobNotFinished => "job is not completed or failed",
             Self::InvalidTransition => "invalid runner status transition",
             Self::IneligibleRunner => "runner is not eligible",
             Self::InactiveLease => "job has no active lease",
@@ -271,6 +273,7 @@ pub fn lease_eligible(runner: &RunnerRecord, job: &JobSpec) -> bool {
     let policy = &job.policy.effective;
     runner.status == RunnerStatus::Approved
         && runner.trust_class == policy.trust_class
+        && (!job.publishes || policy.trust_class == TrustClass::Protected)
         && runner.capabilities.platform == policy.runner.platform
         && runner.capabilities.arch == policy.runner.arch
         && policy
@@ -427,6 +430,13 @@ mod tests {
         assert_eq!(job.isolation().kind, IsolationKind::DedicatedContainerOrVm);
         job.protected_approved = true;
         assert!(lease_eligible(&runner, &job));
+        for trust in [TrustClass::Untrusted, TrustClass::Trusted] {
+            let mut lower_trust_job = job.clone();
+            lower_trust_job.policy.effective.trust_class = trust;
+            let mut lower_trust_runner = runner.clone();
+            lower_trust_runner.trust_class = trust;
+            assert!(!lease_eligible(&lower_trust_runner, &lower_trust_job));
+        }
         runner.capabilities.tools.clear();
         assert!(!lease_eligible(&runner, &job));
         let untrusted = JobIsolationSpec::for_trust_class(TrustClass::Untrusted, "repo", "test");

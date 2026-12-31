@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use forge_core::runner::{
-    CacheLookupOutcome, HashedBlobRef, JobLease, JobSpec, RunnerError, verify_blob_digest,
+    CacheLookupOutcome, HashedBlobRef, JobSpec, RunnerError, verify_blob_digest,
 };
 
 use super::Result;
@@ -22,12 +22,12 @@ pub struct IsolatedBlobStore<'lease> {
 }
 
 impl IsolatedBlobStore<'_> {
-    pub(super) fn new(root: PathBuf, job: &JobSpec, lease: &JobLease) -> Self {
+    pub(super) fn new(root: PathBuf, job: &JobSpec, fence: u64) -> Self {
         let isolation = job.isolation();
         let job = sha256_hex(isolation.workspace_namespace.as_bytes());
         Self {
             root,
-            attempt: format!("{job}-{}", lease.fence),
+            attempt: format!("{job}-{fence}"),
             job,
             cache_scope: sha256_hex(isolation.cache_namespace.as_bytes()),
             _store: PhantomData,
@@ -120,7 +120,10 @@ fn atomic_write(path: &Path, chunks: &[&[u8]]) -> Result<()> {
             Err(err) => return Err(err.into()),
         }
     };
-    let written = chunks.iter().try_for_each(|chunk| file.write_all(chunk));
+    let written = chunks
+        .iter()
+        .try_for_each(|chunk| file.write_all(chunk))
+        .and_then(|()| file.sync_all());
     drop(file);
     let result = written.and_then(|()| fs::rename(&temp, path));
     if result.is_err() {

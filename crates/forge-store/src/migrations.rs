@@ -452,7 +452,7 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                     expires_at_ms INTEGER,
                     result TEXT
                 );
-                CREATE INDEX runner_jobs_status ON runner_jobs (status, seq);
+                CREATE INDEX runner_jobs_status ON runner_jobs (status, current_fence, seq);
                 CREATE TABLE runner_job_logs (
                     seq INTEGER PRIMARY KEY,
                     job_id TEXT NOT NULL REFERENCES runner_jobs(id),

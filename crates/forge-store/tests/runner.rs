@@ -74,9 +74,13 @@ fn job(id: &str, publishes: bool) -> JobSpec {
         id: id.into(),
         repository: "owner/repo".into(),
         publishes,
-        protected_approved: false,
+        protected_approved: publishes,
         policy: resolve_job_policy(
-            &policy(TrustClass::Untrusted),
+            &policy(if publishes {
+                TrustClass::Protected
+            } else {
+                TrustClass::Untrusted
+            }),
             &ChangeRequest::default(),
             false,
         ),
@@ -269,12 +273,108 @@ fn jobs_cannot_read_one_anothers_workspace_cache_logs_or_artifacts() {
     a.write_artifact(&reference, b"private").unwrap();
     assert_eq!(a.read_artifact(&reference).unwrap(), b"private");
     assert!(b.read_artifact(&reference).is_err());
+    assert!(matches!(
+        store.list_finished_runner_logs("first"),
+        Err(RunnerStoreError::Domain(RunnerError::JobNotFinished))
+    ));
+    assert!(matches!(
+        store.read_finished_runner_artifact("first", &reference),
+        Err(RunnerStoreError::Domain(RunnerError::JobNotFinished))
+    ));
     assert_eq!(
         store
-            .submit_runner_result((&first).into(), 2, pass(vec![reference]))
+            .submit_runner_result((&first).into(), 2, pass(vec![reference.clone()]))
             .unwrap()
             .status,
         JobStatus::Completed
+    );
+    assert!(store.list_runner_logs((&first).into(), 2).is_err());
+    assert!(store.runner_blobs((&first).into(), 2).is_err());
+    store
+        .submit_runner_result(
+            (&second).into(),
+            2,
+            JobResultSubmission {
+                outcome: JobOutcome::Failed,
+                artifacts: vec![],
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let reader = SqliteStore::open_readonly(fixture.0.join("store.db")).unwrap();
+    assert_eq!(
+        reader.list_finished_runner_logs("first").unwrap(),
+        vec![log("job one")]
+    );
+    assert_eq!(
+        reader
+            .read_finished_runner_artifact("first", &reference)
+            .unwrap()
+            .as_deref(),
+        Some(b"private".as_slice())
+    );
+    assert!(
+        reader
+            .list_finished_runner_logs("second")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        reader
+            .read_finished_runner_artifact("second", &reference)
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        reader.list_finished_runner_logs("missing"),
+        Err(RunnerStoreError::Domain(RunnerError::UnknownJob))
+    ));
+}
+
+#[test]
+fn an_expired_job_does_not_starve_jobs_that_have_never_been_leased() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    runner(&mut store, "r", TrustClass::Untrusted);
+    store.enqueue_runner_job(job("retry", false)).unwrap();
+    assert_eq!(lease(&mut store, "r", 0).job_id, "retry");
+    store.enqueue_runner_job(job("z-first", false)).unwrap();
+    store.enqueue_runner_job(job("a-second", false)).unwrap();
+    assert_eq!(lease(&mut store, "r", 10).job_id, "z-first");
+    assert_eq!(lease(&mut store, "r", 11).job_id, "a-second");
+    let retry = lease(&mut store, "r", 12);
+    assert_eq!(retry.job_id, "retry");
+    assert_eq!(retry.fence, 2);
+}
+
+#[test]
+fn a_fork_publish_job_cannot_lease_even_if_marked_approved() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    runner(&mut store, "fork-runner", TrustClass::Untrusted);
+    runner(&mut store, "release-runner", TrustClass::Protected);
+    let mut fork = job("fork-publish", true);
+    fork.policy = resolve_job_policy(
+        &policy(TrustClass::Protected),
+        &ChangeRequest::default(),
+        true,
+    );
+    store.enqueue_runner_job(fork).unwrap();
+    let mut unapproved = job("unapproved", true);
+    unapproved.protected_approved = false;
+    store.enqueue_runner_job(unapproved).unwrap();
+    assert!(
+        store
+            .lease_runner_job("fork-runner", 0, 10)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .lease_runner_job("release-runner", 0, 10)
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -282,8 +382,8 @@ fn jobs_cannot_read_one_anothers_workspace_cache_logs_or_artifacts() {
 fn a_publish_job_is_not_released_after_expiry_or_revocation() {
     let fixture = Fixture::new();
     let mut store = fixture.store();
-    runner(&mut store, "first", TrustClass::Untrusted);
-    runner(&mut store, "second", TrustClass::Untrusted);
+    runner(&mut store, "first", TrustClass::Protected);
+    runner(&mut store, "second", TrustClass::Protected);
     store.enqueue_runner_job(job("publish", true)).unwrap();
     let first = lease(&mut store, "first", 0);
     assert!(matches!(
