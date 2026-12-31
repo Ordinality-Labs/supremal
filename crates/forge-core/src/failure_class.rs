@@ -178,8 +178,15 @@ fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
             && (signature.kind == "nextest-fail"
                 || (signature.kind == "unittest-fail"
                     && diagnostic.starts_with("FAIL: ")
-                    && signature.subject.contains(" (")
-                    && signature.subject.ends_with(')')));
+                    && signature
+                        .subject
+                        .split_once(" (")
+                        .is_some_and(|(name, remainder)| {
+                            !name.is_empty()
+                                && remainder
+                                    .split_once(')')
+                                    .is_some_and(|(test_case, _)| !test_case.is_empty())
+                        })));
         if test
             || matches!(
                 signature.kind,
@@ -412,6 +419,42 @@ mod tests {
         assert!(report.failures[5].signature.is_none());
         assert!(report.flaky_tests.is_empty());
         assert!(classify(&[]).failures.is_empty());
+    }
+
+    #[test]
+    fn recognizes_unittest_subtests_with_clipped_parameters() {
+        const SUBJECT: &str = "test_paths (scripts.TestCases.test_paths) (path='crates/example";
+        const CLIPPED: &str =
+            "FAIL: test_paths (scripts.TestCases.test_paths) (path='crates/example";
+        let report = classify(&[
+            attempt("alone", ExitReason::Failed, &[CLIPPED]),
+            attempt(
+                "mixed",
+                ExitReason::Failed,
+                &[CLIPPED, "error[E0425]: missing value"],
+            ),
+            attempt(
+                "incomplete-test-case",
+                ExitReason::Failed,
+                &["FAIL: test_paths (scripts.TestCases"],
+            ),
+        ]);
+        assert_eq!(report.failures.len(), 4);
+        for id in ["alone", "mixed"] {
+            let failure = report
+                .failures
+                .iter()
+                .find(|failure| {
+                    failure.attempt == id
+                        && failure
+                            .signature
+                            .as_ref()
+                            .is_some_and(|signature| signature.subject == SUBJECT)
+                })
+                .unwrap();
+            assert_eq!(failure.class, FailureClass::Code);
+        }
+        assert_eq!(report.failures[3].class, FailureClass::Unknown);
     }
 
     #[test]
