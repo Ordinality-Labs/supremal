@@ -1,3 +1,4 @@
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -26,20 +27,49 @@ impl BareGitDataStore {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_with_format(path.as_ref(), None)
+    }
+
+    pub(crate) fn open_with_format(path: &Path, format: Option<&str>) -> Result<Self, StoreError> {
         Self::descriptor().validate()?;
         let path = std::path::absolute(path)?;
         if !path.join("HEAD").try_exists()? {
+            let mut ancestor = path.parent();
+            while let Some(dir) = ancestor {
+                if dir.try_exists()? {
+                    break;
+                }
+                ancestor = dir.parent();
+            }
             if path.try_exists()? && std::fs::read_dir(&path)?.next().transpose()?.is_some() {
                 return Err(backend(
                     "refusing to initialize Git in a nonempty directory",
                 ));
             }
-            checked(
-                git()
-                    .args(["init", "--bare", "--template=", "--"])
-                    .arg(&path)
-                    .output()?,
-            )?;
+            let mut command = git();
+            command.args(["init", "--bare", "--template="]);
+            if let Some(format) = format {
+                command.arg(format!("--ref-format={format}"));
+            }
+            checked(command.arg("--").arg(&path).output()?)?;
+            sync_file(&path.join("HEAD"))?;
+            sync_file(&path.join("config"))?;
+            for directory in ["objects/info", "objects/pack", "objects", "refs"] {
+                sync_dir(&path.join(directory))?;
+            }
+            let reftable = path.join("reftable");
+            if reftable.try_exists()? {
+                for entry in std::fs::read_dir(&reftable)? {
+                    sync_file(&entry?.path())?;
+                }
+                sync_dir(&reftable)?;
+            }
+            for directory in path.ancestors() {
+                sync_dir(directory)?;
+                if Some(directory) == ancestor {
+                    break;
+                }
+            }
         }
         let store = Self(path);
         if output_str(&store.run(&["rev-parse", "--is-bare-repository"])?)?.trim_end() != "true" {
@@ -48,17 +78,17 @@ impl BareGitDataStore {
         Ok(store)
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub(crate) fn command(&self, args: &[&str]) -> Command {
         let mut cmd = git();
         cmd.arg("--git-dir").arg(&self.0).args(args);
         cmd
     }
 
-    fn run(&self, args: &[&str]) -> Result<Vec<u8>, StoreError> {
+    pub(crate) fn run(&self, args: &[&str]) -> Result<Vec<u8>, StoreError> {
         checked(self.command(args).output()?)
     }
 
-    fn check_ref(&self, name: &str) -> Result<(), StoreError> {
+    pub(crate) fn check_ref(&self, name: &str) -> Result<(), StoreError> {
         if !name.starts_with("refs/")
             || !self
                 .command(&["check-ref-format", name])
@@ -91,20 +121,18 @@ impl GitDataStore for BareGitDataStore {
         write?;
         let id = output_str(&output)?.trim_end();
         check_id(id)?;
-        #[cfg(unix)]
-        {
-            let objects = self.0.join("objects");
-            let (prefix, name) = id.split_at(2);
-            let loose = objects.join(prefix);
-            match std::fs::File::open(loose.join(name)) {
-                Ok(file) => {
-                    file.sync_all()?;
-                    std::fs::File::open(loose)?.sync_all()?;
-                    std::fs::File::open(objects)?.sync_all()?;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
-                Err(err) => return Err(err.into()),
+        let objects = self.0.join("objects");
+        let (prefix, name) = id.split_at(2);
+        let loose = objects.join(prefix);
+        #[cfg(windows)]
+        make_writable(&loose.join(name))?;
+        match sync_file(&loose.join(name)) {
+            Ok(()) => {
+                sync_dir(&loose)?;
+                sync_dir(&objects)?;
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err.into()),
         }
         Ok(id.to_owned())
     }
@@ -142,6 +170,7 @@ impl GitDataStore for BareGitDataStore {
         expected: Option<&str>,
         id: &str,
     ) -> Result<(), StoreError> {
+        let _lock = lock_repository(&self.0)?;
         self.check_ref(name)?;
         check_id(id)?;
         if let Some(expected) = expected {
@@ -165,7 +194,49 @@ impl GitDataStore for BareGitDataStore {
     }
 }
 
-fn git() -> Command {
+pub(crate) fn lock_repository(path: &Path) -> Result<File, StoreError> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.join("supremal-push.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+pub(crate) fn sync_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let file = File::options().write(true).open(path)?;
+    #[cfg(not(windows))]
+    let file = File::open(path)?;
+    file.sync_all()
+}
+
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn make_writable(path: &Path) -> std::io::Result<()> {
+    let mut permissions = match std::fs::metadata(path) {
+        Ok(metadata) => metadata.permissions(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if permissions.readonly() {
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+pub(crate) fn git() -> Command {
     let mut cmd = Command::new("git");
     for (key, _) in std::env::vars_os() {
         if key
@@ -186,7 +257,7 @@ fn git() -> Command {
     cmd
 }
 
-fn checked(output: Output) -> Result<Vec<u8>, StoreError> {
+pub(crate) fn checked(output: Output) -> Result<Vec<u8>, StoreError> {
     if output.status.success() {
         Ok(output.stdout)
     } else {
@@ -194,18 +265,18 @@ fn checked(output: Output) -> Result<Vec<u8>, StoreError> {
     }
 }
 
-fn backend(message: impl Into<String>) -> StoreError {
+pub(crate) fn backend(message: impl Into<String>) -> StoreError {
     StoreError::Backend {
         backend: BareGitDataStore::descriptor().name.into(),
         message: message.into(),
     }
 }
 
-fn output_str(output: &[u8]) -> Result<&str, StoreError> {
+pub(crate) fn output_str(output: &[u8]) -> Result<&str, StoreError> {
     std::str::from_utf8(output).map_err(|_| backend("Git returned invalid UTF-8"))
 }
 
-fn check_id(id: &str) -> Result<(), StoreError> {
+pub(crate) fn check_id(id: &str) -> Result<(), StoreError> {
     if matches!(id.len(), 40 | 64)
         && id.bytes().all(|byte| byte.is_ascii_hexdigit())
         && id.bytes().any(|byte| byte != b'0')
