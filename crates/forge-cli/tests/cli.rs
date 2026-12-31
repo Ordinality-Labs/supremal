@@ -54,6 +54,26 @@ fn stop_reports_persisted_state_and_offers_only_owned_queue_pauses() {
 }
 
 #[test]
+fn stop_rejects_a_missing_configured_database_without_creating_a_latch() {
+    let root = std::env::temp_dir().join(format!("sup-missing-stop-{}", std::process::id()));
+    let path = root.join("forge.db");
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_STORE_PATH", &path)
+        .args(["stop", "--json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        json["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not exist")
+    );
+    assert!(!root.exists());
+}
+
+#[test]
 fn unconfigured_stop_does_not_claim_an_installation_was_stopped() {
     let output = Command::new(env!("CARGO_BIN_EXE_sup"))
         .env_remove("SUP_STORE_PATH")

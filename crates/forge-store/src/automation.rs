@@ -202,13 +202,16 @@ impl SqliteStore {
         operator: &str,
         reason: &str,
     ) -> Result<Result<StopStoreSummary, StoreError>, StoreError> {
+        if !path.is_file() {
+            return Err(StoreError::InvalidInput(format!(
+                "automation database does not exist or is not a file: {}",
+                path.display()
+            )));
+        }
         set_marker(path, at_ms, operator, reason)?;
         let _fence = exclusive_fence(path)?;
         // A concurrent resume may have cleared the first marker.
         set_marker(path, at_ms, operator, reason)?;
-        if !path.try_exists()? {
-            return Ok(Ok(StopStoreSummary::default()));
-        }
         Ok(Self::stop_connection(path)
             .and_then(|mut conn| persist_stop(&mut conn, at_ms, operator, reason)))
     }
