@@ -186,6 +186,36 @@ fn partial_batch_results_do_not_clear_the_queue_wait() {
 }
 
 #[test]
+fn only_a_reproduced_conflict_on_the_current_revision_requires_repair() {
+    let prefix = r#"
+{"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0}
+{"kind":"revision","number":42,"timestamp_ms":1000,"sequence":1,"oid":"old","index":0}
+{"kind":"revision","number":42,"timestamp_ms":2000,"sequence":2,"oid":"head","index":1}
+"#;
+    for (head, breaker_at, expected) in [
+        ("head", "null", NextStep::Unknown),
+        ("old", "2", NextStep::Unknown),
+        ("head", "2", NextStep::Repair),
+    ] {
+        let events = format!(
+            "{prefix}{{\"kind\":\"conflict_replay\",\"number\":42,\"head\":\"{head}\",\"timestamp_ms\":3000,\"sequence\":3,\"breaker_at\":{breaker_at}}}\n{{\"kind\":\"main\",\"timestamp_ms\":5000,\"sequence\":4}}"
+        );
+        let change = WhyReplay::read(Cursor::new(events)).unwrap().explain("42");
+        assert_eq!(change.step, expected);
+        assert_eq!(
+            change.state_durations.repair_secs,
+            if expected == NextStep::Repair { 2 } else { 0 }
+        );
+        if breaker_at == "null" {
+            assert_eq!(
+                change.timeline.last().unwrap().title,
+                "Conflict with trunk not reproduced"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_45_revision_change_opens_within_budget() {
     let mut events = String::new();
     for index in 0..45_u64 {

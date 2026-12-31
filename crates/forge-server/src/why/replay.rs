@@ -42,6 +42,7 @@ struct Event {
     #[serde(default)]
     ratchet_files: Vec<String>,
     tried: Option<u64>,
+    breaker_at: Option<u64>,
     ratchet_broken: Option<bool>,
     landing_pr: Option<u64>,
     trunk_passes: Option<bool>,
@@ -252,7 +253,8 @@ impl WhyReplay {
                     continue;
                 }
                 "conflict_replay" => {
-                    if let Some(oid) = revision {
+                    let reproduced = event.breaker_at.is_some() && revision.is_some();
+                    if let Some(oid) = revision.filter(|_| reproduced) {
                         observe(event, oid, RevisionFact::ConflictsWithTrunk, &mut evidence);
                         if Some(oid) == revision_at_event {
                             let next = revisions
@@ -264,7 +266,12 @@ impl WhyReplay {
                     }
                     event.entry(
                         TimelineKind::Action,
-                        "Conflict with trunk reproduced".into(),
+                        if reproduced {
+                            "Conflict with trunk reproduced"
+                        } else {
+                            "Conflict with trunk not reproduced"
+                        }
+                        .into(),
                         event.paths.join(", "),
                     )
                 }
