@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 9;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -54,7 +54,7 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
     Ok(())
 }
 
-fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::Error> {
+pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::Error> {
     match version {
         1 => {
             let tx = conn.transaction()?;
@@ -142,7 +142,7 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
         3 => {
             let tx = conn.transaction()?;
             tx.execute_batch(
-                "DROP TABLE rehearsal_cache;
+                "DROP TABLE IF EXISTS rehearsal_cache;
                 CREATE TABLE rehearsal_cache (
                     kind TEXT NOT NULL CHECK (kind IN ('trunk', 'pair')),
                     left_commit TEXT NOT NULL,
@@ -160,6 +160,117 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
             tx.commit()
         }
         4 => {
+            let tx = conn.transaction()?;
+            create_action_ledger(&tx)?;
+            tx.execute_batch(
+                "INSERT INTO schema_migrations (version) VALUES (4);
+                PRAGMA user_version = 4;",
+            )?;
+            tx.commit()
+        }
+        5 => {
+            let tx = conn.transaction()?;
+            create_action_ledger(&tx)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS queue_pauses (
+                    repository TEXT PRIMARY KEY COLLATE NOCASE,
+                    deadline_ms INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    host_paused_at TEXT
+                );
+                INSERT INTO schema_migrations (version) VALUES (5);
+                PRAGMA user_version = 5;",
+            )?;
+            tx.commit()
+        }
+        6 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE delegations (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    agent TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    issued_by TEXT NOT NULL,
+                    issued_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    max_attempts INTEGER NOT NULL,
+                    attempts_used INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE claims (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    owner TEXT NOT NULL,
+                    owner_role TEXT NOT NULL,
+                    delegation_id TEXT REFERENCES delegations(id),
+                    expires_at_ms INTEGER NOT NULL,
+                    heartbeat_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX idx_claims_work ON claims (scope, repository, target, expires_at_ms);
+                CREATE TABLE incident_attempts (
+                    repository TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    attempts INTEGER NOT NULL,
+                    PRIMARY KEY (repository, target)
+                );
+                CREATE TABLE claim_takeovers (
+                    seq INTEGER PRIMARY KEY,
+                    claim_id INTEGER NOT NULL REFERENCES claims(id),
+                    previous_owner TEXT NOT NULL,
+                    previous_role TEXT NOT NULL,
+                    human TEXT NOT NULL,
+                    at_ms INTEGER NOT NULL
+                );
+                INSERT INTO schema_migrations (version) VALUES (6);
+                PRAGMA user_version = 6;",
+            )?;
+            tx.commit()
+        }
+        7 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE automation_state (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    stopped INTEGER NOT NULL CHECK (stopped IN (0, 1)),
+                    stopped_at_ms INTEGER,
+                    stopped_by TEXT,
+                    reason TEXT,
+                    generation INTEGER NOT NULL DEFAULT 0,
+                    claim_seq INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO automation_state (singleton, stopped) VALUES (1, 0);
+                INSERT INTO schema_migrations (version) VALUES (7);
+                PRAGMA user_version = 7;",
+            )?;
+            tx.commit()
+        }
+        8 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE api_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    source_seq INTEGER NOT NULL
+                );
+                INSERT INTO api_events (kind, source_seq)
+                    SELECT 'observation', seq FROM observations ORDER BY seq;
+                INSERT INTO api_events (kind, source_seq)
+                    SELECT 'action', seq FROM action_log ORDER BY seq;
+                CREATE TRIGGER api_observation_event AFTER INSERT ON observations BEGIN
+                    INSERT INTO api_events (kind, source_seq) VALUES ('observation', NEW.seq);
+                END;
+                CREATE TRIGGER api_action_event AFTER INSERT ON action_log BEGIN
+                    INSERT INTO api_events (kind, source_seq) VALUES ('action', NEW.seq);
+                END;
+                INSERT INTO schema_migrations (version) VALUES (8);
+                PRAGMA user_version = 8;",
+            )?;
+            tx.commit()
+        }
+        9 => {
             let tx = conn.transaction()?;
             tx.execute_batch(
                 r#"
@@ -230,7 +341,7 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
             if has_v1_actions {
                 tx.execute_batch(
                     r#"
-                    INSERT INTO action_intents (
+                    INSERT OR IGNORE INTO action_intents (
                         id, idempotency_key, action_class,
                         initiator, agent, executor, author, reviewer,
                         account, grant_id, payload, created_at_ms
@@ -289,13 +400,11 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
                         NULL,
                         outcome,
                         CASE WHEN state = 'refused' THEN 'migrated-v1-refusal' ELSE NULL END,
-                        CASE WHEN state = 'refused' THEN 'migration-v4' ELSE NULL END,
+                        CASE WHEN state = 'refused' THEN 'migration-v9' ELSE NULL END,
                         CASE WHEN state = 'refused' THEN 0 ELSE NULL END,
                         CASE WHEN updated_at_ms >= created_at_ms THEN updated_at_ms ELSE created_at_ms END
                     FROM actions
                     ORDER BY created_at_ms ASC, id ASC;
-
-                    DROP TABLE actions;
                     "#,
                 )?;
             }
@@ -342,9 +451,243 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
     }
 }
 
+fn create_action_ledger(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS action_grants (
+                    id TEXT PRIMARY KEY,
+                    actor TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    max_class TEXT NOT NULL,
+                    kinds TEXT NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    rate_limit_count INTEGER NOT NULL,
+                    rate_limit_window_ms INTEGER NOT NULL,
+                    issued_by TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS action_log (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    action_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    event_kind TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    initiator TEXT NOT NULL,
+                    agent TEXT,
+                    executor TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    grant_id TEXT,
+                    detail TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_action_log_action ON action_log (action_id, seq);
+                CREATE INDEX IF NOT EXISTS idx_action_log_grant_sends ON action_log (grant_id, created_at_ms)
+                    WHERE state = 'sending';",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_seven_preserves_v6_queue_metadata_and_starts_enabled() {
+        let db = crate::tests::temp_db("migration-seven");
+        let mut connection = Connection::open(&db).unwrap();
+        for version in 1..=6 {
+            apply_migration(&mut connection, version).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO queue_pauses VALUES ('owner/repo', 123, 'incident', 'host time')",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, 6).exists());
+        assert!(!store.is_automation_stopped().unwrap());
+        assert_eq!(
+            store.list_queue_pauses().unwrap()[0]
+                .host_paused_at
+                .as_deref(),
+            Some("host time")
+        );
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_eight_backfills_events_without_resetting_automation_state() {
+        let db = crate::tests::temp_db("migration-eight");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=7 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "UPDATE automation_state SET stopped = 1, generation = 3 WHERE singleton = 1;
+             INSERT INTO observations VALUES (1, 'github', 'github.com', 'bot', 'pull/42', 1, 1, 'digest', '{}');
+             INSERT INTO action_log VALUES (1, 'action-1', 'key', 'confirmed', 'confirmed',
+                 'bot', NULL, 'sup', 'login', NULL, 'confirmed', 2);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert!(store.is_automation_stopped().unwrap());
+        assert_eq!(store.automation_generation().unwrap(), 3);
+        assert!(backup_path_for(&db, 7).exists());
+        let events = store.api_events_after(0, 10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            (
+                events[0].seq,
+                events[0].kind.as_str(),
+                events[0].changed_id.as_str()
+            ),
+            (1, "observation", "pull/42")
+        );
+        assert_eq!(
+            (
+                events[1].seq,
+                events[1].kind.as_str(),
+                events[1].changed_id.as_str()
+            ),
+            (2, "action", "action-1")
+        );
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_six_preserves_action_grants_and_queue_pauses() {
+        let db = crate::tests::temp_db("migration-six");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=5 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO action_grants VALUES ('grant', 'bot', 'org/repo', 'A1', '[]', 9, 1, 1, 'human', 0);
+             INSERT INTO queue_pauses VALUES ('org/repo', 123, 'incident', NULL);",
+        ).unwrap();
+        drop(conn);
+
+        let claims = crate::SqliteStore::open_claims(&db).unwrap();
+        assert!(claims.list_claims(0).unwrap().is_empty());
+        let store = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(store.list_grants().unwrap().len(), 1);
+        assert_eq!(
+            store.queue_pause("org/repo").unwrap().unwrap().deadline_ms,
+            123
+        );
+        let backup = Connection::open(backup_path_for(&db, 5)).unwrap();
+        assert_eq!(read_user_version(&backup).unwrap(), 5);
+        drop((claims, store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migrating_the_preview_queue_schema_preserves_an_active_pause() {
+        for version in [2, 4] {
+            assert_queue_preview_upgrade(version);
+        }
+    }
+
+    fn assert_queue_preview_upgrade(version: u32) {
+        let db = crate::tests::temp_db("queue-preview-migration");
+        let mut connection = Connection::open(&db).unwrap();
+        apply_migration(&mut connection, 1).unwrap();
+        if version == 4 {
+            for version in 2..=3 {
+                apply_migration(&mut connection, version).unwrap();
+            }
+        }
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE queue_pauses (
+                repository TEXT PRIMARY KEY COLLATE NOCASE,
+                deadline_ms INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                host_paused_at TEXT
+            );
+            INSERT INTO queue_pauses VALUES ('owner/repo', 123, 'incident', 'host timestamp');
+            INSERT INTO schema_migrations (version) VALUES ({version});
+            PRAGMA user_version = {version};"
+            ))
+            .unwrap();
+        drop(connection);
+
+        let reader = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(reader.queue_pause_warnings().unwrap().len(), 1);
+        drop(reader);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        let pause = store.queue_pause("owner/repo").unwrap().unwrap();
+        assert_eq!(pause.host_paused_at.as_deref(), Some("host timestamp"));
+        assert_eq!(pause.deadline_ms, 123);
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(store.list_grants().unwrap().is_empty());
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_four_preserves_rehearsal_cache_on_main() {
+        let db = crate::tests::temp_db("migration-four-main");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=3 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch("INSERT INTO rehearsal_cache VALUES ('pair', 'left', 'right', 'attrs', 1, 'tree', '[]', 0);").unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(store.list_grants().unwrap().is_empty());
+        let backup = Connection::open(backup_path_for(&db, 3)).unwrap();
+        assert_eq!(read_user_version(&backup).unwrap(), 3);
+        for conn in [&store.conn, &backup] {
+            let tree: String = conn
+                .query_row(
+                    "SELECT tree_oid FROM rehearsal_cache WHERE attributes = 'attrs'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(tree, "tree");
+        }
+        drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_four_preserves_data_from_the_action_branch_schema() {
+        let db = crate::tests::temp_db("migration-four-actions");
+        let mut conn = Connection::open(&db).unwrap();
+        apply_migration(&mut conn, 1).unwrap();
+        apply_migration(&mut conn, 4).unwrap();
+        conn.execute_batch(
+            "UPDATE schema_migrations SET version = 2 WHERE version = 4;
+             PRAGMA user_version = 2;
+             INSERT INTO action_grants VALUES ('grant', 'agent', 'org/repo', 'A1', 'add_label', 30, 1, 1, 'person', 0);",
+        ).unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(store.get_grant("grant").unwrap().unwrap().actor, "agent");
+        assert!(
+            store
+                .conn
+                .prepare("SELECT attributes FROM rehearsal_cache")
+                .is_ok()
+        );
+        let backup = Connection::open(backup_path_for(&db, 2)).unwrap();
+        assert_eq!(read_user_version(&backup).unwrap(), 2);
+        drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
 
     #[test]
     fn migration_two_preserves_v1_data_and_backup() {

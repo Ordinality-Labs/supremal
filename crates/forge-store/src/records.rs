@@ -358,6 +358,73 @@ pub fn is_valid_sha256_hex(digest: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// A new action record stored separately from the observation log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAction {
+    pub id: String,
+    pub idempotency_key: String,
+    pub action_class: String,
+    pub state: String,
+    pub actor: String,
+    pub account: String,
+    pub grant_id: Option<String>,
+    pub payload: String,
+    pub outcome: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// A persisted action record. Actions are never replayed to rebuild views.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionRecord {
+    pub id: String,
+    pub idempotency_key: String,
+    pub action_class: String,
+    pub state: String,
+    pub actor: String,
+    pub account: String,
+    pub grant_id: Option<String>,
+    pub payload: String,
+    pub outcome: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantRecord {
+    pub id: String,
+    pub actor: String,
+    pub repository: String,
+    pub max_class: String,
+    pub kinds: String,
+    pub expires_at_ms: i64,
+    pub rate_limit_count: u32,
+    pub rate_limit_window_ms: i64,
+    pub issued_by: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewActionLogEntry {
+    pub action_id: String,
+    pub idempotency_key: String,
+    pub event_kind: String,
+    pub state: String,
+    pub initiator: String,
+    pub agent: Option<String>,
+    pub executor: String,
+    pub account: String,
+    pub grant_id: Option<String>,
+    pub detail: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionLogEntry {
+    pub seq: i64,
+    pub entry: NewActionLogEntry,
+}
+
 /// Compute a lowercase hex SHA-256 digest of `bytes` without external crates.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     const K: [u32; 64] = [
