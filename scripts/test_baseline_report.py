@@ -1,4 +1,5 @@
 import json
+import csv
 import unittest
 from io import StringIO
 from unittest.mock import patch
@@ -19,6 +20,24 @@ def _ev(seq: int, ts_s: int, kind: str, **fields) -> dict:
 
 
 class BaselineReportTests(unittest.TestCase):
+    def test_recorded_refreshes_distinguish_clean_conflicted_and_unknown(self):
+        with (WINDOW / "refreshes.csv").open(encoding="utf-8", newline="") as source:
+            refreshes = list(csv.DictReader(source))
+        envelope = compute_baseline_report(read_events(WINDOW), refreshes=refreshes)
+        result = envelope["data"]["branch_refreshes"]
+        self.assertEqual(result["recorded_made"], 608)
+        self.assertEqual(result["would_avoid"], 291)
+        self.assertEqual(result["recorded_made_by_rehearsal_result"], {
+            "clean_text_merge": 291, "merge_conflict": 314, "ambiguous_order": 3,
+        })
+        clean = result["unnecessary_recorded_refreshes"][0]
+        self.assertEqual(clean["number"], 3337)
+        self.assertEqual(clean["refresh"], "d52bffb12ea1ec69dc4fb70050b615e2064b44d0")
+        self.assertIn(f"Unnecessary: PR #3337 at {clean['refresh']}", render_text(envelope))
+        empty = compute_baseline_report(read_events(WINDOW))["data"]["branch_refreshes"]
+        self.assertEqual(empty["recorded_made"], 0)
+        self.assertEqual(empty["unnecessary_recorded_refreshes"], [])
+
     def test_recorded_window_matches_d2_and_evidence_offline(self):
         with patch("socket.socket", side_effect=AssertionError("opened a socket")), patch(
             "subprocess.Popen", side_effect=AssertionError("spawned a process")

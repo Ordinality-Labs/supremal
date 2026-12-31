@@ -1,0 +1,98 @@
+{
+  "landing": {
+    "data_status": "ready",
+    "missing_sources": [],
+    "trunk": {
+      "verdict": "broken",
+      "branch": "main",
+      "commit": "6d3be48",
+      "passed": 0,
+      "failed": 1,
+      "not_evaluated": 0,
+      "age": 1798646400000
+    },
+    "open_incident": {
+      "id": "INC-42",
+      "check": "Integration tests",
+      "culprit_landing": "PR #218",
+      "batch": "batch-77",
+      "batch_ran_check": false,
+      "affected_count": 12,
+      "age": 1798646400000
+    },
+    "groups": [
+      {
+        "bucket": "decide",
+        "count": 1,
+        "changes": [
+          {"change": "PR #223", "account": "工程 & QA", "repository": "例/forge", "reason": "Approve the integration test repair", "age": 1798647300000}
+        ]
+      },
+      {
+        "bucket": "repair",
+        "count": 1,
+        "changes": [
+          {"change": "PR #219", "account": "maintainer", "repository": "example/forge", "reason": "Resolve an integration test failure", "age": 1798646100000}
+        ]
+      },
+      {
+        "bucket": "wait",
+        "count": 1,
+        "changes": [
+          {"change": "PR #221", "account": "maintainer", "repository": "example/forge", "reason": "Landing is paused while trunk is broken", "age": 1798645500000}
+        ]
+      },
+      {
+        "bucket": "unknown",
+        "count": 1,
+        "changes": [
+          {"change": "PR #224", "account": "maintainer", "repository": "example/forge", "reason": "No recent queue observation", "age": null}
+        ]
+      }
+    ]
+  },
+  "trunk": {
+    "data_status": "ready",
+    "missing_sources": [],
+    "checks": [
+      {
+        "name": "Integration tests",
+        "account": "maintainer",
+        "repository": "example/forge",
+        "reason": "An integration test failed on the trunk commit",
+        "verdict": "fail",
+        "age": 1798646400000,
+        "history": [
+          {"commit": "6d3be48", "verdict": "fail", "age": 1798646400000},
+          {"commit": "2871ffd", "verdict": "pass", "age": 1798642700000},
+          {"commit": "ec4b281", "verdict": "not_evaluated", "age": 1798639100000}
+        ]
+      }
+    ],
+    "breakages": [
+      {
+        "id": "INC-31",
+        "check": "Integration tests",
+        "account": "maintainer",
+        "repository": "example/forge",
+        "reason": "A dependency update broke an integration test",
+        "culprit_landing": "PR #201",
+        "batch": "batch-68",
+        "batch_ran_check": true,
+        "repairing_change": "PR #206",
+        "status": "Resolved",
+        "age": 1798560000000
+      }
+    ],
+    "exposure": [
+      {
+        "check": "Integration tests",
+        "account": "maintainer",
+        "repository": "example/forge",
+        "skipped_paths": ["docs/**", "**/*.md"],
+        "reason": "Documentation-only landing batches skip a check required on trunk",
+        "age": 1798646400000
+      }
+    ]
+  }
+}
