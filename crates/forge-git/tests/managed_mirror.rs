@@ -2,8 +2,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{collections::HashMap, time::Duration};
 
-use forge_git::{GitError, ManagedMirror, safe_git_command};
+use forge_git::{
+    CacheKey, GitError, LandingComparison, ManagedMirror, MergeKind, RehearsalCache,
+    RehearsalLimits, TrialMergeResult, rehearse, safe_git_command,
+};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -39,6 +43,236 @@ fn init_repo(dir: &Path) -> String {
     git_ok(dir, &["add", "hello.txt"]);
     git_ok(dir, &["commit", "-m", "initial"]);
     git_ok(dir, &["rev-parse", "HEAD"])
+}
+
+#[derive(Default)]
+struct MemoryCache {
+    entries: HashMap<(MergeKind, String, String, String), TrialMergeResult>,
+    writes: Vec<MergeKind>,
+}
+
+impl RehearsalCache for MemoryCache {
+    fn get(
+        &self,
+        key: CacheKey<'_>,
+    ) -> Result<Option<TrialMergeResult>, Box<dyn std::error::Error>> {
+        Ok(self
+            .entries
+            .get(&(
+                key.kind,
+                key.left_commit.into(),
+                key.right_commit.into(),
+                key.attributes.into(),
+            ))
+            .cloned())
+    }
+
+    fn put(
+        &mut self,
+        key: CacheKey<'_>,
+        result: &TrialMergeResult,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.entries.insert(
+            (
+                key.kind,
+                key.left_commit.into(),
+                key.right_commit.into(),
+                key.attributes.into(),
+            ),
+            result.clone(),
+        );
+        self.writes.push(key.kind);
+        Ok(())
+    }
+}
+
+fn edit_from(dir: &Path, base: &str, file: &str, contents: &str) -> String {
+    git_ok(dir, &["checkout", "--detach", base]);
+    fs::write(dir.join(file), contents).unwrap();
+    git_ok(dir, &["add", "--", file]);
+    git_ok(dir, &["commit", "-m", "edit"]);
+    git_ok(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn rehearsal_filters_trunk_conflicts_and_reuses_immutable_pairs() {
+    let dir = temp_dir("rehearsal");
+    let base = init_repo(&dir);
+    let trunk = edit_from(&dir, &base, "hello.txt", "trunk\n");
+    let blocked = edit_from(&dir, &base, "hello.txt", "blocked\n");
+    let a = edit_from(&dir, &base, "pair file.txt", "a\n");
+    let b = edit_from(&dir, &base, "pair file.txt", "b\n");
+    let c = edit_from(&dir, &base, "separate.txt", "c\n");
+    let moved = edit_from(&dir, &trunk, "trunk-only.txt", "moved\n");
+    let mut cache = MemoryCache::default();
+    let mut heads = vec![blocked.clone(), a.clone(), b.clone()];
+    let rehearsal = rehearse(
+        &dir,
+        &trunk,
+        &heads,
+        RehearsalLimits::default(),
+        Some(&mut cache),
+        true,
+    )
+    .unwrap();
+    assert!(rehearsal.coverage.complete());
+    assert_eq!(rehearsal.coverage.pairs_total, 1);
+    assert_eq!(rehearsal.trunk[0].result.conflict_paths, ["hello.txt"]);
+    assert!(rehearsal.trunk[1..].iter().all(|row| row.result.clean));
+    assert_eq!(rehearsal.pairs[0].result.conflict_paths, ["pair file.txt"]);
+    assert_eq!(
+        rehearsal.landing_order.unwrap(),
+        LandingComparison {
+            direct_conflicts: 1,
+            landing_order_conflicts: 1,
+            ..Default::default()
+        }
+    );
+    let tree_oid = rehearsal.pairs[0].result.tree_oid.as_ref().unwrap();
+    assert!(
+        !Command::new("git")
+            .current_dir(&dir)
+            .args(["cat-file", "-e", tree_oid])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    cache.writes.clear();
+    heads.reverse();
+    heads.push(c);
+    let rehearsal = rehearse(
+        &dir,
+        &trunk,
+        &heads,
+        RehearsalLimits::default(),
+        Some(&mut cache),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        cache.writes,
+        [MergeKind::Trunk, MergeKind::Pair, MergeKind::Pair]
+    );
+    assert_eq!(rehearsal.coverage.pairs_checked, 3);
+    assert_eq!(
+        rehearsal
+            .pairs
+            .iter()
+            .filter(|row| !row.result.clean)
+            .count(),
+        1
+    );
+
+    cache.writes.clear();
+    let rehearsal = rehearse(
+        &dir,
+        &moved,
+        &heads,
+        RehearsalLimits::default(),
+        Some(&mut cache),
+        false,
+    )
+    .unwrap();
+    assert!(rehearsal.coverage.complete());
+    assert_eq!(cache.writes, [MergeKind::Trunk; 4]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rehearsal_uses_committed_merge_attributes_without_a_checkout() {
+    let dir = temp_dir("rehearsal-attributes");
+    let base = init_repo(&dir);
+    let rules = edit_from(&dir, &base, ".gitattributes", "hello.txt merge=union\n");
+    let a = edit_from(&dir, &rules, "hello.txt", "a\n");
+    let b = edit_from(&dir, &rules, "hello.txt", "b\n");
+    let no_rules = edit_from(&dir, &rules, ".gitattributes", "# no merge rules\n");
+    let mut cache = MemoryCache::default();
+    let trunk_check = rehearse(
+        &dir,
+        &a,
+        std::slice::from_ref(&b),
+        RehearsalLimits::default(),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(trunk_check.trunk[0].result.clean);
+    let heads = [a, b];
+    let pair_check = rehearse(
+        &dir,
+        &rules,
+        &heads,
+        RehearsalLimits::default(),
+        Some(&mut cache),
+        true,
+    )
+    .unwrap();
+    assert!(pair_check.pairs[0].result.clean);
+    assert_eq!(pair_check.landing_order.unwrap().landing_order_conflicts, 0);
+    let changed_rules = rehearse(
+        &dir,
+        &no_rules,
+        &heads,
+        RehearsalLimits::default(),
+        Some(&mut cache),
+        false,
+    )
+    .unwrap();
+    assert!(!changed_rules.pairs[0].result.clean);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rehearsal_reports_empty_limited_and_failed_runs() {
+    let dir = temp_dir("rehearsal-limits");
+    let trunk = init_repo(&dir);
+    let head = edit_from(&dir, &trunk, "new", "new\n");
+    let empty = rehearse(&dir, &trunk, &[], RehearsalLimits::default(), None, true).unwrap();
+    assert!(empty.coverage.complete());
+    assert_eq!(empty.landing_order, Some(LandingComparison::default()));
+    let capped = rehearse(
+        &dir,
+        &trunk,
+        &[head.clone(), trunk.clone()],
+        RehearsalLimits {
+            max_heads: 1,
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(!capped.coverage.complete());
+    assert!(capped.coverage.hit_head_limit);
+    assert_eq!(capped.coverage.heads_checked, 1);
+    let timed = rehearse(
+        &dir,
+        &trunk,
+        &[head],
+        RehearsalLimits {
+            max_duration: Duration::ZERO,
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(!timed.coverage.complete());
+    assert!(timed.coverage.hit_time_limit);
+    assert_eq!(timed.coverage.heads_checked, 0);
+    assert!(
+        rehearse(
+            &dir,
+            &trunk,
+            &["f".repeat(trunk.len())],
+            RehearsalLimits::default(),
+            None,
+            false
+        )
+        .is_err()
+    );
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
