@@ -1,0 +1,65 @@
+{
+  "max_candidates": 20,
+  "metrics": {
+    "total_cases": 7,
+    "positive_cases": 3,
+    "negative_cases": 4,
+    "true_positives": 3,
+    "false_negatives": 0,
+    "true_negatives": 4,
+    "false_positives": 0,
+    "recall_percent": 100.0,
+    "false_positive_percent": 0.0
+  },
+  "cases": [
+    {
+      "id": "pr_5092_1741_repairs_trunk",
+      "outcome": "found",
+      "pr_number": 5092,
+      "revision": "17:41",
+      "tested": 2
+    },
+    {
+      "id": "pr_5092_1738_only_does_not_repair",
+      "outcome": "none_found",
+      "pr_number": null,
+      "revision": null,
+      "tested": 3
+    },
+    {
+      "id": "all_conflicting_or_failing",
+      "outcome": "none_found",
+      "pr_number": null,
+      "revision": null,
+      "tested": 3
+    },
+    {
+      "id": "all_not_evaluated",
+      "outcome": "none_found",
+      "pr_number": null,
+      "revision": null,
+      "tested": 3
+    },
+    {
+      "id": "mixed_not_evaluated_and_conflict_before_repair",
+      "outcome": "found",
+      "pr_number": 5092,
+      "revision": "17:41",
+      "tested": 4
+    },
+    {
+      "id": "cap_25_candidates_repair_outside_top_20",
+      "outcome": "none_found",
+      "pr_number": null,
+      "revision": null,
+      "tested": 20
+    },
+    {
+      "id": "cap_25_candidates_repair_at_rank_20",
+      "outcome": "found",
+      "pr_number": 5092,
+      "revision": "17:41",
+      "tested": 20
+    }
+  ]
+}

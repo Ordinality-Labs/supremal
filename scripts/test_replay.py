@@ -9,7 +9,20 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.replay_check import BAD, FIXTURES, WINDOW, Replay, ReplayClock, read_events, replay, scan
+from scripts.replay_check import (
+    BAD,
+    FIXTURES,
+    MAX_REPAIR_CANDIDATES,
+    REPAIR_FIXTURES,
+    WINDOW,
+    Replay,
+    ReplayClock,
+    evaluate_repair_fixture,
+    read_events,
+    replay,
+    scan,
+    score_repair_outcomes,
+)
 
 
 class LandingOrderReplayTests(unittest.TestCase):
@@ -165,6 +178,45 @@ class ReplayTests(unittest.TestCase):
             with gzip.open(root / "packed.json.gz", "wt", encoding="utf-8") as zipped:
                 json.dump({"value": "ghp" + "_" + "a" * 36}, zipped)
             self.assertEqual(scan(root), ["packed.json.gz:1: token", "plain.txt:1: email"])
+
+
+class RepairFixtureTests(unittest.TestCase):
+    def test_repair_fixture_achieves_full_recall_and_zero_false_positives_offline(self):
+        expected = json.loads((REPAIR_FIXTURES / "expected.json").read_text(encoding="utf-8"))
+        with patch("socket.socket", side_effect=AssertionError("offline repair check opened a socket")), patch(
+            "subprocess.Popen", side_effect=AssertionError("offline repair check spawned a process")
+        ):
+            actual = evaluate_repair_fixture(REPAIR_FIXTURES)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual["metrics"]["recall_percent"], 100.0)
+        self.assertEqual(actual["metrics"]["false_positive_percent"], 0.0)
+
+        by_id = {row["id"]: row for row in actual["cases"]}
+        self.assertEqual(by_id["pr_5092_1741_repairs_trunk"]["outcome"], "found")
+        self.assertEqual(by_id["pr_5092_1741_repairs_trunk"]["pr_number"], 5092)
+        self.assertEqual(by_id["pr_5092_1741_repairs_trunk"]["revision"], "17:41")
+        self.assertEqual(by_id["pr_5092_1738_only_does_not_repair"]["outcome"], "none_found")
+        self.assertEqual(by_id["all_not_evaluated"]["outcome"], "none_found")
+        self.assertEqual(by_id["cap_25_candidates_repair_outside_top_20"]["outcome"], "none_found")
+        self.assertEqual(by_id["cap_25_candidates_repair_outside_top_20"]["tested"], MAX_REPAIR_CANDIDATES)
+        self.assertEqual(by_id["cap_25_candidates_repair_at_rank_20"]["outcome"], "found")
+        self.assertEqual(by_id["cap_25_candidates_repair_at_rank_20"]["tested"], MAX_REPAIR_CANDIDATES)
+
+    def test_repair_scoring_detects_false_positives_and_missed_repairs(self):
+        expected = [
+            {"id": "pos", "outcome": "found", "pr_number": 5092, "revision": "17:41", "tested": 1},
+            {"id": "neg", "outcome": "none_found", "pr_number": None, "revision": None, "tested": 2},
+        ]
+        wrong = [
+            {"id": "pos", "outcome": "found", "pr_number": 5092, "revision": "17:38", "tested": 1},
+            {"id": "neg", "outcome": "found", "pr_number": 9999, "revision": "bad", "tested": 1},
+        ]
+        metrics = score_repair_outcomes(wrong, expected)
+        self.assertEqual(metrics["true_positives"], 0)
+        self.assertEqual(metrics["false_negatives"], 1)
+        self.assertEqual(metrics["false_positives"], 2)
+        self.assertEqual(metrics["recall_percent"], 0.0)
+        self.assertEqual(metrics["false_positive_percent"], 100.0)
 
 
 if __name__ == "__main__":

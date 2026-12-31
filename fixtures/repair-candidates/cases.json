@@ -1,0 +1,289 @@
+{
+  "description": "Offline repair-candidate fixture covering Ordinality-Labs/ordinality#5092 (17:38 failing and 17:41 repairing revisions), conflicts, non-repairing changes, unrelated changes, NotEvaluated verdicts, and the 20-candidate cap.",
+  "max_candidates": 20,
+  "cases": [
+    {
+      "id": "pr_5092_1741_repairs_trunk",
+      "description": "PR #5092 17:41 repairs the broken ratchet at 628e9a62e while 17:38, a conflicting change, a non-repairing change, and an unrelated change do not.",
+      "trunk_commit": "628e9a62e",
+      "failing_files": [
+        "docs/prototypes/app.js",
+        "scripts/file-size-ratchet-baseline.json"
+      ],
+      "candidates": [
+        {
+          "pr_number": 5092,
+          "revision": "17:38",
+          "updated_at": "2026-12-30T17:38:00Z",
+          "touched_files": ["scripts/file-size-ratchet-baseline.json"],
+          "merge_status": "clean",
+          "merged_check_verdict": "fail"
+        },
+        {
+          "pr_number": 5101,
+          "revision": "17:43",
+          "updated_at": "2026-12-30T17:43:00Z",
+          "touched_files": ["README.md"],
+          "merge_status": "clean",
+          "merged_check_verdict": "pass"
+        },
+        {
+          "pr_number": 5099,
+          "revision": "17:42",
+          "updated_at": "2026-12-30T17:42:00Z",
+          "touched_files": ["docs/prototypes/app.js"],
+          "merge_status": "conflict",
+          "merged_check_verdict": "fail"
+        },
+        {
+          "pr_number": 5092,
+          "revision": "17:41",
+          "updated_at": "2026-12-30T17:41:00Z",
+          "touched_files": ["scripts/file-size-ratchet-baseline.json"],
+          "merge_status": "clean",
+          "merged_check_verdict": "pass"
+        },
+        {
+          "pr_number": 5095,
+          "revision": "17:40",
+          "updated_at": "2026-12-30T17:40:00Z",
+          "touched_files": ["docs/prototypes/app.js"],
+          "merge_status": "clean",
+          "merged_check_verdict": "fail"
+        }
+      ]
+    },
+    {
+      "id": "pr_5092_1738_only_does_not_repair",
+      "description": "When only PR #5092's 17:38 revision is open alongside conflicting, non-repairing, and unrelated changes, no repair is selected.",
+      "trunk_commit": "628e9a62e",
+      "failing_files": [
+        "docs/prototypes/app.js",
+        "scripts/file-size-ratchet-baseline.json"
+      ],
+      "candidates": [
+        {
+          "pr_number": 5102,
+          "revision": "17:42",
+          "updated_at": "2026-12-30T17:42:00Z",
+          "touched_files": ["docs/unrelated.md"],
+          "merge_status": "clean",
+          "merged_check_verdict": "pass"
+        },
+        {
+          "pr_number": 5099,
+          "revision": "17:41",
+          "updated_at": "2026-12-30T17:41:00Z",
+          "touched_files": ["docs/prototypes/app.js"],
+          "merge_status": "conflict",
+          "merged_check_verdict": "fail"
+        },
+        {
+          "pr_number": 5095,
+          "revision": "17:40",
+          "updated_at": "2026-12-30T17:40:00Z",
+          "touched_files": ["docs/prototypes/app.js"],
+          "merge_status": "clean",
+          "merged_check_verdict": "fail"
+        },
+        {
+          "pr_number": 5092,
+          "revision": "17:38",
+          "updated_at": "2026-12-30T17:38:00Z",
+          "touched_files": ["scripts/file-size-ratchet-baseline.json"],
+          "merge_status": "clean",
+          "merged_check_verdict": "fail"
+        }
+      ]
+    },
+    {
+      "id": "all_conflicting_or_failing",
+      "description": "Every touching candidate either conflicts with trunk or fails the check on the merged tree.",
+      "trunk_commit": "628e9a62e",
+      "failing_files": [
+        "docs/prototypes/app.js",
+        "scripts/file-size-ratchet-baseline.json"
+      ],
+      "candidates": [
+        {
+          "pr_number": 5110,
+          "revision": "17:40",
+          "updated_at": "2026-12-30T17:40:00Z",
+          "touched_files": ["docs/prototypes/app.js"],
+          "merge_status": "conflict",
+          "merged_check_verdict": "fail"
+        },
+        {
+          "pr_number": 5109,
+          "revision": "17:39",
+          "updated_at": "2026-12-30T17:39:00Z",
+          "touched_files": ["scripts/file-size-ratchet-baseline.json"],
+          "merge_status": "conflict",
+          "merged_check_verdict": "not_evaluated"
+        },
+        {
+          "pr_number": 5108,
+          "revision": "17:38",
+          "updated_at": "2026-12-30T17:38:00Z",
+          "touched_files": ["docs/prototypes/app.js"],
+          "merge_status": "clean",
+          "merged_check_verdict": "fail"
+        }
+      ]
+    },
+    {
+      "id": "all_not_evaluated",
+      "description": "Candidates that remain NotEvaluated never produce a guessed repair.",
+      "trunk_commit": "628e9a62e",
+      "failing_files": [
+        "docs/prototypes/app.js",
+        "scripts/file-size-ratchet-baseline.json"
+      ],
+      "candidates": [
+        {
+          "pr_number": 5120,
+          "revision": "17:41",
+          "updated_at": "2026-12-30T17:41:00Z",
+          "touched_files": ["scripts/file-size-ratchet-baseline.json"],
+          "merge_status": "clean",
+          "merged_check_verdict": "not_evaluated"
+        },
+        {
+          "pr_number": 5119,
+          "revision": "17:40",
+          "updated_at": "2026-12-30T17:40:00Z",
+          "touched_files": ["docs/prototypes/app.js"],
+          "merge_status": "clean",
+          "merged_check_verdict": "not_evaluated"
+        },
+        {
+          "pr_number": 5118,
+          "revision": "17:39",
+          "updated_at": "2026-12-30T17:39:00Z",
+          "touched_files": ["docs/prototypes/app.js"],
+          "merge_status": "clean",
+          "merged_check_verdict": "not_evaluated"
+        }
+      ]
+    },
+    {
+      "id": "mixed_not_evaluated_and_conflict_before_repair",
+      "description": "Search continues past newer NotEvaluated and conflicting candidates to find PR #5092 17:41.",
+      "trunk_commit": "628e9a62e",
+      "failing_files": [
+        "docs/prototypes/app.js",
+        "scripts/file-size-ratchet-baseline.json"
+      ],
+      "candidates": [
+        {
+          "pr_number": 5130,
+          "revision": "17:44",
+          "updated_at": "2026-12-30T17:44:00Z",
+          "touched_files": ["docs/prototypes/app.js"],
+          "merge_status": "clean",
+          "merged_check_verdict": "not_evaluated"
+        },
+        {
+          "pr_number": 5129,
+          "revision": "17:43",
+          "updated_at": "2026-12-30T17:43:00Z",
+          "touched_files": ["scripts/file-size-ratchet-baseline.json"],
+          "merge_status": "conflict",
+          "merged_check_verdict": "fail"
+        },
+        {
+          "pr_number": 5128,
+          "revision": "17:42",
+          "updated_at": "2026-12-30T17:42:00Z",
+          "touched_files": ["docs/prototypes/app.js"],
+          "merge_status": "clean",
+          "merged_check_verdict": "fail"
+        },
+        {
+          "pr_number": 5092,
+          "revision": "17:41",
+          "updated_at": "2026-12-30T17:41:00Z",
+          "touched_files": ["scripts/file-size-ratchet-baseline.json"],
+          "merge_status": "clean",
+          "merged_check_verdict": "pass"
+        }
+      ]
+    },
+    {
+      "id": "cap_25_candidates_repair_outside_top_20",
+      "description": "25 touching candidates plus 2 unrelated candidates; the repairing candidate is 21st newest among touching candidates and is excluded by the 20-candidate cap.",
+      "trunk_commit": "628e9a62e",
+      "failing_files": [
+        "docs/prototypes/app.js",
+        "scripts/file-size-ratchet-baseline.json"
+      ],
+      "candidates": [
+        {"pr_number": 5227, "revision": "r27", "updated_at": "2026-12-30T17:59:00Z", "touched_files": ["README.md"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5226, "revision": "r26", "updated_at": "2026-12-30T17:58:00Z", "touched_files": ["docs/notes.md"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5225, "revision": "r25", "updated_at": "2026-12-30T17:57:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5224, "revision": "r24", "updated_at": "2026-12-30T17:56:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "conflict", "merged_check_verdict": "fail"},
+        {"pr_number": 5223, "revision": "r23", "updated_at": "2026-12-30T17:55:00Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "clean", "merged_check_verdict": "not_evaluated"},
+        {"pr_number": 5222, "revision": "r22", "updated_at": "2026-12-30T17:54:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5221, "revision": "r21", "updated_at": "2026-12-30T17:53:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5220, "revision": "r20", "updated_at": "2026-12-30T17:52:00Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "conflict", "merged_check_verdict": "fail"},
+        {"pr_number": 5219, "revision": "r19", "updated_at": "2026-12-30T17:51:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5218, "revision": "r18", "updated_at": "2026-12-30T17:50:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "not_evaluated"},
+        {"pr_number": 5217, "revision": "r17", "updated_at": "2026-12-30T17:49:00Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5216, "revision": "r16", "updated_at": "2026-12-30T17:48:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5215, "revision": "r15", "updated_at": "2026-12-30T17:47:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "conflict", "merged_check_verdict": "fail"},
+        {"pr_number": 5214, "revision": "r14", "updated_at": "2026-12-30T17:46:00Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5213, "revision": "r13", "updated_at": "2026-12-30T17:45:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "not_evaluated"},
+        {"pr_number": 5212, "revision": "r12", "updated_at": "2026-12-30T17:44:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5211, "revision": "r11", "updated_at": "2026-12-30T17:43:00Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5210, "revision": "r10", "updated_at": "2026-12-30T17:42:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "conflict", "merged_check_verdict": "fail"},
+        {"pr_number": 5209, "revision": "r09", "updated_at": "2026-12-30T17:41:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5208, "revision": "r08", "updated_at": "2026-12-30T17:40:00Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "clean", "merged_check_verdict": "not_evaluated"},
+        {"pr_number": 5207, "revision": "r07", "updated_at": "2026-12-30T17:39:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5092, "revision": "17:38", "updated_at": "2026-12-30T17:38:00Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5092, "revision": "17:37-older", "updated_at": "2026-12-30T17:37:00Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "clean", "merged_check_verdict": "pass"},
+        {"pr_number": 5204, "revision": "r04", "updated_at": "2026-12-30T17:36:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5203, "revision": "r03", "updated_at": "2026-12-30T17:35:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5202, "revision": "r02", "updated_at": "2026-12-30T17:34:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5201, "revision": "r01", "updated_at": "2026-12-30T17:33:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"}
+      ]
+    },
+    {
+      "id": "cap_25_candidates_repair_at_rank_20",
+      "description": "25 touching candidates plus 2 newer unrelated candidates; unrelated candidates do not consume the 20-candidate budget so PR #5092 17:41 at rank 20 is found.",
+      "trunk_commit": "628e9a62e",
+      "failing_files": [
+        "docs/prototypes/app.js",
+        "scripts/file-size-ratchet-baseline.json"
+      ],
+      "candidates": [
+        {"pr_number": 5327, "revision": "r27", "updated_at": "2026-12-30T17:59:00Z", "touched_files": ["README.md"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5326, "revision": "r26", "updated_at": "2026-12-30T17:58:00Z", "touched_files": ["docs/notes.md"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5325, "revision": "r25", "updated_at": "2026-12-30T17:57:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5324, "revision": "r24", "updated_at": "2026-12-30T17:56:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "conflict", "merged_check_verdict": "fail"},
+        {"pr_number": 5323, "revision": "r23", "updated_at": "2026-12-30T17:55:00Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "clean", "merged_check_verdict": "not_evaluated"},
+        {"pr_number": 5322, "revision": "r22", "updated_at": "2026-12-30T17:54:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5321, "revision": "r21", "updated_at": "2026-12-30T17:53:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5320, "revision": "r20", "updated_at": "2026-12-30T17:52:00Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "conflict", "merged_check_verdict": "fail"},
+        {"pr_number": 5319, "revision": "r19", "updated_at": "2026-12-30T17:51:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5318, "revision": "r18", "updated_at": "2026-12-30T17:50:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "not_evaluated"},
+        {"pr_number": 5317, "revision": "r17", "updated_at": "2026-12-30T17:49:00Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5316, "revision": "r16", "updated_at": "2026-12-30T17:48:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5315, "revision": "r15", "updated_at": "2026-12-30T17:47:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "conflict", "merged_check_verdict": "fail"},
+        {"pr_number": 5314, "revision": "r14", "updated_at": "2026-12-30T17:46:00Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5313, "revision": "r13", "updated_at": "2026-12-30T17:45:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "not_evaluated"},
+        {"pr_number": 5312, "revision": "r12", "updated_at": "2026-12-30T17:44:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5311, "revision": "r11", "updated_at": "2026-12-30T17:43:00Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5310, "revision": "r10", "updated_at": "2026-12-30T17:42:30Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "conflict", "merged_check_verdict": "fail"},
+        {"pr_number": 5309, "revision": "r09", "updated_at": "2026-12-30T17:42:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5308, "revision": "r08", "updated_at": "2026-12-30T17:41:30Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "clean", "merged_check_verdict": "not_evaluated"},
+        {"pr_number": 5307, "revision": "r07", "updated_at": "2026-12-30T17:41:15Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5092, "revision": "17:41", "updated_at": "2026-12-30T17:41:00Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "clean", "merged_check_verdict": "pass"},
+        {"pr_number": 5092, "revision": "17:38", "updated_at": "2026-12-30T17:38:00Z", "touched_files": ["scripts/file-size-ratchet-baseline.json"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5304, "revision": "r04", "updated_at": "2026-12-30T17:36:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5303, "revision": "r03", "updated_at": "2026-12-30T17:35:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5302, "revision": "r02", "updated_at": "2026-12-30T17:34:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"},
+        {"pr_number": 5301, "revision": "r01", "updated_at": "2026-12-30T17:33:00Z", "touched_files": ["docs/prototypes/app.js"], "merge_status": "clean", "merged_check_verdict": "fail"}
+      ]
+    }
+  ]
+}

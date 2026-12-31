@@ -13,6 +13,8 @@ from statistics import median
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 WINDOW = FIXTURES / "ordinality-2026-12-28"
+REPAIR_FIXTURES = FIXTURES / "repair-candidates"
+MAX_REPAIR_CANDIDATES = 20
 LINUX_GATE = "check (linux)"
 REQUIRED = (LINUX_GATE, "check (windows)", "check (macos apple silicon)",
             "Gitleaks secret scan", "Privacy & hygiene guard")
@@ -291,16 +293,130 @@ def replay(root):
     return state.results()
 
 
+def _parse_utc(timestamp):
+    return datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+
+
+def evaluate_repair_case(case, max_candidates=MAX_REPAIR_CANDIDATES):
+    failing_files = set(case["failing_files"])
+    ordered = sorted(
+        enumerate(case["candidates"]),
+        key=lambda item: (_parse_utc(item[1]["updated_at"]), -item[0]),
+        reverse=True,
+    )
+    tested = 0
+    for _, candidate in ordered:
+        if not (set(candidate["touched_files"]) & failing_files):
+            continue
+        if tested >= max_candidates:
+            break
+        tested += 1
+        if candidate["merge_status"] == "clean" and candidate["merged_check_verdict"] == "pass":
+            return {
+                "id": case["id"],
+                "outcome": "found",
+                "pr_number": candidate["pr_number"],
+                "revision": candidate["revision"],
+                "tested": tested,
+            }
+    return {
+        "id": case["id"],
+        "outcome": "none_found",
+        "pr_number": None,
+        "revision": None,
+        "tested": tested,
+    }
+
+
+def score_repair_outcomes(actual_cases, expected_cases):
+    expected_by_id = {row["id"]: row for row in expected_cases}
+    if {row["id"] for row in actual_cases} != set(expected_by_id):
+        raise ValueError("actual repair case IDs do not match expected.json")
+
+    positive_cases = 0
+    negative_cases = 0
+    true_positives = 0
+    false_negatives = 0
+    true_negatives = 0
+    false_positives = 0
+
+    for actual in actual_cases:
+        expected = expected_by_id[actual["id"]]
+        if expected["outcome"] == "found":
+            positive_cases += 1
+            if (
+                actual["outcome"] == "found"
+                and actual["pr_number"] == expected["pr_number"]
+                and actual["revision"] == expected["revision"]
+            ):
+                true_positives += 1
+            elif actual["outcome"] == "found":
+                false_negatives += 1
+                false_positives += 1
+            else:
+                false_negatives += 1
+        else:
+            negative_cases += 1
+            if actual["outcome"] == "none_found":
+                true_negatives += 1
+            else:
+                false_positives += 1
+
+    recall_denom = true_positives + false_negatives
+    fp_denom = false_positives + true_negatives
+    return {
+        "total_cases": len(actual_cases),
+        "positive_cases": positive_cases,
+        "negative_cases": negative_cases,
+        "true_positives": true_positives,
+        "false_negatives": false_negatives,
+        "true_negatives": true_negatives,
+        "false_positives": false_positives,
+        "recall_percent": round(100.0 * true_positives / recall_denom, 2) if recall_denom else 100.0,
+        "false_positive_percent": round(100.0 * false_positives / fp_denom, 2) if fp_denom else 0.0,
+    }
+
+
+def evaluate_repair_fixture(root):
+    data = json.loads((root / "cases.json").read_text(encoding="utf-8"))
+    expected = json.loads((root / "expected.json").read_text(encoding="utf-8"))
+    max_candidates = data.get("max_candidates", MAX_REPAIR_CANDIDATES)
+    actual_cases = [evaluate_repair_case(case, max_candidates=max_candidates) for case in data["cases"]]
+    metrics = score_repair_outcomes(actual_cases, expected["cases"])
+    return {
+        "max_candidates": max_candidates,
+        "metrics": metrics,
+        "cases": actual_cases,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, nargs="?", default=WINDOW)
     parser.add_argument("--scan", action="store_true", help="scan all repository fixtures for emails and secrets")
+    parser.add_argument(
+        "--repair-fixture",
+        type=Path,
+        nargs="?",
+        const=REPAIR_FIXTURES,
+        default=None,
+        help="evaluate offline repair-candidate fixture against its expected.json",
+    )
     args = parser.parse_args()
     if args.scan:
         issues = scan(FIXTURES)
         if issues:
             parser.exit(1, "\n".join(issues) + "\n")
         print("Fixture scan clean")
+        return
+    if args.repair_fixture is not None:
+        actual = evaluate_repair_fixture(args.repair_fixture)
+        expected = json.loads((args.repair_fixture / "expected.json").read_text(encoding="utf-8"))
+        print(json.dumps(actual, indent=2))
+        if actual != expected:
+            differing = [name for name in sorted(actual.keys() | expected.keys()) if actual.get(name) != expected.get(name)]
+            parser.exit(1, f"Repair fixture differs from expected.json: {', '.join(differing)}\n")
+        print("Repair fixture matches expected.json")
         return
     actual = replay(args.directory)
     expected = json.loads((args.directory / "expected.json").read_text(encoding="utf-8"))

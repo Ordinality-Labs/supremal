@@ -62,6 +62,49 @@ pub struct TrialMergeResult {
     pub conflict_paths: Vec<String>,
 }
 
+/// Active scratch context for inspecting the merged tree written by
+/// [`ManagedMirror::trial_merge_with_scratch`] before its temporary object
+/// directory is removed.
+pub struct TrialMergeScratch<'a> {
+    mirror_dir: &'a Path,
+    scratch_objects: &'a Path,
+    mirror_objects: &'a Path,
+    result: TrialMergeResult,
+}
+
+impl<'a> TrialMergeScratch<'a> {
+    /// Result metadata from `git merge-tree --write-tree --name-only --no-messages`.
+    pub fn result(&self) -> &TrialMergeResult {
+        &self.result
+    }
+
+    /// Path to the bare managed mirror.
+    pub fn mirror_dir(&self) -> &Path {
+        self.mirror_dir
+    }
+
+    /// Temporary `GIT_OBJECT_DIRECTORY` containing objects written by the trial merge.
+    pub fn scratch_objects(&self) -> &Path {
+        self.scratch_objects
+    }
+
+    /// Read-only `GIT_ALTERNATE_OBJECT_DIRECTORIES` path for the managed mirror.
+    pub fn mirror_objects(&self) -> &Path {
+        self.mirror_objects
+    }
+
+    /// Build a hardened `git` command targeting the managed mirror with the
+    /// scratch object directory wired up so the merged tree OID can be read.
+    pub fn git_command(&self, args: &[&str]) -> Command {
+        safe_git_command(
+            Some(self.mirror_dir),
+            args,
+            Some((self.scratch_objects, self.mirror_objects)),
+            false,
+        )
+    }
+}
+
 /// A managed bare mirror plus its isolated worktree and scratch directories.
 pub struct ManagedMirror {
     data_dir: PathBuf,
@@ -241,6 +284,23 @@ impl ManagedMirror {
     /// Handles filenames that differ only by case even on Windows because it
     /// operates on Git trees instead of checking files out onto disk.
     pub fn trial_merge(&self, base: &str, head: &str) -> Result<TrialMergeResult, GitError> {
+        self.trial_merge_with_scratch(base, head, |scratch| Ok(scratch.result().clone()))
+    }
+
+    /// Run a trial merge in a temporary scratch object directory using
+    /// `git merge-tree --write-tree --name-only --no-messages` and invoke
+    /// `inspect` while the scratch object directory is still alive on disk.
+    ///
+    /// The scratch object directory is always removed when this method returns.
+    pub fn trial_merge_with_scratch<T, F>(
+        &self,
+        base: &str,
+        head: &str,
+        inspect: F,
+    ) -> Result<T, GitError>
+    where
+        F: FnOnce(&TrialMergeScratch<'_>) -> Result<T, GitError>,
+    {
         validate_safe_rev("base", base)?;
         validate_safe_rev("head", head)?;
 
@@ -273,12 +333,12 @@ impl ManagedMirror {
 
         let stdout = String::from_utf8_lossy(&out.stdout);
         let code = out.status.code().unwrap_or(-1);
-        match code {
-            0 => Ok(TrialMergeResult {
+        let result = match code {
+            0 => TrialMergeResult {
                 clean: true,
                 tree_oid: stdout.lines().next().map(str::trim).map(ToOwned::to_owned),
                 conflict_paths: Vec::new(),
-            }),
+            },
             1 => {
                 let mut lines = stdout.lines();
                 let tree_oid = lines.next().map(str::trim).map(ToOwned::to_owned);
@@ -290,17 +350,27 @@ impl ManagedMirror {
                     }
                     conflict_paths.push(trimmed.to_owned());
                 }
-                Ok(TrialMergeResult {
+                TrialMergeResult {
                     clean: false,
                     tree_oid,
                     conflict_paths,
-                })
+                }
             }
-            _ => Err(GitError::CommandFailed {
-                args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            }),
-        }
+            _ => {
+                return Err(GitError::CommandFailed {
+                    args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],
+                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                });
+            }
+        };
+
+        let ctx = TrialMergeScratch {
+            mirror_dir: &self.mirror_dir,
+            scratch_objects: &scratch,
+            mirror_objects: &objects_dir,
+            result,
+        };
+        inspect(&ctx)
     }
 
     /// Resolve a ref or commit OID inside the mirror without modifying any repo.

@@ -15,11 +15,21 @@
   Linux-gate red. One-off measurements outside the original report are not
   replayed.
 
+`repair-candidates/` records offline repair-search scenarios covering
+`Ordinality-Labs/ordinality#5092` (`17:38` failing and `17:41` repairing
+revisions), conflicting candidates, non-repairing changes, unrelated changes,
+`NotEvaluated` verdicts, and the 20-candidate cap:
+
+- `cases.json`: repair-candidate inputs for newest-first selection against a
+  broken trunk tip.
+- `expected.json`: expected per-case outcomes, recall, and false-positive rate.
+
 Run from the Supremal root with Python 3.10 or newer. No Git checkout, credentials,
 or network are needed:
 
 ```sh
 python scripts/replay_check.py fixtures/ordinality-2026-12-28
+python scripts/replay_check.py --repair-fixture
 python scripts/replay_check.py --scan
 python -m unittest scripts/test_replay.py -v
 ```
