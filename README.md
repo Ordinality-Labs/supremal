@@ -15,6 +15,10 @@ An incomplete run exits 2; its pair coverage counts only heads known to pass the
 trunk check. A complete run exits 0 and reports text merge results, not whether
 the combined changes pass tests.
 
+In a colocated Ordinality repository, Supremal also shows `ord rehearse`
+pair verdicts and highlights disagreements with Git. Plain Git reports are
+unchanged. Set `SUP_ORD_BIN` to use a different path to the `ord` executable.
+
 Pass `--landing-order` to compare direct conflicts against earlier heads with
 conflicts found by merging onto an accumulated tree in the supplied order.
 The measurement counts affected heads and skips conflicted merges. For local
@@ -37,6 +41,47 @@ cargo run -p forge-cli -- --version --json
 
 See [merge gate setup](docs/merge-gate.md) for the required checks and repository settings.
 
+## Stop automation
+
+`sup stop` and `sup resume` use `.supremal/supremal.db` in the current directory
+by default, like `sup claim`. Set `SUP_STORE_PATH` to the database used by the
+automation service if it uses a different path. Both commands require an
+existing store. Run `sup stop` (optionally `--reason <text>` or `--json`). The stop
+survives a restart and does not depend on reaching the service or the host. The report
+lists recorded sends, uncertain outcomes, and any pauses Supremal recorded.
+Mergify read-back uses the optional `SUP_MERGIFY_READ_KEY` with queue read
+access. With no key or no connection, unconfirmed Mergify outcomes stay unknown.
+Check that a pause still belongs to Supremal before resuming that queue on the
+host. Use interactive `sup resume` to reenable automation; revoked grants and
+claims are not restored.
+
+## Claim work
+
+Claims use `.supremal/supremal.db` in the current directory by default. Pass
+`--store PATH` to share a specific local database. For example:
+
+```sh
+sup delegate --human oncall --agent repair-bot --delegation-id repair-42 --scope incident --repository org/repo --target 42 --ttl-ms 600000 --max-attempts 2
+sup claim --actor repair-bot --delegation-id repair-42 --scope incident --repository org/repo --target 42 --ttl-ms 30000 --json
+sup claims --json
+sup heartbeat --actor repair-bot --claim-id 1 --ttl-ms 30000
+sup release --actor repair-bot --claim-id 1
+sup takeover --human oncall --claim-id 1 --ttl-ms 30000
+```
+
+Release and takeover are alternatives for an active claim. Use the ID returned
+by `sup claim`. Incident reservations consume one repair attempt even if
+released or left to expire. A third attempt reports `decision_required`.
+Claims on changes (`--scope change`) are advisory. A heartbeat extends a claim
+without consuming another attempt, but never past the delegation's expiry.
+
+`sup mcp --actor repair-bot` exposes the same claims, heartbeats, releases and
+active-claim list over stdio. Its identity is bound at launch, not by MCP tool
+arguments. Use `sup mcp --human NAME` for a human-operated session with takeover
+authority. Run human administration commands from a trusted local environment
+and keep untrusted clients out of the operator's shell and database. Claims
+coordinate work; they do not grant permission for host writes.
+
 ## Suggest a landing order
 
 `sup suggest order [--input FILE] [--json]` gives read-only advice from a local
@@ -49,6 +94,22 @@ object with `state: "rehearsed"` or `state: "not_rehearsed"` and a `reason`.
 Each conflict has `change_a`, `change_b`, `paths`, an optional `check` and
 `derived_rule`, and a `collision_count`. See the
 [example snapshot](crates/forge-cli/tests/rehearsal.json).
+
+## Prepare a branch refresh
+
+`sup refresh REPO DATA_DIR TRUNK HEAD <near|waiting> <no-incident|incident-open>`
+outputs a JSON decision using the supplied queue and incident state. It never
+pushes. A clean branch is left alone, source conflicts produce a bounded agent
+packet, and derived conflicts use the rules from the pinned trunk before a
+second rehearsal. The CLI runs text and derived-rule checks; callers with
+configured whole-tree checks pass them to `ManagedMirror::prepare_refresh`.
+
+The GitHub adapter (`GitHubRefresh`) binds an A2 preview to a rehearsed
+candidate. Execution uses the action store and a repository-scoped grant,
+rechecks policy through the caller's live conditions, and uses an exact-head
+lease to prevent replacing a branch that moved.
+
+See [the recorded refresh replay](fixtures/README.md) for the offline report.
 
 ## Get a repair packet
 
