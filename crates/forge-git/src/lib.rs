@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod rehearsal;
 pub use rehearsal::{QueuedHead, TrunkCheckCommand};
+pub mod repair;
+pub use repair::{OpenPrHead, RepairSearchResult};
 
 pub(crate) static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -320,6 +322,184 @@ impl ManagedMirror {
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
+
+    /// Return true if `rev` resolves to a commit object currently present in
+    /// the managed bare mirror.
+    pub fn has_commit(&self, rev: &str) -> Result<bool, GitError> {
+        validate_safe_rev("rev", rev)?;
+        let commit_rev = format!("{rev}^{{commit}}");
+        let out = run_git(
+            Some(&self.mirror_dir),
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &commit_rev,
+            ],
+            None,
+            false,
+        )?;
+        Ok(out.status.success())
+    }
+
+    /// Compute the sorted, deduplicated list of normalized repository-relative
+    /// paths changed by `head` relative to its merge base with `base`.
+    ///
+    /// Runs read-only against the bare mirror with credentials stripped, uses
+    /// NUL-delimited output (`-z`) so paths with spaces or special characters
+    /// parse without quoting errors, and includes both old and new paths when
+    /// a file is renamed or copied.
+    pub fn changed_files(&self, base: &str, head: &str) -> Result<Vec<String>, GitError> {
+        validate_safe_rev("base", base)?;
+        validate_safe_rev("head", head)?;
+
+        let base_oid = self.rev_parse(base)?;
+        let head_oid = self.rev_parse(head)?;
+
+        let merge_base_out = run_git(
+            Some(&self.mirror_dir),
+            &["merge-base", &base_oid, &head_oid],
+            None,
+            false,
+        )?;
+        let diff_base = if merge_base_out.status.success() {
+            String::from_utf8_lossy(&merge_base_out.stdout)
+                .trim()
+                .to_owned()
+        } else if merge_base_out.status.code() == Some(1) && merge_base_out.stderr.is_empty() {
+            // Unrelated histories have no common ancestor; fall back to diffing
+            // directly from `base_oid` to `head_oid`.
+            base_oid
+        } else {
+            return Err(GitError::CommandFailed {
+                args: vec!["merge-base".to_owned(), base.to_owned(), head.to_owned()],
+                stderr: String::from_utf8_lossy(&merge_base_out.stderr).into_owned(),
+            });
+        };
+
+        let diff_out = run_git(
+            Some(&self.mirror_dir),
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "-r",
+                "-M",
+                "-z",
+                "--name-status",
+                &diff_base,
+                &head_oid,
+            ],
+            None,
+            false,
+        )?;
+        if !diff_out.status.success() {
+            return Err(GitError::CommandFailed {
+                args: vec![
+                    "diff-tree".to_owned(),
+                    "--name-status".to_owned(),
+                    diff_base,
+                    head_oid,
+                ],
+                stderr: String::from_utf8_lossy(&diff_out.stderr).into_owned(),
+            });
+        }
+
+        Ok(parse_name_status_z(&diff_out.stdout))
+    }
+
+    /// Fetch a single ref from `remote` into `local_ref` inside the bare
+    /// mirror without modifying the user's source checkout.
+    ///
+    /// This is the only operation that permits Git credentials via
+    /// `safe_git_command`.
+    pub fn fetch_ref(
+        &self,
+        remote: &str,
+        remote_ref: &str,
+        local_ref: &str,
+    ) -> Result<String, GitError> {
+        validate_safe_remote("remote", remote)?;
+        validate_safe_ref("remote_ref", remote_ref)?;
+        validate_safe_ref("local_ref", local_ref)?;
+
+        let refspec = format!("+{remote_ref}:{local_ref}");
+        let out = run_git(
+            Some(&self.mirror_dir),
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-auto-maintenance",
+                "--",
+                remote,
+                &refspec,
+            ],
+            None,
+            true,
+        )?;
+        if !out.status.success() {
+            return Err(GitError::CommandFailed {
+                args: vec!["fetch".to_owned(), remote.to_owned(), refspec],
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+
+        self.rev_parse(local_ref)
+    }
+
+    /// Fetch a pull request head ref (`refs/pull/<pr_number>/head`) from
+    /// `remote` into the managed bare mirror.
+    pub fn fetch_pull_request_head(
+        &self,
+        remote: &str,
+        pr_number: u64,
+    ) -> Result<String, GitError> {
+        if pr_number == 0 {
+            return Err(GitError::InvalidArg(
+                "pr_number must be greater than zero".to_owned(),
+            ));
+        }
+        let ref_name = format!("refs/pull/{pr_number}/head");
+        self.fetch_ref(remote, &ref_name, &ref_name)
+    }
+
+    /// Ensure a pull request head commit is present in the bare mirror.
+    ///
+    /// If `expected_oid` is provided and already exists locally, returns its
+    /// resolved OID without invoking `git fetch` (works offline). Otherwise
+    /// fetches `refs/pull/<pr_number>/head` from `remote`.
+    pub fn ensure_pull_request_head(
+        &self,
+        remote: &str,
+        pr_number: u64,
+        expected_oid: Option<&str>,
+    ) -> Result<String, GitError> {
+        if let Some(oid) = expected_oid {
+            validate_safe_rev("expected_oid", oid)?;
+            if self.has_commit(oid)? {
+                return self.rev_parse(oid);
+            }
+        }
+
+        let fetched_oid = self.fetch_pull_request_head(remote, pr_number)?;
+        if let Some(oid) = expected_oid {
+            if self.has_commit(oid)? {
+                return self.rev_parse(oid);
+            }
+            return Err(GitError::CommandFailed {
+                args: vec![
+                    "fetch".to_owned(),
+                    remote.to_owned(),
+                    format!("refs/pull/{pr_number}/head"),
+                ],
+                stderr: format!(
+                    "fetched refs/pull/{pr_number}/head ({fetched_oid}), but expected commit {oid} is not present"
+                ),
+            });
+        }
+
+        Ok(fetched_oid)
+    }
 }
 
 /// RAII guard for a detached, disposable Git worktree.
@@ -510,6 +690,84 @@ pub(crate) fn validate_safe_rev(field: &str, value: &str) -> Result<(), GitError
     Ok(())
 }
 
+fn validate_safe_remote(field: &str, value: &str) -> Result<(), GitError> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.contains('\0')
+        || value.contains('\n')
+        || value.contains('\r')
+    {
+        return Err(GitError::InvalidArg(format!(
+            "{field} must not be empty, start with '-', or contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_safe_ref(field: &str, value: &str) -> Result<(), GitError> {
+    if !value.starts_with("refs/")
+        || value.ends_with('/')
+        || value.ends_with(".lock")
+        || value.contains('\0')
+        || value.contains("..")
+        || value.contains("//")
+        || value.contains(':')
+        || value.contains("@{")
+        || value.contains('\\')
+        || value.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '~' | '^' | '?' | '*' | '[')
+        })
+    {
+        return Err(GitError::InvalidArg(format!(
+            "{field} must be a safe qualified refs/* name"
+        )));
+    }
+    Ok(())
+}
+
+/// Parse NUL-delimited output from `git diff-tree -r -M -z --name-status` into
+/// a sorted, deduplicated list of normalized repository-relative paths.
+///
+/// For renames (`R*`) and copies (`C*`), both the old path and the new path are
+/// included so callers matching failing files catch moves and replacements.
+pub(crate) fn parse_name_status_z(bytes: &[u8]) -> Vec<String> {
+    let mut parts = bytes.split(|&b| b == 0);
+    let mut paths = Vec::new();
+
+    while let Some(status_bytes) = parts.next() {
+        if status_bytes.is_empty() {
+            continue;
+        }
+        let status = String::from_utf8_lossy(status_bytes);
+        if status.starts_with('R') || status.starts_with('C') {
+            if let Some(old_bytes) = parts.next() {
+                let old_path =
+                    forge_core::culprit::normalize_repo_path(&String::from_utf8_lossy(old_bytes));
+                if !old_path.is_empty() {
+                    paths.push(old_path);
+                }
+            }
+            if let Some(new_bytes) = parts.next() {
+                let new_path =
+                    forge_core::culprit::normalize_repo_path(&String::from_utf8_lossy(new_bytes));
+                if !new_path.is_empty() {
+                    paths.push(new_path);
+                }
+            }
+        } else if let Some(path_bytes) = parts.next() {
+            let path =
+                forge_core::culprit::normalize_repo_path(&String::from_utf8_lossy(path_bytes));
+            if !path.is_empty() {
+                paths.push(path);
+            }
+        }
+    }
+
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 fn remove_children(dir: &Path) -> Result<(), GitError> {
     if !dir.exists() {
         return Ok(());
@@ -532,4 +790,37 @@ pub(crate) fn remove_dir_force(path: &Path) -> Result<(), GitError> {
     }
     fs::remove_dir_all(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_name_status_z_handles_renames_copies_spaces_and_dedups() {
+        let raw = b"A\0added file.txt\0M\0src/lib.rs\0D\0old/deleted.rs\0R100\0docs/old name.md\0docs/new name.md\0C095\0src/lib.rs\0src/lib copy.rs\0";
+        let paths = parse_name_status_z(raw);
+        assert_eq!(
+            paths,
+            vec![
+                "added file.txt",
+                "docs/new name.md",
+                "docs/old name.md",
+                "old/deleted.rs",
+                "src/lib copy.rs",
+                "src/lib.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_safe_ref_rejects_injection_and_malformed_refs() {
+        assert!(validate_safe_ref("ref", "refs/pull/42/head").is_ok());
+        assert!(validate_safe_ref("ref", "HEAD").is_err());
+        assert!(validate_safe_ref("ref", "--upload-pack=evil").is_err());
+        assert!(validate_safe_ref("ref", "refs/pull/42/head:refs/heads/main").is_err());
+        assert!(validate_safe_ref("ref", "refs/pull/../heads/main").is_err());
+        assert!(validate_safe_ref("ref", "refs/pull/42/head.lock").is_err());
+        assert!(validate_safe_ref("ref", "refs/pull/42/head ").is_err());
+    }
 }

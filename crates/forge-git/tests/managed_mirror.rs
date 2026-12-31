@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use forge_git::{GitError, ManagedMirror};
+use forge_core::culprit::{MAX_REPAIR_CANDIDATES, RepairOutcome};
+use forge_core::trunk::CheckVerdict;
+use forge_git::{GitError, ManagedMirror, OpenPrHead};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -327,6 +329,347 @@ fn rejects_option_injection_arguments() {
         mirror.trial_merge("--help", "HEAD"),
         Err(GitError::InvalidArg(_))
     ));
+    assert!(matches!(
+        mirror.changed_files("--help", "HEAD"),
+        Err(GitError::InvalidArg(_))
+    ));
+    assert!(matches!(
+        mirror.fetch_pull_request_head("--upload-pack=evil", 1),
+        Err(GitError::InvalidArg(_))
+    ));
+    assert!(matches!(
+        mirror.fetch_pull_request_head("origin", 0),
+        Err(GitError::InvalidArg(_))
+    ));
+    assert!(matches!(
+        mirror.fetch_ref(
+            "origin",
+            "refs/pull/1/head:refs/heads/main",
+            "refs/pull/1/head"
+        ),
+        Err(GitError::InvalidArg(_))
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn changed_files_reports_added_modified_deleted_renamed_and_space_paths_from_merge_base() {
+    let root = temp_dir("changed-files");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    // Base commit with files to modify, delete, rename, and keep.
+    git_ok(&source, &["init", "-b", "main"]);
+    git_ok(&source, &["config", "user.name", "Test"]);
+    git_ok(&source, &["config", "user.email", "test@example.invalid"]);
+    fs::create_dir_all(source.join("dir with spaces")).unwrap();
+    fs::write(source.join("modify.txt"), "v1\n").unwrap();
+    fs::write(source.join("delete.txt"), "gone\n").unwrap();
+    fs::write(
+        source.join("old_name.txt"),
+        "stable content for rename detection across lines\nline 2\nline 3\n",
+    )
+    .unwrap();
+    fs::write(source.join("dir with spaces/space file.txt"), "before\n").unwrap();
+    fs::write(source.join("trunk_only.txt"), "base\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "base"]);
+    let base = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // PR branch from base: add, modify, delete, rename, and edit path with spaces.
+    git_ok(&source, &["checkout", "-b", "pr-branch", &base]);
+    fs::write(source.join("added.txt"), "new\n").unwrap();
+    fs::write(source.join("modify.txt"), "v2\n").unwrap();
+    fs::remove_file(source.join("delete.txt")).unwrap();
+    fs::rename(
+        source.join("old_name.txt"),
+        source.join("dir with spaces/renamed file.txt"),
+    )
+    .unwrap();
+    fs::write(source.join("dir with spaces/space file.txt"), "after\n").unwrap();
+    git_ok(&source, &["add", "-A"]);
+    git_ok(&source, &["commit", "-m", "pr changes"]);
+    let pr_head = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Advance trunk AFTER pr-branch forked with an unrelated commit.
+    git_ok(&source, &["checkout", "main"]);
+    fs::write(source.join("trunk_only.txt"), "advanced on trunk\n").unwrap();
+    fs::write(source.join("unrelated_trunk_file.txt"), "trunk\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "advance trunk"]);
+    let trunk_tip = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    let before = snapshot_repo(&source);
+    let mirror = ManagedMirror::ensure_from_local(&data, "diff-repo", &source).unwrap();
+    let changed = mirror.changed_files(&trunk_tip, &pr_head).unwrap();
+
+    // Must include added, modified, deleted, BOTH old and new rename paths,
+    // and space-containing paths — and must NOT include unrelated trunk commits.
+    assert_eq!(
+        changed,
+        vec![
+            "added.txt",
+            "delete.txt",
+            "dir with spaces/renamed file.txt",
+            "dir with spaces/space file.txt",
+            "modify.txt",
+            "old_name.txt",
+        ]
+    );
+    assert!(!changed.iter().any(|p| p == "trunk_only.txt"));
+    assert!(!changed.iter().any(|p| p == "unrelated_trunk_file.txt"));
+    assert_eq!(before, snapshot_repo(&source), "source repo was modified");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn changed_files_handles_over_100_files_without_pagination_truncation() {
+    let root = temp_dir("large-pr");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    let trunk = init_repo(&source);
+
+    git_ok(&source, &["checkout", "-b", "large-pr", &trunk]);
+    fs::create_dir_all(source.join("many")).unwrap();
+    for i in 0..120 {
+        fs::write(
+            source.join(format!("many/file_{i:03}.txt")),
+            format!("{i}\n"),
+        )
+        .unwrap();
+    }
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "add 120 files"]);
+    let pr_head = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "large", &source).unwrap();
+    let changed = mirror.changed_files(&trunk, &pr_head).unwrap();
+    assert_eq!(changed.len(), 120);
+    assert!(changed.contains(&"many/file_000.txt".to_owned()));
+    assert!(changed.contains(&"many/file_119.txt".to_owned()));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fetch_pull_request_head_fetches_into_bare_mirror_without_modifying_source() {
+    let root = temp_dir("pr-fetch");
+    let remote_work = root.join("remote-work");
+    let remote_bare = root.join("remote.git");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&remote_work).unwrap();
+
+    let trunk = init_repo(&remote_work);
+    git_ok(
+        &root,
+        &[
+            "clone",
+            "--bare",
+            &remote_work.to_string_lossy(),
+            &remote_bare.to_string_lossy(),
+        ],
+    );
+    git_ok(
+        &root,
+        &[
+            "clone",
+            &remote_bare.to_string_lossy(),
+            &source.to_string_lossy(),
+        ],
+    );
+
+    // Create a PR commit on remote_work and push it ONLY to refs/pull/42/head on remote_bare.
+    git_ok(&remote_work, &["checkout", "-b", "pr-42", &trunk]);
+    fs::write(remote_work.join("fix.txt"), "repaired\n").unwrap();
+    git_ok(&remote_work, &["add", "fix.txt"]);
+    git_ok(&remote_work, &["commit", "-m", "fix failing file"]);
+    let pr_oid = git_ok(&remote_work, &["rev-parse", "HEAD"]);
+    git_ok(
+        &remote_work,
+        &[
+            "push",
+            &remote_bare.to_string_lossy(),
+            "HEAD:refs/pull/42/head",
+        ],
+    );
+
+    let before_source = snapshot_repo(&source);
+    let mirror = ManagedMirror::ensure_from_local(&data, "fetch-repo", &source).unwrap();
+
+    // Commit is not in the local mirror yet.
+    assert!(!mirror.has_commit(&pr_oid).unwrap());
+    assert!(mirror.changed_files(&trunk, &pr_oid).is_err());
+
+    // Targeted fetch pulls refs/pull/42/head into the bare mirror only.
+    let fetched = mirror
+        .ensure_pull_request_head(&remote_bare.to_string_lossy(), 42, Some(&pr_oid))
+        .unwrap();
+    assert_eq!(fetched, pr_oid);
+    assert!(mirror.has_commit(&pr_oid).unwrap());
+    assert_eq!(
+        mirror.changed_files(&trunk, &pr_oid).unwrap(),
+        vec!["fix.txt"]
+    );
+
+    // Subsequent ensure_pull_request_head succeeds offline even with an unreachable remote.
+    let offline = mirror
+        .ensure_pull_request_head("/nonexistent/offline-remote.git", 42, Some(&pr_oid))
+        .unwrap();
+    assert_eq!(offline, pr_oid);
+
+    // User's source checkout stayed byte-identical.
+    assert_eq!(before_source, snapshot_repo(&source));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn integrated_repair_discovery_orders_by_commit_time_fetches_missing_caps_at_20_and_reports_incomplete()
+ {
+    let root = temp_dir("repair-flow");
+    let remote_work = root.join("remote-work");
+    let remote_bare = root.join("remote.git");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&remote_work).unwrap();
+
+    init_repo(&remote_work);
+    git_ok(&remote_work, &["checkout", "main"]);
+    fs::write(remote_work.join("broken.rs"), "fn broken() {}\n").unwrap();
+    git_ok(&remote_work, &["add", "broken.rs"]);
+    git_ok(&remote_work, &["commit", "-m", "break trunk"]);
+    let broken_trunk = git_ok(&remote_work, &["rev-parse", "HEAD"]);
+
+    git_ok(
+        &root,
+        &[
+            "clone",
+            "--bare",
+            &remote_work.to_string_lossy(),
+            &remote_bare.to_string_lossy(),
+        ],
+    );
+    git_ok(
+        &root,
+        &[
+            "clone",
+            &remote_bare.to_string_lossy(),
+            &source.to_string_lossy(),
+        ],
+    );
+
+    // PR 5091: older commit touching broken.rs, but has a newer updated_at (e.g. comment).
+    git_ok(&source, &["checkout", "-b", "pr-5091", &broken_trunk]);
+    fs::write(source.join("broken.rs"), "fn still_broken() {}\n").unwrap();
+    git_ok(&source, &["add", "broken.rs"]);
+    git_ok(&source, &["commit", "-m", "old attempt"]);
+    let oid_5091 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // PR 5092: newer commit ONLY on remote refs/pull/5092/head, renames broken.rs -> fixed.rs.
+    git_ok(&remote_work, &["checkout", "-b", "pr-5092", &broken_trunk]);
+    fs::rename(remote_work.join("broken.rs"), remote_work.join("fixed.rs")).unwrap();
+    git_ok(&remote_work, &["add", "-A"]);
+    git_ok(&remote_work, &["commit", "-m", "rename broken file to fix"]);
+    let oid_5092 = git_ok(&remote_work, &["rev-parse", "HEAD"]);
+    git_ok(
+        &remote_work,
+        &[
+            "push",
+            &remote_bare.to_string_lossy(),
+            "HEAD:refs/pull/5092/head",
+        ],
+    );
+
+    // PR 9999: newest commit, touches unrelated file only.
+    git_ok(&source, &["checkout", "-b", "pr-9999", &broken_trunk]);
+    fs::write(source.join("hello.txt"), "unrelated\n").unwrap();
+    git_ok(&source, &["add", "hello.txt"]);
+    git_ok(&source, &["commit", "-m", "unrelated"]);
+    let oid_9999 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Create 22 older matching PRs to verify the 20-candidate cap.
+    let mut open_prs = vec![
+        OpenPrHead {
+            pr_number: 5091,
+            head_oid: oid_5091.clone(),
+            committed_at: Some("2025-12-30T17:38:00Z".to_owned()),
+            updated_at: Some("2025-12-30T19:00:00Z".to_owned()),
+        },
+        OpenPrHead {
+            pr_number: 5092,
+            head_oid: oid_5092.clone(),
+            committed_at: Some("2025-12-30T17:41:00Z".to_owned()),
+            updated_at: Some("2025-12-30T17:41:00Z".to_owned()),
+        },
+        OpenPrHead {
+            pr_number: 9999,
+            head_oid: oid_9999.clone(),
+            committed_at: Some("2025-12-30T18:00:00Z".to_owned()),
+            updated_at: Some("2025-12-30T18:00:00Z".to_owned()),
+        },
+    ];
+    for i in 0..22_u64 {
+        open_prs.push(OpenPrHead {
+            pr_number: 1000 + i,
+            head_oid: oid_5091.clone(),
+            committed_at: Some(format!("2025-12-30T16:{i:02}:00Z")),
+            updated_at: None,
+        });
+    }
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "repair-repo", &source).unwrap();
+    let remote_str = remote_bare.to_string_lossy().into_owned();
+
+    // Verify order, remote fetch of 5092, rename matching, 20-candidate cap, and find_repair selection.
+    let mut tested_order = Vec::new();
+    let result = mirror
+        .find_repair_candidate(
+            &broken_trunk,
+            &open_prs,
+            &["./broken.rs"],
+            Some(&remote_str),
+            |candidate| {
+                tested_order.push(candidate.pr_number);
+                if candidate.pr_number == 5092 {
+                    CheckVerdict::Pass
+                } else {
+                    CheckVerdict::Fail
+                }
+            },
+        )
+        .unwrap();
+
+    assert!(result.prepared.complete);
+    assert_eq!(result.prepared.matching_count, MAX_REPAIR_CANDIDATES);
+    assert_eq!(
+        result.outcome,
+        RepairOutcome::Found {
+            pr_number: 5092,
+            revision: oid_5092.as_str(),
+        }
+    );
+    // 9999 was skipped (didn't touch broken.rs), 5092 was tested first (before 5091 despite 5091's newer updated_at).
+    assert_eq!(tested_order, vec![5092]);
+
+    // Missing commit with no remote (offline) must report incomplete coverage, never touches_failing_file: false.
+    let missing_prs = vec![OpenPrHead {
+        pr_number: 7777,
+        head_oid: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        committed_at: Some("2025-12-30T18:05:00Z".to_owned()),
+        updated_at: None,
+    }];
+    let incomplete = mirror
+        .prepare_repair_candidates(&broken_trunk, &missing_prs, &["broken.rs"], None)
+        .unwrap();
+    assert!(!incomplete.complete);
+    assert_eq!(incomplete.unevaluated.len(), 1);
+    assert_eq!(incomplete.unevaluated[0].pr_number, 7777);
+    assert!(incomplete.candidates.is_empty());
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -1,5 +1,11 @@
 //! Pure, `#![no_std]` culprit search, repair selection, and exposure rules (Design §4).
 
+extern crate alloc;
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+
 use crate::trunk::CheckVerdict;
 
 /// Past this many commits between the last pass and current tip, switch from
@@ -151,6 +157,344 @@ where
         }
     }
     RepairOutcome::NoneFound { tested }
+}
+
+/// Normalize a repository-relative path so path comparisons are consistent
+/// across Git output, Windows separators, and `./` prefixes while preserving
+/// spaces and special characters inside path segments.
+pub fn normalize_repo_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|p| *p != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// Returns true if any normalized path in `changed_paths` matches any
+/// non-empty normalized path in `failing_files`.
+pub fn touches_failing_file<S1, S2>(changed_paths: &[S1], failing_files: &[S2]) -> bool
+where
+    S1: AsRef<str>,
+    S2: AsRef<str>,
+{
+    let normalized_failing: Vec<String> = failing_files
+        .iter()
+        .map(|p| normalize_repo_path(p.as_ref()))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if normalized_failing.is_empty() {
+        return false;
+    }
+
+    changed_paths.iter().any(|changed| {
+        let norm = normalize_repo_path(changed.as_ref());
+        !norm.is_empty() && normalized_failing.iter().any(|f| f == &norm)
+    })
+}
+
+/// Sort key for ordering open change revisions newest-first by revision commit
+/// timestamp, falling back to proposal update timestamp only when commit
+/// timestamp is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevisionTimeKey<'a> {
+    pub committed_at: Option<&'a str>,
+    pub updated_at: Option<&'a str>,
+    pub pr_number: u64,
+}
+
+impl<'a> RevisionTimeKey<'a> {
+    fn effective_timestamp(&self) -> Option<&'a str> {
+        self.committed_at
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.updated_at.map(str::trim).filter(|s| !s.is_empty()))
+    }
+}
+
+/// Compare two open change revisions for newest-first ordering.
+///
+/// Uses `committed_at` whenever present (ignoring newer `updated_at` values
+/// caused by comments or label edits), falls back to `updated_at` only when
+/// `committed_at` is absent, and breaks ties by higher `pr_number` first.
+pub fn compare_revision_newest_first(a: &RevisionTimeKey<'_>, b: &RevisionTimeKey<'_>) -> Ordering {
+    let ts_ord = match (a.effective_timestamp(), b.effective_timestamp()) {
+        (Some(ta), Some(tb)) => compare_timestamps_desc(ta, tb),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    };
+    ts_ord.then_with(|| b.pr_number.cmp(&a.pr_number))
+}
+
+fn compare_timestamps_desc(a: &str, b: &str) -> Ordering {
+    match (parse_rfc3339_utc(a), parse_rfc3339_utc(b)) {
+        (Some(pa), Some(pb)) => pb.cmp(&pa),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => b.cmp(a),
+    }
+}
+
+/// Parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)`)
+/// into `(unix_seconds_utc, nanoseconds)`.
+fn parse_rfc3339_utc(input: &str) -> Option<(i64, u32)> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    let year = i64::from(parse_digits(bytes.get(0..4)?)?);
+    if *bytes.get(4)? != b'-' {
+        return None;
+    }
+    let month = parse_digits(bytes.get(5..7)?)?;
+    if *bytes.get(7)? != b'-' {
+        return None;
+    }
+    let day = parse_digits(bytes.get(8..10)?)?;
+    let sep = *bytes.get(10)?;
+    if sep != b'T' && sep != b't' && sep != b' ' {
+        return None;
+    }
+    let hour = parse_digits(bytes.get(11..13)?)?;
+    if *bytes.get(13)? != b':' {
+        return None;
+    }
+    let minute = parse_digits(bytes.get(14..16)?)?;
+    if *bytes.get(16)? != b':' {
+        return None;
+    }
+    let second = parse_digits(bytes.get(17..19)?)?;
+
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+
+    let mut pos = 19;
+    let mut nanos = 0_u32;
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        let mut scale = 100_000_000_u32;
+        while let Some(&b) = bytes.get(pos) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            if scale > 0 {
+                nanos += u32::from(b - b'0') * scale;
+                scale /= 10;
+            }
+            pos += 1;
+        }
+        if pos == frac_start {
+            return None;
+        }
+    }
+
+    let tz_offset_secs: i64 = match *bytes.get(pos)? {
+        b'Z' | b'z' => {
+            if pos + 1 != bytes.len() {
+                return None;
+            }
+            0
+        }
+        sign @ (b'+' | b'-') => {
+            if pos + 6 != bytes.len() || *bytes.get(pos + 3)? != b':' {
+                return None;
+            }
+            let off_h = parse_digits(bytes.get(pos + 1..pos + 3)?)? as i64;
+            let off_m = parse_digits(bytes.get(pos + 4..pos + 6)?)? as i64;
+            if off_h > 23 || off_m > 59 {
+                return None;
+            }
+            let total = off_h * 3600 + off_m * 60;
+            if sign == b'+' { total } else { -total }
+        }
+        _ => return None,
+    };
+
+    let days = days_from_civil(year, month, day);
+    let local_secs =
+        days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
+    Some((local_secs - tz_offset_secs, nanos))
+}
+
+fn parse_digits(slice: &[u8]) -> Option<u32> {
+    if slice.is_empty() {
+        return None;
+    }
+    let mut value = 0_u32;
+    for &b in slice {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(value)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's civil-to-days algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Result of local changed-file discovery for an open change revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangedFilesStatus {
+    /// Changed repository-relative paths were computed from the merge base
+    /// against trunk.
+    Known(Vec<String>),
+    /// Changed paths could not be computed (for example, the commit is missing
+    /// from the mirror or fetching the PR ref failed). Never treated as
+    /// "touches no files".
+    Unavailable { reason: String },
+}
+
+/// Unsorted open change revision input to [`prepare_repair_candidates`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenChangeRevision<R: Copy> {
+    pub pr_number: u64,
+    pub revision: R,
+    /// Revision commit timestamp (preferred for newest-first ordering).
+    pub committed_at: Option<String>,
+    /// Proposal update timestamp (fallback only when `committed_at` is absent).
+    pub updated_at: Option<String>,
+    pub changed_files: ChangedFilesStatus,
+}
+
+/// A candidate whose changed files could not be computed, recorded explicitly
+/// so callers know coverage is incomplete and never emit a false negative.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnevaluatedCandidate<R: Copy> {
+    pub pr_number: u64,
+    pub revision: R,
+    pub reason: String,
+}
+
+/// Prepared repair candidates ready for [`find_repair`], along with explicit
+/// incomplete-coverage tracking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedRepairCandidates<R: Copy> {
+    /// Evaluated candidates ordered newest-first by revision commit timestamp,
+    /// stopping once [`MAX_REPAIR_CANDIDATES`] matching candidates have been
+    /// collected.
+    pub candidates: Vec<RepairCandidate<R>>,
+    /// Candidates whose changed files were unavailable before the 20-match cap
+    /// was reached. Non-empty means coverage is incomplete.
+    pub unevaluated: Vec<UnevaluatedCandidate<R>>,
+    /// Number of matching (`touches_failing_file == true`) candidates included
+    /// in `candidates` (at most [`MAX_REPAIR_CANDIDATES`]).
+    pub matching_count: usize,
+    /// True only when no candidate encountered before the cap had unavailable
+    /// changed files.
+    pub complete: bool,
+}
+
+/// Order open change revisions newest-first by revision commit timestamp
+/// (falling back to proposal update time only when commit time is absent),
+/// evaluate `touches_failing_file` against normalized repository-relative
+/// paths, and stop after [`MAX_REPAIR_CANDIDATES`] (20) matching candidates.
+///
+/// Revisions with [`ChangedFilesStatus::Unavailable`] are recorded in
+/// [`PreparedRepairCandidates::unevaluated`] and mark `complete = false`; they
+/// are never treated as `touches_failing_file: false`.
+pub fn prepare_repair_candidates<R: Copy, S: AsRef<str>>(
+    revisions: &[OpenChangeRevision<R>],
+    failing_files: &[S],
+) -> PreparedRepairCandidates<R> {
+    let mut ordered: Vec<&OpenChangeRevision<R>> = revisions.iter().collect();
+    ordered.sort_by(|a, b| {
+        let ka = RevisionTimeKey {
+            committed_at: a.committed_at.as_deref(),
+            updated_at: a.updated_at.as_deref(),
+            pr_number: a.pr_number,
+        };
+        let kb = RevisionTimeKey {
+            committed_at: b.committed_at.as_deref(),
+            updated_at: b.updated_at.as_deref(),
+            pr_number: b.pr_number,
+        };
+        compare_revision_newest_first(&ka, &kb)
+    });
+
+    let mut candidates = Vec::new();
+    let mut unevaluated = Vec::new();
+    let mut matching_count = 0_usize;
+
+    for rev in ordered {
+        if matching_count >= MAX_REPAIR_CANDIDATES {
+            break;
+        }
+        match &rev.changed_files {
+            ChangedFilesStatus::Known(paths) => {
+                let touches = touches_failing_file(paths, failing_files);
+                if touches {
+                    matching_count += 1;
+                }
+                candidates.push(RepairCandidate {
+                    pr_number: rev.pr_number,
+                    revision: rev.revision,
+                    touches_failing_file: touches,
+                });
+            }
+            ChangedFilesStatus::Unavailable { reason } => {
+                unevaluated.push(UnevaluatedCandidate {
+                    pr_number: rev.pr_number,
+                    revision: rev.revision,
+                    reason: reason.to_string(),
+                });
+            }
+        }
+    }
+
+    let complete = unevaluated.is_empty();
+    PreparedRepairCandidates {
+        candidates,
+        unevaluated,
+        matching_count,
+        complete,
+    }
 }
 
 /// Declares whether a landing batch can skip a check that can still fail on trunk.
@@ -306,5 +650,135 @@ mod tests {
                 .iter()
                 .all(|r| !r.check_ran_in_batch && r.skipped_check_jobs == 2)
         );
+    }
+
+    #[test]
+    fn orders_by_revision_commit_time_even_when_older_pr_has_newer_updated_at() {
+        let revisions = [
+            OpenChangeRevision {
+                pr_number: 101,
+                revision: "old-commit-new-comment",
+                committed_at: Some(String::from("2025-12-30T17:38:00Z")),
+                updated_at: Some(String::from("2025-12-30T19:00:00Z")),
+                changed_files: ChangedFilesStatus::Known(alloc::vec![String::from(
+                    "docs/prototypes/app.js"
+                )]),
+            },
+            OpenChangeRevision {
+                pr_number: 5092,
+                revision: "newer-commit",
+                committed_at: Some(String::from("2025-12-30T17:41:00Z")),
+                updated_at: Some(String::from("2025-12-30T17:41:00Z")),
+                changed_files: ChangedFilesStatus::Known(alloc::vec![String::from(
+                    "./docs\\prototypes\\app.js"
+                )]),
+            },
+            OpenChangeRevision {
+                pr_number: 200,
+                revision: "tz-offset-older",
+                // 18:30+02:00 == 16:30Z, which is older than 17:38Z.
+                committed_at: Some(String::from("2025-12-30T18:30:00+02:00")),
+                updated_at: Some(String::from("2025-12-30T20:00:00Z")),
+                changed_files: ChangedFilesStatus::Known(alloc::vec![String::from("README.md")]),
+            },
+            OpenChangeRevision {
+                pr_number: 300,
+                revision: "fallback-updated-at",
+                committed_at: None,
+                updated_at: Some(String::from("2025-12-30T17:39:00Z")),
+                changed_files: ChangedFilesStatus::Known(alloc::vec![String::from(
+                    "docs/prototypes/app.js"
+                )]),
+            },
+        ];
+
+        let prepared = prepare_repair_candidates(&revisions, &["docs/prototypes/app.js"]);
+        assert!(prepared.complete);
+        assert!(prepared.unevaluated.is_empty());
+        assert_eq!(prepared.matching_count, 3);
+
+        let order: Vec<(u64, &str, bool)> = prepared
+            .candidates
+            .iter()
+            .map(|c| (c.pr_number, c.revision, c.touches_failing_file))
+            .collect();
+        assert_eq!(
+            order,
+            alloc::vec![
+                (5092, "newer-commit", true),
+                (300, "fallback-updated-at", true),
+                (101, "old-commit-new-comment", true),
+                (200, "tz-offset-older", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalizes_paths_and_preserves_spaces() {
+        assert_eq!(
+            normalize_repo_path("./docs\\my folder//sub/./file name.txt"),
+            "docs/my folder/sub/file name.txt"
+        );
+        assert_eq!(normalize_repo_path("a/b/../c.rs"), "a/c.rs");
+        assert!(touches_failing_file(
+            &["./docs/my folder/file name.txt"],
+            &["docs\\my folder\\file name.txt"]
+        ));
+        assert!(!touches_failing_file(
+            &["docs/other.txt"],
+            &["docs/my folder/file name.txt"]
+        ));
+    }
+
+    #[test]
+    fn reports_unavailable_changed_files_as_incomplete_never_false_negative() {
+        let revisions = [
+            OpenChangeRevision {
+                pr_number: 10,
+                revision: "missing-oid",
+                committed_at: Some(String::from("2025-12-30T18:00:00Z")),
+                updated_at: None,
+                changed_files: ChangedFilesStatus::Unavailable {
+                    reason: String::from("commit not in mirror"),
+                },
+            },
+            OpenChangeRevision {
+                pr_number: 11,
+                revision: "known-oid",
+                committed_at: Some(String::from("2025-12-30T17:00:00Z")),
+                updated_at: None,
+                changed_files: ChangedFilesStatus::Known(alloc::vec![String::from("src/lib.rs")]),
+            },
+        ];
+
+        let prepared = prepare_repair_candidates(&revisions, &["src/lib.rs"]);
+        assert!(!prepared.complete);
+        assert_eq!(prepared.unevaluated.len(), 1);
+        assert_eq!(prepared.unevaluated[0].pr_number, 10);
+        assert_eq!(prepared.candidates.len(), 1);
+        assert_eq!(prepared.candidates[0].pr_number, 11);
+        assert!(prepared.candidates[0].touches_failing_file);
+    }
+
+    #[test]
+    fn prepare_caps_matching_candidates_at_20() {
+        let mut revisions = Vec::new();
+        for idx in 0..25_u64 {
+            revisions.push(OpenChangeRevision {
+                pr_number: 100 + idx,
+                revision: idx,
+                committed_at: Some(alloc::format!("2025-12-30T17:{:02}:00Z", idx)),
+                updated_at: None,
+                changed_files: ChangedFilesStatus::Known(alloc::vec![String::from("src/lib.rs")]),
+            });
+        }
+
+        let prepared = prepare_repair_candidates(&revisions, &["src/lib.rs"]);
+        assert!(prepared.complete);
+        assert_eq!(prepared.matching_count, MAX_REPAIR_CANDIDATES);
+        assert_eq!(prepared.candidates.len(), MAX_REPAIR_CANDIDATES);
+        // Newest (idx 24 -> pr 124) should be first.
+        assert_eq!(prepared.candidates[0].pr_number, 124);
+        assert_eq!(prepared.candidates[19].pr_number, 105);
     }
 }

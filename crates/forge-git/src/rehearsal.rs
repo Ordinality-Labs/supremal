@@ -81,7 +81,7 @@ impl ManagedMirror {
             let edits_checker = if fast_checker_paths.is_empty() {
                 false
             } else {
-                let changed = self.changed_paths_from_trunk(&trunk_oid, oid)?;
+                let changed = self.changed_files(&trunk_oid, oid)?;
                 changed
                     .iter()
                     .any(|p| matches_any_checker_path(p, &fast_checker_paths))
@@ -211,59 +211,6 @@ impl ManagedMirror {
         }
 
         Ok(report)
-    }
-
-    fn changed_paths_from_trunk(
-        &self,
-        trunk_oid: &str,
-        head_oid: &str,
-    ) -> Result<Vec<String>, GitError> {
-        // Use three-dot diff so paths changed on trunk after head branched are
-        // not falsely attributed to head. Fall back to two-dot diff if histories
-        // are unrelated.
-        let range = format!("{trunk_oid}...{head_oid}");
-        let out = run_git(
-            Some(&self.mirror_dir),
-            &["diff", "--name-only", &range, "--"],
-            None,
-            false,
-        )?;
-        let out = if out.status.success() {
-            out
-        } else {
-            let fallback = run_git(
-                Some(&self.mirror_dir),
-                &[
-                    "diff-tree",
-                    "--no-commit-id",
-                    "--name-only",
-                    "-r",
-                    trunk_oid,
-                    head_oid,
-                ],
-                None,
-                false,
-            )?;
-            if !fallback.status.success() {
-                return Err(GitError::CommandFailed {
-                    args: vec![
-                        "diff".to_owned(),
-                        "--name-only".to_owned(),
-                        trunk_oid.to_owned(),
-                        head_oid.to_owned(),
-                    ],
-                    stderr: String::from_utf8_lossy(&fallback.stderr).into_owned(),
-                });
-            }
-            fallback
-        };
-
-        Ok(String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(normalize_repo_path)
-            .collect())
     }
 }
 
