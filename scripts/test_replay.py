@@ -1,5 +1,7 @@
 import gzip
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from collections import Counter
@@ -8,6 +10,71 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.replay_check import BAD, FIXTURES, WINDOW, Replay, ReplayClock, read_events, replay, scan
+
+
+class LandingOrderReplayTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("SUP_REPLAY_BIN"), "set SUP_REPLAY_BIN to the built sup binary")
+    def test_suggestion_concentrates_repairs_in_the_recorded_landing_order(self):
+        events = list(ReplayClock(read_events(WINDOW)))
+        real_order = [str(row["number"]) for row in events if row["kind"] == "pr_landed"]
+        landed = set(real_order)
+        trunk_landings = {}
+        for row in events:
+            if row["kind"] == "main":
+                trunk_landings.setdefault(row["timestamp_ms"], []).append(row["landing_pr"])
+
+        # A predictable conflict was reproduced against the second parent of
+        # the breaking trunk merge. Only use an unambiguous merge with a known
+        # PR number and both endpoints in the recorded landing order.
+        conflicts = []
+        for row in events:
+            if row["kind"] != "conflict_replay" or not row["predictable"] or row["breaker_at"] is None:
+                continue
+            candidates = trunk_landings.get(row["breaker_at"] * 1000, [])
+            if len(candidates) != 1:
+                continue
+            a, b = str(row["number"]), str(candidates[0])
+            if a in landed and b in landed and a != b:
+                conflicts.append({
+                    "change_a": a, "change_b": b, "paths": row["paths"], "collision_count": 1,
+                })
+        participating = {row[key] for row in conflicts for key in ("change_a", "change_b")}
+        real_order = [change for change in real_order if change in participating]
+        snapshot = {
+            "changes": [
+                {"id": change, "queue_position": index, "changed_lines": 0,
+                 "rehearsal": {"state": "rehearsed"}}
+                for index, change in enumerate(real_order)
+            ],
+            "conflicts": conflicts,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rehearsal.json"
+            path.write_text(json.dumps(snapshot), encoding="utf-8")
+            result = subprocess.run(
+                [os.environ["SUP_REPLAY_BIN"], "suggest", "order", "--json", "--input", str(path)],
+                check=True, capture_output=True,
+            )
+        advice = json.loads(result.stdout)["data"]
+        self.assertTrue(advice["advisory"])
+        suggested = [row["id"] for row in advice["ordered"]]
+        self.assertCountEqual(suggested, real_order)
+
+        pairs = {tuple(sorted((row["change_a"], row["change_b"]))) for row in conflicts}
+
+        def repairs(order):
+            positions = {change: index for index, change in enumerate(order)}
+            repaired = {max(pair, key=positions.__getitem__) for pair in pairs}
+            return len(repaired), len(pairs)
+
+        actual, proposed = repairs(real_order), repairs(suggested)
+        print(
+            f"Ordinality replay ({len(real_order)} landings, {len(pairs)} distinct pairs): "
+            f"real order = {actual[0]} changes needing repair / {actual[1]} total repairs; "
+            f"suggested order = {proposed[0]} changes needing repair / {proposed[1]} total repairs.",
+            flush=True,
+        )
+        self.assertEqual((actual, proposed), ((36, 44), (33, 44)))
 
 
 class ReplayTests(unittest.TestCase):
