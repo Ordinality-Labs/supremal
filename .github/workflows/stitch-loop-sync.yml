@@ -98,7 +98,11 @@ jobs:
           SPANNER_DISABLE_BUILTIN_METRICS: 'true'
         run: |
           trap 'rm -f "${GOOGLE_GHA_CREDS_PATH:-}"' EXIT
-          spannercg status --json --repo "$SPANNERCG_REPO_ID" > "$RUNNER_TEMP/spannercg-status.json"
+          status_file="$RUNNER_TEMP/spannercg-status.json"
+          if ! spannercg status --json --repo "$SPANNERCG_REPO_ID" > "$status_file"; then
+            rm -f "$status_file"
+            echo "::warning::SpannerCG status is unavailable."
+          fi
       - name: Sync Stitch Loop context
         shell: bash
         env:
@@ -108,10 +112,14 @@ jobs:
           STITCH_CONTEXT_ID: ${{ vars.STITCH_CONTEXT_ID }}
         run: |
           args=("--$MODE" --commit-sha "$GITHUB_SHA" --skip-doc-drift-check)
-          if [[ "$HAS_GRAPH" == true ]]; then
-            args+=(--spannercg-json "$RUNNER_TEMP/spannercg-status.json")
-          else
+          status_file="$RUNNER_TEMP/spannercg-status.json"
+          if [[ "$HAS_GRAPH" == true && -f "$status_file" ]]; then
+            args+=(--spannercg-json "$status_file")
+          elif [[ "$MODE" == dry-run || "$HAS_GRAPH" != true ]]; then
             args+=(--allow-missing-spannercg)
+          else
+            echo "::error::Cannot publish with configured SpannerCG access but no status file."
+            exit 1
           fi
           if [[ -n "$STITCH_CONTEXT_ID" ]]; then
             args+=(--context-id "$STITCH_CONTEXT_ID")
