@@ -1,8 +1,10 @@
-//! Local loopback HTTP `/api/v1` service and in-process worker supervisor.
+//! Local loopback HTTP `/api/v1` service, in-process worker supervisor, and
+//! read-only stdio MCP server.
 
 pub mod discovery;
 pub mod events;
 pub mod http;
+pub mod mcp;
 pub mod supervisor;
 
 use std::fmt;
@@ -22,6 +24,10 @@ pub use discovery::{
 };
 pub use events::{EventStream, ServerEvent};
 pub use http::{ClientError, HttpStopRequest, HttpStopResponse, send_emergency_stop};
+pub use mcp::{
+    BoundedText, MAX_TEXT_BYTES, MCP_PROTOCOL_VERSION, READ_ONLY_TOOLS, SCHEMA, bound_text,
+    dispatch_tool, handle_jsonrpc_line, serve_stdio, untrusted_json,
+};
 pub use supervisor::{CancellationToken, SupervisorStopReport, WorkerGuard, WorkerSupervisor};
 
 /// Configuration for starting a local [`ForgeServer`].
