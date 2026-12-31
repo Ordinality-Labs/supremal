@@ -1,0 +1,55 @@
+use serde_json::Value;
+
+use super::http::{Fault, Result};
+
+const CONTRACT: &str = include_str!("../../../../docs/schemas/openapi.json");
+
+pub fn openapi_document() -> Value {
+    serde_json::from_str(CONTRACT).expect("valid embedded OpenAPI document")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Route {
+    Trunk,
+    Next,
+    Why,
+    Incidents,
+    Doctor,
+    Landing,
+    Claims,
+    Actions,
+    SubmitAction,
+    Events,
+    OpenApi,
+}
+
+pub(super) fn route(method: &str, path: &str) -> Result<Route> {
+    use Route::*;
+    let route = match path {
+        "/api/v1/trunk" => Trunk,
+        "/api/v1/next" => Next,
+        "/api/v1/incidents" => Incidents,
+        "/api/v1/doctor" => Doctor,
+        "/api/v1/report/landing" => Landing,
+        "/api/v1/claims" => Claims,
+        "/api/v1/actions" if method == "POST" => return Ok(SubmitAction),
+        "/api/v1/actions" => Actions,
+        "/api/v1/events" => Events,
+        "/api/v1/openapi.json" => OpenApi,
+        path if path
+            .strip_prefix("/api/v1/why/")
+            .is_some_and(|segment| !segment.is_empty() && !segment.contains('/')) =>
+        {
+            Why
+        }
+        _ => return Err(Fault::new(404, "not_found", "unknown API path")),
+    };
+    if method != "GET" {
+        return Err(Fault::new(
+            405,
+            "method_not_allowed",
+            "method not supported on this path",
+        ));
+    }
+    Ok(route)
+}
