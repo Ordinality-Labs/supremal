@@ -3,6 +3,7 @@
 pub mod action;
 pub mod auth;
 pub mod azure_devops;
+pub mod ci_evidence;
 pub mod contract;
 mod credentials;
 pub mod fixture;
