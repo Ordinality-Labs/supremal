@@ -35,6 +35,10 @@ pub struct Work {
 }
 
 impl Work {
+    pub fn normalized_repository(&self) -> String {
+        self.repository.trim().to_ascii_lowercase()
+    }
+
     pub fn valid(&self) -> bool {
         !self.repository.trim().is_empty() && !self.target.trim().is_empty()
     }
@@ -161,7 +165,11 @@ pub fn authorize_agent(
 ) -> Result<i64, Refusal> {
     actor.validate()?;
     let (delegation, used) = delegation.ok_or(Refusal::DelegationRequired)?;
-    if actor.role != ActorRole::Agent || actor.name != delegation.agent || work != &delegation.work
+    if actor.role != ActorRole::Agent
+        || actor.name != delegation.agent
+        || work.scope != delegation.work.scope
+        || work.target != delegation.work.target
+        || work.normalized_repository() != delegation.work.normalized_repository()
     {
         return Err(Refusal::DelegationMismatch);
     }

@@ -89,6 +89,8 @@ impl ClaimStore {
         let tx = self.write()?;
         let now_ms = clock();
         delegation.validate_issue(issuer, now_ms)?;
+        let mut delegation = delegation.clone();
+        delegation.work.repository = delegation.work.normalized_repository();
         if tx.execute(
             "INSERT INTO delegations
              (id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms, max_attempts)
@@ -101,7 +103,7 @@ impl ClaimStore {
         }
         tx.commit()?;
         Ok(DelegationRecord {
-            delegation: delegation.clone(),
+            delegation,
             issued_by: issuer.name.to_owned(),
             issued_at_ms: now_ms,
             attempts_used: 0,
@@ -127,6 +129,8 @@ impl ClaimStore {
         if !work.valid() {
             return Err(Refusal::InvalidInput.into());
         }
+        let mut work = work.clone();
+        work.repository = work.normalized_repository();
         let record = read_delegation(&tx, delegation_id)?;
         let record = record.as_ref().map(|r| (&r.delegation, r.attempts_used));
         let held = tx.query_row(
@@ -158,7 +162,7 @@ impl ClaimStore {
                 (0, 0)
             };
         check_claim_limits(work.scope, held, active_repairs, attempts)?;
-        let expires_at_ms = expiry.min(authorize_agent(actor, work, record, now)?);
+        let expires_at_ms = expiry.min(authorize_agent(actor, &work, record, now)?);
         tx.execute(
             "INSERT INTO claims (scope, repository, target, owner, owner_role, delegation_id,
              expires_at_ms, heartbeat_at_ms) VALUES (?1, ?2, ?3, ?4, 'agent', ?5, ?6, ?7)",
@@ -187,7 +191,7 @@ impl ClaimStore {
         tx.commit()?;
         Ok(Claim {
             id,
-            work: work.clone(),
+            work,
             owner: actor.name.to_owned(),
             owner_role: actor.role,
             delegation_id: Some(delegation_id.to_owned()),
@@ -468,6 +472,41 @@ mod tests {
             }
             result => panic!("unexpected result: {result:?}"),
         }
+    }
+
+    #[test]
+    fn repository_spellings_share_an_incident_lock_and_attempt_budget() {
+        let temp = TestDb::new("claim-repository-case");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let upper = Work {
+            repository: " Ordinality-Labs/supremal ".into(),
+            ..work(Scope::Incident, "1")
+        };
+        let lower = Work {
+            repository: "ordinality-labs/supremal".into(),
+            ..upper.clone()
+        };
+        let a = agent("a");
+        let b = agent("b");
+        let da = issue(&mut store, a, &upper, 3);
+        let db = issue(&mut store, b, &lower, 3);
+        assert_eq!(
+            store.delegation(&da).unwrap().unwrap().delegation.work,
+            lower
+        );
+        let first = store.claim(a, &lower, &da, 10, || 1).unwrap();
+        assert!(matches!(
+            store.claim(b, &upper, &db, 10, || 2),
+            Err(ClaimError::Refused(Refusal::Held))
+        ));
+        store.release(a, first.id, || 3).unwrap();
+        let second = store.claim(b, &upper, &db, 10, || 4).unwrap();
+        assert_eq!(second.work, lower);
+        store.release(b, second.id, || 5).unwrap();
+        assert!(matches!(
+            store.claim(a, &upper, &da, 10, || 6),
+            Err(ClaimError::Refused(Refusal::IncidentAttemptLimit))
+        ));
     }
 
     #[test]
