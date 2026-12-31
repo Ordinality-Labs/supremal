@@ -3,10 +3,15 @@ use std::process::ExitCode;
 
 use forge_server::views::{self, redact_secrets};
 
+mod auth;
 mod claim;
+mod diff;
+mod fixture;
 mod packet;
+mod profile;
 mod refresh;
 mod rehearsal;
+mod review;
 mod serve;
 mod stop;
 mod suggest;
@@ -39,8 +44,12 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        "auth" => return auth::run(&args[1..]),
+        "fixture" => return fixture::run(&args[1..]),
+        "profile" => return profile::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
+        "reviews" => return review::run(&args[1..]),
         _ => {}
     }
 
@@ -86,6 +95,9 @@ fn main() -> ExitCode {
     }
     if command == "packet" {
         return packet::run(rest);
+    }
+    if command == "diff" {
+        return diff::run(rest);
     }
     if command == "refresh" {
         return refresh::run(rest);

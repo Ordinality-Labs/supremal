@@ -44,6 +44,32 @@
         "responses": { "200": { "$ref": "#/components/responses/Page" }, "default": { "$ref": "#/components/responses/Error" } }
       }
     },
+    "/api/v1/reviews": {
+      "get": {
+        "operationId": "reviews",
+        "description": "One inbox across synced host accounts, grouped by next_action. Each item has separate host_says, supremal_saw, proof_verifies and allowed_now fields. Approvals from other hosts appear only in context_only.",
+        "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
+        "responses": { "200": { "$ref": "#/components/responses/Page" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/reviews/drafts": {
+      "get": {
+        "operationId": "reviewDrafts",
+        "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
+        "responses": { "200": { "$ref": "#/components/responses/Page" }, "default": { "$ref": "#/components/responses/Error" } }
+      },
+      "post": {
+        "operationId": "saveReviewDraft",
+        "description": "Create or replace a local draft by id. Does not contact the host.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReviewDraft" } } } },
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      },
+      "delete": {
+        "operationId": "deleteReviewDraft",
+        "parameters": [{ "in": "query", "name": "id", "required": true, "schema": { "type": "string", "minLength": 1 } }],
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "404": { "$ref": "#/components/responses/Error" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
     "/api/v1/actions": {
       "get": {
         "operationId": "actions",
@@ -106,6 +132,20 @@
       "Error": { "description": "Structured request or service error", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
     },
     "schemas": {
+      "ReviewDraft": {
+        "type": "object",
+        "required": ["id", "provider", "instance", "account", "repository", "change", "revision", "body"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "provider": { "type": "string", "minLength": 1 },
+          "instance": { "type": "string", "minLength": 1 },
+          "account": { "type": "string", "minLength": 1 },
+          "repository": { "type": "string", "minLength": 1 },
+          "change": { "type": "string", "minLength": 1 },
+          "revision": { "type": "string", "minLength": 1 },
+          "body": { "type": "string", "minLength": 1 }
+        }
+      },
       "Envelope": {
         "type": "object",
         "required": ["schema", "command", "ok", "data"],
