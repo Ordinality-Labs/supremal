@@ -7,7 +7,7 @@ use forge_server::api::{ActionIdentity, Server};
 use forge_store::SqliteStore;
 use serde_json::json;
 
-use crate::{EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 pub fn run(args: &[String]) -> ExitCode {
     let mut bind = None;
@@ -48,7 +48,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let db = db
         .map(PathBuf::from)
         .or_else(SqliteStore::configured_path)
-        .unwrap_or_else(|| PathBuf::from(".supremal/supremal.db"));
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
     let server = match (actor, account) {
         (None, None) => Server::bind(addr, db),
         (Some(actor), Some(account)) => Server::bind_with_actions(

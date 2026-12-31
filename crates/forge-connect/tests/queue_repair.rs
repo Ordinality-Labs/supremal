@@ -3,9 +3,11 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use forge_connect::TransportError;
+use forge_connect::action::Dispatch;
 use forge_connect::github::GitHubPrLabelTransport;
 use forge_connect::mergify::{MergifyHttpTransport, MergifyQueuePauseTransport};
 use forge_connect::queue_control::{QueueController, QueueObservation, QueueOutcome};
+use forge_connect::stop::{StopActionOutcome, stop_with_read_back};
 use forge_core::queue_control::{
     OperatorAttention, QueueAction, QueueActionGrant, QueueActionKind, QueuePolicy,
     QueueRepairStrategy, RecognizedRepair, TrunkIncident,
@@ -17,6 +19,7 @@ const REPO: &str = "example/test-repository";
 const URL: &str = "https://api.mergify.com/v1/repos/example/test-repository/merge-queue/pause";
 const VERSION: &str = "2026-11-20";
 const GRANT: QueueActionGrant<'static> = QueueActionGrant {
+    automation_generation: 0,
     repository: REPO,
     actor: "forge",
     kinds: &[
@@ -53,6 +56,7 @@ struct Host {
     writes: Vec<&'static str>,
     queue: Vec<u64>,
     fail_label: bool,
+    reject_pause: bool,
     lose_pause_reply: bool,
     lose_resume_reply: bool,
     replace_pause_after_label: bool,
@@ -88,29 +92,42 @@ impl MergifyQueuePauseTransport for Transport {
         url: &str,
         version: &str,
         body: &Value,
+        dispatch: Dispatch<'_>,
     ) -> Result<String, TransportError> {
-        assert_eq!((url, version), (URL, VERSION));
-        let reason = body["reason"].as_str().unwrap();
-        assert!(reason.ends_with("trunk-check incident 321"));
-        let mut host = self.0.borrow_mut();
-        assert!(host.pause.is_none());
-        host.writes.push("PUT");
-        host.pause = Some((reason.to_owned(), "2026-12-30T00:00:01Z"));
-        if host.lose_pause_reply {
-            return Err(TransportError::Offline("reply lost".to_owned()));
-        }
-        Ok(host.pause_json())
+        dispatch.start(|| {
+            assert_eq!((url, version), (URL, VERSION));
+            let reason = body["reason"].as_str().unwrap();
+            assert!(reason.ends_with("trunk-check incident 321"));
+            let mut host = self.0.borrow_mut();
+            assert!(host.pause.is_none());
+            if host.reject_pause {
+                return Err(TransportError::Failed("pause rejected".to_owned()));
+            }
+            host.writes.push("PUT");
+            host.pause = Some((reason.to_owned(), "2026-12-30T00:00:01Z"));
+            if host.lose_pause_reply {
+                return Err(TransportError::Offline("reply lost".to_owned()));
+            }
+            Ok(host.pause_json())
+        })
     }
 
-    fn delete_pause(&mut self, url: &str, version: &str) -> Result<(), TransportError> {
-        assert_eq!((url, version), (URL, VERSION));
-        let mut host = self.0.borrow_mut();
-        host.writes.push("DELETE");
-        host.pause = None;
-        if host.lose_resume_reply {
-            return Err(TransportError::Offline("reply lost".to_owned()));
-        }
-        Ok(())
+    fn delete_pause(
+        &mut self,
+        url: &str,
+        version: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError> {
+        dispatch.start(|| {
+            assert_eq!((url, version), (URL, VERSION));
+            let mut host = self.0.borrow_mut();
+            host.writes.push("DELETE");
+            host.pause = None;
+            if host.lose_resume_reply {
+                return Err(TransportError::Offline("reply lost".to_owned()));
+            }
+            Ok(())
+        })
     }
 }
 
@@ -120,24 +137,27 @@ impl GitHubPrLabelTransport for Transport {
         repository: &str,
         pull_request: u64,
         label: &str,
+        dispatch: Dispatch<'_>,
     ) -> Result<(), TransportError> {
-        assert_eq!((repository, pull_request, label), (REPO, 6, "trunk-fix"));
-        let mut host = self.0.borrow_mut();
-        if host.fail_label {
-            return Err(TransportError::Failed("label rejected".to_owned()));
-        }
-        host.writes.push("label");
-        let index = host
-            .queue
-            .iter()
-            .position(|&pr| pr == pull_request)
-            .unwrap();
-        host.queue.remove(index);
-        host.queue.insert(0, pull_request);
-        if host.replace_pause_after_label {
-            host.pause = Some(("operator maintenance".to_owned(), "2026-12-30T00:00:02Z"));
-        }
-        Ok(())
+        dispatch.start(|| {
+            assert_eq!((repository, pull_request, label), (REPO, 6, "trunk-fix"));
+            let mut host = self.0.borrow_mut();
+            if host.fail_label {
+                return Err(TransportError::Failed("label rejected".to_owned()));
+            }
+            host.writes.push("label");
+            let index = host
+                .queue
+                .iter()
+                .position(|&pr| pr == pull_request)
+                .unwrap();
+            host.queue.remove(index);
+            host.queue.insert(0, pull_request);
+            if host.replace_pause_after_label {
+                host.pause = Some(("operator maintenance".to_owned(), "2026-12-30T00:00:02Z"));
+            }
+            Ok(())
+        })
     }
 }
 
@@ -267,6 +287,34 @@ fn no_grant_recommends_actions_without_writing() {
         [QueueOutcome::Recommended(QueueAction::Resume)]
     );
     assert_eq!(fixture.host.borrow().writes, ["PUT"]);
+}
+
+#[test]
+fn stop_discards_only_a_matching_pending_pause_when_absence_is_definitive() {
+    let mut fixture = Fixture::new();
+    fixture.host.borrow_mut().reject_pause = true;
+    assert!(fixture.reconcile(INCIDENT, Some(GRANT)).is_err());
+    let mut store = SqliteStore::open(&fixture.db).unwrap();
+    store
+        .record_queue_pause("example/other", "other incident", 40)
+        .unwrap();
+    drop(store);
+
+    let unknown = stop_with_read_back(&fixture.db, 30, "unknown pause", |_| {
+        Err(TransportError::Offline("no confirmation".to_owned()))
+    })
+    .unwrap();
+    assert_eq!(unknown.actions[0].outcome, StopActionOutcome::Unknown);
+    assert_eq!(unknown.paused_queues.len(), 2);
+
+    let report = stop_with_read_back(&fixture.db, 31, "rejected pause", |_| Ok(false)).unwrap();
+    assert_eq!(report.actions[0].outcome, StopActionOutcome::NotSent);
+    assert_eq!(report.paused_queues.len(), 1);
+    assert_eq!(report.paused_queues[0].repository, "example/other");
+    let store = SqliteStore::open_readonly(&fixture.db).unwrap();
+    assert!(store.queue_pause(REPO).unwrap().is_none());
+    assert_eq!(store.list_actions().unwrap()[0].state, "not_sent");
+    assert_eq!(store.queue_pause_warnings().unwrap().len(), 1);
 }
 
 #[test]

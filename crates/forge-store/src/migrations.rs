@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 7;
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -232,6 +232,24 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
         7 => {
             let tx = conn.transaction()?;
             tx.execute_batch(
+                "CREATE TABLE automation_state (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    stopped INTEGER NOT NULL CHECK (stopped IN (0, 1)),
+                    stopped_at_ms INTEGER,
+                    stopped_by TEXT,
+                    reason TEXT,
+                    generation INTEGER NOT NULL DEFAULT 0,
+                    claim_seq INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO automation_state (singleton, stopped) VALUES (1, 0);
+                INSERT INTO schema_migrations (version) VALUES (7);
+                PRAGMA user_version = 7;",
+            )?;
+            tx.commit()
+        }
+        8 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
                 "CREATE TABLE api_events (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     kind TEXT NOT NULL,
@@ -247,8 +265,8 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE TRIGGER api_action_event AFTER INSERT ON action_log BEGIN
                     INSERT INTO api_events (kind, source_seq) VALUES ('action', NEW.seq);
                 END;
-                INSERT INTO schema_migrations (version) VALUES (7);
-                PRAGMA user_version = 7;",
+                INSERT INTO schema_migrations (version) VALUES (8);
+                PRAGMA user_version = 8;",
             )?;
             tx.commit()
         }
@@ -295,6 +313,76 @@ fn create_action_ledger(conn: &Connection) -> Result<(), rusqlite::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_seven_preserves_v6_queue_metadata_and_starts_enabled() {
+        let db = crate::tests::temp_db("migration-seven");
+        let mut connection = Connection::open(&db).unwrap();
+        for version in 1..=6 {
+            apply_migration(&mut connection, version).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO queue_pauses VALUES ('owner/repo', 123, 'incident', 'host time')",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, 6).exists());
+        assert!(!store.is_automation_stopped().unwrap());
+        assert_eq!(
+            store.list_queue_pauses().unwrap()[0]
+                .host_paused_at
+                .as_deref(),
+            Some("host time")
+        );
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_eight_backfills_events_without_resetting_automation_state() {
+        let db = crate::tests::temp_db("migration-eight");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=7 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "UPDATE automation_state SET stopped = 1, generation = 3 WHERE singleton = 1;
+             INSERT INTO observations VALUES (1, 'github', 'github.com', 'bot', 'pull/42', 1, 1, 'digest', '{}');
+             INSERT INTO action_log VALUES (1, 'action-1', 'key', 'confirmed', 'confirmed',
+                 'bot', NULL, 'sup', 'login', NULL, 'confirmed', 2);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert!(store.is_automation_stopped().unwrap());
+        assert_eq!(store.automation_generation().unwrap(), 3);
+        assert!(backup_path_for(&db, 7).exists());
+        let events = store.api_events_after(0, 10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            (
+                events[0].seq,
+                events[0].kind.as_str(),
+                events[0].changed_id.as_str()
+            ),
+            (1, "observation", "pull/42")
+        );
+        assert_eq!(
+            (
+                events[1].seq,
+                events[1].kind.as_str(),
+                events[1].changed_id.as_str()
+            ),
+            (2, "action", "action-1")
+        );
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
 
     #[test]
     fn migration_six_preserves_action_grants_and_queue_pauses() {

@@ -3,7 +3,7 @@ use std::net::Shutdown;
 use std::sync::atomic::AtomicUsize;
 
 use forge_connect::TransportError;
-use forge_connect::action::ActionTransport;
+use forge_connect::action::{ActionTransport, Dispatch};
 use forge_core::action::{ActionClass, ActionKind, ActionPreview, ActorRole, Grant};
 use forge_core::claim::{Actor, Delegation, Scope, Work};
 use forge_store::ObservationInput;
@@ -382,8 +382,15 @@ impl ActionTransport for Mock {
     ) -> std::result::Result<bool, TransportError> {
         Ok(preview.effect != "not sent" && self.0.load(Ordering::Relaxed) > 0)
     }
-    fn send(&self, preview: &ActionPreview) -> std::result::Result<String, TransportError> {
-        self.0.fetch_add(1, Ordering::Relaxed);
+    fn send(
+        &self,
+        preview: &ActionPreview,
+        dispatch: Dispatch<'_>,
+    ) -> std::result::Result<String, TransportError> {
+        dispatch.start(|| {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })?;
         if preview.effect == "not sent" {
             Err(TransportError::Failed("test send failed".into()))
         } else {
