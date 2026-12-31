@@ -312,8 +312,8 @@ impl SqliteStore {
                 updated_at_ms = ?4, deleted_at_ms = NULL, purge_after_ms = NULL WHERE id = ?1",
             params![repo.id.0, name, key, now],
         )?;
-        remove_deletion_marker(&marker)?;
         tx.commit()?;
+        remove_deletion_marker(&marker)?;
         self.get_hosted_repo_by_id(actor, &repo.id)
     }
 
