@@ -25,6 +25,7 @@ pub struct CacheKey<'a> {
     pub kind: MergeKind,
     pub left_commit: &'a str,
     pub right_commit: &'a str,
+    pub attributes: &'a str,
 }
 
 pub trait RehearsalCache {
@@ -242,12 +243,18 @@ pub fn rehearse(
         return Ok(report);
     }
     let scratch = Repository::new(repo, trunk.len())?;
+    let attributes = if cache.is_some() {
+        scratch.attribute_key(trunk)?
+    } else {
+        String::new()
+    };
     let trunk_keys = selected.iter().map(|head| CacheKey {
         kind: MergeKind::Trunk,
         left_commit: trunk,
         right_commit: head,
+        attributes: &attributes,
     });
-    let (results, timed_out) = compare(&scratch, trunk_keys, &budget, &mut cache)?;
+    let (results, timed_out) = compare(&scratch, trunk, trunk_keys, &budget, &mut cache)?;
     report.coverage.hit_time_limit = timed_out;
     report.coverage.heads_checked = results.len();
     let eligible: Vec<_> = results
@@ -261,6 +268,7 @@ pub fn rehearse(
         .saturating_mul(eligible.len().saturating_sub(1))
         / 2;
     if !timed_out {
+        let attributes = attributes.as_str();
         let keys = eligible.iter().enumerate().flat_map(|(i, &a)| {
             eligible[i + 1..].iter().map(move |&b| {
                 let (left_commit, right_commit) = if a < b { (a, b) } else { (b, a) };
@@ -268,10 +276,11 @@ pub fn rehearse(
                     kind: MergeKind::Pair,
                     left_commit,
                     right_commit,
+                    attributes,
                 }
             })
         });
-        let (results, timed_out) = compare(&scratch, keys, &budget, &mut cache)?;
+        let (results, timed_out) = compare(&scratch, trunk, keys, &budget, &mut cache)?;
         report.coverage.hit_time_limit = timed_out;
         report.coverage.pairs_checked = results.len();
         report.pairs = comparisons(results);
@@ -298,6 +307,7 @@ type Results<'a> = Vec<(CacheKey<'a>, TrialMergeResult)>;
 
 fn compare<'a>(
     repo: &Repository,
+    attribute_source: &str,
     keys: impl Iterator<Item = CacheKey<'a>>,
     budget: &Budget,
     cache: &mut Option<&mut dyn RehearsalCache>,
@@ -323,7 +333,7 @@ fn compare<'a>(
         let input = missing
             .iter()
             .map(|(_, key)| (key.left_commit, key.right_commit));
-        let (results, timed_out) = repo.merge(input, budget)?;
+        let (results, timed_out) = repo.merge(input, attribute_source, budget)?;
         expired = timed_out;
         for ((slot, key), result) in missing.into_iter().zip(results) {
             if let Some(cache) = cache.as_mut() {
@@ -398,6 +408,7 @@ impl Repository {
     fn merge<'a>(
         &self,
         pairs: impl Iterator<Item = (&'a str, &'a str)>,
+        attribute_source: &str,
         budget: &Budget,
     ) -> Result<(Vec<TrialMergeResult>, bool), GitError> {
         const ARGS: &[&str] = &[
@@ -422,6 +433,7 @@ impl Repository {
         }
         let mut child = self
             .command(ARGS)
+            .env("GIT_ATTR_SOURCE", attribute_source)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -499,6 +511,28 @@ impl Repository {
         }
         written?;
         Ok((results, false))
+    }
+
+    fn attribute_key(&self, commit: &str) -> Result<String, GitError> {
+        let args = [
+            "-c",
+            "core.quotePath=true",
+            "ls-tree",
+            "-r",
+            "--full-tree",
+            commit,
+        ];
+        let out = checked_output(&args, self.command(&args).output()?)?;
+        Ok(String::from_utf8_lossy(&out)
+            .lines()
+            .filter(|line| {
+                line.split_once('\t').is_some_and(|(_, path)| {
+                    let path = path.trim_end_matches('"');
+                    path == ".gitattributes" || path.ends_with("/.gitattributes")
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 
     fn commit(&self, tree: &str, left: &str, right: &str) -> Result<String, GitError> {
@@ -621,7 +655,7 @@ fn landing_order(
     let mut base = trunk.to_owned();
     for (&head, direct_conflict) in heads.iter().zip(direct) {
         let (mut results, timed_out) =
-            repo.merge(std::iter::once((base.as_str(), head)), budget)?;
+            repo.merge(std::iter::once((base.as_str(), head)), &base, budget)?;
         if timed_out {
             return Ok(None);
         }

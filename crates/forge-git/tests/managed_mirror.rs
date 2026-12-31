@@ -47,7 +47,7 @@ fn init_repo(dir: &Path) -> String {
 
 #[derive(Default)]
 struct MemoryCache {
-    entries: HashMap<(MergeKind, String, String), TrialMergeResult>,
+    entries: HashMap<(MergeKind, String, String, String), TrialMergeResult>,
     writes: Vec<MergeKind>,
 }
 
@@ -58,7 +58,12 @@ impl RehearsalCache for MemoryCache {
     ) -> Result<Option<TrialMergeResult>, Box<dyn std::error::Error>> {
         Ok(self
             .entries
-            .get(&(key.kind, key.left_commit.into(), key.right_commit.into()))
+            .get(&(
+                key.kind,
+                key.left_commit.into(),
+                key.right_commit.into(),
+                key.attributes.into(),
+            ))
             .cloned())
     }
 
@@ -68,7 +73,12 @@ impl RehearsalCache for MemoryCache {
         result: &TrialMergeResult,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.entries.insert(
-            (key.kind, key.left_commit.into(), key.right_commit.into()),
+            (
+                key.kind,
+                key.left_commit.into(),
+                key.right_commit.into(),
+                key.attributes.into(),
+            ),
             result.clone(),
         );
         self.writes.push(key.kind);
@@ -166,6 +176,50 @@ fn rehearsal_filters_trunk_conflicts_and_reuses_immutable_pairs() {
     .unwrap();
     assert!(rehearsal.coverage.complete());
     assert_eq!(cache.writes, [MergeKind::Trunk; 4]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rehearsal_uses_committed_merge_attributes_without_a_checkout() {
+    let dir = temp_dir("rehearsal-attributes");
+    let base = init_repo(&dir);
+    let rules = edit_from(&dir, &base, ".gitattributes", "hello.txt merge=union\n");
+    let a = edit_from(&dir, &rules, "hello.txt", "a\n");
+    let b = edit_from(&dir, &rules, "hello.txt", "b\n");
+    let no_rules = edit_from(&dir, &rules, ".gitattributes", "# no merge rules\n");
+    let mut cache = MemoryCache::default();
+    let trunk_check = rehearse(
+        &dir,
+        &a,
+        std::slice::from_ref(&b),
+        RehearsalLimits::default(),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(trunk_check.trunk[0].result.clean);
+    let heads = [a, b];
+    let pair_check = rehearse(
+        &dir,
+        &rules,
+        &heads,
+        RehearsalLimits::default(),
+        Some(&mut cache),
+        true,
+    )
+    .unwrap();
+    assert!(pair_check.pairs[0].result.clean);
+    assert_eq!(pair_check.landing_order.unwrap().landing_order_conflicts, 0);
+    let changed_rules = rehearse(
+        &dir,
+        &no_rules,
+        &heads,
+        RehearsalLimits::default(),
+        Some(&mut cache),
+        false,
+    )
+    .unwrap();
+    assert!(!changed_rules.pairs[0].result.clean);
     fs::remove_dir_all(dir).unwrap();
 }
 

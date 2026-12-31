@@ -344,7 +344,15 @@ fn output_next(
 
 struct PersistentCache {
     store: SqliteStore,
-    pending: Vec<(MergeKind, String, String, CachedMerge)>,
+    pending: Vec<PendingMerge>,
+}
+
+struct PendingMerge {
+    kind: MergeKind,
+    left: String,
+    right: String,
+    attributes: String,
+    result: CachedMerge,
 }
 
 fn store_key(key: CacheKey<'_>) -> RehearsalKey<'_> {
@@ -355,6 +363,7 @@ fn store_key(key: CacheKey<'_>) -> RehearsalKey<'_> {
         },
         left_commit: key.left_commit,
         right_commit: key.right_commit,
+        attributes: key.attributes,
     }
 }
 
@@ -371,17 +380,17 @@ impl PersistentCache {
             return Ok(());
         }
         let pending = self.pending;
-        self.store
-            .put_rehearsal_batch(pending.iter().map(|(kind, left, right, result)| {
-                (
-                    store_key(CacheKey {
-                        kind: *kind,
-                        left_commit: left,
-                        right_commit: right,
-                    }),
-                    result,
-                )
-            }))
+        self.store.put_rehearsal_batch(pending.iter().map(|entry| {
+            (
+                store_key(CacheKey {
+                    kind: entry.kind,
+                    left_commit: &entry.left,
+                    right_commit: &entry.right,
+                    attributes: &entry.attributes,
+                }),
+                &entry.result,
+            )
+        }))
     }
 }
 
@@ -413,17 +422,18 @@ impl RehearsalCache for PersistentCache {
         key: CacheKey<'_>,
         result: &TrialMergeResult,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.pending.push((
-            key.kind,
-            key.left_commit.to_owned(),
-            key.right_commit.to_owned(),
-            CachedMerge {
+        self.pending.push(PendingMerge {
+            kind: key.kind,
+            left: key.left_commit.to_owned(),
+            right: key.right_commit.to_owned(),
+            attributes: key.attributes.to_owned(),
+            result: CachedMerge {
                 clean: result.clean,
                 tree_oid: result.tree_oid.clone(),
                 conflict_paths: result.conflict_paths.clone(),
                 computed_at_ms: cache_timestamp_ms()?,
             },
-        ));
+        });
         Ok(())
     }
 }

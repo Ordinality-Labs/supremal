@@ -13,6 +13,7 @@ pub struct RehearsalKey<'a> {
     pub kind: RehearsalKind,
     pub left_commit: &'a str,
     pub right_commit: &'a str,
+    pub attributes: &'a str,
 }
 
 impl RehearsalKey<'_> {
@@ -51,10 +52,10 @@ impl SqliteStore {
         let (kind, left, right) = key.parts()?;
         let mut statement = self.conn.prepare(
             "SELECT clean, tree_oid, conflict_paths, computed_at_ms FROM rehearsal_cache
-             WHERE kind = ?1 AND left_commit = ?2 AND right_commit = ?3",
+             WHERE kind = ?1 AND left_commit = ?2 AND right_commit = ?3 AND attributes = ?4",
         )?;
         Ok(statement
-            .query_row(params![kind, left, right], |row| {
+            .query_row(params![kind, left, right, key.attributes], |row| {
                 let json: String = row.get(2)?;
                 let conflict_paths = serde_json::from_str(&json).map_err(|error| {
                     rusqlite::Error::FromSqlConversionFailure(
@@ -81,9 +82,9 @@ impl SqliteStore {
         {
             let mut statement = tx.prepare(
                 "INSERT INTO rehearsal_cache
-                 (kind, left_commit, right_commit, clean, tree_oid, conflict_paths, computed_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT (kind, left_commit, right_commit) DO UPDATE SET
+                 (kind, left_commit, right_commit, attributes, clean, tree_oid, conflict_paths, computed_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (kind, left_commit, right_commit, attributes) DO UPDATE SET
                     clean = excluded.clean, tree_oid = excluded.tree_oid,
                     conflict_paths = excluded.conflict_paths, computed_at_ms = excluded.computed_at_ms",
             )?;
@@ -95,6 +96,7 @@ impl SqliteStore {
                     kind,
                     left,
                     right,
+                    key.attributes,
                     result.clean,
                     result.tree_oid,
                     paths,
@@ -119,6 +121,7 @@ mod tests {
             kind: RehearsalKind::Pair,
             left_commit: &a,
             right_commit: &b,
+            attributes: "",
         };
         assert!(store.get_rehearsal(key).unwrap().is_none());
         let result = || CachedMerge {
@@ -139,6 +142,15 @@ mod tests {
                 })
                 .unwrap(),
             Some(result())
+        );
+        assert!(
+            store
+                .get_rehearsal(RehearsalKey {
+                    attributes: "other",
+                    ..key
+                })
+                .unwrap()
+                .is_none()
         );
         assert!(
             store
