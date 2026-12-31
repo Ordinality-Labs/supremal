@@ -16,6 +16,10 @@ pub enum StoreError {
     Migration { version: u32, message: String },
     /// Invalid input supplied by the caller.
     InvalidInput(String),
+    /// A compare-and-set check or uniqueness constraint failed.
+    Conflict(String),
+    /// The requested authoritative record does not exist.
+    NotFound(String),
     /// Filesystem error (lock file, backup, or directory access).
     Io(std::io::Error),
     /// Underlying SQLite error.
@@ -41,6 +45,8 @@ impl fmt::Display for StoreError {
                 write!(f, "failed to apply migration v{version}: {message}")
             }
             Self::InvalidInput(message) => write!(f, "invalid store input: {message}"),
+            Self::Conflict(message) => write!(f, "store conflict: {message}"),
+            Self::NotFound(message) => write!(f, "record not found: {message}"),
             Self::Io(err) => write!(f, "store I/O error: {err}"),
             Self::Sqlite(err) => write!(f, "SQLite error: {err}"),
         }

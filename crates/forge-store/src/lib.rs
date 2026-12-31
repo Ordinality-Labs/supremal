@@ -1,4 +1,5 @@
-//! Local SQLite storage for Supremal observations, derived views, and actions.
+//! Local SQLite storage for Supremal observations, derived views, actions,
+//! and authoritative grants, claims, and emergency stop state.
 //!
 //! All APIs speak in Supremal's own record types so additional backends can be
 //! added in F5 without leaking SQLite details.
@@ -10,13 +11,14 @@ pub mod records;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
 pub use error::StoreError;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use records::{
-    ActionRecord, DerivedRecord, NewAction, Observation, ObservationInput, RecordKind, ViewMeta,
-    sha256_hex,
+    ActionRecord, ClaimRecord, DerivedRecord, EmergencyStopOutcome, EmergencyStopState,
+    GrantRecord, NewAction, NewClaim, NewGrant, Observation, ObservationInput, RecordKind,
+    ViewMeta, sha256_hex,
 };
 
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
@@ -225,7 +227,8 @@ impl SqliteStore {
     /// Clear all derived view tables and rebuild them atomically by replaying
     /// the observation log through the versioned `projector` function.
     ///
-    /// Actions are never read or modified during a view rebuild.
+    /// Authoritative tables (`actions`, `grants`, `claims`, `emergency_stop`)
+    /// are never read or modified during a view rebuild.
     pub fn rebuild_views<F>(
         &mut self,
         view_version: u32,
@@ -271,6 +274,9 @@ impl SqliteStore {
     }
 
     /// Delete every derived view table and metadata without rebuilding.
+    ///
+    /// Authoritative tables (`actions`, `grants`, `claims`, `emergency_stop`)
+    /// are never modified.
     pub fn clear_views(&mut self) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         for kind in RecordKind::ALL {
@@ -372,6 +378,618 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
+    /// Create an authoritative grant record.
+    pub fn create_grant(&mut self, grant: &NewGrant) -> Result<GrantRecord, StoreError> {
+        if grant.id.is_empty()
+            || grant.actor.is_empty()
+            || grant.repository.is_empty()
+            || grant.action_class.is_empty()
+        {
+            return Err(StoreError::InvalidInput(
+                "grant id, actor, repository, and action_class must not be empty".to_owned(),
+            ));
+        }
+        if grant.allowed_action_kinds.is_empty()
+            || grant.allowed_action_kinds.iter().any(String::is_empty)
+        {
+            return Err(StoreError::InvalidInput(
+                "grant allowed_action_kinds must contain at least one non-empty kind".to_owned(),
+            ));
+        }
+        if grant.expires_at_ms <= grant.created_at_ms {
+            return Err(StoreError::InvalidInput(
+                "grant expires_at_ms must be greater than created_at_ms".to_owned(),
+            ));
+        }
+
+        let kinds_json = records::encode_string_list(&grant.allowed_action_kinds);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO grants
+                (id, actor, repository, action_class, allowed_action_kinds,
+                 expires_at_ms, rate_limit, created_at_ms, revoked_at_ms, revoked_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL)",
+            params![
+                grant.id,
+                grant.actor,
+                grant.repository,
+                grant.action_class,
+                kinds_json,
+                grant.expires_at_ms,
+                grant.rate_limit,
+                grant.created_at_ms,
+            ],
+        )
+        .map_err(|err| map_constraint_err(err, "grant already exists"))?;
+        tx.commit()?;
+
+        Ok(GrantRecord {
+            id: grant.id.clone(),
+            actor: grant.actor.clone(),
+            repository: grant.repository.clone(),
+            action_class: grant.action_class.clone(),
+            allowed_action_kinds: grant.allowed_action_kinds.clone(),
+            expires_at_ms: grant.expires_at_ms,
+            rate_limit: grant.rate_limit,
+            created_at_ms: grant.created_at_ms,
+            revoked_at_ms: None,
+            revoked_reason: None,
+        })
+    }
+
+    /// Fetch a single grant by its Supremal ID.
+    pub fn get_grant(&self, grant_id: &str) -> Result<Option<GrantRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, actor, repository, action_class, allowed_action_kinds,
+                        expires_at_ms, rate_limit, created_at_ms, revoked_at_ms, revoked_reason
+                   FROM grants
+                  WHERE id = ?1",
+                [grant_id],
+                row_to_grant,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// List all grants (including revoked and expired ones) ordered by creation time and ID.
+    pub fn list_grants(&self) -> Result<Vec<GrantRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, actor, repository, action_class, allowed_action_kinds,
+                    expires_at_ms, rate_limit, created_at_ms, revoked_at_ms, revoked_reason
+               FROM grants
+              ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_grant)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// List all currently active (unrevoked and unexpired at `now_ms`) grants.
+    pub fn list_active_grants(&self, now_ms: i64) -> Result<Vec<GrantRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, actor, repository, action_class, allowed_action_kinds,
+                    expires_at_ms, rate_limit, created_at_ms, revoked_at_ms, revoked_reason
+               FROM grants
+              WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1
+              ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([now_ms], row_to_grant)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Revoke a grant in place without deleting its row so actions retain traceability.
+    pub fn revoke_grant(
+        &mut self,
+        grant_id: &str,
+        revoked_at_ms: i64,
+        reason: &str,
+    ) -> Result<GrantRecord, StoreError> {
+        if grant_id.is_empty() || reason.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "grant_id and reason must not be empty".to_owned(),
+            ));
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<GrantRecord> = tx
+            .query_row(
+                "SELECT id, actor, repository, action_class, allowed_action_kinds,
+                        expires_at_ms, rate_limit, created_at_ms, revoked_at_ms, revoked_reason
+                   FROM grants
+                  WHERE id = ?1",
+                [grant_id],
+                row_to_grant,
+            )
+            .optional()?;
+
+        let mut grant = match existing {
+            Some(grant) => grant,
+            None => {
+                return Err(StoreError::NotFound(format!(
+                    "grant '{grant_id}' not found"
+                )));
+            }
+        };
+        if grant.revoked_at_ms.is_some() {
+            return Err(StoreError::Conflict(format!(
+                "grant '{grant_id}' is already revoked"
+            )));
+        }
+
+        let updated = tx.execute(
+            "UPDATE grants
+                SET revoked_at_ms = ?1,
+                    revoked_reason = ?2
+              WHERE id = ?3
+                AND revoked_at_ms IS NULL",
+            params![revoked_at_ms, reason, grant_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::Conflict(format!(
+                "grant '{grant_id}' could not be revoked due to concurrent modification"
+            )));
+        }
+        tx.commit()?;
+
+        grant.revoked_at_ms = Some(revoked_at_ms);
+        grant.revoked_reason = Some(reason.to_owned());
+        Ok(grant)
+    }
+
+    /// Acquire an authoritative claim.
+    ///
+    /// Incident claims are always exclusive: if another unreleased claim exists
+    /// for the same exclusive target and has not expired at `now_ms`, this
+    /// returns [`StoreError::Conflict`]. If the prior claim has expired at
+    /// `now_ms`, it is atomically released via compare-and-set before inserting
+    /// the new claim.
+    pub fn acquire_claim(
+        &mut self,
+        claim: &NewClaim,
+        now_ms: i64,
+    ) -> Result<ClaimRecord, StoreError> {
+        if claim.id.is_empty()
+            || claim.owner.is_empty()
+            || claim.scope.is_empty()
+            || claim.target_kind.is_empty()
+            || claim.target_id.is_empty()
+        {
+            return Err(StoreError::InvalidInput(
+                "claim id, owner, scope, target_kind, and target_id must not be empty".to_owned(),
+            ));
+        }
+        if claim.expires_at_ms <= now_ms {
+            return Err(StoreError::InvalidInput(
+                "claim expires_at_ms must be greater than now_ms".to_owned(),
+            ));
+        }
+        if claim.target_kind == "incident" && !claim.exclusive {
+            return Err(StoreError::InvalidInput(
+                "incident claims must be exclusive".to_owned(),
+            ));
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if claim.exclusive || claim.target_kind == "incident" {
+            let existing: Option<(String, String, i64, i64)> = tx
+                .query_row(
+                    "SELECT id, owner, expires_at_ms, version
+                       FROM claims
+                      WHERE target_kind = ?1
+                        AND target_id = ?2
+                        AND released_at_ms IS NULL
+                      LIMIT 1",
+                    params![claim.target_kind, claim.target_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+
+            if let Some((existing_id, existing_owner, existing_expires_at_ms, existing_version)) =
+                existing
+            {
+                if existing_expires_at_ms > now_ms {
+                    return Err(StoreError::Conflict(format!(
+                        "target {}/{} is actively claimed by {} (claim {}) until {}",
+                        claim.target_kind,
+                        claim.target_id,
+                        existing_owner,
+                        existing_id,
+                        existing_expires_at_ms
+                    )));
+                }
+                let expired = tx.execute(
+                    "UPDATE claims
+                        SET released_at_ms = ?1,
+                            version = version + 1
+                      WHERE id = ?2
+                        AND version = ?3
+                        AND released_at_ms IS NULL
+                        AND expires_at_ms <= ?1",
+                    params![now_ms, existing_id, existing_version],
+                )?;
+                if expired == 0 {
+                    return Err(StoreError::Conflict(format!(
+                        "claim '{existing_id}' changed concurrently while expiring"
+                    )));
+                }
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO claims
+                (id, owner, scope, target_kind, target_id, exclusive,
+                 expires_at_ms, heartbeat_at_ms, released_at_ms, version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 1)",
+            params![
+                claim.id,
+                claim.owner,
+                claim.scope,
+                claim.target_kind,
+                claim.target_id,
+                i64::from(claim.exclusive),
+                claim.expires_at_ms,
+                claim.heartbeat_at_ms,
+            ],
+        )
+        .map_err(|err| map_constraint_err(err, "claim conflict"))?;
+        tx.commit()?;
+
+        Ok(ClaimRecord {
+            id: claim.id.clone(),
+            owner: claim.owner.clone(),
+            scope: claim.scope.clone(),
+            target_kind: claim.target_kind.clone(),
+            target_id: claim.target_id.clone(),
+            exclusive: claim.exclusive,
+            expires_at_ms: claim.expires_at_ms,
+            heartbeat_at_ms: claim.heartbeat_at_ms,
+            released_at_ms: None,
+            version: 1,
+        })
+    }
+
+    /// Fetch a single claim by its ID.
+    pub fn get_claim(&self, claim_id: &str) -> Result<Option<ClaimRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, owner, scope, target_kind, target_id, exclusive,
+                        expires_at_ms, heartbeat_at_ms, released_at_ms, version
+                   FROM claims
+                  WHERE id = ?1",
+                [claim_id],
+                row_to_claim,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// List all claims (including released and expired ones) ordered by heartbeat time and ID.
+    pub fn list_claims(&self) -> Result<Vec<ClaimRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, owner, scope, target_kind, target_id, exclusive,
+                    expires_at_ms, heartbeat_at_ms, released_at_ms, version
+               FROM claims
+              ORDER BY heartbeat_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_claim)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// List all active (unreleased and unexpired at `now_ms`) claims.
+    pub fn list_active_claims(&self, now_ms: i64) -> Result<Vec<ClaimRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, owner, scope, target_kind, target_id, exclusive,
+                    expires_at_ms, heartbeat_at_ms, released_at_ms, version
+               FROM claims
+              WHERE released_at_ms IS NULL AND expires_at_ms > ?1
+              ORDER BY heartbeat_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([now_ms], row_to_claim)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Renew an active claim's heartbeat and expiry using compare-and-set on
+    /// `owner`, `expected_version`, and unexpired status at `now_ms`.
+    pub fn heartbeat_claim(
+        &mut self,
+        claim_id: &str,
+        owner: &str,
+        expected_version: i64,
+        now_ms: i64,
+        new_expires_at_ms: i64,
+    ) -> Result<ClaimRecord, StoreError> {
+        if claim_id.is_empty() || owner.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "claim_id and owner must not be empty".to_owned(),
+            ));
+        }
+        if expected_version < 1 {
+            return Err(StoreError::InvalidInput(
+                "expected_version must be >= 1".to_owned(),
+            ));
+        }
+        if new_expires_at_ms <= now_ms {
+            return Err(StoreError::InvalidInput(
+                "new_expires_at_ms must be greater than now_ms".to_owned(),
+            ));
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<ClaimRecord> = tx
+            .query_row(
+                "SELECT id, owner, scope, target_kind, target_id, exclusive,
+                        expires_at_ms, heartbeat_at_ms, released_at_ms, version
+                   FROM claims
+                  WHERE id = ?1",
+                [claim_id],
+                row_to_claim,
+            )
+            .optional()?;
+
+        let mut claim = match existing {
+            Some(claim) => claim,
+            None => {
+                return Err(StoreError::NotFound(format!(
+                    "claim '{claim_id}' not found"
+                )));
+            }
+        };
+        if claim.owner != owner {
+            return Err(StoreError::Conflict(format!(
+                "claim '{claim_id}' is owned by '{}', not '{owner}'",
+                claim.owner
+            )));
+        }
+        if claim.released_at_ms.is_some() {
+            return Err(StoreError::Conflict(format!(
+                "claim '{claim_id}' has already been released"
+            )));
+        }
+        if claim.expires_at_ms <= now_ms {
+            return Err(StoreError::Conflict(format!(
+                "claim '{claim_id}' expired at {}",
+                claim.expires_at_ms
+            )));
+        }
+        if claim.version != expected_version {
+            return Err(StoreError::Conflict(format!(
+                "claim '{claim_id}' version mismatch: expected {expected_version}, found {}",
+                claim.version
+            )));
+        }
+
+        let updated = tx.execute(
+            "UPDATE claims
+                SET heartbeat_at_ms = ?1,
+                    expires_at_ms = ?2,
+                    version = version + 1
+              WHERE id = ?3
+                AND owner = ?4
+                AND version = ?5
+                AND released_at_ms IS NULL
+                AND expires_at_ms > ?1",
+            params![now_ms, new_expires_at_ms, claim_id, owner, expected_version],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::Conflict(format!(
+                "claim '{claim_id}' compare-and-set heartbeat failed"
+            )));
+        }
+        tx.commit()?;
+
+        claim.heartbeat_at_ms = now_ms;
+        claim.expires_at_ms = new_expires_at_ms;
+        claim.version += 1;
+        Ok(claim)
+    }
+
+    /// Release a claim using compare-and-set on `owner` and `expected_version`.
+    pub fn release_claim(
+        &mut self,
+        claim_id: &str,
+        owner: &str,
+        expected_version: i64,
+        released_at_ms: i64,
+    ) -> Result<ClaimRecord, StoreError> {
+        if claim_id.is_empty() || owner.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "claim_id and owner must not be empty".to_owned(),
+            ));
+        }
+        if expected_version < 1 {
+            return Err(StoreError::InvalidInput(
+                "expected_version must be >= 1".to_owned(),
+            ));
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<ClaimRecord> = tx
+            .query_row(
+                "SELECT id, owner, scope, target_kind, target_id, exclusive,
+                        expires_at_ms, heartbeat_at_ms, released_at_ms, version
+                   FROM claims
+                  WHERE id = ?1",
+                [claim_id],
+                row_to_claim,
+            )
+            .optional()?;
+
+        let mut claim = match existing {
+            Some(claim) => claim,
+            None => {
+                return Err(StoreError::NotFound(format!(
+                    "claim '{claim_id}' not found"
+                )));
+            }
+        };
+        if claim.owner != owner {
+            return Err(StoreError::Conflict(format!(
+                "claim '{claim_id}' is owned by '{}', not '{owner}'",
+                claim.owner
+            )));
+        }
+        if claim.released_at_ms.is_some() {
+            return Err(StoreError::Conflict(format!(
+                "claim '{claim_id}' has already been released"
+            )));
+        }
+        if claim.version != expected_version {
+            return Err(StoreError::Conflict(format!(
+                "claim '{claim_id}' version mismatch: expected {expected_version}, found {}",
+                claim.version
+            )));
+        }
+
+        let updated = tx.execute(
+            "UPDATE claims
+                SET released_at_ms = ?1,
+                    version = version + 1
+              WHERE id = ?2
+                AND owner = ?3
+                AND version = ?4
+                AND released_at_ms IS NULL",
+            params![released_at_ms, claim_id, owner, expected_version],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::Conflict(format!(
+                "claim '{claim_id}' compare-and-set release failed"
+            )));
+        }
+        tx.commit()?;
+
+        claim.released_at_ms = Some(released_at_ms);
+        claim.version += 1;
+        Ok(claim)
+    }
+
+    /// Read the singleton emergency-stop state.
+    pub fn emergency_stop_state(&self) -> Result<EmergencyStopState, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT halted, triggered_by, triggered_at_ms, reason
+                   FROM emergency_stop
+                  WHERE singleton = 1",
+                [],
+                |row| {
+                    let halted: i64 = row.get(0)?;
+                    Ok(EmergencyStopState {
+                        halted: halted != 0,
+                        triggered_by: row.get(1)?,
+                        triggered_at_ms: row.get(2)?,
+                        reason: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row.unwrap_or(EmergencyStopState {
+            halted: false,
+            triggered_by: None,
+            triggered_at_ms: None,
+            reason: None,
+        }))
+    }
+
+    /// Atomically set emergency stop, revoke every unrevoked grant, and release
+    /// every active claim in a single SQLite transaction.
+    pub fn trigger_emergency_stop(
+        &mut self,
+        triggered_by: &str,
+        triggered_at_ms: i64,
+        reason: &str,
+    ) -> Result<EmergencyStopOutcome, StoreError> {
+        if triggered_by.is_empty() || reason.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "triggered_by and reason must not be empty".to_owned(),
+            ));
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        tx.execute(
+            "INSERT INTO emergency_stop
+                (singleton, halted, triggered_by, triggered_at_ms, reason)
+             VALUES (1, 1, ?1, ?2, ?3)
+             ON CONFLICT(singleton) DO UPDATE SET
+                halted = 1,
+                triggered_by = excluded.triggered_by,
+                triggered_at_ms = excluded.triggered_at_ms,
+                reason = excluded.reason",
+            params![triggered_by, triggered_at_ms, reason],
+        )?;
+
+        let revoked_grants = tx.execute(
+            "UPDATE grants
+                SET revoked_at_ms = ?1,
+                    revoked_reason = ?2
+              WHERE revoked_at_ms IS NULL",
+            params![triggered_at_ms, reason],
+        )?;
+
+        let released_claims = tx.execute(
+            "UPDATE claims
+                SET released_at_ms = ?1,
+                    version = version + 1
+              WHERE released_at_ms IS NULL",
+            params![triggered_at_ms],
+        )?;
+
+        tx.commit()?;
+
+        Ok(EmergencyStopOutcome {
+            state: EmergencyStopState {
+                halted: true,
+                triggered_by: Some(triggered_by.to_owned()),
+                triggered_at_ms: Some(triggered_at_ms),
+                reason: Some(reason.to_owned()),
+            },
+            revoked_grants,
+            released_claims,
+        })
+    }
+
+    /// Clear the emergency-stop halt flag without restoring previously revoked grants or claims.
+    pub fn clear_emergency_stop(&mut self) -> Result<EmergencyStopState, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO emergency_stop
+                (singleton, halted, triggered_by, triggered_at_ms, reason)
+             VALUES (1, 0, NULL, NULL, NULL)
+             ON CONFLICT(singleton) DO UPDATE SET
+                halted = 0,
+                triggered_by = NULL,
+                triggered_at_ms = NULL,
+                reason = NULL",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(EmergencyStopState {
+            halted: false,
+            triggered_by: None,
+            triggered_at_ms: None,
+            reason: None,
+        })
+    }
+
     /// Run SQLite's `PRAGMA integrity_check` and return `Ok(true)` if `"ok"`.
     pub fn integrity_check(&self) -> Result<bool, StoreError> {
         let result: String = self
@@ -388,6 +1006,57 @@ impl SqliteStore {
             .execute_batch(&format!("PRAGMA max_page_count = {pages};"))?;
         Ok(())
     }
+}
+
+fn map_constraint_err(err: rusqlite::Error, context: &str) -> StoreError {
+    if let rusqlite::Error::SqliteFailure(inner, msg) = &err
+        && inner.code == rusqlite::ErrorCode::ConstraintViolation
+    {
+        return StoreError::Conflict(format!(
+            "{context}: {}",
+            msg.as_deref().unwrap_or("constraint violation")
+        ));
+    }
+    StoreError::from(err)
+}
+
+fn row_to_grant(row: &Row<'_>) -> Result<GrantRecord, rusqlite::Error> {
+    let raw_kinds: String = row.get(4)?;
+    let allowed_action_kinds = records::decode_string_list(&raw_kinds).map_err(|msg| {
+        rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, msg)),
+        )
+    })?;
+    Ok(GrantRecord {
+        id: row.get(0)?,
+        actor: row.get(1)?,
+        repository: row.get(2)?,
+        action_class: row.get(3)?,
+        allowed_action_kinds,
+        expires_at_ms: row.get(5)?,
+        rate_limit: row.get(6)?,
+        created_at_ms: row.get(7)?,
+        revoked_at_ms: row.get(8)?,
+        revoked_reason: row.get(9)?,
+    })
+}
+
+fn row_to_claim(row: &Row<'_>) -> Result<ClaimRecord, rusqlite::Error> {
+    let exclusive: i64 = row.get(5)?;
+    Ok(ClaimRecord {
+        id: row.get(0)?,
+        owner: row.get(1)?,
+        scope: row.get(2)?,
+        target_kind: row.get(3)?,
+        target_id: row.get(4)?,
+        exclusive: exclusive != 0,
+        expires_at_ms: row.get(6)?,
+        heartbeat_at_ms: row.get(7)?,
+        released_at_ms: row.get(8)?,
+        version: row.get(9)?,
+    })
 }
 
 #[cfg(test)]
@@ -617,6 +1286,524 @@ mod tests {
         assert_eq!(reopened.observation_count().unwrap(), 1_000);
         assert!(reopened.integrity_check().unwrap());
         drop(reopened);
+        cleanup(&db);
+    }
+
+    fn table_exists(conn: &Connection, table: &str) -> bool {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap();
+        count == 1
+    }
+
+    fn sample_grant(id: &str, actor: &str, created_at_ms: i64, expires_at_ms: i64) -> NewGrant {
+        NewGrant {
+            id: id.to_owned(),
+            actor: actor.to_owned(),
+            repository: "Ordinality-Labs/supremal".to_owned(),
+            action_class: "A1".to_owned(),
+            allowed_action_kinds: vec![
+                "label".to_owned(),
+                "queue.pause".to_owned(),
+                "comment \"quoted\"".to_owned(),
+            ],
+            expires_at_ms,
+            rate_limit: 30,
+            created_at_ms,
+        }
+    }
+
+    fn sample_claim(
+        id: &str,
+        owner: &str,
+        target_kind: &str,
+        target_id: &str,
+        exclusive: bool,
+        heartbeat_at_ms: i64,
+        expires_at_ms: i64,
+    ) -> NewClaim {
+        NewClaim {
+            id: id.to_owned(),
+            owner: owner.to_owned(),
+            scope: "repair".to_owned(),
+            target_kind: target_kind.to_owned(),
+            target_id: target_id.to_owned(),
+            exclusive,
+            expires_at_ms,
+            heartbeat_at_ms,
+        }
+    }
+
+    #[test]
+    fn record_kind_contains_only_ten_host_derived_kinds_and_no_view_grants_or_claims() {
+        assert_eq!(RecordKind::ALL.len(), 10);
+        assert!(RecordKind::parse("grant").is_none());
+        assert!(RecordKind::parse("claim").is_none());
+        for kind in RecordKind::ALL {
+            assert_eq!(RecordKind::parse(kind.as_str()), Some(kind));
+        }
+
+        let db = temp_db("schema-v2-tables");
+        let store = SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 2);
+        assert!(!backup_path_for(&db, 1).exists());
+        assert!(!table_exists(&store.conn, "view_grants"));
+        assert!(!table_exists(&store.conn, "view_claims"));
+        assert!(table_exists(&store.conn, "grants"));
+        assert!(table_exists(&store.conn, "claims"));
+        assert!(table_exists(&store.conn, "emergency_stop"));
+        for kind in RecordKind::ALL {
+            assert!(table_exists(&store.conn, kind.table_name()));
+        }
+        assert!(store.integrity_check().unwrap());
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn upgrades_v1_database_to_v2_with_backup_and_integrity() {
+        let db = temp_db("upgrade-v1-v2");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
+                CREATE TABLE observations (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    native_id TEXT NOT NULL,
+                    observed_at_ms INTEGER NOT NULL,
+                    occurred_at_ms INTEGER NOT NULL,
+                    payload_digest TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE view_meta (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    view_version INTEGER NOT NULL,
+                    last_observation_seq INTEGER NOT NULL
+                );
+                CREATE TABLE actions (
+                    id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    action_class TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    grant_id TEXT,
+                    payload TEXT NOT NULL,
+                    outcome TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE view_repositories (id TEXT PRIMARY KEY, source_seq INTEGER NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE view_changes (id TEXT PRIMARY KEY, source_seq INTEGER NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE view_revisions (id TEXT PRIMARY KEY, source_seq INTEGER NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE view_proposals (id TEXT PRIMARY KEY, source_seq INTEGER NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE view_candidates (id TEXT PRIMARY KEY, source_seq INTEGER NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE view_checks (id TEXT PRIMARY KEY, source_seq INTEGER NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE view_verdicts (id TEXT PRIMARY KEY, source_seq INTEGER NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE view_attempts (id TEXT PRIMARY KEY, source_seq INTEGER NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE view_incidents (id TEXT PRIMARY KEY, source_seq INTEGER NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE view_landings (id TEXT PRIMARY KEY, source_seq INTEGER NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE view_grants (id TEXT PRIMARY KEY, source_seq INTEGER NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE view_claims (id TEXT PRIMARY KEY, source_seq INTEGER NOT NULL, payload TEXT NOT NULL);
+                INSERT INTO observations
+                    (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+                VALUES ('github', 'github.com', 'acct-1', 'pr/42', 100, 100, 'abc', '{}');
+                INSERT INTO actions
+                    (id, idempotency_key, action_class, state, actor, account, grant_id, payload, outcome, created_at_ms, updated_at_ms)
+                VALUES ('act-v1', 'idem-v1', 'A1', 'confirmed', 'alice', 'acct-1', 'grant-old', '{}', 'ok', 100, 101);
+                INSERT INTO view_grants (id, source_seq, payload) VALUES ('g-old', 1, '{}');
+                INSERT INTO view_claims (id, source_seq, payload) VALUES ('c-old', 1, '{}');
+                INSERT INTO schema_migrations (version) VALUES (1);
+                PRAGMA user_version = 1;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let store = SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 2);
+        assert!(store.integrity_check().unwrap());
+        assert!(!table_exists(&store.conn, "view_grants"));
+        assert!(!table_exists(&store.conn, "view_claims"));
+        assert!(table_exists(&store.conn, "grants"));
+        assert!(table_exists(&store.conn, "claims"));
+        assert!(table_exists(&store.conn, "emergency_stop"));
+        assert_eq!(store.observation_count().unwrap(), 1);
+        assert_eq!(store.list_actions().unwrap().len(), 1);
+        assert!(!store.emergency_stop_state().unwrap().halted);
+
+        let backup = backup_path_for(&db, 1);
+        assert!(
+            backup.exists(),
+            "expected pre-migration backup at {backup:?}"
+        );
+        let backup_conn =
+            Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let backup_version: u32 = backup_conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(backup_version, 1);
+        assert!(table_exists(&backup_conn, "view_grants"));
+        assert!(table_exists(&backup_conn, "view_claims"));
+
+        drop(backup_conn);
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn clear_views_and_rebuild_views_preserve_authoritative_tables() {
+        let db = temp_db("preserve-authority");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        store
+            .append_observation(&obs("pr/1", r#"{"title":"one"}"#, 10))
+            .unwrap();
+        store
+            .record_action(&NewAction {
+                id: "act-1".to_owned(),
+                idempotency_key: "idem-1".to_owned(),
+                action_class: "A1".to_owned(),
+                state: "confirmed".to_owned(),
+                actor: "agent-1".to_owned(),
+                account: "acct-1".to_owned(),
+                grant_id: Some("grant-1".to_owned()),
+                payload: "{}".to_owned(),
+                outcome: Some("ok".to_owned()),
+                created_at_ms: 20,
+                updated_at_ms: 21,
+            })
+            .unwrap();
+
+        store
+            .create_grant(&sample_grant("grant-1", "agent-1", 100, 10_000))
+            .unwrap();
+        store
+            .create_grant(&sample_grant("grant-2", "agent-2", 110, 10_000))
+            .unwrap();
+        store.revoke_grant("grant-2", 200, "manual revoke").unwrap();
+        store
+            .acquire_claim(
+                &sample_claim("claim-1", "agent-1", "incident", "inc-1", true, 150, 5_000),
+                150,
+            )
+            .unwrap();
+        store
+            .trigger_emergency_stop("operator", 300, "halt before rebuild")
+            .unwrap();
+
+        let grants_before = store.list_grants().unwrap();
+        let claims_before = store.list_claims().unwrap();
+        let stop_before = store.emergency_stop_state().unwrap();
+        let actions_before = store.list_actions().unwrap();
+
+        let projector = |o: &Observation| {
+            vec![DerivedRecord {
+                kind: RecordKind::Proposal,
+                id: o.native_id.clone(),
+                source_seq: o.seq,
+                payload: o.payload.clone(),
+            }]
+        };
+
+        store.rebuild_views(1, projector).unwrap();
+        assert_eq!(store.list_grants().unwrap(), grants_before);
+        assert_eq!(store.list_claims().unwrap(), claims_before);
+        assert_eq!(store.emergency_stop_state().unwrap(), stop_before);
+        assert_eq!(store.list_actions().unwrap(), actions_before);
+
+        store.clear_views().unwrap();
+        assert_eq!(store.list_grants().unwrap(), grants_before);
+        assert_eq!(store.list_claims().unwrap(), claims_before);
+        assert_eq!(store.emergency_stop_state().unwrap(), stop_before);
+        assert_eq!(store.list_actions().unwrap(), actions_before);
+
+        store.rebuild_views(2, projector).unwrap();
+        assert_eq!(store.list_grants().unwrap(), grants_before);
+        assert_eq!(store.list_claims().unwrap(), claims_before);
+        assert_eq!(store.emergency_stop_state().unwrap(), stop_before);
+        assert_eq!(store.list_actions().unwrap(), actions_before);
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn grant_lifecycle_preserves_revoked_rows_for_audit() {
+        let db = temp_db("grant-lifecycle");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        let g1 = store
+            .create_grant(&sample_grant("grant-1", "agent-a", 100, 1_000))
+            .unwrap();
+        let g2 = store
+            .create_grant(&sample_grant("grant-2", "agent-b", 110, 500))
+            .unwrap();
+        assert_eq!(store.get_grant("grant-1").unwrap(), Some(g1.clone()));
+
+        let dup = store
+            .create_grant(&sample_grant("grant-1", "agent-c", 120, 2_000))
+            .unwrap_err();
+        assert!(matches!(dup, StoreError::Conflict(_)));
+
+        assert_eq!(store.list_active_grants(200).unwrap().len(), 2);
+        assert_eq!(store.list_active_grants(600).unwrap(), vec![g1.clone()]);
+
+        let revoked = store
+            .revoke_grant("grant-1", 300, "operator revoked")
+            .unwrap();
+        assert_eq!(revoked.revoked_at_ms, Some(300));
+        assert_eq!(revoked.revoked_reason.as_deref(), Some("operator revoked"));
+
+        // Row is retained for auditability.
+        assert_eq!(store.get_grant("grant-1").unwrap(), Some(revoked));
+        assert_eq!(store.list_grants().unwrap().len(), 2);
+        assert_eq!(store.list_active_grants(350).unwrap(), vec![g2]);
+
+        let double_revoke = store
+            .revoke_grant("grant-1", 350, "second revoke")
+            .unwrap_err();
+        assert!(matches!(double_revoke, StoreError::Conflict(_)));
+
+        let missing = store
+            .revoke_grant("grant-missing", 350, "nope")
+            .unwrap_err();
+        assert!(matches!(missing, StoreError::NotFound(_)));
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn exclusive_incident_claims_enforce_uniqueness_and_cas() {
+        let db = temp_db("claim-exclusivity");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        // Non-exclusive incident claims are invalid.
+        let invalid = store
+            .acquire_claim(
+                &sample_claim("c-bad", "agent-a", "incident", "inc-1", false, 100, 500),
+                100,
+            )
+            .unwrap_err();
+        assert!(matches!(invalid, StoreError::InvalidInput(_)));
+
+        // First agent claims incident/inc-1.
+        let c1 = store
+            .acquire_claim(
+                &sample_claim("c-1", "agent-a", "incident", "inc-1", true, 100, 500),
+                100,
+            )
+            .unwrap();
+        assert_eq!(c1.version, 1);
+
+        // Second agent cannot claim the same active incident.
+        let conflict = store
+            .acquire_claim(
+                &sample_claim("c-2", "agent-b", "incident", "inc-1", true, 200, 800),
+                200,
+            )
+            .unwrap_err();
+        assert!(matches!(conflict, StoreError::Conflict(_)));
+
+        // CAS heartbeat rejects wrong owner or wrong version, accepts matching version.
+        assert!(matches!(
+            store.heartbeat_claim("c-1", "agent-b", 1, 250, 700),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.heartbeat_claim("c-1", "agent-a", 2, 250, 700),
+            Err(StoreError::Conflict(_))
+        ));
+        let c1_renewed = store
+            .heartbeat_claim("c-1", "agent-a", 1, 250, 700)
+            .unwrap();
+        assert_eq!(c1_renewed.version, 2);
+        assert_eq!(c1_renewed.expires_at_ms, 700);
+
+        // Still blocked before the renewed expiry.
+        assert!(matches!(
+            store.acquire_claim(
+                &sample_claim("c-2", "agent-b", "incident", "inc-1", true, 650, 1_000),
+                650,
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+
+        // Once expired at t=700, old owner cannot heartbeat and new agent can take over.
+        assert!(matches!(
+            store.heartbeat_claim("c-1", "agent-a", 2, 700, 900),
+            Err(StoreError::Conflict(_))
+        ));
+        let c2 = store
+            .acquire_claim(
+                &sample_claim("c-2", "agent-b", "incident", "inc-1", true, 700, 1_200),
+                700,
+            )
+            .unwrap();
+        assert_eq!(c2.version, 1);
+
+        let c1_after = store.get_claim("c-1").unwrap().unwrap();
+        assert_eq!(c1_after.released_at_ms, Some(700));
+        assert_eq!(c1_after.version, 3);
+
+        // Release with CAS allows a third agent to acquire immediately.
+        assert!(matches!(
+            store.release_claim("c-2", "agent-b", 99, 800),
+            Err(StoreError::Conflict(_))
+        ));
+        let c2_released = store.release_claim("c-2", "agent-b", 1, 800).unwrap();
+        assert_eq!(c2_released.released_at_ms, Some(800));
+        assert_eq!(c2_released.version, 2);
+
+        let c3 = store
+            .acquire_claim(
+                &sample_claim("c-3", "agent-c", "incident", "inc-1", true, 800, 1_500),
+                800,
+            )
+            .unwrap();
+        assert_eq!(c3.owner, "agent-c");
+
+        // Advisory claims on ordinary changes allow multiple concurrent holders.
+        store
+            .acquire_claim(
+                &sample_claim("adv-1", "agent-a", "change", "chg-1", false, 800, 1_500),
+                800,
+            )
+            .unwrap();
+        store
+            .acquire_claim(
+                &sample_claim("adv-2", "agent-b", "change", "chg-1", false, 810, 1_500),
+                810,
+            )
+            .unwrap();
+        assert_eq!(store.list_active_claims(850).unwrap().len(), 3);
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn trigger_emergency_stop_atomically_halts_grants_and_claims() {
+        let db = temp_db("emergency-stop");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        assert!(!store.emergency_stop_state().unwrap().halted);
+
+        store
+            .create_grant(&sample_grant("g-active-1", "agent-1", 100, 10_000))
+            .unwrap();
+        store
+            .create_grant(&sample_grant("g-active-2", "agent-2", 110, 10_000))
+            .unwrap();
+        store
+            .create_grant(&sample_grant("g-prior-revoked", "agent-3", 120, 10_000))
+            .unwrap();
+        store
+            .revoke_grant("g-prior-revoked", 200, "earlier revoke")
+            .unwrap();
+
+        store
+            .acquire_claim(
+                &sample_claim(
+                    "c-active-1",
+                    "agent-1",
+                    "incident",
+                    "inc-1",
+                    true,
+                    150,
+                    10_000,
+                ),
+                150,
+            )
+            .unwrap();
+        store
+            .acquire_claim(
+                &sample_claim(
+                    "c-active-2",
+                    "agent-2",
+                    "change",
+                    "chg-9",
+                    false,
+                    160,
+                    10_000,
+                ),
+                160,
+            )
+            .unwrap();
+        store
+            .acquire_claim(
+                &sample_claim(
+                    "c-prior-released",
+                    "agent-3",
+                    "incident",
+                    "inc-2",
+                    true,
+                    170,
+                    10_000,
+                ),
+                170,
+            )
+            .unwrap();
+        store
+            .release_claim("c-prior-released", "agent-3", 1, 250)
+            .unwrap();
+
+        let outcome = store
+            .trigger_emergency_stop("operator-1", 5_000, "runaway queue")
+            .unwrap();
+        assert_eq!(
+            outcome.state,
+            EmergencyStopState {
+                halted: true,
+                triggered_by: Some("operator-1".to_owned()),
+                triggered_at_ms: Some(5_000),
+                reason: Some("runaway queue".to_owned()),
+            }
+        );
+        assert_eq!(outcome.revoked_grants, 2);
+        assert_eq!(outcome.released_claims, 2);
+        assert_eq!(store.emergency_stop_state().unwrap(), outcome.state);
+
+        // Active grants and claims are now empty, while historical rows remain intact.
+        assert!(store.list_active_grants(5_000).unwrap().is_empty());
+        assert!(store.list_active_claims(5_000).unwrap().is_empty());
+        assert_eq!(store.list_grants().unwrap().len(), 3);
+        assert_eq!(store.list_claims().unwrap().len(), 3);
+
+        // Already-revoked grant preserves its original revocation metadata.
+        let prior_grant = store.get_grant("g-prior-revoked").unwrap().unwrap();
+        assert_eq!(prior_grant.revoked_at_ms, Some(200));
+        assert_eq!(
+            prior_grant.revoked_reason.as_deref(),
+            Some("earlier revoke")
+        );
+
+        // Newly revoked grants carry the emergency-stop timestamp and reason.
+        let g1 = store.get_grant("g-active-1").unwrap().unwrap();
+        assert_eq!(g1.revoked_at_ms, Some(5_000));
+        assert_eq!(g1.revoked_reason.as_deref(), Some("runaway queue"));
+
+        // Active claims were released and their versions incremented.
+        let c1 = store.get_claim("c-active-1").unwrap().unwrap();
+        assert_eq!(c1.released_at_ms, Some(5_000));
+        assert_eq!(c1.version, 2);
+
+        // Clearing emergency stop clears only the halt flag, never un-revoking grants.
+        let cleared = store.clear_emergency_stop().unwrap();
+        assert!(!cleared.halted);
+        assert!(store.list_active_grants(5_000).unwrap().is_empty());
+
+        drop(store);
         cleanup(&db);
     }
 }

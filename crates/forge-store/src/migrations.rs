@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -39,7 +39,7 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
     let mut version = current;
     while version < CURRENT_SCHEMA_VERSION {
         let next = version + 1;
-        if version > 0 {
+        if current > 0 && version > 0 {
             let backup = backup_path_for(db_path, version);
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             std::fs::copy(db_path, &backup)?;
@@ -112,6 +112,74 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
                 );
                 tx.execute_batch(&sql)?;
             }
+
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?1)",
+                [version],
+            )?;
+            tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+            tx.commit()?;
+            Ok(())
+        }
+        2 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                r#"
+                DROP TABLE IF EXISTS view_grants;
+                DROP TABLE IF EXISTS view_claims;
+
+                CREATE TABLE IF NOT EXISTS grants (
+                    id TEXT PRIMARY KEY,
+                    actor TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    action_class TEXT NOT NULL,
+                    allowed_action_kinds TEXT NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    rate_limit INTEGER NOT NULL CHECK (rate_limit >= 0),
+                    created_at_ms INTEGER NOT NULL,
+                    revoked_at_ms INTEGER,
+                    revoked_reason TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_grants_active
+                    ON grants (actor, repository, action_class, expires_at_ms)
+                    WHERE revoked_at_ms IS NULL;
+
+                CREATE TABLE IF NOT EXISTS claims (
+                    id TEXT PRIMARY KEY,
+                    owner TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    target_kind TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    exclusive INTEGER NOT NULL CHECK (exclusive IN (0, 1)),
+                    expires_at_ms INTEGER NOT NULL,
+                    heartbeat_at_ms INTEGER NOT NULL,
+                    released_at_ms INTEGER,
+                    version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+                    CHECK (target_kind != 'incident' OR exclusive = 1)
+                );
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_exclusive_incident
+                    ON claims (target_kind, target_id)
+                    WHERE (target_kind = 'incident' OR exclusive = 1) AND released_at_ms IS NULL;
+
+                CREATE INDEX IF NOT EXISTS idx_claims_target_active
+                    ON claims (target_kind, target_id, expires_at_ms)
+                    WHERE released_at_ms IS NULL;
+
+                CREATE TABLE IF NOT EXISTS emergency_stop (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    halted INTEGER NOT NULL CHECK (halted IN (0, 1)),
+                    triggered_by TEXT,
+                    triggered_at_ms INTEGER,
+                    reason TEXT
+                );
+
+                INSERT OR IGNORE INTO emergency_stop
+                    (singleton, halted, triggered_by, triggered_at_ms, reason)
+                VALUES (1, 0, NULL, NULL, NULL);
+                "#,
+            )?;
 
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?1)",
