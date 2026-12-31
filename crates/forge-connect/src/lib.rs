@@ -2,16 +2,32 @@
 
 pub mod account;
 pub mod action;
+pub mod auth;
+pub mod contract;
 mod credentials;
+pub mod fixture;
+pub mod forgejo;
 pub mod github;
 pub mod mergify;
 pub mod model;
 pub mod queue_control;
+pub mod review;
 pub mod stop;
 
 pub use account::{
     AccountIdentity, CredentialRef, CredentialStore, CredentialStoreError, CredentialToken,
     ForgeProvider, InMemoryCredentialStore,
+};
+pub use contract::{
+    ActionResult, CapabilityDenial, CapabilityEntry as ConnectorCapabilityEntry, CapabilityKind,
+    CapabilityReport, CapabilitySupport as ConnectorCapabilitySupport, ChangedPage, Connector,
+    ConnectorAction, ConnectorError, ConnectorIdentity, ConnectorRecord, ConnectorRegistry,
+    ConnectorScope, ListChangedRequest, RecordRef,
+};
+pub use forgejo::{
+    CapabilityEntry, CapabilitySupport, CommentRecord, CommentSide, CurlForgejoTransport,
+    ForgeFlavor, ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, HostCapabilities,
+    HostIdentity, RepositoryRecord, ReviewRecord, UnsupportedActionError, detect_flavor,
 };
 pub use github::{
     DEFAULT_GITHUB_HOST, GhCliAccountConfig, GhCliConfigTransport, GhCliTransport, GitHubConnector,
