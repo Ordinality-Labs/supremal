@@ -25,6 +25,7 @@ pub mod push;
 pub mod queue_control;
 pub mod refresh;
 pub mod rehearsal;
+pub mod repo_import;
 pub mod report;
 pub mod result_applicability;
 pub mod review;
