@@ -5,6 +5,7 @@ use forge_server::views::{self, redact_secrets};
 use forge_store::{SqliteStore, StorageConfig};
 
 mod auth;
+mod budget;
 mod claim;
 mod classify;
 mod diff;
@@ -49,6 +50,7 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "auth" => return auth::run(&args[1..]),
+        "budget" => return budget::run(&args[1..]),
         "classify" => return classify::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
