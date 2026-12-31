@@ -3,6 +3,13 @@
 //! All Git invocations disable hooks, filters, external diff tools, fsmonitor,
 //! and submodule recursion, and strip credentials except when fetching.
 
+pub mod derived;
+mod open_rehearsal;
+pub use open_rehearsal::{
+    CacheKey, Comparison, Coverage, LandingComparison, MergeKind, Rehearsal, RehearsalCache,
+    RehearsalError, RehearsalLimits, local_heads, rehearse, resolve_commits, share_history,
+};
+
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod rehearsal;
+pub mod sandbox;
 pub use rehearsal::{QueuedHead, TrunkCheckCommand};
 
 pub(crate) static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -302,7 +310,7 @@ impl ManagedMirror {
         fs::create_dir_all(&scratch)?;
         let _guard = ScratchGuard {
             path: scratch.clone(),
-            _lease: lease,
+            _lease: Some(lease),
         };
 
         let objects_dir = self.mirror_dir.join("objects");
@@ -405,7 +413,7 @@ impl Drop for WorktreeGuard {
 
 pub(crate) struct ScratchGuard {
     pub(crate) path: PathBuf,
-    pub(crate) _lease: fs::File,
+    pub(crate) _lease: Option<fs::File>,
 }
 
 impl Drop for ScratchGuard {
