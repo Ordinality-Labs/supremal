@@ -100,10 +100,11 @@ fn clean(value: &mut Value, credential: Option<&str>, in_headers: bool) {
                 if sensitive_header(key) || (header_entry && key == "value") {
                     *value = Value::String(REDACTED.to_owned());
                 } else {
+                    let key = key.to_ascii_lowercase();
                     clean(
                         value,
                         credential,
-                        key.to_ascii_lowercase().contains("header"),
+                        key.contains("header") && !key.ends_with("names"),
                     );
                 }
             }
@@ -255,6 +256,18 @@ mod tests {
         clean_fixture_value(&mut value);
         assert_eq!(value["topics"], json!(["cookie", "rust"]));
         assert_eq!(value["headers"], json!([["cookie", REDACTED]]));
+    }
+
+    #[test]
+    fn preserves_header_name_lists() {
+        let names = json!({
+            "request_header_names": ["Cookie", "Accept"],
+            "header_names": ["Authorization", "Content-Type"],
+            "responseHeaderNames": ["Set-Cookie", "Vary"],
+        });
+        let mut cleaned = names.clone();
+        clean_fixture_value(&mut cleaned);
+        assert_eq!(cleaned, names);
     }
 
     #[test]
