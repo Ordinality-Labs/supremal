@@ -74,7 +74,7 @@ pub struct CatchUpPlan {
     pub resume_after_seq: i64,
 }
 
-/// Persistent checkpoint state for `ord-forge serve`.
+/// Persistent checkpoint state for `sup serve`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceCheckpoint {
     pub last_poll_ms: u64,

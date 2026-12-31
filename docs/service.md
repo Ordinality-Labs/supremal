@@ -1,6 +1,6 @@
 # Local service and optional login startup (ORD-18)
 
-`ord-forge serve` runs locally with no open network ports:
+`sup serve` runs locally with no open network ports:
 
 - Keeps repository observations current and judges new trunk commits.
 - Emits desktop notifications only for: a new incident, a changed blocker, or a new decision. Everything else stays quiet. One incident produces one notification, however many batches fail.
@@ -14,7 +14,7 @@
 Register a logon task with `schtasks`:
 
 ```powershell
-schtasks /Create /TN "SupremalService" /SC ONLOGON /TR "ord-forge.exe serve" /RL LIMITED
+schtasks /Create /TN "SupremalService" /SC ONLOGON /TR "sup.exe serve" /RL LIMITED
 ```
 
 ### Linux (systemd user unit)
@@ -26,7 +26,7 @@ Create `~/.config/systemd/user/supremal.service`:
 Description=Supremal local service
 
 [Service]
-ExecStart=%h/.local/bin/ord-forge serve
+ExecStart=%h/.local/bin/sup serve
 Restart=on-failure
 
 [Install]

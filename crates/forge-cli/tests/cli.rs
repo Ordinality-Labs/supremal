@@ -7,10 +7,10 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::windows::ffi::OsStringExt;
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ord-forge"))
+    Command::new(env!("CARGO_BIN_EXE_sup"))
         .args(args)
         .output()
-        .expect("run ord-forge")
+        .expect("run sup")
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn non_unicode_argument_exits_with_usage_error() {
     #[cfg(windows)]
     let invalid = std::ffi::OsString::from_wide(&[0xd800]);
 
-    let out = Command::new(env!("CARGO_BIN_EXE_ord-forge"))
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
         .arg("why")
         .arg(invalid)
         .output()
@@ -176,6 +176,103 @@ fn landing_report_uses_the_cli_dispatch_and_envelope() {
     ] {
         assert_eq!(run(args).status.code(), Some(64));
     }
+}
+
+#[test]
+fn suggest_order_without_observations_is_explicitly_advisory() {
+    let text = run(&["suggest", "order"]);
+    assert_eq!(text.status.code(), Some(0));
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("Advice only. The queue still decides."));
+    assert!(text.contains("No rehearsal observations available."));
+
+    let json = run(&["suggest", "order", "--json"]);
+    assert_eq!(json.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "schema": "ordinality.forge.v1",
+            "command": "suggest order",
+            "ok": true,
+            "data": {
+                "advisory": true,
+                "notice": "Advice only. The queue still decides.",
+                "ordered": [],
+                "combine": [],
+                "unrehearsed": [],
+            },
+        })
+    );
+}
+
+#[test]
+fn suggest_order_renders_rehearsal_evidence_in_text_and_json() {
+    let input = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/rehearsal.json");
+    let text = run(&["suggest", "order", "--input", input]);
+    assert_eq!(text.status.code(), Some(0));
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("1. leaf-a:"));
+    assert!(text.contains("3. hub:"));
+    assert!(text.contains("Combine hub and leaf-a (worker):"));
+    assert!(text.contains("Not rehearsed pending: timed out"));
+
+    let json = run(&["suggest", "order", "--input", input, "--json"]);
+    assert_eq!(json.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let data = &body["data"];
+    assert_eq!(data["ordered"][0]["id"], "leaf-a");
+    assert_eq!(data["ordered"][1]["id"], "leaf-b");
+    assert!(
+        data["ordered"][1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("integration")
+    );
+    assert_eq!(data["ordered"][2]["id"], "hub");
+    assert_eq!(
+        data["unrehearsed"],
+        serde_json::json!([{"id": "pending", "reason": "timed out"}])
+    );
+    let combine = &data["combine"][0];
+    assert_eq!(combine["agent"], "worker");
+    let reason = combine["reason"].as_str().unwrap();
+    assert!(reason.contains("baseline.json") && reason.contains("rebuild baseline"));
+}
+
+#[test]
+fn suggest_order_rejects_bad_arguments_and_unreadable_or_invalid_input() {
+    for args in [
+        &["suggest"][..],
+        &["suggest", "order", "extra"][..],
+        &["suggest", "order", "--input", "--json"][..],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(64));
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .contains("Usage: sup suggest order")
+        );
+    }
+    let missing = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/nonexistent.json");
+    let out = run(&["suggest", "order", "--input", missing, "--json"]);
+    assert_eq!(out.status.code(), Some(74));
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["data"]["error"], "cannot read rehearsal input");
+
+    let malformed = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    let out = run(&["suggest", "order", "--input", malformed, "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert!(
+        body["data"]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid rehearsal input")
+    );
 }
 
 #[test]
