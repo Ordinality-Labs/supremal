@@ -191,6 +191,25 @@ pub struct RepositoryAccountBinding {
     pub updated_at_ms: i64,
 }
 
+/// Persisted per-account API rate-budget state.
+///
+/// Keyed only by `(provider, instance, account)` permanent identity; never
+/// stores tokens or secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateBudgetRecord {
+    pub provider: String,
+    pub instance: String,
+    pub account: String,
+    pub hourly_limit: u32,
+    pub window_start_ms: i64,
+    pub spent: u32,
+    pub last_remaining: Option<u32>,
+    pub remote_limit: Option<u32>,
+    pub reset_at_ms: Option<i64>,
+    pub reset_at_raw: Option<String>,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantRecord {
     pub id: String,
