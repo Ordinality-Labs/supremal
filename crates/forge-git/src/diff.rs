@@ -1,0 +1,577 @@
+//! Read-only review diffs from local Git objects.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::{Command, Output};
+
+use forge_core::derived::DerivedFileConfig;
+use forge_core::diff::{
+    CommentAnchor, DEFAULT_MIN_MOVE_LINES, DiffLimits, FileChangeKind, FileDiff, FileKind,
+    ImageBlob, ReviewDiff, classify_file_kind, detect_moved_code, diff_since_last_review,
+    parse_unified_diff, relocate_comments,
+};
+
+use crate::{GitError, safe_git_command, validate_safe_rev};
+
+pub type DiffError = GitError;
+
+pub fn compare_revisions(
+    repo: &Path,
+    base_rev: &str,
+    head_rev: &str,
+    derived: &DerivedFileConfig,
+    limits: &DiffLimits,
+    anchors: &[CommentAnchor],
+) -> Result<ReviewDiff, DiffError> {
+    let base = commit(repo, base_rev)?;
+    let head = commit(repo, head_rev)?;
+    let mut files = patch(repo, &base, &head, derived, limits)?;
+    detect_moved_code(&mut files, DEFAULT_MIN_MOVE_LINES);
+    for file in &mut files {
+        load_images(repo, &base, &head, file, limits)?;
+    }
+    let contents = anchor_contents(repo, &head, anchors, &files, limits)?;
+    Ok(ReviewDiff {
+        base_rev: base_rev.into(),
+        head_rev: head_rev.into(),
+        compared_against_rev: None,
+        trunk_changes_removed: false,
+        total_files: files.len(),
+        total_additions: files.iter().map(|file| file.additions).sum(),
+        total_deletions: files.iter().map(|file| file.deletions).sum(),
+        comments: relocate_comments(anchors, &files, &contents),
+        files,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compare_since_last_review(
+    repo: &Path,
+    old_base: &str,
+    old_head: &str,
+    new_base: &str,
+    new_head: &str,
+    derived: &DerivedFileConfig,
+    limits: &DiffLimits,
+    anchors: &[CommentAnchor],
+) -> Result<ReviewDiff, DiffError> {
+    let (old_base_id, old_head_id) = (commit(repo, old_base)?, commit(repo, old_head)?);
+    let (new_base_id, new_head_id) = (commit(repo, new_base)?, commit(repo, new_head)?);
+    let old = patch(repo, &old_base_id, &old_head_id, derived, limits)?;
+    let new = patch(repo, &new_base_id, &new_head_id, derived, limits)?;
+    let mut review = diff_since_last_review(&old, &new, old_head, new_head);
+    review.base_rev = new_base.into();
+    detect_moved_code(&mut review.files, DEFAULT_MIN_MOVE_LINES);
+    let current_paths: BTreeSet<_> = new.iter().map(|file| file.path.as_str()).collect();
+    for file in &mut review.files {
+        let before = if current_paths.contains(file.path.as_str()) {
+            &new_base_id
+        } else {
+            &old_head_id
+        };
+        load_images(repo, before, &new_head_id, file, limits)?;
+    }
+    if !anchors.is_empty() {
+        let rewrites = patch(repo, &old_head_id, &new_head_id, derived, limits)?;
+        let contents = anchor_contents(repo, &new_head_id, anchors, &rewrites, limits)?;
+        review.comments = relocate_comments(anchors, &rewrites, &contents);
+    }
+    Ok(review)
+}
+
+pub fn read_derived_config(repo: &Path, revision: &str) -> Result<DerivedFileConfig, DiffError> {
+    let rev = commit(repo, revision)?;
+    let path = ".supremal.json";
+    let Some(size) = blob_size(repo, &rev, path)? else {
+        return Ok(DerivedFileConfig::default());
+    };
+    if size > DiffLimits::default().max_file_bytes {
+        return Err(GitError::InvalidArg(
+            "derived file configuration exceeds the size limit".into(),
+        ));
+    }
+    let bytes = show_blob(repo, &rev, path)?;
+    crate::derived::parse_diff_rules(&bytes)
+        .map_err(|error| GitError::InvalidArg(error.to_string()))
+}
+
+fn git(repo: &Path, args: &[&str]) -> Command {
+    let mut cmd = safe_git_command(Some(repo), args, None, false);
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "");
+    cmd
+}
+
+fn checked(args: &[&str], output: Output) -> Result<Vec<u8>, DiffError> {
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(GitError::CommandFailed {
+            args: args.iter().map(|s| (*s).into()).collect(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+fn commit(repo: &Path, revision: &str) -> Result<String, DiffError> {
+    validate_safe_rev("revision", revision)?;
+    let rev = format!("{revision}^{{commit}}");
+    let args = ["rev-parse", "--verify", "--end-of-options", &rev];
+    let data = checked(&args, git(repo, &args).output()?)?;
+    let oid = std::str::from_utf8(&data).unwrap_or_default().trim();
+    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(GitError::InvalidArg(
+            "Git did not return a commit ID".into(),
+        ));
+    }
+    Ok(oid.into())
+}
+
+fn patch(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    derived: &DerivedFileConfig,
+    limits: &DiffLimits,
+) -> Result<Vec<FileDiff>, DiffError> {
+    let args = [
+        "diff",
+        "-M",
+        "-C",
+        "-U3",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--submodule=short",
+        "--no-relative",
+        base,
+        head,
+        "--",
+    ];
+    let bytes = checked(&args, git(repo, &args).output()?)?;
+    Ok(parse_unified_diff(
+        &String::from_utf8_lossy(&bytes),
+        derived,
+        limits,
+    ))
+}
+
+fn blob_size(repo: &Path, revision: &str, path: &str) -> Result<Option<usize>, DiffError> {
+    if path.contains('\0') {
+        return Ok(None);
+    }
+    let object = format!("{revision}:{path}");
+    let args = ["cat-file", "-t", &object];
+    let output = git(repo, &args).output()?;
+    if !output.status.success() || output.stdout.trim_ascii() != b"blob" {
+        return Ok(None);
+    }
+    let args = ["cat-file", "-s", &object];
+    let size = checked(&args, git(repo, &args).output()?)?;
+    std::str::from_utf8(&size)
+        .unwrap_or_default()
+        .trim()
+        .parse()
+        .map(Some)
+        .map_err(|_| GitError::InvalidArg("Git did not return a blob size".into()))
+}
+
+fn show_blob(repo: &Path, revision: &str, path: &str) -> Result<Vec<u8>, DiffError> {
+    let object = format!("{revision}:{path}");
+    let args = [
+        "show",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        &object,
+        "--",
+    ];
+    checked(&args, git(repo, &args).output()?)
+}
+
+fn load_images(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    file: &mut FileDiff,
+    limits: &DiffLimits,
+) -> Result<(), DiffError> {
+    if !matches!(file.file_kind, FileKind::Image { .. }) {
+        return Ok(());
+    }
+    if file.change_kind != FileChangeKind::Added {
+        let path = file.old_path.as_deref().unwrap_or(&file.path);
+        file.image_old = image_blob(repo, base, path, limits.max_image_bytes)?;
+    }
+    if file.change_kind != FileChangeKind::Deleted {
+        file.image_new = image_blob(repo, head, &file.path, limits.max_image_bytes)?;
+    }
+    Ok(())
+}
+
+fn image_blob(
+    repo: &Path,
+    rev: &str,
+    path: &str,
+    limit: usize,
+) -> Result<Option<ImageBlob>, DiffError> {
+    let FileKind::Image { mime } = classify_file_kind(path, false) else {
+        return Ok(None);
+    };
+    let Some(byte_size) = blob_size(repo, rev, path)? else {
+        return Ok(None);
+    };
+    let truncated = byte_size > limit;
+    let data_base64 = if truncated {
+        None
+    } else {
+        Some(base64(&show_blob(repo, rev, path)?))
+    };
+    Ok(Some(ImageBlob {
+        mime,
+        byte_size,
+        data_base64,
+        truncated,
+    }))
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let (a, b, c) = (
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        );
+        encoded.push(ALPHABET[(a >> 2) as usize] as char);
+        encoded.push(ALPHABET[((a & 3) << 4 | b >> 4) as usize] as char);
+        encoded.push(if chunk.len() >= 2 {
+            ALPHABET[((b & 15) << 2 | c >> 6) as usize] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() == 3 {
+            ALPHABET[(c & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    encoded
+}
+
+fn anchor_contents(
+    repo: &Path,
+    head: &str,
+    anchors: &[CommentAnchor],
+    files: &[FileDiff],
+    limits: &DiffLimits,
+) -> Result<BTreeMap<String, Vec<String>>, DiffError> {
+    let renames: BTreeMap<_, _> = files
+        .iter()
+        .filter_map(|file| {
+            let FileChangeKind::Renamed { from, .. } = &file.change_kind else {
+                return None;
+            };
+            Some((from.as_str(), file.path.as_str()))
+        })
+        .collect();
+    let paths: BTreeSet<_> = anchors
+        .iter()
+        .map(|anchor| {
+            renames
+                .get(anchor.path.as_str())
+                .copied()
+                .unwrap_or(&anchor.path)
+        })
+        .collect();
+    let mut contents = BTreeMap::new();
+    for path in paths {
+        if blob_size(repo, head, path)?.is_some_and(|size| size <= limits.max_file_bytes)
+            && let Ok(text) = String::from_utf8(show_blob(repo, head, path)?)
+        {
+            let lines = text.split_terminator('\n').map(str::to_owned).collect();
+            contents.insert(path.into(), lines);
+        }
+    }
+    Ok(contents)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::Ordering;
+
+    use forge_core::diff::{CommentPlacement, CommentSide, DiffLineKind, to_split_rows};
+
+    use super::*;
+    use crate::{NEXT_TEMP_ID, ScratchGuard};
+
+    struct Repo(ScratchGuard);
+
+    impl Repo {
+        fn new() -> Self {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("sup-diff-{}-{id}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            let repo = Self(ScratchGuard { path, _lease: None });
+            repo.git(&["init", "-b", "main"]);
+            repo.git(&["config", "user.name", "Test"]);
+            repo.git(&["config", "user.email", "test@example.invalid"]);
+            repo
+        }
+
+        fn git(&self, args: &[&str]) -> Vec<u8> {
+            checked(args, git(&self.0.path, args).output().unwrap()).unwrap()
+        }
+
+        fn put(&self, path: &str, data: impl AsRef<[u8]>) {
+            fs::write(self.0.path.join(path), data).unwrap();
+        }
+
+        fn commit(&self) -> String {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-m", "fixture"]);
+            commit(&self.0.path, "HEAD").unwrap()
+        }
+
+        fn review(&self, base: &str, head: &str, limit: usize) -> ReviewDiff {
+            compare_revisions(
+                &self.0.path,
+                base,
+                head,
+                &DerivedFileConfig::default(),
+                &DiffLimits {
+                    max_image_bytes: limit,
+                    ..DiffLimits::default()
+                },
+                &[],
+            )
+            .unwrap()
+        }
+
+        fn since(
+            &self,
+            old_base: &str,
+            old_head: &str,
+            new_base: &str,
+            anchors: &[CommentAnchor],
+        ) -> ReviewDiff {
+            compare_since_last_review(
+                &self.0.path,
+                old_base,
+                old_head,
+                new_base,
+                "HEAD",
+                &DerivedFileConfig::default(),
+                &DiffLimits::default(),
+                anchors,
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn reads_real_patches_and_bounds_local_image_blobs() {
+        const PNG: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15,
+            0, 1, 5, 1, 1, 39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let repo = Repo::new();
+        repo.put("old name.txt", "unique rename content\n");
+        repo.put("source", "before\nalpha\nbeta\ngamma\nafter\n");
+        repo.put("destination", "start\n");
+        repo.put("pair", "before\nold\nafter\n");
+        let base = repo.commit();
+        repo.git(&["mv", "old name.txt", "new name.txt"]);
+        repo.put("source", "before\nafter\n");
+        repo.put("destination", "start\nalpha\nbeta\ngamma\n");
+        repo.put("pair", "before\nnew\nafter\n");
+        repo.put("picture.png", PNG);
+        repo.put(
+            "picture.svg",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"/>\n",
+        );
+        repo.put("plain.bin", [0, 1, 2]);
+        let head = repo.commit();
+        let review = repo.review(&base, &head, PNG.len());
+        let file = |path| review.files.iter().find(|f| f.path == path).unwrap();
+        assert_eq!(review.total_files, 7);
+        assert_eq!(
+            file("new name.txt").old_path.as_deref(),
+            Some("old name.txt")
+        );
+        assert!(matches!(
+            file("new name.txt").change_kind,
+            FileChangeKind::Renamed {
+                similarity: 100,
+                ..
+            }
+        ));
+        let hunk = &file("pair").hunks[0];
+        assert_eq!(hunk.lines[1].text, "old");
+        assert_eq!(hunk.lines[2].text, "new");
+        let rows = to_split_rows(hunk);
+        assert_eq!(rows[1].left.as_ref().unwrap().text, "old");
+        assert_eq!(rows[1].right.as_ref().unwrap().text, "new");
+        let DiffLineKind::MovedFrom { group_id } = file("source").hunks[0].lines[1].kind else {
+            panic!("no move")
+        };
+        assert_eq!(
+            file("destination").hunks[0].lines[1].kind,
+            DiffLineKind::MovedTo { group_id }
+        );
+        assert_eq!(file("plain.bin").file_kind, FileKind::Binary);
+        assert_eq!(file("picture.svg").file_kind, FileKind::Text);
+        assert!(file("picture.svg").image_new.is_none());
+        let png = file("picture.png");
+        assert!(png.image_old.is_none());
+        assert_eq!(png.image_new, Some(ImageBlob {
+            mime: "image/png".into(), byte_size: PNG.len(), truncated: false,
+            data_base64: Some("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into()),
+        }));
+        let limited = repo.review(&base, &head, PNG.len() - 1);
+        let blob = limited
+            .files
+            .iter()
+            .find_map(|f| f.image_new.as_ref())
+            .unwrap();
+        assert!(blob.truncated && blob.data_base64.is_none());
+        assert_eq!(blob.byte_size, PNG.len());
+        let removed = repo.review(&head, &base, PNG.len());
+        let png = removed
+            .files
+            .iter()
+            .find(|f| f.path == "picture.png")
+            .unwrap();
+        assert!(png.image_old.is_some() && png.image_new.is_none());
+    }
+
+    fn rebased() -> (Repo, String, String, String) {
+        let repo = Repo::new();
+        repo.put(
+            "review.txt",
+            "before\ntarget\nafter\nlong stable content for rename detection\n",
+        );
+        let old_base = repo.commit();
+        repo.git(&["checkout", "-b", "review"]);
+        repo.put("feature.txt", "reviewed feature\n");
+        let old_head = repo.commit();
+        repo.git(&["checkout", "main"]);
+        repo.put("trunk.txt", "unrelated trunk change\n");
+        repo.commit();
+        repo.put(
+            "review.txt",
+            "trunk prefix\nbefore\ntarget\nafter\nlong stable content for rename detection\n",
+        );
+        let new_base = repo.commit();
+        repo.git(&["checkout", "review"]);
+        repo.git(&["rebase", "main"]);
+        (repo, old_base, old_head, new_base)
+    }
+
+    #[test]
+    fn clean_rebase_has_no_review_changes() {
+        let (repo, old_base, old_head, new_base) = rebased();
+        let review = repo.since(&old_base, &old_head, &new_base, &[]);
+        assert!(review.trunk_changes_removed);
+        assert_eq!(
+            review.compared_against_rev.as_deref(),
+            Some(old_head.as_str())
+        );
+        assert_eq!(review.base_rev, new_base);
+        assert_eq!(review.total_files, 0);
+        assert!(review.files.is_empty());
+    }
+
+    #[test]
+    fn shows_only_the_new_edit_after_rebase() {
+        let (repo, old_base, old_head, new_base) = rebased();
+        repo.put("after.txt", "new edit\n");
+        repo.commit();
+        let review = repo.since(&old_base, &old_head, &new_base, &[]);
+        assert!(review.trunk_changes_removed);
+        assert_eq!(review.total_files, 1);
+        assert_eq!(review.files[0].path, "after.txt");
+        assert_eq!(review.files[0].hunks[0].lines[0].text, "new edit");
+    }
+
+    #[test]
+    fn rebase_and_rename_only_relocate_certain_comments() {
+        let (repo, old_base, old_head, new_base) = rebased();
+        let anchor = CommentAnchor {
+            id: "review".into(),
+            author: "Reviewer".into(),
+            body: "Why?".into(),
+            path: "review.txt".into(),
+            revision: old_head.clone(),
+            side: CommentSide::New,
+            line: 2,
+            target_line: "target".into(),
+            context_before: vec!["before".into()],
+            context_after: vec!["after".into()],
+        };
+        let placement = || {
+            repo.since(
+                &old_base,
+                &old_head,
+                &new_base,
+                std::slice::from_ref(&anchor),
+            )
+            .comments
+            .remove(0)
+            .placement
+        };
+        assert_eq!(
+            placement(),
+            CommentPlacement::Current {
+                path: "review.txt".into(),
+                line: 3,
+                side: CommentSide::New
+            }
+        );
+        repo.git(&["mv", "review.txt", "renamed.txt"]);
+        repo.commit();
+        assert_eq!(
+            placement(),
+            CommentPlacement::Current {
+                path: "renamed.txt".into(),
+                line: 3,
+                side: CommentSide::New
+            }
+        );
+        repo.put("renamed.txt", "trunk prefix\nbefore\ntarget\nafter\nlong stable content for rename detection\nbefore\ntarget\nafter\n");
+        repo.commit();
+        assert_eq!(
+            placement(),
+            CommentPlacement::Outdated {
+                original_path: anchor.path.clone(),
+                original_revision: old_head.clone(),
+                original_line: 2,
+                reason: "ambiguous match across multiple lines".into(),
+            }
+        );
+        repo.put(
+            "renamed.txt",
+            "trunk prefix\nbefore\nedited\nafter\nlong stable content for rename detection\n",
+        );
+        repo.commit();
+        assert!(matches!(placement(), CommentPlacement::Outdated { .. }));
+    }
+
+    #[test]
+    fn rejects_option_like_and_unresolvable_revisions() {
+        let repo = Repo::new();
+        assert!(matches!(
+            commit(&repo.0.path, "--all"),
+            Err(GitError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            commit(&repo.0.path, "missing"),
+            Err(GitError::CommandFailed { .. })
+        ));
+    }
+}

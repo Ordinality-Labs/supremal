@@ -150,6 +150,233 @@ function renderTrunk(data, now = Date.now()) {
       ...sourceFields(entry)])}`, "No landing batches are known to skip checks required on trunk.");
 }
 
+const ROW_HEIGHT = 28;
+const WINDOW_SIZE = 120;
+const OVERSCAN = 12;
+const RASTER_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif"]);
+const LINE_LABELS = new Map([
+  ["added", "+"], ["removed", "−"], ["moved_from", "Moved from"], ["moved_to", "Moved to"],
+]);
+
+function node(parent, tag, className, text) {
+  const child = parent.ownerDocument.createElement(tag);
+  if (className) child.className = className;
+  if (text !== undefined) child.textContent = text;
+  parent.append(child);
+  return child;
+}
+
+function list(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function diffPath(file) {
+  return file.old_path ? `${file.old_path} → ${file.path} (${file.similarity ?? 0}%)` : file.path;
+}
+
+function renderReviews(root, diff) {
+  root.replaceChildren();
+  if (!diff) {
+    node(root, "p", "muted", "No review diff available.");
+    return;
+  }
+  node(root, "p", "review-revisions", `${diff.base_rev} .. ${diff.head_rev}`);
+  const sinceReview = diff.trunk_changes_removed || diff.compared_against_rev;
+  if (sinceReview) {
+    node(root, "p", "review-badge", diff.trunk_changes_removed
+      ? "Changes since last review · trunk changes removed" : "Changes since last review");
+  }
+
+  const files = list(diff.files).filter(file => typeof file?.path === "string");
+  const comments = new Map();
+  let outdated;
+  for (const comment of list(diff.comments)) {
+    const placement = comment?.placement;
+    if (placement?.kind === "outdated") {
+      outdated ??= root.ownerDocument.createElement("section");
+      outdated.className = "card";
+      if (!outdated.firstChild) node(outdated, "h2", "", "Outdated");
+      node(outdated, "p", "meta", `${placement.original_revision} · ${placement.original_path}:${placement.original_line} · ${placement.reason}`);
+      node(outdated, "p", "review-comment", commentText(comment));
+    } else if (placement?.kind === "current") {
+      const byLine = comments.get(placement.path) ?? new Map();
+      const key = `${placement.side}:${placement.line}`;
+      if (!byLine.has(key)) byLine.set(key, []);
+      byLine.get(key).push(comment);
+      comments.set(placement.path, byLine);
+    }
+  }
+  if (!files.length) {
+    node(root, "p", "muted", sinceReview ? "Nothing changed since last review" : "No changed files.");
+    if (outdated) root.append(outdated);
+    return;
+  }
+
+  const controls = node(root, "div", "review-controls");
+  const modes = node(controls, "div", "review-controls");
+  modes.setAttribute("role", "group");
+  modes.setAttribute("aria-label", "Diff mode");
+  const unified = node(modes, "button", "", "Unified");
+  const split = node(modes, "button", "", "Split");
+  const fileLabel = node(controls, "label", "", "File ");
+  const fileSelect = node(fileLabel, "select", "");
+  for (const [index, file] of files.entries()) {
+    node(fileSelect, "option", "", diffPath(file)).value = String(index);
+  }
+  const body = node(root, "section", "card review-file");
+  if (outdated) root.append(outdated);
+  let mode = "unified";
+  const expanded = new Set();
+  for (const button of [unified, split]) button.type = "button";
+  unified.onclick = () => { mode = "unified"; paintFile(); };
+  split.onclick = () => { mode = "split"; paintFile(); };
+  fileSelect.onchange = paintFile;
+
+  function paintFile() {
+    unified.setAttribute("aria-pressed", String(mode === "unified"));
+    split.setAttribute("aria-pressed", String(mode === "split"));
+    const file = files[Number(fileSelect.value)] ?? files[0];
+    body.replaceChildren();
+    node(body, "h2", "review-path", diffPath(file));
+    if (file.collapsed_by_default) {
+      node(body, "p", "review-badge", `Derived · ${file.derived_rule ?? "configured rule"}`);
+      const toggle = node(body, "button", "", expanded.has(file) ? "Collapse" : "Expand");
+      toggle.type = "button";
+      toggle.setAttribute("aria-expanded", String(expanded.has(file)));
+      toggle.onclick = () => {
+        if (expanded.has(file)) expanded.delete(file);
+        else expanded.add(file);
+        paintFile();
+        body.querySelector("button").focus();
+      };
+      if (!expanded.has(file)) return;
+    }
+    if (file.truncated && file.truncation_reason) {
+      node(body, "p", "muted", file.truncation_reason);
+    }
+    if (file.file_kind === "binary") {
+      binaryFallback(body, file.byte_size);
+    } else if (file.file_kind === "image") {
+      const sides = [["Before", file.image_old], ["After", file.image_new]].filter(([, blob]) => blob != null);
+      if (!sides.length) binaryFallback(body, file.byte_size);
+      for (const [label, blob] of sides) renderImage(body, label, blob, file.byte_size);
+    } else {
+      const rows = reviewRows(file, mode, comments.get(file.path));
+      if (rows.length) windowRows(body, rows, mode);
+      else node(body, "p", "muted", "No text changes.");
+    }
+  }
+  paintFile();
+}
+
+function binaryFallback(parent, bytes) {
+  node(parent, "p", "muted", `Binary file (${Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : 0} bytes) — preview unavailable`);
+}
+
+function renderImage(parent, label, blob, bytes) {
+  if (blob.truncated || !RASTER_MIMES.has(blob.mime) || typeof blob.data_base64 !== "string"
+      || !blob.data_base64 || blob.data_base64.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(blob.data_base64)) {
+    binaryFallback(parent, blob.byte_size ?? bytes);
+    return;
+  }
+  const figure = node(parent, "figure", "review-image");
+  const img = node(figure, "img", "");
+  img.alt = label;
+  img.src = `data:${blob.mime};base64,${blob.data_base64}`;
+  node(figure, "figcaption", "", label);
+}
+
+function commentText(comment) {
+  return `${comment.author ?? "Reviewer"}: ${comment.body ?? ""}`;
+}
+
+function splitRows(lines) {
+  const rows = [];
+  let left = [], right = [];
+  function flush() {
+    for (let i = 0; i < Math.max(left.length, right.length); i++) rows.push([left[i], right[i]]);
+    left = [];
+    right = [];
+  }
+  for (const line of lines) {
+    if (line?.kind === "removed" || line?.kind === "moved_from") left.push(line);
+    else if (line?.kind === "added" || line?.kind === "moved_to") right.push(line);
+    else { flush(); rows.push([line, line]); }
+  }
+  flush();
+  return rows;
+}
+
+function reviewRows(file, mode, comments) {
+  const rows = [];
+  const added = new Set();
+  for (const hunk of list(file.hunks)) {
+    if (!hunk) continue;
+    rows.push({ header: hunk.header ?? "" });
+    const lines = list(hunk.lines);
+    const pairs = mode === "split"
+      ? (Array.isArray(hunk.rows) ? hunk.rows.map(row => [row?.left, row?.right]) : splitRows(lines))
+      : (Array.isArray(hunk.lines) ? lines : list(hunk.rows).flatMap(row => {
+        if (row?.left?.kind === "context") return [row.left];
+        return [row?.left, row?.right].filter(Boolean);
+      })).map(line => [line]);
+    for (const pair of pairs) {
+      rows.push({ pair });
+      if (!comments?.size) continue;
+      const [left, right] = pair;
+      for (const [side, number] of [["old", left?.old_line], ["new", (mode === "split" ? right : left)?.new_line]]) {
+        const key = `${side}:${number}`;
+        if (!added.has(key) && comments.has(key)) {
+          added.add(key);
+          for (const comment of comments.get(key)) rows.push({ comment, anchor: `${side} line ${number}` });
+        }
+      }
+    }
+  }
+  return rows;
+}
+
+function windowRows(parent, rows, mode) {
+  const scroller = node(parent, "div", "diff-scroll");
+  scroller.tabIndex = 0;
+  scroller.setAttribute("role", "region");
+  scroller.setAttribute("aria-label", "Diff rows");
+  const before = node(scroller, "div", "");
+  const mounted = node(scroller, "div", mode === "split" ? "diff-split" : "");
+  const after = node(scroller, "div", "");
+  let start = -1;
+  function update() {
+    const next = Math.max(0, Math.min(rows.length - 1, Math.floor(scroller.scrollTop / ROW_HEIGHT) - OVERSCAN));
+    if (next === start) return;
+    start = next;
+    const end = Math.min(rows.length, start + WINDOW_SIZE);
+    before.style.height = `${start * ROW_HEIGHT}px`;
+    after.style.height = `${(rows.length - end) * ROW_HEIGHT}px`;
+    const window = parent.ownerDocument.createDocumentFragment();
+    for (let i = start; i < end; i++) {
+      const row = rows[i];
+      if ("header" in row) node(window, "div", "diff-row diff-heading", row.header);
+      else if (row.comment) node(window, "div", "diff-row review-comment", `${row.anchor} · ${commentText(row.comment)}`);
+      else {
+        const line = node(window, "div", "diff-row diff-lines");
+        for (const [side, entry] of row.pair.entries()) {
+          const label = LINE_LABELS.get(entry?.kind);
+          const cell = node(line, "div", label ? `diff-cell diff-${entry.kind}` : "diff-cell");
+          if (!entry) continue;
+          const number = mode === "split" ? (side === 0 ? entry.old_line : entry.new_line)
+            : `${entry.old_line ?? ""} ${entry.new_line ?? ""}`;
+          node(cell, "span", "diff-number", number ?? "");
+          if (label) node(cell, "span", "diff-mark", entry.group_id == null ? label : `${label} #${entry.group_id}`);
+          node(cell, "code", "", entry.text ?? "");
+        }
+      }
+    }
+    mounted.replaceChildren(window);
+  }
+  scroller.addEventListener("scroll", update, { passive: true });
+  update();
+}
+
 function start() {
   const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
   const panels = tabs.map(tab => document.getElementById(tab.getAttribute("aria-controls")));
@@ -158,6 +385,7 @@ function start() {
   const pending = new Set();
   const failures = new Set();
   const renderers = [renderLanding, renderTrunk];
+  let renderedReview = Symbol();
   let active = 0;
 
   function paint() {
@@ -166,7 +394,8 @@ function start() {
     const status = panel.querySelector(".view-status");
     const oldRetry = status.querySelector(".retry");
     const retryWasFocused = oldRetry && document.activeElement === oldRetry;
-    const markup = renderStatus(data, {
+    const reviews = tabs[active].dataset.view === "reviews";
+    const markup = renderStatus(reviews && data ? { data_status: "ready" } : data, {
       offline: !navigator.onLine || failures.has(active),
       loading: pending.has(active),
     });
@@ -174,7 +403,13 @@ function start() {
     const retry = status.querySelector(".retry");
     if (retry) retry.onclick = () => load(active);
     if (retryWasFocused && oldRetry !== retry) (retry ?? panel).focus();
-    panel.querySelector(".content").innerHTML = renderers[active](data);
+    const content = panel.querySelector(".content");
+    if (reviews) {
+      if (renderedReview !== data) {
+        renderReviews(content, data);
+        renderedReview = data;
+      }
+    } else content.innerHTML = renderers[active](data);
   }
 
   async function load(index) {
@@ -245,5 +480,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk };
+if (typeof module !== "undefined") module.exports = { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderReviews };
 else start();

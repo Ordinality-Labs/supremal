@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use forge_server::views::{self, redact_secrets};
 
 mod claim;
+mod diff;
 mod packet;
 mod refresh;
 mod rehearsal;
@@ -86,6 +87,9 @@ fn main() -> ExitCode {
     }
     if command == "packet" {
         return packet::run(rest);
+    }
+    if command == "diff" {
+        return diff::run(rest);
     }
     if command == "refresh" {
         return refresh::run(rest);
