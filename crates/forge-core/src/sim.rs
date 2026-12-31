@@ -57,6 +57,57 @@ impl SimClock {
     }
 }
 
+/// A simulated clock over events sorted by nondecreasing millisecond timestamp.
+pub struct ReplayClock<'a, T> {
+    clock: SimClock,
+    events: &'a [(u64, T)],
+    next: usize,
+}
+
+impl<'a, T> ReplayClock<'a, T> {
+    /// Returns `None` if any timestamp precedes the previous event's timestamp.
+    pub fn new(start_ms: u64, events: &'a [(u64, T)]) -> Option<Self> {
+        events
+            .windows(2)
+            .all(|pair| pair[0].0 <= pair[1].0)
+            .then_some(Self {
+                clock: SimClock::new(start_ms),
+                events,
+                next: 0,
+            })
+    }
+
+    pub const fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    pub fn advance_ms(&mut self, delta: u64) {
+        self.clock.advance_ms(delta);
+    }
+
+    /// Advances to the specified time without moving the clock backwards.
+    pub fn advance_to(&mut self, timestamp_ms: u64) {
+        self.advance_ms(timestamp_ms.saturating_sub(self.now_ms()));
+    }
+
+    /// All events known at the current time, including events already returned by
+    /// `next_event`.
+    pub fn visible(&self) -> &'a [(u64, T)] {
+        let visible = self
+            .events
+            .partition_point(|event| event.0 <= self.now_ms());
+        &self.events[..visible]
+    }
+
+    /// Returns the next event in slice order, advancing time only as needed.
+    pub fn next_event(&mut self) -> Option<&'a (u64, T)> {
+        let event = self.events.get(self.next)?;
+        self.advance_to(event.0);
+        self.next += 1;
+        Some(event)
+    }
+}
+
 pub struct SimContext {
     pub rng: SimRng,
     pub clock: SimClock,
@@ -77,7 +128,50 @@ impl SimContext {
 
 #[cfg(test)]
 mod tests {
-    use super::{SimClock, SimContext, SimRng};
+    use super::{ReplayClock, SimClock, SimContext, SimRng};
+
+    #[test]
+    fn replay_clock_only_exposes_events_at_or_before_now() {
+        let events = [(10, "a"), (12, "b"), (12, "c"), (20, "d")];
+        let mut replay = ReplayClock::new(9, &events).unwrap();
+        assert!(replay.visible().is_empty());
+        replay.advance_ms(1);
+        assert_eq!(replay.visible(), &events[..1]);
+        replay.advance_to(12);
+        assert_eq!(replay.visible(), &events[..3]);
+        replay.advance_to(11);
+        assert_eq!(replay.now_ms(), 12);
+        assert_eq!(replay.visible(), &events[..3]);
+
+        for event in &events[..3] {
+            assert_eq!(replay.next_event(), Some(event));
+            assert_eq!(replay.now_ms(), 12);
+        }
+        assert_eq!(replay.next_event(), Some(&events[3]));
+        assert_eq!(replay.now_ms(), 20);
+        assert_eq!(replay.visible(), &events);
+        assert_eq!(replay.next_event(), None);
+        assert_eq!(replay.now_ms(), 20);
+    }
+
+    #[test]
+    fn replay_clock_handles_empty_and_maximum_timestamps() {
+        let mut empty = ReplayClock::<()>::new(0, &[]).unwrap();
+        assert!(empty.visible().is_empty());
+        assert_eq!(empty.next_event(), None);
+        assert_eq!(empty.now_ms(), 0);
+
+        let events = [(u64::MAX, ())];
+        let mut replay = ReplayClock::new(u64::MAX - 1, &events).unwrap();
+        replay.advance_ms(2);
+        assert_eq!(replay.now_ms(), u64::MAX);
+        assert_eq!(replay.visible(), &events);
+    }
+
+    #[test]
+    fn replay_clock_rejects_out_of_order_timestamps() {
+        assert!(ReplayClock::new(0, &[(1, ()), (3, ()), (2, ())]).is_none());
+    }
 
     fn replay(seed: u64) -> [u8; 16 * 17] {
         let mut sim = SimContext::new(seed, 100);

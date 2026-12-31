@@ -1,0 +1,68 @@
+{
+  "queue": {
+    "batches": 941,
+    "failed": 659,
+    "job_minutes": 38354,
+    "failed_batch_job_percent": 76,
+    "failed_in_ratchet_jobs": 599,
+    "ratchet_broken": {"batches": 367, "failed_percent": 96},
+    "ratchet_intact": {"batches": 574, "failed_percent": 53}
+  },
+  "trunk": {
+    "commits": 454,
+    "window_hours": 42.7,
+    "ratchet_broken_percent": 30,
+    "linux_gate_red_percent": 32,
+    "either_broken_percent": 44,
+    "broken_but_not_red_hours": 5.1
+  },
+  "breakages": [
+    {
+      "landing_pr": 4568,
+      "from": "12-30 03:22",
+      "until": "12-30 10:42",
+      "landing_batch_ratchet_jobs": ["SKIPPED", "SKIPPED"],
+      "batches_opened": 205,
+      "batches_failed": 200,
+      "files": ["scripts/experiment-2/selftest-perf.sh"]
+    },
+    {
+      "landing_pr": 4884,
+      "from": "12-30 11:46",
+      "until": "12-30 16:53",
+      "landing_batch_ratchet_jobs": ["SKIPPED", "SKIPPED"],
+      "batches_opened": 144,
+      "batches_failed": 137,
+      "files": ["docs/prototypes/styles.css", "docs/prototypes/test_focus_manager.py", "docs/prototypes/workbench-controls.css"]
+    },
+    {
+      "landing_pr": 4851,
+      "from": "12-30 17:26",
+      "until": "12-30 17:42",
+      "landing_batch_ratchet_jobs": ["SKIPPED", "SKIPPED"],
+      "batches_opened": 7,
+      "batches_failed": 4,
+      "files": ["docs/prototypes/app.js", "docs/prototypes/fixtures.js", "docs/prototypes/prototype_audit.py"]
+    }
+  ],
+  "incidents": [
+    {"landing_pr": 4568, "opened": "12-30 03:22", "closed": "12-30 10:42"},
+    {"landing_pr": 4884, "opened": "12-30 11:46", "closed": "12-30 16:53"},
+    {"landing_pr": 4851, "opened": "12-30 17:26", "closed": null}
+  ],
+  "landings": {
+    "count": 200,
+    "heads_conflicting_with_main": 0,
+    "heads_rehearsed": 200,
+    "newest_100": {"ratchet_broken_percent": 75, "either_broken_percent": 78},
+    "previous_100": {"ratchet_broken_percent": 0, "either_broken_percent": 44}
+  },
+  "conflicts": {
+    "reported": 96,
+    "reproduced": 96,
+    "merges_tried": 4077,
+    "main_to_report": {"count": 96, "median_minutes": 0.3, "p90_minutes": 1.2},
+    "sibling_to_report": {"count": 96, "median_minutes": 59.0, "p90_minutes": 226.3},
+    "most_contended_files": [["scripts/file-size-ratchet-baseline.json", 24], ["scripts/ci-scope.sh", 14], ["site/handler.mjs", 5]]
+  }
+}
