@@ -151,6 +151,34 @@ fn flags_are_only_accepted_by_their_commands() {
 }
 
 #[test]
+fn landing_report_uses_the_cli_dispatch_and_envelope() {
+    let text = run(&["report", "landing"]);
+    assert_eq!(text.status.code(), Some(0));
+    assert!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .contains("no observations")
+    );
+
+    let json = run(&["report", "landing", "--json"]);
+    assert_eq!(json.status.code(), Some(0));
+    let body = String::from_utf8(json.stdout).unwrap();
+    assert!(
+        body.contains(r#""schema":"ordinality.forge.v1","command":"report landing","ok":true"#)
+    );
+    assert!(body.contains(r#""merged":{"count":0"#));
+    assert!(body.contains(r#""largest_cause":"none""#));
+
+    for args in [
+        &["report"][..],
+        &["report", "landing", "extra"][..],
+        &["report", "landing", "--limit", "1"][..],
+    ] {
+        assert_eq!(run(args).status.code(), Some(64));
+    }
+}
+
+#[test]
 fn next_json_completes_under_200ms() {
     let start = Instant::now();
     let out = run(&["next", "--json"]);

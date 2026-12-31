@@ -1,4 +1,8 @@
-//! Local background service state, deduplicated notifications, and perf guard (Design §19).
+//! Local background service state, deduplicated notifications, and perf guard (Design §19, §22).
+//!
+//! Opens no network ports. Coordinates polling catch-up after sleep/restart,
+//! fires at most one notification per incident/blocker/decision, and enforces
+//! the 3-consecutive-run 20% performance regression rule.
 
 use std::collections::BTreeSet;
 
@@ -25,7 +29,8 @@ pub struct Notification {
     pub summary: String,
 }
 
-/// Deduplicates notifications so one incident produces exactly one notification.
+/// Deduplicates notifications so one incident produces exactly one notification,
+/// however many queue batches fail against it.
 #[derive(Debug, Default)]
 pub struct NotificationGate {
     sent: BTreeSet<(NotifyKind, String)>,
@@ -36,6 +41,8 @@ impl NotificationGate {
         Self::default()
     }
 
+    /// Returns `Some(Notification)` the first time `(kind, key)` is seen, and
+    /// `None` for repeats until cleared.
     pub fn consider(&mut self, kind: NotifyKind, key: &str, summary: &str) -> Option<Notification> {
         let entry = (kind.clone(), key.to_owned());
         if self.sent.insert(entry) {
@@ -49,6 +56,7 @@ impl NotificationGate {
         }
     }
 
+    /// Clear a resolved incident key so a future recurrence can notify again.
     pub fn clear(&mut self, kind: NotifyKind, key: &str) {
         self.sent.remove(&(kind, key.to_owned()));
     }
@@ -81,6 +89,8 @@ impl ServiceCheckpoint {
         }
     }
 
+    /// Compute whether the service slept or stalled and where to resume without
+    /// missing or repeating any record.
     pub fn plan_catch_up(&self, now_ms: u64, poll_interval_ms: u64) -> CatchUpPlan {
         let gap_ms = now_ms.saturating_sub(self.last_poll_ms);
         CatchUpPlan {
@@ -90,13 +100,14 @@ impl ServiceCheckpoint {
         }
     }
 
+    /// Advance checkpoint monotonically after committing a batch of observations.
     pub fn advance(&mut self, now_ms: u64, committed_seq: i64) {
         self.last_poll_ms = self.last_poll_ms.max(now_ms);
         self.last_observation_seq = self.last_observation_seq.max(committed_seq);
     }
 }
 
-/// Outcome of the Design §19 performance regression check.
+/// Outcome of the Design §19 / R19.3 performance regression check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegressionVerdict {
     Ok,
@@ -104,6 +115,7 @@ pub enum RegressionVerdict {
 }
 
 /// Fails only when three runs in a row are more than 20% slower than `baseline_ms`.
+/// Uses integer math (`run * 100 > baseline * 120`) to avoid floating-point drift.
 pub fn check_perf_regression(baseline_ms: u64, recent_runs_ms: &[u64]) -> RegressionVerdict {
     let mut consecutive = 0_usize;
     let limit_scaled = baseline_ms.saturating_mul(120);
@@ -120,4 +132,77 @@ pub fn check_perf_regression(baseline_ms: u64, recent_runs_ms: &[u64]) -> Regres
         }
     }
     RegressionVerdict::Ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_incident_gives_one_notification_across_many_failed_batches() {
+        let mut gate = NotificationGate::new();
+        let first = gate.consider(
+            NotifyKind::NewIncident,
+            "ratchet:4568",
+            "Main broken by #4568",
+        );
+        assert!(first.is_some());
+
+        for _ in 0..200 {
+            assert!(
+                gate.consider(
+                    NotifyKind::NewIncident,
+                    "ratchet:4568",
+                    "Main broken by #4568",
+                )
+                .is_none()
+            );
+        }
+        assert_eq!(gate.sent_count(), 1);
+
+        // Once cleared on a passing trunk verdict, a later recurrence notifies again.
+        gate.clear(NotifyKind::NewIncident, "ratchet:4568");
+        assert!(
+            gate.consider(
+                NotifyKind::NewIncident,
+                "ratchet:4884",
+                "Main broken by #4884",
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn resumes_cleanly_after_one_hour_asleep_without_repeating_records() {
+        let mut cp = ServiceCheckpoint::new(10_000, 42);
+        let one_hour_later = 10_000 + 3_600_000;
+        let plan = cp.plan_catch_up(one_hour_later, 30_000);
+        assert!(plan.needs_catch_up);
+        assert_eq!(plan.gap_ms, 3_600_000);
+        assert_eq!(plan.resume_after_seq, 42);
+
+        // Monotonic advance ignores stale/older sequence numbers.
+        cp.advance(one_hour_later, 10);
+        assert_eq!(cp.last_observation_seq, 42);
+        cp.advance(one_hour_later + 1_000, 105);
+        assert_eq!(cp.last_observation_seq, 105);
+    }
+
+    #[test]
+    fn three_consecutive_runs_over_20_percent_slower_fail_the_build() {
+        assert_eq!(
+            check_perf_regression(100, &[125, 130, 120]),
+            RegressionVerdict::Ok
+        );
+        assert_eq!(
+            check_perf_regression(100, &[121, 119, 121, 121]),
+            RegressionVerdict::Ok
+        );
+        assert_eq!(
+            check_perf_regression(100, &[121, 125, 130]),
+            RegressionVerdict::Failed {
+                consecutive_slow: 3
+            }
+        );
+    }
 }

@@ -30,7 +30,7 @@ impl UntrustedText {
 
 /// Scrub common token/secret prefixes so seeded or accidental secrets never leak.
 pub fn redact_secrets(input: &str) -> String {
-    const PREFIXES: [&str; 9] = [
+    const PREFIXES: &[&str] = &[
         "ghp_",
         "gho_",
         "ghu_",
@@ -39,30 +39,43 @@ pub fn redact_secrets(input: &str) -> String {
         "github_pat_",
         "glpat-",
         "sup_tok_",
-        "Bearer ",
     ];
-    let mut out = input.to_owned();
-    for prefix in PREFIXES {
-        let mut cursor = 0;
-        while let Some(rel) = out[cursor..].find(prefix) {
-            let start = cursor + rel;
-            let token_start = if prefix == "Bearer " {
-                start + prefix.len()
-            } else {
+    let lowercase = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    for (start, ch) in lowercase.char_indices() {
+        if start < copied {
+            continue;
+        }
+        let rest = &lowercase[start..];
+        let end = if ch == 'b'
+            && let Some(after_scheme) = rest.strip_prefix("bearer")
+            && after_scheme.starts_with([' ', '\t'])
+            && !lowercase[..start].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+        {
+            let token = after_scheme.trim_start_matches([' ', '\t']);
+            let len = token
+                .find(|c: char| !c.is_ascii_alphanumeric() && !"-._~+/=".contains(c))
+                .unwrap_or(token.len());
+            (len != 0).then_some(input.len() - token.len() + len)
+        } else if (ch == 'g' || ch == 's') && PREFIXES.iter().any(|prefix| rest.starts_with(prefix))
+        {
+            Some(
                 start
-            };
-            let end = out[token_start..]
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.')
-                .map_or(out.len(), |offset| token_start + offset);
-            if prefix == "Bearer " {
-                out.replace_range(token_start..end, "[REDACTED]");
-                cursor = token_start + "[REDACTED]".len();
-            } else {
-                out.replace_range(start..end, "[REDACTED]");
-                cursor = start + "[REDACTED]".len();
-            }
+                    + rest
+                        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                        .unwrap_or(rest.len()),
+            )
+        } else {
+            None
+        };
+        if let Some(end) = end {
+            out.push_str(&input[copied..start]);
+            out.push_str("[REDACTED]");
+            copied = end;
         }
     }
+    out.push_str(&input[copied..]);
     out
 }
 
