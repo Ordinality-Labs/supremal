@@ -1,11 +1,12 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use forge_connect::{
-    CheckEntry, DEFAULT_CHECK_CACHE_TTL_MS, DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector,
-    GraphQlTransport, OPEN_CHANGES_POLL_INTERVAL_MS, RateBudget, RateLimitSnapshot, RevisionRecord,
-    TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, stale_from_cache,
-    with_offline_fallback,
+    CheckEntry, DEFAULT_BACKGROUND_REMOTE_FLOOR, DEFAULT_CHECK_CACHE_TTL_MS,
+    DEFAULT_FOREGROUND_REMOTE_FLOOR, DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector,
+    GraphQlTransport, OPEN_CHANGES_POLL_INTERVAL_MS, RateBudget, RateBudgetKey, RateBudgetState,
+    RateBudgetStore, RateLimitSnapshot, RequestPriority, RevisionRecord, TRUNK_POLL_INTERVAL_MS,
+    TransportError, merge_revisions, parse_rfc3339_ms, stale_from_cache, with_offline_fallback,
 };
 
 struct MockTransport {
@@ -481,6 +482,281 @@ fn polling_200_open_changes_stays_under_1000_points_per_hour_and_backs_off() {
     assert_eq!(budget.slowdown_factor(), 2);
     assert_eq!(budget.next_trunk_poll_ms(), 60_000);
     assert_eq!(budget.next_open_changes_poll_ms(), 120_000);
+}
+
+#[test]
+fn parses_rfc3339_timestamps_accurately() {
+    assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00.25Z"), Some(250));
+    assert_eq!(parse_rfc3339_ms("1970-01-01T01:00:00+01:00"), Some(0));
+    assert_eq!(
+        parse_rfc3339_ms("1970-01-01T00:00:00-01:30"),
+        Some(5_400_000)
+    );
+    // 2024 is a leap year; 2026 is not.
+    assert!(parse_rfc3339_ms("2024-02-29T12:00:00Z").is_some());
+    assert_eq!(parse_rfc3339_ms("2026-02-29T12:00:00Z"), None);
+    // 2026-12-31T04:00:00Z = 1798689600 seconds since Unix epoch.
+    assert_eq!(
+        parse_rfc3339_ms("2026-12-31T04:00:00Z"),
+        Some(1_798_689_600_000)
+    );
+    assert_eq!(parse_rfc3339_ms("not-a-timestamp"), None);
+    assert_eq!(parse_rfc3339_ms("2026-13-01T00:00:00Z"), None);
+    assert_eq!(parse_rfc3339_ms("2026-12-31T04:00:00Zextra"), None);
+}
+
+#[test]
+fn rate_budget_aligns_resets_with_reset_at_and_clears_stale_remote_remaining() {
+    let reset_raw = "2026-12-31T04:00:00Z";
+    let reset_ms = parse_rfc3339_ms(reset_raw).unwrap();
+    let start_ms = reset_ms - 1_800_000; // 30 minutes before reset
+
+    let mut budget = RateBudget::default_at(start_ms);
+    budget.record(
+        &RateLimitSnapshot {
+            cost: 1_000,
+            remaining: 250,
+            limit: 5_000,
+            reset_at: Some(reset_raw.to_owned()),
+        },
+        start_ms,
+    );
+
+    assert_eq!(budget.reset_at_ms(), Some(reset_ms));
+    assert_eq!(budget.reset_at_raw(), Some(reset_raw));
+    assert_eq!(budget.remote_limit(), Some(5_000));
+    assert!(!budget.can_spend(1, reset_ms - 1));
+
+    // Once now_ms >= reset_at_ms, spent and stale last_remaining reset.
+    assert!(budget.can_spend(1, reset_ms));
+    assert_eq!(budget.spent(), 0);
+    assert_eq!(budget.last_remaining(), None);
+    assert_eq!(budget.reset_at_ms(), None);
+    assert_eq!(budget.reset_at_raw(), None);
+}
+
+#[test]
+fn rate_budget_falls_back_to_local_hour_window_when_reset_at_is_absent() {
+    let mut budget = RateBudget::new(10, 1_000);
+    budget.record(
+        &RateLimitSnapshot {
+            cost: 10,
+            remaining: 4_000,
+            limit: 5_000,
+            reset_at: None,
+        },
+        1_000,
+    );
+    assert!(!budget.can_spend(1, 3_600_999));
+    assert!(budget.can_spend(1, 3_601_000));
+    assert_eq!(budget.spent(), 0);
+    assert_eq!(budget.last_remaining(), None);
+}
+
+#[test]
+fn rate_budget_gates_shared_login_by_background_and_foreground_safety_floors() {
+    let reset_raw = "2026-12-31T04:00:00Z";
+    let reset_ms = parse_rfc3339_ms(reset_raw).unwrap();
+    let now_ms = reset_ms - 600_000;
+
+    let mut budget = RateBudget::default_at(now_ms);
+    assert_eq!(
+        budget.background_remote_floor(),
+        DEFAULT_BACKGROUND_REMOTE_FLOOR
+    );
+    assert_eq!(
+        budget.foreground_remote_floor(),
+        DEFAULT_FOREGROUND_REMOTE_FLOOR
+    );
+
+    // Other agents on the shared login drove remaining down to 300 (<= 500 background floor, > 100 foreground floor).
+    budget.record(
+        &RateLimitSnapshot {
+            cost: 1,
+            remaining: 300,
+            limit: 5_000,
+            reset_at: Some(reset_raw.to_owned()),
+        },
+        now_ms,
+    );
+
+    assert!(!budget.can_spend(1, now_ms));
+    assert!(!budget.can_spend_for(1, RequestPriority::Background, now_ms));
+    assert!(budget.can_spend_for(1, RequestPriority::Foreground, now_ms));
+
+    // Drop to foreground floor (100): both background and foreground are blocked.
+    budget.record(
+        &RateLimitSnapshot {
+            cost: 1,
+            remaining: 100,
+            limit: 5_000,
+            reset_at: Some(reset_raw.to_owned()),
+        },
+        now_ms + 1_000,
+    );
+    assert!(!budget.can_spend_for(1, RequestPriority::Background, now_ms + 1_000));
+    assert!(!budget.can_spend_for(1, RequestPriority::Foreground, now_ms + 1_000));
+
+    // Custom safety floor works as configured.
+    let mut custom = budget.clone().with_remote_floors(800, 200);
+    assert!(!custom.can_spend_for(1, RequestPriority::Foreground, now_ms + 1_000));
+    assert!(custom.can_spend_for(1, RequestPriority::Background, reset_ms));
+}
+
+#[derive(Default)]
+struct MemoryBudgetStore {
+    rows: HashMap<RateBudgetKey, (RateBudgetState, i64)>,
+}
+
+impl RateBudgetStore for MemoryBudgetStore {
+    type Error = ();
+
+    fn load_budget(&self, key: &RateBudgetKey) -> Result<Option<RateBudgetState>, Self::Error> {
+        Ok(self.rows.get(key).map(|(state, _)| state.clone()))
+    }
+
+    fn save_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        state: &RateBudgetState,
+        updated_at_ms: i64,
+    ) -> Result<(), Self::Error> {
+        self.rows
+            .insert(key.clone(), (state.clone(), updated_at_ms));
+        Ok(())
+    }
+}
+
+#[test]
+fn rate_budget_store_persists_spend_across_process_restarts() {
+    let reset_raw = "2026-12-31T04:00:00Z";
+    let reset_ms = parse_rfc3339_ms(reset_raw).unwrap();
+    let t1 = reset_ms - 1_200_000;
+    let key = RateBudgetKey::new("github", "github.com", "acct-42");
+    let mut store = MemoryBudgetStore::default();
+
+    // Process 1 spends 600 points and persists.
+    let mut p1 = RateBudget::load_or_default(&store, &key, t1).unwrap();
+    p1.record(
+        &RateLimitSnapshot {
+            cost: 600,
+            remaining: 4_400,
+            limit: 5_000,
+            reset_at: Some(reset_raw.to_owned()),
+        },
+        t1,
+    );
+    p1.persist(&mut store, &key, t1).unwrap();
+
+    // Process 2 starts 10 minutes later and resumes from 600 spent (cannot spend 500 more).
+    let t2 = t1 + 600_000;
+    let mut p2 = RateBudget::load_or_default(&store, &key, t2).unwrap();
+    assert_eq!(p2.spent(), 600);
+    assert_eq!(p2.reset_at_raw(), Some(reset_raw));
+    assert!(!p2.can_spend(500, t2));
+    assert!(p2.can_spend(400, t2));
+
+    // Process 3 starts at reset_at and gets a fresh window.
+    let mut p3 = RateBudget::load_or_default(&store, &key, reset_ms).unwrap();
+    assert_eq!(p3.spent(), 0);
+    assert_eq!(p3.last_remaining(), None);
+    assert!(p3.can_spend(500, reset_ms));
+}
+
+#[test]
+fn connector_propagates_reset_at_on_local_and_remote_rate_limiting() {
+    let reset_raw = "2026-12-31T04:00:00Z";
+    let reset_ms = parse_rfc3339_ms(reset_raw).unwrap();
+    let now_ms = reset_ms - 300_000;
+
+    // Case 1: Remote safety floor blocks background polling but allows foreground request.
+    let low_remote_trunk = serde_json::json!({
+        "data": {
+            "rateLimit": {
+                "cost": 1,
+                "remaining": 300,
+                "limit": 5000,
+                "resetAt": reset_raw
+            },
+            "repository": {
+                "ref": {
+                    "target": {
+                        "oid": "abc123",
+                        "committedDate": "2026-12-31T03:00:00Z",
+                        "statusCheckRollup": {
+                            "contexts": {
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": []
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(low_remote_trunk.clone()), Ok(low_remote_trunk)]),
+        RateBudget::default_at(now_ms),
+    );
+
+    // First call succeeds and observes remaining=300, resetAt=reset_raw.
+    assert!(
+        connector
+            .fetch_trunk_tip("o", "r", "main", now_ms)
+            .is_complete()
+    );
+
+    // Second background call is blocked locally and carries reset_at.
+    let bg_outcome = connector.fetch_open_changes("o", "r", now_ms + 1_000);
+    assert!(
+        matches!(
+            bg_outcome,
+            FetchOutcome::RateLimited {
+                remaining: 300,
+                reset_at: Some(ref r),
+                ..
+            } if r == reset_raw
+        ),
+        "expected RateLimited with reset_at={reset_raw}, got {bg_outcome:?}"
+    );
+
+    // Foreground call still succeeds while remaining (300) > foreground floor (100).
+    let fg_outcome = connector.fetch_trunk_tip_with_priority(
+        "o",
+        "r",
+        "main",
+        RequestPriority::Foreground,
+        now_ms + 2_000,
+    );
+    assert!(fg_outcome.is_complete(), "got {fg_outcome:?}");
+
+    // Case 2: Local hourly budget exhaustion also propagates stored reset_at.
+    let mut local_exhausted = RateBudget::new(1, now_ms);
+    local_exhausted.record(
+        &RateLimitSnapshot {
+            cost: 1,
+            remaining: 4_999,
+            limit: 5_000,
+            reset_at: Some(reset_raw.to_owned()),
+        },
+        now_ms,
+    );
+    let mut connector2 = GitHubConnector::new(MockTransport::from_responses([]), local_exhausted);
+    let outcome = connector2.fetch_trunk_tip("o", "r", "main", now_ms + 1_000);
+    assert!(
+        matches!(
+            outcome,
+            FetchOutcome::RateLimited {
+                remaining: 0,
+                reset_at: Some(ref r),
+                ..
+            } if r == reset_raw
+        ),
+        "expected local RateLimited with reset_at={reset_raw}, got {outcome:?}"
+    );
 }
 
 fn check_run_node(name: &str, status: &str, conclusion: Option<&str>) -> serde_json::Value {
