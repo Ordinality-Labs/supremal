@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CI_EVIDENCE_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = RUNNER_SCHEMA_VERSION;
 
+pub(crate) const RUNNER_SCHEMA_VERSION: u32 = 15;
 pub(crate) const CI_EVIDENCE_SCHEMA_VERSION: u32 = 14;
 pub(crate) const REVIEW_SCHEMA_VERSION: u32 = 13;
 
@@ -404,6 +405,43 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        RUNNER_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE runners (
+                    id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'draining', 'revoked')),
+                    trust_class TEXT NOT NULL,
+                    capabilities TEXT NOT NULL
+                );
+                CREATE TABLE runner_jobs (
+                    seq INTEGER PRIMARY KEY,
+                    id TEXT NOT NULL UNIQUE,
+                    repository TEXT NOT NULL,
+                    policy TEXT NOT NULL,
+                    publishes INTEGER NOT NULL,
+                    protected_approved INTEGER NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('queued', 'leased', 'completed', 'failed', 'uncertain')),
+                    current_fence INTEGER NOT NULL DEFAULT 0,
+                    runner_id TEXT REFERENCES runners(id),
+                    leased_at_ms INTEGER,
+                    expires_at_ms INTEGER,
+                    result TEXT
+                );
+                CREATE INDEX runner_jobs_status ON runner_jobs (status, seq);
+                CREATE TABLE runner_job_logs (
+                    seq INTEGER PRIMARY KEY,
+                    job_id TEXT NOT NULL REFERENCES runner_jobs(id),
+                    fence INTEGER NOT NULL,
+                    stream TEXT NOT NULL CHECK (stream IN ('stdout', 'stderr')),
+                    text TEXT NOT NULL
+                );
+                CREATE INDEX runner_job_logs_attempt ON runner_job_logs (job_id, fence, seq);
+                INSERT INTO schema_migrations (version) VALUES (15);
+                PRAGMA user_version = 15;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -747,6 +785,45 @@ mod tests {
                 .unwrap();
             assert_eq!(tree, "tree");
         }
+        drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_fifteen_preserves_prior_evidence_and_backs_up_v14() {
+        let db = crate::tests::temp_db("migration-runner");
+        let store = crate::SqliteStore::open(&db).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE runner_job_logs;
+             DROP TABLE runner_jobs;
+             DROP TABLE runners;
+             DELETE FROM schema_migrations WHERE version > 14;
+             PRAGMA user_version = 14;
+             INSERT INTO ci_results (provider, instance, repository, reporter_trust)
+             VALUES ('github', 'github.com', 'owner/repo', 'trusted');",
+            )
+            .unwrap();
+        drop(store);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        let backup = Connection::open(backup_path_for(&db, CI_EVIDENCE_SCHEMA_VERSION)).unwrap();
+        assert_eq!(
+            read_user_version(&backup).unwrap(),
+            CI_EVIDENCE_SCHEMA_VERSION
+        );
+        assert_eq!(store.schema_version().unwrap(), RUNNER_SCHEMA_VERSION);
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT repository FROM ci_results", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            "owner/repo"
+        );
+        assert!(store.list_runners().unwrap().is_empty());
+        assert!(store.list_runner_jobs().unwrap().is_empty());
         drop((store, backup));
         crate::tests::cleanup(&db);
     }
