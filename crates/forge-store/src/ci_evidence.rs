@@ -121,6 +121,8 @@ mod tests {
                 "DROP TABLE runner_job_logs;
              DROP TABLE runner_jobs;
              DROP TABLE runners;
+             DROP TABLE result_reuse_log;
+             DROP TABLE check_input_declarations;
              DROP TABLE ci_results;
              DELETE FROM schema_migrations WHERE version > 13;
              PRAGMA user_version = 13;
