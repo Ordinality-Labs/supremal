@@ -94,6 +94,27 @@ fn mirrors_all_refs_and_refreshes_them_from_the_source_on_reopen() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+#[test]
+fn repairs_an_incomplete_mirror_without_discovering_its_parent_repo() {
+    let root = temp_dir("incomplete");
+    let head = init_repo(&root);
+    let source = git_ok(&root, &["rev-parse", "--absolute-git-dir"]);
+    let data = root.join("data");
+    let incomplete = data.join("mirrors").join("repo.git");
+    fs::create_dir_all(incomplete.join("objects")).unwrap();
+    fs::write(incomplete.join("leftover"), "interrupted clone").unwrap();
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+    assert_eq!(
+        git_ok(mirror.mirror_dir(), &["rev-parse", "--is-bare-repository"]),
+        "true"
+    );
+    assert_eq!(mirror.rev_parse("HEAD").unwrap(), head);
+    assert!(!incomplete.join("leftover").exists());
+    assert_eq!(git_ok(&root, &["rev-parse", "HEAD"]), head);
+    fs::remove_dir_all(&root).unwrap();
+}
+
 fn snapshot_repo(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut entries = Vec::new();
     collect_files(dir, dir, &mut entries);

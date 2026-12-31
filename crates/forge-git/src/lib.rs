@@ -84,11 +84,14 @@ impl ManagedMirror {
         fs::create_dir_all(&scratch_dir)?;
 
         let source_repo = std::path::absolute(source_repo)?;
-        if !mirror_dir.exists() {
+        let setup_lock = open_lock_file(&mirror_dir.with_extension("setup.lock"))?;
+        setup_lock.lock()?;
+        if !is_bare_mirror(&mirror_dir)? {
             // Read the source's object directory read-only so we can borrow objects
             // via alternates without touching the source clone.
             let common_dir = resolve_common_dir(&source_repo)?;
             let source_objects = common_dir.join("objects");
+            remove_dir_force(&mirror_dir)?;
 
             let out = run_git(
                 None,
@@ -185,12 +188,7 @@ impl ManagedMirror {
     }
 
     fn open_disposable_lease(&self) -> Result<fs::File, GitError> {
-        Ok(fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.mirror_dir.with_extension("disposable.lock"))?)
+        open_lock_file(&self.mirror_dir.with_extension("disposable.lock"))
     }
 
     /// Create a detached, disposable worktree checked out at `commit`.
@@ -360,6 +358,33 @@ impl Drop for ScratchGuard {
     fn drop(&mut self) {
         let _ = remove_dir_force(&self.path);
     }
+}
+
+fn open_lock_file(path: &Path) -> Result<fs::File, GitError> {
+    Ok(fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?)
+}
+
+fn is_bare_mirror(path: &Path) -> Result<bool, GitError> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let out = run_git(
+        None,
+        &[
+            "--git-dir",
+            &path.to_string_lossy(),
+            "rev-parse",
+            "--is-bare-repository",
+        ],
+        None,
+        false,
+    )?;
+    Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
 }
 
 fn resolve_common_dir(repo: &Path) -> Result<PathBuf, GitError> {
