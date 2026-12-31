@@ -624,7 +624,7 @@ impl BackupStateLock {
             {
                 Ok(_) => return Ok(Self { path }),
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    std::thread::park_timeout(std::time::Duration::from_millis(10));
                 }
                 Err(err) => return Err(err.into()),
             }
