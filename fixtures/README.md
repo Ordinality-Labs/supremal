@@ -1,10 +1,10 @@
 # Fixtures
 
-Record a GitHub change page with the active `gh` login, or a Mergify queue
+Record a GitHub change page with the selected Supremal profile, or a Mergify queue
 snapshot with `curl` and `SUP_MERGIFY_READ_KEY` (`merge_queue: read`):
 
 ```sh
-sup fixture record github owner/repo --output github-page.json
+sup fixture record github owner/repo --profile work --output github-page.json
 sup fixture record mergify owner/repo --output mergify-status.json
 sup fixture clean raw-response.json --output cleaned.json
 ```

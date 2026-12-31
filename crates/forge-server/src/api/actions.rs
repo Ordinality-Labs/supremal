@@ -1,11 +1,16 @@
+use std::io;
 use std::net::TcpStream;
+use std::path::Path;
 use std::sync::Mutex;
 
+use forge_connect::GhCliTransport;
 use forge_connect::action::{
     ActionConditions, ActionPipeline, ActionRequest, ActionTransport, AddLabelAction,
     GhCliActionTransport, GitHubSubject,
 };
+use forge_core::account::AccountId;
 use forge_core::action::{ActionActors, ActionState};
+use forge_store::profile::Profile;
 use forge_store::{ActionRecord, SqliteStore};
 use serde_json::{Value, json};
 
@@ -25,9 +30,26 @@ pub(super) struct Actions {
 }
 
 impl Actions {
-    pub fn github(identity: ActionIdentity) -> Self {
-        let transport = Box::new(GhCliActionTransport::new(&identity.account));
-        Self::new(identity, transport)
+    pub fn github(mut identity: ActionIdentity, db: &Path) -> io::Result<Self> {
+        let profile = Profile::from_database(db).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "actions require a profile database",
+            )
+        })?;
+        let account = AccountId::parse(&identity.account).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "actions require a permanent GitHub account ID",
+            )
+        })?;
+        identity.account = account.to_string();
+        let transport = GhCliTransport::new(profile, account)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+        Ok(Self::new(
+            identity,
+            Box::new(GhCliActionTransport::new(transport)),
+        ))
     }
 
     pub fn new(

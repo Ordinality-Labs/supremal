@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::github::{contract_list_query, valid_github_host};
+use crate::github::{contract_list_query, execute_scoped_graphql, valid_github_host};
 use crate::mergify::{live_status_url, mergify_repository, record_live_status};
 use crate::{
     ConnectorScope, DEFAULT_MERGIFY_API_VERSION, GraphQlTransport, ListChangedRequest,
@@ -145,14 +145,14 @@ pub fn record_github_fixture(
         return Err(FixtureError::InvalidScope("invalid GitHub host"));
     }
     let query = contract_list_query(scope, request).map_err(FixtureError::InvalidScope)?;
-    let raw = transport
-        .execute_for_host(&scope.host, &query)
+    let raw = execute_scoped_graphql(transport, scope, &query)
         .map_err(|_| FixtureError::Transport("GitHub"))?;
     let mut value = parse(&raw)?;
     if !value.is_object() {
         return Err(FixtureError::InvalidResponse);
     }
-    if let Some(account) = &scope.account
+    if transport.account_id().is_none()
+        && let Some(account) = &scope.account
         && value["data"]["viewer"]["id"].as_str() != Some(account)
     {
         return Err(FixtureError::InvalidScope(

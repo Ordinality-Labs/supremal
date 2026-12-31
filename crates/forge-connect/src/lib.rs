@@ -2,6 +2,7 @@
 
 pub mod action;
 pub mod contract;
+mod credentials;
 pub mod fixture;
 pub mod github;
 pub mod mergify;

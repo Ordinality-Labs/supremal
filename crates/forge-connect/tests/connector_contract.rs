@@ -10,6 +10,7 @@ use forge_connect::{
     GraphQlTransport, ListChangedRequest, MergifyConnector, MergifyHttpTransport, RateBudget,
     RecordRef, TransportError,
 };
+use forge_core::account::AccountId;
 use forge_core::action::{ActionKind, ActionTarget};
 use serde_json::{Value, json};
 
@@ -499,6 +500,67 @@ fn github_does_not_return_records_outside_the_selected_scope() {
         registry.read_one(provider.id(), &provider.scope(), &RecordRef { provider_id: "123".to_owned() }, NOW).unwrap(),
         FetchOutcome::Denied { message, .. } if message.contains("scoped repository")
     ));
+}
+
+#[test]
+fn github_contract_and_recorder_honor_the_bound_profile_account_and_repository() {
+    struct BoundScript {
+        account: AccountId,
+        reads: Script,
+        remaining_authorizations: Cell<usize>,
+    }
+
+    impl GraphQlTransport for BoundScript {
+        fn account_id(&self) -> Option<&AccountId> {
+            Some(&self.account)
+        }
+
+        fn authorize_repository(&self, owner: &str, repo: &str) -> Result<(), TransportError> {
+            assert_eq!((owner, repo), ("example", "old"));
+            let remaining = self.remaining_authorizations.get();
+            if remaining == 0 {
+                return Err(TransportError::Failed(
+                    "repository binding changed".to_owned(),
+                ));
+            }
+            self.remaining_authorizations.set(remaining - 1);
+            Ok(())
+        }
+
+        fn execute(&mut self, query: &str) -> Result<String, TransportError> {
+            self.reads.execute(query)
+        }
+    }
+
+    let provider = Provider::GitHub;
+    let mut scope = provider.scope();
+    let calls = Rc::new(Cell::new(0));
+    let mut transport = BoundScript {
+        account: AccountId::new("github", &scope.host, "42").unwrap(),
+        reads: Script {
+            steps: [
+                (provider.list_request(), provider.list(vec![], None)),
+                (provider.list_request(), provider.list(vec![], None)),
+            ]
+            .into(),
+            calls: calls.clone(),
+        },
+        remaining_authorizations: Cell::new(3),
+    };
+    let request = ListChangedRequest::default();
+    assert_eq!(
+        record_github_fixture(&mut transport, &scope, &request),
+        Err(FixtureError::Transport("GitHub"))
+    );
+    assert_eq!(calls.get(), 0);
+    scope.account = Some("42".to_owned());
+    assert!(record_github_fixture(&mut transport, &scope, &request).is_ok());
+    assert_eq!(calls.get(), 1);
+    let mut github = GitHubConnector::new(transport, RateBudget::default_at(NOW));
+    assert!(
+        matches!(github.list_changed(&scope, &request, NOW), FetchOutcome::Denied { message, .. } if message == "repository binding changed")
+    );
+    assert_eq!(calls.get(), 2);
 }
 
 struct Broken {

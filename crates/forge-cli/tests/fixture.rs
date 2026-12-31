@@ -17,6 +17,7 @@ fn fixture_clean_handles_stdout_output_path_and_invalid_json() {
             .current_dir(&root)
             .args(args)
             .env_remove("SUP_MERGIFY_READ_KEY")
+            .env("SUP_DATA_DIR", root.join("profiles"))
             .output()
             .unwrap()
     };
@@ -48,5 +49,21 @@ fn fixture_clean_handles_stdout_output_path_and_invalid_json() {
             .status
             .success()
     );
+    assert_eq!(
+        run(&["fixture", "record", "github", "example/repo"])
+            .status
+            .code(),
+        Some(64)
+    );
+    let missing_profile = run(&[
+        "fixture",
+        "record",
+        "github",
+        "example/repo",
+        "--profile",
+        "work",
+    ]);
+    assert!(!missing_profile.status.success());
+    assert!(missing_profile.stdout.is_empty());
     fs::remove_dir_all(root).unwrap();
 }
