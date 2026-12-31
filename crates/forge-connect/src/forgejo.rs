@@ -1,6 +1,6 @@
 //! Forgejo and Gitea REST connector.
 
-mod http;
+pub(crate) mod http;
 
 use std::fmt;
 
