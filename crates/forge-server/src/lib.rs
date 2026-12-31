@@ -5,6 +5,7 @@ pub mod mcp;
 pub mod packet;
 pub mod service;
 pub mod web;
+pub mod why;
 
 pub use mcp::{
     BoundedText, MAX_TEXT_BYTES, MCP_PROTOCOL_VERSION, READ_ONLY_TOOLS, SCHEMA, bound_text,
