@@ -98,19 +98,21 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::migrations::{BUDGET_SCHEMA_VERSION, read_user_version};
+    use crate::migrations::{RUNNER_SCHEMA_VERSION, read_user_version};
     use crate::tests::{cleanup, temp_db};
     use rusqlite::Connection;
 
     #[test]
-    fn upgrades_v17_without_losing_budget_evidence_or_reuse_data_and_persists_retry_state() {
+    fn upgrades_v18_preserving_runners_budget_evidence_and_reuse_data() {
         let db = temp_db("runner-report");
         let old = SqliteStore::open(&db).unwrap();
         old.conn
             .execute_batch(
                 "DROP TABLE runner_report_deliveries;
-              DELETE FROM schema_migrations WHERE version = 18;
-              PRAGMA user_version = 17;
+              DELETE FROM schema_migrations WHERE version = 19;
+              PRAGMA user_version = 18;
+              INSERT INTO runners (id, status, trust_class, capabilities)
+              VALUES ('runner-1', 'approved', 'trusted', '{}');
               INSERT INTO spending_credits (provider, account, balance, expires_at_ms)
               VALUES ('github', 'account', 100, 12345);
               INSERT INTO ci_results (provider, instance, repository, reporter_trust)
@@ -122,7 +124,7 @@ mod tests {
             .unwrap();
         drop(old);
         let reader = SqliteStore::open_readonly(&db).unwrap();
-        assert_eq!(reader.schema_version().unwrap(), BUDGET_SCHEMA_VERSION);
+        assert_eq!(reader.schema_version().unwrap(), RUNNER_SCHEMA_VERSION);
         assert_eq!(reader.latest_runner_delivery("stream").unwrap(), None);
         drop(reader);
         let mut store = SqliteStore::open(&db).unwrap();
@@ -130,8 +132,17 @@ mod tests {
             store.schema_version().unwrap(),
             RUNNER_REPORT_SCHEMA_VERSION
         );
-        let backup = Connection::open(crate::backup_path_for(&db, BUDGET_SCHEMA_VERSION)).unwrap();
-        assert_eq!(read_user_version(&backup).unwrap(), BUDGET_SCHEMA_VERSION);
+        let backup = Connection::open(crate::backup_path_for(&db, RUNNER_SCHEMA_VERSION)).unwrap();
+        assert_eq!(read_user_version(&backup).unwrap(), RUNNER_SCHEMA_VERSION);
+        let runner_status: String = store
+            .conn
+            .query_row(
+                "SELECT status FROM runners WHERE id = 'runner-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(runner_status, "approved");
         let balance: i64 = store
             .conn
             .query_row(

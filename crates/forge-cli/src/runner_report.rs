@@ -15,12 +15,9 @@ use serde_json::Value;
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
 
 pub fn run(args: &[String]) -> ExitCode {
-    let [action, target, result] = args else {
+    let [target, result] = args else {
         return usage();
     };
-    if action != "report" {
-        return usage();
-    }
     match report(Path::new(target), Path::new(result)) {
         Ok(outcome) => {
             println!(
