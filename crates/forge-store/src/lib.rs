@@ -13,6 +13,7 @@ pub mod profile;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;
+pub mod result_applicability;
 pub mod review;
 
 use std::fs::{File, OpenOptions};
@@ -1295,7 +1296,7 @@ mod tests {
 
         let mut store = manager.open(&profile).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 15);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 16);
 
         // Backup of v1 database was created before altering tables.
         let backup = backup_path_for(&db_path, 1);

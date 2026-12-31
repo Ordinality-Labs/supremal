@@ -2,6 +2,7 @@
 
 pub mod action;
 pub mod auth;
+pub mod azure_devops;
 pub mod ci_evidence;
 pub mod contract;
 mod credentials;
@@ -15,6 +16,7 @@ pub mod queue_control;
 pub mod review;
 pub mod stop;
 
+pub use azure_devops::AzureDevOpsConnector;
 pub use contract::{
     ActionResult, CapabilityDenial, CapabilityEntry as ConnectorCapabilityEntry, CapabilityKind,
     CapabilityReport, CapabilitySupport as ConnectorCapabilitySupport, ChangedPage, Connector,
