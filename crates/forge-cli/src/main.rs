@@ -42,6 +42,7 @@ fn main() -> ExitCode {
     match args[0].as_str() {
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
+        "reviews" => return review::run(&args[1..]),
         _ => {}
     }
 
@@ -87,9 +88,6 @@ fn main() -> ExitCode {
     }
     if command == "packet" {
         return packet::run(rest);
-    }
-    if command == "reviews" {
-        return review::run(rest);
     }
     if command == "refresh" {
         return refresh::run(rest);

@@ -76,3 +76,41 @@ fn inbox_and_drafts_use_the_cli_envelope_and_report_a_stale_revision() {
     assert_eq!(run(&path, &["draft", "list"]).1["data"]["items"], json!([]));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn draft_save_preserves_a_body_starting_with_dashes() {
+    let root = std::env::temp_dir().join(format!("sup-cli-review-dashes-{}", std::process::id()));
+    let path = root.join("sup.db");
+    for body in ["---\nhello", "--version", "--json"] {
+        let (status, saved) = run(
+            &path,
+            &[
+                "draft",
+                "save",
+                "--id",
+                "d1",
+                "--provider",
+                "github",
+                "--instance",
+                "github.com",
+                "--account",
+                "alice",
+                "--repository",
+                "owner/repo",
+                "--change",
+                "42",
+                "--revision",
+                "abc",
+                "--body",
+                body,
+            ],
+        );
+        assert_eq!(status, 0);
+        assert_eq!(saved["data"]["body"], body);
+        assert_eq!(
+            run(&path, &["draft", "list"]).1["data"]["items"][0]["body"],
+            body
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

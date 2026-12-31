@@ -51,6 +51,7 @@ struct Options {
     command: Command,
     path: PathBuf,
     values: Value,
+    json: bool,
 }
 
 fn parse(args: &[String]) -> Option<Options> {
@@ -76,15 +77,10 @@ fn parse(args: &[String]) -> Option<Options> {
         match name {
             "json" if !json => json = true,
             "store" if path.is_none() => {
-                path = Some(PathBuf::from(
-                    args.next()
-                        .filter(|arg| !arg.is_empty() && !arg.starts_with("--"))?,
-                ));
+                path = Some(PathBuf::from(args.next().filter(|arg| !arg.is_empty())?));
             }
             name if command.fields().contains(&name) => {
-                let value = args
-                    .next()
-                    .filter(|arg| !arg.trim().is_empty() && !arg.starts_with("--"))?;
+                let value = args.next().filter(|arg| !arg.trim().is_empty())?;
                 if values.insert(name.to_owned(), json!(value)).is_some() {
                     return None;
                 }
@@ -98,6 +94,7 @@ fn parse(args: &[String]) -> Option<Options> {
             .or_else(SqliteStore::configured_path)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH)),
         values: Value::Object(values),
+        json,
     })
 }
 
@@ -151,8 +148,7 @@ impl Options {
 }
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
-    let json = args.iter().any(|arg| arg == "--json");
-    let (command, exit, data) = match parse(args) {
+    let (command, exit, data, json) = match parse(args) {
         Some(options) => {
             let (exit, data) = options.execute().unwrap_or_else(|error| {
                 (
@@ -160,7 +156,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
                     json!({"error": crate::redact_secrets(&error.to_string())}),
                 )
             });
-            (options.command.name(), exit, data)
+            (options.command.name(), exit, data, options.json)
         }
         None => (
             "reviews",
@@ -172,6 +168,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
                 "--repository REPO --change CHANGE --revision REV --body TEXT\n",
                 "       check: --id ID --revision CURRENT_REV; delete: --id ID"
             )}),
+            args.iter().any(|arg| arg == "--json"),
         ),
     };
     if json {
