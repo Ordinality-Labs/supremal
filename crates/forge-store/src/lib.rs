@@ -1,13 +1,15 @@
-//! Local SQLite storage for Supremal observations, derived views, and actions.
+//! Supremal storage roles and local adapters.
 //!
-//! All APIs speak in Supremal's own record types so additional backends can be
-//! added in F5 without leaking SQLite details.
+//! Role APIs speak in Supremal's own types without leaking backend details.
 
 mod automation;
 pub mod ci_evidence;
 pub mod claim;
 mod credentials;
+pub mod dispatch;
 pub mod error;
+mod filesystem;
+mod git_data;
 pub mod migrations;
 pub mod profile;
 mod queue_pauses;
@@ -15,6 +17,9 @@ pub mod records;
 mod rehearsal;
 pub mod result_applicability;
 pub mod review;
+pub mod roles;
+mod sqlite_roles;
+mod storage_config;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -23,6 +28,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub use automation::{AutomationFence, StopStoreSummary};
 pub use error::StoreError;
+pub use filesystem::FilesystemFileStore;
+pub use git_data::BareGitDataStore;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use profile::{ExportedProfile, ProfileId, ProfileStoreManager};
 pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
@@ -31,6 +38,8 @@ pub use records::{
     Observation, ObservationInput, RecordKind, ViewMeta, sha256_hex,
 };
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
+pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
+pub use storage_config::{RoleStatus, StorageConfig};
 
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
 pub(crate) struct WriterLock {
@@ -91,6 +100,7 @@ impl SqliteStore {
     /// Refuses databases whose schema version is newer than
     /// [`CURRENT_SCHEMA_VERSION`] without modifying them.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
         #[cfg(unix)]
         let profile = profile::Profile::from_database(&path);
@@ -139,6 +149,7 @@ impl SqliteStore {
     /// Reading continues to work even if another process holds the writer lock
     /// or the disk is full.
     pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
         let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let found = migrations::read_user_version(&conn)?;
@@ -232,13 +243,17 @@ impl SqliteStore {
 
     /// Read observations strictly in append order (`seq ASC`).
     pub fn list_observations(&self) -> Result<Vec<Observation>, StoreError> {
+        self.read_observations(None)
+    }
+
+    fn read_observations(&self, after: Option<i64>) -> Result<Vec<Observation>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT seq, provider, instance, account, native_id,
                     observed_at_ms, occurred_at_ms, payload_digest, payload
                FROM observations
-              ORDER BY seq ASC",
+              WHERE ?1 IS NULL OR seq > ?1 ORDER BY seq ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map([after], |row| {
             Ok(Observation {
                 seq: row.get(0)?,
                 provider: row.get(1)?,
@@ -317,18 +332,7 @@ impl SqliteStore {
                 {
                     continue;
                 }
-                let sql = format!(
-                    "INSERT INTO {} (account, id, source_seq, payload)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(account, id) DO UPDATE SET
-                        source_seq = excluded.source_seq,
-                        payload = excluded.payload",
-                    record.kind.table_name()
-                );
-                tx.execute(
-                    &sql,
-                    params![record.account, record.id, record.source_seq, record.payload],
-                )?;
+                sqlite_roles::upsert_derived(&tx, &record)?;
             }
         }
 
@@ -358,19 +362,7 @@ impl SqliteStore {
 
     /// Metadata for the currently built derived views, if any.
     pub fn view_meta(&self) -> Result<Option<ViewMeta>, StoreError> {
-        self.conn
-            .query_row(
-                "SELECT view_version, last_observation_seq FROM view_meta WHERE singleton = 1",
-                [],
-                |row| {
-                    Ok(ViewMeta {
-                        view_version: row.get(0)?,
-                        last_observation_seq: row.get(1)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(StoreError::from)
+        read_view_meta(&self.conn)
     }
 
     /// List all derived view records of a given [`RecordKind`] ordered by
@@ -589,6 +581,21 @@ const ACTION_SELECT: &str =
 const GRANT_SELECT: &str =
     "SELECT id, actor, repository, max_class, kinds, expires_at_ms, rate_limit_count,
             rate_limit_window_ms, issued_by, created_at_ms FROM action_grants";
+
+fn read_view_meta(conn: &Connection) -> Result<Option<ViewMeta>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT view_version, last_observation_seq FROM view_meta WHERE singleton = 1",
+            [],
+            |row| {
+                Ok(ViewMeta {
+                    view_version: row.get(0)?,
+                    last_observation_seq: row.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
 
 fn action_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActionRecord> {
     Ok(ActionRecord {
@@ -1296,7 +1303,7 @@ mod tests {
 
         let mut store = manager.open(&profile).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 16);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 17);
 
         // Backup of v1 database was created before altering tables.
         let backup = backup_path_for(&db_path, 1);
