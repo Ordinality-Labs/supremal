@@ -10,7 +10,8 @@ use crate::records::{RecordKind, sha256_hex};
 /// Current schema version understood by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = ACTION_EVENT_LOG_SCHEMA_VERSION;
 
-pub(crate) const ACTION_EVENT_LOG_SCHEMA_VERSION: u32 = 19;
+pub(crate) const ACTION_EVENT_LOG_SCHEMA_VERSION: u32 = 20;
+pub(crate) const RUNNER_REPORT_SCHEMA_VERSION: u32 = 19;
 pub(crate) const RUNNER_SCHEMA_VERSION: u32 = 18;
 const BUDGET_SCHEMA_VERSION: u32 = 17;
 pub(crate) const DISPATCH_RUNS_SCHEMA_VERSION: u32 = 16;
@@ -547,6 +548,23 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        RUNNER_REPORT_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE runner_report_deliveries (
+                    stream_id TEXT NOT NULL,
+                    attempt INTEGER NOT NULL CHECK (attempt > 0),
+                    payload_id TEXT NOT NULL,
+                    tries INTEGER NOT NULL CHECK (tries > 0),
+                    delivered INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0, 1)),
+                    last_error TEXT,
+                    PRIMARY KEY (stream_id, attempt)
+                );
+                INSERT INTO schema_migrations (version) VALUES (19);
+                PRAGMA user_version = 19;",
+            )?;
+            tx.commit()
+        }
         ACTION_EVENT_LOG_SCHEMA_VERSION => {
             let tx = conn.transaction()?;
             tx.execute_batch(
@@ -677,7 +695,7 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                         NULL,
                         outcome,
                         CASE WHEN state = 'refused' THEN 'migrated-v1-refusal' ELSE NULL END,
-                        CASE WHEN state = 'refused' THEN 'migration-v19' ELSE NULL END,
+                        CASE WHEN state = 'refused' THEN 'migration-v20' ELSE NULL END,
                         CASE WHEN state = 'refused' THEN 0 ELSE NULL END,
                         CASE WHEN updated_at_ms >= created_at_ms THEN updated_at_ms ELSE created_at_ms END
                     FROM actions
@@ -1101,7 +1119,8 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "DROP TABLE runner_job_logs;
+                "DROP TABLE runner_report_deliveries;
+             DROP TABLE runner_job_logs;
              DROP TABLE runner_jobs;
              DROP TABLE runners;
              DELETE FROM schema_migrations WHERE version > 17;

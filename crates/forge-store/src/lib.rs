@@ -22,6 +22,7 @@ pub mod result_applicability;
 pub mod review;
 pub mod roles;
 pub mod runner;
+pub mod runner_report;
 mod sqlite_roles;
 mod storage_config;
 
@@ -1972,7 +1973,7 @@ mod tests {
 
         let store = SqliteStore::open(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 19);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 20);
 
         // Pre-migration backup must exist.
         let backup = backup_path_for(&db, 1);
