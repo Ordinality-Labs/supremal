@@ -131,36 +131,231 @@ pub struct ViewMeta {
     pub last_observation_seq: i64,
 }
 
-/// A new action record stored separately from the observation log.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewAction {
-    pub id: String,
-    pub idempotency_key: String,
-    pub action_class: String,
-    pub state: String,
-    pub actor: String,
-    pub account: String,
-    pub grant_id: Option<String>,
-    pub payload: String,
-    pub outcome: Option<String>,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
+/// Action authorization class from Section 9 of the Design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActionClass {
+    /// Read, compute, rehearse (allowed without a grant).
+    A0,
+    /// Label, comment, pause/resume queue, change priority, rerun failed job (requires grant).
+    A1,
+    /// Push a refresh or repair to a branch, open or edit a PR (requires grant and preview).
+    A2,
+    /// Merge, publish, spend, change policy, delete, switch authority (requires person's approval).
+    A3,
 }
 
-/// A persisted action record. Actions are never replayed to rebuild views.
+impl ActionClass {
+    pub const ALL: [Self; 4] = [Self::A0, Self::A1, Self::A2, Self::A3];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::A0 => "A0",
+            Self::A1 => "A1",
+            Self::A2 => "A2",
+            Self::A3 => "A3",
+        }
+    }
+
+    /// Parse a canonical action class (`"A0"`..`"A3"`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "A0" => Some(Self::A0),
+            "A1" => Some(Self::A1),
+            "A2" => Some(Self::A2),
+            "A3" => Some(Self::A3),
+            _ => None,
+        }
+    }
+
+    /// Whether this action class requires a non-empty `grant_id`.
+    pub const fn requires_grant(self) -> bool {
+        !matches!(self, Self::A0)
+    }
+}
+
+impl std::fmt::Display for ActionClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Action lifecycle state from Section 9 of the Design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActionState {
+    Drafted,
+    Previewed,
+    Approved,
+    Sending,
+    Confirmed,
+    Unconfirmed,
+    ReadBack,
+    Superseded,
+    Refused,
+}
+
+impl ActionState {
+    pub const ALL: [Self; 9] = [
+        Self::Drafted,
+        Self::Previewed,
+        Self::Approved,
+        Self::Sending,
+        Self::Confirmed,
+        Self::Unconfirmed,
+        Self::ReadBack,
+        Self::Superseded,
+        Self::Refused,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Drafted => "drafted",
+            Self::Previewed => "previewed",
+            Self::Approved => "approved",
+            Self::Sending => "sending",
+            Self::Confirmed => "confirmed",
+            Self::Unconfirmed => "unconfirmed",
+            Self::ReadBack => "read_back",
+            Self::Superseded => "superseded",
+            Self::Refused => "refused",
+        }
+    }
+
+    /// Parse a canonical action state name.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "drafted" => Some(Self::Drafted),
+            "previewed" => Some(Self::Previewed),
+            "approved" => Some(Self::Approved),
+            "sending" => Some(Self::Sending),
+            "confirmed" => Some(Self::Confirmed),
+            "unconfirmed" => Some(Self::Unconfirmed),
+            "read_back" => Some(Self::ReadBack),
+            "superseded" => Some(Self::Superseded),
+            "refused" => Some(Self::Refused),
+            _ => None,
+        }
+    }
+
+    /// Whether this state is terminal (no further transitions are allowed).
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Confirmed | Self::Superseded | Self::Refused)
+    }
+}
+
+impl std::fmt::Display for ActionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Separated actor roles recorded on every action intent and event (R5.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActionRecord {
+pub struct ActorAttribution {
+    pub initiator: String,
+    pub agent: Option<String>,
+    pub executor: Option<String>,
+    pub author: Option<String>,
+    pub reviewer: Option<String>,
+}
+
+/// Structured refusal details required by Rule 8 and R4.8.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusalDetails {
+    pub reason: String,
+    pub source: String,
+    pub age_ms: i64,
+}
+
+/// Input for recording a new immutable action intent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewActionIntent {
     pub id: String,
     pub idempotency_key: String,
-    pub action_class: String,
-    pub state: String,
-    pub actor: String,
+    pub action_class: ActionClass,
+    pub actors: ActorAttribution,
     pub account: String,
     pub grant_id: Option<String>,
     pub payload: String,
-    pub outcome: Option<String>,
     pub created_at_ms: i64,
-    pub updated_at_ms: i64,
+}
+
+/// Persisted immutable action intent. Actions are never replayed to rebuild views.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionIntent {
+    pub id: String,
+    pub idempotency_key: String,
+    pub action_class: ActionClass,
+    pub actors: ActorAttribution,
+    pub account: String,
+    pub grant_id: Option<String>,
+    pub payload: String,
+    pub created_at_ms: i64,
+}
+
+/// Input for appending a lifecycle event to an existing action intent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewActionEvent {
+    pub action_id: String,
+    pub state: ActionState,
+    pub actors: ActorAttribution,
+    pub account: String,
+    pub grant_id: Option<String>,
+    pub preview_digest: Option<String>,
+    pub read_back_confirmation: Option<String>,
+    pub outcome: Option<String>,
+    pub refusal: Option<RefusalDetails>,
+    pub occurred_at_ms: i64,
+}
+
+/// Input for recording a refusal event, either for an existing intent or as a
+/// standalone pre-intent refusal (`action_id: None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRefusal {
+    pub action_id: Option<String>,
+    pub action_class: Option<ActionClass>,
+    pub actors: ActorAttribution,
+    pub account: String,
+    pub grant_id: Option<String>,
+    pub refusal: RefusalDetails,
+    pub occurred_at_ms: i64,
+}
+
+/// Persisted append-only action event with monotonic sequence number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionEvent {
+    pub seq: i64,
+    pub action_id: Option<String>,
+    pub action_class: Option<ActionClass>,
+    pub state: ActionState,
+    pub actors: ActorAttribution,
+    pub account: String,
+    pub grant_id: Option<String>,
+    pub preview_digest: Option<String>,
+    pub read_back_confirmation: Option<String>,
+    pub outcome: Option<String>,
+    pub refusal: Option<RefusalDetails>,
+    pub occurred_at_ms: i64,
+}
+
+/// Current action state reconstructed from an immutable intent and its ordered events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionSummary {
+    pub intent: ActionIntent,
+    pub current_state: ActionState,
+    pub latest_seq: i64,
+    pub latest_preview_digest: Option<String>,
+    pub latest_read_back_confirmation: Option<String>,
+    pub latest_outcome: Option<String>,
+    pub latest_refusal: Option<RefusalDetails>,
+    pub event_count: usize,
+}
+
+/// Return whether `digest` is a valid 64-character lowercase hexadecimal SHA-256 string.
+pub fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Compute a lowercase hex SHA-256 digest of `bytes` without external crates.
