@@ -1,6 +1,11 @@
 use std::process::{Command, Output};
 use std::time::Instant;
 
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStringExt;
+
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ord-forge"))
         .args(args)
@@ -88,6 +93,27 @@ fn seeded_refresh_token_is_redacted_in_command_errors() {
     assert_eq!(
         String::from_utf8(out.stderr).unwrap().trim(),
         "Unsupported --fail-on value: [REDACTED]"
+    );
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn non_unicode_argument_exits_with_usage_error() {
+    #[cfg(unix)]
+    let invalid = std::ffi::OsString::from_vec(vec![0xff]);
+    #[cfg(windows)]
+    let invalid = std::ffi::OsString::from_wide(&[0xd800]);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ord-forge"))
+        .arg("why")
+        .arg(invalid)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(64));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap().trim(),
+        "Invalid argument: arguments must be valid UTF-8"
     );
 }
 

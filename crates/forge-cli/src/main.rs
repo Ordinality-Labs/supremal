@@ -12,7 +12,14 @@ fn main() -> ExitCode {
     const NAME: &str = env!("CARGO_BIN_NAME");
     const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-    let args: Vec<String> = env::args().skip(1).collect();
+    let Ok(args) = env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("Invalid argument: arguments must be valid UTF-8");
+        return ExitCode::from(EXIT_USAGE);
+    };
     if args.is_empty() {
         println!("Usage: {NAME} --version [--json]");
         return ExitCode::from(EXIT_OK);
