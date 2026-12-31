@@ -24,6 +24,7 @@ pub mod refresh;
 pub mod report;
 pub mod review;
 pub mod routing;
+pub mod runner_report;
 pub mod sim;
 pub mod trunk;
 pub mod vcs;

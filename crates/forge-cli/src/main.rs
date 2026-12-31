@@ -14,6 +14,7 @@ mod refresh;
 mod rehearsal;
 mod review;
 mod routing;
+mod runner_report;
 mod serve;
 mod stop;
 mod suggest;
@@ -54,6 +55,7 @@ fn main() -> ExitCode {
         "resume" => return stop::resume(&args[1..]),
         "reviews" => return review::run(&args[1..]),
         "route-sim" => return routing::run(&args[1..]),
+        "runner" => return runner_report::run(&args[1..]),
         _ => {}
     }
 

@@ -14,6 +14,7 @@ mod queue_pauses;
 pub mod records;
 mod rehearsal;
 pub mod review;
+pub mod runner_report;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};

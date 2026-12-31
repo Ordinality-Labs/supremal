@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CI_EVIDENCE_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = 15;
 
 pub(crate) const CI_EVIDENCE_SCHEMA_VERSION: u32 = 14;
 pub(crate) const REVIEW_SCHEMA_VERSION: u32 = 13;
@@ -401,6 +401,23 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE INDEX ci_results_scope ON ci_results (provider, instance, repository, seq);
                 INSERT INTO schema_migrations (version) VALUES (14);
                 PRAGMA user_version = 14;",
+            )?;
+            tx.commit()
+        }
+        15 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE runner_report_deliveries (
+                    stream_id TEXT NOT NULL,
+                    attempt INTEGER NOT NULL CHECK (attempt > 0),
+                    payload_id TEXT NOT NULL,
+                    tries INTEGER NOT NULL CHECK (tries > 0),
+                    delivered INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0, 1)),
+                    last_error TEXT,
+                    PRIMARY KEY (stream_id, attempt)
+                );
+                INSERT INTO schema_migrations (version) VALUES (15);
+                PRAGMA user_version = 15;",
             )?;
             tx.commit()
         }

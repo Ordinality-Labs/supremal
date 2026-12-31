@@ -1,0 +1,329 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use forge_connect::runner_report::{Authorization, Destination, Host, Outcome, Transport, publish};
+use forge_connect::{ForgejoHttpResponse, TransportError};
+use forge_core::routing::TrustClass;
+use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
+use forge_store::SqliteStore;
+use serde_json::{Value, json};
+
+const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const TREE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const LOGS: &str = "https://logs.example/build";
+const CURRENT: Revision<'_> = Revision {
+    commit: SHA,
+    tree: TREE,
+};
+
+struct Db(PathBuf);
+
+impl Db {
+    fn new() -> Self {
+        static SERIAL: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sup-runner-report-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn open(&self) -> SqliteStore {
+        SqliteStore::open(self.0.join("test.db")).unwrap()
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Exchange {
+    method: &'static str,
+    url: String,
+    auth: &'static str,
+    body: Option<Value>,
+    status: u16,
+    response: Value,
+}
+
+struct Script(VecDeque<Exchange>);
+
+impl Transport for Script {
+    fn request(
+        &mut self,
+        method: &str,
+        url: &str,
+        auth: &str,
+        body: Option<&Value>,
+    ) -> Result<ForgejoHttpResponse, TransportError> {
+        let expected = self.0.pop_front().expect("unexpected API request");
+        assert_eq!(method, expected.method);
+        assert_eq!(url, expected.url);
+        assert_eq!(auth, expected.auth);
+        assert_eq!(body, expected.body.as_ref());
+        Ok(ForgejoHttpResponse {
+            status: expected.status,
+            body: expected.response.to_string(),
+            total_count: None,
+        })
+    }
+}
+
+fn report(attempt: u32, conclusion: Conclusion, class: TrustClass) -> RunnerReport<'static> {
+    RunnerReport::new(
+        RunnerResult {
+            tested: CURRENT,
+            check: "build",
+            attempt,
+            conclusion,
+            log_url: LOGS,
+        },
+        CURRENT,
+        class,
+    )
+    .unwrap()
+}
+
+#[test]
+fn github_recovers_an_ambiguous_create_and_patches_the_same_app_run_on_new_attempt() {
+    let db = Db::new();
+    let origin = "https://api.github.com";
+    let dest = Destination::new(Host::GitHub, origin, "Org/Repo").unwrap();
+    let first = report(1, Conclusion::Failure, TrustClass::Trusted);
+    let second = report(2, Conclusion::Success, TrustClass::Trusted);
+    let stream = dest.stream_id(&first);
+    assert_eq!(stream, dest.stream_id(&second));
+    assert_ne!(
+        stream,
+        dest.stream_id(&report(1, Conclusion::Failure, TrustClass::Untrusted))
+    );
+    let base = format!("{origin}/repos/org/repo");
+    let list = format!(
+        "{base}/commits/{SHA}/check-runs?filter=all&check_name=supremal%2Ftrusted%2Fbuild&per_page=100&page=1"
+    );
+    let checks = format!("{base}/check-runs");
+    let mut exchanges = VecDeque::new();
+    let output = |attempt| {
+        json!({
+            "title": "Supremal runner result", "summary": format!("tree={TREE} trust=trusted attempt={attempt}"),
+        })
+    };
+    let existing = json!({"id": 17, "app": {"id": 42}, "external_id": stream, "status": "completed",
+                         "conclusion": "failure", "details_url": LOGS, "output": output(1)});
+    for (write, list_response) in [
+        (
+            Some((
+                "POST",
+                checks.clone(),
+                json!({
+                    "name": "supremal/trusted/build", "head_sha": SHA, "external_id": stream,
+                    "status": "completed", "conclusion": "failure", "details_url": LOGS, "output": output(1),
+                }),
+                502,
+            )),
+            json!({"check_runs": [{"id": 16, "app": {"id": 41}, "external_id": stream}]}),
+        ),
+        (None, json!({"check_runs": [existing]})),
+        (
+            Some((
+                "PATCH",
+                format!("{checks}/17"),
+                json!({
+                    "name": "supremal/trusted/build", "status": "completed", "conclusion": "success",
+                    "details_url": LOGS, "output": output(2),
+                }),
+                200,
+            )),
+            json!({"check_runs": [existing]}),
+        ),
+    ] {
+        exchanges.extend([
+            Exchange {
+                method: "GET",
+                url: format!("{origin}/app"),
+                auth: "Bearer fixture.jwt.signature",
+                body: None,
+                status: 200,
+                response: json!({"id": 42}),
+            },
+            Exchange {
+                method: "POST",
+                url: format!("{origin}/app/installations/5/access_tokens"),
+                auth: "Bearer fixture.jwt.signature",
+                body: Some(json!({"repositories": ["repo"], "permissions": {"checks": "write"}})),
+                status: 201,
+                response: json!({"token": "fixture_installation"}),
+            },
+            Exchange {
+                method: "GET",
+                url: list.clone(),
+                auth: "Bearer fixture_installation",
+                body: None,
+                status: 200,
+                response: list_response,
+            },
+        ]);
+        if let Some((method, url, body, status)) = write {
+            exchanges.push_back(Exchange {
+                method,
+                url,
+                auth: "Bearer fixture_installation",
+                body: Some(body),
+                status,
+                response: json!({}),
+            });
+        }
+    }
+    let auth = || Authorization::GitHubApp {
+        installation_id: 5,
+        jwt: "fixture.jwt.signature",
+    };
+    let mut transport = Script(exchanges);
+    let mut store = db.open();
+    let error = publish(&mut store, &mut transport, &dest, auth(), &first).unwrap_err();
+    assert!(error.to_string().contains("HTTP 502"));
+    assert_eq!(
+        store
+            .latest_runner_delivery(&stream)
+            .unwrap()
+            .unwrap()
+            .tries,
+        1
+    );
+    drop(store);
+    let mut store = db.open();
+    assert_eq!(
+        publish(&mut store, &mut transport, &dest, auth(), &first).unwrap(),
+        Outcome::Delivered
+    );
+    assert_eq!(
+        store
+            .latest_runner_delivery(&stream)
+            .unwrap()
+            .unwrap()
+            .tries,
+        2
+    );
+    assert_eq!(
+        publish(&mut store, &mut transport, &dest, auth(), &second).unwrap(),
+        Outcome::Delivered
+    );
+    assert_eq!(
+        publish(&mut store, &mut transport, &dest, auth(), &second).unwrap(),
+        Outcome::AlreadyDelivered
+    );
+    assert_eq!(
+        publish(&mut store, &mut transport, &dest, auth(), &first).unwrap(),
+        Outcome::Superseded
+    );
+    assert!(transport.0.is_empty());
+}
+
+#[test]
+fn status_hosts_use_the_correct_sha_namespace_and_reconcile_a_failed_response() {
+    let db = Db::new();
+    let mut store = db.open();
+    let report = report(1, Conclusion::Failure, TrustClass::Untrusted);
+    let origin = "https://forge.example";
+    let name = "supremal/untrusted/build";
+    for (host, repo, auth, key, state, base, list) in [
+        (
+            Host::GitLab,
+            "group/sub/repo",
+            "Bearer fixture",
+            "name",
+            "failed",
+            format!("{origin}/api/v4/projects/group%2Fsub%2Frepo"),
+            format!(
+                "repository/commits/{SHA}/statuses?name=supremal%2Funtrusted%2Fbuild&order_by=id&sort=desc"
+            ),
+        ),
+        (
+            Host::Forgejo,
+            "owner/repo",
+            "token fixture",
+            "context",
+            "failure",
+            format!("{origin}/api/v1/repos/owner/repo"),
+            format!("commits/{SHA}/statuses?sort=highestindex&limit=50&page=1"),
+        ),
+    ] {
+        let dest = Destination::new(host, origin, repo).unwrap();
+        let auth_variant = || match host {
+            Host::GitLab => Authorization::GitLabToken("fixture"),
+            Host::Forgejo => Authorization::ForgejoToken("fixture"),
+            Host::GitHub => unreachable!(),
+        };
+        let summary = format!("tree={TREE} trust=untrusted attempt=1");
+        let mut transport = Script(VecDeque::from([
+            Exchange {
+                method: "GET",
+                url: format!("{base}/{list}"),
+                auth,
+                body: None,
+                status: 200,
+                response: json!([]),
+            },
+            Exchange {
+                method: "POST",
+                url: format!("{base}/statuses/{SHA}"),
+                auth,
+                body: Some(
+                    json!({key: name, "state": state, "description": summary, "target_url": LOGS}),
+                ),
+                status: 503,
+                response: json!({}),
+            },
+            Exchange {
+                method: "GET",
+                url: format!("{base}/{list}"),
+                auth,
+                body: None,
+                status: 200,
+                response: json!([{key: name, "status": state, "description": summary, "target_url": LOGS}]),
+            },
+        ]));
+        let stream = dest.stream_id(&report);
+        let error =
+            publish(&mut store, &mut transport, &dest, auth_variant(), &report).unwrap_err();
+        assert!(error.to_string().contains("HTTP 503"));
+        let state = store.latest_runner_delivery(&stream).unwrap().unwrap();
+        assert!(!state.delivered);
+        assert!(state.last_error.unwrap().contains("HTTP 503"));
+        assert_eq!(
+            publish(&mut store, &mut transport, &dest, auth_variant(), &report).unwrap(),
+            Outcome::Delivered
+        );
+        assert_eq!(
+            publish(&mut store, &mut transport, &dest, auth_variant(), &report).unwrap(),
+            Outcome::AlreadyDelivered
+        );
+        assert!(transport.0.is_empty());
+    }
+}
+
+#[test]
+fn rejects_wrong_auth_and_invalid_destinations_without_a_host_call() {
+    let db = Db::new();
+    let mut store = db.open();
+    let report = report(1, Conclusion::Success, TrustClass::Protected);
+    let mut transport = Script(VecDeque::new());
+    let dest = Destination::new(Host::GitHub, "https://api.github.com", "org/repo").unwrap();
+    let error = publish(
+        &mut store,
+        &mut transport,
+        &dest,
+        Authorization::GitLabToken("fixture"),
+        &report,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("invalid credentials"));
+    assert!(Destination::new(Host::GitHub, "https://forge.example", "org/repo").is_err());
+    assert!(Destination::new(Host::GitLab, "https://forge.example", "org/../repo").is_err());
+    assert!(Destination::new(Host::Forgejo, "https://user@forge.example", "org/repo").is_err());
+}
