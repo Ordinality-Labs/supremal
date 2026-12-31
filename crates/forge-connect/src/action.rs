@@ -41,6 +41,15 @@ pub struct ActionRequest {
     pub approval: Option<HumanApproval>,
 }
 
+impl ActionRequest {
+    pub fn matches_record(&self, record: &ActionRecord) -> bool {
+        record.id == self.id
+            && record.idempotency_key == self.preview.idempotency_key
+            && record.payload == intent_payload(self)
+            && record.grant_id == self.grant_id
+    }
+}
+
 /// Conditions are supplied by the trusted caller at each check, not snapshotted
 /// in the request. A failure to read them must fail closed.
 pub struct ActionConditions {
@@ -88,12 +97,12 @@ impl From<GrantError> for ActionError {
     }
 }
 
-pub struct ActionPipeline<'a, T> {
+pub struct ActionPipeline<'a, T: ?Sized> {
     store: &'a mut SqliteStore,
     transport: &'a T,
 }
 
-impl<'a, T: ActionTransport> ActionPipeline<'a, T> {
+impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
     pub fn new(store: &'a mut SqliteStore, transport: &'a T) -> Self {
         Self { store, transport }
     }
@@ -151,10 +160,7 @@ impl<'a, T: ActionTransport> ActionPipeline<'a, T> {
             .store
             .get_action_by_idempotency_key(&preview.idempotency_key)?
         {
-            if existing.id != request.id
-                || existing.payload != payload
-                || existing.grant_id != request.grant_id
-            {
+            if !request.matches_record(&existing) {
                 return Err(ActionError::Invalid(
                     "idempotency key belongs to a different intent",
                 ));

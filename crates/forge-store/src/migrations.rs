@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 6;
+pub const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -229,6 +229,29 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        7 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE api_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    source_seq INTEGER NOT NULL
+                );
+                INSERT INTO api_events (kind, source_seq)
+                    SELECT 'observation', seq FROM observations ORDER BY seq;
+                INSERT INTO api_events (kind, source_seq)
+                    SELECT 'action', seq FROM action_log ORDER BY seq;
+                CREATE TRIGGER api_observation_event AFTER INSERT ON observations BEGIN
+                    INSERT INTO api_events (kind, source_seq) VALUES ('observation', NEW.seq);
+                END;
+                CREATE TRIGGER api_action_event AFTER INSERT ON action_log BEGIN
+                    INSERT INTO api_events (kind, source_seq) VALUES ('action', NEW.seq);
+                END;
+                INSERT INTO schema_migrations (version) VALUES (7);
+                PRAGMA user_version = 7;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -289,7 +312,7 @@ mod tests {
         let claims = crate::SqliteStore::open_claims(&db).unwrap();
         assert!(claims.list_claims(0).unwrap().is_empty());
         let store = crate::SqliteStore::open_readonly(&db).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert_eq!(store.list_grants().unwrap().len(), 1);
         assert_eq!(
             store.queue_pause("org/repo").unwrap().unwrap().deadline_ms,
