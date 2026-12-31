@@ -1,0 +1,199 @@
+name: SpannerCG SCIP Index
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'forge-core/**'
+      - 'forge-cli/**'
+      - 'crates/**'
+      - 'scripts/**'
+      - 'spannercg.json'
+      - '.spannercgignore'
+      - '.github/workflows/spannercg-scip-index.yml'
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: SpannerCG publish mode (index rebuilds the graph; sync updates it)
+        required: true
+        default: index
+        type: choice
+        options:
+          - index
+          - sync
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      enabled: ${{ steps.gate.outputs.enabled }}
+    steps:
+      - name: Check SpannerCG WIF credentials
+        id: gate
+        env:
+          IS_SUPREMAL: ${{ github.repository == 'Ordinality-Labs/supremal' }}
+          HAS_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER != '' }}
+          HAS_WIF_INDEX_SA: ${{ vars.GCP_WIF_INDEX_SERVICE_ACCOUNT != '' }}
+        run: |
+          if [[ "$IS_SUPREMAL" != "true" ]]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::SpannerCG indexing is only enabled for Ordinality-Labs/supremal."
+          elif [[ "$HAS_WIF_PROVIDER" == "true" && "$HAS_WIF_INDEX_SA" == "true" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping SpannerCG indexing until GCP_WIF_PROVIDER and GCP_WIF_INDEX_SERVICE_ACCOUNT are both configured."
+          fi
+
+  index_rust:
+    needs: gate
+    if: needs.gate.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install stable Rust and rust-analyzer
+        run: rustup toolchain install stable --profile minimal --component rust-analyzer
+      - name: Generate Rust SCIP index
+        run: rust-analyzer scip . --output rust-root.scip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scip-rust
+          path: rust-root.scip
+          retention-days: 1
+          if-no-files-found: error
+
+  index_python:
+    needs: gate
+    if: needs.gate.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Generate Python SCIP index
+        run: npx --yes @sourcegraph/scip-python@0.6.8 index --project-name supremal-scripts --target-only scripts --output python-scripts.scip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scip-python
+          path: python-scripts.scip
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [gate, index_rust, index_python]
+    if: needs.gate.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: spannercg-scip-publish-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: scip-*
+          path: ${{ runner.temp }}/scip-indexes
+          merge-multiple: true
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: spannercg_cli_cache
+        with:
+          path: ~/.cache/spannercg-cli
+          key: spannercg-cli-${{ runner.os }}-${{ runner.arch }}-node22-0.1.19
+      - name: Install SpannerCG CLI
+        if: steps.spannercg_cli_cache.outputs.cache-hit != 'true'
+        run: npm install --prefix ~/.cache/spannercg-cli --no-save --no-audit --no-fund @google-cloud/spannercg@0.1.19
+      - name: Authenticate to Google Cloud via keyless WIF
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_WIF_INDEX_SERVICE_ACCOUNT }}
+      - name: Publish SCIP indexes to SpannerCG
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_MODE: ${{ inputs.mode }}
+          SPANNERCG_SPANNER_BACKEND: cloud
+          SPANNERCG_SPANNER_PROJECT: ${{ vars.SPANNERCG_PROJECT || 'ordinality-spannercg' }}
+          SPANNERCG_SPANNER_INSTANCE: ${{ vars.SPANNERCG_INSTANCE || 'spannercg-free' }}
+          SPANNERCG_SPANNER_DATABASE: ${{ vars.SPANNERCG_DATABASE || '' }}
+          SPANNERCG_REGISTRY_REPO_ID: ${{ vars.SPANNERCG_REPO_ID || 'Ordinality-Labs/supremal' }}
+          SPANNERCG_REPO_ID: ${{ vars.SPANNERCG_REPO_ID || 'Ordinality-Labs/supremal' }}
+          SPANNERCG_IGNORE_FILE: ${{ vars.SPANNERCG_IGNORE_FILE || '.spannercgignore' }}
+          SPANNERCG_NO_DAEMON: '1'
+          SPANNER_DISABLE_BUILTIN_METRICS: 'true'
+        run: |
+          set -euo pipefail
+          trap 'rm -f "${GOOGLE_GHA_CREDS_PATH:-}"' EXIT
+          scip_dir="${RUNNER_TEMP}/scip-indexes"
+          for artifact in rust-root.scip python-scripts.scip; do
+            if [[ ! -s "${scip_dir}/${artifact}" ]]; then
+              echo "::error::Missing or empty SCIP artifact: ${artifact}"
+              exit 1
+            fi
+          done
+
+          spannercg_bin="${HOME}/.cache/spannercg-cli/node_modules/.bin/spannercg"
+          subcommand=index
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            subcommand="${DISPATCH_MODE:-index}"
+          elif [[ "$EVENT_NAME" == "push" ]] &&
+               "$spannercg_bin" status --json --repo "$SPANNERCG_REPO_ID" > "${RUNNER_TEMP}/spannercg-pre-status.json" 2>/dev/null &&
+               python3 -c '
+          import json
+          import sys
+
+          try:
+              with open(sys.argv[1], encoding="utf-8") as status:
+                  pct = json.load(status)["repo"]["quality"]["compilerVerifiedPct"]
+          except (OSError, ValueError, KeyError, TypeError):
+              sys.exit(1)
+          sys.exit(0 if type(pct) in (int, float) and pct > 0 else 1)
+          ' "${RUNNER_TEMP}/spannercg-pre-status.json"; then
+            subcommand=sync
+          fi
+
+          "$spannercg_bin" "$subcommand" --scip "$scip_dir" --no-local-state
+          "$spannercg_bin" status --json --repo "$SPANNERCG_REPO_ID" > "${RUNNER_TEMP}/spannercg-post-status.json"
+
+          python3 - "${RUNNER_TEMP}/spannercg-post-status.json" "$subcommand" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as status:
+              repo = json.load(status).get("repo") or {}
+          quality = repo.get("quality") or {}
+          scale = repo.get("scale") or {}
+          print("## SpannerCG SCIP Index")
+          print()
+          print(f"- Command: `spannercg {sys.argv[2]} --scip`")
+          print(f"- Status: {repo.get('status', 'n/a')}")
+          print(f"- Files / nodes / edges: {scale.get('files', 'n/a')} / {scale.get('nodes', 'n/a')} / {scale.get('edges', 'n/a')}")
+          print(f"- References resolved: {quality.get('refResolutionPct', 'n/a')}%")
+          print(f"- Compiler verified: {quality.get('compilerVerifiedPct', 'n/a')}%")
+          print(f"- SCIP coverage: {quality.get('scipCoveragePct', 'n/a')}%")
+          print(f"- Unresolved references: {quality.get('unresolvedRefs', 'n/a')}")
+          PY

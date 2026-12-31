@@ -1,0 +1,119 @@
+name: Stitch Loop Sync
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 7 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Validate a snapshot or publish it to Stitch Loop
+        required: true
+        default: dry-run
+        type: choice
+        options:
+          - dry-run
+          - update
+
+concurrency:
+  group: stitch-loop-sync-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 5
+      - name: Check offline snapshot contract
+        run: python3 scripts/automation/stitch_snapshot.py check
+      - name: Select sync mode
+        id: gate
+        shell: bash
+        env:
+          IS_SUPREMAL: ${{ github.repository == 'Ordinality-Labs/supremal' }}
+          HAS_WIF: ${{ vars.GCP_WIF_PROVIDER != '' && vars.GCP_WIF_SERVICE_ACCOUNT != '' }}
+          HAS_STITCH_KEY: ${{ secrets.STITCH_API_KEY != '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_MODE: ${{ inputs.mode }}
+        run: |
+          mode=dry-run
+          graph=false
+          if [[ "$IS_SUPREMAL" == true ]]; then
+            graph="$HAS_WIF"
+            if [[ "$EVENT_NAME" == workflow_dispatch && "$DISPATCH_MODE" == update ]]; then
+              if [[ "$HAS_STITCH_KEY" != true ]]; then
+                echo "::error::Manual Stitch update requires the STITCH_API_KEY repository secret."
+                exit 1
+              fi
+              mode=update
+            elif [[ "$EVENT_NAME" == push && "$HAS_STITCH_KEY" == true && "$HAS_WIF" == true ]]; then
+              mode=update
+            fi
+          elif [[ "$EVENT_NAME" == workflow_dispatch && "$DISPATCH_MODE" == update ]]; then
+            echo "::error::Live Stitch updates are only enabled for Ordinality-Labs/supremal."
+            exit 1
+          fi
+          if [[ "$graph" != true ]]; then
+            echo "::notice::SpannerCG status skipped; configure GCP_WIF_PROVIDER and GCP_WIF_SERVICE_ACCOUNT."
+          fi
+          if [[ "$mode" == dry-run ]]; then
+            echo "::notice::Validating the Stitch context without publishing."
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "graph=$graph" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+      - name: Install and enable Stitch Loop CLI
+        run: |
+          npm install -g @google/stitch@0.14.2
+          stitch enable loop
+      - name: Install SpannerCG CLI
+        if: steps.gate.outputs.graph == 'true'
+        run: npm install -g @google-cloud/spannercg@0.1.19
+      - name: Authenticate for read-only SpannerCG status
+        if: steps.gate.outputs.graph == 'true'
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_WIF_SERVICE_ACCOUNT }}
+      - name: Read SpannerCG status
+        if: steps.gate.outputs.graph == 'true'
+        shell: bash
+        env:
+          SPANNERCG_SPANNER_BACKEND: cloud
+          SPANNERCG_SPANNER_PROJECT: ${{ vars.SPANNERCG_PROJECT || 'ordinality-spannercg' }}
+          SPANNERCG_SPANNER_INSTANCE: ${{ vars.SPANNERCG_INSTANCE || 'spannercg-free' }}
+          SPANNERCG_SPANNER_DATABASE: ${{ vars.SPANNERCG_DATABASE || '' }}
+          SPANNERCG_REPO_ID: ${{ vars.SPANNERCG_REPO_ID || 'Ordinality-Labs/supremal' }}
+          SPANNERCG_NO_DAEMON: '1'
+          SPANNER_DISABLE_BUILTIN_METRICS: 'true'
+        run: |
+          trap 'rm -f "${GOOGLE_GHA_CREDS_PATH:-}"' EXIT
+          spannercg status --json --repo "$SPANNERCG_REPO_ID" > "$RUNNER_TEMP/spannercg-status.json"
+      - name: Sync Stitch Loop context
+        shell: bash
+        env:
+          MODE: ${{ steps.gate.outputs.mode }}
+          HAS_GRAPH: ${{ steps.gate.outputs.graph }}
+          STITCH_API_KEY: ${{ steps.gate.outputs.mode == 'update' && secrets.STITCH_API_KEY || '' }}
+          STITCH_CONTEXT_ID: ${{ vars.STITCH_CONTEXT_ID }}
+        run: |
+          args=("--$MODE" --commit-sha "$GITHUB_SHA" --skip-doc-drift-check)
+          if [[ "$HAS_GRAPH" == true ]]; then
+            args+=(--spannercg-json "$RUNNER_TEMP/spannercg-status.json")
+          else
+            args+=(--allow-missing-spannercg)
+          fi
+          if [[ -n "$STITCH_CONTEXT_ID" ]]; then
+            args+=(--context-id "$STITCH_CONTEXT_ID")
+          fi
+          python3 scripts/stitch_loop_sync.py "${args[@]}" --step-summary "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,28 @@
+{
+  "exclude": [
+    "fixtures/**",
+    "**/fixtures/**",
+    "Cargo.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "**/tests/**",
+    "**/testdata/**",
+    "**/benches/**",
+    "target/**",
+    "dist/**",
+    "build/**",
+    "node_modules/**",
+    "*.scip",
+    "*.zst",
+    "*.tar.gz",
+    "*.zip",
+    "*.log",
+    "**/__pycache__/**",
+    "*.pyc",
+    ".venv/**",
+    ".pytest_cache/**",
+    ".ruff_cache/**",
+    ".mypy_cache/**"
+  ]
+}
