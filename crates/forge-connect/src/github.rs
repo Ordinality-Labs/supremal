@@ -93,7 +93,12 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         let mut partial_reason: Option<String> = None;
 
         loop {
-            if !self.budget.can_spend(1, now_ms) {
+            let shape = if oid.is_some() && cursor.is_some() {
+                QueryShape::ChecksPage
+            } else {
+                QueryShape::TrunkTip
+            };
+            if !self.budget.can_spend(estimated_query_cost(shape), now_ms) {
                 return if let Some(oid) = oid {
                     FetchOutcome::Partial {
                         value: TrunkTip {
@@ -123,7 +128,10 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             };
             let envelope = match self.transport.execute(&query) {
                 Ok(raw) => parse_envelope(&raw, &format!("{owner}/{repo}"), now_ms),
-                Err(err) => ParsedEnvelope::Terminal(outcome_from_transport(err, now_ms)),
+                Err(err) => ParsedEnvelope::Terminal {
+                    outcome: outcome_from_transport(err, now_ms),
+                    rate: None,
+                },
             };
 
             let (data, rate) = match envelope {
@@ -133,12 +141,17 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     partial_reason = Some(reason);
                     (data, rate)
                 }
-                ParsedEnvelope::Terminal(outcome) if oid.is_some() => {
-                    complete = false;
-                    partial_reason = Some(terminal_reason(outcome));
-                    break;
+                ParsedEnvelope::Terminal { outcome, rate } => {
+                    if let Some(ref snapshot) = rate {
+                        self.budget.record(snapshot, now_ms);
+                    }
+                    if oid.is_some() {
+                        complete = false;
+                        partial_reason = Some(terminal_reason(outcome));
+                        break;
+                    }
+                    return outcome;
                 }
-                ParsedEnvelope::Terminal(outcome) => return outcome,
             };
 
             if let Some(ref snapshot) = rate {
@@ -258,7 +271,11 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         let mut partial_reasons = Vec::new();
 
         loop {
-            if !self.budget.can_spend(1, now_ms) {
+            let page_size = max_items
+                .map(|limit| limit.saturating_sub(proposals.len()).clamp(1, 50))
+                .unwrap_or(50);
+            let estimated_cost = estimated_query_cost(QueryShape::PullRequests { page_size });
+            if !self.budget.can_spend(estimated_cost, now_ms) {
                 return if proposals.is_empty() {
                     FetchOutcome::RateLimited {
                         remaining: self.budget.remaining_budget(),
@@ -275,13 +292,13 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 };
             }
 
-            let page_size = max_items
-                .map(|limit| limit.saturating_sub(proposals.len()).clamp(1, 50))
-                .unwrap_or(50);
             let query = prs_query(owner, repo, states, page_size, cursor.as_deref());
             let envelope = match self.transport.execute(&query) {
                 Ok(raw) => parse_envelope(&raw, &format!("{owner}/{repo}"), now_ms),
-                Err(err) => ParsedEnvelope::Terminal(outcome_from_transport(err, now_ms)),
+                Err(err) => ParsedEnvelope::Terminal {
+                    outcome: outcome_from_transport(err, now_ms),
+                    rate: None,
+                },
             };
 
             let page_has_errors = matches!(&envelope, ParsedEnvelope::PartialWithError { .. });
@@ -291,11 +308,16 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     partial_reasons.push(reason);
                     (data, rate)
                 }
-                ParsedEnvelope::Terminal(outcome) if !proposals.is_empty() => {
-                    partial_reasons.push(terminal_reason(outcome));
-                    break;
+                ParsedEnvelope::Terminal { outcome, rate } => {
+                    if let Some(ref snapshot) = rate {
+                        self.budget.record(snapshot, now_ms);
+                    }
+                    if !proposals.is_empty() {
+                        partial_reasons.push(terminal_reason(outcome));
+                        break;
+                    }
+                    return outcome;
                 }
-                ParsedEnvelope::Terminal(outcome) => return outcome,
             };
 
             if let Some(ref snapshot) = rate {
@@ -408,7 +430,10 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         let mut collected = Vec::new();
         let mut cursor = Some(cursor);
         while let Some(cur) = cursor.take() {
-            if !self.budget.can_spend(1, now_ms) {
+            if !self
+                .budget
+                .can_spend(estimated_query_cost(QueryShape::ChecksPage), now_ms)
+            {
                 return (
                     collected,
                     Some("hourly API budget exhausted before finishing check pages".to_owned()),
@@ -430,7 +455,10 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     extend_checks(contexts, &mut collected);
                     return (collected, Some(reason));
                 }
-                ParsedEnvelope::Terminal(outcome) => {
+                ParsedEnvelope::Terminal { outcome, rate } => {
+                    if let Some(ref snap) = rate {
+                        self.budget.record(snap, now_ms);
+                    }
                     return (collected, Some(terminal_reason(outcome)));
                 }
             };
@@ -500,6 +528,36 @@ pub fn stale_from_cache<T>(
     }
 }
 
+enum QueryShape {
+    TrunkTip,
+    PullRequests { page_size: usize },
+    ChecksPage,
+}
+
+/// Conservative preflight GraphQL point estimate based on GitHub's connection-call
+/// cost formula (`ceil(connection_calls / 100)`, minimum 1).
+fn estimated_query_cost(shape: QueryShape) -> u32 {
+    let connection_calls = match shape {
+        QueryShape::TrunkTip | QueryShape::ChecksPage => 1,
+        QueryShape::PullRequests { page_size } => {
+            // 1 pullRequests(first: page_size) + page_size commits(last: 1)
+            // + page_size statusCheckRollup.contexts(first: 100).
+            1usize.saturating_add(page_size.saturating_mul(2))
+        }
+    };
+    let points = connection_calls.div_ceil(100).max(1);
+    u32::try_from(points).unwrap_or(u32::MAX)
+}
+
+fn fallback_rate_limited_snapshot() -> RateLimitSnapshot {
+    RateLimitSnapshot {
+        cost: 0,
+        remaining: 0,
+        limit: 0,
+        reset_at: None,
+    }
+}
+
 enum ParsedEnvelope<T> {
     Ok {
         data: Value,
@@ -510,15 +568,21 @@ enum ParsedEnvelope<T> {
         rate: Option<RateLimitSnapshot>,
         reason: String,
     },
-    Terminal(FetchOutcome<T>),
+    Terminal {
+        outcome: FetchOutcome<T>,
+        rate: Option<RateLimitSnapshot>,
+    },
 }
 
 fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> {
     let Ok(root) = serde_json::from_str::<Value>(raw) else {
-        return ParsedEnvelope::Terminal(FetchOutcome::Denied {
-            message: "invalid JSON response from GitHub GraphQL".to_owned(),
-            fetched_at_ms: now_ms,
-        });
+        return ParsedEnvelope::Terminal {
+            outcome: FetchOutcome::Denied {
+                message: "invalid JSON response from GitHub GraphQL".to_owned(),
+                fetched_at_ms: now_ms,
+            },
+            rate: None,
+        };
     };
 
     let data = root.get("data").cloned().unwrap_or(Value::Null);
@@ -526,20 +590,26 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
         && let Some(message) = root["message"].as_str()
         && root["errors"].as_array().is_none_or(Vec::is_empty)
     {
-        let outcome = if message.to_ascii_lowercase().contains("rate limit") {
-            FetchOutcome::RateLimited {
-                remaining: 0,
-                reset_at: None,
-                message: message.to_owned(),
-                fetched_at_ms: now_ms,
-            }
+        let (outcome, rate) = if message.to_ascii_lowercase().contains("rate limit") {
+            (
+                FetchOutcome::RateLimited {
+                    remaining: 0,
+                    reset_at: None,
+                    message: message.to_owned(),
+                    fetched_at_ms: now_ms,
+                },
+                Some(fallback_rate_limited_snapshot()),
+            )
         } else {
-            FetchOutcome::Denied {
-                message: message.to_owned(),
-                fetched_at_ms: now_ms,
-            }
+            (
+                FetchOutcome::Denied {
+                    message: message.to_owned(),
+                    fetched_at_ms: now_ms,
+                },
+                None,
+            )
         };
-        return ParsedEnvelope::Terminal(outcome);
+        return ParsedEnvelope::Terminal { outcome, rate };
     }
     let rate = data.get("rateLimit").and_then(|rl| {
         Some(RateLimitSnapshot {
@@ -569,12 +639,16 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
         let lower = message.to_ascii_lowercase();
 
         if first_type == "RATE_LIMITED" || lower.contains("rate limit") {
-            return ParsedEnvelope::Terminal(FetchOutcome::RateLimited {
-                remaining: rate.as_ref().map_or(0, |r| r.remaining),
-                reset_at: rate.and_then(|r| r.reset_at),
-                message,
-                fetched_at_ms: now_ms,
-            });
+            let snapshot = rate.unwrap_or_else(fallback_rate_limited_snapshot);
+            return ParsedEnvelope::Terminal {
+                outcome: FetchOutcome::RateLimited {
+                    remaining: snapshot.remaining,
+                    reset_at: snapshot.reset_at.clone(),
+                    message,
+                    fetched_at_ms: now_ms,
+                },
+                rate: Some(snapshot),
+            };
         }
         if first_type == "FORBIDDEN"
             || first_type == "INSUFFICIENT_SCOPES"
@@ -582,17 +656,23 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
             || lower.contains("not accessible")
             || lower.contains("bad credentials")
         {
-            return ParsedEnvelope::Terminal(FetchOutcome::Denied {
-                message,
-                fetched_at_ms: now_ms,
-            });
+            return ParsedEnvelope::Terminal {
+                outcome: FetchOutcome::Denied {
+                    message,
+                    fetched_at_ms: now_ms,
+                },
+                rate,
+            };
         }
         if first_type == "NOT_FOUND" && data["repository"].is_null() {
-            return ParsedEnvelope::Terminal(FetchOutcome::Deleted {
-                target: target.to_owned(),
-                message,
-                fetched_at_ms: now_ms,
-            });
+            return ParsedEnvelope::Terminal {
+                outcome: FetchOutcome::Deleted {
+                    target: target.to_owned(),
+                    message,
+                    fetched_at_ms: now_ms,
+                },
+                rate,
+            };
         }
         if !data.is_null() && !data["repository"].is_null() {
             return ParsedEnvelope::PartialWithError {
@@ -601,22 +681,28 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
                 reason: message,
             };
         }
-        return ParsedEnvelope::Terminal(FetchOutcome::Denied {
-            message,
-            fetched_at_ms: now_ms,
-        });
+        return ParsedEnvelope::Terminal {
+            outcome: FetchOutcome::Denied {
+                message,
+                fetched_at_ms: now_ms,
+            },
+            rate,
+        };
     }
 
     if let Some(ref r) = rate
         && r.remaining == 0
         && data["repository"].is_null()
     {
-        return ParsedEnvelope::Terminal(FetchOutcome::RateLimited {
-            remaining: 0,
-            reset_at: r.reset_at.clone(),
-            message: "GitHub API rate limit exhausted".to_owned(),
-            fetched_at_ms: now_ms,
-        });
+        return ParsedEnvelope::Terminal {
+            outcome: FetchOutcome::RateLimited {
+                remaining: 0,
+                reset_at: r.reset_at.clone(),
+                message: "GitHub API rate limit exhausted".to_owned(),
+                fetched_at_ms: now_ms,
+            },
+            rate,
+        };
     }
 
     ParsedEnvelope::Ok { data, rate }

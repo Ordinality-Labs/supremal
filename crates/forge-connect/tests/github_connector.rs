@@ -482,3 +482,167 @@ fn polling_200_open_changes_stays_under_1000_points_per_hour_and_backs_off() {
     assert_eq!(budget.next_trunk_poll_ms(), 60_000);
     assert_eq!(budget.next_open_changes_poll_ms(), 120_000);
 }
+
+#[test]
+fn terminal_rate_limit_responses_record_zero_remaining_and_trigger_4x_backoff() {
+    let http_rate_limited = serde_json::json!({"message": "API rate limit exceeded"}).to_string();
+    let gql_rate_limited_without_payload = serde_json::json!({
+        "data": null,
+        "errors": [{"type": "RATE_LIMITED", "message": "API rate limit already exceeded"}]
+    })
+    .to_string();
+
+    for response in [
+        fixture("rate_limited.json"),
+        http_rate_limited,
+        gql_rate_limited_without_payload,
+    ] {
+        let mut trunk = GitHubConnector::new(
+            MockTransport::from_responses([Ok(response.clone())]),
+            RateBudget::default_at(0),
+        );
+        let outcome = trunk.fetch_trunk_tip("o", "r", "main", 1_000);
+        assert!(matches!(
+            outcome,
+            FetchOutcome::RateLimited { remaining: 0, .. }
+        ));
+        assert_eq!(trunk.budget.last_remaining(), Some(0));
+        assert_eq!(trunk.budget.slowdown_factor(), 4);
+        assert_eq!(trunk.budget.spent(), 0);
+
+        let mut changes = GitHubConnector::new(
+            MockTransport::from_responses([Ok(response)]),
+            RateBudget::default_at(0),
+        );
+        let outcome = changes.fetch_open_changes("o", "r", 1_000);
+        assert!(matches!(
+            outcome,
+            FetchOutcome::RateLimited { remaining: 0, .. }
+        ));
+        assert_eq!(changes.budget.last_remaining(), Some(0));
+        assert_eq!(changes.budget.slowdown_factor(), 4);
+        assert_eq!(changes.budget.spent(), 0);
+    }
+}
+
+#[test]
+fn mid_pagination_rate_limits_preserve_partial_results_and_trigger_4x_backoff() {
+    let rate_limited_body = fixture("rate_limited.json");
+
+    // 1. Trunk check pagination
+    let mut trunk = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(trunk_page(Some("next"))),
+            Ok(rate_limited_body.clone()),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, .. } = trunk.fetch_trunk_tip("o", "r", "main", 1_000) else {
+        panic!("expected partial trunk tip");
+    };
+    assert_eq!(value.checks.len(), 1);
+    assert!(!value.checks_complete);
+    assert_eq!(trunk.budget.last_remaining(), Some(0));
+    assert_eq!(trunk.budget.slowdown_factor(), 4);
+
+    // 2. Pull request pagination
+    let mut changes = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(pr_page(check_rollup("first", None), Some("next")).to_string()),
+            Ok(rate_limited_body.clone()),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, .. } = changes.fetch_open_changes("o", "r", 1_000) else {
+        panic!("expected partial pull requests");
+    };
+    assert_eq!(value.len(), 1);
+    assert_eq!(value[0].number, 42);
+    assert_eq!(changes.budget.last_remaining(), Some(0));
+    assert_eq!(changes.budget.slowdown_factor(), 4);
+
+    // 3. Remaining PR check pagination (fetch_remaining_checks)
+    let mut pr_checks = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(pr_page(check_rollup("first", Some("check-next")), None).to_string()),
+            Ok(rate_limited_body),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, .. } = pr_checks.fetch_open_changes("o", "r", 1_000) else {
+        panic!("expected partial pull request checks");
+    };
+    assert_eq!(value.len(), 1);
+    assert_eq!(value[0].checks.len(), 1);
+    assert!(!value[0].checks_complete);
+    assert_eq!(pr_checks.budget.last_remaining(), Some(0));
+    assert_eq!(pr_checks.budget.slowdown_factor(), 4);
+}
+
+#[test]
+fn terminal_graphql_errors_record_rate_limit_while_transport_errors_do_not() {
+    let not_found_with_rate = serde_json::json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4999, "limit": 5000, "resetAt": "2026-12-31T04:00:00Z"},
+            "repository": null
+        },
+        "errors": [{"type": "NOT_FOUND", "message": "Could not resolve to a Repository"}]
+    })
+    .to_string();
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(not_found_with_rate),
+            Err(TransportError::Offline("network down".to_owned())),
+            Err(TransportError::Failed("cli failed".to_owned())),
+        ]),
+        RateBudget::default_at(0),
+    );
+
+    let outcome = connector.fetch_open_changes("o", "r", 1_000);
+    assert!(matches!(outcome, FetchOutcome::Deleted { .. }));
+    assert_eq!(connector.budget.spent(), 1);
+    assert_eq!(connector.budget.last_remaining(), Some(4999));
+
+    let offline = connector.fetch_open_changes("o", "r", 2_000);
+    assert!(matches!(offline, FetchOutcome::Denied { .. }));
+    assert_eq!(connector.budget.spent(), 1);
+    assert_eq!(connector.budget.last_remaining(), Some(4999));
+
+    let failed = connector.fetch_trunk_tip("o", "r", "main", 3_000);
+    assert!(matches!(failed, FetchOutcome::Denied { .. }));
+    assert_eq!(connector.budget.spent(), 1);
+    assert_eq!(connector.budget.last_remaining(), Some(4999));
+}
+
+#[test]
+fn preflight_can_spend_rejects_multi_point_pr_queries_when_local_budget_is_insufficient() {
+    // Remaining local budget is 1 point: a full 50-PR page (estimated cost 2) must be rejected
+    // before touching transport, while 1-point queries (small closed-history page or trunk tip) proceed.
+    let mut open_changes = GitHubConnector::new(
+        MockTransport::from_responses([Ok(fixture("empty.json"))]),
+        RateBudget::new(1, 0),
+    );
+    let outcome = open_changes.fetch_open_changes("o", "r", 1_000);
+    assert!(matches!(
+        outcome,
+        FetchOutcome::RateLimited { remaining: 1, .. }
+    ));
+    assert!(open_changes.into_inner().queries.is_empty());
+
+    let mut small_history = GitHubConnector::new(
+        MockTransport::from_responses([Ok(fixture("empty.json"))]),
+        RateBudget::new(1, 0),
+    );
+    let outcome = small_history.fetch_closed_history("o", "r", 10, 1_000);
+    assert!(matches!(outcome, FetchOutcome::Empty { .. }));
+    assert_eq!(small_history.into_inner().queries.len(), 1);
+
+    let mut trunk = GitHubConnector::new(
+        MockTransport::from_responses([Ok(trunk_page(None))]),
+        RateBudget::new(1, 0),
+    );
+    let outcome = trunk.fetch_trunk_tip("o", "r", "main", 1_000);
+    assert!(matches!(outcome, FetchOutcome::Complete { .. }));
+    assert_eq!(trunk.into_inner().queries.len(), 1);
+}
