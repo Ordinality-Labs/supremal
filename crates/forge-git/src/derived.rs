@@ -126,6 +126,15 @@ impl ManagedMirror {
         trusted_trunk: &str,
         heads: &[&str],
     ) -> Result<Option<DerivedPatch>> {
+        self.resolve_derived_candidate(trusted_trunk, heads, false)
+    }
+
+    pub(crate) fn resolve_derived_candidate(
+        &self,
+        trusted_trunk: &str,
+        heads: &[&str],
+        keep_empty_patch: bool,
+    ) -> Result<Option<DerivedPatch>> {
         if heads.is_empty() {
             return Ok(None);
         }
@@ -138,7 +147,7 @@ impl ManagedMirror {
         fs::create_dir(&path)?;
         let scratch = ScratchGuard {
             path,
-            _lease: lease,
+            _lease: Some(lease),
         };
         let git = CandidateGit {
             mirror: &self.mirror_dir,
@@ -341,7 +350,7 @@ impl ManagedMirror {
                 "--",
             ],
         )?;
-        if patch.is_empty() {
+        if patch.is_empty() && !keep_empty_patch {
             return Ok(None);
         }
         Ok(Some(DerivedPatch {
@@ -729,7 +738,7 @@ impl CandidateGit<'_> {
     }
 }
 
-fn host_program(program: &str) -> Option<PathBuf> {
+pub(crate) fn host_program(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let program = if cfg!(windows) && !program.to_ascii_lowercase().ends_with(".exe") {
         format!("{program}.exe")

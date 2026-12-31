@@ -328,16 +328,19 @@ const fn verdict_to_decision(verdict: CheckVerdict) -> VerdictDecision {
             verdict: CheckVerdict::Pass,
             basis: VerdictBasis::Observed,
             reason: None,
+            ran_in_sandbox: false,
         },
         CheckVerdict::Fail => VerdictDecision {
             verdict: CheckVerdict::Fail,
             basis: VerdictBasis::Observed,
             reason: None,
+            ran_in_sandbox: false,
         },
         CheckVerdict::NotEvaluated => VerdictDecision {
             verdict: CheckVerdict::NotEvaluated,
             basis: VerdictBasis::NotEvaluated,
             reason: Some(NotEvaluatedReason::Absent),
+            ran_in_sandbox: false,
         },
     }
 }
