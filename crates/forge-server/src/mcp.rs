@@ -1,9 +1,10 @@
-//! Read-only Model Context Protocol (MCP) server over stdio (Design §17).
+//! Read-only stdio MCP server for Supremal.
 //!
-//! Exposes `forge_trunk`, `forge_next`, `forge_why`, and v1 `forge_packet`.
+//! v1 exposes only read-only tools (`forge_trunk`, `forge_next`, `forge_why`, `forge_packet`).
 //! Every piece of repository, PR, branch, or log text is explicitly tagged as
 //! untrusted and kept separate from Supremal's own answer.
 
+use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
@@ -16,19 +17,17 @@ use crate::query::{
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
-pub const MAX_TEXT_BYTES: usize = 4_096;
+pub const MAX_TEXT_BYTES: usize = 4096;
 
-/// Read-only MCP tool names exposed in F1.
-pub const READ_ONLY_TOOLS: [&str; 4] = ["forge_trunk", "forge_next", "forge_why", "forge_packet"];
+pub const READ_ONLY_TOOLS: &[&str] = &["forge_trunk", "forge_next", "forge_why", "forge_packet"];
 
-/// Bounded text wrapper for output cut to a maximum byte size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundedText {
     pub text: String,
     pub truncated: bool,
 }
 
-/// Bound UTF-8 text to at most `max_bytes`, respecting character boundaries.
+/// Bound any untrusted repository/PR/branch/log text to `max_bytes` on a UTF-8 boundary.
 pub fn bound_text(input: &str, max_bytes: usize) -> BoundedText {
     if input.len() <= max_bytes {
         return BoundedText {
@@ -46,10 +45,9 @@ pub fn bound_text(input: &str, max_bytes: usize) -> BoundedText {
     }
 }
 
-/// Format untrusted external text as a separate JSON object so callers never
-/// confuse repository, PR, branch, or log content with Supremal instructions.
-pub fn untrusted_json(source: &str, raw_text: &str, max_bytes: usize) -> String {
-    let bounded = bound_text(raw_text, max_bytes);
+/// Format an isolated untrusted-context JSON object with explicit trust tag and bounds.
+pub fn untrusted_json(source: &str, text: &str, max_bytes: usize) -> String {
+    let bounded = bound_text(text, max_bytes);
     format!(
         r#"{{"trust":"untrusted","source":"{}","truncated":{},"text":"{}"}}"#,
         json_escape(source),
@@ -76,7 +74,8 @@ pub fn handle_jsonrpc_line_with_store(line: &str, store_path: Option<&Path>) -> 
 
     let response = match method.as_str() {
         "initialize" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"{MCP_PROTOCOL_VERSION}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"ord-forge","version":"0.1.0"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"{MCP_PROTOCOL_VERSION}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"supremal","version":"{}"}}}}}}"#,
+            env!("CARGO_PKG_VERSION"),
         ),
         "notifications/initialized" => return None,
         "tools/list" => format!(
@@ -90,14 +89,14 @@ pub fn handle_jsonrpc_line_with_store(line: &str, store_path: Option<&Path>) -> 
                     json_escape(&envelope_json),
                 ),
                 Err(msg) => format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"{}"}}],"isError":true}}}}"#,
+                    r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32602,"message":"{}"}}}}"#,
                     json_escape(&msg),
                 ),
             }
         }
-        _ => format!(
+        other => format!(
             r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"method not found: {}"}}}}"#,
-            json_escape(&method),
+            json_escape(other),
         ),
     };
     Some(response)
@@ -251,7 +250,11 @@ fn build_untrusted_context(
         parts.push(untrusted_json("branch", b, MAX_TEXT_BYTES));
     }
     if let Some(log) = log_excerpt {
-        parts.push(untrusted_json("job_log", log, MAX_TEXT_BYTES));
+        parts.push(untrusted_json(
+            "job_log",
+            &redact_log_secrets(log),
+            MAX_TEXT_BYTES,
+        ));
     }
     parts.join(",")
 }
@@ -309,12 +312,65 @@ fn json_escape(input: &str) -> String {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c <= '\u{001f}' => {
+                write!(out, "\\u{:04x}", u32::from(c)).expect("writing to a string cannot fail");
+            }
             c => out.push(c),
         }
     }
+    out
+}
+
+fn redact_log_secrets(input: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+    ];
+    let lowercase = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    for (start, ch) in lowercase.char_indices() {
+        if start < copied {
+            continue;
+        }
+        let rest = &lowercase[start..];
+        let end = if ch == 'b'
+            && let Some(after_scheme) = rest.strip_prefix("bearer")
+            && after_scheme.starts_with([' ', '\t'])
+            && !lowercase[..start].ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+        {
+            let token = after_scheme.trim_start_matches([' ', '\t']);
+            let len = token
+                .find(|ch: char| !ch.is_ascii_alphanumeric() && !"-._~+/=".contains(ch))
+                .unwrap_or(token.len());
+            (len != 0).then_some(input.len() - token.len() + len)
+        } else if ch == 'g' && PREFIXES.iter().any(|prefix| rest.starts_with(prefix)) {
+            Some(
+                start
+                    + rest
+                        .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
+                        .unwrap_or(rest.len()),
+            )
+        } else {
+            None
+        };
+        if let Some(end) = end {
+            out.push_str(&input[copied..start]);
+            out.push_str("[REDACTED]");
+            copied = end;
+        }
+    }
+    out.push_str(&input[copied..]);
     out
 }
 
@@ -326,7 +382,7 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
         if let Some(after_colon) = after_key.strip_prefix(':') {
             let val = after_colon.trim_start();
             if let Some(rest) = val.strip_prefix('"') {
-                return Some(parse_json_str_body(rest));
+                return parse_json_str_body(rest);
             }
         }
         search = &search[pos + needle.len()..];
@@ -334,25 +390,48 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
     None
 }
 
-fn parse_json_str_body(rest: &str) -> String {
+fn parse_json_str_body(rest: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = rest.chars();
     while let Some(ch) = chars.next() {
         match ch {
-            '"' => break,
-            '\\' => match chars.next() {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some(other) => out.push(other),
-                None => break,
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                escaped @ ('"' | '\\' | '/') => out.push(escaped),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut scalar = parse_hex_quad(&mut chars)?;
+                    if (0xd800..=0xdbff).contains(&scalar) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let low = parse_hex_quad(&mut chars)?;
+                        if !(0xdc00..=0xdfff).contains(&low) {
+                            return None;
+                        }
+                        scalar = 0x10000 + ((scalar - 0xd800) << 10) + (low - 0xdc00);
+                    }
+                    out.push(char::from_u32(scalar)?);
+                }
+                _ => return None,
             },
+            c if c <= '\u{001f}' => return None,
             c => out.push(c),
         }
     }
-    out
+    None
+}
+
+fn parse_hex_quad(chars: &mut std::str::Chars<'_>) -> Option<u32> {
+    let mut scalar = 0;
+    for _ in 0..4 {
+        scalar = (scalar << 4) | chars.next()?.to_digit(16)?;
+    }
+    Some(scalar)
 }
 
 fn extract_json_id(json: &str) -> Option<String> {
@@ -361,7 +440,7 @@ fn extract_json_id(json: &str) -> Option<String> {
     let after_colon = json[pos + needle.len()..].trim_start().strip_prefix(':')?;
     let val = after_colon.trim_start();
     if let Some(rest) = val.strip_prefix('"') {
-        let body = parse_json_str_body(rest);
+        let body = parse_json_str_body(rest)?;
         return Some(format!(r#""{}""#, json_escape(&body)));
     }
     let end = val
@@ -403,6 +482,36 @@ mod tests {
     }
 
     #[test]
+    fn packet_redacts_log_credentials_before_bounding() {
+        let prefixes = [
+            "ghp_",
+            "gho_",
+            "ghs_",
+            "ghu_",
+            "ghr_",
+            "github_pat_",
+            "glpat-",
+        ];
+        for prefix in prefixes {
+            let request = format!(r#"{{"log_excerpt":"start {prefix}mockCredential end"}}"#);
+            let response = dispatch_tool("forge_packet", &request).unwrap();
+            assert!(response.contains(r#""text":"start [REDACTED] end""#));
+        }
+        let request = r#"{"log_excerpt":"Authorization: BeArEr\tabc.X-Y+Z/=; end"}"#;
+        let response = dispatch_tool("forge_packet", request).unwrap();
+        assert!(response.contains(r#""text":"Authorization: [REDACTED]; end""#));
+        assert_eq!(redact_log_secrets(""), "");
+        assert_eq!(redact_log_secrets("Unicode 🦀 Bearer"), "Unicode 🦀 Bearer");
+
+        let padding = "a".repeat(MAX_TEXT_BYTES - 7);
+        let token_body = "x".repeat(100);
+        let request = format!(r#"{{"log_excerpt":"{padding}ghr_{token_body}!"}}"#);
+        let response = dispatch_tool("forge_packet", &request).unwrap();
+        assert!(response.contains(r#""truncated":true"#));
+        assert!(!response.contains("ghr_"));
+    }
+
+    #[test]
     fn bounds_large_text_and_sets_truncated_flag() {
         let big = "a".repeat(MAX_TEXT_BYTES + 200);
         let bounded = bound_text(&big, MAX_TEXT_BYTES);
@@ -411,6 +520,32 @@ mod tests {
 
         let wrapped = untrusted_json("job_log", &big, MAX_TEXT_BYTES);
         assert!(wrapped.contains(r#""truncated":true"#));
+    }
+
+    #[test]
+    fn json_strings_decode_escapes_and_emit_valid_json() {
+        let response = handle_jsonrpc_line(
+            r#"{"id":"\u0041\uD83D\uDE00\b\f\u0000\/","method":"tools\u002flist"}"#,
+        )
+        .unwrap();
+        assert!(response.contains(r#""id":"A😀\b\f\u0000/""#));
+        assert!(response.contains(r#""name":"forge_trunk""#));
+        assert_eq!(parse_json_str_body("\""), Some(String::new()));
+        for malformed in [
+            r#"\u00zz""#,
+            r#"\uD800""#,
+            r#"\uD800\u0041""#,
+            r#"\uDC00""#,
+            r#"\x""#,
+            "unterminated",
+            "\t\"",
+        ] {
+            assert!(parse_json_str_body(malformed).is_none());
+        }
+
+        let packet =
+            dispatch_tool("forge_packet", r#"{"log_excerpt":"\u0067hr_mockValue"}"#).unwrap();
+        assert!(packet.contains(r#""text":"[REDACTED]""#));
     }
 
     #[test]
