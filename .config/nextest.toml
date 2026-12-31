@@ -7,5 +7,10 @@ filter = 'package(forge-store) & test(=tests::thousand_writes_remain_durable_and
 slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
 
 [[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'package(forge-connect) & binary(action_pipeline)'
+slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
+
+[[profile.default.overrides]]
 filter = 'package(forge-git) & binary(sandbox) & test(local_container_)'
 slow-timeout = { period = "15s", terminate-after = 4, grace-period = "0s" }
