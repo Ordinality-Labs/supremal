@@ -1,6 +1,7 @@
 //! JSON responses shared by the CLI and the local API.
 
-use forge_store::StoreError;
+use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
+use forge_store::{StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
@@ -54,7 +55,11 @@ pub fn incidents() -> Value {
     )
 }
 
-pub fn doctor(warnings: Result<Vec<String>, StoreError>) -> Value {
+pub fn doctor(
+    warnings: Result<Vec<String>, StoreError>,
+    config: Result<&StorageConfig, &StoreError>,
+    backup: Result<Option<BackupState>, StoreError>,
+) -> Value {
     let mut findings = vec![
         json!({"check":"stalled_reads","status":"ok","value":"0","next_step":"none"}),
         json!({"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"}),
@@ -75,11 +80,91 @@ pub fn doctor(warnings: Result<Vec<String>, StoreError>) -> Value {
             "value":redact_secrets(&warning),"next_step":next_step
         })
     }));
+    let ok = config.is_ok();
+    let storage: Vec<_> = match config {
+        Ok(config) => config.role_statuses().into_iter().map(|status| {
+            let authority = if status.authoritative { "authoritative" } else { "rebuildable" };
+            findings.push(json!({
+                "check": format!("storage_{}", status.role), "status": "ok",
+                "value": format!("{} ({authority})", status.backend), "next_step": "none",
+            }));
+            json!({
+                "role": status.role.as_str(), "backend": status.backend,
+                "authoritative": status.authoritative,
+                "guarantees": status.guarantees.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            })
+        }).collect(),
+        Err(err) => {
+            findings.push(json!({
+                "check": "storage_config", "status": "error",
+                "value": redact_secrets(&err.to_string()), "next_step": "check the Supremal storage configuration",
+            }));
+            Vec::new()
+        }
+    };
+    let backup_json = match backup {
+        Ok(Some(state)) => {
+            let tested = match (
+                state.last_tested_restore_at_ms,
+                state.last_tested_restore_ok,
+            ) {
+                (Some(ts), Some(true)) => {
+                    format!("last tested restore: {} (ok)", format_utc_timestamp(ts))
+                }
+                (Some(ts), Some(false)) => {
+                    format!("last tested restore: {} (failed)", format_utc_timestamp(ts))
+                }
+                _ => "last tested restore: never".to_owned(),
+            };
+            let sched = match &state.schedule {
+                Some(s) => format!("every {}", format_interval(s.interval_secs)),
+                None => "unscheduled".to_owned(),
+            };
+            let last = match state.last_backup_at_ms {
+                Some(ts) => format!("last backup: {}", format_utc_timestamp(ts)),
+                None => "last backup: never".to_owned(),
+            };
+            let (status, next_step) = match state.last_tested_restore_ok {
+                Some(true) => ("ok", "none"),
+                Some(false) => (
+                    "warning",
+                    "investigate backup and run sup backup test-restore",
+                ),
+                None => ("warning", "run sup backup test-restore to verify a restore"),
+            };
+            findings.push(json!({
+                "check": "backups",
+                "status": status,
+                "value": format!("{sched}, {last}, {tested}"),
+                "next_step": next_step,
+            }));
+            state.to_json_value()
+        }
+        Ok(None) => {
+            findings.push(json!({
+                "check": "backups",
+                "status": "unknown",
+                "value": "not configured, last tested restore: never",
+                "next_step": "run sup backup schedule --interval 24h --destination <dir>",
+            }));
+            Value::Null
+        }
+        Err(err) => {
+            findings.push(json!({
+                "check": "backups",
+                "status": "error",
+                "value": redact_secrets(&err.to_string()),
+                "next_step": "check backup.json in the Supremal data directory",
+            }));
+            Value::Null
+        }
+    };
     envelope(
         "doctor",
-        true,
+        ok,
         json!({
-            "telemetry": false, "endpoints_contacted": [], "findings": findings
+            "telemetry": false, "endpoints_contacted": [], "findings": findings,
+            "storage": storage, "backup": backup_json
         }),
     )
 }
