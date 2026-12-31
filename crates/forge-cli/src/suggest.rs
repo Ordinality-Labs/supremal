@@ -6,41 +6,82 @@ use std::process::ExitCode;
 use forge_core::landing_order::{
     ChangeInput, ConflictEdge, ConflictGraph, RehearsalState, suggest_landing_order,
 };
-use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
 
-#[derive(Deserialize)]
 struct Snapshot {
-    changes: Vec<Change>,
-    conflicts: Vec<Edge>,
+    changes: Vec<ChangeInput>,
+    conflicts: Vec<ConflictEdge>,
 }
 
-#[derive(Deserialize)]
-struct Change {
-    id: String,
-    agent: Option<String>,
-    changed_lines: usize,
-    queue_position: usize,
-    rehearsal: Rehearsal,
+impl Snapshot {
+    fn parse(value: &Value) -> Result<Self, &'static str> {
+        Ok(Self {
+            changes: parse_array(&value["changes"], parse_change)?,
+            conflicts: parse_array(&value["conflicts"], parse_conflict)?,
+        })
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-enum Rehearsal {
-    Rehearsed,
-    NotRehearsed { reason: String },
+fn parse_array<T>(
+    value: &Value,
+    parse: impl Fn(&Value) -> Result<T, &'static str>,
+) -> Result<Vec<T>, &'static str> {
+    value
+        .as_array()
+        .ok_or("expected an array")?
+        .iter()
+        .map(parse)
+        .collect()
 }
 
-#[derive(Deserialize)]
-struct Edge {
-    change_a: String,
-    change_b: String,
-    paths: Vec<String>,
-    check: Option<String>,
-    derived_rule: Option<String>,
-    collision_count: usize,
+fn parse_string(value: &Value) -> Result<String, &'static str> {
+    value.as_str().map(str::to_owned).ok_or("expected a string")
+}
+
+fn optional_string(value: &Value) -> Result<Option<String>, &'static str> {
+    if value.is_null() {
+        Ok(None)
+    } else {
+        parse_string(value).map(Some)
+    }
+}
+
+fn parse_count(value: &Value) -> Result<usize, &'static str> {
+    value
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or("expected a nonnegative integer")
+}
+
+fn parse_change(row: &Value) -> Result<ChangeInput, &'static str> {
+    let rehearsal = &row["rehearsal"];
+    let rehearsal = match rehearsal["state"].as_str() {
+        Some("rehearsed") => RehearsalState::Rehearsed,
+        Some("not_rehearsed") => RehearsalState::NotRehearsed {
+            reason: parse_string(&rehearsal["reason"])?,
+        },
+        _ => return Err("expected a rehearsal state of rehearsed or not_rehearsed"),
+    };
+    Ok(ChangeInput {
+        id: parse_string(&row["id"])?,
+        agent: optional_string(&row["agent"])?,
+        changed_lines: parse_count(&row["changed_lines"])?,
+        queue_position: parse_count(&row["queue_position"])?,
+        rehearsal,
+    })
+}
+
+fn parse_conflict(edge: &Value) -> Result<ConflictEdge, &'static str> {
+    Ok(ConflictEdge {
+        change_a: parse_string(&edge["change_a"])?,
+        change_b: parse_string(&edge["change_b"])?,
+        paths: parse_array(&edge["paths"], parse_string)?,
+        check: optional_string(&edge["check"])?,
+        derived_rule: optional_string(&edge["derived_rule"])?,
+        collision_count: parse_count(&edge["collision_count"])?,
+    })
 }
 
 pub(super) fn usage() -> ExitCode {
@@ -53,8 +94,8 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
         let Ok(file) = File::open(path) else {
             return error(json, "cannot read rehearsal input", EXIT_UNREADABLE);
         };
-        let snapshot: Snapshot = match serde_json::from_reader(BufReader::new(file)) {
-            Ok(snapshot) => snapshot,
+        let value = match serde_json::from_reader(BufReader::new(file)) {
+            Ok(value) => value,
             Err(err) if err.is_io() => {
                 return error(json, "cannot read rehearsal input", EXIT_UNREADABLE);
             }
@@ -70,35 +111,20 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
                 );
             }
         };
+        let snapshot = match Snapshot::parse(&value) {
+            Ok(snapshot) => snapshot,
+            Err(reason) => {
+                return error(
+                    json,
+                    &format!("invalid rehearsal input: {reason}"),
+                    EXIT_FAILED,
+                );
+            }
+        };
         if let Err(reason) = validate(&snapshot) {
             return error(json, reason, EXIT_FAILED);
         }
-        (
-            snapshot
-                .changes
-                .into_iter()
-                .map(|row| ChangeInput {
-                    id: row.id,
-                    agent: row.agent,
-                    changed_lines: row.changed_lines,
-                    queue_position: row.queue_position,
-                    rehearsal: match row.rehearsal {
-                        Rehearsal::Rehearsed => RehearsalState::Rehearsed,
-                        Rehearsal::NotRehearsed { reason } => {
-                            RehearsalState::NotRehearsed { reason }
-                        }
-                    },
-                })
-                .collect(),
-            ConflictGraph::new(snapshot.conflicts.into_iter().map(|edge| ConflictEdge {
-                change_a: edge.change_a,
-                change_b: edge.change_b,
-                paths: edge.paths,
-                check: edge.check,
-                derived_rule: edge.derived_rule,
-                collision_count: edge.collision_count,
-            })),
-        )
+        (snapshot.changes, ConflictGraph::new(snapshot.conflicts))
     } else {
         (Vec::new(), ConflictGraph::default())
     };
@@ -202,4 +228,26 @@ fn error(json: bool, message: &str, code: u8) -> ExitCode {
         eprintln!("{message}");
     }
     ExitCode::from(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_rejects_wrong_field_types_and_unknown_rehearsal_states() {
+        let example: Value = serde_json::from_str(include_str!("../tests/rehearsal.json")).unwrap();
+        for (path, invalid) in [
+            ("/changes", json!(null)),
+            ("/changes/0/agent", json!(42)),
+            ("/changes/0/queue_position", json!(-1)),
+            ("/changes/0/rehearsal/state", json!("skipped")),
+            ("/changes/3/rehearsal/reason", json!(null)),
+            ("/conflicts/0/paths/0", json!(true)),
+        ] {
+            let mut input = example.clone();
+            *input.pointer_mut(path).unwrap() = invalid;
+            assert!(Snapshot::parse(&input).is_err(), "{path}");
+        }
+    }
 }
