@@ -29,7 +29,6 @@ mod why;
 
 use forge_core::incident::Incident;
 use forge_core::next_step::decide_next_step;
-use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
 const SCHEMA: &str = "ordinality.forge.v1";
