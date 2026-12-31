@@ -1,6 +1,7 @@
 use std::env;
 use std::process::ExitCode;
 
+mod rehearsal;
 mod rehearse;
 mod suggest;
 
@@ -59,6 +60,11 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_FAILED);
     }
     let rest = &args[1..];
+    if (command == "rehearse" && rest.iter().any(|arg| is_git_rehearsal_arg(arg)))
+        || (command == "next" && rest.iter().any(|arg| arg == "--head"))
+    {
+        return rehearsal::run(command, rest);
+    }
 
     let mut json = false;
     let mut fail_on_broken = false;
@@ -150,6 +156,19 @@ fn main() -> ExitCode {
             ExitCode::from(EXIT_USAGE)
         }
     }
+}
+
+fn is_git_rehearsal_arg(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--repo"
+            | "--trunk"
+            | "--head"
+            | "--db"
+            | "--max-heads"
+            | "--timeout-secs"
+            | "--landing-order"
+    )
 }
 
 fn emit_json(command: &str, ok: bool, data_json: &str) {
