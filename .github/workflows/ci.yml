@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  linux:
+    uses: ./.github/workflows/build.yml
+    with:
+      os: ubuntu-latest
+
+  macos:
+    uses: ./.github/workflows/build.yml
+    with:
+      os: macos-latest
+
+  windows:
+    uses: ./.github/workflows/build.yml
+    with:
+      os: windows-latest
+
+  core-purity:
+    name: Core purity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup target add thumbv7em-none-eabi
+      - name: Check that forge-core has no dependencies
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree --locked -p forge-core --all-features --target all --depth 1 --prefix none --format '{p}')"
+          if [[ ! "$tree" =~ ^forge-core\ v[^[:space:]]+\ \(.*\)$ || "$tree" == *$'\n'* ]]; then
+            printf 'forge-core must be dependency-free:\n%s\n' "$tree" >&2
+            exit 1
+          fi
+      - name: Compile forge-core without an operating system or standard library
+        run: cargo check --locked -p forge-core --all-features --target thumbv7em-none-eabi
+
+  dependencies:
+    name: Licenses and advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-deny@0.22.3
+      - run: cargo deny --locked check advisories licenses
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/${archive}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
+          echo "${GITLEAKS_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}" gitleaks
+      - name: Scan for secrets
+        run: |
+          set -euo pipefail
+          "${RUNNER_TEMP}/gitleaks" dir --redact --exit-code 1 .
+          "${RUNNER_TEMP}/gitleaks" git --redact --exit-code 1 .
+
+  merge-gate:
+    name: merge-gate
+    if: ${{ always() }}
+    needs: [linux, macos, windows, core-purity, dependencies, secrets]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require success from every job
+        env:
+          LINUX: ${{ needs.linux.result }}
+          MACOS: ${{ needs.macos.result }}
+          WINDOWS: ${{ needs.windows.result }}
+          CORE_PURITY: ${{ needs.core-purity.result }}
+          DEPENDENCIES: ${{ needs.dependencies.result }}
+          SECRET_SCAN: ${{ needs.secrets.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES SECRET_SCAN; do
+            if [[ "${!job}" != success ]]; then
+              printf '%s: expected success, got %s\n' "$job" "${!job}" >&2
+              failed=1
+            fi
+          done
+          exit "$failed"
