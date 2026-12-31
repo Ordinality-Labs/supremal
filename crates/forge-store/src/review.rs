@@ -7,9 +7,8 @@ use forge_core::review::{
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
+use crate::migrations::REVIEW_SCHEMA_VERSION;
 use crate::{SqliteStore, StoreError};
-
-const REVIEW_SCHEMA_VERSION: u32 = 9;
 
 fn invalid() -> StoreError {
     StoreError::InvalidInput("invalid review record".to_owned())
