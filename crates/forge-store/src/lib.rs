@@ -3,10 +3,12 @@
 //! Role APIs speak in Supremal's own types without leaking backend details.
 
 mod automation;
+pub mod backup;
 pub mod ci_evidence;
 pub mod claim;
 mod credentials;
 pub mod error;
+pub mod export;
 mod filesystem;
 mod git_data;
 pub mod migrations;
