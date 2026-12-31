@@ -7,10 +7,10 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::windows::ffi::OsStringExt;
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ord-forge"))
+    Command::new(env!("CARGO_BIN_EXE_sup"))
         .args(args)
         .output()
-        .expect("run ord-forge")
+        .expect("run sup")
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn non_unicode_argument_exits_with_usage_error() {
     #[cfg(windows)]
     let invalid = std::ffi::OsString::from_wide(&[0xd800]);
 
-    let out = Command::new(env!("CARGO_BIN_EXE_ord-forge"))
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
         .arg("why")
         .arg(invalid)
         .output()
@@ -148,6 +148,34 @@ fn flags_are_only_accepted_by_their_commands() {
         run(&["trunk", "--fail-on", "broken"]).status.code(),
         Some(0)
     );
+}
+
+#[test]
+fn landing_report_uses_the_cli_dispatch_and_envelope() {
+    let text = run(&["report", "landing"]);
+    assert_eq!(text.status.code(), Some(0));
+    assert!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .contains("no observations")
+    );
+
+    let json = run(&["report", "landing", "--json"]);
+    assert_eq!(json.status.code(), Some(0));
+    let body = String::from_utf8(json.stdout).unwrap();
+    assert!(
+        body.contains(r#""schema":"ordinality.forge.v1","command":"report landing","ok":true"#)
+    );
+    assert!(body.contains(r#""merged":{"count":0"#));
+    assert!(body.contains(r#""largest_cause":"none""#));
+
+    for args in [
+        &["report"][..],
+        &["report", "landing", "extra"][..],
+        &["report", "landing", "--limit", "1"][..],
+    ] {
+        assert_eq!(run(args).status.code(), Some(64));
+    }
 }
 
 #[test]
