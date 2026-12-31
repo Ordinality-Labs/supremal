@@ -1,13 +1,18 @@
 //! Pure, `#![no_std]` failure signatures, batch attribution, and incident rules (Design §5).
 
+extern crate alloc;
+
+use alloc::borrow::Cow;
+use alloc::string::String;
+
 use crate::trunk::CheckVerdict;
 
 /// Reduced failure identity: `(check, kind, subject)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailureSignature<'a> {
     pub check: &'a str,
     pub kind: &'a str,
-    pub subject: &'a str,
+    pub subject: Cow<'a, str>,
 }
 
 /// Cause attribution for a failed queue batch, in strict Design §5 precedence.
@@ -111,8 +116,39 @@ pub fn parse_failure_signature<'a>(check: &'a str, line: &'a str) -> FailureSign
     FailureSignature {
         check,
         kind: "error",
-        subject: trimmed,
+        subject: normalize_counts(trimmed.lines().next().unwrap_or_default()),
     }
+}
+
+fn normalize_counts(line: &str) -> Cow<'_, str> {
+    let mut normalized = String::new();
+    let mut copied_until = 0;
+    let mut chars = line.char_indices().peekable();
+    let mut previous_is_word = false;
+    while let Some((start, ch)) = chars.next() {
+        if ch.is_ascii_digit() {
+            while chars.peek().is_some_and(|(_, ch)| ch.is_ascii_digit()) {
+                chars.next();
+            }
+            let end = chars.peek().map_or(line.len(), |&(index, _)| index);
+            if !previous_is_word && !chars.peek().is_some_and(|&(_, ch)| is_word_char(ch)) {
+                normalized.push_str(&line[copied_until..start]);
+                normalized.push('#');
+                copied_until = end;
+            }
+        }
+        previous_is_word = is_word_char(ch);
+    }
+    if copied_until == 0 {
+        Cow::Borrowed(line)
+    } else {
+        normalized.push_str(&line[copied_until..]);
+        Cow::Owned(normalized)
+    }
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
 }
 
 /// Parse `"ERROR: path/to/file.js: 912 lines exceeds allowlist cap 900"` into
@@ -127,7 +163,7 @@ pub fn parse_ratchet_signature(line: &str) -> Option<FailureSignature<'_>> {
     Some(FailureSignature {
         check: "file-size-ratchet",
         kind: "over-baseline",
-        subject: path.trim(),
+        subject: path.trim().into(),
     })
 }
 
@@ -138,7 +174,7 @@ pub fn parse_rustc_signature<'a>(check: &'a str, line: &'a str) -> Option<Failur
     Some(FailureSignature {
         check,
         kind: "compile-error",
-        subject: code.trim(),
+        subject: code.trim().into(),
     })
 }
 
@@ -153,7 +189,7 @@ pub fn parse_clippy_signature<'a>(check: &'a str, line: &'a str) -> Option<Failu
     Some(FailureSignature {
         check,
         kind: "clippy",
-        subject,
+        subject: subject.into(),
     })
 }
 
@@ -164,7 +200,7 @@ pub fn parse_nextest_signature<'a>(check: &'a str, line: &'a str) -> Option<Fail
     Some(FailureSignature {
         check,
         kind: "nextest-fail",
-        subject: after_count.trim(),
+        subject: after_count.trim().into(),
     })
 }
 
@@ -179,7 +215,7 @@ pub fn parse_python_unittest_signature<'a>(
     Some(FailureSignature {
         check,
         kind: "unittest-fail",
-        subject: rest.trim(),
+        subject: rest.trim().into(),
     })
 }
 
@@ -210,7 +246,7 @@ mod tests {
             FailureSignature {
                 check: "check (linux)",
                 kind: "compile-error",
-                subject: "E0425",
+                subject: "E0425".into(),
             }
         );
         assert_eq!(
@@ -221,7 +257,7 @@ mod tests {
             FailureSignature {
                 check: "check (linux)",
                 kind: "clippy",
-                subject: "clippy::manual-checked-ops",
+                subject: "clippy::manual-checked-ops".into(),
             }
         );
         assert_eq!(
@@ -232,7 +268,7 @@ mod tests {
             FailureSignature {
                 check: "check (linux)",
                 kind: "nextest-fail",
-                subject: "forge-core trunk::tests::example",
+                subject: "forge-core trunk::tests::example".into(),
             }
         );
         assert_eq!(
@@ -240,7 +276,7 @@ mod tests {
             FailureSignature {
                 check: "check (python)",
                 kind: "unittest-fail",
-                subject: "test_replay (scripts.test_replay)",
+                subject: "test_replay (scripts.test_replay)".into(),
             }
         );
         assert_eq!(
@@ -248,9 +284,24 @@ mod tests {
             FailureSignature {
                 check: "other",
                 kind: "error",
-                subject: "unexpected boom",
+                subject: "unexpected boom".into(),
             }
         );
+    }
+
+    #[test]
+    fn fallback_normalizes_counts_without_losing_identifiers() {
+        let signature = parse_failure_signature("other", "worker2: found 3 errors in 12 files");
+        assert_eq!(signature.subject, "worker2: found # errors in # files");
+        assert_eq!(
+            signature,
+            parse_failure_signature("other", "worker2: found 10 errors in 20 files")
+        );
+        assert_ne!(
+            signature,
+            parse_failure_signature("other", "worker3: found 3 errors in 12 files")
+        );
+        assert_eq!(parse_failure_signature("other", " \n ").subject, "");
     }
 
     #[test]
