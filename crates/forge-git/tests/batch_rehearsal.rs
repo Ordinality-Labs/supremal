@@ -465,3 +465,65 @@ fn trunk_checker_update_after_branch_fork_does_not_suppress_rehearsal() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn grandchild_holding_output_pipe_does_not_hang_past_timeout() {
+    let root = temp_dir("grandchild-pipe");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let trunk = init_ratchet_repo(&source);
+    git_ok(&source, &["checkout", "-b", "pr-1", &trunk]);
+    fs::write(source.join("a.txt"), "a1\na2\n").unwrap();
+    git_ok(&source, &["add", "a.txt"]);
+    git_ok(&source, &["commit", "-m", "small change"]);
+    let pr_1 = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "grandchild", &source).unwrap();
+    // Spawn a detached helper that keeps stdout/stderr open for 10s, then wait.
+    let helper_script = "import subprocess, sys, time; \
+        subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); \
+        time.sleep(10)";
+    let check = TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("leaky-helper"),
+            class: CheckClass::WholeTree,
+            fast: true,
+        },
+        program: String::from(python_exe()),
+        args: vec![String::from("-c"), String::from(helper_script)],
+        checker_paths: Vec::new(),
+        timeout: Duration::from_millis(200),
+    };
+
+    let started = std::time::Instant::now();
+    let report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[QueuedHead {
+                change_id: 1,
+                revision: pr_1,
+            }],
+            &[check],
+        )
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "rehearsal waited {elapsed:?} past the 200ms timeout for a grandchild pipe"
+    );
+    assert!(!report.complete);
+    assert_eq!(
+        report.steps[0].checks[0].verdict,
+        CheckVerdict::NotEvaluated
+    );
+    assert_eq!(
+        report.steps[0].checks[0].reason,
+        Some(NotEvaluatedReason::TimedOut)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

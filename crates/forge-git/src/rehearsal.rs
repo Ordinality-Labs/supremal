@@ -496,19 +496,21 @@ fn run_trusted_check(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_thread = thread::spawn(move || {
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut pipe) = stdout_pipe {
             let _ = pipe.read_to_end(&mut buf);
         }
-        buf
+        let _ = stdout_tx.send(buf);
     });
-    let stderr_thread = thread::spawn(move || {
+    thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut pipe) = stderr_pipe {
             let _ = pipe.read_to_end(&mut buf);
         }
-        buf
+        let _ = stderr_tx.send(buf);
     });
 
     let deadline = Instant::now() + cfg.timeout;
@@ -535,10 +537,9 @@ fn run_trusted_check(
         }
     };
 
-    let stdout_bytes = stdout_thread.join().unwrap_or_default();
-    let stderr_bytes = stderr_thread.join().unwrap_or_default();
-
     let Some(status) = status else {
+        // Do not block on stdout/stderr reader threads if a grandchild helper
+        // kept an inherited pipe open past the timeout.
         return CandidateCheckOutcome {
             check: cfg.spec.name.clone(),
             class: cfg.spec.class,
@@ -548,6 +549,11 @@ fn run_trusted_check(
             diagnostic: Some(format!("timed out after {:?}", cfg.timeout)),
         };
     };
+
+    let drain_stdout = deadline.saturating_duration_since(Instant::now());
+    let stdout_bytes = stdout_rx.recv_timeout(drain_stdout).unwrap_or_default();
+    let drain_stderr = deadline.saturating_duration_since(Instant::now());
+    let stderr_bytes = stderr_rx.recv_timeout(drain_stderr).unwrap_or_default();
 
     if status.success() {
         CandidateCheckOutcome {
