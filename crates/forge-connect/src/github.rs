@@ -121,30 +121,38 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 (Some(oid), Some(cursor)) => checks_page_query(owner, repo, oid, cursor),
                 _ => trunk_query(owner, repo, branch),
             };
-            let raw = match self.transport.execute(&query) {
-                Ok(raw) => raw,
-                Err(err) => return outcome_from_transport(err, now_ms),
+            let envelope = match self.transport.execute(&query) {
+                Ok(raw) => parse_envelope(&raw, &format!("{owner}/{repo}"), now_ms),
+                Err(err) => ParsedEnvelope::Terminal(outcome_from_transport(err, now_ms)),
             };
 
-            let (data, rate, error_outcome) =
-                match parse_envelope(&raw, &format!("{owner}/{repo}"), now_ms) {
-                    ParsedEnvelope::Ok { data, rate } => (data, rate, None),
-                    ParsedEnvelope::PartialWithError { data, rate, reason } => {
-                        complete = false;
-                        partial_reason = Some(reason);
-                        (data, rate, None)
-                    }
-                    ParsedEnvelope::Terminal(outcome) => (Value::Null, None, Some(outcome)),
-                };
+            let (data, rate) = match envelope {
+                ParsedEnvelope::Ok { data, rate } => (data, rate),
+                ParsedEnvelope::PartialWithError { data, rate, reason } => {
+                    complete = false;
+                    partial_reason = Some(reason);
+                    (data, rate)
+                }
+                ParsedEnvelope::Terminal(outcome) if oid.is_some() => {
+                    complete = false;
+                    partial_reason = Some(terminal_reason(outcome));
+                    break;
+                }
+                ParsedEnvelope::Terminal(outcome) => return outcome,
+            };
 
             if let Some(ref snapshot) = rate {
                 self.budget.record(snapshot, now_ms);
             }
-            if let Some(outcome) = error_outcome {
-                return outcome;
-            }
 
             let repo_val = &data["repository"];
+            if cursor.is_some()
+                && repo_val["object"]["statusCheckRollup"]["contexts"]["nodes"].is_null()
+            {
+                complete = false;
+                partial_reason.get_or_insert_with(|| "missing trunk check page".to_owned());
+                break;
+            }
             if repo_val.is_null() {
                 return FetchOutcome::Deleted {
                     target: format!("{owner}/{repo}"),
@@ -271,29 +279,34 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 .map(|limit| limit.saturating_sub(proposals.len()).clamp(1, 50))
                 .unwrap_or(50);
             let query = prs_query(owner, repo, states, page_size, cursor.as_deref());
-            let raw = match self.transport.execute(&query) {
-                Ok(raw) => raw,
-                Err(err) => return outcome_from_transport(err, now_ms),
+            let envelope = match self.transport.execute(&query) {
+                Ok(raw) => parse_envelope(&raw, &format!("{owner}/{repo}"), now_ms),
+                Err(err) => ParsedEnvelope::Terminal(outcome_from_transport(err, now_ms)),
             };
 
-            let (data, rate, error_outcome) =
-                match parse_envelope(&raw, &format!("{owner}/{repo}"), now_ms) {
-                    ParsedEnvelope::Ok { data, rate } => (data, rate, None),
-                    ParsedEnvelope::PartialWithError { data, rate, reason } => {
-                        partial_reasons.push(reason);
-                        (data, rate, None)
-                    }
-                    ParsedEnvelope::Terminal(outcome) => (Value::Null, None, Some(outcome)),
-                };
+            let (data, rate) = match envelope {
+                ParsedEnvelope::Ok { data, rate } => (data, rate),
+                ParsedEnvelope::PartialWithError { data, rate, reason } => {
+                    partial_reasons.push(reason);
+                    (data, rate)
+                }
+                ParsedEnvelope::Terminal(outcome) if !proposals.is_empty() => {
+                    partial_reasons.push(terminal_reason(outcome));
+                    break;
+                }
+                ParsedEnvelope::Terminal(outcome) => return outcome,
+            };
 
             if let Some(ref snapshot) = rate {
                 self.budget.record(snapshot, now_ms);
             }
-            if let Some(outcome) = error_outcome {
-                return outcome;
-            }
 
             let repo_val = &data["repository"];
+            let pr_conn = &repo_val["pullRequests"];
+            if cursor.is_some() && pr_conn["nodes"].is_null() && !proposals.is_empty() {
+                partial_reasons.push("missing pull request page".to_owned());
+                break;
+            }
             if repo_val.is_null() {
                 return FetchOutcome::Deleted {
                     target: format!("{owner}/{repo}"),
@@ -302,7 +315,6 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 };
             }
 
-            let pr_conn = &repo_val["pullRequests"];
             if let Some(nodes) = pr_conn["nodes"].as_array() {
                 for node in nodes {
                     if let Some(mut pr) = parse_proposal(node) {
@@ -314,28 +326,23 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                                 ["statusCheckRollup"]["contexts"]["pageInfo"]["endCursor"]
                                 .as_str()
                                 .map(ToOwned::to_owned);
-                            match self
-                                .fetch_remaining_checks(owner, repo, head_oid, end_cursor, now_ms)
+                            let (more, reason) = match end_cursor {
+                                Some(cursor) => self
+                                    .fetch_remaining_checks(owner, repo, head_oid, cursor, now_ms),
+                                None => (
+                                    Vec::new(),
+                                    Some("missing endCursor for next check page".to_owned()),
+                                ),
+                            };
+                            pr.checks.extend(more);
+                            pr.checks_complete = reason.is_none();
+                            if let Some(rev) = pr.revisions.iter_mut().find(|r| r.oid == *head_oid)
                             {
-                                Ok((more, done)) => {
-                                    pr.checks.extend(more);
-                                    pr.checks_complete = done;
-                                    if let Some(rev) =
-                                        pr.revisions.iter_mut().find(|r| r.oid == *head_oid)
-                                    {
-                                        rev.checks = pr.checks.clone();
-                                        rev.checks_complete = done;
-                                    }
-                                    if !done {
-                                        partial_reasons.push(format!(
-                                            "PR #{} checks pagination incomplete",
-                                            pr.number
-                                        ));
-                                    }
-                                }
-                                Err(reason) => {
-                                    partial_reasons.push(format!("PR #{}: {reason}", pr.number));
-                                }
+                                rev.checks = pr.checks.clone();
+                                rev.checks_complete = pr.checks_complete;
+                            }
+                            if let Some(reason) = reason {
+                                partial_reasons.push(format!("PR #{}: {reason}", pr.number));
                             }
                         }
                         proposals.push(pr);
@@ -388,35 +395,48 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         owner: &str,
         repo: &str,
         oid: &str,
-        mut cursor: Option<String>,
+        cursor: String,
         now_ms: i64,
-    ) -> Result<(Vec<CheckEntry>, bool), String> {
+    ) -> (Vec<CheckEntry>, Option<String>) {
         let mut collected = Vec::new();
+        let mut cursor = Some(cursor);
         while let Some(cur) = cursor.take() {
             if !self.budget.can_spend(1, now_ms) {
-                return Ok((collected, false));
+                return (
+                    collected,
+                    Some("hourly API budget exhausted before finishing check pages".to_owned()),
+                );
             }
             let query = checks_page_query(owner, repo, oid, &cur);
-            let raw = self.transport.execute(&query).map_err(|e| e.to_string())?;
+            let raw = match self.transport.execute(&query) {
+                Ok(raw) => raw,
+                Err(err) => return (collected, Some(err.to_string())),
+            };
             let (data, rate) = match parse_envelope::<()>(&raw, &format!("{owner}/{repo}"), now_ms)
             {
                 ParsedEnvelope::Ok { data, rate } => (data, rate),
-                ParsedEnvelope::PartialWithError { data, rate, .. } => {
+                ParsedEnvelope::PartialWithError { data, rate, reason } => {
                     if let Some(ref snap) = rate {
                         self.budget.record(snap, now_ms);
                     }
                     let contexts = &data["repository"]["object"]["statusCheckRollup"]["contexts"];
                     extend_checks(contexts, &mut collected);
-                    return Ok((collected, false));
+                    return (collected, Some(reason));
                 }
                 ParsedEnvelope::Terminal(outcome) => {
-                    return Err(format!("check pagination stopped: {}", outcome.kind()));
+                    return (collected, Some(terminal_reason(outcome)));
                 }
             };
             if let Some(ref snap) = rate {
                 self.budget.record(snap, now_ms);
             }
             let contexts = &data["repository"]["object"]["statusCheckRollup"]["contexts"];
+            if contexts["nodes"].is_null() {
+                return (
+                    collected,
+                    Some("missing pull request check page".to_owned()),
+                );
+            }
             extend_checks(contexts, &mut collected);
             let has_next = contexts["pageInfo"]["hasNextPage"]
                 .as_bool()
@@ -426,11 +446,14 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     .as_str()
                     .map(ToOwned::to_owned);
                 if cursor.is_none() {
-                    return Ok((collected, false));
+                    return (
+                        collected,
+                        Some("missing endCursor for next check page".to_owned()),
+                    );
                 }
             }
         }
-        Ok((collected, true))
+        (collected, None)
     }
 }
 
@@ -593,6 +616,15 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
 }
 
 const OFFLINE_PREFIX: &str = "offline: ";
+
+fn terminal_reason<T>(outcome: FetchOutcome<T>) -> String {
+    match outcome {
+        FetchOutcome::Denied { message, .. }
+        | FetchOutcome::Deleted { message, .. }
+        | FetchOutcome::RateLimited { message, .. } => message,
+        outcome => outcome.kind().to_owned(),
+    }
+}
 
 fn outcome_from_transport<T>(err: TransportError, now_ms: i64) -> FetchOutcome<T> {
     match err {

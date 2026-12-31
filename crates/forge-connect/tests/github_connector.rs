@@ -110,6 +110,73 @@ fn check_page(name: &str, next_cursor: Option<&str>) -> String {
     .to_string()
 }
 
+fn pr_page(rollup: serde_json::Value, next_cursor: Option<&str>) -> serde_json::Value {
+    serde_json::json!({"data": {"repository": {"pullRequests": {
+        "pageInfo": {"hasNextPage": next_cursor.is_some(), "endCursor": next_cursor},
+        "nodes": [{"number": 42, "commits": {"nodes": [{"commit": {
+            "oid": "pr-head",
+            "statusCheckRollup": rollup,
+        }}]}}],
+    }}}})
+}
+
+#[test]
+fn a_failed_later_page_preserves_trunk_checks_and_pull_requests() {
+    for failed_page in [
+        Err(TransportError::Offline("network faded".to_owned())),
+        Ok(serde_json::json!({"message": "API rate limit exceeded"}).to_string()),
+    ] {
+        let mut trunk = GitHubConnector::new(
+            MockTransport::from_responses([Ok(trunk_page(Some("next"))), failed_page.clone()]),
+            RateBudget::default_at(0),
+        );
+        let FetchOutcome::Partial { value, reason, .. } =
+            trunk.fetch_trunk_tip("o", "r", "main", 0)
+        else {
+            panic!("expected a partial trunk tip");
+        };
+        assert!(!value.checks_complete);
+        assert_eq!(value.checks[0].name, "first");
+        assert!(!reason.is_empty());
+
+        let page = pr_page(check_rollup("first", None), Some("next"));
+        let mut changes = GitHubConnector::new(
+            MockTransport::from_responses([Ok(page.to_string()), failed_page]),
+            RateBudget::default_at(0),
+        );
+        let FetchOutcome::Partial { value, reason, .. } = changes.fetch_open_changes("o", "r", 0)
+        else {
+            panic!("expected partial pull requests");
+        };
+        assert_eq!(value[0].number, 42);
+        assert!(!reason.is_empty());
+    }
+}
+
+#[test]
+fn a_failed_pr_check_page_preserves_checks_from_multiple_earlier_pages() {
+    let page = pr_page(check_rollup("first", Some("next")), None);
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(page.to_string()),
+            Ok(check_page("second", Some("last"))),
+            Err(TransportError::Failed("third page failed".to_owned())),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 0)
+    else {
+        panic!("expected a partial pull request");
+    };
+    let proposal = &value[0];
+    assert_eq!(proposal.checks.len(), 2);
+    assert_eq!(proposal.checks[1].name, "second");
+    assert_eq!(proposal.revisions[0].checks, proposal.checks);
+    assert!(!proposal.checks_complete);
+    assert!(!proposal.revisions[0].checks_complete);
+    assert!(reason.contains("third page failed"));
+}
+
 #[test]
 fn trunk_pagination_queries_the_original_commit_not_the_branch() {
     let mut connector = GitHubConnector::new(
