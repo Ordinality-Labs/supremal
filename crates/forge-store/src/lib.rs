@@ -12,6 +12,7 @@ pub mod profile;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;
+pub mod result_applicability;
 pub mod review;
 
 use std::fs::{File, OpenOptions};
