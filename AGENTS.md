@@ -3,6 +3,7 @@
 - Start with the [Forge specifications](docs/README.md): [Requirements](docs/requirements.md), [Design](docs/design.md), and [Evidence](docs/evidence.md).
 - Track work in the [Supremal Linear project (P-ORD-1)](https://linear.app/ordinality/project/supremal).
 - Run the [build and test commands](README.md#build-and-test) before sending changes for review.
+- See [Stitch Loop CLI setup](docs/stitch-cli.md) for repository snapshot checks and publishing.
 
 Use these judgment guides when the work calls for them:
 
