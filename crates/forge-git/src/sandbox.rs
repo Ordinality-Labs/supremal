@@ -187,13 +187,13 @@ fn bind_arg(runtime: SandboxRuntime, source: &Path, target: &str) -> Option<Stri
     if source.contains([',', '"', '\r', '\n']) {
         return None;
     }
-    let nonrecursive = if runtime == SandboxRuntime::Docker {
-        ",bind-recursive=disabled"
-    } else {
-        ""
+    let mount_option = match runtime {
+        SandboxRuntime::Docker => ",bind-recursive=disabled",
+        SandboxRuntime::Podman => ",relabel=shared",
+        SandboxRuntime::Auto | SandboxRuntime::Disabled => return None,
     };
     Some(format!(
-        "type=bind,source={source},target={target},readonly{nonrecursive}"
+        "type=bind,source={source},target={target},readonly{mount_option}"
     ))
 }
 
@@ -505,6 +505,26 @@ mod tests {
         assert!(args.iter().any(|arg| {
             arg.ends_with("tool directory,target=/tool,readonly,bind-recursive=disabled")
         }));
+        let podman_args = build_container_args(
+            SandboxRuntime::Podman,
+            limits,
+            "test-name",
+            "test-image",
+            &cmd,
+            Path::new("tool directory"),
+            Path::new("tree directory"),
+        )
+        .unwrap();
+        assert!(
+            podman_args.iter().any(|arg| {
+                arg.ends_with("tree directory,target=/tree,readonly,relabel=shared")
+            })
+        );
+        assert!(
+            podman_args.iter().any(|arg| {
+                arg.ends_with("tool directory,target=/tool,readonly,relabel=shared")
+            })
+        );
         assert!(args.ends_with(&[
             String::from("--entrypoint=/tree/check"),
             String::from("--"),
