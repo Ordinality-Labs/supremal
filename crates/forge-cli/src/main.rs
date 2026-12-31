@@ -117,6 +117,11 @@ fn main() -> ExitCode {
         "why" => cmd_why(json, &positional),
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
+        "report" if positional == ["landing"] => cmd_report_landing(json),
+        "report" => {
+            eprintln!("Usage: {NAME} report landing [--json]");
+            ExitCode::from(EXIT_USAGE)
+        }
         _ => {
             eprintln!("Unknown command: {}", redact_secrets(command));
             ExitCode::from(EXIT_USAGE)
@@ -252,6 +257,26 @@ fn cmd_doctor(json: bool) -> ExitCode {
             "  api_allowance_left: unknown (not_connected) -> next: run ord-forge init to configure a repository"
         );
         println!("  endpoints_contacted: ok (none) -> next: none");
+    }
+    ExitCode::from(EXIT_OK)
+}
+
+fn cmd_report_landing(json: bool) -> ExitCode {
+    if json {
+        emit_json(
+            "report landing",
+            true,
+            r#"{"merged":{"count":0,"median_minutes":null,"p90_minutes":null},"open":{"count":0,"median_minutes":null,"p90_minutes":null},"abandoned":{"count":0,"median_minutes":null,"p90_minutes":null},"breakdown":{"broken_trunk_secs":0,"queue_secs":0,"ci_secs":0,"repair_secs":0,"review_secs":0},"largest_cause":"none","caveat":"Concurrent waiting overlaps across changes and must not be read as working hours or proven savings.","data_limits":["Does not show when an agent started working before first publication.","Commit timestamps stand in for push times when push events are absent.","Review timing is unmeasured when review events are absent."]}"#,
+        );
+    } else {
+        println!("Landing report: no observations recorded yet.");
+        println!("  largest_cause: none");
+        println!(
+            "  caveat: Concurrent waiting overlaps across changes and must not be read as working hours or proven savings."
+        );
+        println!(
+            "  limits: agent start time unknown; commit times stand in for push times; review timing unmeasured when absent."
+        );
     }
     ExitCode::from(EXIT_OK)
 }
