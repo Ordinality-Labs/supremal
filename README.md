@@ -19,6 +19,18 @@ In a colocated Ordinality repository, Supremal also shows `ord rehearse`
 pair verdicts and highlights disagreements with Git. Plain Git reports are
 unchanged. Set `SUP_ORD_BIN` to use a different path to the `ord` executable.
 
+With `jj` on PATH, `sup rehearse` and local `sup next` also work in colocated
+and standalone Jujutsu workspaces. Supremal reads Jujutsu without snapshotting
+or changing its working copy or operation log. It checks trunk and candidates
+through the Git backend, not Jujutsu's merge engine. Git does not interpret
+stored Jujutsu conflicts or group divergent revisions by change ID. When Git
+branch discovery omits a commit, use its full commit ID with `--trunk` or
+`--head`. The report lists these limitations and unsupported operations. If
+Jujutsu has concurrent operations, Supremal asks Jujutsu to read without
+reconciling them, so it can fail until you resolve them in Jujutsu.
+When there is no Git `main` and no explicit `--trunk`, Supremal uses Jujutsu's
+`trunk()` before falling back to Git's `HEAD`.
+
 Pass `--landing-order` to compare direct conflicts against earlier heads with
 conflicts found by merging onto an accumulated tree in the supplied order.
 The measurement counts affected heads and skips conflicted merges. For local
@@ -40,6 +52,58 @@ cargo run -p forge-cli -- --version --json
 ```
 
 See [merge gate setup](docs/merge-gate.md) for the required checks and repository settings.
+
+## Classify check failures
+
+```sh
+sup classify --input attempts.json --json
+```
+
+The input is an object with an `attempts` array; use `--input -` to read from
+stdin. Each attempt needs a distinct execution `id` within its `check` and
+an `exit_reason`: `passed`, `failed`, `infrastructure`, `quota`, or
+`unknown`. Optional `diagnostics` are excerpts, one per failure diagnostic;
+an excerpt may include continuation lines. The report distinguishes a code
+or test failure from a provider failure, quota exhaustion, and an unknown
+failure. A report can list several failures from a single check.
+
+For comparable attempts, supply a `scope` with `tree`, `base`, `workflow`
+(check/workflow digest), `environment`, and `reporter` (trusted reporter
+identity). A flaky label requires the same test to fail and appear in another
+attempt's `passed_tests` under the same scope and check. Use the signature's
+`subject` as the test name. A repeated matching failure takes precedence
+over a pass. Keep missing scope unknown rather than filling in guessed values.
+
+For each test observed to be flaky, the report gives observed failed and
+passed executions (the denominator for frequency), and counts distinct
+`delayed_landings` IDs associated with its failures. An infrastructure
+failure can suggest a rerun; a repeatable failure never does.
+
+## Sign in directly
+
+`sup auth login` uses a public OAuth client you register with the provider.
+For GitHub, use a dedicated OAuth App with device flow enabled. For GitLab
+17.9 or later, use a non-confidential app with the device grant enabled and
+allow `read_user`. For Forgejo 15 or later, register a public client with
+`http://127.0.0.1/` as its redirect URI. The browser and `sup` must run on the
+same machine for Forgejo's loopback callback.
+
+```sh
+sup auth login --provider github --client-id YOUR_APP_ID
+sup auth login --provider gitlab --client-id YOUR_APP_ID
+sup auth login --provider forgejo --instance https://forge.example.com --client-id YOUR_APP_ID
+sup auth status
+sup auth logout --id CREDENTIAL_REFERENCE
+```
+
+These sign-ins identify your account and request no write permissions. Existing
+commands that reuse a provider CLI continue to use their existing login. Direct
+sign-in needs `curl` and an available Windows Credential Manager, macOS
+Keychain, or Linux Secret Service with `secret-tool`. The SQLite store keeps
+only account metadata and a credential reference. `sup auth status` checks
+the host, refreshes expired credentials when possible, and indicates when to
+sign in again. Logout removes local credentials; remove the app's authorization
+on the host to revoke its tokens there.
 
 ## Keep remote accounts in separate profiles
 
