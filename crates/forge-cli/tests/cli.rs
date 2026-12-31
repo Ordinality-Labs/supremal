@@ -501,7 +501,8 @@ fn next_evaluates_all_eight_decision_rules_from_store_and_validates_schema() {
 #[test]
 fn next_never_treats_skipped_or_missing_checks_as_pass_and_redacts_secrets() {
     let db = temp_store_path("skipped-and-secrets");
-    let secret_id = "pr-ghp_1234567890abcdefghijklmnopqrstuv";
+    let seeded_token = format!("{}{}", "ghp_", "1234567890abcdefghijklmnopqrstuv");
+    let seeded_id = format!("pr-{seeded_token}");
     seed_store(
         &db,
         &[
@@ -513,7 +514,7 @@ fn next_never_treats_skipped_or_missing_checks_as_pass_and_redacts_secrets() {
             ),
             (
                 RecordKind::Change,
-                secret_id,
+                &seeded_id,
                 49_000,
                 r#"{"state":"open","queued":true,"evidence_age_ms":1000}"#,
             ),
@@ -524,8 +525,8 @@ fn next_never_treats_skipped_or_missing_checks_as_pass_and_redacts_secrets() {
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(!stdout.contains("ghp_1234567890abcdefghijklmnopqrstuv"));
-    assert!(!stderr.contains("ghp_1234567890abcdefghijklmnopqrstuv"));
+    assert!(!stdout.contains(&seeded_token));
+    assert!(!stderr.contains(&seeded_token));
 
     let doc: Value = serde_json::from_str(&stdout).unwrap();
     assert_matches_next_schema(&doc);
