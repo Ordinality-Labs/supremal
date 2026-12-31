@@ -1,0 +1,161 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Supremal local API",
+    "version": "1.0.0",
+    "description": "Use the literal loopback address and session token from sup serve. The Host and any Origin must match that address. Cross-origin requests are not supported."
+  },
+  "security": [{ "SessionToken": [] }],
+  "paths": {
+    "/api/v1/trunk": {
+      "get": { "operationId": "trunk", "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/api/v1/next": {
+      "get": {
+        "operationId": "next",
+        "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
+        "responses": { "200": { "$ref": "#/components/responses/Page" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/why/{change}": {
+      "get": {
+        "operationId": "why",
+        "parameters": [{ "in": "path", "name": "change", "required": true, "schema": { "type": "string", "minLength": 1 } }],
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/incidents": {
+      "get": {
+        "operationId": "incidents",
+        "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
+        "responses": { "200": { "$ref": "#/components/responses/Page" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/doctor": {
+      "get": { "operationId": "doctor", "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/api/v1/report/landing": {
+      "get": { "operationId": "landingReport", "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/api/v1/claims": {
+      "get": {
+        "operationId": "claims",
+        "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
+        "responses": { "200": { "$ref": "#/components/responses/Page" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/actions": {
+      "get": {
+        "operationId": "actions",
+        "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
+        "responses": { "200": { "$ref": "#/components/responses/Page" }, "default": { "$ref": "#/components/responses/Error" } }
+      },
+      "post": {
+        "operationId": "submitAction",
+        "description": "Requires a launch-time actor/account and a matching grant. Replays a terminal outcome for the same intent. Nonterminal intents are reconciled by the action pipeline.",
+        "parameters": [{ "in": "header", "name": "Idempotency-Key", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+$" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ActionRequest" } } } },
+        "responses": {
+          "200": { "$ref": "#/components/responses/Envelope" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "operationId": "events",
+        "description": "Committed observation and action changes in sequence order. Resume strictly after Last-Event-ID (preferred) or after. Use once=1 to replay through the current high-water mark and close.",
+        "parameters": [
+          { "in": "header", "name": "Last-Event-ID", "schema": { "type": "integer", "minimum": 0 } },
+          { "in": "query", "name": "after", "schema": { "type": "integer", "minimum": 0, "default": 0 } },
+          { "in": "query", "name": "once", "schema": { "type": "integer", "enum": [0, 1], "default": 0 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Server-sent events. Each frame has id (sequence), event (observation or action), and data (JSON with seq, source_seq, id and nullable state).",
+            "content": { "text/event-stream": { "schema": { "type": "string" } } }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "operationId": "openapi",
+        "responses": {
+          "200": { "description": "This OpenAPI 3.1 document", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "SessionToken": { "type": "http", "scheme": "bearer" } },
+    "parameters": {
+      "Limit": { "in": "query", "name": "limit", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 100 } },
+      "Cursor": { "in": "query", "name": "cursor", "description": "Opaque next_cursor from the preceding page of this endpoint", "schema": { "type": "string" } }
+    },
+    "responses": {
+      "Envelope": { "description": "Supremal JSON response", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Envelope" } } } },
+      "Page": {
+        "description": "Cursor page with command-specific fields preserved",
+        "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "properties": { "data": { "$ref": "#/components/schemas/Page" } } }] } } }
+      },
+      "Error": { "description": "Structured request or service error", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+    },
+    "schemas": {
+      "Envelope": {
+        "type": "object",
+        "required": ["schema", "command", "ok", "data"],
+        "properties": {
+          "schema": { "const": "ordinality.forge.v1" },
+          "command": { "type": "string" },
+          "ok": { "type": "boolean" },
+          "data": { "type": "object" }
+        }
+      },
+      "Page": {
+        "type": "object",
+        "required": ["items", "next_cursor", "has_more"],
+        "properties": {
+          "items": { "type": "array" },
+          "next_cursor": { "type": ["string", "null"] },
+          "has_more": { "type": "boolean" }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": ["schema", "ok", "error"],
+        "properties": {
+          "schema": { "const": "ordinality.forge.v1" },
+          "ok": { "const": false },
+          "error": {
+            "type": "object",
+            "required": ["code", "message", "status", "retryable"],
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" },
+              "status": { "type": "integer" },
+              "retryable": { "type": "boolean" }
+            }
+          }
+        }
+      },
+      "ActionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "repository", "subject", "expected_revision", "label"],
+        "properties": {
+          "kind": { "const": "add_label" },
+          "repository": { "type": "string", "example": "owner/repo" },
+          "subject": { "type": "string", "pattern": "^(issue|pull)/[1-9][0-9]*$" },
+          "expected_revision": { "type": "string", "description": "PR head SHA or issue updated_at value" },
+          "label": { "type": "string", "minLength": 1 },
+          "grant_id": { "type": ["string", "null"], "description": "Matching locally issued grant; no grant means the action is refused" }
+        }
+      }
+    }
+  }
+}

@@ -3,13 +3,27 @@
 //! All Git invocations disable hooks, filters, external diff tools, fsmonitor,
 //! and submodule recursion, and strip credentials except when fetching.
 
+pub mod derived;
+mod open_rehearsal;
+pub mod ordinality;
+pub use open_rehearsal::{
+    CacheKey, Comparison, Coverage, LandingComparison, MergeKind, Rehearsal, RehearsalCache,
+    RehearsalError, RehearsalLimits, local_heads, rehearse, resolve_commits, share_history,
+};
+
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+pub mod refresh;
+pub mod rehearsal;
+pub mod sandbox;
+pub mod vcs;
+pub use rehearsal::{QueuedHead, TrunkCheckCommand};
+
+pub(crate) static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Errors returned by [`ManagedMirror`] operations.
 #[derive(Debug)]
@@ -187,7 +201,7 @@ impl ManagedMirror {
         Ok(())
     }
 
-    fn open_disposable_lease(&self) -> Result<fs::File, GitError> {
+    pub(crate) fn open_disposable_lease(&self) -> Result<fs::File, GitError> {
         open_lock_file(&self.mirror_dir.with_extension("disposable.lock"))
     }
 
@@ -231,7 +245,7 @@ impl ManagedMirror {
     }
 
     /// Run a trial merge in a temporary scratch object directory using
-    /// `git merge-tree --write-tree --name-only --no-messages` (never `--quiet`).
+    /// `git merge-tree --write-tree --name-only --no-messages -z` (never `--quiet`).
     ///
     /// Handles filenames that differ only by case even on Windows because it
     /// operates on Git trees instead of checking files out onto disk.
@@ -248,7 +262,7 @@ impl ManagedMirror {
         fs::create_dir_all(&scratch)?;
         let _guard = ScratchGuard {
             path: scratch.clone(),
-            _lease: lease,
+            _lease: Some(lease),
         };
 
         let objects_dir = self.mirror_dir.join("objects");
@@ -259,6 +273,7 @@ impl ManagedMirror {
                 "--write-tree",
                 "--name-only",
                 "--no-messages",
+                "-z",
                 base,
                 head,
             ],
@@ -266,27 +281,19 @@ impl ManagedMirror {
             false,
         )?;
 
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let code = out.status.code().unwrap_or(-1);
-        match code {
-            0 => Ok(TrialMergeResult {
-                clean: true,
-                tree_oid: stdout.lines().next().map(str::trim).map(ToOwned::to_owned),
-                conflict_paths: Vec::new(),
-            }),
-            1 => {
-                let mut lines = stdout.lines();
-                let tree_oid = lines.next().map(str::trim).map(ToOwned::to_owned);
-                let mut conflict_paths = Vec::new();
-                for line in lines {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        break;
-                    }
-                    conflict_paths.push(trimmed.to_owned());
-                }
+        match out.status.code() {
+            Some(code @ (0 | 1)) => {
+                let mut fields = out.stdout.split(|byte| *byte == 0);
+                let tree_oid = fields
+                    .next()
+                    .filter(|tree| !tree.is_empty())
+                    .map(|tree| String::from_utf8_lossy(tree).into_owned());
+                let conflict_paths = fields
+                    .take_while(|path| !path.is_empty())
+                    .map(|path| String::from_utf8_lossy(path).into_owned())
+                    .collect();
                 Ok(TrialMergeResult {
-                    clean: false,
+                    clean: code == 0,
                     tree_oid,
                     conflict_paths,
                 })
@@ -349,9 +356,9 @@ impl Drop for WorktreeGuard {
     }
 }
 
-struct ScratchGuard {
-    path: PathBuf,
-    _lease: fs::File,
+pub(crate) struct ScratchGuard {
+    pub(crate) path: PathBuf,
+    pub(crate) _lease: Option<fs::File>,
 }
 
 impl Drop for ScratchGuard {
@@ -471,7 +478,7 @@ pub fn safe_git_command(
     cmd
 }
 
-fn run_git(
+pub(crate) fn run_git(
     cwd: Option<&Path>,
     args: &[&str],
     scratch_objects: Option<(&Path, &Path)>,
@@ -496,7 +503,7 @@ fn validate_safe_name(field: &str, value: &str) -> Result<(), GitError> {
     Ok(())
 }
 
-fn validate_safe_rev(field: &str, value: &str) -> Result<(), GitError> {
+pub(crate) fn validate_safe_rev(field: &str, value: &str) -> Result<(), GitError> {
     if value.is_empty() || value.starts_with('-') || value.contains('\0') {
         return Err(GitError::InvalidArg(format!(
             "{field} must not be empty or start with '-'"
@@ -521,7 +528,7 @@ fn remove_children(dir: &Path) -> Result<(), GitError> {
     Ok(())
 }
 
-fn remove_dir_force(path: &Path) -> Result<(), GitError> {
+pub(crate) fn remove_dir_force(path: &Path) -> Result<(), GitError> {
     if !path.exists() {
         return Ok(());
     }
