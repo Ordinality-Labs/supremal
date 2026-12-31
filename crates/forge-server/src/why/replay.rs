@@ -182,7 +182,6 @@ impl WhyReplay {
             .map(|event| event.timestamp_ms);
         let end = evidence.landed_ms.unwrap_or(as_of_ms);
         let mut required = BTreeMap::<&str, BTreeSet<&str>>::new();
-        let mut ci_ends = BTreeMap::new();
         for event in events {
             let revision = if event.kind == "revision" {
                 event.oid.as_deref()
@@ -214,7 +213,6 @@ impl WhyReplay {
                             && Some(oid) == revision_at_event
                             && REQUIRED_CHECKS.contains(&name)
                         {
-                            ci_ends.insert(oid, event.timestamp_ms);
                             let passing = required.entry(oid).or_default();
                             if event.conclusion.as_deref() == Some("SUCCESS") {
                                 passing.insert(name);
@@ -227,12 +225,15 @@ impl WhyReplay {
                                 passing.remove(name);
                             }
                         }
-                        if let Some(start) = event.started_at {
+                        if let (Some(start), Some(completed)) =
+                            (event.started_at, event.completed_at)
+                            && event.conclusion.as_deref() != Some("SKIPPED")
+                        {
                             push_span(
                                 &mut evidence,
                                 TimedState::Ci,
                                 to_ms(start),
-                                event.timestamp_ms,
+                                to_ms(completed),
                             );
                         }
                     }
@@ -322,11 +323,6 @@ impl WhyReplay {
             };
             entry.revision_oid = revision.map(str::to_owned);
             evidence.timeline.push(entry);
-        }
-        for revision in &revisions {
-            if let Some(&ci_end) = revision.oid.as_deref().and_then(|oid| ci_ends.get(oid)) {
-                push_span(&mut evidence, TimedState::Ci, revision.timestamp_ms, ci_end);
-            }
         }
         self.add_incidents(end, &mut evidence);
         explain_change(evidence)

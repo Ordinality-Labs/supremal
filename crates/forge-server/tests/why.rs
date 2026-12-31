@@ -150,6 +150,20 @@ fn missing_evidence_is_unknown_and_malformed_input_is_an_error() {
 }
 
 #[test]
+fn completion_only_pr_checks_do_not_measure_ci_time() {
+    let events = r#"
+{"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0}
+{"kind":"revision","number":42,"timestamp_ms":1000,"sequence":1,"oid":"head","index":0}
+{"kind":"pr_check","number":42,"index":0,"timestamp_ms":7000,"sequence":2,"name":"check (linux)","completed_at":7,"conclusion":"SUCCESS"}
+{"kind":"pr_check","number":42,"index":0,"timestamp_ms":11000,"sequence":3,"name":"check (windows)","started_at":9,"completed_at":11,"conclusion":"SUCCESS"}
+{"kind":"pr_landed","number":42,"timestamp_ms":13000,"sequence":4}
+"#;
+    let change = WhyReplay::read(Cursor::new(events)).unwrap().explain("42");
+    assert_eq!(change.state_durations.ci_secs, 2);
+    assert_eq!(change.state_durations.unknown_secs, 10);
+}
+
+#[test]
 fn a_45_revision_change_opens_within_budget() {
     let mut events = String::new();
     for index in 0..45_u64 {
