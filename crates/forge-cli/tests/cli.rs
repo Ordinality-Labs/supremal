@@ -14,6 +14,63 @@ fn run(args: &[&str]) -> Output {
 }
 
 #[test]
+fn profile_commands_hide_private_rows_counts_and_suggestions() {
+    use forge_core::account::AccountId;
+    use forge_store::SqliteStore;
+    use forge_store::profile::{CachedRepository, Profile};
+
+    let root = std::env::temp_dir().join(format!("sup-profile-cli-{}", std::process::id()));
+    let account = AccountId::new("github", "github.com", "123").unwrap();
+    let work = Profile::new(&root, "work").unwrap();
+    let personal = Profile::new(&root, "personal").unwrap();
+    for profile in [&work, &personal] {
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        store.activate_account(&account).unwrap();
+        if profile.database() == work.database() {
+            store
+                .cache_repository(&CachedRepository {
+                    account: account.clone(),
+                    repository: "org/private".into(),
+                    payload: r#"{"private":true}"#.into(),
+                })
+                .unwrap();
+        }
+    }
+    let cli = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .env("SUP_DATA_DIR", &root)
+            .arg("profile")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.success(), data["data"].clone())
+    };
+    for command in ["search", "suggest"] {
+        let (ok, work_data) = cli(&["work", command, "private"]);
+        assert!(ok);
+        assert_eq!(work_data["count"], 1);
+        assert_eq!(work_data["rows"][0]["account"], account.to_string());
+        let (ok, personal_data) = cli(&["personal", command, "private"]);
+        assert!(ok);
+        assert_eq!(personal_data, serde_json::json!({ "count": 0, "rows": [] }));
+    }
+    assert!(cli(&["work", "open", "github.com", "org/private"]).0);
+    assert!(!cli(&["personal", "open", "github.com", "org/private"]).0);
+    assert!(cli(&["work", "disconnect", &account.to_string()]).0);
+    assert!(!cli(&["work", "open", "github.com", "org/private"]).0);
+    assert_eq!(cli(&["work", "search", "private"]).1["count"], 0);
+    assert!(
+        SqliteStore::open_readonly(personal.database())
+            .unwrap()
+            .is_account_active(&account)
+            .unwrap()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn stop_reports_persisted_state_and_offers_only_owned_queue_pauses() {
     let root = std::env::temp_dir().join(format!("sup-stop-cli-{}", std::process::id()));
     let path = root.join("forge.db");

@@ -7,6 +7,7 @@ mod automation;
 pub mod claim;
 pub mod error;
 pub mod migrations;
+pub mod profile;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;

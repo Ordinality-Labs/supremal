@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 7;
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -247,6 +247,34 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        8 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE profile_accounts (
+                    id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    active INTEGER NOT NULL CHECK (active IN (0, 1))
+                );
+                CREATE INDEX profile_accounts_host ON profile_accounts (provider, instance, active);
+                CREATE TABLE repository_bindings (
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    account TEXT NOT NULL REFERENCES profile_accounts(id),
+                    PRIMARY KEY (provider, instance, repository)
+                );
+                CREATE TABLE repository_cache (
+                    account TEXT NOT NULL REFERENCES profile_accounts(id),
+                    repository TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (account, repository)
+                );
+                INSERT INTO schema_migrations (version) VALUES (8);
+                PRAGMA user_version = 8;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -306,7 +334,7 @@ mod tests {
             .unwrap();
         drop(connection);
         let store = crate::SqliteStore::open(&db).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert!(backup_path_for(&db, 6).exists());
         assert!(!store.is_automation_stopped().unwrap());
         assert_eq!(

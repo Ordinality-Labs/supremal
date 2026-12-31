@@ -41,6 +41,34 @@ cargo run -p forge-cli -- --version --json
 
 See [merge gate setup](docs/merge-gate.md) for the required checks and repository settings.
 
+## Keep remote accounts in separate profiles
+
+Use a distinct name such as `work` or `personal` for each profile. Profiles
+live under `SUP_DATA_DIR` (default `.supremal`) and do not share account
+bindings or repository caches. The commands that work on a local clone still
+require no account.
+
+For a GitHub account, use its numeric GitHub user ID, not its login or email.
+`sup profile work gh-config github:github.com:123` prints the isolated
+`GH_CONFIG_DIR` to use when configuring `gh` for that account. Use it only
+for that account, and leave your normal `gh` configuration separate. Supremal
+verifies the permanent user ID and does not read credential material.
+
+```sh
+sup profile work connect github:github.com:123
+sup profile work bind owner/repo github:github.com:123
+sup profile work fetch github.com owner/repo
+sup profile work open github.com owner/repo
+sup profile work search repo
+sup profile work suggest repo
+sup profile work disconnect github:github.com:123
+```
+
+With more than one account for a host, bind that repository explicitly.
+Disconnecting invalidates its profile cache and deletes its isolated
+`gh` configuration. It does not log out a shared `gh` keyring credential
+that may also be used outside the profile.
+
 ## Stop automation
 
 `sup stop` and `sup resume` use `.supremal/supremal.db` in the current directory
