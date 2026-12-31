@@ -80,6 +80,18 @@ fn seeded_token_never_appears_in_output() {
 }
 
 #[test]
+fn seeded_refresh_token_is_redacted_in_command_errors() {
+    let seeded = concat!("ghr_", "mockRefreshToken0123456789");
+    let out = run(&["trunk", "--fail-on", seeded]);
+    assert_eq!(out.status.code(), Some(64));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap().trim(),
+        "Unsupported --fail-on value: [REDACTED]"
+    );
+}
+
+#[test]
 fn next_json_completes_under_200ms() {
     let start = Instant::now();
     let out = run(&["next", "--json"]);

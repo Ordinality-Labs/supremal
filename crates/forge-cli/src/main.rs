@@ -253,7 +253,15 @@ fn json_escape(input: &str) -> String {
 
 /// Scrub common token/secret prefixes so seeded secrets never appear in output.
 fn redact_secrets(input: &str) -> String {
-    const PREFIXES: [&str; 6] = ["ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "glpat-"];
+    const PREFIXES: [&str; 7] = [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+    ];
     let mut out = input.to_owned();
     for prefix in PREFIXES {
         while let Some(start) = out.find(prefix) {
