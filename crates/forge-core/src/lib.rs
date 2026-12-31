@@ -18,6 +18,7 @@ pub mod diff;
 pub mod envelope;
 pub mod failure_class;
 pub mod freshness;
+pub mod git_http;
 pub mod incident;
 pub mod landing_order;
 pub mod next_step;
