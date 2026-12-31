@@ -2,12 +2,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
+use forge_core::batch_rehearsal::CandidateCheckSpec;
+use forge_core::check_class::CheckClass;
 use forge_core::derived::LooserCap;
 use forge_core::refresh::{RefreshAvoided, RefreshContext};
-use forge_git::ManagedMirror;
 use forge_git::derived::{DerivedMergeError, DerivedPatch};
 use forge_git::refresh::RefreshPreparation;
+use forge_git::{ManagedMirror, TrunkCheckCommand};
 use serde_json::{Value, json};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -29,12 +32,7 @@ counts = {
 assert data["allowlist"] == {p: n for p, n in counts.items() if n > limit}, data
 "#;
 
-#[test]
-fn refresh_resolves_only_derived_conflicts_and_checks_the_candidate() {
-    use forge_core::batch_rehearsal::CandidateCheckSpec;
-    use forge_core::check_class::CheckClass;
-    use forge_git::TrunkCheckCommand;
-
+fn conflicting_ratchet() -> (Repo, String, String) {
     let repo = Repo::new();
     let base = large_file();
     repo.write("large.txt", &base);
@@ -53,10 +51,11 @@ fn refresh_resolves_only_derived_conflicts_and_checks_the_candidate() {
     repo.write("large.txt", format!("{base}trunk added\n"));
     repo.baseline(1001);
     let trunk = repo.commit("trunk");
+    (repo, trunk, head)
+}
 
-    let mirror = repo.mirror();
-    let refs = mirror_refs(&mirror);
-    let check = TrunkCheckCommand {
+fn refresh_check(args: Vec<String>) -> TrunkCheckCommand {
+    TrunkCheckCommand {
         spec: CandidateCheckSpec {
             name: "ratchet".into(),
             class: CheckClass::WholeTree,
@@ -64,11 +63,23 @@ fn refresh_resolves_only_derived_conflicts_and_checks_the_candidate() {
             requires_sandbox: false,
         },
         program: python().to_owned(),
-        args: vec!["{tool}/check.py".into(), "{tree}".into(), BASELINE.into()],
+        args,
         checker_paths: vec!["check.py".into()],
-        timeout: std::time::Duration::from_secs(10),
+        timeout: Duration::from_secs(10),
         sandbox: None,
-    };
+    }
+}
+
+#[test]
+fn refresh_resolves_only_derived_conflicts_and_checks_the_candidate() {
+    let (repo, trunk, head) = conflicting_ratchet();
+    let mirror = repo.mirror();
+    let refs = mirror_refs(&mirror);
+    let check = refresh_check(vec![
+        "{tool}/check.py".into(),
+        "{tree}".into(),
+        BASELINE.into(),
+    ]);
     let RefreshPreparation::Ready(ready) = mirror
         .prepare_refresh(&trunk, &head, NEAR, std::slice::from_ref(&check))
         .unwrap()
@@ -90,10 +101,16 @@ fn refresh_resolves_only_derived_conflicts_and_checks_the_candidate() {
         trunk
     );
 
-    let failing = TrunkCheckCommand {
-        args: vec!["-c".into(), "raise SystemExit(1)".into()],
-        ..check
-    };
+    assert_eq!(mirror_refs(&mirror), refs);
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), trunk);
+}
+
+#[test]
+fn refresh_refuses_a_candidate_that_fails_its_rehearsal() {
+    let (repo, trunk, head) = conflicting_ratchet();
+    let mirror = repo.mirror();
+    let refs = mirror_refs(&mirror);
+    let failing = refresh_check(vec!["-c".into(), "raise SystemExit(1)".into()]);
     assert!(matches!(
         mirror
             .prepare_refresh(&trunk, &head, NEAR, &[failing])
