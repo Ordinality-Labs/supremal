@@ -22,9 +22,11 @@ const VERDICTS = new Map([
 const SECTIONS = [
   ["trunkState", "openIncident", "changes"],
   ["verdicts", "breakages", "exposure"],
+  ["reviewFile", "outdatedComments"],
 ];
 const LOCAL_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+const BIDI_PARTS = new RegExp(`(${BIDI.source})`);
 const BIDI_NAMES = {
   "061C": "ALM", "200E": "LRM", "200F": "RLM", "202A": "LRE", "202B": "RLE",
   "202C": "PDF", "202D": "LRO", "202E": "RLO", "2066": "LRI", "2067": "RLI",
@@ -226,12 +228,301 @@ function globalShortcut(event) {
   if (key === "k" && (event.ctrlKey !== event.metaKey)) return "palette";
   if (event.ctrlKey || event.metaKey || event.target?.isContentEditable ||
       event.target?.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
-  return ({ "1": "landing", "2": "trunk", r: "refresh", u: "utc" })[key];
+  return ({ "1": "landing", "2": "trunk", "3": "reviews", r: "refresh", u: "utc" })[key];
 }
 
 function filterCommands(commands, value) {
   const terms = value.toLocaleLowerCase().trim().split(/\s+/);
   return commands.filter(command => terms.every(term => command.label.toLocaleLowerCase().includes(term)));
+}
+
+const ROW_HEIGHT = 28;
+const WINDOW_SIZE = 120;
+const OVERSCAN = 12;
+const RASTER_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif"]);
+const LINE_LABELS = new Map([
+  ["added", ["+", "addedLine"]], ["removed", ["−", "removedLine"]],
+  ["moved_from", ["movedFrom", "movedFromLine"]], ["moved_to", ["movedTo", "movedToLine"]],
+]);
+
+function node(parent, tag, className, text) {
+  const child = parent.ownerDocument.createElement(tag);
+  if (className) child.className = className;
+  if (text !== undefined) child.textContent = text;
+  parent.append(child);
+  return child;
+}
+
+function isolated(value) {
+  return typeof value === "function" ? value : parent => {
+    const bdi = node(parent, "bdi", "");
+    bdi.setAttribute("dir", "auto");
+    for (const [index, part] of String(value ?? t("unknown")).split(BIDI_PARTS).entries()) {
+      if (!part) continue;
+      if (index % 2 === 0) node(bdi, "span", "", part);
+      else {
+        const info = bidiInfo(part);
+        const description = t("bidiControl", info);
+        const badge = node(bdi, "span", "bidi-mark");
+        badge.setAttribute("dir", "ltr");
+        badge.setAttribute("title", description);
+        badge.setAttribute("aria-label", description);
+        node(badge, "span", "", info.point).setAttribute("aria-hidden", "true");
+        node(badge, "span", "sr-only", description);
+      }
+    }
+  };
+}
+
+function appendMessage(parent, key, params) {
+  for (const [index, part] of catalog[key].split(/\{(\w+)\}/).entries()) {
+    if (index % 2) isolated(params[part])(parent);
+    else if (part) node(parent, "span", "", part);
+  }
+}
+
+function list(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function diffPath(file, format) {
+  return { old: format(file.old_path), path: format(file.path), similarity: file.similarity ?? 0 };
+}
+
+function renderReviews(root, diff) {
+  root.replaceChildren();
+  if (!diff) {
+    node(root, "p", "muted", t("noReviewDiff"));
+    return;
+  }
+  appendMessage(node(root, "p", "review-revisions"), "revisions", { base: diff.base_rev, head: diff.head_rev });
+  const sinceReview = diff.trunk_changes_removed || diff.compared_against_rev;
+  if (sinceReview) {
+    node(root, "p", "review-badge", t(diff.trunk_changes_removed ? "sinceReviewWithoutTrunk" : "sinceReview"));
+  }
+
+  const files = list(diff.files).filter(file => typeof file?.path === "string");
+  const comments = new Map();
+  let outdated;
+  for (const comment of list(diff.comments)) {
+    const placement = comment?.placement;
+    if (placement?.kind === "outdated") {
+      outdated ??= root.ownerDocument.createElement("section");
+      outdated.className = "card";
+      if (!outdated.firstChild) {
+        outdated.setAttribute("aria-labelledby", "outdatedComments-heading");
+        reviewHeading(outdated, "outdatedComments", t("outdatedComments"));
+      }
+      appendMessage(node(outdated, "p", "meta"), "outdatedLocation", {
+        revision: placement.original_revision ?? "", path: placement.original_path ?? "",
+        line: placement.original_line ?? "", reason: placement.reason ?? "",
+      });
+      appendComment(node(outdated, "p", "review-comment"), comment);
+    } else if (placement?.kind === "current") {
+      const byLine = comments.get(placement.path) ?? new Map();
+      const key = `${placement.side}:${placement.line}`;
+      if (!byLine.has(key)) byLine.set(key, []);
+      byLine.get(key).push(comment);
+      comments.set(placement.path, byLine);
+    }
+  }
+  if (!files.length) {
+    node(root, "p", "muted", t(sinceReview ? "noChangesSinceReview" : "noChangedFiles"));
+    if (outdated) root.append(outdated);
+    return;
+  }
+
+  const controls = node(root, "div", "review-controls");
+  const modes = node(controls, "div", "review-controls");
+  modes.setAttribute("role", "group");
+  modes.setAttribute("aria-label", t("diffMode"));
+  const unified = node(modes, "button", "", t("unified"));
+  const split = node(modes, "button", "", t("split"));
+  const fileLabel = node(controls, "label", "", t("fileLabel"));
+  const fileSelect = node(fileLabel, "select", "");
+  fileSelect.setAttribute("aria-label", t("fileLabel").trim());
+  for (const [index, file] of files.entries()) {
+    const option = node(fileSelect, "option", "", file.old_path ? t("renamedPath", diffPath(file, plainText)) : plainText(file.path));
+    option.setAttribute("dir", "auto");
+    option.value = String(index);
+  }
+  const body = node(root, "section", "card review-file");
+  body.setAttribute("aria-labelledby", "reviewFile-heading");
+  if (outdated) root.append(outdated);
+  let mode = "unified";
+  const expanded = new Set();
+  for (const button of [unified, split]) button.type = "button";
+  unified.onclick = () => { mode = "unified"; paintFile(); };
+  split.onclick = () => { mode = "split"; paintFile(); };
+  fileSelect.onchange = paintFile;
+
+  function paintFile() {
+    unified.setAttribute("aria-pressed", String(mode === "unified"));
+    split.setAttribute("aria-pressed", String(mode === "split"));
+    const file = files[Number(fileSelect.value)] ?? files[0];
+    body.replaceChildren();
+    const heading = reviewHeading(body, "reviewFile", undefined, "review-path");
+    if (file.old_path) appendMessage(heading, "renamedPath", diffPath(file, value => value));
+    else isolated(file.path)(heading);
+    if (file.collapsed_by_default) {
+      appendMessage(node(body, "p", "review-badge"), "derived", { rule: file.derived_rule ?? t("configuredRule") });
+      const toggle = node(body, "button", "", t(expanded.has(file) ? "collapse" : "expand"));
+      toggle.type = "button";
+      toggle.setAttribute("aria-expanded", String(expanded.has(file)));
+      toggle.onclick = () => {
+        if (expanded.has(file)) expanded.delete(file);
+        else expanded.add(file);
+        paintFile();
+        body.querySelector("button").focus();
+      };
+      if (!expanded.has(file)) return;
+    }
+    if (file.truncated && file.truncation_reason) {
+      isolated(file.truncation_reason)(node(body, "p", "muted"));
+    }
+    if (file.file_kind === "binary") {
+      binaryFallback(body, file.byte_size);
+    } else if (file.file_kind === "image") {
+      const sides = [[t("beforeImage"), file.image_old], [t("afterImage"), file.image_new]].filter(([, blob]) => blob != null);
+      if (!sides.length) binaryFallback(body, file.byte_size);
+      for (const [label, blob] of sides) renderImage(body, label, blob, file.byte_size);
+    } else {
+      const additions = file.additions ?? 0;
+      const deletions = file.deletions ?? 0;
+      node(body, "p", "", t("diffSummary", { additions, deletions }));
+      const rows = reviewRows(file, mode, comments.get(file.path));
+      if (rows.length) windowRows(body, rows, mode);
+      else node(body, "p", "muted", t("noTextChanges"));
+    }
+  }
+  paintFile();
+}
+
+function reviewHeading(parent, id, text, className = "") {
+  const heading = node(parent, "h2", className, text);
+  heading.id = `${id}-heading`;
+  heading.tabIndex = -1;
+  return heading;
+}
+
+function binaryFallback(parent, bytes) {
+  node(parent, "p", "muted", t("binaryPreview", { bytes: Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : 0 }));
+}
+
+function renderImage(parent, label, blob, bytes) {
+  if (blob.truncated || !RASTER_MIMES.has(blob.mime) || typeof blob.data_base64 !== "string"
+      || !blob.data_base64 || blob.data_base64.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(blob.data_base64)) {
+    binaryFallback(parent, blob.byte_size ?? bytes);
+    return;
+  }
+  const figure = node(parent, "figure", "review-image");
+  const img = node(figure, "img", "");
+  img.alt = label;
+  img.src = `data:${blob.mime};base64,${blob.data_base64}`;
+  node(figure, "figcaption", "", label);
+}
+
+function appendComment(parent, comment) {
+  appendMessage(parent, "reviewComment", { author: comment.author ?? t("reviewer"), body: comment.body ?? "" });
+}
+
+function splitRows(lines) {
+  const rows = [];
+  let left = [], right = [];
+  function flush() {
+    for (let i = 0; i < Math.max(left.length, right.length); i++) rows.push([left[i], right[i]]);
+    left = [];
+    right = [];
+  }
+  for (const line of lines) {
+    if (line?.kind === "removed" || line?.kind === "moved_from") left.push(line);
+    else if (line?.kind === "added" || line?.kind === "moved_to") right.push(line);
+    else { flush(); rows.push([line, line]); }
+  }
+  flush();
+  return rows;
+}
+
+function reviewRows(file, mode, comments) {
+  const rows = [];
+  const added = new Set();
+  for (const hunk of list(file.hunks)) {
+    if (!hunk) continue;
+    rows.push({ header: hunk.header ?? "" });
+    const lines = list(hunk.lines);
+    const pairs = mode === "split"
+      ? (Array.isArray(hunk.rows) ? hunk.rows.map(row => [row?.left, row?.right]) : splitRows(lines))
+      : (Array.isArray(hunk.lines) ? lines : list(hunk.rows).flatMap(row => {
+        if (row?.left?.kind === "context") return [row.left];
+        return [row?.left, row?.right].filter(Boolean);
+      })).map(line => [line]);
+    for (const pair of pairs) {
+      rows.push({ pair });
+      if (!comments?.size) continue;
+      const [left, right] = pair;
+      for (const [side, number] of [["old", left?.old_line], ["new", (mode === "split" ? right : left)?.new_line]]) {
+        const key = `${side}:${number}`;
+        if (!added.has(key) && comments.has(key)) {
+          added.add(key);
+          for (const comment of comments.get(key)) rows.push({ comment, anchor: t(side === "old" ? "oldLine" : "newLine", { number }) });
+        }
+      }
+    }
+  }
+  return rows;
+}
+
+function windowRows(parent, rows, mode) {
+  const scroller = node(parent, "div", "diff-scroll");
+  scroller.tabIndex = 0;
+  scroller.setAttribute("role", "region");
+  scroller.setAttribute("aria-label", t("diffRows"));
+  const before = node(scroller, "div", "");
+  const mounted = node(scroller, "div", mode === "split" ? "diff-split" : "");
+  const after = node(scroller, "div", "");
+  let start = -1;
+  function update() {
+    const next = Math.max(0, Math.min(rows.length - 1, Math.floor(scroller.scrollTop / ROW_HEIGHT) - OVERSCAN));
+    if (next === start) return;
+    start = next;
+    const end = Math.min(rows.length, start + WINDOW_SIZE);
+    before.style.height = `${start * ROW_HEIGHT}px`;
+    after.style.height = `${(rows.length - end) * ROW_HEIGHT}px`;
+    const window = parent.ownerDocument.createDocumentFragment();
+    for (let i = start; i < end; i++) {
+      const row = rows[i];
+      if ("header" in row) isolated(row.header)(node(window, "h3", "diff-row diff-heading"));
+      else if (row.comment) appendMessage(node(window, "div", "diff-row review-comment"), "anchoredComment", {
+        anchor: row.anchor, comment: parent => appendComment(parent, row.comment),
+      });
+      else {
+        const line = node(window, "div", "diff-row diff-lines");
+        for (const [side, entry] of row.pair.entries()) {
+          const marker = LINE_LABELS.get(entry?.kind);
+          const cell = node(line, "div", marker ? `diff-cell diff-${entry.kind}` : "diff-cell");
+          if (!entry) {
+            cell.setAttribute("aria-hidden", "true");
+            continue;
+          }
+          const lineNumber = mode === "split" && side === 0 ? entry.old_line : entry.new_line ?? entry.old_line;
+          node(cell, "span", "sr-only", `${t(marker?.[1] ?? "contextLine", { number: lineNumber ?? "" })}: `);
+          const number = mode === "split" ? (side === 0 ? entry.old_line : entry.new_line)
+            : `${entry.old_line ?? ""} ${entry.new_line ?? ""}`;
+          node(cell, "span", "diff-number", number ?? "").setAttribute("aria-hidden", "true");
+          if (marker) {
+            const label = ["+", "−"].includes(marker[0]) ? marker[0] : t(marker[0]);
+            const mark = node(cell, "span", "diff-mark", entry.group_id == null ? label : t("moveGroup", { label, group: entry.group_id }));
+            if (entry.group_id == null) mark.setAttribute("aria-hidden", "true");
+          }
+          isolated(entry.text ?? "")(node(cell, "code", ""));
+          if (entry.no_newline_at_eof) node(cell, "span", "diff-mark", t("noNewline"));
+        }
+      }
+    }
+    mounted.replaceChildren(window);
+  }
+  scroller.addEventListener("scroll", update, { passive: true });
+  update();
 }
 
 function start() {
@@ -254,6 +545,7 @@ function start() {
   const pending = new Set();
   const failures = new Set();
   const renderers = [renderLanding, renderTrunk];
+  let renderedReview = Symbol();
   let active = 0;
   let showUtc = false;
   let returnFocus;
@@ -271,7 +563,8 @@ function start() {
     const status = panel.querySelector(".view-status");
     const oldRetry = status.querySelector(".retry");
     const retryWasFocused = oldRetry && document.activeElement === oldRetry;
-    const markup = renderStatus(data, {
+    const reviews = tabs[active].dataset.view === "reviews";
+    const markup = renderStatus(reviews && data ? { data_status: "ready" } : data, {
       offline: !navigator.onLine || failures.has(active),
       loading: pending.has(active),
     });
@@ -280,11 +573,20 @@ function start() {
     if (retry) retry.onclick = () => load(active, true);
     if (retryWasFocused && oldRetry !== retry) (retry ?? panel).focus();
     const content = panel.querySelector(".content");
-    const markupView = renderers[active](data, Date.now(), { showUtc });
-    if (content.innerHTML !== markupView) {
-      const focused = content.contains(document.activeElement) ? document.activeElement : null;
-      content.innerHTML = markupView;
-      if (focused) (document.getElementById(focused.id) ?? panel).focus();
+    if (reviews) {
+      if (renderedReview !== data) {
+        const focused = content.contains(document.activeElement) ? document.activeElement : null;
+        renderReviews(content, data);
+        renderedReview = data;
+        if (focused) (document.getElementById(focused.id) ?? panel).focus();
+      }
+    } else {
+      const markupView = renderers[active](data, Date.now(), { showUtc });
+      if (content.innerHTML !== markupView) {
+        const focused = content.contains(document.activeElement) ? document.activeElement : null;
+        content.innerHTML = markupView;
+        if (focused) (document.getElementById(focused.id) ?? panel).focus();
+      }
     }
   }
 
@@ -317,6 +619,8 @@ function start() {
         if (status) {
           const [label, , , detail] = status;
           announce("viewStatus", { complete, status: t(label), detail });
+        } else if (tabs[index].dataset.view === "reviews" && !data) {
+          announce("reviewLoadEmpty", { complete, detail: t("noReviewDiff") });
         } else announcer.textContent = complete;
         if (dialog.open) updateCommands();
       }
@@ -502,5 +806,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, start };
 else start();

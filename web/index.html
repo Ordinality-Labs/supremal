@@ -17,6 +17,7 @@
       <div role="tablist" data-label="forgeViews">
         <button type="button" role="tab" id="landing-tab" aria-controls="landing-panel" aria-selected="true" data-view="landing" data-message="landing"></button>
         <button type="button" role="tab" id="trunk-tab" aria-controls="trunk-panel" aria-selected="false" data-view="trunk" data-message="trunk" tabindex="-1"></button>
+        <button type="button" role="tab" id="reviews-tab" aria-controls="reviews-panel" aria-selected="false" data-view="reviews" data-message="reviews" tabindex="-1"></button>
       </div>
       <div class="toolbar" role="group" data-label="viewControls">
         <button type="button" id="commands-button" aria-haspopup="dialog" aria-controls="command-palette" aria-keyshortcuts="Control+K Meta+K" data-message="commands"></button>
@@ -32,6 +33,11 @@
     </div>
     <div id="trunk-panel" role="tabpanel" aria-labelledby="trunk-tab" tabindex="0" hidden>
       <h1 data-message="trunk"></h1>
+      <div class="view-status"></div>
+      <div class="content"></div>
+    </div>
+    <div id="reviews-panel" role="tabpanel" aria-labelledby="reviews-tab" tabindex="0" hidden>
+      <h1 data-message="reviews"></h1>
       <div class="view-status"></div>
       <div class="content"></div>
     </div>
