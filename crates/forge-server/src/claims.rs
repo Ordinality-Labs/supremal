@@ -167,7 +167,7 @@ pub fn dispatch(
     }
 }
 
-fn claim_json(claim: Claim) -> Value {
+pub(crate) fn claim_json(claim: Claim) -> Value {
     json!({
         "claim_id":claim.id,
         "scope":claim.work.scope.as_str(),
