@@ -410,8 +410,11 @@ def compute_baseline_report(
         for at, ev in main_events
         if (from_ts is None or at >= from_ts) and (to_ts is None or at <= to_ts)
     ]
-    main_start = main_in_range[0][0] if main_in_range else effective_start
-    main_end = main_in_range[-1][0] if main_in_range else effective_end
+    main_start = max(effective_start, main_events[0][0]) if main_events else effective_start
+    main_end = (
+        effective_end if from_ts is not None or to_ts is not None or not main_events
+        else main_events[-1][0]
+    )
     main_span = max(1, main_end - main_start)
 
     data = {

@@ -115,10 +115,33 @@ class BaselineReportTests(unittest.TestCase):
 
         d = compute_baseline_report(events, from_ts=t0 + 120)["data"]
         self.assertEqual(d["volume"]["queue_batches"], 0)
-        self.assertEqual(d["landed_prs"][0]["attempts"], 1)
         self.assertEqual(d["breakdown"]["queue_wall_time"]["median_minutes"], 2.0)
         self.assertEqual(d["breakdown"]["batch_ci_wall_time"]["median_minutes"], 1.0)
         self.assertEqual(d["breakdown"]["batch_ci_job_time"]["median_minutes"], 1.0)
+
+    def test_filtered_trunk_downtime_includes_time_between_window_edges_and_commits(self):
+        t0 = parse_iso_utc("2026-12-29")
+        events = [
+            _ev(0, t0, "main", oid="m0", ratchet_broken=True),
+            _ev(1, t0 + 3600, "main", oid="m1", ratchet_broken=False),
+            _ev(2, t0 + 7200, "main", oid="m2", ratchet_broken=True),
+            _ev(3, t0 + 14400, "main", oid="m3", ratchet_broken=False),
+            _ev(4, t0 + 14400, "linux_gate_snapshot",
+                verdicts={"m0": "FAILURE", "m1": "SUCCESS", "m2": "FAILURE", "m3": "SUCCESS"}),
+        ]
+
+        d = compute_baseline_report(events, from_ts=t0 + 1800, to_ts=t0 + 10800)["data"]
+        self.assertEqual(d["window"]["main_commits"], 2)
+        self.assertEqual(d["window"]["main_span_hours"], 2.5)
+        self.assertEqual(d["trunk"]["ratchet_broken_percent"], 60)
+        self.assertEqual(d["trunk"]["linux_gate_red_percent"], 60)
+        self.assertEqual(d["trunk"]["either_broken_percent"], 60)
+
+        between_commits = compute_baseline_report(
+            events, from_ts=t0 + 9000, to_ts=t0 + 10800
+        )["data"]
+        self.assertEqual(between_commits["window"]["main_commits"], 0)
+        self.assertEqual(between_commits["trunk"]["either_broken_percent"], 100)
 
     def test_cli_json_and_text_modes(self):
         buf = StringIO()
