@@ -156,13 +156,13 @@ def compute_baseline_report(
     prs: dict[int, dict[str, Any]] = {}
     conflicts_by_pr: dict[int, list[int]] = defaultdict(list)
     reviews_seen = 0
-    last_event_ts = 0
+    last_recorded_ts = 0
 
     for event in ReplayClock(events):
         at = event["timestamp_ms"] // 1000
+        last_recorded_ts = at
         if to_ts is not None and at > to_ts and event["kind"] != "linux_gate_snapshot":
             continue
-        last_event_ts = max(last_event_ts, at)
         kind = event["kind"]
         if kind == "main":
             main_events.append((at, event))
@@ -213,13 +213,10 @@ def compute_baseline_report(
         else:
             raise ValueError(f"unexpected event kind: {kind}")
 
-    if not prs and not main_events:
+    if (not prs and not main_events) or (from_ts is not None and from_ts > last_recorded_ts):
         raise ValueError("no events found in the selected range")
 
-    effective_end = to_ts if to_ts is not None else max(
-        last_event_ts,
-        main_events[-1][0] if main_events else 0,
-    )
+    effective_end = to_ts if to_ts is not None else last_recorded_ts
     effective_start = from_ts if from_ts is not None else (
         main_events[0][0] if main_events else min(p["opened"] for p in prs.values())
     )

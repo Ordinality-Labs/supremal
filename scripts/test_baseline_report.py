@@ -143,6 +143,18 @@ class BaselineReportTests(unittest.TestCase):
         self.assertEqual(between_commits["window"]["main_commits"], 0)
         self.assertEqual(between_commits["trunk"]["either_broken_percent"], 100)
 
+    def test_report_rejects_a_window_starting_after_the_recording(self):
+        t0 = parse_iso_utc("2026-12-29")
+        events = [_ev(0, t0, "pr_opened", number=1)]
+
+        for to_ts in (None, t0 + 120):
+            with self.subTest(to_ts=to_ts):
+                with self.assertRaisesRegex(ValueError, "no events found in the selected range"):
+                    compute_baseline_report(events, from_ts=t0 + 60, to_ts=to_ts)
+
+        data = compute_baseline_report(events, from_ts=t0)["data"]
+        self.assertEqual(data["unmerged"]["open"]["count"], 1)
+
     def test_cli_json_and_text_modes(self):
         buf = StringIO()
         with patch("sys.stdout", buf):
