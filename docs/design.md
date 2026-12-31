@@ -22,15 +22,15 @@ GitHub  GitLab  Forgejo  Azure  Mergify        Git, ord and jj repositories
                       actions: grant, preview, send, confirm
 ```
 
-Supremal is one program, `ord-forge`, with several roles.
+Supremal is one program, `sup`, with several roles.
 
 | Role | Started with | Phase |
 | -- | -- | -- |
-| One-off commands | `ord-forge trunk`, `next`, `why`, `incident`, `rehearse`, `doctor` | F1 |
-| Agent server | `ord-forge mcp` | F1 |
-| Local service: sync, trunk monitor, notifications, then the web app | `ord-forge serve` | F1, F3 |
-| Runner | `ord-forge runner` | F4 |
-| Git server | `ord-forge serve --git` | F6 |
+| One-off commands | `sup trunk`, `next`, `why`, `incident`, `rehearse`, `doctor` | F1 |
+| Agent server | `sup mcp` | F1 |
+| Local service: sync, trunk monitor, notifications, then the web app | `sup serve` | F1, F3 |
+| Runner | `sup runner` | F4 |
+| Git server | `sup serve --git` | F6 |
 
 Commands work without the service. When it is running they talk to it, so there is always one writer to the local store.
 
@@ -50,7 +50,7 @@ crates/forge-store     storage roles, SQLite and filesystem
 crates/forge-git       mirrors, worktrees, rehearsal
 crates/forge-connect   connector contract, GitHub, Mergify, then others
 crates/forge-server    HTTP API, events, MCP
-crates/forge-cli       the ord-forge program
+crates/forge-cli       the sup program
 web/                   web app
 fixtures/              recorded provider data
 ```
@@ -455,7 +455,7 @@ The threat model is reviewed before F2 writes anything, again before F6 accepts 
 ## 22. Operations
 
 * **Install:** one signed file and Git. No administrator rights, inbound ports or account.
-* **Data:** one directory, with the store, mirrors, files and logs in separate folders. `ord-forge doctor` shows what each uses.
+* **Data:** one directory, with the store, mirrors, files and logs in separate folders. `sup doctor` shows what each uses.
 * **Upgrade:** back up, migrate, verify. The backup stays until the next successful start.
 * **Backup:** a consistent export at a chosen interval, with the last tested restore shown beside it.
 * **Health:** `doctor` reports stalled syncs, unevaluated trunk checks, unconfirmed actions, expiring credentials, disk space and API allowance.
