@@ -129,6 +129,7 @@ const messages = Object.freeze({
   addedLine: "Added line {number}",
   removedLine: "Removed line {number}",
   contextLine: "Context line {number}",
+  contextBothLines: "Context, old line {old}, new line {new}",
   switchView: "Open {view} view",
   jumpTo: "Go to {section}",
   refresh: "Refresh current view",

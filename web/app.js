@@ -505,7 +505,11 @@ function windowRows(parent, rows, mode) {
             continue;
           }
           const lineNumber = mode === "split" && side === 0 ? entry.old_line : entry.new_line ?? entry.old_line;
-          node(cell, "span", "sr-only", `${t(marker?.[1] ?? "contextLine", { number: lineNumber ?? "" })}: `);
+          const lineLabel = mode === "unified" && entry.kind === "context" &&
+              entry.old_line != null && entry.new_line != null
+            ? t("contextBothLines", { old: entry.old_line, new: entry.new_line })
+            : t(marker?.[1] ?? "contextLine", { number: lineNumber ?? "" });
+          node(cell, "span", "sr-only", `${lineLabel}: `);
           const number = mode === "split" ? (side === 0 ? entry.old_line : entry.new_line)
             : `${entry.old_line ?? ""} ${entry.new_line ?? ""}`;
           node(cell, "span", "diff-number", number ?? "").setAttribute("aria-hidden", "true");

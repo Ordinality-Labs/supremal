@@ -684,6 +684,19 @@ test("Reviews labels real diff sections and lines, and isolates bidi controls in
   assert.doesNotMatch(root.textContent, /[\u202E\u200F\u2066]/);
 });
 
+test("Reviews announces both sides of unified context and the corresponding split line numbers", () => {
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([textFile("context.rs", [
+    { kind: "context", old_line: 3, new_line: 5, text: "retained" },
+    { kind: "context", new_line: 6, text: "only new number" },
+  ])]));
+  const labels = () => withClass(root, "sr-only").map(el => el.textContent);
+  assert.deepEqual(labels(), ["Context, old line 3, new line 5: ", "Context line 6: "]);
+  assert.ok(withClass(root, "diff-number").every(el => el.attributes.get("aria-hidden") === "true"));
+  button(root, "Split").onclick();
+  assert.deepEqual(labels().slice(0, 2), ["Context line 3: ", "Context line 5: "]);
+});
+
 test("500 files and 10,000 lines mount bounded windows in under one second p95", t => {
   const lines = Array.from({ length: 10_000 }, (_, i) => ({ kind: "added", new_line: i + 1, text: `line ${i + 1}` }));
   const cases = [
