@@ -144,11 +144,13 @@ fn inputs(options: &Options<'_>) -> Result<Inputs, forge_git::GitError> {
     let mut commits = commits.into_iter();
     let trunk = commits.next().expect("trunk");
     let candidates: Vec<_> = if options.heads.is_empty() {
-        branches
-            .into_iter()
-            .filter(|(_, oid)| oid != &trunk)
-            .map(|(name, oid)| (name.trim_start_matches("refs/heads/").to_owned(), oid))
-            .collect()
+        let mut discovered = Vec::new();
+        for (name, oid) in branches {
+            if oid != trunk && forge_git::share_history(options.repo, &trunk, &oid)? {
+                discovered.push((name.trim_start_matches("refs/heads/").to_owned(), oid));
+            }
+        }
+        discovered
     } else {
         options
             .heads

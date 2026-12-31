@@ -166,6 +166,21 @@ pub fn local_heads(repo: &Path) -> Result<Vec<(String, String)>, GitError> {
         .collect()
 }
 
+/// Whether two commits share history.
+pub fn share_history(repo: &Path, left: &str, right: &str) -> Result<bool, GitError> {
+    if !is_oid(left.as_bytes()) || !is_oid(right.as_bytes()) {
+        return Err(GitError::InvalidArg(
+            "merge-base requires full commit IDs".into(),
+        ));
+    }
+    let args = ["merge-base", left, right];
+    let out = run_git(Some(repo), &args, None, false)?;
+    if out.status.code() == Some(1) {
+        return Ok(false);
+    }
+    checked_output(&args, out).map(|_| true)
+}
+
 /// Resolve user revisions to full commit IDs in one process.
 pub fn resolve_commits(repo: &Path, revs: &[&str]) -> Result<Vec<String>, GitError> {
     let mut input = String::new();

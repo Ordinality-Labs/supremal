@@ -6,7 +6,7 @@
 mod rehearsal;
 pub use rehearsal::{
     CacheKey, Comparison, Coverage, LandingComparison, MergeKind, Rehearsal, RehearsalCache,
-    RehearsalError, RehearsalLimits, local_heads, rehearse, resolve_commits,
+    RehearsalError, RehearsalLimits, local_heads, rehearse, resolve_commits, share_history,
 };
 
 use std::fmt;

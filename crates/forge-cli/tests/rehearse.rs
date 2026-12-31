@@ -121,6 +121,28 @@ fn rehearsal_discovers_heads_caches_pairs_and_surfaces_queue_guidance() {
 }
 
 #[test]
+fn discovery_skips_unrelated_local_branches() {
+    let repo = Repo::new();
+    repo.branch("open", "open\n");
+    repo.git(&["checkout", "--orphan", "orphan", "main"]);
+    repo.git(&["commit", "--allow-empty", "-m", "Unrelated"]);
+    let data = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
+    assert_eq!(data["coverage"]["heads_total"], 1);
+    assert_eq!(data["trunk"][0]["right"], "open");
+    let data = json(
+        &repo.run("rehearse", &["--head", "orphan", "--json"], 1),
+        "rehearse",
+        false,
+    );
+    assert!(
+        data["error"]
+            .as_str()
+            .unwrap()
+            .contains("unrelated histories")
+    );
+}
+
+#[test]
 fn rehearsal_distinguishes_clean_incomplete_and_errors() {
     let repo = Repo::new();
     let empty = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
