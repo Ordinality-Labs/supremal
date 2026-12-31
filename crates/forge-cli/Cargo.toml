@@ -4,10 +4,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+default-run = "sup"
+
+[dependencies]
+forge-server = { path = "../forge-server" }
+forge-store = { path = "../forge-store" }
+serde_json = "=1.0.158"
 
 [lints]
 workspace = true
 
 [[bin]]
-name = "ord-forge"
+name = "sup"
 path = "src/main.rs"
+
+[[bin]]
+name = "ord-forge"
+path = "src/bin/ord-forge.rs"

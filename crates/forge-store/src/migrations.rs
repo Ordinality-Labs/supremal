@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -113,6 +113,59 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
                 tx.execute_batch(&sql)?;
             }
 
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?1)",
+                [version],
+            )?;
+            tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+            tx.commit()?;
+            Ok(())
+        }
+        2 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS grants (
+                    id TEXT PRIMARY KEY,
+                    actor TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    action_class TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    revoked_at_ms INTEGER,
+                    revocation_reason TEXT,
+                    created_at_ms INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_grants_status
+                    ON grants (status);
+
+                CREATE TABLE IF NOT EXISTS claims (
+                    id TEXT PRIMARY KEY,
+                    owner TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    released_at_ms INTEGER,
+                    release_reason TEXT,
+                    created_at_ms INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_claims_status
+                    ON claims (status);
+
+                CREATE TABLE IF NOT EXISTS emergency_stops (
+                    id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    reason TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    revoked_grants INTEGER NOT NULL,
+                    released_claims INTEGER NOT NULL,
+                    halted_workers INTEGER NOT NULL,
+                    forced_kills INTEGER NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                "#,
+            )?;
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?1)",
                 [version],

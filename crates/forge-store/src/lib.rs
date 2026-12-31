@@ -15,9 +15,19 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 pub use error::StoreError;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use records::{
-    ActionRecord, DerivedRecord, NewAction, Observation, ObservationInput, RecordKind, ViewMeta,
-    sha256_hex,
+    ActionRecord, ClaimRecord, DerivedRecord, EmergencyStopOutcome, EmergencyStopRecord,
+    EmergencyStopRequest, GrantRecord, NewAction, NewClaim, NewGrant, Observation,
+    ObservationInput, RecordKind, ViewMeta, sha256_hex,
 };
+
+/// Return the sidecar single-writer lock path associated with `db_path`.
+pub fn writer_lock_path(db_path: &Path) -> PathBuf {
+    let file_name = db_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("supremal.db");
+    db_path.with_file_name(format!("{file_name}.writer.lock"))
+}
 
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
 struct WriterLock {
@@ -32,11 +42,7 @@ impl WriterLock {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let file_name = db_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("supremal.db");
-        let lock_path = db_path.with_file_name(format!("{file_name}.writer.lock"));
+        let lock_path = writer_lock_path(db_path);
         let file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -380,6 +386,283 @@ impl SqliteStore {
         Ok(result == "ok")
     }
 
+    /// Record an active authorization grant.
+    pub fn create_grant(&mut self, grant: &NewGrant) -> Result<(), StoreError> {
+        if grant.id.is_empty()
+            || grant.actor.is_empty()
+            || grant.repository.is_empty()
+            || grant.action_class.is_empty()
+        {
+            return Err(StoreError::InvalidInput(
+                "grant id, actor, repository, and action_class must not be empty".to_owned(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO grants (id, actor, repository, action_class, status, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
+            params![
+                grant.id,
+                grant.actor,
+                grant.repository,
+                grant.action_class,
+                grant.created_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List all grants (both active and revoked) ordered by creation time and ID.
+    pub fn list_grants(&self) -> Result<Vec<GrantRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, actor, repository, action_class, status,
+                    revoked_at_ms, revocation_reason, created_at_ms
+               FROM grants
+              ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(GrantRecord {
+                id: row.get(0)?,
+                actor: row.get(1)?,
+                repository: row.get(2)?,
+                action_class: row.get(3)?,
+                status: row.get(4)?,
+                revoked_at_ms: row.get(5)?,
+                revocation_reason: row.get(6)?,
+                created_at_ms: row.get(7)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// List currently active grants.
+    pub fn list_active_grants(&self) -> Result<Vec<GrantRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, actor, repository, action_class, status,
+                    revoked_at_ms, revocation_reason, created_at_ms
+               FROM grants
+              WHERE status = 'active'
+              ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(GrantRecord {
+                id: row.get(0)?,
+                actor: row.get(1)?,
+                repository: row.get(2)?,
+                action_class: row.get(3)?,
+                status: row.get(4)?,
+                revoked_at_ms: row.get(5)?,
+                revocation_reason: row.get(6)?,
+                created_at_ms: row.get(7)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Record an active local agent claim.
+    pub fn create_claim(&mut self, claim: &NewClaim) -> Result<(), StoreError> {
+        if claim.id.is_empty() || claim.owner.is_empty() || claim.scope.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "claim id, owner, and scope must not be empty".to_owned(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO claims (id, owner, scope, status, created_at_ms)
+             VALUES (?1, ?2, ?3, 'active', ?4)",
+            params![claim.id, claim.owner, claim.scope, claim.created_at_ms],
+        )?;
+        Ok(())
+    }
+
+    /// List all claims (both active and released) ordered by creation time and ID.
+    pub fn list_claims(&self) -> Result<Vec<ClaimRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, owner, scope, status, released_at_ms, release_reason, created_at_ms
+               FROM claims
+              ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ClaimRecord {
+                id: row.get(0)?,
+                owner: row.get(1)?,
+                scope: row.get(2)?,
+                status: row.get(3)?,
+                released_at_ms: row.get(4)?,
+                release_reason: row.get(5)?,
+                created_at_ms: row.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// List currently active claims.
+    pub fn list_active_claims(&self) -> Result<Vec<ClaimRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, owner, scope, status, released_at_ms, release_reason, created_at_ms
+               FROM claims
+              WHERE status = 'active'
+              ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ClaimRecord {
+                id: row.get(0)?,
+                owner: row.get(1)?,
+                scope: row.get(2)?,
+                status: row.get(3)?,
+                released_at_ms: row.get(4)?,
+                release_reason: row.get(5)?,
+                created_at_ms: row.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Look up a previously committed emergency stop by its idempotency key.
+    pub fn find_emergency_stop(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<EmergencyStopRecord>, StoreError> {
+        query_emergency_stop_by_key(&self.conn, idempotency_key)
+    }
+
+    /// Return the most recently committed emergency stop, if any.
+    pub fn latest_emergency_stop(&self) -> Result<Option<EmergencyStopRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, idempotency_key, reason, actor, mode,
+                        revoked_grants, released_claims, halted_workers, forced_kills, created_at_ms
+                   FROM emergency_stops
+                  ORDER BY created_at_ms DESC, rowid DESC
+                  LIMIT 1",
+                [],
+                row_to_emergency_stop,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Return `true` if at least one emergency stop has been committed.
+    pub fn is_emergency_stopped(&self) -> Result<bool, StoreError> {
+        let count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM emergency_stops", [], |row| row.get(0))?;
+        Ok(count > 0)
+    }
+
+    /// Atomically persist the emergency stop state, revoke every active grant,
+    /// release every active claim, and append an audit entry to `actions`.
+    ///
+    /// If `req.idempotency_key` has already been committed, returns the
+    /// existing [`EmergencyStopRecord`] with `idempotent_replay: true` without
+    /// duplicating any side effects.
+    pub fn commit_emergency_stop(
+        &mut self,
+        req: &EmergencyStopRequest,
+    ) -> Result<EmergencyStopOutcome, StoreError> {
+        if req.idempotency_key.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "emergency stop idempotency_key must not be empty".to_owned(),
+            ));
+        }
+        if req.actor.is_empty() || req.mode.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "emergency stop actor and mode must not be empty".to_owned(),
+            ));
+        }
+
+        let tx = self.conn.transaction()?;
+        if let Some(existing) = query_emergency_stop_by_key(&tx, &req.idempotency_key)? {
+            return Ok(EmergencyStopOutcome {
+                record: existing,
+                idempotent_replay: true,
+            });
+        }
+
+        let now_ms: i64 = match req.timestamp_ms {
+            Some(ts) => ts,
+            None => tx.query_row(
+                "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+                [],
+                |row| row.get(0),
+            )?,
+        };
+
+        let revoked_grants = tx.execute(
+            "UPDATE grants
+                SET status = 'revoked',
+                    revoked_at_ms = ?1,
+                    revocation_reason = ?2
+              WHERE status = 'active'",
+            params![now_ms, req.reason],
+        )?;
+
+        let released_claims = tx.execute(
+            "UPDATE claims
+                SET status = 'released',
+                    released_at_ms = ?1,
+                    release_reason = ?2
+              WHERE status = 'active'",
+            params![now_ms, req.reason],
+        )?;
+
+        let key_hash = sha256_hex(req.idempotency_key.as_bytes());
+        let stop_id = format!("stop-{}", &key_hash[..16]);
+
+        tx.execute(
+            "INSERT INTO emergency_stops
+                (id, idempotency_key, reason, actor, mode,
+                 revoked_grants, released_claims, halted_workers, forced_kills, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                stop_id,
+                req.idempotency_key,
+                req.reason,
+                req.actor,
+                req.mode,
+                revoked_grants as i64,
+                released_claims as i64,
+                req.halted_workers as i64,
+                req.forced_kills as i64,
+                now_ms,
+            ],
+        )?;
+
+        let action_id = format!("act-{stop_id}");
+        let action_idem = format!("emergency-stop:{}", req.idempotency_key);
+        let action_payload = format!(
+            r#"{{"type":"emergency_stop","mode":"{}","revoked_grants":{},"released_claims":{},"halted_workers":{},"forced_kills":{}}}"#,
+            req.mode, revoked_grants, released_claims, req.halted_workers, req.forced_kills
+        );
+        tx.execute(
+            "INSERT INTO actions
+                (id, idempotency_key, action_class, state, actor, account,
+                 grant_id, payload, outcome, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, 'A1', 'confirmed', ?3, 'local', NULL, ?4, 'stopped', ?5, ?5)",
+            params![action_id, action_idem, req.actor, action_payload, now_ms],
+        )?;
+
+        tx.commit()?;
+
+        Ok(EmergencyStopOutcome {
+            record: EmergencyStopRecord {
+                id: stop_id,
+                idempotency_key: req.idempotency_key.clone(),
+                reason: req.reason.clone(),
+                actor: req.actor.clone(),
+                mode: req.mode.clone(),
+                revoked_grants,
+                released_claims,
+                halted_workers: req.halted_workers,
+                forced_kills: req.forced_kills,
+                created_at_ms: now_ms,
+            },
+            idempotent_replay: false,
+        })
+    }
+
     /// Restrict the SQLite database file to at most `pages` pages (used to
     /// simulate full-disk conditions deterministically in tests).
     #[cfg(test)]
@@ -388,6 +671,41 @@ impl SqliteStore {
             .execute_batch(&format!("PRAGMA max_page_count = {pages};"))?;
         Ok(())
     }
+}
+
+fn query_emergency_stop_by_key(
+    conn: &Connection,
+    idempotency_key: &str,
+) -> Result<Option<EmergencyStopRecord>, StoreError> {
+    conn.query_row(
+        "SELECT id, idempotency_key, reason, actor, mode,
+                revoked_grants, released_claims, halted_workers, forced_kills, created_at_ms
+           FROM emergency_stops
+          WHERE idempotency_key = ?1",
+        params![idempotency_key],
+        row_to_emergency_stop,
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn row_to_emergency_stop(row: &rusqlite::Row<'_>) -> Result<EmergencyStopRecord, rusqlite::Error> {
+    let revoked_grants: i64 = row.get(5)?;
+    let released_claims: i64 = row.get(6)?;
+    let halted_workers: i64 = row.get(7)?;
+    let forced_kills: i64 = row.get(8)?;
+    Ok(EmergencyStopRecord {
+        id: row.get(0)?,
+        idempotency_key: row.get(1)?,
+        reason: row.get(2)?,
+        actor: row.get(3)?,
+        mode: row.get(4)?,
+        revoked_grants: usize::try_from(revoked_grants).unwrap_or(0),
+        released_claims: usize::try_from(released_claims).unwrap_or(0),
+        halted_workers: usize::try_from(halted_workers).unwrap_or(0),
+        forced_kills: usize::try_from(forced_kills).unwrap_or(0),
+        created_at_ms: row.get(9)?,
+    })
 }
 
 #[cfg(test)]
@@ -617,6 +935,83 @@ mod tests {
         assert_eq!(reopened.observation_count().unwrap(), 1_000);
         assert!(reopened.integrity_check().unwrap());
         drop(reopened);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn emergency_stop_atomically_revokes_grants_releases_claims_and_is_idempotent() {
+        let db = temp_db("emergency-stop");
+        let mut store = SqliteStore::open(&db).unwrap();
+        assert!(!store.is_emergency_stopped().unwrap());
+
+        store
+            .create_grant(&NewGrant {
+                id: "grant-1".to_owned(),
+                actor: "agent-a".to_owned(),
+                repository: "Ordinality-Labs/ordinality".to_owned(),
+                action_class: "A1".to_owned(),
+                created_at_ms: 100,
+            })
+            .unwrap();
+        store
+            .create_grant(&NewGrant {
+                id: "grant-2".to_owned(),
+                actor: "agent-b".to_owned(),
+                repository: "Ordinality-Labs/supremal".to_owned(),
+                action_class: "A2".to_owned(),
+                created_at_ms: 101,
+            })
+            .unwrap();
+        store
+            .create_claim(&NewClaim {
+                id: "claim-1".to_owned(),
+                owner: "agent-a".to_owned(),
+                scope: "incident-42".to_owned(),
+                created_at_ms: 102,
+            })
+            .unwrap();
+
+        assert_eq!(store.list_active_grants().unwrap().len(), 2);
+        assert_eq!(store.list_active_claims().unwrap().len(), 1);
+
+        let req = EmergencyStopRequest {
+            idempotency_key: "stop-key-1".to_owned(),
+            reason: "incident".to_owned(),
+            actor: "operator".to_owned(),
+            mode: "server".to_owned(),
+            halted_workers: 3,
+            forced_kills: 1,
+            timestamp_ms: Some(500),
+        };
+        let first = store.commit_emergency_stop(&req).unwrap();
+        assert!(!first.idempotent_replay);
+        assert_eq!(first.record.revoked_grants, 2);
+        assert_eq!(first.record.released_claims, 1);
+        assert_eq!(first.record.halted_workers, 3);
+        assert_eq!(first.record.forced_kills, 1);
+        assert_eq!(first.record.created_at_ms, 500);
+        assert!(store.is_emergency_stopped().unwrap());
+        assert!(store.list_active_grants().unwrap().is_empty());
+        assert!(store.list_active_claims().unwrap().is_empty());
+
+        // Add another grant after stop to prove idempotent replay does not mutate state.
+        store
+            .create_grant(&NewGrant {
+                id: "grant-3".to_owned(),
+                actor: "agent-c".to_owned(),
+                repository: "Ordinality-Labs/supremal".to_owned(),
+                action_class: "A1".to_owned(),
+                created_at_ms: 600,
+            })
+            .unwrap();
+
+        let replay = store.commit_emergency_stop(&req).unwrap();
+        assert!(replay.idempotent_replay);
+        assert_eq!(replay.record, first.record);
+        assert_eq!(store.list_active_grants().unwrap().len(), 1);
+        assert_eq!(store.list_actions().unwrap().len(), 1);
+
+        drop(store);
         cleanup(&db);
     }
 }

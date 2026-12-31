@@ -163,6 +163,85 @@ pub struct ActionRecord {
     pub updated_at_ms: i64,
 }
 
+/// Input for creating an active authorization grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewGrant {
+    pub id: String,
+    pub actor: String,
+    pub repository: String,
+    pub action_class: String,
+    pub created_at_ms: i64,
+}
+
+/// A persisted authorization grant record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantRecord {
+    pub id: String,
+    pub actor: String,
+    pub repository: String,
+    pub action_class: String,
+    pub status: String,
+    pub revoked_at_ms: Option<i64>,
+    pub revocation_reason: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// Input for creating an active local agent claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewClaim {
+    pub id: String,
+    pub owner: String,
+    pub scope: String,
+    pub created_at_ms: i64,
+}
+
+/// A persisted agent claim record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimRecord {
+    pub id: String,
+    pub owner: String,
+    pub scope: String,
+    pub status: String,
+    pub released_at_ms: Option<i64>,
+    pub release_reason: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// Request to atomically persist an emergency stop, revoke all active grants,
+/// and release all active claims.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmergencyStopRequest {
+    pub idempotency_key: String,
+    pub reason: String,
+    pub actor: String,
+    pub mode: String,
+    pub halted_workers: usize,
+    pub forced_kills: usize,
+    pub timestamp_ms: Option<i64>,
+}
+
+/// A persisted emergency stop record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmergencyStopRecord {
+    pub id: String,
+    pub idempotency_key: String,
+    pub reason: String,
+    pub actor: String,
+    pub mode: String,
+    pub revoked_grants: usize,
+    pub released_claims: usize,
+    pub halted_workers: usize,
+    pub forced_kills: usize,
+    pub created_at_ms: i64,
+}
+
+/// Result of committing an emergency stop in the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmergencyStopOutcome {
+    pub record: EmergencyStopRecord,
+    pub idempotent_replay: bool,
+}
+
 /// Compute a lowercase hex SHA-256 digest of `bytes` without external crates.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     const K: [u32; 64] = [
