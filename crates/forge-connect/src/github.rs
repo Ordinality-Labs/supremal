@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 
 use crate::account::{AccountIdentity, ForgeProvider};
+use crate::action::Dispatch;
 use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
     RevisionRecord, TransportError, TrunkTip,
@@ -93,28 +94,7 @@ impl GhCliTransport {
         &self.config
     }
 
-    /// Build the isolated `gh api graphql` command with `--hostname`,
-    /// `GH_CONFIG_DIR`, and scrubbed ambient token variables.
-    pub fn build_command(&self) -> Command {
-        let mut cmd = Command::new(&self.gh_bin);
-        cmd.args([
-            "api",
-            "graphql",
-            "--hostname",
-            &self.config.hostname,
-            "--input",
-            "-",
-        ]);
-        for var in SCRUBBED_GH_ENV_VARS {
-            cmd.env_remove(var);
-        }
-        cmd.env("GH_CONFIG_DIR", &self.config.config_dir);
-        cmd
-    }
-}
-
-impl GraphQlTransport for GhCliTransport {
-    fn execute(&mut self, query: &str) -> Result<String, TransportError> {
+    fn validate_config(&self) -> Result<(), TransportError> {
         if self.config.hostname.is_empty() {
             return Err(TransportError::Failed(
                 "gh transport hostname must be non-empty".to_owned(),
@@ -125,6 +105,88 @@ impl GraphQlTransport for GhCliTransport {
                 "gh transport GH_CONFIG_DIR must be non-empty".to_owned(),
             ));
         }
+        Ok(())
+    }
+
+    fn base_command(&self) -> Command {
+        let mut cmd = Command::new(&self.gh_bin);
+        for var in SCRUBBED_GH_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        cmd.env("GH_CONFIG_DIR", &self.config.config_dir);
+        cmd
+    }
+
+    /// Build the isolated `gh api graphql` command with `--hostname`,
+    /// `GH_CONFIG_DIR`, and scrubbed ambient token variables.
+    pub fn build_command(&self) -> Command {
+        let mut cmd = self.base_command();
+        cmd.args([
+            "api",
+            "graphql",
+            "--hostname",
+            &self.config.hostname,
+            "--input",
+            "-",
+        ]);
+        cmd
+    }
+}
+
+/// Write access for the repair label is separate from the read connector.
+pub trait GitHubPrLabelTransport {
+    fn add_label(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        label: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError>;
+}
+
+impl GitHubPrLabelTransport for GhCliTransport {
+    fn add_label(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        label: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError> {
+        self.validate_config()?;
+
+        let mut command = self.base_command();
+        command
+            .args([
+                "api",
+                "--hostname",
+                &self.config.hostname,
+                "--method",
+                "POST",
+                &format!("repos/{repository}/issues/{pull_request}/labels"),
+                "--raw-field",
+                &format!("labels[]={label}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = dispatch.start(|| {
+            command.spawn().map_err(|_| {
+                TransportError::Offline("could not invoke gh for the repair label".to_owned())
+            })
+        })?;
+        let (status, _) = dispatch.wait_for_child(child)?;
+        if !status.success() {
+            return Err(TransportError::Failed(
+                "GitHub did not confirm the repair label".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl GraphQlTransport for GhCliTransport {
+    fn execute(&mut self, query: &str) -> Result<String, TransportError> {
+        self.validate_config()?;
 
         let body = serde_json::json!({ "query": query }).to_string();
         let mut child = self
