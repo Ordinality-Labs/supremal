@@ -1,0 +1,54 @@
+{
+  "data": {
+    "rateLimit": {
+      "cost": 1,
+      "remaining": 4990,
+      "limit": 5000,
+      "resetAt": "2026-12-31T04:00:00Z"
+    },
+    "repository": {
+      "pullRequests": {
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": null
+        },
+        "nodes": [
+          {
+            "id": "PR_kwDO1",
+            "number": 101,
+            "title": "Partial read sample",
+            "state": "OPEN",
+            "url": "https://github.com/Ordinality-Labs/ordinality/pull/101",
+            "baseRefName": "main",
+            "updatedAt": "2026-12-30T22:00:00Z",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "oid": "abc123",
+                    "committedDate": "2026-12-30T21:59:00Z",
+                    "statusCheckRollup": {
+                      "contexts": {
+                        "pageInfo": {
+                          "hasNextPage": false,
+                          "endCursor": null
+                        },
+                        "nodes": []
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "errors": [
+    {
+      "type": "INTERNAL",
+      "message": "Something went wrong while executing your query."
+    }
+  ]
+}
