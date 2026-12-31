@@ -17,7 +17,7 @@ Add the following stdio server entry to your agent's MCP config (e.g., Claude Co
 {
   "mcpServers": {
     "supremal": {
-      "command": "ord-forge",
+      "command": "sup",
       "args": ["mcp"]
     }
   }

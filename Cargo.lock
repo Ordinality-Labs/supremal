@@ -41,6 +41,7 @@ name = "forge-cli"
 version = "0.1.0"
 dependencies = [
  "forge-core",
+ "forge-git",
  "forge-server",
  "forge-store",
  "serde_json",
@@ -60,6 +61,11 @@ version = "0.1.0"
 [[package]]
 name = "forge-git"
 version = "0.1.0"
+dependencies = [
+ "forge-core",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "forge-server"
@@ -75,6 +81,7 @@ name = "forge-store"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "serde_json",
 ]
 
 [[package]]

@@ -74,7 +74,7 @@ pub fn handle_jsonrpc_line_with_store(line: &str, store_path: Option<&Path>) -> 
 
     let response = match method.as_str() {
         "initialize" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"{MCP_PROTOCOL_VERSION}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"supremal","version":"{}"}}}}}}"#,
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"{MCP_PROTOCOL_VERSION}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"sup","version":"{}"}}}}}}"#,
             env!("CARGO_PKG_VERSION"),
         ),
         "notifications/initialized" => return None,

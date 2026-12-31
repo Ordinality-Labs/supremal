@@ -40,20 +40,20 @@ fn obs(native_id: &str, payload: &str, at_ms: i64) -> ObservationInput {
 }
 
 fn run_cli(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ord-forge"))
+    Command::new(env!("CARGO_BIN_EXE_sup"))
         .args(args)
         .output()
-        .expect("run ord-forge")
+        .expect("run sup")
 }
 
 fn run_mcp_stdio(store: &Path, lines: &[&str]) -> Vec<Value> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ord-forge"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sup"))
         .args(["mcp", "--store", store.to_str().unwrap()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn ord-forge mcp");
+        .expect("spawn sup mcp");
 
     {
         let stdin = child.stdin.as_mut().expect("stdin");
@@ -62,7 +62,7 @@ fn run_mcp_stdio(store: &Path, lines: &[&str]) -> Vec<Value> {
         }
     }
 
-    let output = child.wait_with_output().expect("wait ord-forge mcp");
+    let output = child.wait_with_output().expect("wait sup mcp");
     assert_eq!(
         output.status.code(),
         Some(0),
