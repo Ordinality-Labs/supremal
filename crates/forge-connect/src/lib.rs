@@ -1,8 +1,10 @@
 //! External forge and service integrations.
 
+pub mod action;
 pub mod github;
 pub mod mergify;
 pub mod model;
+pub mod queue_control;
 
 pub use github::{
     DEFAULT_CHECK_CACHE_CAPACITY, DEFAULT_CHECK_CACHE_TTL_MS, GhCliTransport, GitHubConnector,
