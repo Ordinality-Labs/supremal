@@ -70,14 +70,24 @@ fn unknown() -> TransportError {
     TransportError::Failed("provider outcome unconfirmed".to_owned())
 }
 
+fn observed_effect(applied: bool) -> Result<ReadBack, TransportError> {
+    // A snapshot without the effect cannot rule out a write still being
+    // processed by the provider, even after the sending process exits.
+    if applied {
+        Ok(ReadBack::from(true))
+    } else {
+        Err(unknown())
+    }
+}
+
 fn read_configured_effect(preview: &ActionPreview) -> Result<ReadBack, TransportError> {
     match preview.action_kind {
         ActionKind::AddLabel if preview.account == ACTIVE_GH_ACCOUNT => {
-            GhCliActionTransport::read_effect_with_active_login(preview).map(ReadBack::from)
+            GhCliActionTransport::read_effect_with_active_login(preview).and_then(observed_effect)
         }
         ActionKind::AddLabel => GhCliActionTransport::new(&preview.account)
             .read_effect_applied(preview)
-            .map(ReadBack::from),
+            .and_then(observed_effect),
         ActionKind::PauseQueue | ActionKind::ResumeQueue
             if valid_repository(&preview.target.repository) =>
         {
@@ -94,18 +104,20 @@ fn read_queue_effect(
     pause: HostPause,
 ) -> Result<ReadBack, TransportError> {
     match pause {
-        HostPause::Open => Ok(ReadBack::from(kind == ActionKind::ResumeQueue)),
+        HostPause::Open => observed_effect(kind == ActionKind::ResumeQueue),
         HostPause::Paused {
             reason: Some(reason),
             paused_at: Some(at),
-        } if reason == owned_reason => Ok(ReadBack {
-            applied: kind == ActionKind::PauseQueue,
+        } if reason == owned_reason && kind == ActionKind::PauseQueue => Ok(ReadBack {
+            applied: true,
             owned_pause_at: Some(at),
         }),
         _ => Err(unknown()),
     }
 }
 
+/// The supplied reader must return `Ok(false)` only for definitive absence,
+/// not merely because an eventual-consistency read does not yet show the effect.
 pub fn stop_with_read_back(
     path: &Path,
     now_ms: i64,
@@ -294,6 +306,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_snapshot_without_a_label_does_not_settle_an_in_flight_write() {
+        assert!(observed_effect(false).is_err());
+        assert!(observed_effect(true).unwrap().applied);
+    }
+
+    #[test]
     fn queue_read_back_only_attributes_the_same_pause() {
         let owned = || HostPause::Paused {
             reason: Some("ours".to_owned()),
@@ -302,21 +320,13 @@ mod tests {
         let paused = read_queue_effect(ActionKind::PauseQueue, "ours", owned()).unwrap();
         assert!(paused.applied);
         assert_eq!(paused.owned_pause_at.as_deref(), Some("now"));
-        assert!(
-            !read_queue_effect(ActionKind::ResumeQueue, "ours", owned())
-                .unwrap()
-                .applied
-        );
+        assert!(read_queue_effect(ActionKind::ResumeQueue, "ours", owned()).is_err());
         assert!(
             read_queue_effect(ActionKind::ResumeQueue, "ours", HostPause::Open)
                 .unwrap()
                 .applied
         );
-        assert!(
-            !read_queue_effect(ActionKind::PauseQueue, "ours", HostPause::Open)
-                .unwrap()
-                .applied
-        );
+        assert!(read_queue_effect(ActionKind::PauseQueue, "ours", HostPause::Open).is_err());
         assert!(read_queue_effect(ActionKind::PauseQueue, "someone else's", owned()).is_err());
     }
 }
