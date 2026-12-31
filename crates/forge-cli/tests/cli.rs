@@ -118,6 +118,39 @@ fn non_unicode_argument_exits_with_usage_error() {
 }
 
 #[test]
+fn why_rejects_extra_change_identifiers() {
+    let out = run(&["why", "pr-42", "pr-43", "--json"]);
+    assert_eq!(out.status.code(), Some(64));
+    let body = String::from_utf8(out.stdout).unwrap();
+    assert!(body.contains(r#""ok":false"#));
+    assert!(body.contains("expected exactly one change identifier"));
+}
+
+#[test]
+fn flags_are_only_accepted_by_their_commands() {
+    for (args, message) in [
+        (
+            ["trunk", "--limit", "1"],
+            "--limit is only supported by next",
+        ),
+        (
+            ["next", "--fail-on", "broken"],
+            "--fail-on is only supported by trunk",
+        ),
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(64));
+        assert!(out.stdout.is_empty());
+        assert_eq!(String::from_utf8(out.stderr).unwrap().trim(), message);
+    }
+    assert_eq!(run(&["next", "--limit", "1"]).status.code(), Some(0));
+    assert_eq!(
+        run(&["trunk", "--fail-on", "broken"]).status.code(),
+        Some(0)
+    );
+}
+
+#[test]
 fn next_json_completes_under_200ms() {
     let start = Instant::now();
     let out = run(&["next", "--json"]);

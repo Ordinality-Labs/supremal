@@ -67,6 +67,10 @@ fn main() -> ExitCode {
         match rest[i].as_str() {
             "--json" => json = true,
             "--fail-on" => {
+                if command != "trunk" {
+                    eprintln!("--fail-on is only supported by trunk");
+                    return ExitCode::from(EXIT_USAGE);
+                }
                 let Some(val) = rest.get(i + 1) else {
                     eprintln!("Missing value for --fail-on");
                     return ExitCode::from(EXIT_USAGE);
@@ -80,6 +84,10 @@ fn main() -> ExitCode {
                 i += 1;
             }
             "--limit" => {
+                if command != "next" {
+                    eprintln!("--limit is only supported by next");
+                    return ExitCode::from(EXIT_USAGE);
+                }
                 let Some(val) = rest.get(i + 1) else {
                     eprintln!("Missing value for --limit");
                     return ExitCode::from(EXIT_USAGE);
@@ -106,7 +114,7 @@ fn main() -> ExitCode {
         "init" => cmd_init(json),
         "trunk" => cmd_trunk(json, fail_on_broken),
         "next" => cmd_next(json, limit),
-        "why" => cmd_why(json, positional.first().copied()),
+        "why" => cmd_why(json, &positional),
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
         _ => {
@@ -181,10 +189,15 @@ fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
     ExitCode::from(exit)
 }
 
-fn cmd_why(json: bool, change: Option<&str>) -> ExitCode {
-    let Some(raw_change) = change else {
+fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
+    let [raw_change] = changes else {
         if json {
-            emit_json("why", false, r#"{"error":"missing change identifier"}"#);
+            let data = if changes.is_empty() {
+                r#"{"error":"missing change identifier"}"#
+            } else {
+                r#"{"error":"expected exactly one change identifier"}"#
+            };
+            emit_json("why", false, data);
         } else {
             eprintln!("Usage: ord-forge why <change> [--json]");
         }
