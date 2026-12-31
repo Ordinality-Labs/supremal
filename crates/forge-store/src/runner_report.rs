@@ -108,9 +108,10 @@ mod tests {
         let old = SqliteStore::open(&db).unwrap();
         old.conn
             .execute_batch(
-                "DROP TABLE mirror_remote_refs;
-              DROP TABLE mirror_retained_commits;
-              DROP TABLE repository_mirrors;
+                "DROP TABLE IF EXISTS mirror_remote_refs;
+              DROP TABLE IF EXISTS mirror_retained_commits;
+              DROP TABLE IF EXISTS repository_mirrors;
+              DROP TABLE IF EXISTS rate_budgets;
               DROP TABLE runner_report_deliveries;
               DELETE FROM schema_migrations WHERE version > 18;
               PRAGMA user_version = 18;

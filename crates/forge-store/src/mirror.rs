@@ -254,7 +254,8 @@ mod tests {
             .conn
             .execute_batch(
                 "DROP TABLE mirror_remote_refs; DROP TABLE mirror_retained_commits;
-             DROP TABLE repository_mirrors; DELETE FROM schema_migrations WHERE version = 20;
+             DROP TABLE repository_mirrors; DROP TABLE IF EXISTS rate_budgets;
+             DELETE FROM schema_migrations WHERE version >= 20;
              PRAGMA user_version = 19;
              INSERT INTO runner_report_deliveries (stream_id, attempt, payload_id, tries)
              VALUES ('preserved', 1, 'payload', 1);",
