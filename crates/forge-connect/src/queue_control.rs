@@ -5,7 +5,9 @@ use forge_core::queue_control::{
     OperatorAttention, PauseOwner, QueueAction, QueueActionGrant, QueueDecision, QueueInput,
     QueuePolicy, RecognizedRepair, TRUNK_FIX_LABEL, TrunkIncident,
 };
-use forge_store::{NewAction, NewActionLogEntry, PersistedQueuePause, SqliteStore, StoreError};
+use forge_store::{
+    NewAction, NewActionLogEntry, PersistedQueuePause, QueuePauseUpdate, SqliteStore, StoreError,
+};
 
 use crate::action::Dispatch;
 use crate::github::GitHubPrLabelTransport;
@@ -156,14 +158,22 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                                 Ok(_) => Ok(None),
                                 Err(error) => Err(error),
                             };
-                            attempt.finish(store, matches!(pause, Ok(Some(_))))?;
-                            let Some(at) = pause? else {
+                            let confirmed = pause.as_ref().ok().and_then(|at| at.as_deref());
+                            attempt.finish(
+                                store,
+                                confirmed.is_some(),
+                                confirmed.map(|at| QueuePauseUpdate::Confirm {
+                                    repository,
+                                    reason: &reason,
+                                    at,
+                                }),
+                            )?;
+                            if pause?.is_none() {
                                 outcomes.push(QueueOutcome::AskOperator(
                                     OperatorAttention::PauseStateUnconfirmed,
                                 ));
                                 break;
-                            };
-                            store.confirm_queue_pause(repository, &at)?;
+                            }
                         }
                         QueueAction::Resume => {
                             // Recheck after the label write: the operator may have
@@ -175,12 +185,14 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                                 ));
                                 break;
                             }
+                            let reason =
+                                &local.expect("a Supremal pause has local ownership").reason;
                             let attempt = QueueAttempt::begin(
                                 store,
                                 observation,
                                 ActionKind::ResumeQueue,
                                 "queue",
-                                &local.expect("a Supremal pause has local ownership").reason,
+                                reason,
                                 generation,
                             )?;
                             let result = self
@@ -191,14 +203,18 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                                     Dispatch::new(store, generation),
                                 )
                                 .and_then(|()| self.read_pause(&url));
-                            attempt.finish(store, matches!(result, Ok(HostPause::Open)))?;
+                            let confirmed = matches!(result, Ok(HostPause::Open));
+                            attempt.finish(
+                                store,
+                                confirmed,
+                                confirmed.then_some(QueuePauseUpdate::Clear { repository, reason }),
+                            )?;
                             if result? != HostPause::Open {
                                 outcomes.push(QueueOutcome::AskOperator(
                                     OperatorAttention::PauseStateUnconfirmed,
                                 ));
                                 break;
                             }
-                            store.clear_queue_pause(repository)?;
                         }
                         QueueAction::LabelTrunkFix { pull_request } => {
                             let attempt = QueueAttempt::begin(
@@ -215,7 +231,7 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                                 TRUNK_FIX_LABEL,
                                 Dispatch::new(store, generation),
                             );
-                            attempt.finish(store, result.is_ok())?;
+                            attempt.finish(store, result.is_ok(), None)?;
                             result?;
                         }
                     }
@@ -289,7 +305,12 @@ impl QueueAttempt {
         Ok(Self(log))
     }
 
-    fn finish(mut self, store: &mut SqliteStore, confirmed: bool) -> Result<(), StoreError> {
+    fn finish(
+        mut self,
+        store: &mut SqliteStore,
+        confirmed: bool,
+        queue: Option<QueuePauseUpdate<'_>>,
+    ) -> Result<(), StoreError> {
         let (state, detail) = if confirmed {
             (ActionState::Confirmed, "queue effect confirmed")
         } else {
@@ -298,7 +319,15 @@ impl QueueAttempt {
         self.0.state = state.as_str().to_owned();
         self.0.event_kind = self.0.state.clone();
         self.0.detail = detail.to_owned();
-        store.update_action_state(ActionState::Sending.as_str(), Some(detail), &self.0)
+        match queue {
+            Some(queue) => store.update_action_state_and_queue_pause(
+                ActionState::Sending.as_str(),
+                Some(detail),
+                &self.0,
+                queue,
+            ),
+            None => store.update_action_state(ActionState::Sending.as_str(), Some(detail), &self.0),
+        }
     }
 }
 

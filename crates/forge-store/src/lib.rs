@@ -18,7 +18,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 pub use automation::{AutomationFence, StopStoreSummary};
 pub use error::StoreError;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
-pub use queue_pauses::{PersistedQueuePause, queue_pause_warnings};
+pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
 pub use records::{
     ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
     Observation, ObservationInput, RecordKind, ViewMeta, sha256_hex,
@@ -379,24 +379,7 @@ impl SqliteStore {
         entry: &NewActionLogEntry,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
-        let changed = tx.execute(
-            "UPDATE actions SET state = ?1, outcome = ?2, updated_at_ms = ?3
-              WHERE id = ?4 AND idempotency_key = ?5 AND state = ?6",
-            params![
-                entry.state,
-                outcome,
-                entry.created_at_ms,
-                entry.action_id,
-                entry.idempotency_key,
-                previous_state
-            ],
-        )?;
-        if changed != 1 {
-            return Err(StoreError::InvalidInput(
-                "action state or identity does not match".to_owned(),
-            ));
-        }
-        insert_action_log(&tx, entry)?;
+        update_action_with_log(&tx, previous_state, outcome, entry)?;
         tx.commit()?;
         Ok(())
     }
@@ -587,6 +570,32 @@ fn insert_action(conn: &Connection, action: &NewAction) -> Result<(), StoreError
         ],
     )?;
     Ok(())
+}
+
+fn update_action_with_log(
+    conn: &Connection,
+    previous_state: &str,
+    outcome: Option<&str>,
+    entry: &NewActionLogEntry,
+) -> Result<(), StoreError> {
+    let changed = conn.execute(
+        "UPDATE actions SET state = ?1, outcome = ?2, updated_at_ms = ?3
+          WHERE id = ?4 AND idempotency_key = ?5 AND state = ?6",
+        params![
+            entry.state,
+            outcome,
+            entry.created_at_ms,
+            entry.action_id,
+            entry.idempotency_key,
+            previous_state
+        ],
+    )?;
+    if changed != 1 {
+        return Err(StoreError::InvalidInput(
+            "action state or identity does not match".to_owned(),
+        ));
+    }
+    insert_action_log(conn, entry)
 }
 
 fn insert_action_log(conn: &Connection, entry: &NewActionLogEntry) -> Result<(), StoreError> {
