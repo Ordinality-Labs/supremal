@@ -16,6 +16,7 @@ mod git_data;
 pub mod migrations;
 pub mod profile;
 pub mod projector;
+pub mod push;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;
