@@ -372,9 +372,17 @@ pub fn sign_in(
         Flow::LoopbackPkce => loopback::flow(cfg, http, clock, prompt)?,
     };
     let account = verify_account_on_host(cfg, http, &tokens)?.ok_or(AuthError::Denied)?;
+    let mut db = open_database()?;
+    let previous = db.credential_ref_for_account(cfg.provider, &cfg.instance, &account.id)?;
+    if previous
+        .as_ref()
+        .is_some_and(|row| row.store_backend != secrets.backend())
+    {
+        return Err(AuthError::StoreUnavailable);
+    }
     let now = clock.now_ms();
-    let mut row = CredentialRef {
-        id,
+    let row = CredentialRef {
+        id: previous.as_ref().map_or(id, |row| row.id.clone()),
         provider: cfg.provider,
         instance: cfg.instance.clone(),
         provider_user_id: account.id,
@@ -383,26 +391,15 @@ pub fn sign_in(
         store_backend: secrets.backend().to_owned(),
         status: CredentialStatus::Active,
         expires_at_ms: tokens.expires_at_ms,
-        created_at_ms: now,
+        created_at_ms: previous.as_ref().map_or(now, |row| row.created_at_ms),
         updated_at_ms: now,
     };
     secrets.put(&row.id, &tokens.encode(cfg))?;
-    let saved = open_database().and_then(|mut db| db.save_credential_ref(&row));
-    match saved {
-        Ok(Some(previous)) => {
-            row.created_at_ms = previous.created_at_ms;
-            if previous.store_backend == secrets.backend() {
-                match secrets.delete(&previous.id) {
-                    Ok(()) | Err(AuthError::SecretMissing) => {}
-                    Err(err) => return Err(err),
-                }
-            }
-        }
-        Ok(None) => {}
-        Err(err) => {
+    if let Err(err) = db.save_credential_ref(&row) {
+        if previous.is_none() {
             secrets.delete(&row.id)?;
-            return Err(err.into());
         }
+        return Err(err.into());
     }
     Ok(row)
 }

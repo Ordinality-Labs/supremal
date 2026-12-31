@@ -48,26 +48,30 @@ impl SqliteStore {
             .optional()?)
     }
 
-    pub fn save_credential_ref(
-        &mut self,
-        row: &CredentialRef,
+    pub fn credential_ref_for_account(
+        &self,
+        provider: Provider,
+        instance: &str,
+        provider_user_id: &str,
     ) -> Result<Option<CredentialRef>, StoreError> {
-        let tx = self.conn.transaction()?;
-        let previous = tx.query_row(
+        Ok(self.conn.query_row(
             &format!("SELECT {COLUMNS} FROM credential_refs WHERE provider = ?1 AND instance = ?2 AND provider_user_id = ?3"),
-            params![row.provider.as_str(), row.instance, row.provider_user_id],
+            params![provider.as_str(), instance, provider_user_id],
             read,
-        ).optional()?;
-        tx.execute(
+        ).optional()?)
+    }
+
+    pub fn save_credential_ref(&mut self, row: &CredentialRef) -> Result<(), StoreError> {
+        let changed = self.conn.execute(
             "INSERT INTO credential_refs (
                 id, provider, instance, provider_user_id, login, scopes, store_backend,
                 status, status_message, expires_at_ms, created_at_ms, updated_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT (provider, instance, provider_user_id) DO UPDATE SET
-                id = excluded.id, login = excluded.login, scopes = excluded.scopes,
-                store_backend = excluded.store_backend, status = excluded.status,
+                login = excluded.login, scopes = excluded.scopes, status = excluded.status,
                 status_message = excluded.status_message, expires_at_ms = excluded.expires_at_ms,
-                updated_at_ms = excluded.updated_at_ms",
+                updated_at_ms = excluded.updated_at_ms
+             WHERE credential_refs.id = excluded.id AND credential_refs.store_backend = excluded.store_backend",
             params![
                 row.id,
                 row.provider.as_str(),
@@ -83,8 +87,12 @@ impl SqliteStore {
                 row.updated_at_ms
             ],
         )?;
-        tx.commit()?;
-        Ok(previous)
+        if changed != 1 {
+            return Err(StoreError::InvalidInput(
+                "account already has a different credential reference".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn update_credential_status(&mut self, row: &CredentialRef) -> Result<(), StoreError> {

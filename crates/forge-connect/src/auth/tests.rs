@@ -30,7 +30,7 @@ impl OAuthClock for Clock {
 }
 
 #[derive(Default)]
-struct InMemoryCredentialStore(HashMap<String, SecretString>);
+struct InMemoryCredentialStore(HashMap<String, SecretString>, Option<String>);
 
 impl CredentialStore for InMemoryCredentialStore {
     fn backend(&self) -> &'static str {
@@ -44,6 +44,9 @@ impl CredentialStore for InMemoryCredentialStore {
         self.0.get(id).cloned().ok_or(AuthError::SecretMissing)
     }
     fn delete(&mut self, id: &str) -> Result<(), AuthError> {
+        if self.1.as_deref() == Some(id) {
+            return Err(AuthError::StoreFailure);
+        }
         self.0
             .remove(id)
             .map(|_| ())
@@ -446,6 +449,44 @@ fn unexpected_write_scope_and_secret_in_account_metadata_are_refused() {
     .unwrap_err();
     assert_clean(&format!("{error} {error:?}"));
     assert!(secrets.0.is_empty());
+}
+
+#[test]
+fn signing_in_again_reuses_the_reference_even_when_deleting_it_would_fail() {
+    let root =
+        std::env::temp_dir().join(format!("sup-auth-again-{}", loopback::random_id().unwrap()));
+    let path = root.join("forge.db");
+    let cfg = config(Provider::GitLab);
+    let mut secrets = InMemoryCredentialStore::default();
+    let clock = Clock::default();
+    let login = |access, secrets: &mut InMemoryCredentialStore| {
+        let mut http = Script::default();
+        start(&mut http, &cfg);
+        http.reply(200, token(access, Some(REFRESH)));
+        http.reply(200, json!({"id":42, "username":"test-user"}));
+        sign_in(
+            &cfg,
+            &mut http,
+            secrets,
+            &clock,
+            || SqliteStore::open(&path),
+            |_| {},
+        )
+        .unwrap()
+    };
+    let first = login(ACCESS, &mut secrets);
+    secrets.1 = Some(first.id.clone());
+    let second = login(ROTATED, &mut secrets);
+    assert_eq!(first.id, second.id);
+    assert_eq!(first.created_at_ms, second.created_at_ms);
+    assert!(second.updated_at_ms > first.updated_at_ms);
+    assert_eq!(secrets.0.len(), 1);
+    let (_, tokens) = Tokens::decode(secrets.get(&first.id).unwrap()).unwrap();
+    assert!(tokens.access.expose_secret() == ROTATED);
+    let db = SqliteStore::open(&path).unwrap();
+    assert_eq!(db.credential_refs().unwrap(), vec![second]);
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(windows)]
