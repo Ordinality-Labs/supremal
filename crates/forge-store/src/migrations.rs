@@ -335,6 +335,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pre_review_schema_reads_as_an_empty_inbox_without_migrating() {
+        let db = crate::tests::temp_db("readonly-before-reviews");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=8 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        drop(conn);
+
+        let store = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert!(store.list_review_items().unwrap().is_empty());
+        assert!(store.list_review_drafts().unwrap().is_empty());
+        assert!(store.get_review_draft("missing").unwrap().is_none());
+        assert_eq!(store.schema_version().unwrap(), 8);
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
     fn migration_seven_preserves_v6_queue_metadata_and_starts_enabled() {
         let db = crate::tests::temp_db("migration-seven");
         let mut connection = Connection::open(&db).unwrap();

@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 
 use crate::{SqliteStore, StoreError};
 
+const REVIEW_SCHEMA_VERSION: u32 = 9;
+
 fn invalid() -> StoreError {
     StoreError::InvalidInput("invalid review record".to_owned())
 }
@@ -51,6 +53,9 @@ impl SqliteStore {
     }
 
     pub fn list_review_items(&self) -> Result<Vec<ReviewInboxItem>, StoreError> {
+        if self.schema_version()? < REVIEW_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
         let mut query = self.conn.prepare("SELECT payload FROM review_items")?;
         let items = query
             .query_map([], |row| row.get::<_, String>(0))?
@@ -72,6 +77,9 @@ impl SqliteStore {
     }
 
     pub fn get_review_draft(&self, id: &str) -> Result<Option<ReviewDraft>, StoreError> {
+        if self.schema_version()? < REVIEW_SCHEMA_VERSION {
+            return Ok(None);
+        }
         self.conn
             .query_row(
                 "SELECT payload FROM review_drafts WHERE id = ?1",
@@ -84,6 +92,9 @@ impl SqliteStore {
     }
 
     pub fn list_review_drafts(&self) -> Result<Vec<ReviewDraft>, StoreError> {
+        if self.schema_version()? < REVIEW_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
         let mut query = self
             .conn
             .prepare("SELECT payload FROM review_drafts ORDER BY id")?;
