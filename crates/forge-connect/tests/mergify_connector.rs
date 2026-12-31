@@ -1,0 +1,153 @@
+use std::path::PathBuf;
+
+use forge_connect::{
+    BatchOutcome, CheckEntry, DEFAULT_MERGIFY_API_VERSION, FetchOutcome, MERGIFY_CHECK_NAME,
+    MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, TransportError,
+    classify_batch_jobs, parse_attempt_from_check, parse_batch_members_and_stack,
+    summarize_dequeue_reasons,
+};
+use serde_json::Value;
+
+struct MockMergify {
+    expected_url: String,
+    response: String,
+    seen_version: Option<String>,
+}
+
+impl MergifyHttpTransport for MockMergify {
+    fn get(&mut self, url: &str, mergify_version: &str) -> Result<String, TransportError> {
+        assert_eq!(url, self.expected_url);
+        self.seen_version = Some(mergify_version.to_owned());
+        Ok(self.response.clone())
+    }
+}
+
+struct NoTransport;
+impl MergifyHttpTransport for NoTransport {
+    fn get(&mut self, _url: &str, _mergify_version: &str) -> Result<String, TransportError> {
+        unreachable!("history-only mode must never call HTTP")
+    }
+}
+
+fn fixture(dir: &str, name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures")
+        .join(dir)
+        .join(name);
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn live_status_sends_pinned_version_and_preserves_unknown_batch_status() {
+    let mut connector = MergifyConnector::with_transport(MockMergify {
+        expected_url:
+            "https://api.mergify.com/v1/repos/Ordinality-Labs/ordinality/merge-queue/status"
+                .to_owned(),
+        response: fixture("mergify", "live_status.json"),
+        seen_version: None,
+    });
+    assert_eq!(connector.api_version(), DEFAULT_MERGIFY_API_VERSION);
+
+    let FetchOutcome::Complete { value, .. } =
+        connector.fetch_live_status("Ordinality-Labs", "ordinality", 1_000)
+    else {
+        panic!("expected Complete live status");
+    };
+    assert!(!value.paused);
+    assert_eq!(value.batches.len(), 2);
+    assert_eq!(value.batches[0].number, 5011);
+    assert_eq!(value.batches[0].members, vec![4918, 4884]);
+    assert_eq!(
+        value.batches[1].outcome,
+        BatchOutcome::Unknown("future_queue_state".to_owned())
+    );
+}
+
+#[test]
+fn history_only_mode_reports_missing_live_state_explicitly() {
+    let mut connector = MergifyConnector::<NoTransport>::history_only();
+    let out = connector.fetch_live_status("Ordinality-Labs", "ordinality", 1_000);
+    assert!(matches!(out, FetchOutcome::Denied { .. }));
+    if let FetchOutcome::Denied { message, .. } = out {
+        assert!(message.contains("live state is missing"));
+    }
+
+    let snap = connector.snapshot_from_history(Vec::new(), Vec::new(), 1_000);
+    assert!(snap.live.is_none());
+    assert!(
+        snap.live_missing_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("live state is missing"))
+    );
+}
+
+#[test]
+fn breaking_batches_show_linux_static_and_automation_skipped() {
+    let rows: Vec<Value> =
+        serde_json::from_str(&fixture("mergify", "breaking_batches.json")).unwrap();
+    assert_eq!(rows.len(), 3);
+    for (row, expected_num) in rows.iter().zip([4631_u64, 5011, 5178]) {
+        assert_eq!(row["number"].as_u64(), Some(expected_num));
+        let checks: Vec<CheckEntry> = row["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| CheckEntry {
+                name: c["name"].as_str().unwrap().to_owned(),
+                title: None,
+                status: Some("COMPLETED".to_owned()),
+                conclusion: c["conclusion"].as_str().map(ToOwned::to_owned),
+                started_at: None,
+                completed_at: None,
+            })
+            .collect();
+        let (_ran, failed, skipped, outcome) = classify_batch_jobs(&checks);
+        assert!(skipped.contains(&"check (linux static)".to_owned()));
+        assert!(skipped.contains(&"check (linux automation)".to_owned()));
+        assert!(failed.is_empty());
+        assert_eq!(outcome, BatchOutcome::Passed);
+    }
+}
+
+#[test]
+fn parses_batch_members_and_stack_and_preserves_unknown_dequeue_reasons() {
+    let (members, stacked) =
+        parse_batch_members_and_stack("merge queue: embarking #4568, #4493 stacked on #4600");
+    assert_eq!(members, vec![4568, 4493]);
+    assert_eq!(stacked, vec![4600]);
+
+    let manual = parse_attempt_from_check(
+        4568,
+        &CheckEntry {
+            name: MERGIFY_CHECK_NAME.to_owned(),
+            title: Some("Pull request manually updated".to_owned()),
+            status: Some("COMPLETED".to_owned()),
+            conclusion: Some("NEUTRAL".to_owned()),
+            started_at: Some("2026-12-30T01:00:00Z".to_owned()),
+            completed_at: Some("2026-12-30T01:10:00Z".to_owned()),
+        },
+        Some(4631),
+    )
+    .unwrap();
+    let custom = QueueAttemptRecord {
+        pr_number: 5000,
+        entered_at: None,
+        left_at: None,
+        reason_raw: "custom vendor reason from future Mergify".to_owned(),
+        batch_number: None,
+    };
+    let counts = summarize_dequeue_reasons(&[manual, custom]);
+    assert_eq!(counts.get("Pull request manually updated"), Some(&1));
+    assert_eq!(
+        counts.get("custom vendor reason from future Mergify"),
+        Some(&1)
+    );
+}
+
+#[test]
+fn recorded_window_reference_has_941_batches_and_659_failed() {
+    let expected: Value =
+        serde_json::from_str(&fixture("ordinality-2026-12-28", "expected.json")).unwrap();
+    assert_eq!(expected["queue"]["batches"].as_u64(), Some(941));
+    assert_eq!(expected["queue"]["failed"].as_u64(), Some(659));
+}
