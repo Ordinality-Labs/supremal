@@ -527,3 +527,37 @@ fn newer_branch_pipeline_cannot_override_the_merge_request_pipeline() {
         );
     }
 }
+
+#[test]
+fn restored_head_is_the_only_current_revision() {
+    let mut script = Script::new(HOSTED);
+    script.merge_request(
+        Value::Null,
+        json!([
+            {"id":4,"head_commit_sha":"candidate"},
+            {"id":3,"head_commit_sha":"newer"},
+            {"id":2,"head_commit_sha":"intermediate"},
+            {"id":1,"head_commit_sha":"candidate"}
+        ]),
+        json!([]),
+    );
+    let value = complete(
+        script
+            .connector()
+            .read_merge_request(&scope(HOSTED), 8, NOW),
+    );
+    let revisions: Vec<_> = value
+        .proposal
+        .revisions
+        .iter()
+        .map(|revision| (revision.oid.as_str(), revision.replaced_by.as_deref()))
+        .collect();
+    assert_eq!(
+        revisions,
+        [
+            ("intermediate", Some("newer")),
+            ("newer", Some("candidate")),
+            ("candidate", None)
+        ]
+    );
+}

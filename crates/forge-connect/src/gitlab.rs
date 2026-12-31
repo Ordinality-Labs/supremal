@@ -315,6 +315,9 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
         ordered_versions.sort_by_key(|version| version["id"].as_u64());
         for version in ordered_versions {
             if let Some(oid) = field(version, "head_commit_sha") {
+                if proposal.head_oid.as_deref() == Some(oid) {
+                    continue;
+                }
                 merge_revisions(
                     &mut proposal.revisions,
                     RevisionRecord {
