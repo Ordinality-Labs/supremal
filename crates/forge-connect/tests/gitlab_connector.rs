@@ -70,6 +70,19 @@ impl<'a> Script<'a> {
         self.ok("", project);
     }
 
+    fn merge_request(&mut self, head_pipeline: Value, versions: Value, pipelines: Value) {
+        self.project(None);
+        self.ok("/merge_requests/8", json!({
+            "iid":8,"title":"Change","state":"opened","sha":"candidate","target_branch":"main",
+            "updated_at":"2026-12-30T01:01:00Z","web_url":format!("{}/{REPO}/-/merge_requests/8", self.base),
+            "head_pipeline":head_pipeline,
+        }));
+        self.page("/merge_requests/8/versions", versions);
+        self.page("/merge_requests/8/discussions", json!([]));
+        self.ok("/merge_requests/8/approvals", json!({"approvals_left":0}));
+        self.page("/merge_requests/8/pipelines", pipelines);
+    }
+
     fn change(&mut self, mr_state: &str, sha: &str, pipeline: &str, approved: bool) {
         self.project(None);
         self.ok(
@@ -455,4 +468,62 @@ fn partial_jobs_and_unavailable_approvals_keep_successful_reads() {
     assert!(!value.proposal.checks_complete);
     assert_eq!(value.proposal.checks.len(), 2);
     assert_eq!(value.pipelines[0].jobs[0]["id"], 410);
+}
+
+#[test]
+fn merge_result_head_pipeline_checks_are_included_even_when_absent_from_the_list() {
+    let mut script = Script::new(HOSTED);
+    script.merge_request(
+        json!({"id":21,"project_id":42,"sha":"synthetic-merge","status":"failed"}),
+        json!([{"id":1,"head_commit_sha":"candidate"}]),
+        json!([{"id":22,"sha":"candidate","status":"success","source":"push"}]),
+    );
+    script.page("/pipelines/22/jobs", json!([]));
+    script.page(
+        "/pipelines/21/jobs",
+        json!([{"id":41,"name":"merge check","status":"failed"}]),
+    );
+    let value = complete(
+        script
+            .connector()
+            .read_merge_request(&scope(HOSTED), 8, NOW),
+    );
+    assert_eq!(value.proposal.head_oid.as_deref(), Some("candidate"));
+    assert!(value.proposal.checks_complete);
+    assert_eq!(value.proposal.checks[1].name, "merge check");
+    assert_eq!(
+        value.proposal.checks[1].conclusion.as_deref(),
+        Some("FAILURE")
+    );
+    assert_eq!(value.proposal.revisions[0].checks, value.proposal.checks);
+}
+
+#[test]
+fn newer_branch_pipeline_cannot_override_the_merge_request_pipeline() {
+    for head in [
+        json!({"id":21,"sha":"candidate","status":"failed"}),
+        Value::Null,
+    ] {
+        let mut script = Script::new(HOSTED);
+        script.merge_request(
+            head.clone(),
+            json!([]),
+            json!([
+                {"id":21,"sha":"candidate","status":"failed","source":if head.is_null() { "merge_request_event" } else { "push" }},
+                {"id":22,"sha":"candidate","status":"success","source":"push"}
+            ]),
+        );
+        script.page("/pipelines/21/jobs", json!([]));
+        script.page("/pipelines/22/jobs", json!([]));
+        let value = complete(
+            script
+                .connector()
+                .read_merge_request(&scope(HOSTED), 8, NOW),
+        );
+        assert!(value.proposal.checks_complete);
+        assert_eq!(
+            value.proposal.checks[0].conclusion.as_deref(),
+            Some("FAILURE")
+        );
+    }
 }

@@ -223,10 +223,17 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
         project_id: Option<u64>,
         source_project_id: Option<u64>,
         path: &str,
+        head_pipeline: Option<&Value>,
         issues: &mut Vec<String>,
     ) -> Vec<GitLabPipeline> {
-        self.related(path, "pipelines", issues)
-            .into_iter()
+        let mut rows = self.related(path, "pipelines", issues);
+        if let Some(head) = head_pipeline
+            && let Some(id) = head["id"].as_u64()
+            && !rows.iter().any(|row| row["id"].as_u64() == Some(id))
+        {
+            rows.push(head.clone());
+        }
+        rows.into_iter()
             .map(|raw_provider| {
                 let owner = raw_provider["project_id"].as_u64();
                 let jobs = if let Some(id) = raw_provider["id"].as_u64() {
@@ -285,14 +292,24 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
             }
         };
         let before_checks = issues.len();
+        let head_pipeline = raw_provider.get("head_pipeline");
+        let head_pipeline_id = head_pipeline.and_then(|head| head["id"].as_u64());
         let pipelines = self.pipelines(
             &project,
             data["id"].as_u64(),
             raw_provider["source_project_id"].as_u64(),
             &format!("{path}/pipelines"),
+            head_pipeline,
             &mut issues,
         );
-        let latest = latest_pipelines(&pipelines, &mut issues);
+        let latest = latest_pipelines(&pipelines, true, head_pipeline_id, &mut issues);
+        let head_pipeline_sha = head_pipeline_id.and_then(|id| {
+            pipelines
+                .iter()
+                .map(|pipeline| &pipeline.raw_provider)
+                .find(|row| row["id"].as_u64() == Some(id))
+                .and_then(|row| field(row, "sha"))
+        });
         let checks_complete = before_checks == issues.len();
         let mut ordered_versions: Vec<_> = versions.iter().collect();
         ordered_versions.sort_by_key(|version| version["id"].as_u64());
@@ -313,7 +330,10 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
             }
         }
         if let Some(oid) = proposal.head_oid.clone() {
-            proposal.checks = latest.get(oid.as_str()).cloned().unwrap_or_default();
+            proposal.checks = latest
+                .get(head_pipeline_sha.unwrap_or(oid.as_str()))
+                .cloned()
+                .unwrap_or_default();
             proposal.checks_complete = checks_complete;
             merge_revisions(
                 &mut proposal.revisions,
@@ -367,8 +387,15 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
             segment(oid),
             segment(branch)
         );
-        let pipelines = self.pipelines(&project, data["id"].as_u64(), None, &path, &mut issues);
-        let checks = latest_pipelines(&pipelines, &mut issues)
+        let pipelines = self.pipelines(
+            &project,
+            data["id"].as_u64(),
+            None,
+            &path,
+            None,
+            &mut issues,
+        );
+        let checks = latest_pipelines(&pipelines, false, None, &mut issues)
             .remove(oid)
             .unwrap_or_default();
         finish(
@@ -955,6 +982,8 @@ fn proposal(raw: &Value) -> Option<ProposalRecord> {
 
 fn latest_pipelines<'a>(
     pipelines: &'a [GitLabPipeline],
+    prefer_merge_requests: bool,
+    head_pipeline_id: Option<u64>,
     issues: &mut Vec<String>,
 ) -> BTreeMap<&'a str, Vec<CheckEntry>> {
     let mut latest = BTreeMap::new();
@@ -964,9 +993,20 @@ fn latest_pipelines<'a>(
             issues.push("pipeline is missing its SHA or ID".into());
             continue;
         };
-        let best = latest.entry(oid).or_insert((id, pipeline));
-        if id > best.0 {
-            *best = (id, pipeline);
+        let priority = if Some(id) == head_pipeline_id {
+            2
+        } else if prefer_merge_requests
+            && (raw["source"] == "merge_request_event"
+                || field(raw, "ref").is_some_and(|r| r.starts_with("refs/merge-requests/")))
+        {
+            1
+        } else {
+            0
+        };
+        let rank = (priority, id);
+        let best = latest.entry(oid).or_insert((rank, pipeline));
+        if rank > best.0 {
+            *best = (rank, pipeline);
         }
     }
     latest
