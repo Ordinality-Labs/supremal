@@ -73,6 +73,21 @@ Disconnecting invalidates the profile cache and deletes Supremal's copy of
 the credential. It does not log out of `gh`, change its active account,
 or remove a credential used outside the profile.
 
+## Explain a change
+
+`sup why <change> --events PATH` explains a pull request from a local JSONL
+or gzip-compressed JSONL replay. Add `--json` for the machine-readable timeline,
+or `--html PATH` to write a single change page to a new file (`--html -` prints it).
+
+```sh
+sup why 4791 --events fixtures/ordinality-2026-12-28/events.jsonl.gz --html 4791.html
+```
+
+The explanation is current as of the end of the replay, not a live GitHub
+read. Missing evidence and unavailable exact job URLs are not inferred.
+An operator can pass the same `--events PATH` at `sup mcp` launch to enable
+replay-backed answers from `forge_why`; clients cannot supply a file path.
+
 ## Stop automation
 
 `sup stop` and `sup resume` use `.supremal/supremal.db` in the current directory

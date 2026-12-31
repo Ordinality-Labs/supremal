@@ -358,6 +358,65 @@ fn why_rejects_extra_change_identifiers() {
 }
 
 #[test]
+fn why_replays_to_json_and_html_and_reports_unreadable_events() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/ordinality-2026-12-28/events.jsonl.gz"
+    );
+    let json = run(&["why", "#4791", "--events", fixture, "--json"]);
+    assert!(json.status.success());
+    let data: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(data["data"]["reason_code"], "landed");
+
+    let html = run(&["why", "3879", "--events", fixture, "--html", "-"]);
+    assert!(html.status.success());
+    assert!(
+        String::from_utf8(html.stdout)
+            .unwrap()
+            .contains("<h1>Change #3879</h1>")
+    );
+
+    let missing = run(&["why", "4791", "--events", "not-an-events-file", "--json"]);
+    assert_eq!(missing.status.code(), Some(74));
+    let data: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(data["ok"], false);
+    assert_eq!(run(&["why", "4791", "--events"]).status.code(), Some(64));
+}
+
+#[test]
+fn why_html_export_cannot_overwrite_the_replay() {
+    let root = std::env::temp_dir().join(format!("sup-why-html-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("events.jsonl");
+    let source_alias = root.join(".").join("events.jsonl");
+    let html = root.join("page.html");
+    let record = r#"{"kind":"pr_landed","number":42,"timestamp_ms":1,"sequence":0}"#;
+    std::fs::write(&source, record).unwrap();
+    let events = source.to_str().unwrap();
+    let alias = source_alias.to_str().unwrap();
+    let output = run(&["why", "42", "--events", events, "--html", alias]);
+    assert_eq!(output.status.code(), Some(74));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be the source replay"));
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), record);
+
+    let output = run(&[
+        "why",
+        "42",
+        "--events",
+        events,
+        "--html",
+        html.to_str().unwrap(),
+    ]);
+    assert!(output.status.success());
+    assert!(
+        std::fs::read_to_string(&html)
+            .unwrap()
+            .contains("<h1>Change #42</h1>")
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn flags_are_only_accepted_by_their_commands() {
     for (args, message) in [
         (
