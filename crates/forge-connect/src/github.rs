@@ -1,53 +1,584 @@
-//! GitHub GraphQL connector using the user's existing `gh` CLI login.
+//! GitHub GraphQL connector using an isolated `gh` CLI environment.
 //!
-//! Supremal never reads, stores, or logs GitHub tokens.
-
-use std::io::Write;
+use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
 
+use forge_core::account::AccountId;
+use forge_core::action::ActionKind;
+use forge_store::profile::Profile;
+use forge_store::{SqliteStore, StoreError};
 use serde_json::Value;
 
+use crate::action::Dispatch;
+use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate, is_oid};
+use crate::contract::{
+    ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
+    ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
+    ListChangedRequest, RecordRef, denied_read, repository_parts, unsupported_action,
+    valid_identifier,
+};
+use crate::credentials::{CredentialStore, SystemCredentials};
 use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
     RevisionRecord, TransportError, TrunkTip,
 };
 
+/// Resolve a GitHub `pull_request` test merge from the run's checkout
+/// SHA and its original event, not the check suite SHA or the current merge ref.
+pub fn resolve_pull_request_test_merge(
+    event: &Value,
+    checkout_ref: &str,
+    checkout_sha: &str,
+    object: Option<&CommitObject>,
+) -> TestedCandidate {
+    let Some(number) = event["number"].as_u64() else {
+        return TestedCandidate::default();
+    };
+    if checkout_ref != format!("refs/pull/{number}/merge") {
+        return TestedCandidate::default();
+    }
+    let base = event["pull_request"]["base"]["sha"].as_str();
+    let head = event["pull_request"]["head"]["sha"].as_str();
+    if head == Some(checkout_sha) {
+        return TestedCandidate::default();
+    }
+    let Some(object) = object else {
+        return TestedCandidate::resolve(Some(checkout_sha), None, None);
+    };
+    if object.oid != checkout_sha {
+        return TestedCandidate::resolve(Some(checkout_sha), None, None);
+    }
+    match object.parents.as_slice() {
+        [] => TestedCandidate::resolve(Some(checkout_sha), None, Some(object)),
+        [first, second]
+            if base.is_none_or(|base| base == first)
+                && head.is_none_or(|head| head == second)
+                && is_oid(second) =>
+        {
+            TestedCandidate::resolve(Some(checkout_sha), Some(first), Some(object))
+        }
+        _ => TestedCandidate::default(),
+    }
+}
+
+/// Resolve the candidate identified by a GitHub `merge_group` event.
+pub fn resolve_merge_group(
+    event: &Value,
+    checkout_sha: &str,
+    object: Option<&CommitObject>,
+) -> TestedCandidate {
+    let group = &event["merge_group"];
+    if group["head_sha"].as_str() != Some(checkout_sha) {
+        return TestedCandidate::default();
+    }
+    TestedCandidate::resolve(Some(checkout_sha), group["base_sha"].as_str(), object)
+}
+
+/// Verified checkout and metadata for one specific check run. A check run's
+/// own head SHA is not necessarily the SHA that its job checked out.
+pub struct VerifiedRun<'a> {
+    pub check_run_id: u64,
+    pub checkout_sha: &'a str,
+    pub workflow_digest: Option<&'a str>,
+    pub environment: Option<&'a str>,
+    pub attempt: Option<u32>,
+}
+
+/// Bind a native check run using metadata from the same verified run only.
+/// In particular, neither the check suite SHA nor the check name proves where
+/// the job ran or which workflow it executed.
+pub fn bind_check_run(
+    candidate: TestedCandidate,
+    run: &Value,
+    verified: Option<&VerifiedRun<'_>>,
+    reporter_trust: forge_core::ci_evidence::ReporterTrust,
+) -> forge_core::ci_evidence::CiResult {
+    let verified = verified.filter(|proof| {
+        proof.check_run_id != 0
+            && run["id"].as_u64() == Some(proof.check_run_id)
+            && is_oid(proof.checkout_sha)
+    });
+    let candidate =
+        if verified.is_some_and(|proof| candidate.commit.as_deref() == Some(proof.checkout_sha)) {
+            candidate
+        } else {
+            TestedCandidate::default()
+        };
+    candidate.bind(reported_check_run(run, verified, reporter_trust))
+}
+
+fn reported_check_run(
+    run: &Value,
+    verified: Option<&VerifiedRun<'_>>,
+    reporter_trust: forge_core::ci_evidence::ReporterTrust,
+) -> ReportedCheck {
+    ReportedCheck {
+        name: run["name"].as_str().map(str::to_owned),
+        reporter: run["app"]["id"]
+            .as_u64()
+            .filter(|id| *id != 0)
+            .map(|id| format!("github-app:{id}")),
+        conclusion: run["conclusion"].as_str().map(str::to_owned),
+        workflow_digest: verified
+            .and_then(|proof| proof.workflow_digest)
+            .map(str::to_owned),
+        environment: verified
+            .and_then(|proof| proof.environment)
+            .map(str::to_owned),
+        attempt: verified.and_then(|proof| proof.attempt),
+        reporter_trust,
+    }
+}
+
 /// Executes GraphQL queries through the installed `gh` CLI.
 ///
-/// The user's `gh` login owns authentication; Supremal never inspects tokens.
-pub struct GhCliTransport;
+/// Uses the profile's OS keyring credential, not the active `gh` account.
+pub struct GhCliTransport {
+    profile: Profile,
+    account: AccountId,
+    executable: PathBuf,
+    credentials: Arc<dyn CredentialStore>,
+}
+
+impl GhCliTransport {
+    pub fn new(profile: Profile, account: AccountId) -> Result<Self, TransportError> {
+        if account.provider() != "github"
+            || account
+                .user_id()
+                .parse::<u64>()
+                .ok()
+                .filter(|id| *id != 0)
+                .is_none_or(|id| id.to_string() != account.user_id())
+        {
+            return Err(TransportError::Failed(
+                "expected a permanent numeric GitHub user ID".into(),
+            ));
+        }
+        Ok(Self {
+            profile,
+            account,
+            executable: "gh".into(),
+            credentials: Arc::new(SystemCredentials),
+        })
+    }
+
+    pub(crate) fn account(&self) -> &AccountId {
+        &self.account
+    }
+
+    pub(crate) fn command(&self, args: &[&str]) -> Result<Command, TransportError> {
+        let mut command = Command::new(&self.executable);
+        command.args(args);
+        self.configure(&mut command)?;
+        Ok(command)
+    }
+
+    pub(crate) fn configure(&self, command: &mut Command) -> Result<(), TransportError> {
+        let token = self.token()?;
+        self.configure_token(command, &token);
+        Ok(())
+    }
+
+    fn scrub_environment(command: &mut Command) {
+        for var in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "GH_REPO",
+            "GH_DEBUG",
+        ] {
+            command.env_remove(var);
+        }
+        command.env("GH_PROMPT_DISABLED", "1");
+    }
+
+    fn configure_token(&self, command: &mut Command, token: &str) {
+        Self::scrub_environment(command);
+        command
+            .env("GH_CONFIG_DIR", self.profile.gh_config(&self.account))
+            .env("GH_HOST", self.account.instance())
+            .env("GH_TOKEN", token);
+        if self.account.instance() != "github.com" {
+            command.env("GH_ENTERPRISE_TOKEN", token);
+        }
+    }
+
+    fn credential_key(&self) -> Result<String, TransportError> {
+        self.store()?
+            .account_credential_key(&self.account)
+            .map_err(account_store_error)?
+            .ok_or_else(|| {
+                TransportError::Failed(
+                    "no Supremal credential for this account; connect it first".into(),
+                )
+            })
+    }
+
+    fn token(&self) -> Result<String, TransportError> {
+        let token = self.credentials.get(&self.credential_key()?)?;
+        if valid_token(&token) {
+            Ok(token)
+        } else {
+            Err(TransportError::Failed("invalid Supremal credential".into()))
+        }
+    }
+
+    fn store(&self) -> Result<SqliteStore, TransportError> {
+        SqliteStore::open_readonly(self.profile.database())
+            .map_err(|_| TransportError::Failed("could not read account profile".into()))
+    }
+
+    pub(crate) fn require_store(&self, store: &SqliteStore) -> Result<(), TransportError> {
+        if std::path::absolute(store.path())
+            .ok()
+            .is_none_or(|path| path != self.profile.database())
+        {
+            return Err(TransportError::Failed(
+                "action store is outside the selected profile".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_repository(&self, repo: &str) -> Result<(), TransportError> {
+        let account = self
+            .store()?
+            .resolve_repository_account(&self.account, repo)
+            .map_err(|err| TransportError::Failed(err.to_string()))?;
+        if account != self.account {
+            return Err(TransportError::Failed(
+                "repository is bound to a different account".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_active(&self) -> Result<(), TransportError> {
+        if !self
+            .store()?
+            .is_account_active(&self.account)
+            .map_err(|_| TransportError::Failed("could not read account state".into()))?
+        {
+            return Err(TransportError::Failed("account is disconnected".into()));
+        }
+        Ok(())
+    }
+
+    pub fn connect_account(
+        &self,
+        store: &mut SqliteStore,
+        login: Option<&str>,
+    ) -> Result<(), TransportError> {
+        self.require_store(store)?;
+        let token = self.import_token(login)?;
+        self.verify_token(&token)?;
+        let key = store
+            .prepare_account_credential(&self.account)
+            .map_err(account_store_error)?;
+        self.credentials.set(&key, &token)?;
+        store
+            .activate_account(&self.account)
+            .map_err(account_store_error)
+    }
+
+    pub fn disconnect_account(&self, store: &mut SqliteStore) -> Result<(), TransportError> {
+        self.require_store(store)?;
+        store
+            .disconnect_account(&self.account)
+            .map_err(account_store_error)?;
+        if let Some(key) = store
+            .account_credential_key(&self.account)
+            .map_err(account_store_error)?
+        {
+            self.credentials.delete(&key)?;
+            store
+                .clear_account_credential(&self.account)
+                .map_err(account_store_error)?;
+        }
+        Ok(())
+    }
+
+    fn import_token(&self, login: Option<&str>) -> Result<String, TransportError> {
+        let output = self
+            .import_command(login)
+            .output()
+            .map_err(|_| TransportError::Offline("could not invoke gh".into()))?;
+        if output.status.success()
+            && let Ok(mut token) = String::from_utf8(output.stdout)
+        {
+            token.truncate(token.trim_end_matches(['\r', '\n']).len());
+            if valid_token(&token) {
+                return Ok(token);
+            }
+        }
+        Err(TransportError::Failed(
+            "could not import a credential from the selected gh login (requires gh 2.103 or later)"
+                .into(),
+        ))
+    }
+
+    fn import_command(&self, login: Option<&str>) -> Command {
+        let mut command = Command::new(&self.executable);
+        Self::scrub_environment(&mut command);
+        command.env_remove("GH_HOST").args([
+            "auth",
+            "token",
+            "--no-refresh",
+            "--hostname",
+            self.account.instance(),
+        ]);
+        if let Some(login) = login {
+            command.arg(format!("--user={login}"));
+        }
+        command.stdin(Stdio::null()).stderr(Stdio::null());
+        command
+    }
+
+    pub(crate) fn verify_login(&self) -> Result<(), TransportError> {
+        self.verify_token(&self.token()?)
+    }
+
+    fn verify_token(&self, token: &str) -> Result<(), TransportError> {
+        let mut command = Command::new(&self.executable);
+        command.args(["api", "--hostname", self.account.instance(), "user"]);
+        self.configure_token(&mut command, token);
+        let output = command
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|_| TransportError::Offline("could not invoke gh".into()))?;
+        let user = parse_api_response(output)?;
+        if user["id"]
+            .as_u64()
+            .is_none_or(|id| id.to_string() != self.account.user_id())
+        {
+            return Err(TransportError::Failed(
+                "isolated gh login does not match the selected permanent GitHub user ID".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn api(&self, endpoint: &str) -> Result<Value, TransportError> {
+        let mut command =
+            self.command(&["api", "--hostname", self.account.instance(), endpoint])?;
+        command.stdin(Stdio::null()).stderr(Stdio::piped());
+        parse_api_response(self.run_read(&mut command, None)?)
+    }
+
+    pub fn read_repository(&self, repository: &str) -> Result<Value, TransportError> {
+        self.require_repository(repository)?;
+        self.verify_login()?;
+        let value = self.api(&format!("repos/{repository}"))?;
+        self.require_repository(repository)?;
+        Ok(value)
+    }
+
+    fn run_read(
+        &self,
+        command: &mut Command,
+        body: Option<&[u8]>,
+    ) -> Result<std::process::Output, TransportError> {
+        self.require_active()?;
+        let mut child = command
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|_| TransportError::Offline("could not invoke gh".into()))?;
+        std::thread::scope(|scope| {
+            let stdin = child
+                .stdin
+                .take()
+                .zip(body)
+                .map(|(mut stream, body)| scope.spawn(move || stream.write_all(body)));
+            let stdout = scope.spawn(read_pipe(child.stdout.take()));
+            let stderr = scope.spawn(read_pipe(child.stderr.take()));
+            let status = loop {
+                if let Err(err) = self.require_active() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err);
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => std::thread::park_timeout(Duration::from_millis(50)),
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(TransportError::Failed("could not wait for gh".into()));
+                    }
+                }
+            };
+            if let Some(stdin) = stdin {
+                stdin
+                    .join()
+                    .expect("gh stdin worker panicked")
+                    .map_err(|_| TransportError::Failed("could not write gh request".into()))?;
+            }
+            let output = std::process::Output {
+                status,
+                stdout: stdout.join().expect("gh stdout worker panicked")?,
+                stderr: stderr.join().expect("gh stderr worker panicked")?,
+            };
+            self.require_active()?;
+            Ok(output)
+        })
+    }
+}
+
+fn account_store_error(error: StoreError) -> TransportError {
+    TransportError::Failed(error.to_string())
+}
+
+fn valid_token(token: &str) -> bool {
+    !token.is_empty() && token.len() < 8192 && token.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn parse_api_response(output: std::process::Output) -> Result<Value, TransportError> {
+    if !output.status.success() {
+        if is_offline_message(&String::from_utf8_lossy(&output.stderr)) {
+            return Err(TransportError::Offline(
+                "gh could not connect to GitHub".into(),
+            ));
+        }
+        return Err(TransportError::Failed("gh api request failed".into()));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|_| TransportError::Failed("invalid JSON from gh api".into()))
+}
+
+fn read_pipe(pipe: Option<impl Read>) -> impl FnOnce() -> Result<Vec<u8>, TransportError> {
+    move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut bytes)
+                .map_err(|_| TransportError::Failed("could not read gh response".into()))?;
+        }
+        Ok(bytes)
+    }
+}
+
+/// Write access for the repair label is separate from the read connector.
+pub trait GitHubPrLabelTransport {
+    fn account(&self) -> String;
+
+    fn authorize_for_store(
+        &self,
+        _store: &SqliteStore,
+        _repository: &str,
+    ) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    fn add_label(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        label: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError>;
+}
+
+impl GitHubPrLabelTransport for GhCliTransport {
+    fn account(&self) -> String {
+        self.account.to_string()
+    }
+
+    fn authorize_for_store(
+        &self,
+        store: &SqliteStore,
+        repository: &str,
+    ) -> Result<(), TransportError> {
+        self.require_store(store)?;
+        self.require_repository(repository)
+    }
+
+    fn add_label(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        label: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError> {
+        self.require_repository(repository)?;
+        self.verify_login()?;
+        let mut command = self.command(&[])?;
+        command
+            .args([
+                "api",
+                "--hostname",
+                self.account.instance(),
+                "--method",
+                "POST",
+                &format!("repos/{repository}/issues/{pull_request}/labels"),
+                "--raw-field",
+                &format!("labels[]={label}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = dispatch.start(|| {
+            command.spawn().map_err(|_| {
+                TransportError::Offline("could not invoke gh for the repair label".to_owned())
+            })
+        })?;
+        let (status, _) = dispatch.wait_for_child(child)?;
+        if !status.success() {
+            return Err(TransportError::Failed(
+                "GitHub did not confirm the repair label".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 impl GraphQlTransport for GhCliTransport {
+    fn account_id(&self) -> Option<&AccountId> {
+        Some(&self.account)
+    }
+
+    fn authorize_repository(&self, owner: &str, repo: &str) -> Result<(), TransportError> {
+        self.require_repository(&format!("{owner}/{repo}"))
+    }
+
     fn execute(&mut self, query: &str) -> Result<String, TransportError> {
         let body = serde_json::json!({ "query": query }).to_string();
-        let mut child = Command::new("gh")
-            .args(["api", "graphql", "--input", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| TransportError::Offline(format!("could not invoke gh: {err}")))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(body.as_bytes())
-                .map_err(|err| TransportError::Failed(format!("could not write query: {err}")))?;
-        }
-
-        let output = child
-            .wait_with_output()
-            .map_err(|err| TransportError::Failed(format!("could not wait for gh: {err}")))?;
+        self.require_active()?;
+        self.verify_login()?;
+        let mut command = self.command(&[
+            "api",
+            "graphql",
+            "--hostname",
+            self.account.instance(),
+            "--input",
+            "-",
+        ])?;
+        command.stdin(Stdio::piped()).stderr(Stdio::piped());
+        let output = self.run_read(&mut command, Some(body.as_bytes()))?;
 
         if output.stdout.is_empty() && !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             if is_offline_message(&stderr) {
-                return Err(TransportError::Offline(stderr));
+                return Err(TransportError::Offline(
+                    "gh could not connect to GitHub".into(),
+                ));
             }
-            return Err(TransportError::Failed(stderr));
+            return Err(TransportError::Failed("gh GraphQL request failed".into()));
         }
 
         // `gh` prints GraphQL JSON (including `errors`) on stdout even when exiting non-zero.
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    fn execute_for_host(&mut self, host: &str, query: &str) -> Result<String, TransportError> {
+        if !host.eq_ignore_ascii_case(self.account.instance()) {
+            return Err(TransportError::Failed(
+                "GitHub request host is outside the selected account".into(),
+            ));
+        }
+        self.execute(query)
     }
 }
 
@@ -77,8 +608,96 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         self.transport
     }
 
+    /// Look up a pinned checkout SHA, never a symbolic or moving ref.
+    pub fn fetch_ci_commit(
+        &mut self,
+        scope: &ConnectorScope,
+        oid: &str,
+        now_ms: i64,
+    ) -> FetchOutcome<CommitObject> {
+        let Some((owner, repo)) = repository_parts(scope) else {
+            return denied_read("invalid GitHub repository scope", now_ms);
+        };
+        if !is_oid(oid) {
+            return denied_read("invalid CI checkout commit OID", now_ms);
+        }
+        let query = format!(
+            "query{{{CONTRACT_RATE_FIELDS} {CONTRACT_VIEWER_FIELDS} repository(owner:\"{}\",name:\"{}\"){{object(expression:\"{oid}\"){{... on Commit{{oid tree{{oid}} parents(first:3){{nodes{{oid}}}}}}}}}}}}",
+            escape_gql(owner),
+            escape_gql(repo),
+        );
+        let data = match self.contract_query(scope, &query, now_ms) {
+            Ok(data) => data,
+            Err(outcome) => return outcome,
+        };
+        let object = &data.payload["repository"]["object"];
+        if object.is_null() && data.reason.is_none() && !data.payload["repository"].is_null() {
+            return FetchOutcome::Empty {
+                fetched_at_ms: now_ms,
+            };
+        }
+        if object["oid"].as_str() != Some(oid) {
+            return denied_read(
+                "GitHub did not return the requested CI checkout commit",
+                now_ms,
+            );
+        }
+        let value = CommitObject {
+            oid: oid.to_owned(),
+            tree: object["tree"]["oid"]
+                .as_str()
+                .filter(|oid| is_oid(oid))
+                .map(str::to_owned),
+            parents: object["parents"]["nodes"]
+                .as_array()
+                .and_then(|nodes| {
+                    nodes
+                        .iter()
+                        .map(|node| {
+                            node["oid"]
+                                .as_str()
+                                .filter(|oid| is_oid(oid))
+                                .map(str::to_owned)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .unwrap_or_default(),
+        };
+        match data.reason.or_else(|| {
+            (value.tree.is_none() || value.parents.is_empty())
+                .then(|| "missing CI checkout tree or parents".to_owned())
+        }) {
+            Some(reason) => FetchOutcome::Partial {
+                value,
+                reason,
+                fetched_at_ms: now_ms,
+            },
+            None => FetchOutcome::Complete {
+                value,
+                fetched_at_ms: now_ms,
+            },
+        }
+    }
+
     /// Read the trunk branch tip commit and all its check runs.
     pub fn fetch_trunk_tip(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        now_ms: i64,
+    ) -> FetchOutcome<TrunkTip> {
+        if let Err(err) = self.transport.authorize_repository(owner, repo) {
+            return outcome_from_transport(err, now_ms);
+        }
+        let outcome = self.fetch_trunk_tip_inner(owner, repo, branch, now_ms);
+        match self.transport.authorize_repository(owner, repo) {
+            Ok(()) => outcome,
+            Err(err) => outcome_from_transport(err, now_ms),
+        }
+    }
+
+    fn fetch_trunk_tip_inner(
         &mut self,
         owner: &str,
         repo: &str,
@@ -97,6 +716,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 return if let Some(oid) = oid {
                     FetchOutcome::Partial {
                         value: TrunkTip {
+                            account: self.transport.account_id().cloned(),
                             branch: branch.to_owned(),
                             oid,
                             committed_at,
@@ -204,6 +824,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         };
 
         let tip = TrunkTip {
+            account: self.transport.account_id().cloned(),
             branch: branch.to_owned(),
             oid,
             committed_at,
@@ -246,6 +867,24 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
     }
 
     fn fetch_changes_by_state(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        states: &str,
+        max_items: Option<usize>,
+        now_ms: i64,
+    ) -> FetchOutcome<Vec<ProposalRecord>> {
+        if let Err(err) = self.transport.authorize_repository(owner, repo) {
+            return outcome_from_transport(err, now_ms);
+        }
+        let outcome = self.fetch_changes_by_state_inner(owner, repo, states, max_items, now_ms);
+        match self.transport.authorize_repository(owner, repo) {
+            Ok(()) => outcome,
+            Err(err) => outcome_from_transport(err, now_ms),
+        }
+    }
+
+    fn fetch_changes_by_state_inner(
         &mut self,
         owner: &str,
         repo: &str,
@@ -319,6 +958,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             if let Some(nodes) = pr_conn["nodes"].as_array() {
                 for node in nodes {
                     if let Some(mut pr) = parse_proposal(node, page_has_errors) {
+                        pr.account = self.transport.account_id().cloned();
                         // Follow remaining check pages when a commit has >100 checks.
                         if !pr.checks_complete
                             && let Some(ref head_oid) = pr.head_oid.clone()
@@ -520,7 +1160,15 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
             fetched_at_ms: now_ms,
         });
     };
+    parse_envelope_root(&root, target, now_ms, false)
+}
 
+fn parse_envelope_root<T>(
+    root: &Value,
+    target: &str,
+    now_ms: i64,
+    contract: bool,
+) -> ParsedEnvelope<T> {
     let data = root.get("data").cloned().unwrap_or(Value::Null);
     if data.is_null()
         && let Some(message) = root["message"].as_str()
@@ -587,14 +1235,17 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
                 fetched_at_ms: now_ms,
             });
         }
-        if first_type == "NOT_FOUND" && data["repository"].is_null() {
+        if first_type == "NOT_FOUND"
+            && data["repository"].is_null()
+            && (!contract || errors[0]["path"][0] == "repository")
+        {
             return ParsedEnvelope::Terminal(FetchOutcome::Deleted {
                 target: target.to_owned(),
                 message,
                 fetched_at_ms: now_ms,
             });
         }
-        if !data.is_null() && !data["repository"].is_null() {
+        if !data.is_null() && (contract || !data["repository"].is_null()) {
             return ParsedEnvelope::PartialWithError {
                 data,
                 rate,
@@ -624,6 +1275,461 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
 
 const OFFLINE_PREFIX: &str = "offline: ";
 
+const CONTRACT_RATE_FIELDS: &str = "rateLimit { cost remaining limit resetAt }";
+const CONTRACT_VIEWER_FIELDS: &str = "viewer { id databaseId login }";
+const CONTRACT_PR_FIELDS: &str =
+    "id number title state url baseRefName headRefOid updatedAt repository { id nameWithOwner }";
+
+impl<T: GraphQlTransport> Connector for GitHubConnector<T> {
+    fn id(&self) -> &str {
+        "github"
+    }
+
+    fn identify(&mut self, scope: &ConnectorScope, now_ms: i64) -> FetchOutcome<ConnectorIdentity> {
+        let query = format!("query {{ {CONTRACT_RATE_FIELDS} {CONTRACT_VIEWER_FIELDS} }}");
+        let data = match self.contract_query(scope, &query, now_ms) {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        let viewer = data.payload["viewer"].clone();
+        let Some(id) = provider_str(&viewer, "id").filter(|id| valid_identifier(id)) else {
+            return denied_read("GitHub did not return a valid viewer identity", now_ms);
+        };
+        let provider_id = self
+            .transport
+            .account_id()
+            .map_or(id, |account| account.user_id().to_owned());
+        observed(
+            ConnectorIdentity {
+                provider_id,
+                name: provider_str(&viewer, "login"),
+                raw_provider: viewer,
+            },
+            data.reason,
+            now_ms,
+        )
+    }
+
+    fn list_changed(
+        &mut self,
+        scope: &ConnectorScope,
+        request: &ListChangedRequest,
+        now_ms: i64,
+    ) -> FetchOutcome<ChangedPage> {
+        let query = match contract_list_query(scope, request) {
+            Ok(query) => query,
+            Err(error) => return denied_read(error, now_ms),
+        };
+        let mut data = match self.contract_query(scope, &query, now_ms) {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        if data.payload.get("repository") == Some(&Value::Null) && data.reason.is_none() {
+            return FetchOutcome::Deleted {
+                target: scope.repository.clone().unwrap_or_default(),
+                message: "GitHub repository not found".to_owned(),
+                fetched_at_ms: now_ms,
+            };
+        }
+        let parent = &data.payload["repository"];
+        let connection = &parent["pullRequests"];
+        let mut records = Vec::new();
+        if let Some(nodes) = connection["nodes"].as_array() {
+            for node in nodes {
+                if let Some(record) = contract_pr(node.clone(), parent, scope) {
+                    records.push(record);
+                } else {
+                    data.reason.get_or_insert_with(|| {
+                        "GitHub page contains an invalid pull request".to_owned()
+                    });
+                }
+            }
+        } else {
+            data.reason
+                .get_or_insert_with(|| "GitHub pull request page is missing".to_owned());
+        }
+
+        let page_info = &connection["pageInfo"];
+        let next_cursor = match page_info["hasNextPage"].as_bool() {
+            Some(false) => None,
+            Some(true) => {
+                let cursor = provider_str(page_info, "endCursor").filter(|cursor| {
+                    valid_identifier(cursor) && Some(cursor) != request.cursor.as_ref()
+                });
+                if cursor.is_none() {
+                    data.reason.get_or_insert_with(|| {
+                        "GitHub reported another page without an advancing cursor".to_owned()
+                    });
+                }
+                cursor
+            }
+            None => {
+                data.reason.get_or_insert_with(|| {
+                    "GitHub page has no valid pagination metadata".to_owned()
+                });
+                None
+            }
+        };
+        observed(
+            ChangedPage {
+                complete: data.reason.is_none() && next_cursor.is_none(),
+                records,
+                next_cursor,
+            },
+            data.reason,
+            now_ms,
+        )
+    }
+
+    fn read_one(
+        &mut self,
+        scope: &ConnectorScope,
+        target: &RecordRef,
+        now_ms: i64,
+    ) -> FetchOutcome<ConnectorRecord> {
+        let Some(repo) = contract_repository(scope) else {
+            return denied_read(
+                "GitHub record reads require an owner/repository scope",
+                now_ms,
+            );
+        };
+        if !valid_identifier(&target.provider_id) {
+            return denied_read("invalid GitHub provider ID", now_ms);
+        }
+        let id = escape_gql(&target.provider_id);
+        let query = format!(
+            "query {{ {CONTRACT_RATE_FIELDS} {CONTRACT_VIEWER_FIELDS} {repo} {{ id nameWithOwner }} node(id:\"{id}\") {{ __typename ... on PullRequest {{ {CONTRACT_PR_FIELDS} }} }} }}"
+        );
+        let data = match self.contract_query(scope, &query, now_ms) {
+            Ok(value) => value,
+            Err(FetchOutcome::Deleted { message, .. }) => {
+                return denied_read(
+                    format!(
+                        "GitHub could not verify the pull request in the scoped repository: {message}"
+                    ),
+                    now_ms,
+                );
+            }
+            Err(outcome) => return outcome,
+        };
+        let node = &data.payload["node"];
+        if data.payload.get("node") == Some(&Value::Null) {
+            if let Some(message) = data.node_not_found {
+                return FetchOutcome::Deleted {
+                    target: target.provider_id.clone(),
+                    message,
+                    fetched_at_ms: now_ms,
+                };
+            }
+            if data.reason.is_none() && data.payload["repository"].is_object() {
+                return FetchOutcome::Empty {
+                    fetched_at_ms: now_ms,
+                };
+            }
+        }
+        let parent = &data.payload["repository"];
+        let same_repo = match (parent["id"].as_str(), node["repository"]["id"].as_str()) {
+            (Some(expected), Some(actual)) => expected == actual,
+            _ => node["repository"]["nameWithOwner"]
+                .as_str()
+                .zip(scope.repository.as_deref())
+                .is_some_and(|(actual, expected)| actual.eq_ignore_ascii_case(expected)),
+        };
+        if !same_repo {
+            return denied_read(
+                data.reason.as_deref().unwrap_or(
+                    "GitHub did not confirm the pull request belongs to the scoped repository",
+                ),
+                now_ms,
+            );
+        }
+        match contract_pr(node.clone(), parent, scope) {
+            Some(record) if record.provider_id == target.provider_id => {
+                observed(record, data.reason, now_ms)
+            }
+            _ => denied_read(
+                data.reason
+                    .as_deref()
+                    .unwrap_or("GitHub did not return the requested pull request"),
+                now_ms,
+            ),
+        }
+    }
+
+    fn capabilities(&mut self, scope: &ConnectorScope) -> CapabilityReport {
+        use CapabilityKind::{
+            Act, Checks, DiffAndEdit, InlineComments, MergeQueue, ReadChanges, Reviews,
+        };
+        use CapabilitySupport::{LinkOnly, Native, Unsupported};
+        let available = valid_github_host(&scope.host) && repository_parts(scope).is_some();
+        CapabilityReport {
+            scope: scope.clone(),
+            entries: [
+                (
+                    ReadChanges,
+                    Native,
+                    "GitHub GraphQL pull request reads",
+                    &[][..],
+                ),
+                (Checks, Native, "GitHub commit status and checks", &[]),
+                (
+                    Reviews,
+                    LinkOnly,
+                    "open the pull request on GitHub to review",
+                    &[],
+                ),
+                (
+                    InlineComments,
+                    LinkOnly,
+                    "open the pull request on GitHub to comment",
+                    &[],
+                ),
+                (
+                    DiffAndEdit,
+                    LinkOnly,
+                    "open the pull request on GitHub to view or edit the diff",
+                    &[],
+                ),
+                (
+                    MergeQueue,
+                    Unsupported,
+                    "GitHub's native merge queue is not wired into this connector",
+                    &[],
+                ),
+                (
+                    Act(ActionKind::AddLabel),
+                    Unsupported,
+                    "the read connector does not hold the separate action transport",
+                    &["issues: write or pull requests: write"],
+                ),
+            ]
+            .into_iter()
+            .map(|(capability, support, reason, missing)| CapabilityEntry {
+                capability,
+                support: if available { support } else { Unsupported },
+                reason: if available {
+                    reason
+                } else {
+                    "a valid GitHub host and repository scope is required"
+                }
+                .to_owned(),
+                missing_permissions: if available {
+                    missing
+                        .iter()
+                        .map(|permission| (*permission).to_owned())
+                        .collect()
+                } else {
+                    vec![]
+                },
+            })
+            .collect(),
+        }
+    }
+
+    fn act(&mut self, scope: &ConnectorScope, action: &ConnectorAction) -> ActionResult {
+        unsupported_action(&self.capabilities(scope), action)
+    }
+}
+
+struct ContractData {
+    payload: Value,
+    reason: Option<String>,
+    node_not_found: Option<String>,
+}
+
+impl<T: GraphQlTransport> GitHubConnector<T> {
+    fn contract_query<R>(
+        &mut self,
+        scope: &ConnectorScope,
+        query: &str,
+        now_ms: i64,
+    ) -> Result<ContractData, FetchOutcome<R>> {
+        if !valid_github_host(&scope.host) {
+            return Err(denied_read("invalid GitHub host", now_ms));
+        }
+        if !self.budget.can_spend(1, now_ms) {
+            return Err(FetchOutcome::RateLimited {
+                remaining: self.budget.remaining_budget(),
+                reset_at: None,
+                message: "local hourly API budget exhausted".to_owned(),
+                fetched_at_ms: now_ms,
+            });
+        }
+        let raw = execute_scoped_graphql(&mut self.transport, scope, query)
+            .map_err(|error| outcome_from_transport(error, now_ms))?;
+        let root = serde_json::from_str::<Value>(&raw)
+            .map_err(|_| denied_read("invalid JSON response from GitHub GraphQL", now_ms))?;
+        let target = scope.repository.as_deref().unwrap_or(&scope.host);
+        let (payload, rate, reason) = match parse_envelope_root(&root, target, now_ms, true) {
+            ParsedEnvelope::Ok { data, rate } => (data, rate, None),
+            ParsedEnvelope::PartialWithError { data, rate, reason } => (data, rate, Some(reason)),
+            ParsedEnvelope::Terminal(outcome) => return Err(outcome),
+        };
+        if let Some(rate) = rate {
+            self.budget.record(&rate, now_ms);
+        }
+        if self.transport.account_id().is_none()
+            && let Some(account) = &scope.account
+            && !viewer_matches_account(&payload["viewer"], account)
+        {
+            return Err(denied_read(
+                "authenticated GitHub account does not match the selected account",
+                now_ms,
+            ));
+        }
+        let node_not_found = root["errors"].as_array().and_then(|errors| {
+            errors.iter().find_map(|error| {
+                if error["type"] == "NOT_FOUND" && error["path"][0] == "node" {
+                    provider_str(error, "message")
+                } else {
+                    None
+                }
+            })
+        });
+        Ok(ContractData {
+            payload,
+            reason,
+            node_not_found,
+        })
+    }
+}
+
+pub(crate) fn execute_scoped_graphql(
+    transport: &mut impl GraphQlTransport,
+    scope: &ConnectorScope,
+    query: &str,
+) -> Result<String, TransportError> {
+    if let Some(account) = transport.account_id()
+        && (account.provider() != "github"
+            || !scope.host.eq_ignore_ascii_case(account.instance())
+            || scope
+                .account
+                .as_deref()
+                .is_some_and(|selected| selected != account.user_id()))
+    {
+        return Err(TransportError::Failed(
+            "GitHub request is outside the selected account".into(),
+        ));
+    }
+    let repository = if scope.repository.is_some() {
+        Some(
+            repository_parts(scope)
+                .ok_or_else(|| TransportError::Failed("invalid GitHub repository scope".into()))?,
+        )
+    } else {
+        None
+    };
+    if let Some((owner, repo)) = repository {
+        transport.authorize_repository(owner, repo)?;
+    }
+    let result = transport.execute_for_host(&scope.host, query);
+    if let Some((owner, repo)) = repository {
+        transport.authorize_repository(owner, repo)?;
+    }
+    result
+}
+
+pub(crate) fn valid_github_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.split('.').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn contract_repository(scope: &ConnectorScope) -> Option<String> {
+    let (owner, name) = repository_parts(scope)?;
+    Some(format!(
+        "repository(owner:\"{owner}\",name:\"{name}\",followRenames:true)"
+    ))
+}
+
+pub(crate) fn contract_list_query(
+    scope: &ConnectorScope,
+    request: &ListChangedRequest,
+) -> Result<String, &'static str> {
+    let repo = contract_repository(scope)
+        .ok_or("GitHub change listing requires an owner/repository scope")?;
+    if request
+        .cursor
+        .as_deref()
+        .is_some_and(|cursor| !valid_identifier(cursor))
+    {
+        return Err("invalid GitHub page cursor");
+    }
+    let after = after_clause(request.cursor.as_deref());
+    Ok(format!(
+        "query {{ {CONTRACT_RATE_FIELDS} {CONTRACT_VIEWER_FIELDS} {repo} {{ id nameWithOwner pullRequests(first:50, orderBy:{{field:UPDATED_AT,direction:DESC}}{after}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {CONTRACT_PR_FIELDS} }} }} }} }}"
+    ))
+}
+
+pub(crate) fn viewer_matches_account(viewer: &Value, account: &str) -> bool {
+    viewer["id"].as_str() == Some(account)
+        || viewer["databaseId"]
+            .as_u64()
+            .is_some_and(|id| id.to_string() == account)
+}
+
+fn provider_str(value: &Value, key: &str) -> Option<String> {
+    value[key].as_str().map(ToOwned::to_owned)
+}
+
+fn contract_pr(node: Value, parent: &Value, scope: &ConnectorScope) -> Option<ConnectorRecord> {
+    let provider_id = provider_str(&node, "id").filter(|id| valid_identifier(id))?;
+    let number = node["number"].as_u64().filter(|number| *number > 0)?;
+    let repository = provider_str(&node["repository"], "nameWithOwner")
+        .or_else(|| provider_str(parent, "nameWithOwner"));
+    let mut renamed_from = None;
+    let mut transferred_from = None;
+    if let (Some(_), Some(previous), Some(current)) = (
+        parent["id"].as_str(),
+        scope.repository.as_deref(),
+        repository.as_deref(),
+    ) && !current.eq_ignore_ascii_case(previous)
+    {
+        let moved_owner = previous
+            .split_once('/')
+            .zip(current.split_once('/'))
+            .is_some_and(|((old, _), (new, _))| !old.eq_ignore_ascii_case(new));
+        if moved_owner {
+            transferred_from = Some(previous.to_owned());
+        } else {
+            renamed_from = Some(previous.to_owned());
+        }
+    }
+    Some(ConnectorRecord {
+        provider_id,
+        kind: "pull_request".to_owned(),
+        number: Some(number),
+        title: provider_str(&node, "title"),
+        state: provider_str(&node, "state"),
+        url: provider_str(&node, "url"),
+        updated_at: provider_str(&node, "updatedAt"),
+        repository,
+        renamed_from,
+        transferred_from,
+        raw_provider: node,
+    })
+}
+
+fn observed<T>(value: T, reason: Option<String>, now_ms: i64) -> FetchOutcome<T> {
+    match reason {
+        Some(reason) => FetchOutcome::Partial {
+            value,
+            reason,
+            fetched_at_ms: now_ms,
+        },
+        None => FetchOutcome::Complete {
+            value,
+            fetched_at_ms: now_ms,
+        },
+    }
+}
+
 fn terminal_reason<T>(outcome: FetchOutcome<T>) -> String {
     match outcome {
         FetchOutcome::Denied { message, .. }
@@ -633,7 +1739,7 @@ fn terminal_reason<T>(outcome: FetchOutcome<T>) -> String {
     }
 }
 
-fn outcome_from_transport<T>(err: TransportError, now_ms: i64) -> FetchOutcome<T> {
+pub(crate) fn outcome_from_transport<T>(err: TransportError, now_ms: i64) -> FetchOutcome<T> {
     match err {
         TransportError::Offline(msg) => FetchOutcome::Denied {
             message: format!("{OFFLINE_PREFIX}{msg}"),
@@ -782,6 +1888,7 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         .unwrap_or_default();
 
     Some(ProposalRecord {
+        account: None,
         provider_id,
         number,
         title,
@@ -846,4 +1953,234 @@ fn checks_page_query(owner: &str, repo: &str, oid: &str, cursor: &str) -> String
         escape_gql(oid),
         escape_gql(cursor),
     )
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use std::collections::BTreeMap;
+    use std::ffi::OsStr;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MemoryCredentials(Mutex<BTreeMap<String, String>>);
+
+    impl CredentialStore for MemoryCredentials {
+        fn get(&self, key: &str) -> Result<String, TransportError> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .ok_or_else(|| TransportError::Failed("no test credential".into()))
+        }
+
+        fn set(&self, key: &str, token: &str) -> Result<(), TransportError> {
+            self.0.lock().unwrap().insert(key.into(), token.into());
+            Ok(())
+        }
+
+        fn delete(&self, key: &str) -> Result<(), TransportError> {
+            self.0.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn disconnect_deletes_only_this_profiles_credential_and_never_falls_back_to_gh() {
+        let root =
+            std::env::temp_dir().join(format!("sup-credential-scope-{}", std::process::id()));
+        let work = Profile::new(&root, "work").unwrap();
+        let home = Profile::new(&root, "home").unwrap();
+        let account = AccountId::new("github", "github.com", "1").unwrap();
+        let credentials = Arc::new(MemoryCredentials::default());
+        let make = |profile: &Profile, token| {
+            let mut store = SqliteStore::open(profile.database()).unwrap();
+            let key = store.prepare_account_credential(&account).unwrap();
+            store.activate_account(&account).unwrap();
+            let mut transport = GhCliTransport::new(profile.clone(), account.clone()).unwrap();
+            transport.credentials = credentials.clone();
+            credentials.set(&key, token).unwrap();
+            (store, transport)
+        };
+        let (store, transport) = make(&work, "fixture-work");
+        let work_key = transport.credential_key().unwrap();
+        let (other_store, other) = make(&home, "fixture-home");
+        let import = transport.import_command(Some("user"));
+        assert!(import.get_envs().all(|(name, _)| name != "GH_CONFIG_DIR"));
+        assert_eq!(
+            import.get_args().collect::<Vec<_>>(),
+            [
+                "auth",
+                "token",
+                "--no-refresh",
+                "--hostname",
+                "github.com",
+                "--user=user"
+            ]
+        );
+        let command = transport.command(&["api", "user"]).unwrap();
+        let environment = command.get_envs().collect::<BTreeMap<_, _>>();
+        assert!(environment[OsStr::new("GH_TOKEN")] == Some(OsStr::new("fixture-work")));
+        assert_eq!(
+            environment[OsStr::new("GH_CONFIG_DIR")],
+            Some(work.gh_config(&account).as_os_str())
+        );
+        assert_eq!(environment[OsStr::new("GITHUB_TOKEN")], None);
+        assert_eq!(environment[OsStr::new("GH_ENTERPRISE_TOKEN")], None);
+        drop(store);
+        let moved = Profile::new(&root, "moved").unwrap();
+        fs::rename(
+            work.database().parent().unwrap(),
+            moved.database().parent().unwrap(),
+        )
+        .unwrap();
+        let (replacement_store, replacement) = make(&work, "fixture-replacement");
+        assert_ne!(replacement.credential_key().unwrap(), work_key);
+        let mut store = SqliteStore::open(moved.database()).unwrap();
+        let mut transport = GhCliTransport::new(moved, account.clone()).unwrap();
+        transport.credentials = credentials.clone();
+        assert_eq!(transport.credential_key().unwrap(), work_key);
+        assert!(transport.token().is_ok_and(|value| value == "fixture-work"));
+        transport.disconnect_account(&mut store).unwrap();
+        transport.disconnect_account(&mut store).unwrap();
+        assert!(!store.is_account_active(&account).unwrap());
+        assert_eq!(store.account_credential_key(&account).unwrap(), None);
+        assert!(credentials.get(&work_key).is_err());
+        assert!(transport.command(&["api", "user"]).is_err());
+        assert!(other.token().is_ok_and(|value| value == "fixture-home"));
+        assert!(
+            replacement
+                .token()
+                .is_ok_and(|value| value == "fixture-replacement")
+        );
+        drop(store);
+        drop(other_store);
+        drop(replacement_store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_gh_accounts_remain_isolated_and_verify_the_permanent_id() {
+        let root = std::env::temp_dir().join(format!("sup-gh-profiles-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("fake-gh");
+        let original_config = root.join("hosts.yml");
+        fs::write(&original_config, "first\n").unwrap();
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = auth ]; then
+  test "$2 $3 $4 $5" = 'token --no-refresh --hostname github.com'
+  test "${GH_TOKEN-unset}" = unset
+  test "$(cat "${0%/*}/hosts.yml")" = first
+  case "${6-}" in
+    --user=second) printf 'fixture-2\n';;
+    '') printf 'fixture-1\n';;
+    *) exit 1;;
+  esac
+  exit 0
+fi
+test "$1 $2 $3" = 'api --hostname github.com'
+test "${GITHUB_TOKEN-unset}" = unset
+test "${GH_ENTERPRISE_TOKEN-unset}" = unset
+test "${GITHUB_ENTERPRISE_TOKEN-unset}" = unset
+case "${GH_TOKEN-unset}" in
+  fixture-1) id=1;;
+  fixture-2) id=2;;
+  *) exit 1;;
+esac
+test "$(cat "$GH_CONFIG_DIR/id")" = "$id"
+case "$4" in
+  user)
+    if [ -f "${0%/*}/user-error" ]; then
+      cat "${0%/*}/user-error" >&2
+      exit 1
+    fi
+    printf '{"id":%s,"login":"same-display-name"}' "$id";;
+  repos/org/*) printf '{"from_account":%s}' "$id";;
+  *) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let ambient = std::env::var_os("GH_CONFIG_DIR");
+        let profile = Profile::new(&root, "work").unwrap();
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let credentials = Arc::new(MemoryCredentials::default());
+        let build = |store: &mut SqliteStore, id: &str, repository: &str, login| {
+            let account = AccountId::new("github", "github.com", id).unwrap();
+            let path = profile.gh_config(&account);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("id"), id).unwrap();
+            let mut transport = GhCliTransport::new(profile.clone(), account).unwrap();
+            transport.executable = executable.clone();
+            transport.credentials = credentials.clone();
+            transport.connect_account(store, login).unwrap();
+            store
+                .bind_repository(repository, transport.account())
+                .unwrap();
+            transport
+        };
+        let first = build(&mut store, "1", "org/one", None);
+        let second = build(&mut store, "2", "org/two", Some("second"));
+        std::thread::scope(|scope| {
+            let one = scope.spawn(|| first.read_repository("org/one").unwrap());
+            let two = scope.spawn(|| second.read_repository("org/two").unwrap());
+            assert_eq!(one.join().unwrap()["from_account"], 1);
+            assert_eq!(two.join().unwrap()["from_account"], 2);
+        });
+        assert_eq!(std::env::var_os("GH_CONFIG_DIR"), ambient);
+        assert!(first.read_repository("org/two").is_err());
+        assert!(second.connect_account(&mut store, None).is_err());
+        assert_eq!(
+            second.read_repository("org/two").unwrap()["from_account"],
+            2
+        );
+        let first_key = first.credential_key().unwrap();
+        first.disconnect_account(&mut store).unwrap();
+        assert!(credentials.get(&first_key).is_err());
+        assert!(first.read_repository("org/one").is_err());
+        assert_eq!(
+            second.read_repository("org/two").unwrap()["from_account"],
+            2
+        );
+        assert_eq!(fs::read_to_string(&original_config).unwrap(), "first\n");
+        assert!(
+            first
+                .import_token(None)
+                .is_ok_and(|token| token == "fixture-1")
+        );
+        let user_error = root.join("user-error");
+        let mut connector = GitHubConnector::new(second, RateBudget::default_at(0));
+        fs::write(
+            &user_error,
+            "dial tcp: lookup api.github.com: no such host\n",
+        )
+        .unwrap();
+        let outcome = connector.fetch_open_changes("org", "two", 1_000);
+        assert_eq!(
+            with_offline_fallback(outcome, Some((Vec::new(), 400)), 1_000),
+            FetchOutcome::Stale {
+                value: Vec::new(),
+                age_ms: 600,
+                reason: "offline: gh could not connect to GitHub".into(),
+            }
+        );
+        fs::write(&user_error, "gh: Bad credentials (HTTP 401)\n").unwrap();
+        let outcome = connector.fetch_open_changes("org", "two", 1_000);
+        assert_eq!(
+            with_offline_fallback(outcome, Some((Vec::new(), 400)), 1_000).kind(),
+            "denied"
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

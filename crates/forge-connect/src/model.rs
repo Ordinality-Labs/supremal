@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use forge_core::account::AccountId;
+
 /// Default hourly GraphQL point budget (20% of GitHub's 5,000 pts/hr).
 pub const DEFAULT_HOURLY_BUDGET: u32 = 1_000;
 /// Trunk tip poll interval: 30 seconds.
@@ -203,6 +205,7 @@ pub fn merge_revisions(existing: &mut Vec<RevisionRecord>, incoming: RevisionRec
 /// Raw-preserving GitHub pull request / change proposal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposalRecord {
+    pub account: Option<AccountId>,
     pub provider_id: String,
     pub number: u64,
     pub title: String,
@@ -224,6 +227,7 @@ pub struct ProposalRecord {
 /// Trunk tip snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrunkTip {
+    pub account: Option<AccountId>,
     pub branch: String,
     pub oid: String,
     pub committed_at: Option<String>,
@@ -253,5 +257,18 @@ impl std::error::Error for TransportError {}
 
 /// Executes a GitHub GraphQL query string and returns raw JSON.
 pub trait GraphQlTransport {
+    fn account_id(&self) -> Option<&AccountId> {
+        None
+    }
+
+    fn authorize_repository(&self, _owner: &str, _repo: &str) -> Result<(), TransportError> {
+        Ok(())
+    }
+
     fn execute(&mut self, query: &str) -> Result<String, TransportError>;
+
+    /// A transport configured for a single host may use its bound endpoint.
+    fn execute_for_host(&mut self, _host: &str, query: &str) -> Result<String, TransportError> {
+        self.execute(query)
+    }
 }
