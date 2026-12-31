@@ -5,12 +5,14 @@
 
 mod automation;
 pub mod claim;
+mod credentials;
 pub mod error;
 pub mod migrations;
 pub mod profile;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;
+pub mod review;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
