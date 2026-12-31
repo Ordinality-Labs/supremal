@@ -2,7 +2,7 @@ mod http;
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -354,19 +354,15 @@ impl Transfer {
         }
     }
 
-    fn start(
-        &self,
-        mut command: Command,
-    ) -> http::Result<(Option<std::process::ChildStdin>, std::process::ChildStdout)> {
+    fn start(&self, mut command: Command) -> http::Result<std::process::ChildStdout> {
         let mut slot = self.child.lock().unwrap();
         if self.cancelled.load(Ordering::Relaxed) {
             return Err(Fault(408));
         }
         let mut child = command.spawn().map_err(|_| Fault(500))?;
-        let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("Git stdout is piped");
         *slot = Some(child);
-        Ok((stdin, stdout))
+        Ok(stdout)
     }
 
     fn finish(&self) -> http::Result<()> {
@@ -517,22 +513,25 @@ fn handle<'a>(
     if action == GitAction::Write {
         check_receive_pack(&path, transfer)?;
     }
-    let (stdin, mut stdout) =
-        transfer.start(git_command(&path, action, advertise, protocol, limits))?;
-    if let Some(mut stdin) = stdin {
+    let mut command = git_command(&path, action, advertise, protocol, limits);
+    if !advertise {
         if body.expect_continue {
             buffered
                 .get_mut()
                 .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
                 .map_err(Fault::io)?;
         }
+        let mut input = tempfile::tempfile().map_err(|_| Fault(500))?;
         body.copy(
             &mut buffered,
-            &mut stdin,
+            &mut input,
             limits.max_request_body_bytes,
             &mut entry.bytes_in,
         )?;
+        input.rewind().map_err(|_| Fault(500))?;
+        command.stdin(Stdio::from(input));
     }
+    let mut stdout = transfer.start(command)?;
     let mut frame = [0; RESPONSE_PAYLOAD + RESPONSE_OVERHEAD];
     let payload = RESPONSE_PREFIX..RESPONSE_PREFIX + RESPONSE_PAYLOAD;
     let first = stdout
@@ -611,7 +610,7 @@ fn check_receive_pack(path: &Path, transfer: &Transfer) -> http::Result<()> {
         "--get",
         "http.receivepack",
     ]);
-    let (_, stdout) = transfer.start(command)?;
+    let stdout = transfer.start(command)?;
     let mut value = String::new();
     stdout
         .take(8)
@@ -650,9 +649,6 @@ fn git_command(
         git.env("GIT_PROTOCOL", protocol);
     }
     git.arg(".");
-    if !advertise {
-        git.stdin(Stdio::piped());
-    }
     git
 }
 

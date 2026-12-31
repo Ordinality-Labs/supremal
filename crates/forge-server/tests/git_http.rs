@@ -403,6 +403,36 @@ fn deadline_releases_user_slot_without_blocking_other_git_clients() {
 }
 
 #[test]
+fn stock_git_accepts_fetch_negotiation_larger_than_a_pipe_buffer() {
+    let temp = Temp::new();
+    init(&temp.0, "sha1");
+    let server = GitHttpServer::bind(config(
+        &temp.0,
+        json!([token(
+            "reader",
+            "reader",
+            "repo",
+            "test-large",
+            "read",
+            u64::MAX
+        )]),
+    ))
+    .unwrap();
+    let mut body = b"0014command=ls-refs\n0001".to_vec();
+    for index in 0..4096 {
+        let line = format!("ref-prefix refs/heads/branch-{index}\n");
+        write!(&mut body, "{:04x}{line}", line.len() + 4).unwrap();
+    }
+    body.extend(b"0000");
+    assert!(body.len() > 128 * 1024);
+    let mut request = format!("POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer test-large\r\nGit-Protocol: version=2\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    request.extend(body);
+    let response = exchange(&server, &request);
+    assert!(response.starts_with(b"HTTP/1.1 200 "));
+    assert!(response.ends_with(b"0\r\n\r\n"));
+}
+
+#[test]
 fn chunked_gzip_rpc_bounds_wire_and_decompressed_requests() {
     let temp = Temp::new();
     init(&temp.0, "sha1");

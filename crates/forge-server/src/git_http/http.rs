@@ -311,7 +311,7 @@ impl Body {
     pub fn copy(
         self,
         reader: &mut impl BufRead,
-        git: &mut impl Write,
+        destination: &mut impl Write,
         max_bytes: u64,
         received: &mut u64,
     ) -> Result<()> {
@@ -350,7 +350,9 @@ impl Body {
             if count == 0 {
                 return Ok(());
             }
-            git.write_all(&buffer[..count]).map_err(|_| Fault(500))?;
+            destination
+                .write_all(&buffer[..count])
+                .map_err(|_| Fault(500))?;
         }
     }
 }

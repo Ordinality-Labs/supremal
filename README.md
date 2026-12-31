@@ -87,6 +87,8 @@ Use `--max-concurrent-per-user`, `--transfer-timeout-secs`, and
 `--max-memory-mb` to tune the defaults of four transfers per user, five
 minutes per connection, and a 64 MiB Git packing and pack-cache budget.
 The memory budget is not an operating-system process memory limit.
+RPC request bodies are staged in temporary files (up to 1 GiB per request)
+so Git can read the request while its response streams to the client.
 `--json` prints the startup address and URL as JSON.
 
 ## Budget CI and agent jobs
