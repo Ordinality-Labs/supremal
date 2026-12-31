@@ -17,6 +17,7 @@ pub(super) struct Fault {
     pub status: u16,
     code: &'static str,
     message: &'static str,
+    retryable: bool,
 }
 
 impl Fault {
@@ -25,7 +26,13 @@ impl Fault {
             status,
             code,
             message,
+            retryable: matches!(status, 408 | 503),
         }
+    }
+
+    pub fn non_retryable(mut self) -> Self {
+        self.retryable = false;
+        self
     }
 
     pub fn bad_request(message: &'static str) -> Self {
@@ -39,7 +46,7 @@ impl Fault {
     pub fn json(&self) -> Value {
         json!({"schema": SCHEMA, "ok": false, "error": {
             "code": self.code, "message": self.message, "status": self.status,
-            "retryable": matches!(self.status, 408 | 503)
+            "retryable": self.retryable
         }})
     }
 }

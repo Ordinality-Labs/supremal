@@ -202,6 +202,12 @@ fn result(record: &ActionRecord) -> Result<(u16, Value)> {
             "action_refused",
             "action denied by authorization or live checks",
         )),
+        Some(ActionState::NotSent) => Err(Fault::new(
+            503,
+            "action_attempts_exhausted",
+            "action was not applied and no send attempts remain",
+        )
+        .non_retryable()),
         _ => Err(unavailable()),
     }
 }

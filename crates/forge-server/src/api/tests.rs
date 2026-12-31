@@ -376,12 +376,19 @@ impl ActionTransport for Mock {
     fn read_revision(&self, _: &str, _: &str) -> std::result::Result<String, TransportError> {
         Ok("head".into())
     }
-    fn read_effect_applied(&self, _: &ActionPreview) -> std::result::Result<bool, TransportError> {
-        Ok(self.0.load(Ordering::Relaxed) > 0)
+    fn read_effect_applied(
+        &self,
+        preview: &ActionPreview,
+    ) -> std::result::Result<bool, TransportError> {
+        Ok(preview.effect != "not sent" && self.0.load(Ordering::Relaxed) > 0)
     }
-    fn send(&self, _: &ActionPreview) -> std::result::Result<String, TransportError> {
+    fn send(&self, preview: &ActionPreview) -> std::result::Result<String, TransportError> {
         self.0.fetch_add(1, Ordering::Relaxed);
-        Ok("confirmed".into())
+        if preview.effect == "not sent" {
+            Err(TransportError::Failed("test send failed".into()))
+        } else {
+            Ok("confirmed".into())
+        }
     }
 }
 
@@ -429,7 +436,7 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
                 max_class: ActionClass::A1,
                 kinds: vec![ActionKind::AddLabel],
                 expires_at_ms: i64::MAX,
-                rate_limit_count: 1,
+                rate_limit_count: 3,
                 rate_limit_window_ms: 60000,
                 issued_by: "alice".into(),
                 issued_by_role: ActorRole::Human,
@@ -467,4 +474,14 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     let ids = event_ids(&stream);
     assert!(!ids.is_empty());
     assert!(ids.windows(2).all(|pair| pair[1] > pair[0]));
+
+    input["label"] = json!("not sent");
+    let exhausted = post(&server, "exhausted", &input);
+    assert_eq!(exhausted.0, 503);
+    let fault: Value = serde_json::from_str(&exhausted.2).unwrap();
+    assert_eq!(fault["error"]["code"], "action_attempts_exhausted");
+    assert_eq!(fault["error"]["retryable"], false);
+    assert_eq!(sends.load(Ordering::Relaxed), 3);
+    assert_eq!(post(&server, "exhausted", &input), exhausted);
+    assert_eq!(sends.load(Ordering::Relaxed), 3);
 }
