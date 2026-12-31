@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use ctutils::CtEq;
 use forge_store::SqliteStore;
+use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
 use serde_json::{Value, json};
 
 use crate::{claims, views};
@@ -253,7 +254,11 @@ fn reply(
 ) -> Result<(u16, Value)> {
     use contract::Route::*;
     let page = match route {
-        Next | Incidents | Claims | Actions => Some(Page::parse(&params)?),
+        Next | Incidents | Claims | Actions | Reviews | ReviewDrafts => Some(Page::parse(&params)?),
+        DeleteReviewDraft => {
+            params.only(&["id"])?;
+            None
+        }
         _ => {
             params.only(&[])?;
             None
@@ -276,6 +281,57 @@ fn reply(
                 .into_iter()
                 .map(|item| (format!("{:019}", item.id), claims::claim_json(item)));
             views::envelope("claims", true, page.expect("claims page").apply(items))
+        }
+        Reviews => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let items = store.list_review_items().map_err(Fault::store)?;
+            let items = items.into_iter().map(|item| {
+                let source = &item.target.source;
+                let key = json!([
+                    item.kind.next_action() as u8,
+                    source.provider,
+                    source.instance,
+                    source.account,
+                    item.id,
+                ])
+                .to_string();
+                (key, review_item_json(&item))
+            });
+            views::envelope("reviews", true, page.expect("reviews page").apply(items))
+        }
+        ReviewDrafts => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let drafts = store.list_review_drafts().map_err(Fault::store)?;
+            let items = drafts
+                .into_iter()
+                .map(|draft| (draft.id.clone(), review_draft_json(&draft)));
+            views::envelope(
+                "reviews draft list",
+                true,
+                page.expect("drafts page").apply(items),
+            )
+        }
+        SaveReviewDraft => {
+            let draft = parse_review_draft(&request.body(stream, buffered)?)
+                .map_err(|_| Fault::bad_request("invalid review draft"))?;
+            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
+            store.save_review_draft(&draft).map_err(Fault::store)?;
+            views::envelope("reviews draft save", true, review_draft_json(&draft))
+        }
+        DeleteReviewDraft => {
+            let id = params
+                .get("id")
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| Fault::bad_request("review draft id is required"))?;
+            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
+            if !store.delete_review_draft(id).map_err(Fault::store)? {
+                return Err(Fault::new(404, "not_found", "unknown review draft"));
+            }
+            views::envelope(
+                "reviews draft delete",
+                true,
+                json!({"id": id, "deleted": true}),
+            )
         }
         Actions => {
             let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
