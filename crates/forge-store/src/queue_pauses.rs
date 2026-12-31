@@ -83,7 +83,12 @@ impl SqliteStore {
     }
 
     pub fn queue_pause_warnings(&self) -> Result<Vec<String>, StoreError> {
-        if self.schema_version()? < 2 {
+        let has_queue_pauses: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'queue_pauses')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_queue_pauses {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(
