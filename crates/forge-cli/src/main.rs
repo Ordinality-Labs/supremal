@@ -12,6 +12,7 @@ mod budget;
 mod claim;
 mod classify;
 mod diff;
+mod export;
 mod fixture;
 mod packet;
 mod profile;
@@ -21,6 +22,7 @@ mod result;
 mod review;
 mod routing;
 mod runner;
+mod runner_report;
 mod serve;
 mod stop;
 mod suggest;
@@ -112,6 +114,9 @@ fn main() -> ExitCode {
     }
     if command == "diff" {
         return diff::run(rest);
+    }
+    if matches!(command, "export" | "restore" | "backup") {
+        return export::run(command, rest);
     }
     if command == "refresh" {
         return refresh::run(rest);
@@ -351,10 +356,10 @@ fn cmd_incident(json: bool) -> ExitCode {
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {
-    let config = StorageConfig::load(&StorageConfig::data_root(
-        SqliteStore::configured_path().as_deref(),
-    ));
-    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref());
+    let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
+    let config = StorageConfig::load(&data_root);
+    let backup = forge_store::backup::BackupState::load_optional(&data_root);
+    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
     if json {
         println!("{response}");
     } else {
