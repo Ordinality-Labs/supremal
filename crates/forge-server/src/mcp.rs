@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::claims;
 use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name};
+use crate::why::{WhyReplay, render_change_json_with_freshness, unknown};
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_TEXT_BYTES: usize = 4_096;
 
@@ -141,6 +142,23 @@ pub fn dispatch_tool_with_context(
     request_json: &str,
     ctx: &McpContext,
 ) -> Result<String, String> {
+    dispatch_with_context_and_replay(name, request_json, ctx, None)
+}
+
+fn dispatch_with_replay(
+    name: &str,
+    request_json: &str,
+    replay: Option<&WhyReplay>,
+) -> Result<String, String> {
+    dispatch_with_context_and_replay(name, request_json, &McpContext::default(), replay)
+}
+
+fn dispatch_with_context_and_replay(
+    name: &str,
+    request_json: &str,
+    ctx: &McpContext,
+    replay: Option<&WhyReplay>,
+) -> Result<String, String> {
     match name {
         "forge_trunk" => {
             let reason = if ctx.freshness.observed_at_ms.is_none() {
@@ -176,17 +194,27 @@ pub fn dispatch_tool_with_context(
             Ok(Envelope::new("next", true, ctx.freshness, &data).to_string())
         }
         "forge_why" => {
-            let change = extract_json_string(request_json, "change").unwrap_or_default();
-            let decision = resolve_decision(&change, ctx);
-            let untrusted_change = untrusted_json("change_id", &change, MAX_TEXT_BYTES);
-            let data = format!(
-                r#"{{"step":"{}","reason_code":"{}","do_not_push":{},"evidence_age_ms":{},"untrusted_context":[{untrusted_change}]}}"#,
-                decision.step.as_str(),
-                decision.reason_code,
-                decision.do_not_push,
-                decision.evidence_age_ms,
-            );
-            Ok(Envelope::new("why", true, ctx.freshness, &data).to_string())
+            let request = serde_json::from_str::<Value>(request_json).unwrap_or_default();
+            let change = request["params"]["arguments"]["change"]
+                .as_str()
+                .or_else(|| request["change"].as_str())
+                .unwrap_or_default();
+            let explanation = match replay {
+                Some(replay) => replay.explain(change),
+                None => {
+                    let mut explanation = unknown(change);
+                    let decision = resolve_decision(change, ctx);
+                    explanation.step = decision.step;
+                    explanation.reason_code = decision.reason_code;
+                    explanation.do_not_push = decision.do_not_push;
+                    explanation.evidence_age_ms = decision.evidence_age_ms;
+                    explanation
+                }
+            };
+            Ok(render_change_json_with_freshness(
+                &explanation,
+                ctx.freshness,
+            ))
         }
         "forge_packet" => {
             let change = extract_json_string(request_json, "change").unwrap_or_default();
@@ -226,11 +254,21 @@ pub fn serve_stdio<R: BufRead, W: Write>(reader: R, writer: W) -> std::io::Resul
 pub struct ClaimSession<'a> {
     store: ClaimStore,
     actor: Actor<'a>,
+    why_replay: Option<WhyReplay>,
 }
 
 impl<'a> ClaimSession<'a> {
     pub fn new(store: ClaimStore, actor: Actor<'a>) -> Self {
-        Self { store, actor }
+        Self {
+            store,
+            actor,
+            why_replay: None,
+        }
+    }
+
+    pub fn with_why_replay(mut self, replay: WhyReplay) -> Self {
+        self.why_replay = Some(replay);
+        self
     }
 
     pub fn handle_jsonrpc_line(&mut self, line: &str) -> Option<String> {
@@ -296,7 +334,7 @@ impl<'a> ClaimSession<'a> {
                     .to_string();
                     (envelope, !ok)
                 } else {
-                    match dispatch_tool(name, line) {
+                    match dispatch_with_replay(name, line, self.why_replay.as_ref()) {
                         Ok(data) => (data, false),
                         Err(error) => (error, true),
                     }
@@ -513,6 +551,9 @@ mod tests {
         let request = r#"{"log_excerpt":"Authorization: BeArEr\tabc.X-Y+Z/=; end"}"#;
         let response = dispatch_tool("forge_packet", request).unwrap();
         assert!(response.contains(r#""text":"Authorization: [REDACTED]; end""#));
+        let request = r#"{"log_excerpt":"untrusted Forgejo token eyJMockHeader.eyJMockPayload.fakeSignature; end"}"#;
+        let response = dispatch_tool("forge_packet", request).unwrap();
+        assert!(response.contains(r#""text":"untrusted Forgejo token [REDACTED]; end""#));
         assert_eq!(redact_log_secrets(""), "");
         assert_eq!(redact_log_secrets("Unicode 🦀 Bearer"), "Unicode 🦀 Bearer");
 
@@ -533,6 +574,20 @@ mod tests {
 
         let wrapped = untrusted_json("job_log", &big, MAX_TEXT_BYTES);
         assert!(wrapped.contains(r#""truncated":true"#));
+    }
+
+    #[test]
+    fn why_uses_only_host_configured_replay_and_top_level_tool_arguments() {
+        let replay = WhyReplay::read(std::io::Cursor::new(
+            r#"{"kind":"pr_landed","number":42,"timestamp_ms":1,"sequence":0}"#,
+        ))
+        .unwrap();
+        let request = r#"{"params":{"arguments":{"nested":{"change":"99"},"change":"42","events":"not-a-host-configured-path"}}}"#;
+        let without_replay = dispatch_tool("forge_why", request).unwrap();
+        assert!(without_replay.contains("\"reason_text\":\"unknown\""));
+        let with_replay = dispatch_with_replay("forge_why", request, Some(&replay)).unwrap();
+        assert!(with_replay.contains("\"reason_code\":\"landed\""));
+        assert!(with_replay.contains("\"text\":\"#42\""));
     }
 
     #[test]

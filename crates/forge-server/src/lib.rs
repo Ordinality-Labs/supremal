@@ -1,10 +1,13 @@
 //! Local forge server, stdio MCP, and background service state.
 
+pub mod api;
 pub mod claims;
 pub mod mcp;
 pub mod packet;
 pub mod service;
+pub mod views;
 pub mod web;
+pub mod why;
 
 pub use mcp::{
     BoundedText, ChangeDecisionItem, MAX_TEXT_BYTES, MCP_PROTOCOL_VERSION, McpContext,
