@@ -366,6 +366,11 @@ fn sqlite_contains_only_refs_through_refresh_revocation_and_logout() {
     .unwrap();
     let mut db = SqliteStore::open(&path).unwrap();
     assert_eq!(db.credential_refs().unwrap(), vec![row.clone()]);
+    let suffix = row
+        .id
+        .strip_prefix("cred_")
+        .expect("option-safe credential ID");
+    assert_eq!(suffix.len(), 43);
     assert_eq!(row.provider_user_id, "42");
     assert_eq!(row.expires_at_ms, Some(63_000));
     assert_eq!(secrets.0.len(), 1);
@@ -492,7 +497,7 @@ fn signing_in_again_reuses_the_reference_even_when_deleting_it_would_fail() {
 #[cfg(windows)]
 #[test]
 fn windows_credential_manager_round_trips_a_generic_credential() {
-    let id = loopback::random_id().unwrap();
+    let id = format!("cred_{}", loopback::random_id().unwrap());
     let mut store = OsCredentialStore;
     let data = SecretString::new("sample credential".to_owned());
     store.put(&id, &data).unwrap();

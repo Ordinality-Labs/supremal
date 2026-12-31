@@ -25,6 +25,7 @@ impl CredentialStore for OsCredentialStore {
 }
 
 fn validate(id: &str) -> Result<(), AuthError> {
+    let id = id.strip_prefix("cred_").unwrap_or(id);
     if id.len() == 43
         && id
             .bytes()

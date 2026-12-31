@@ -363,7 +363,7 @@ pub fn sign_in(
     open_database: impl FnOnce() -> Result<SqliteStore, StoreError>,
     prompt: impl FnOnce(SignInPrompt<'_>),
 ) -> Result<CredentialRef, AuthError> {
-    let id = loopback::random_id()?;
+    let id = loopback::random_id().map(|suffix| format!("cred_{suffix}"))?;
     let probe = SecretString::new("supremal-store-check".to_owned());
     secrets.put(&id, &probe)?;
     secrets.delete(&id)?;
