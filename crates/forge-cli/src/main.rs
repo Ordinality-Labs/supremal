@@ -2,6 +2,7 @@ use std::env;
 use std::process::ExitCode;
 
 mod packet;
+mod refresh;
 mod rehearsal;
 mod suggest;
 
@@ -62,6 +63,9 @@ fn main() -> ExitCode {
     let rest = &args[1..];
     if command == "packet" {
         return packet::run(rest);
+    }
+    if command == "refresh" {
+        return refresh::run(rest);
     }
     if command == "rehearse" || (command == "next" && rest.iter().any(|arg| arg == "--head")) {
         return rehearsal::run(command, rest);

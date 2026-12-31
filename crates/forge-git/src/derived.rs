@@ -126,6 +126,15 @@ impl ManagedMirror {
         trusted_trunk: &str,
         heads: &[&str],
     ) -> Result<Option<DerivedPatch>> {
+        self.resolve_derived_candidate(trusted_trunk, heads, false)
+    }
+
+    pub(crate) fn resolve_derived_candidate(
+        &self,
+        trusted_trunk: &str,
+        heads: &[&str],
+        keep_empty_patch: bool,
+    ) -> Result<Option<DerivedPatch>> {
         if heads.is_empty() {
             return Ok(None);
         }
@@ -341,7 +350,7 @@ impl ManagedMirror {
                 "--",
             ],
         )?;
-        if patch.is_empty() {
+        if patch.is_empty() && !keep_empty_patch {
             return Ok(None);
         }
         Ok(Some(DerivedPatch {

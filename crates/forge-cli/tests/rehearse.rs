@@ -83,6 +83,41 @@ fn json(out: &Output, command: &str, ok: bool) -> Value {
 }
 
 #[test]
+fn refresh_resolves_head_from_current_checkout_when_reopening_mirror() {
+    let repo = Repo::new();
+    repo.branch("conflicting", "branch\n");
+    repo.git(&["switch", "main"]);
+    fs::write(repo.0.join("path.txt"), "trunk\n").unwrap();
+    repo.git(&["add", "path.txt"]);
+    repo.git(&["commit", "-m", "trunk"]);
+
+    let data_dir = repo.0.join("refresh data");
+    let refresh = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .arg("refresh")
+            .arg(&repo.0)
+            .arg(&data_dir)
+            .args(["main", "HEAD", "near", "no-incident"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        json(&out, "refresh", true)
+    };
+    assert_eq!(refresh()["reason"], "clean_text_merge");
+    repo.git(&["switch", "conflicting"]);
+    let packet = refresh();
+    assert_eq!(packet["status"], "agent_packet");
+    assert_eq!(
+        packet["untrusted_conflict_paths"],
+        serde_json::json!(["path.txt"])
+    );
+}
+
+#[test]
 fn rehearsal_discovers_heads_caches_pairs_and_surfaces_queue_guidance() {
     let repo = Repo::new();
     repo.branch("first", "first\n");
