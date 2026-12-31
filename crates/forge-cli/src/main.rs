@@ -8,8 +8,13 @@ use forge_server::query::{
     ChangeDecision, QueryOptions, actor_str, next_step_str, query_next, query_why,
 };
 
+mod claim;
+mod packet;
+mod refresh;
 mod rehearsal;
+mod stop;
 mod suggest;
+mod web;
 
 const SCHEMA: &str = "ordinality.forge.v1";
 const DEFAULT_STORE_PATH: &str = ".supremal/supremal.db";
@@ -35,6 +40,12 @@ fn main() -> ExitCode {
     if args.is_empty() {
         println!("Usage: {NAME} --version [--json]");
         return ExitCode::from(EXIT_OK);
+    }
+
+    match args[0].as_str() {
+        "stop" => return stop::run(&args[1..]),
+        "resume" => return stop::resume(&args[1..]),
+        _ => {}
     }
 
     // Preserve exact legacy --version [--json] behavior.
@@ -68,6 +79,22 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_FAILED);
     }
     let rest = &args[1..];
+    if matches!(
+        command,
+        "claim" | "claims" | "delegate" | "heartbeat" | "release" | "takeover"
+    ) || (command == "mcp" && rest.iter().any(|arg| arg == "--actor" || arg == "--human"))
+    {
+        return claim::run(command, rest);
+    }
+    if command == "packet" {
+        return packet::run(rest);
+    }
+    if command == "refresh" {
+        return refresh::run(rest);
+    }
+    if command == "ui" {
+        return web::run(rest);
+    }
     if command == "rehearse" || (command == "next" && rest.iter().any(|arg| arg == "--head")) {
         return rehearsal::run(command, rest);
     }
@@ -150,6 +177,14 @@ fn main() -> ExitCode {
 
     let store_path = resolve_store_path(store_override);
 
+    if matches!(command, "init" | "trunk" | "next" | "incident")
+        || (command == "why" && !positional.is_empty())
+        || (command == "suggest" && positional == ["order"])
+        || (command == "report" && positional == ["landing"])
+    {
+        warn_on_startup_pause();
+    }
+
     match command {
         "init" => cmd_init(json),
         "trunk" => cmd_trunk(json, fail_on_broken),
@@ -182,6 +217,17 @@ fn resolve_store_path(cli_override: Option<PathBuf>) -> PathBuf {
         return PathBuf::from(env_path);
     }
     PathBuf::from(DEFAULT_STORE_PATH)
+}
+
+fn warn_on_startup_pause() {
+    match forge_store::queue_pause_warnings() {
+        Ok(warnings) => {
+            for warning in warnings {
+                eprintln!("WARNING: {}. Run sup doctor.", redact_secrets(&warning));
+            }
+        }
+        Err(_) => eprintln!("WARNING: could not read queue pause state. Run sup doctor."),
+    }
 }
 
 fn emit_json(command: &str, ok: bool, data_json: &str) {
@@ -384,7 +430,28 @@ fn cmd_incident(json: bool) -> ExitCode {
 
 fn cmd_doctor(json: bool) -> ExitCode {
     let findings = r#"[{"check":"stalled_reads","status":"ok","value":"0","next_step":"none"},{"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"},{"check":"disk_use","status":"ok","value":"0B","next_step":"none"},{"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run sup init to configure a repository"},{"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}]"#;
+    let (mut warnings, next_step) = match forge_store::queue_pause_warnings() {
+        Ok(warnings) => (warnings, "check the Mergify queue with the operator"),
+        Err(_) => (
+            vec!["could not read local queue pause state".to_owned()],
+            "check access to the Supremal store",
+        ),
+    };
+    for warning in &mut warnings {
+        *warning = redact_secrets(warning);
+    }
     if json {
+        let mut findings: Vec<serde_json::Value> =
+            serde_json::from_str(findings).expect("valid static doctor findings");
+        findings.extend(warnings.iter().map(|warning| {
+            serde_json::json!({
+                "check": "queue_pause",
+                "status": "warning",
+                "value": warning,
+                "next_step": next_step,
+            })
+        }));
+        let findings = serde_json::Value::Array(findings);
         emit_json(
             "doctor",
             true,
@@ -399,6 +466,9 @@ fn cmd_doctor(json: bool) -> ExitCode {
             "  api_allowance_left: unknown (not_connected) -> next: run sup init to configure a repository"
         );
         println!("  endpoints_contacted: ok (none) -> next: none");
+        for warning in warnings {
+            println!("  WARNING: {warning} -> next: {next_step}");
+        }
     }
     ExitCode::from(EXIT_OK)
 }

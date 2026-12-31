@@ -1,8 +1,11 @@
-//! Local forge server, shared read-side query facade, read-only stdio MCP server, and background service state.
+//! Local forge server, shared read-side query facade, stdio MCP, and background service state.
 
+pub mod claims;
 pub mod mcp;
+pub mod packet;
 pub mod query;
 pub mod service;
+pub mod web;
 
 pub use mcp::{
     BoundedText, MAX_TEXT_BYTES, MCP_PROTOCOL_VERSION, READ_ONLY_TOOLS, SCHEMA, bound_text,
