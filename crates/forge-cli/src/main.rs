@@ -26,10 +26,12 @@ mod packet;
 mod profile;
 mod refresh;
 mod rehearsal;
+mod rehearse;
 mod result;
 mod review;
 mod routing;
 mod runner;
+mod runner_report;
 mod serve;
 mod stop;
 mod suggest;
@@ -156,7 +158,9 @@ fn main() -> ExitCode {
             "--base" | "--mirror-dir" | "--now-ms" | "--store"
         )
     });
-    if (command == "rehearse" && !uses_offline_rehearse)
+    if (command == "rehearse"
+        && !uses_offline_rehearse
+        && rest.iter().any(|arg| is_git_rehearsal_arg(arg)))
         || (command == "next" && rest.iter().any(|arg| arg == "--head"))
     {
         return rehearsal::run(command, rest);
@@ -198,14 +202,19 @@ fn main() -> ExitCode {
                 }
                 i += 1;
             }
-            "--input" if command == "suggest" && input.is_none() => {
+            "--input" if matches!(command, "suggest" | "rehearse") && input.is_none() => {
                 let Some(path) = rest.get(i + 1).filter(|path| !path.starts_with('-')) else {
-                    return suggest::usage();
+                    return if command == "rehearse" {
+                        rehearse::usage()
+                    } else {
+                        suggest::usage()
+                    };
                 };
                 input = Some(path.as_str());
                 i += 1;
             }
             "--input" if command == "suggest" => return suggest::usage(),
+            "--input" if command == "rehearse" => return rehearse::usage(),
             "--fail-on" => {
                 if command != "trunk" {
                     eprintln!("--fail-on is only supported by trunk");
@@ -316,6 +325,7 @@ fn main() -> ExitCode {
                 i += 1;
             }
             other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
+            other if other.starts_with('-') && command == "rehearse" => return rehearse::usage(),
             other if other.starts_with('-') => {
                 eprintln!("Usage: {NAME} --version [--json]");
                 return ExitCode::from(EXIT_FAILED);
@@ -355,7 +365,11 @@ fn main() -> ExitCode {
         }
         "why" => cmd_why(&engine, json_flag, &positional),
         "incident" => cmd_incident(&engine, json_flag),
-        "rehearse" => cmd_rehearse(&engine, json_flag, base_rev.as_deref(), &positional),
+        "rehearse" if uses_offline_rehearse => {
+            cmd_rehearse(&engine, json_flag, base_rev.as_deref(), &positional)
+        }
+        "rehearse" if positional.is_empty() => rehearse::run(json_flag, input),
+        "rehearse" => rehearse::usage(),
         "doctor" => cmd_doctor(&engine, json_flag),
         "suggest" if positional == ["order"] => suggest::run(json_flag, input),
         "suggest" => suggest::usage(),
@@ -390,6 +404,19 @@ fn resolve_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
     }
     let default_path = PathBuf::from(".supremal").join("forge.db");
     default_path.exists().then_some(default_path)
+}
+
+fn is_git_rehearsal_arg(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--repo"
+            | "--trunk"
+            | "--head"
+            | "--db"
+            | "--max-heads"
+            | "--timeout-secs"
+            | "--landing-order"
+    )
 }
 
 fn warn_on_startup_pause() {
