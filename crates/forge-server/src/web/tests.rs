@@ -144,6 +144,43 @@ fn rejects_other_hosts_and_origins_and_non_read_requests() {
 }
 
 #[test]
+fn port_80_accepts_default_port_forms_only_for_matching_loopback_hosts() {
+    let mut server = WebServer::bind(0, &Views::default()).unwrap();
+    server.port = 80;
+    let auth = format!("Authorization: Bearer {}", server.session_token());
+    let status = |host: &str, origin: &str| {
+        server
+            .route(&format!(
+                "GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n{auth}"
+            ))
+            .0
+    };
+    for (bare, explicit) in [
+        ("127.0.0.1", "127.0.0.1:80"),
+        ("localhost", "localhost:80"),
+        ("[::1]", "[::1]:80"),
+    ] {
+        for host in [bare, explicit] {
+            for authority in [bare, explicit] {
+                assert_eq!(status(host, &format!("http://{authority}")), "200 OK");
+            }
+        }
+    }
+    for (host, origin) in [
+        ("127.0.0.1:8080", "http://127.0.0.1"),
+        ("127.0.0.1", "http://127.0.0.1:8080"),
+        ("localhost", "http://127.0.0.1"),
+        (
+            "localhost.attacker.invalid",
+            "http://localhost.attacker.invalid:80",
+        ),
+        ("[::1]", "https://[::1]"),
+    ] {
+        assert_eq!(status(host, origin), "403 Forbidden");
+    }
+}
+
+#[test]
 fn landing_prioritizes_groups_and_retains_required_row_data() {
     let mut fixture = snapshot();
     fixture["landing"]["groups"]

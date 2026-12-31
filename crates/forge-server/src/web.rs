@@ -243,6 +243,7 @@ impl Views {
 
 pub struct WebServer {
     listener: TcpListener,
+    port: u16,
     host: String,
     origin: String,
     session_token: String,
@@ -253,11 +254,13 @@ pub struct WebServer {
 impl WebServer {
     pub fn bind(port: u16, views: &Views) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
-        let host = listener.local_addr()?.to_string();
+        let address = listener.local_addr()?;
+        let host = address.to_string();
         let origin = format!("http://{host}");
         let session_token = token::generate()?;
         Ok(Self {
             listener,
+            port: address.port(),
             host,
             origin,
             session_token,
@@ -335,8 +338,8 @@ impl WebServer {
         else {
             return BAD_REQUEST;
         };
-        let mut host = false;
-        let mut origin = false;
+        let mut host = None;
+        let mut origin = None;
         let mut authorized = false;
         for line in lines {
             let Some((name, value)) = line.split_once(':') else {
@@ -344,15 +347,13 @@ impl WebServer {
             };
             let value = value.trim();
             if name.eq_ignore_ascii_case("host") {
-                if host || value != self.host {
+                if host.replace(value).is_some() {
                     return FORBIDDEN;
                 }
-                host = true;
             } else if name.eq_ignore_ascii_case("origin") {
-                if origin || value != self.origin {
+                if origin.replace(value).is_some() {
                     return FORBIDDEN;
                 }
-                origin = true;
             } else if name.eq_ignore_ascii_case("sec-fetch-site")
                 && matches!(value, "cross-site" | "same-site")
             {
@@ -365,7 +366,15 @@ impl WebServer {
                 });
             }
         }
-        if !host {
+        let Some(host) = host.and_then(|host| self.loopback_authority(host)) else {
+            return FORBIDDEN;
+        };
+        if let Some(origin) = origin
+            && origin
+                .strip_prefix("http://")
+                .and_then(|authority| self.loopback_authority(authority))
+                != Some(host)
+        {
             return FORBIDDEN;
         }
         if let Some(token) = path.strip_prefix("/?token=") {
@@ -396,6 +405,19 @@ impl WebServer {
             _ => return ("404 Not Found", TEXT, "Not found.", false),
         };
         ("200 OK", content_type, body, false)
+    }
+
+    fn loopback_authority<'a>(&self, value: &'a str) -> Option<&'a str> {
+        if self.port == 80 {
+            let bare = value.strip_suffix(":80").unwrap_or(value);
+            match bare {
+                "127.0.0.1" | "[::1]" => Some(bare),
+                name if name.eq_ignore_ascii_case("localhost") => Some("localhost"),
+                _ => None,
+            }
+        } else {
+            (value == self.host).then_some(value)
+        }
     }
 }
 
