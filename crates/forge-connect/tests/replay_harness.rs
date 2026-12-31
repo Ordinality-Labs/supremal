@@ -358,7 +358,7 @@ fn replays_pinned_ordinality_window_with_replay_clock() {
             (ts, value)
         })
         .collect();
-    assert_eq!(events.len(), 63_580);
+    assert_eq!(events.len(), 63_895);
 
     let expected_json: Value = serde_json::from_str(
         &std::fs::read_to_string(fixture_path("ordinality-2026-12-28/expected.json"))
@@ -507,7 +507,11 @@ fn replays_pinned_ordinality_window_with_replay_clock() {
                     landed_count += 1;
                 }
             }
-            "batch_opened" | "batch_check" | "landing_replay" | "linux_gate_snapshot" => {}
+            "batch_opened"
+            | "batch_check"
+            | "landing_replay"
+            | "linux_gate_snapshot"
+            | "pairwise_conflict" => {}
             other => panic!("unexpected event kind in pinned window: {other}"),
         }
     }

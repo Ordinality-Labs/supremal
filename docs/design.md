@@ -290,9 +290,16 @@ An **account** is a provider, an instance and that provider's permanent user ID.
 | GitHub | `gh`, with one `GH_CONFIG_DIR` per account | Device flow |
 | GitLab | `glab` | Device flow |
 | Forgejo | None | Authorization code with PKCE on a loopback address; it has no device flow |
-| Azure DevOps | `az` | Decided when the connector is built |
+| Azure DevOps | `az` | No separate flow; see [Azure DevOps authentication](azure-devops.md#authentication) |
 
-When a provider's CLI is reused, Supremal never sees the token. Direct tokens live in Windows Credential Manager, the macOS Keychain or Secret Service on Linux. The database holds only a reference.
+Supremal imports an existing GitHub CLI credential at the operator's request,
+verifies the permanent user ID, and stores its own copy in Windows Credential
+Manager, the macOS Keychain or Secret Service on Linux. It passes the
+credential to the isolated `gh` child and deletes its own copy on
+disconnect without changing the original login. The profile database holds a
+stable keyring reference per account, not the token. A profile move preserves
+that reference. Profiles created with schema 9 must upgrade at their original
+location before moving so the migration can retain their original keyring keys.
 
 Every request resolves one account from the repository binding or an explicit choice. If two would fit, it stops and asks.
 
@@ -336,6 +343,13 @@ Each role has its own small interface with operations in Supremal's terms, such 
 | Relationships (rebuildable) | Repeatable upsert, tagged with source revision | SQLite tables | CognoDB |
 | Search (rebuildable) | Same | SQLite full-text | SpannerCG for code |
 | Secrets | Protected by the operating system | System credential store | None |
+
+Local backend names are `sqlite`, `bare-git`, `filesystem`, `sqlite-tables`,
+`sqlite-fts`, and `system-credential-store`, respectively. To explicitly select a
+backend, put a section such as `"records": { "backend": "sqlite" }` in
+`storage.json` in the Supremal data directory, or set `SUPREMAL_STORAGE_CONFIG` to
+the path of another configuration file. Omitted roles use their local defaults.
+`sup doctor` reports the selected backends and whether each role is authoritative.
 
 What the alternatives need:
 

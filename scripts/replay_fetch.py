@@ -3,6 +3,7 @@
 
 import argparse
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -15,9 +16,14 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from replay_check import BAD, LINUX_GATE, REQUIRED, RATCHET_JOBS, redact, scan
+try:
+    from replay_check import BAD, LINUX_GATE, REQUIRED, RATCHET_JOBS, redact, scan
+except ModuleNotFoundError:
+    from scripts.replay_check import BAD, LINUX_GATE, REQUIRED, RATCHET_JOBS, redact, scan
 
 PIN = "628e9a62e3edff15302dc28a9d4418ae164aaa2c"
+AUTHOR_HASH_PREFIX = "supremal-author:"
+MERGE_PR_RE = re.compile(r"^Merge pull request #(\d+)\b")
 REPO = 'repository(owner:"Ordinality-Labs",name:"ordinality")'
 BATCH_WINDOWS = [
     ("2026-12-29T00:00:00Z", "2026-12-29T14:00:00Z"),
@@ -60,6 +66,17 @@ def ts(text):
     return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp())
 
 
+def hash_author(login):
+    if not login:
+        return None
+    return hashlib.sha256(f"{AUTHOR_HASH_PREFIX}{login}".encode("utf-8")).hexdigest()[:12]
+
+
+def merge_pr_number(subject):
+    match = MERGE_PR_RE.search(subject or "")
+    return int(match[1]) if match else None
+
+
 def after(cursor):
     return ",after:" + json.dumps(cursor) if cursor else ""
 
@@ -92,7 +109,7 @@ def fetch_prs():
         if match and len(parents.split()) == 2:
             merges.append((int(match[1]), sha, *parents.split()))
     fields = (
-        "createdAt mergedAt mergeCommit{oid} commits(first:50){pageInfo{hasNextPage} "
+        "createdAt mergedAt author{login} mergeCommit{oid} commits(first:50){pageInfo{hasNextPage} "
         "nodes{commit{oid committedDate statusCheckRollup{" + contexts() + "}}}}"
     )
     prs = []
@@ -109,7 +126,9 @@ def fetch_prs():
                 dict(oid=c["oid"], at=c["committedDate"], checks=checks_of(c["oid"], c["statusCheckRollup"]))
                 for c in commits
             ]
-            prs.append(dict(number=number, opened=pr["createdAt"], merged=pr["mergedAt"], landed_on=base, commits=revisions))
+            author = (pr.get("author") or {}).get("login")
+            prs.append(dict(number=number, opened=pr["createdAt"], merged=pr["mergedAt"],
+                            landed_on=base, author=author, commits=revisions))
     return prs
 
 
@@ -209,6 +228,45 @@ def reported_conflicts(prs, times, syncs):
     return rows
 
 
+def pairwise_conflicts(prs, env):
+    """Non-clean pairwise merges across overlapping PRs in the window."""
+    ordered = sorted(prs, key=lambda pr: pr["number"])
+    meta = {}
+    for pr in ordered:
+        number = pr["number"]
+        opened, merged = ts(pr["opened"]), ts(pr["merged"])
+        first = pr["commits"][0]
+        head = first["oid"]
+        head_at = max(opened, ts(first["at"]))
+        base = git("merge-base", pr["landed_on"], head).strip()
+        touched = set(git("diff", "--name-only", base, head).splitlines())
+        meta[number] = (opened, merged, head, head_at, touched)
+
+    def check_pair_group(index):
+        na = ordered[index]["number"]
+        opened_a, merged_a, head_a, head_a_at, touched_a = meta[na]
+        partners = []
+        for j in range(index + 1, len(ordered)):
+            nb = ordered[j]["number"]
+            opened_b, merged_b, head_b, head_b_at, touched_b = meta[nb]
+            if opened_a <= merged_b and opened_b <= merged_a and (touched_a & touched_b):
+                partners.append((nb, head_b, head_b_at, touched_b))
+        if not partners:
+            return []
+        results = merge_all(head_a, [head_b for _, head_b, _, _ in partners], env)
+        found = []
+        for (nb, _, head_b_at, touched_b), (clean, paths) in zip(partners, results):
+            if clean:
+                continue
+            shared = sorted(path for path in paths if path in touched_a and path in touched_b)
+            if shared:
+                found.append(dict(pr_a=na, pr_b=nb, head_a_at=head_a_at, head_b_at=head_b_at, paths=shared))
+        return found
+
+    with ThreadPoolExecutor(12) as pool:
+        return [item for group in pool.map(check_pair_group, range(len(ordered))) for item in group]
+
+
 def compute(root):
     prs, line = json.loads((root / "prs.json").read_text()), main_line()
     position = {h: i for i, (h, _) in enumerate(line)}
@@ -236,14 +294,19 @@ def compute(root):
 
     try:
         with ThreadPoolExecutor(12) as pool:
-            conflicts = dict(reported=list(pool.map(replay, reported)), landed=list(pool.map(replay, landed)))
+            conflicts = dict(
+                reported=list(pool.map(replay, reported)),
+                landed=list(pool.map(replay, landed)),
+            )
+        conflicts["pairwise"] = pairwise_conflicts(prs, env)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     wanted = {m["oid"] for m in json.loads((root / "main.json").read_text())}
     ratchet = run_ratchet([(h, t) for h, t in line if h in wanted], str(root / "worktree"))
     (root / "conflicts.json").write_text(json.dumps(conflicts))
     (root / "ratchet.json").write_text(json.dumps(ratchet))
-    print("reported conflicts", len(reported), "| landed heads", len(landed), "| main commits checked", len(ratchet))
+    print("reported conflicts", len(reported), "| landed heads", len(landed),
+          "| pairwise conflicts", len(conflicts["pairwise"]), "| main commits checked", len(ratchet))
 
 
 def run_ratchet(tips, tree):
@@ -283,8 +346,7 @@ def event_stream(prs, batches, tips, ratchet, conflicts, line, subjects):
 
     for record in ratchet:
         oid = record["oid"]
-        landing = re.search(r"^Merge pull request #(\d+)\b", subjects[oid])
-        add(record["at"], "main", oid=oid, landing_pr=int(landing[1]) if landing else None,
+        add(record["at"], "main", oid=oid, landing_pr=merge_pr_number(subjects.get(oid, "")),
             ratchet_broken=record["broken"], ratchet_files=[redact(path) for path in record["files"]])
 
     for order, batch in enumerate(batches):
@@ -300,7 +362,7 @@ def event_stream(prs, batches, tips, ratchet, conflicts, line, subjects):
     for pr in prs:
         number, opened, merged = pr["number"], ts(pr["opened"]), ts(pr["merged"])
         merged_at[number] = merged
-        add(opened, "pr_opened", number=number)
+        add(opened, "pr_opened", number=number, author_hash=hash_author(pr.get("author")))
         for i, revision in enumerate(pr["commits"]):
             committed = max(opened, ts(revision["at"]))
             add(committed, "revision", number=number, index=i, oid=revision["oid"], committed_at=committed)
@@ -319,12 +381,18 @@ def event_stream(prs, batches, tips, ratchet, conflicts, line, subjects):
             latest_base = line[result["stop"] - 1][1]
             at = max(latest_base, sibling_at or 0, result.get("told", merged_at[number]))
             fact = dict(number=number, head=result["head"], tried=result["tried"],
-                        breaker_at=breaker[1] if breaker else None)
+                        breaker_at=breaker[1] if breaker else None,
+                        breaker_pr=merge_pr_number(subjects.get(breaker[0], "")) if breaker else None)
             if group == "reported":
                 fact.update(source_order=order, head_at=result["at"], reported_at=result["told"],
                             predictable=result.get("predictable", False), sibling_at=sibling_at,
                             paths=[redact(path) for path in result["paths"]])
             add(at, kind, **fact)
+
+    for pair in conflicts.get("pairwise", []):
+        at = max(pair["head_a_at"], pair["head_b_at"])
+        add(at, "pairwise_conflict", pr_a=pair["pr_a"], pr_b=pair["pr_b"],
+            paths=[redact(path) for path in pair["paths"]])
 
     # The history query recorded verdicts, but not their completion times.
     add(max(row["timestamp_ms"] for row in rows) // 1000, "linux_gate_snapshot",

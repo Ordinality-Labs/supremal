@@ -1,0 +1,1053 @@
+//! Forgejo and Gitea REST connector.
+
+pub(crate) mod http;
+
+use std::fmt;
+
+use serde_json::{Value, json};
+
+use crate::github::outcome_from_transport;
+use crate::model::{
+    CheckEntry, FetchOutcome, ProposalRecord, RevisionRecord, TransportError, TrunkTip,
+    merge_revisions,
+};
+
+pub use http::{CurlForgejoTransport, ForgejoHttpResponse, ForgejoHttpTransport};
+
+const PAGE_LIMIT: u32 = 50;
+const MAX_PAGES: u32 = 20;
+const NO_QUEUE: &str = "Forgejo and Gitea do not provide a native merge queue; Supremal can still rehearse and judge the trunk locally";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForgeFlavor {
+    Forgejo,
+    Gitea,
+}
+
+pub fn detect_flavor(version: &str) -> ForgeFlavor {
+    branded_flavor(version).unwrap_or(ForgeFlavor::Gitea)
+}
+
+fn branded_flavor(version: &str) -> Option<ForgeFlavor> {
+    let version = version.to_ascii_lowercase();
+    if version.contains("forgejo") || version.contains("+gitea-") {
+        Some(ForgeFlavor::Forgejo)
+    } else if version.contains("gitea") {
+        Some(ForgeFlavor::Gitea)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostIdentity {
+    pub flavor: ForgeFlavor,
+    pub version: String,
+    pub base_url: String,
+    pub user_id: Option<u64>,
+    pub login: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilitySupport {
+    Native,
+    Delegated,
+    LinkOnly,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityEntry {
+    pub name: &'static str,
+    pub support: CapabilitySupport,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCapabilities {
+    pub flavor: ForgeFlavor,
+    pub entries: Vec<CapabilityEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedActionError {
+    pub action: String,
+    pub reason: String,
+}
+
+impl fmt::Display for UnsupportedActionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.action, self.reason)
+    }
+}
+
+impl std::error::Error for UnsupportedActionError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryRecord {
+    pub provider_id: String,
+    pub full_name: String,
+    pub owner: String,
+    pub name: String,
+    pub default_branch: String,
+    pub html_url: String,
+    pub clone_url: String,
+    pub private: bool,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewRecord {
+    pub id: u64,
+    pub author: Option<String>,
+    pub state: String,
+    pub body: String,
+    pub commit_id: Option<String>,
+    pub submitted_at: Option<String>,
+    pub dismissed: Option<bool>,
+    pub stale: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentRecord {
+    pub id: u64,
+    pub author: Option<String>,
+    pub body: String,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub path: Option<String>,
+    pub line: Option<u64>,
+    pub side: Option<CommentSide>,
+    pub commit_id: Option<String>,
+    pub is_inline: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentSide {
+    Old,
+    New,
+}
+
+pub struct ForgejoConnector<T> {
+    transport: T,
+    base_url: String,
+    authenticated: bool,
+    flavor: ForgeFlavor,
+}
+
+impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
+    /// Set the expected flavor before identification (also used for unbranded versions).
+    pub fn new(
+        transport: T,
+        base_url: &str,
+        flavor: ForgeFlavor,
+        authenticated: bool,
+    ) -> Result<Self, TransportError> {
+        let base_url = base_url.trim_end_matches('/');
+        let valid_authority = base_url.split_once("://").is_some_and(|(scheme, rest)| {
+            matches!(scheme, "http" | "https")
+                && rest
+                    .split('/')
+                    .next()
+                    .is_some_and(|host| !host.is_empty() && !host.contains('@'))
+        });
+        if !valid_authority
+            || base_url.contains(['?', '#', '\\'])
+            || base_url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(TransportError::Failed(
+                "invalid Forgejo/Gitea base URL".to_owned(),
+            ));
+        }
+        Ok(Self {
+            transport,
+            base_url: base_url.to_owned(),
+            authenticated,
+            flavor,
+        })
+    }
+
+    pub fn identify(&mut self, now_ms: i64) -> FetchOutcome<HostIdentity> {
+        let version = match self.read("/version").and_then(|(v, _)| {
+            field(&v, "version")
+                .filter(|s| !s.is_empty())
+                .ok_or(ReadError::Invalid("version"))
+        }) {
+            Ok(version) => version,
+            Err(err) => return err.outcome("/version", now_ms),
+        };
+        if let Some(flavor) = branded_flavor(&version) {
+            self.flavor = flavor;
+        }
+        let mut identity = HostIdentity {
+            flavor: self.flavor,
+            version,
+            base_url: self.base_url.clone(),
+            user_id: None,
+            login: None,
+        };
+        if self.authenticated {
+            let account = self.read("/user").and_then(|(v, _)| {
+                v["id"]
+                    .as_u64()
+                    .zip(field(&v, "login"))
+                    .ok_or(ReadError::Invalid("account"))
+            });
+            match account {
+                Ok((id, login)) => {
+                    identity.user_id = Some(id);
+                    identity.login = Some(login);
+                }
+                Err(err) => return err.outcome("/user", now_ms),
+            }
+        }
+        complete(identity, now_ms)
+    }
+
+    pub fn capabilities(&self) -> HostCapabilities {
+        let native = [
+            "repositories",
+            "pull_requests",
+            "revisions",
+            "commit_statuses",
+            "reviews",
+            "comments",
+            "inline_comments",
+            "merge_pull_request",
+            "labels",
+        ];
+        let entries = native
+            .into_iter()
+            .map(|name| CapabilityEntry {
+                name,
+                support: CapabilitySupport::Native,
+                reason: None,
+            })
+            .chain(self.unsupported_actions())
+            .collect();
+        HostCapabilities {
+            flavor: self.flavor,
+            entries,
+        }
+    }
+
+    pub fn unsupported_actions(&self) -> Vec<CapabilityEntry> {
+        ["merge_queue", "merge_queue_pause", "merge_queue_resume"]
+            .into_iter()
+            .map(|name| CapabilityEntry {
+                name,
+                support: CapabilitySupport::Unsupported,
+                reason: Some(NO_QUEUE.to_owned()),
+            })
+            .collect()
+    }
+
+    pub fn check_action_supported(&self, action: &str) -> Result<(), UnsupportedActionError> {
+        match self
+            .capabilities()
+            .entries
+            .into_iter()
+            .find(|entry| entry.name == action)
+        {
+            Some(entry) if entry.support != CapabilitySupport::Unsupported => Ok(()),
+            entry => Err(UnsupportedActionError {
+                action: action.to_owned(),
+                reason: entry
+                    .and_then(|e| e.reason)
+                    .unwrap_or_else(|| "capability is not declared by this connector".to_owned()),
+            }),
+        }
+    }
+
+    pub fn get_repository(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        now_ms: i64,
+    ) -> FetchOutcome<RepositoryRecord> {
+        self.item(&repository_path(owner, repo), repository, now_ms)
+    }
+
+    pub fn get_trunk_tip(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        now_ms: i64,
+    ) -> FetchOutcome<TrunkTip> {
+        let path = format!(
+            "{}/branches/{}",
+            repository_path(owner, repo),
+            segment(branch)
+        );
+        let tip = self.read(&path).and_then(|(v, _)| {
+            let commit = &v["commit"];
+            let oid = field(commit, "id").ok_or(ReadError::Invalid("branch commit"))?;
+            Ok(TrunkTip {
+                account: None,
+                branch: branch.to_owned(),
+                oid,
+                committed_at: field(commit, "timestamp"),
+                checks: Vec::new(),
+                checks_complete: false,
+            })
+        });
+        let mut tip = match tip {
+            Ok(tip) => tip,
+            Err(err) => return err.outcome(&path, now_ms),
+        };
+        let (checks, reason) =
+            checks_with_completeness(self.get_commit_statuses(owner, repo, &tip.oid, now_ms));
+        tip.checks = checks;
+        tip.checks_complete = reason.is_none();
+        finish(tip, reason, now_ms)
+    }
+
+    pub fn list_pull_requests(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        state: &str,
+        page: u32,
+        limit: u32,
+        now_ms: i64,
+    ) -> FetchOutcome<Vec<ProposalRecord>> {
+        let path = format!(
+            "{}/pulls?state={}&page={page}&limit={limit}",
+            repository_path(owner, repo),
+            segment(state)
+        );
+        if page == 0 || limit == 0 {
+            return ReadError::Invalid("pagination (page and limit must be positive)")
+                .outcome(&path, now_ms);
+        }
+        match self.read_page(&path, proposal) {
+            Ok(mut batch) => {
+                if (page > 1 && batch.read != 0)
+                    || batch
+                        .total
+                        .map_or(batch.read >= u64::from(limit), |total| batch.read < total)
+                {
+                    add_reason(&mut batch.reason, "pull request list is paginated");
+                }
+                finish_list(batch.items, batch.reason, now_ms)
+            }
+            Err(err) => err.outcome(&path, now_ms),
+        }
+    }
+
+    pub fn get_pull_request(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        now_ms: i64,
+    ) -> FetchOutcome<ProposalRecord> {
+        let path = pull_path(owner, repo, number);
+        let mut proposal = match self
+            .read(&path)
+            .and_then(|(v, _)| proposal(&v).ok_or(ReadError::Invalid("pull request")))
+        {
+            Ok(proposal) => proposal,
+            Err(err) => return err.outcome(&path, now_ms),
+        };
+        let Some(oid) = &proposal.head_oid else {
+            return finish(
+                proposal,
+                Some("pull request head is missing".to_owned()),
+                now_ms,
+            );
+        };
+        let (checks, reason) =
+            checks_with_completeness(self.get_commit_statuses(owner, repo, oid, now_ms));
+        proposal.checks_complete = reason.is_none();
+        proposal.revisions.push(RevisionRecord {
+            oid: oid.clone(),
+            committed_at: None,
+            replaced_by: None,
+            checks: checks.clone(),
+            checks_complete: proposal.checks_complete,
+        });
+        proposal.checks = checks;
+        finish(proposal, reason, now_ms)
+    }
+
+    pub fn list_pull_request_revisions(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        existing: &[RevisionRecord],
+        now_ms: i64,
+    ) -> FetchOutcome<Vec<RevisionRecord>> {
+        let pull = pull_path(owner, repo, number);
+        let path = format!("{pull}/commits");
+        let (commits, mut reason) = match self.read_pages(&path, revision, PageCount::Exact) {
+            Ok(result) => result,
+            Err(err) => return err.outcome(&path, now_ms),
+        };
+        if commits.is_empty() && reason.is_none() {
+            return finish_list(commits, None, now_ms);
+        }
+
+        // Do not use the order of the commit list to choose the proposal's head.
+        let head = match self.read(&pull) {
+            Ok((v, _)) => field(&v["head"], "sha").filter(|oid| !oid.is_empty()),
+            Err(err) => {
+                add_reason(&mut reason, &err.message());
+                None
+            }
+        };
+        let mut revisions = existing.to_vec();
+        if let Some(oid) = head {
+            let head_commit = commits.iter().find(|commit| commit.oid == oid);
+            if head_commit.is_none() {
+                add_reason(
+                    &mut reason,
+                    "pull request head is missing from the commit list",
+                );
+            }
+            let commits_complete = reason.is_none();
+            let (checks, checks_reason) =
+                checks_with_completeness(self.get_commit_statuses(owner, repo, &oid, now_ms));
+            let incoming = RevisionRecord {
+                oid,
+                committed_at: head_commit.and_then(|commit| commit.committed_at.clone()),
+                replaced_by: None,
+                checks,
+                checks_complete: checks_reason.is_none(),
+            };
+            if let Some(checks_reason) = checks_reason {
+                add_reason(&mut reason, &checks_reason);
+            }
+
+            let mut heads = Vec::new();
+            if commits_complete
+                && let Some(old) = revisions.last()
+                && !commits.iter().any(|commit| commit.oid == old.oid)
+            {
+                // The PR list excludes commits already in its base. Compare the old head
+                // against the new one directly before treating its absence as a rewrite.
+                match self.has_commits_beyond(owner, repo, &incoming.oid, &old.oid) {
+                    Ok(true) => heads.extend(revisions.pop()),
+                    Ok(false) => {}
+                    Err(err) => add_reason(&mut reason, &err.message()),
+                }
+            }
+            revisions.retain(|commit| commit.oid != incoming.oid);
+            extend_revisions(
+                &mut revisions,
+                commits
+                    .into_iter()
+                    .filter(|commit| commit.oid != incoming.oid),
+            );
+            merge_revisions(&mut heads, incoming);
+            revisions.extend(heads);
+        } else {
+            add_reason(&mut reason, "pull request head is missing");
+            let previous_head_index = revisions.len().checked_sub(1);
+            extend_revisions(&mut revisions, commits);
+            if let Some(index) = previous_head_index {
+                revisions[index..].rotate_left(1);
+            }
+        }
+        finish_list(revisions, reason, now_ms)
+    }
+
+    fn has_commits_beyond(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<bool, ReadError> {
+        let path = format!(
+            "{}/compare/{}...{}?verification=false&files=false",
+            repository_path(owner, repo),
+            segment(base),
+            segment(head)
+        );
+        let (result, _) = self.read(&path)?;
+        result["total_commits"]
+            .as_u64()
+            .map(|total| total > 0)
+            .ok_or(ReadError::Invalid("commit comparison"))
+    }
+
+    pub fn get_commit_statuses(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        now_ms: i64,
+    ) -> FetchOutcome<Vec<CheckEntry>> {
+        let path = format!(
+            "{}/commits/{}/status",
+            repository_path(owner, repo),
+            segment(sha)
+        );
+        self.list(&path, check, PageCount::Exact, now_ms)
+    }
+
+    pub fn list_reviews(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        now_ms: i64,
+    ) -> FetchOutcome<Vec<ReviewRecord>> {
+        self.list(
+            &format!("{}/reviews", pull_path(owner, repo, number)),
+            review,
+            PageCount::IncludesHiddenReviews,
+            now_ms,
+        )
+    }
+
+    pub fn list_comments(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        now_ms: i64,
+    ) -> FetchOutcome<Vec<CommentRecord>> {
+        let path = issue_comments_path(owner, repo, number);
+        let (mut comments, mut reason) =
+            match self.read_pages(&path, |v| comment(v, false), PageCount::Exact) {
+                Ok(result) => result,
+                Err(err) => return err.outcome(&path, now_ms),
+            };
+        let reviews_path = format!("{}/reviews", pull_path(owner, repo, number));
+        match self.read_pages(&reviews_path, review, PageCount::IncludesHiddenReviews) {
+            Ok((reviews, review_reason)) => {
+                if let Some(review_reason) = review_reason {
+                    add_reason(&mut reason, &review_reason);
+                }
+                for review in reviews {
+                    let path = format!("{reviews_path}/{}/comments", review.id);
+                    match self.read_page(&path, |v| comment(v, true)) {
+                        Ok(inline) => {
+                            comments.extend(inline.items);
+                            if let Some(inline_reason) = inline.reason {
+                                add_reason(&mut reason, &inline_reason);
+                            }
+                            if inline.total.is_some_and(|total| inline.read < total) {
+                                add_reason(&mut reason, "inline comment list is truncated");
+                            }
+                        }
+                        Err(err) => add_reason(&mut reason, &err.message()),
+                    }
+                }
+            }
+            Err(err) => add_reason(&mut reason, &err.message()),
+        }
+        finish_list(comments, reason, now_ms)
+    }
+
+    pub fn create_commit_status(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        context: &str,
+        state: &str,
+        description: &str,
+    ) -> Result<CheckEntry, TransportError> {
+        let path = format!("{}/statuses/{}", repository_path(owner, repo), segment(sha));
+        self.write_record(
+            &path,
+            &json!({"context": context, "state": state, "description": description}),
+            check,
+        )
+    }
+
+    pub fn create_comment(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> Result<CommentRecord, TransportError> {
+        self.write_record(
+            &issue_comments_path(owner, repo, number),
+            &json!({"body": body}),
+            |v| comment(v, false),
+        )
+    }
+
+    pub fn submit_review(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        event: &str,
+        body: &str,
+        expected_head_sha: Option<&str>,
+    ) -> Result<ReviewRecord, TransportError> {
+        let mut payload = json!({"event": event, "body": body});
+        if let Some(sha) = expected_head_sha {
+            payload["commit_id"] = json!(sha);
+        }
+        self.write_record(
+            &format!("{}/reviews", pull_path(owner, repo, number)),
+            &payload,
+            review,
+        )
+    }
+
+    pub fn merge_pull_request(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        method: &str,
+        expected_head_sha: Option<&str>,
+    ) -> Result<(), TransportError> {
+        self.check_action_supported("merge_pull_request")
+            .map_err(|err| TransportError::Failed(err.to_string()))?;
+        let mut payload = json!({"Do": method});
+        if let Some(sha) = expected_head_sha {
+            payload["head_commit_id"] = json!(sha);
+        }
+        self.post(
+            &format!("{}/merge", pull_path(owner, repo, number)),
+            &payload,
+        )
+        .map(|_| ())
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}/api/v1{path}", self.base_url)
+    }
+
+    fn read(&mut self, path: &str) -> Result<(Value, Option<u64>), ReadError> {
+        let response = self
+            .transport
+            .request("GET", &self.url(path), None)
+            .map_err(ReadError::Transport)?;
+        if !(200..300).contains(&response.status) {
+            return Err(ReadError::Http(response.status));
+        }
+        let value = serde_json::from_str(&response.body).map_err(|_| ReadError::Invalid("JSON"))?;
+        Ok((value, response.total_count))
+    }
+
+    fn item<V>(
+        &mut self,
+        path: &str,
+        parse: impl FnOnce(&Value) -> Option<V>,
+        now_ms: i64,
+    ) -> FetchOutcome<V> {
+        match self
+            .read(path)
+            .and_then(|(v, _)| parse(&v).ok_or(ReadError::Invalid("record")))
+        {
+            Ok(value) => complete(value, now_ms),
+            Err(err) => err.outcome(path, now_ms),
+        }
+    }
+
+    fn read_page<V>(
+        &mut self,
+        path: &str,
+        parse: impl Fn(&Value) -> Option<V>,
+    ) -> Result<Page<V>, ReadError> {
+        let (value, header_total) = self.read(path)?;
+        let statuses = value.get("statuses");
+        let array = if let Some(v) = statuses {
+            if v.is_null() && value["total_count"].as_u64() == Some(0) {
+                &[]
+            } else {
+                v.as_array()
+                    .map(Vec::as_slice)
+                    .ok_or(ReadError::Invalid("status list"))?
+            }
+        } else {
+            value
+                .as_array()
+                .map(Vec::as_slice)
+                .ok_or(ReadError::Invalid("list"))?
+        };
+        let items: Vec<_> = array.iter().filter_map(parse).collect();
+        let reason =
+            (items.len() < array.len()).then(|| "response contained malformed records".to_owned());
+        Ok(Page {
+            items,
+            read: array.len() as u64,
+            total: header_total.or_else(|| value["total_count"].as_u64()),
+            reason,
+        })
+    }
+
+    fn read_pages<V>(
+        &mut self,
+        path: &str,
+        parse: impl Fn(&Value) -> Option<V>,
+        page_count: PageCount,
+    ) -> Result<(Vec<V>, Option<String>), ReadError> {
+        let mut items = Vec::new();
+        let mut reason = None;
+        let mut read = 0;
+        let mut total = None;
+        for page in 1..=MAX_PAGES {
+            let paged_path = format!("{path}?page={page}&limit={PAGE_LIMIT}");
+            let batch = match self.read_page(&paged_path, &parse) {
+                Ok(batch) => batch,
+                Err(err) if page == 1 => return Err(err),
+                Err(err) => {
+                    add_reason(&mut reason, &err.message());
+                    return Ok((items, reason));
+                }
+            };
+            if total
+                .zip(batch.total)
+                .is_some_and(|(old, current)| old != current)
+            {
+                add_reason(
+                    &mut reason,
+                    "provider result count changed during pagination",
+                );
+            }
+            total = batch.total.or(total);
+            read += batch.read;
+            items.extend(batch.items);
+            if let Some(malformed) = batch.reason {
+                add_reason(&mut reason, &malformed);
+            }
+            if total.is_some_and(|total| read >= total) {
+                return Ok((items, reason));
+            }
+            if batch.read == 0 {
+                match page_count {
+                    PageCount::Exact if total.is_some_and(|total| read < total) => {
+                        add_reason(&mut reason, "provider returned fewer records than reported");
+                    }
+                    PageCount::IncludesHiddenReviews
+                        if total.is_some_and(|total| u64::from(page * PAGE_LIMIT) < total) =>
+                    {
+                        // Visibility is applied after pagination, so an entire page can be hidden.
+                        continue;
+                    }
+                    _ => {}
+                }
+                return Ok((items, reason));
+            }
+        }
+        add_reason(&mut reason, "pagination safety limit reached");
+        Ok((items, reason))
+    }
+
+    fn list<V>(
+        &mut self,
+        path: &str,
+        parse: impl Fn(&Value) -> Option<V>,
+        page_count: PageCount,
+        now_ms: i64,
+    ) -> FetchOutcome<Vec<V>> {
+        match self.read_pages(path, parse, page_count) {
+            Ok((items, reason)) => finish_list(items, reason, now_ms),
+            Err(err) => err.outcome(path, now_ms),
+        }
+    }
+
+    fn post(&mut self, path: &str, body: &Value) -> Result<String, TransportError> {
+        let response = self
+            .transport
+            .request("POST", &self.url(path), Some(body))?;
+        if !(200..300).contains(&response.status) {
+            return Err(TransportError::Failed(
+                ReadError::Http(response.status).message(),
+            ));
+        }
+        Ok(response.body)
+    }
+
+    fn write_record<V>(
+        &mut self,
+        path: &str,
+        body: &Value,
+        parse: impl FnOnce(&Value) -> Option<V>,
+    ) -> Result<V, TransportError> {
+        let response = self.post(path, body)?;
+        serde_json::from_str(&response)
+            .ok()
+            .and_then(|v| parse(&v))
+            .ok_or_else(|| {
+                TransportError::Failed("invalid Forgejo/Gitea response record".to_owned())
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PageCount {
+    Exact,
+    IncludesHiddenReviews,
+}
+
+struct Page<T> {
+    items: Vec<T>,
+    read: u64,
+    total: Option<u64>,
+    reason: Option<String>,
+}
+
+enum ReadError {
+    Transport(TransportError),
+    Http(u16),
+    Invalid(&'static str),
+}
+
+impl ReadError {
+    fn message(&self) -> String {
+        match self {
+            Self::Transport(err) => err.to_string(),
+            Self::Http(status) => format!("Forgejo/Gitea API returned HTTP {status}"),
+            Self::Invalid(kind) => format!("invalid Forgejo/Gitea response: {kind}"),
+        }
+    }
+
+    fn outcome<T>(self, target: &str, fetched_at_ms: i64) -> FetchOutcome<T> {
+        let message = self.message();
+        match self {
+            Self::Transport(err) => outcome_from_transport(err, fetched_at_ms),
+            Self::Http(404) => FetchOutcome::Deleted {
+                target: target.to_owned(),
+                message,
+                fetched_at_ms,
+            },
+            Self::Http(429) => FetchOutcome::RateLimited {
+                remaining: 0,
+                reset_at: None,
+                message,
+                fetched_at_ms,
+            },
+            _ => FetchOutcome::Denied {
+                message,
+                fetched_at_ms,
+            },
+        }
+    }
+}
+
+fn complete<T>(value: T, fetched_at_ms: i64) -> FetchOutcome<T> {
+    FetchOutcome::Complete {
+        value,
+        fetched_at_ms,
+    }
+}
+
+fn finish<T>(value: T, reason: Option<String>, fetched_at_ms: i64) -> FetchOutcome<T> {
+    match reason {
+        Some(reason) => FetchOutcome::Partial {
+            value,
+            reason,
+            fetched_at_ms,
+        },
+        None => complete(value, fetched_at_ms),
+    }
+}
+
+fn finish_list<T>(
+    value: Vec<T>,
+    reason: Option<String>,
+    fetched_at_ms: i64,
+) -> FetchOutcome<Vec<T>> {
+    if value.is_empty() && reason.is_none() {
+        FetchOutcome::Empty { fetched_at_ms }
+    } else {
+        finish(value, reason, fetched_at_ms)
+    }
+}
+
+fn checks_with_completeness(
+    outcome: FetchOutcome<Vec<CheckEntry>>,
+) -> (Vec<CheckEntry>, Option<String>) {
+    match outcome {
+        FetchOutcome::Complete { value, .. } => (value, None),
+        FetchOutcome::Empty { .. } => (Vec::new(), None),
+        FetchOutcome::Partial { value, reason, .. } | FetchOutcome::Stale { value, reason, .. } => {
+            (value, Some(reason))
+        }
+        FetchOutcome::Denied { message, .. }
+        | FetchOutcome::Deleted { message, .. }
+        | FetchOutcome::RateLimited { message, .. } => (Vec::new(), Some(message)),
+    }
+}
+
+fn add_reason(reason: &mut Option<String>, detail: &str) {
+    if let Some(reason) = reason {
+        reason.push_str("; ");
+        reason.push_str(detail);
+    } else {
+        *reason = Some(detail.to_owned());
+    }
+}
+
+fn segment(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'~')
+            || (byte == b'.' && !matches!(value, "." | ".."))
+        {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+fn repository_path(owner: &str, repo: &str) -> String {
+    format!("/repos/{}/{}", segment(owner), segment(repo))
+}
+
+fn pull_path(owner: &str, repo: &str, number: u64) -> String {
+    format!("{}/pulls/{number}", repository_path(owner, repo))
+}
+
+fn issue_comments_path(owner: &str, repo: &str, number: u64) -> String {
+    format!("{}/issues/{number}/comments", repository_path(owner, repo))
+}
+
+fn field(v: &Value, name: &str) -> Option<String> {
+    v[name].as_str().map(ToOwned::to_owned)
+}
+
+fn repository(v: &Value) -> Option<RepositoryRecord> {
+    Some(RepositoryRecord {
+        provider_id: v["id"].as_u64()?.to_string(),
+        full_name: field(v, "full_name")?,
+        owner: field(&v["owner"], "login")?,
+        name: field(v, "name")?,
+        default_branch: field(v, "default_branch")?,
+        html_url: field(v, "html_url")?,
+        clone_url: field(v, "clone_url")?,
+        private: v["private"].as_bool()?,
+        archived: v["archived"].as_bool()?,
+    })
+}
+
+fn proposal(v: &Value) -> Option<ProposalRecord> {
+    let state = field(v, "state")?;
+    let state = if state == "closed" && v["merged"].as_bool() == Some(true) {
+        "merged".to_owned()
+    } else {
+        state
+    };
+    Some(ProposalRecord {
+        account: None,
+        provider_id: v["id"].as_u64()?.to_string(),
+        number: v["number"].as_u64()?,
+        title: field(v, "title")?,
+        state,
+        url: field(v, "html_url")?,
+        head_oid: field(&v["head"], "sha").filter(|s| !s.is_empty()),
+        base_ref: field(&v["base"], "ref")?,
+        updated_at: field(v, "updated_at")?,
+        is_draft: v["draft"].as_bool().unwrap_or(false),
+        review_decision: None,
+        mergeable: v["mergeable"].as_bool().map(|m| {
+            if m {
+                "MERGEABLE".to_owned()
+            } else {
+                "CONFLICTING".to_owned()
+            }
+        }),
+        merge_state_status: None,
+        labels: v["labels"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| field(item, "name"))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        labels_complete: true,
+        checks: Vec::new(),
+        checks_complete: false,
+        revisions: Vec::new(),
+    })
+}
+
+fn revision(v: &Value) -> Option<RevisionRecord> {
+    Some(RevisionRecord {
+        oid: field(v, "sha")?,
+        committed_at: field(&v["commit"]["committer"], "date"),
+        replaced_by: None,
+        checks: Vec::new(),
+        checks_complete: false,
+    })
+}
+
+fn extend_revisions(
+    revisions: &mut Vec<RevisionRecord>,
+    incoming: impl IntoIterator<Item = RevisionRecord>,
+) {
+    for revision in incoming {
+        if let Some(old) = revisions.iter_mut().find(|old| old.oid == revision.oid) {
+            if revision.committed_at.is_some() {
+                old.committed_at = revision.committed_at;
+            }
+        } else {
+            revisions.push(revision);
+        }
+    }
+}
+
+fn check(v: &Value) -> Option<CheckEntry> {
+    Some(CheckEntry {
+        name: field(v, "context")?,
+        title: field(v, "description"),
+        status: Some(field(v, "status")?),
+        conclusion: None,
+        started_at: field(v, "created_at"),
+        completed_at: None,
+    })
+}
+
+fn review(v: &Value) -> Option<ReviewRecord> {
+    Some(ReviewRecord {
+        id: v["id"].as_u64()?,
+        author: field(&v["user"], "login"),
+        state: field(v, "state")?,
+        body: field(v, "body")?,
+        commit_id: field(v, "commit_id").filter(|s| !s.is_empty()),
+        submitted_at: field(v, "submitted_at"),
+        dismissed: v["dismissed"].as_bool(),
+        stale: v["stale"].as_bool(),
+    })
+}
+
+fn comment(v: &Value, is_inline: bool) -> Option<CommentRecord> {
+    let location = is_inline
+        .then(|| {
+            v["position"]
+                .as_u64()
+                .filter(|line| *line > 0)
+                .map(|line| (line, CommentSide::New))
+                .or_else(|| {
+                    v["original_position"]
+                        .as_u64()
+                        .filter(|line| *line > 0)
+                        .map(|line| (line, CommentSide::Old))
+                })
+        })
+        .flatten();
+    Some(CommentRecord {
+        id: v["id"].as_u64()?,
+        author: field(&v["user"], "login"),
+        body: field(v, "body")?,
+        created_at: field(v, "created_at"),
+        updated_at: field(v, "updated_at"),
+        path: is_inline.then(|| field(v, "path")).flatten(),
+        line: location.map(|(line, _)| line),
+        side: location.map(|(_, side)| side),
+        commit_id: is_inline.then(|| field(v, "commit_id")).flatten(),
+        is_inline,
+    })
+}

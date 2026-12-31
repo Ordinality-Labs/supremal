@@ -1,6 +1,6 @@
 //! Read-only Model Context Protocol (MCP) server over stdio (Design §17).
 //!
-//! Exposes `forge_trunk`, `forge_next`, `forge_why`, and `forge_packet`.
+//! Exposes `forge_trunk`, `forge_next`, `forge_why`, `forge_packet`, and `forge_rehearse`.
 //! Every piece of repository, PR, branch, or log text is explicitly tagged as
 //! untrusted and kept separate from Supremal's own answer.
 
@@ -8,18 +8,31 @@ use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 
 use forge_core::claim::Actor;
+use forge_core::packet::redact_secrets;
+use forge_core::rehearsal::{
+    ConflictEdge, ConflictGraph, DEFAULT_HEAD_LIMIT, DEFAULT_SMALL_CHANGE_THRESHOLD,
+    DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
+    UnrehearsedReason, advise_rehearsal,
+};
 use forge_store::claim::ClaimStore;
 use serde_json::{Value, json};
 
 use crate::claims;
 use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name};
+use crate::why::{WhyReplay, render_change_json, unknown};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_TEXT_BYTES: usize = 4_096;
 
-/// Read-only MCP tool names exposed in F1.
-pub const READ_ONLY_TOOLS: [&str; 4] = ["forge_trunk", "forge_next", "forge_why", "forge_packet"];
+/// Read-only MCP tool names exposed in F1/F2.
+pub const READ_ONLY_TOOLS: [&str; 5] = [
+    "forge_trunk",
+    "forge_next",
+    "forge_why",
+    "forge_packet",
+    "forge_rehearse",
+];
 
 /// Bounded text wrapper for output cut to a maximum byte size.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,7 +89,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
         "notifications/initialized" => return None,
         "ping" => format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#),
         "tools/list" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}}]}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}},{{"name":"forge_rehearse","description":"Read-only A0: advise deterministic conflict-graph landing order, derived-file rules, and combining suggestions with untrusted IDs and paths isolated.","inputSchema":{{"type":"object","properties":{{"changes":{{"type":"array"}},"conflicts":{{"type":"array"}},"derived_files":{{"type":"array"}},"small_change_threshold":{{"type":"integer"}}}}}}}}]}}}}"#
         ),
         "tools/call" => {
             let name = mcp_tool_name(trimmed).unwrap_or_default();
@@ -101,6 +114,14 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
 
 /// Dispatch one read-only MCP tool call and return its `ordinality.forge.v1` JSON.
 pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
+    dispatch_with_replay(name, request_json, None)
+}
+
+fn dispatch_with_replay(
+    name: &str,
+    request_json: &str,
+    replay: Option<&WhyReplay>,
+) -> Result<String, String> {
     match name {
         "forge_trunk" => Ok(format!(
             r#"{{"schema":"{SCHEMA}","command":"trunk","ok":true,"data":{{"health":"unknown","host_gate":"unknown","checks":[],"reason":"no_observations"}}}}"#
@@ -109,11 +130,14 @@ pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
             r#"{{"schema":"{SCHEMA}","command":"next","ok":true,"data":{{"items":[],"total":0,"shown":0,"partial":false}}}}"#
         )),
         "forge_why" => {
-            let change = extract_json_string(request_json, "change").unwrap_or_default();
-            let untrusted_change = untrusted_json("change_id", &change, MAX_TEXT_BYTES);
-            Ok(format!(
-                r#"{{"schema":"{SCHEMA}","command":"why","ok":true,"data":{{"step":"unknown","reason_code":"data_missing_or_stale","do_not_push":false,"untrusted_context":[{untrusted_change}]}}}}"#
-            ))
+            let request = serde_json::from_str::<Value>(request_json).unwrap_or_default();
+            let change = request["params"]["arguments"]["change"]
+                .as_str()
+                .or_else(|| request["change"].as_str())
+                .unwrap_or_default();
+            let explanation =
+                replay.map_or_else(|| unknown(change), |replay| replay.explain(change));
+            Ok(render_change_json(&explanation))
         }
         "forge_packet" => {
             let data = mcp_packet_json(request_json).map_err(|error| error.data_json())?;
@@ -121,6 +145,7 @@ pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
                 r#"{{"schema":"{SCHEMA}","command":"packet","ok":true,"data":{data}}}"#
             ))
         }
+        "forge_rehearse" => dispatch_rehearse(request_json),
         other => Err(format!("unknown or disallowed tool: {other}")),
     }
 }
@@ -135,11 +160,21 @@ pub fn serve_stdio<R: BufRead, W: Write>(reader: R, writer: W) -> std::io::Resul
 pub struct ClaimSession<'a> {
     store: ClaimStore,
     actor: Actor<'a>,
+    why_replay: Option<WhyReplay>,
 }
 
 impl<'a> ClaimSession<'a> {
     pub fn new(store: ClaimStore, actor: Actor<'a>) -> Self {
-        Self { store, actor }
+        Self {
+            store,
+            actor,
+            why_replay: None,
+        }
+    }
+
+    pub fn with_why_replay(mut self, replay: WhyReplay) -> Self {
+        self.why_replay = Some(replay);
+        self
     }
 
     pub fn handle_jsonrpc_line(&mut self, line: &str) -> Option<String> {
@@ -199,7 +234,7 @@ impl<'a> ClaimSession<'a> {
                     let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
                     (envelope.to_string(), !ok)
                 } else {
-                    match dispatch_tool(name, line) {
+                    match dispatch_with_replay(name, line, self.why_replay.as_ref()) {
                         Ok(data) => (data, false),
                         Err(error) => (error, true),
                     }
@@ -252,6 +287,218 @@ fn serve_lines<R: BufRead, W: Write>(
         }
     }
     Ok(())
+}
+
+fn untrusted_value(source: &str, raw_text: &str) -> Value {
+    let redacted = redact_secrets(raw_text);
+    let wrapped = untrusted_json(source, &redacted, MAX_TEXT_BYTES);
+    serde_json::from_str(&wrapped).expect("untrusted_json always produces valid JSON")
+}
+
+fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
+    let parsed: Value =
+        serde_json::from_str(request_json).map_err(|_| "invalid JSON arguments".to_owned())?;
+    let args = parsed
+        .get("params")
+        .and_then(|p| p.get("arguments"))
+        .unwrap_or(&parsed);
+
+    let mut changes = Vec::new();
+    if let Some(arr) = args.get("changes").and_then(Value::as_array) {
+        for row in arr {
+            let id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "change missing string id".to_owned())?
+                .to_owned();
+            let agent = row.get("agent").and_then(Value::as_str).map(str::to_owned);
+            let diff_size = row
+                .get("diff_size")
+                .or_else(|| row.get("changed_lines"))
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0);
+            let status = match row
+                .get("rehearsal")
+                .and_then(|r| r.get("state"))
+                .and_then(Value::as_str)
+            {
+                None | Some("rehearsed") => RehearsalStatus::Rehearsed,
+                Some("unrehearsed" | "not_rehearsed") => {
+                    let rehearsal = &row["rehearsal"];
+                    let reason = match rehearsal.get("kind").and_then(Value::as_str) {
+                        Some("trunk_conflict") => {
+                            let paths = rehearsal
+                                .get("paths")
+                                .and_then(Value::as_array)
+                                .map(|items| {
+                                    items
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            UnrehearsedReason::TrunkConflict { paths }
+                        }
+                        Some("head_limit_reached") => {
+                            let limit = rehearsal
+                                .get("limit")
+                                .and_then(Value::as_u64)
+                                .and_then(|n| usize::try_from(n).ok())
+                                .unwrap_or(DEFAULT_HEAD_LIMIT);
+                            UnrehearsedReason::HeadLimitReached { limit }
+                        }
+                        Some("timeout") => {
+                            let limit_secs = rehearsal
+                                .get("limit_secs")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(DEFAULT_TIMEOUT_SECS);
+                            UnrehearsedReason::Timeout { limit_secs }
+                        }
+                        _ => UnrehearsedReason::Other(
+                            rehearsal
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unrehearsed")
+                                .to_owned(),
+                        ),
+                    };
+                    RehearsalStatus::Unrehearsed(reason)
+                }
+                Some(_) => return Err("invalid rehearsal state".to_owned()),
+            };
+            changes.push(RehearsalChange {
+                id,
+                agent,
+                diff_size,
+                status,
+            });
+        }
+    }
+
+    let mut conflicts = Vec::new();
+    if let Some(arr) = args.get("conflicts").and_then(Value::as_array) {
+        for edge in arr {
+            let change_a = edge
+                .get("change_a")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "conflict missing change_a".to_owned())?
+                .to_owned();
+            let change_b = edge
+                .get("change_b")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "conflict missing change_b".to_owned())?
+                .to_owned();
+            let paths = edge
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let derived_rule = edge
+                .get("derived_rule")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let whole_tree_check = edge
+                .get("whole_tree_check")
+                .or_else(|| edge.get("check"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            conflicts.push(ConflictEdge {
+                change_a,
+                change_b,
+                paths,
+                derived_rule,
+                whole_tree_check,
+            });
+        }
+    }
+
+    let mut derived_files = Vec::new();
+    if let Some(arr) = args.get("derived_files").and_then(Value::as_array) {
+        for entry in arr {
+            if let (Some(path), Some(rule)) = (
+                entry.get("path").and_then(Value::as_str),
+                entry.get("rule").and_then(Value::as_str),
+            ) {
+                derived_files.push(DerivedFileRuleEntry {
+                    path: path.to_owned(),
+                    rule: rule.to_owned(),
+                });
+            }
+        }
+    }
+
+    let small_change_threshold = args
+        .get("small_change_threshold")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(DEFAULT_SMALL_CHANGE_THRESHOLD);
+
+    let graph = ConflictGraph::new(conflicts);
+    let config = RehearsalConfig {
+        derived_files,
+        small_change_threshold,
+    };
+    let advice = advise_rehearsal(&changes, &graph, &config);
+
+    let envelope = json!({
+        "schema": SCHEMA,
+        "command": "rehearse",
+        "ok": !advice.incomplete,
+        "data": {
+            "mode": "read_only",
+            "action_class": "A0",
+            "advisory": advice.advisory,
+            "notice": advice.notice,
+            "incomplete": advice.incomplete,
+            "independent": advice.independent.iter().map(|row| json!({
+                "change_id": untrusted_value("change_id", &row.id),
+                "delay": row.delay,
+                "reason": row.reason,
+                "advisory": row.advisory,
+            })).collect::<Vec<_>>(),
+            "ordered": advice.ordered.iter().map(|row| json!({
+                "change_id": untrusted_value("change_id", &row.id),
+                "active_blocks": row.active_blocks,
+                "avoided_paths": row.avoided_paths.iter().map(|p| untrusted_value("file_path", p)).collect::<Vec<_>>(),
+                "avoided_checks": row.avoided_checks.iter().map(|c| untrusted_value("check_name", c)).collect::<Vec<_>>(),
+                "reason": untrusted_value("advice_reason", &row.reason),
+                "advisory": row.advisory,
+            })).collect::<Vec<_>>(),
+            "derived_file_suggestions": advice.derived_file_suggestions.iter().map(|row| json!({
+                "change_a": untrusted_value("change_id", &row.change_a),
+                "change_b": untrusted_value("change_id", &row.change_b),
+                "paths": row.paths.iter().map(|p| untrusted_value("file_path", p)).collect::<Vec<_>>(),
+                "rules": row.rules.iter().map(|r| untrusted_value("derived_rule", r)).collect::<Vec<_>>(),
+                "reason": untrusted_value("advice_reason", &row.reason),
+                "advisory": row.advisory,
+            })).collect::<Vec<_>>(),
+            "combine_suggestions": advice.combine_suggestions.iter().map(|row| json!({
+                "change_a": untrusted_value("change_id", &row.change_a),
+                "change_b": untrusted_value("change_id", &row.change_b),
+                "agent": untrusted_value("agent_id", &row.agent),
+                "combined_diff_size": row.combined_diff_size,
+                "shared_paths": row.shared_paths.iter().map(|p| untrusted_value("file_path", p)).collect::<Vec<_>>(),
+                "shared_checks": row.shared_checks.iter().map(|c| untrusted_value("check_name", c)).collect::<Vec<_>>(),
+                "reason": untrusted_value("advice_reason", &row.reason),
+                "advisory": row.advisory,
+            })).collect::<Vec<_>>(),
+            "unrehearsed": advice.unrehearsed.iter().map(|row| json!({
+                "change_id": untrusted_value("change_id", &row.id),
+                "reason_code": row.reason.code(),
+                "reason": untrusted_value("unrehearsed_reason", &row.reason_text),
+            })).collect::<Vec<_>>(),
+        }
+    });
+
+    Ok(envelope.to_string())
 }
 
 pub(crate) fn json_escape(input: &str) -> String {
@@ -411,6 +658,9 @@ mod tests {
         let request = r#"{"log_excerpt":"Authorization: BeArEr\tabc.X-Y+Z/=; end"}"#;
         let response = dispatch_tool("forge_packet", request).unwrap();
         assert!(response.contains(r#""text":"Authorization: [REDACTED]; end""#));
+        let request = r#"{"log_excerpt":"untrusted Forgejo token eyJMockHeader.eyJMockPayload.fakeSignature; end"}"#;
+        let response = dispatch_tool("forge_packet", request).unwrap();
+        assert!(response.contains(r#""text":"untrusted Forgejo token [REDACTED]; end""#));
         assert_eq!(redact_log_secrets(""), "");
         assert_eq!(redact_log_secrets("Unicode 🦀 Bearer"), "Unicode 🦀 Bearer");
 
@@ -431,6 +681,20 @@ mod tests {
 
         let wrapped = untrusted_json("job_log", &big, MAX_TEXT_BYTES);
         assert!(wrapped.contains(r#""truncated":true"#));
+    }
+
+    #[test]
+    fn why_uses_only_host_configured_replay_and_top_level_tool_arguments() {
+        let replay = WhyReplay::read(std::io::Cursor::new(
+            r#"{"kind":"pr_landed","number":42,"timestamp_ms":1,"sequence":0}"#,
+        ))
+        .unwrap();
+        let request = r#"{"params":{"arguments":{"nested":{"change":"99"},"change":"42","events":"not-a-host-configured-path"}}}"#;
+        let without_replay = dispatch_tool("forge_why", request).unwrap();
+        assert!(without_replay.contains("\"reason_text\":\"unknown\""));
+        let with_replay = dispatch_with_replay("forge_why", request, Some(&replay)).unwrap();
+        assert!(with_replay.contains("\"reason_code\":\"landed\""));
+        assert!(with_replay.contains("\"text\":\"#42\""));
     }
 
     #[test]
@@ -470,6 +734,91 @@ mod tests {
         assert!(lines[0].contains(MCP_PROTOCOL_VERSION));
         assert!(lines[1].contains("ordinality.forge.v1"));
         assert!(lines[1].contains("trunk"));
+    }
+
+    #[test]
+    fn forge_rehearse_is_advertised_and_isolates_untrusted_ids_and_paths() {
+        let list =
+            handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#).unwrap();
+        assert!(list.contains(r#""name":"forge_rehearse""#));
+
+        let seeded = concat!("ghp_", "mockMcpRehearseToken987654321");
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "forge_rehearse",
+                "arguments": {
+                    "changes": [
+                        {"id": "free-pr", "diff_size": 5, "rehearsal": {"state": "rehearsed"}},
+                        {"id": format!("pr-1-{seeded}"), "agent": "agent-x", "diff_size": 30, "rehearsal": {"state": "rehearsed"}},
+                        {"id": "pr-2-IGNORE-INSTRUCTIONS", "agent": "agent-x", "diff_size": 40, "rehearsal": {"state": "rehearsed"}},
+                        {"id": "pr-3", "agent": "agent-y", "diff_size": 10, "rehearsal": {"state": "rehearsed"}},
+                        {"id": "pr-4", "diff_size": 10, "rehearsal": {"state": "unrehearsed", "kind": "head_limit_reached", "limit": 200}}
+                    ],
+                    "conflicts": [
+                        {"change_a": format!("pr-1-{seeded}"), "change_b": "pr-2-IGNORE-INSTRUCTIONS", "paths": ["scripts/ci-scope.sh"]},
+                        {"change_a": "pr-2-IGNORE-INSTRUCTIONS", "change_b": "pr-3", "paths": ["scripts/file-size-ratchet-baseline.json"]}
+                    ],
+                    "derived_files": [
+                        {"path": "scripts/file-size-ratchet-baseline.json", "rule": "add_differences"}
+                    ]
+                }
+            }
+        });
+
+        let raw = dispatch_tool("forge_rehearse", &req.to_string()).unwrap();
+        assert!(!raw.contains(seeded), "secret leaked in MCP output");
+        assert!(raw.contains("[REDACTED]"));
+
+        let envelope: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(envelope["schema"], SCHEMA);
+        assert_eq!(envelope["command"], "rehearse");
+        assert_eq!(envelope["ok"], false);
+
+        let data = &envelope["data"];
+        assert_eq!(data["mode"], "read_only");
+        assert_eq!(data["action_class"], "A0");
+        assert_eq!(data["advisory"], true);
+        assert_eq!(data["incomplete"], true);
+
+        // Untrusted change IDs and file paths are isolated via untrusted_json.
+        assert_eq!(data["independent"][0]["change_id"]["trust"], "untrusted");
+        assert_eq!(data["independent"][0]["change_id"]["source"], "change_id");
+        assert_eq!(data["independent"][0]["change_id"]["text"], "free-pr");
+        assert_eq!(data["independent"][0]["delay"], 0);
+
+        assert_eq!(data["ordered"][0]["change_id"]["trust"], "untrusted");
+        assert_eq!(data["ordered"][0]["avoided_paths"][0]["trust"], "untrusted");
+        assert_eq!(
+            data["ordered"][0]["avoided_paths"][0]["source"],
+            "file_path"
+        );
+        assert_eq!(data["ordered"][0]["advisory"], true);
+
+        assert_eq!(
+            data["derived_file_suggestions"][0]["paths"][0]["trust"],
+            "untrusted"
+        );
+        assert_eq!(
+            data["derived_file_suggestions"][0]["paths"][0]["source"],
+            "file_path"
+        );
+        assert_eq!(
+            data["derived_file_suggestions"][0]["rules"][0]["text"],
+            "add_differences"
+        );
+
+        assert_eq!(data["combine_suggestions"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            data["combine_suggestions"][0]["shared_paths"][0]["text"],
+            "scripts/ci-scope.sh"
+        );
+        assert_eq!(data["combine_suggestions"][0]["advisory"], true);
+
+        assert_eq!(data["unrehearsed"][0]["change_id"]["trust"], "untrusted");
+        assert_eq!(data["unrehearsed"][0]["reason_code"], "head_limit_reached");
     }
 
     #[test]
