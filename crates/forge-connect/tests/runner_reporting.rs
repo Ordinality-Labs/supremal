@@ -310,15 +310,15 @@ fn status_hosts_use_the_correct_sha_namespace_and_reconcile_a_failed_response() 
 }
 
 #[test]
-fn gitlab_scopes_commit_status_and_retry_to_the_source_ref() {
+fn gitlab_sends_source_ref_when_reading_and_writing_commit_status() {
     let db = Db::new();
     let mut store = db.open();
     let report = report(1, Conclusion::Success, TrustClass::Trusted);
     let origin = "https://gitlab.example";
     let target = || Destination::new(Host::GitLab, origin, "123").unwrap();
     let dest = target().with_source_ref("feature/build+test").unwrap();
-    assert_ne!(dest.stream_id(&report), target().stream_id(&report));
-    assert_ne!(
+    assert_eq!(dest.stream_id(&report), target().stream_id(&report));
+    assert_eq!(
         dest.stream_id(&report),
         target().with_source_ref("main").unwrap().stream_id(&report)
     );
@@ -359,6 +359,45 @@ fn gitlab_scopes_commit_status_and_retry_to_the_source_ref() {
         )
         .unwrap(),
         Outcome::Delivered
+    );
+    assert!(transport.0.is_empty());
+}
+
+#[test]
+fn gitlab_changing_source_ref_does_not_allow_an_older_attempt_to_overwrite_a_newer_result() {
+    let db = Db::new();
+    let mut store = db.open();
+    let origin = "https://gitlab.example";
+    let dest = Destination::new(Host::GitLab, origin, "123").unwrap();
+    let with_ref = Destination::new(Host::GitLab, origin, "123")
+        .unwrap()
+        .with_source_ref("main")
+        .unwrap();
+    let older = report(1, Conclusion::Failure, TrustClass::Trusted);
+    let newer = report(2, Conclusion::Success, TrustClass::Trusted);
+    let mut transport = Script(VecDeque::from([Exchange {
+        method: "GET",
+        url: format!(
+            "{origin}/api/v4/projects/123/repository/commits/{SHA}/statuses?name=supremal%2Ftrusted%2Fbuild&order_by=id&sort=desc"
+        ),
+        auth: "Bearer fixture",
+        body: None,
+        status: 200,
+        response: json!([{"name": newer.name(), "ref": "main", "status": "success",
+                "description": format!("tree={TREE} trust=trusted attempt=2"), "target_url": LOGS}]),
+    }]));
+    let auth = || Authorization::GitLabToken("fixture");
+    assert_eq!(
+        publish(&mut store, &mut transport, &dest, auth(), &newer).unwrap(),
+        Outcome::Delivered
+    );
+    assert_eq!(
+        publish(&mut store, &mut transport, &with_ref, auth(), &older).unwrap(),
+        Outcome::Superseded
+    );
+    assert_eq!(
+        publish(&mut store, &mut transport, &with_ref, auth(), &newer).unwrap(),
+        Outcome::AlreadyDelivered
     );
     assert!(transport.0.is_empty());
 }

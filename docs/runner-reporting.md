@@ -76,6 +76,7 @@ needed, and repeat the command with the same result and store. Supremal skips
 identical delivered results and attempts superseded by newer ones. On GitHub
 it finds an existing run belonging to the App by its stable external ID and
 updates that run. On GitLab and Forgejo it reconciles against the existing
-status in the same context on the same commit before writing. Use one
+status in the same context on the same commit before writing. GitLab's source
+ref selects the pipeline but does not reset the check's attempt history. Use one
 controller/store per repository: hosts do not provide a cross-client
 exactly-once create guarantee for status or check writes.

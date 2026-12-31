@@ -143,18 +143,14 @@ impl Destination {
             Host::GitLab => "gitlab",
             Host::Forgejo => "forgejo",
         };
-        let fields = [
+        fingerprint(&[
             host,
             &self.origin,
             &self.repository,
             tested.commit,
             tested.tree,
             report.name(),
-        ];
-        match &self.source_ref {
-            Some(source_ref) => fingerprint(&[fields.as_slice(), &[source_ref]].concat()),
-            None => fingerprint(&fields),
-        }
+        ])
     }
 }
 
