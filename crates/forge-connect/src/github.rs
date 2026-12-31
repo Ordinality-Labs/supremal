@@ -231,7 +231,6 @@ impl GhCliTransport {
         self.configure_token(&mut command, token);
         let output = command
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
             .output()
             .map_err(|_| TransportError::Offline("could not invoke gh".into()))?;
         let user = parse_api_response(output)?;
@@ -249,7 +248,7 @@ impl GhCliTransport {
     fn api(&self, endpoint: &str) -> Result<Value, TransportError> {
         let mut command =
             self.command(&["api", "--hostname", self.account.instance(), endpoint])?;
-        command.stdin(Stdio::null()).stderr(Stdio::null());
+        command.stdin(Stdio::null()).stderr(Stdio::piped());
         parse_api_response(self.run_read(&mut command, None)?)
     }
 
@@ -322,6 +321,11 @@ fn valid_token(token: &str) -> bool {
 
 fn parse_api_response(output: std::process::Output) -> Result<Value, TransportError> {
     if !output.status.success() {
+        if is_offline_message(&String::from_utf8_lossy(&output.stderr)) {
+            return Err(TransportError::Offline(
+                "gh could not connect to GitHub".into(),
+            ));
+        }
         return Err(TransportError::Failed("gh api request failed".into()));
     }
     serde_json::from_slice(&output.stdout)
@@ -1386,7 +1390,12 @@ case "${GH_TOKEN-unset}" in
 esac
 test "$(cat "$GH_CONFIG_DIR/id")" = "$id"
 case "$4" in
-  user) printf '{"id":%s,"login":"same-display-name"}' "$id";;
+  user)
+    if [ -f "${0%/*}/user-error" ]; then
+      cat "${0%/*}/user-error" >&2
+      exit 1
+    fi
+    printf '{"id":%s,"login":"same-display-name"}' "$id";;
   repos/org/*) printf '{"from_account":%s}' "$id";;
   *) exit 1;;
 esac
@@ -1439,6 +1448,28 @@ esac
             first
                 .import_token(None)
                 .is_ok_and(|token| token == "fixture-1")
+        );
+        let user_error = root.join("user-error");
+        let mut connector = GitHubConnector::new(second, RateBudget::default_at(0));
+        fs::write(
+            &user_error,
+            "dial tcp: lookup api.github.com: no such host\n",
+        )
+        .unwrap();
+        let outcome = connector.fetch_open_changes("org", "two", 1_000);
+        assert_eq!(
+            with_offline_fallback(outcome, Some((Vec::new(), 400)), 1_000),
+            FetchOutcome::Stale {
+                value: Vec::new(),
+                age_ms: 600,
+                reason: "offline: gh could not connect to GitHub".into(),
+            }
+        );
+        fs::write(&user_error, "gh: Bad credentials (HTTP 401)\n").unwrap();
+        let outcome = connector.fetch_open_changes("org", "two", 1_000);
+        assert_eq!(
+            with_offline_fallback(outcome, Some((Vec::new(), 400)), 1_000).kind(),
+            "denied"
         );
         drop(store);
         fs::remove_dir_all(root).unwrap();
