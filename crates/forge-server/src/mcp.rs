@@ -14,10 +14,8 @@ use serde_json::{Value, json};
 
 use crate::claims;
 use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name};
-use crate::query::{
-    ChangeDecision, QueryOptions, actor_str, next_step_str, query_next, query_why,
-    unknown_missing_or_stale,
-};
+use crate::query::{ChangeDecision, QueryOptions, actor_str, next_step_str, query_next, query_why};
+use crate::why::{WhyReplay, render_change_json, unknown};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -109,7 +107,7 @@ pub fn handle_jsonrpc_line_with_store(line: &str, store_path: Option<&Path>) -> 
 
 /// Dispatch one read-only MCP tool call without a configured store path.
 pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
-    dispatch_tool_with_store(name, request_json, None)
+    dispatch_tool_with_store_and_replay(name, request_json, None, None)
 }
 
 /// Dispatch one read-only MCP tool call against an optional local SQLite store
@@ -118,6 +116,24 @@ pub fn dispatch_tool_with_store(
     name: &str,
     request_json: &str,
     store_path: Option<&Path>,
+) -> Result<String, String> {
+    dispatch_tool_with_store_and_replay(name, request_json, store_path, None)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn dispatch_with_replay(
+    name: &str,
+    request_json: &str,
+    replay: Option<&WhyReplay>,
+) -> Result<String, String> {
+    dispatch_tool_with_store_and_replay(name, request_json, None, replay)
+}
+
+fn dispatch_tool_with_store_and_replay(
+    name: &str,
+    request_json: &str,
+    store_path: Option<&Path>,
+    replay: Option<&WhyReplay>,
 ) -> Result<String, String> {
     let opts = QueryOptions::default();
     match name {
@@ -149,24 +165,26 @@ pub fn dispatch_tool_with_store(
         }
         "forge_why" => {
             let change = extract_arg_string(request_json, "change").unwrap_or_default();
-            let (decision, title, branch) = match store_path {
-                Some(path) => {
-                    let res = query_why(path, &change, &opts).map_err(|e| e.to_string())?;
-                    (res.decision, res.title, res.branch)
-                }
-                None => (unknown_missing_or_stale(0), None, None),
-            };
-            let untrusted = build_untrusted_context(&change, title.as_deref(), branch.as_deref());
-            Ok(format!(
-                r#"{{"schema":"{SCHEMA}","command":"why","ok":true,"data":{{"rule_order":{},"step":"{}","reason_code":"{}","actor":"{}","evidence_age_ms":{},"do_not_push":{},"message":"{}","untrusted_context":[{untrusted}]}}}}"#,
-                decision.rule_order,
-                next_step_str(decision.step),
-                decision.reason_code,
-                actor_str(decision.actor),
-                decision.evidence_age_ms,
-                decision.do_not_push,
-                json_escape(decision.message),
-            ))
+            if let Some(replay) = replay {
+                return Ok(render_change_json(&replay.explain(&change)));
+            }
+            if let Some(path) = store_path {
+                let res = query_why(path, &change, &opts).map_err(|e| e.to_string())?;
+                let decision = res.decision;
+                let untrusted =
+                    build_untrusted_context(&change, res.title.as_deref(), res.branch.as_deref());
+                return Ok(format!(
+                    r#"{{"schema":"{SCHEMA}","command":"why","ok":true,"data":{{"rule_order":{},"step":"{}","reason_code":"{}","actor":"{}","evidence_age_ms":{},"do_not_push":{},"message":"{}","untrusted_context":[{untrusted}]}}}}"#,
+                    decision.rule_order,
+                    next_step_str(decision.step),
+                    decision.reason_code,
+                    actor_str(decision.actor),
+                    decision.evidence_age_ms,
+                    decision.do_not_push,
+                    json_escape(decision.message),
+                ));
+            }
+            Ok(render_change_json(&unknown(&change)))
         }
         "forge_packet" => {
             let data = mcp_packet_json(request_json).map_err(|error| error.data_json())?;
@@ -201,6 +219,7 @@ pub struct ClaimSession<'a> {
     store: ClaimStore,
     actor: Actor<'a>,
     store_path: Option<PathBuf>,
+    why_replay: Option<WhyReplay>,
 }
 
 impl<'a> ClaimSession<'a> {
@@ -209,11 +228,17 @@ impl<'a> ClaimSession<'a> {
             store,
             actor,
             store_path: None,
+            why_replay: None,
         }
     }
 
     pub fn with_store_path(mut self, store_path: impl Into<PathBuf>) -> Self {
         self.store_path = Some(store_path.into());
+        self
+    }
+
+    pub fn with_why_replay(mut self, replay: WhyReplay) -> Self {
+        self.why_replay = Some(replay);
         self
     }
 
@@ -274,7 +299,12 @@ impl<'a> ClaimSession<'a> {
                     let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
                     (envelope.to_string(), !ok)
                 } else {
-                    match dispatch_tool_with_store(name, line, self.store_path.as_deref()) {
+                    match dispatch_tool_with_store_and_replay(
+                        name,
+                        line,
+                        self.store_path.as_deref(),
+                        self.why_replay.as_ref(),
+                    ) {
                         Ok(data) => (data, false),
                         Err(error) => (error, true),
                     }
@@ -550,6 +580,9 @@ mod tests {
         let request = r#"{"log_excerpt":"Authorization: BeArEr\tabc.X-Y+Z/=; end"}"#;
         let response = dispatch_tool("forge_packet", request).unwrap();
         assert!(response.contains(r#""text":"Authorization: [REDACTED]; end""#));
+        let request = r#"{"log_excerpt":"untrusted Forgejo token eyJMockHeader.eyJMockPayload.fakeSignature; end"}"#;
+        let response = dispatch_tool("forge_packet", request).unwrap();
+        assert!(response.contains(r#""text":"untrusted Forgejo token [REDACTED]; end""#));
         assert_eq!(redact_log_secrets(""), "");
         assert_eq!(redact_log_secrets("Unicode 🦀 Bearer"), "Unicode 🦀 Bearer");
 
@@ -570,6 +603,20 @@ mod tests {
 
         let wrapped = untrusted_json("job_log", &big, MAX_TEXT_BYTES);
         assert!(wrapped.contains(r#""truncated":true"#));
+    }
+
+    #[test]
+    fn why_uses_only_host_configured_replay_and_top_level_tool_arguments() {
+        let replay = WhyReplay::read(std::io::Cursor::new(
+            r#"{"kind":"pr_landed","number":42,"timestamp_ms":1,"sequence":0}"#,
+        ))
+        .unwrap();
+        let request = r#"{"params":{"arguments":{"nested":{"change":"99"},"change":"42","events":"not-a-host-configured-path"}}}"#;
+        let without_replay = dispatch_tool("forge_why", request).unwrap();
+        assert!(without_replay.contains("\"reason_text\":\"unknown\""));
+        let with_replay = dispatch_with_replay("forge_why", request, Some(&replay)).unwrap();
+        assert!(with_replay.contains("\"reason_code\":\"landed\""));
+        assert!(with_replay.contains("\"text\":\"#42\""));
     }
 
     #[test]

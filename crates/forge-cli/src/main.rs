@@ -4,21 +4,27 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use forge_server::mcp::serve_stdio_with_store;
-use forge_server::query::{
-    ChangeDecision, QueryOptions, actor_str, next_step_str, query_next, query_why,
-};
+use forge_server::query::{QueryOptions, actor_str, next_step_str, query_next, query_why};
+use forge_server::views::{self, redact_secrets};
 
+mod auth;
 mod claim;
+mod fixture;
 mod packet;
+mod profile;
 mod refresh;
 mod rehearsal;
+mod review;
+mod serve;
 mod stop;
 mod suggest;
 mod web;
+mod why;
 
 const SCHEMA: &str = "ordinality.forge.v1";
 const DEFAULT_STORE_PATH: &str = ".supremal/supremal.db";
 const STORE_ENV_VAR: &str = "ORD_FORGE_STORE";
+const SUP_STORE_ENV_VAR: &str = "SUP_STORE_PATH";
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
 const EXIT_INCOMPLETE: u8 = 2;
@@ -43,8 +49,12 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        "auth" => return auth::run(&args[1..]),
+        "fixture" => return fixture::run(&args[1..]),
+        "profile" => return profile::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
+        "reviews" => return review::run(&args[1..]),
         _ => {}
     }
 
@@ -79,6 +89,9 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_FAILED);
     }
     let rest = &args[1..];
+    if command == "serve" {
+        return serve::run(rest);
+    }
     if matches!(
         command,
         "claim" | "claims" | "delegate" | "heartbeat" | "release" | "takeover"
@@ -104,6 +117,8 @@ fn main() -> ExitCode {
     let mut limit: Option<usize> = None;
     let mut store_override: Option<PathBuf> = None;
     let mut input = None;
+    let mut events = None;
+    let mut html = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
@@ -120,6 +135,23 @@ fn main() -> ExitCode {
                     return ExitCode::from(EXIT_USAGE);
                 }
                 store_override = Some(PathBuf::from(val));
+                i += 1;
+            }
+            flag @ ("--events" | "--html") if command == "why" => {
+                let target = if flag == "--events" {
+                    &mut events
+                } else {
+                    &mut html
+                };
+                let Some(path) = rest.get(i + 1).filter(|path| {
+                    !path.is_empty()
+                        && (!path.starts_with('-') || (flag == "--html" && *path == "-"))
+                }) else {
+                    return why::usage();
+                };
+                if target.replace(path.as_str()).is_some() {
+                    return why::usage();
+                }
                 i += 1;
             }
             "--input" if command == "suggest" && input.is_none() => {
@@ -189,6 +221,9 @@ fn main() -> ExitCode {
         "init" => cmd_init(json),
         "trunk" => cmd_trunk(json, fail_on_broken),
         "next" => cmd_next(json, limit, &store_path),
+        "why" if events.is_some() || html.is_some() => {
+            why::run(json, &positional, events, html, &store_path)
+        }
         "why" => cmd_why(json, &positional, &store_path),
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
@@ -211,10 +246,12 @@ fn resolve_store_path(cli_override: Option<PathBuf>) -> PathBuf {
     if let Some(path) = cli_override {
         return path;
     }
-    if let Ok(env_path) = env::var(STORE_ENV_VAR)
-        && !env_path.is_empty()
-    {
-        return PathBuf::from(env_path);
+    for var in [STORE_ENV_VAR, SUP_STORE_ENV_VAR] {
+        if let Ok(env_path) = env::var(var)
+            && !env_path.is_empty()
+        {
+            return PathBuf::from(env_path);
+        }
     }
     PathBuf::from(DEFAULT_STORE_PATH)
 }
@@ -248,27 +285,19 @@ fn cmd_init(json: bool) -> ExitCode {
 }
 
 fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
-    // Trunk health defaults to unknown until a repository store is populated.
-    let health = "unknown";
-    let host_gate = "unknown";
-    let exit = if fail_on_broken && health == "broken" {
-        EXIT_FAILED
-    } else {
-        EXIT_OK
-    };
-
+    let response = views::trunk();
+    let health = response["data"]["health"].as_str().expect("trunk health");
+    let host_gate = response["data"]["host_gate"].as_str().expect("host gate");
     if json {
-        emit_json(
-            "trunk",
-            true,
-            &format!(
-                r#"{{"health":"{health}","host_gate":"{host_gate}","checks":[],"reason":"no_observations"}}"#
-            ),
-        );
+        println!("{response}");
     } else {
         println!("Trunk: {health} (host gate: {host_gate}, reason: no observations yet)");
     }
-    ExitCode::from(exit)
+    ExitCode::from(if fail_on_broken && health == "broken" {
+        EXIT_FAILED
+    } else {
+        EXIT_OK
+    })
 }
 
 fn cmd_next(json: bool, limit: Option<usize>, store_path: &Path) -> ExitCode {
@@ -293,20 +322,7 @@ fn cmd_next(json: bool, limit: Option<usize>, store_path: &Path) -> ExitCode {
     let exit = if hit_limit { EXIT_INCOMPLETE } else { EXIT_OK };
 
     if json {
-        let items_json = result
-            .items
-            .iter()
-            .map(format_cli_next_item)
-            .collect::<Vec<_>>()
-            .join(",");
-        emit_json(
-            "next",
-            !hit_limit,
-            &format!(
-                r#"{{"items":[{items_json}],"total":{},"shown":{},"partial":{hit_limit}}}"#,
-                result.total, result.shown,
-            ),
-        );
+        println!("{}", views::next_from_result(&result));
     } else {
         println!(
             "Next steps: {} of {} open changes (partial: {hit_limit}).",
@@ -326,20 +342,6 @@ fn cmd_next(json: bool, limit: Option<usize>, store_path: &Path) -> ExitCode {
     ExitCode::from(exit)
 }
 
-fn format_cli_next_item(item: &ChangeDecision) -> String {
-    let safe_change = json_escape(&redact_secrets(&item.change_id));
-    format!(
-        r#"{{"change":"{safe_change}","rule_order":{},"step":"{}","reason_code":"{}","actor":"{}","evidence_age_ms":{},"do_not_push":{},"message":"{}"}}"#,
-        item.decision.rule_order,
-        next_step_str(item.decision.step),
-        item.decision.reason_code,
-        actor_str(item.decision.actor),
-        item.decision.evidence_age_ms,
-        item.decision.do_not_push,
-        json_escape(item.decision.message),
-    )
-}
-
 fn cmd_why(json: bool, changes: &[&str], store_path: &Path) -> ExitCode {
     let [raw_change] = changes else {
         if json {
@@ -355,8 +357,7 @@ fn cmd_why(json: bool, changes: &[&str], store_path: &Path) -> ExitCode {
         return ExitCode::from(EXIT_USAGE);
     };
 
-    let safe_change = json_escape(&redact_secrets(raw_change));
-    if safe_change.is_empty() {
+    if raw_change.is_empty() {
         return ExitCode::from(EXIT_UNREADABLE);
     }
 
@@ -379,20 +380,7 @@ fn cmd_why(json: bool, changes: &[&str], store_path: &Path) -> ExitCode {
 
     let d = result.decision;
     if json {
-        emit_json(
-            "why",
-            true,
-            &format!(
-                r#"{{"change":"{safe_change}","rule_order":{},"step":"{}","reason_code":"{}","actor":"{}","evidence_age_ms":{},"do_not_push":{},"message":"{}"}}"#,
-                d.rule_order,
-                next_step_str(d.step),
-                d.reason_code,
-                actor_str(d.actor),
-                d.evidence_age_ms,
-                d.do_not_push,
-                json_escape(d.message),
-            ),
-        );
+        println!("{}", views::why_from_result(raw_change, &result));
     } else {
         println!(
             "Change {}: {} ({}, actor: {}, do_not_push: {}) — {}",
@@ -421,7 +409,7 @@ fn cmd_mcp(store_path: &Path) -> ExitCode {
 
 fn cmd_incident(json: bool) -> ExitCode {
     if json {
-        emit_json("incident", true, r#"{"open_incidents":[]}"#);
+        println!("{}", views::incidents());
     } else {
         println!("Open incidents: none.");
     }
@@ -429,45 +417,31 @@ fn cmd_incident(json: bool) -> ExitCode {
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {
-    let findings = r#"[{"check":"stalled_reads","status":"ok","value":"0","next_step":"none"},{"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"},{"check":"disk_use","status":"ok","value":"0B","next_step":"none"},{"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run sup init to configure a repository"},{"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}]"#;
-    let (mut warnings, next_step) = match forge_store::queue_pause_warnings() {
-        Ok(warnings) => (warnings, "check the Mergify queue with the operator"),
-        Err(_) => (
-            vec!["could not read local queue pause state".to_owned()],
-            "check access to the Supremal store",
-        ),
-    };
-    for warning in &mut warnings {
-        *warning = redact_secrets(warning);
-    }
+    let response = views::doctor(forge_store::queue_pause_warnings());
     if json {
-        let mut findings: Vec<serde_json::Value> =
-            serde_json::from_str(findings).expect("valid static doctor findings");
-        findings.extend(warnings.iter().map(|warning| {
-            serde_json::json!({
-                "check": "queue_pause",
-                "status": "warning",
-                "value": warning,
-                "next_step": next_step,
-            })
-        }));
-        let findings = serde_json::Value::Array(findings);
-        emit_json(
-            "doctor",
-            true,
-            &format!(r#"{{"telemetry":false,"endpoints_contacted":[],"findings":{findings}}}"#),
-        );
+        println!("{response}");
     } else {
         println!("Doctor (telemetry: off, endpoints contacted: none)");
-        println!("  stalled_reads: ok (0) -> next: none");
-        println!("  unevaluated_checks: ok (0) -> next: none");
-        println!("  disk_use: ok (0B) -> next: none");
-        println!(
-            "  api_allowance_left: unknown (not_connected) -> next: run sup init to configure a repository"
-        );
-        println!("  endpoints_contacted: ok (none) -> next: none");
-        for warning in warnings {
-            println!("  WARNING: {warning} -> next: {next_step}");
+        for finding in response["data"]["findings"]
+            .as_array()
+            .expect("doctor findings")
+        {
+            let field = |key: &str| finding[key].as_str().expect("doctor finding field");
+            if field("status") == "warning" {
+                println!(
+                    "  WARNING: {} -> next: {}",
+                    field("value"),
+                    field("next_step")
+                );
+            } else {
+                println!(
+                    "  {}: {} ({}) -> next: {}",
+                    field("check"),
+                    field("status"),
+                    field("value"),
+                    field("next_step")
+                );
+            }
         }
     }
     ExitCode::from(EXIT_OK)
@@ -475,11 +449,7 @@ fn cmd_doctor(json: bool) -> ExitCode {
 
 fn cmd_report_landing(json: bool) -> ExitCode {
     if json {
-        emit_json(
-            "report landing",
-            true,
-            r#"{"merged":{"count":0,"median_minutes":null,"p90_minutes":null},"open":{"count":0,"median_minutes":null,"p90_minutes":null},"abandoned":{"count":0,"median_minutes":null,"p90_minutes":null},"breakdown":{"broken_trunk_secs":0,"queue_secs":0,"ci_secs":0,"repair_secs":0,"review_secs":0},"largest_cause":"none","caveat":"Concurrent waiting overlaps across changes and must not be read as working hours or proven savings.","data_limits":["Does not show when an agent started working before first publication.","Commit timestamps stand in for push times when push events are absent.","Review timing is unmeasured when review events are absent."]}"#,
-        );
+        emit_json("report landing", true, views::LANDING_REPORT_DATA);
     } else {
         println!("Landing report: no observations recorded yet.");
         println!("  largest_cause: none");
@@ -502,30 +472,11 @@ fn json_escape(input: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Scrub common token/secret prefixes so seeded secrets never appear in output.
-fn redact_secrets(input: &str) -> String {
-    const PREFIXES: [&str; 7] = [
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-    ];
-    let mut out = input.to_owned();
-    for prefix in PREFIXES {
-        while let Some(start) = out.find(prefix) {
-            let end = out[start..]
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-                .map_or(out.len(), |offset| start + offset);
-            out.replace_range(start..end, "[REDACTED]");
         }
     }
     out
