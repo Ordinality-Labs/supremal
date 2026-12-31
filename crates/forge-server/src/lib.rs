@@ -4,6 +4,7 @@ pub mod claims;
 pub mod mcp;
 pub mod packet;
 pub mod service;
+pub mod web;
 pub mod why;
 
 pub use mcp::{

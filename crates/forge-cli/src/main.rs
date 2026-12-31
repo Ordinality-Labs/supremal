@@ -7,6 +7,7 @@ mod refresh;
 mod rehearsal;
 mod stop;
 mod suggest;
+mod web;
 mod why;
 
 const SCHEMA: &str = "ordinality.forge.v1";
@@ -82,6 +83,9 @@ fn main() -> ExitCode {
     }
     if command == "refresh" {
         return refresh::run(rest);
+    }
+    if command == "ui" {
+        return web::run(rest);
     }
     if command == "rehearse" || (command == "next" && rest.iter().any(|arg| arg == "--head")) {
         return rehearsal::run(command, rest);
