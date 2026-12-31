@@ -88,9 +88,12 @@ fn packet_input(
     } else {
         revision.clone()
     };
-    input.requested_revision = match revision {
-        Some(revision) if Some(&revision) != input.current_revision.as_ref() => Some(revision),
-        revision => requested.or(revision),
+    input.requested_revision = match (requested, revision) {
+        (Some(requested), _) if Some(&requested) != input.current_revision.as_ref() => {
+            Some(requested)
+        }
+        (_, Some(revision)) if Some(&revision) != input.current_revision.as_ref() => Some(revision),
+        (requested, revision) => requested.or(revision),
     };
     input.replaced_by = string(args, "replaced_by")?;
     input.base = string(args, "base")?;
@@ -497,5 +500,18 @@ mod tests {
 
         let current = r#"{"change":"pr-42","revision":"new","requested_revision":"new","current_revision":"new"}"#;
         assert!(packet_json(current, None, None).is_ok());
+    }
+
+    #[test]
+    fn reports_the_callers_requested_revision_when_both_revisions_are_stale() {
+        let stale = r#"{"change":"pr-42","revision":"old-snapshot","requested_revision":"old-request","current_revision":"new"}"#;
+        let error = packet_json(stale, None, None).unwrap_err();
+        assert!(matches!(
+            error,
+            InputError::Packet(PacketError::RevisionReplaced {
+                requested: Some(requested),
+                current: Some(current),
+            }) if requested == "old-request" && current == "new"
+        ));
     }
 }
