@@ -112,6 +112,7 @@ impl Stream {
             417 => ("Expectation Failed", ""),
             429 => ("Too Many Requests", ""),
             431 => ("Request Header Fields Too Large", ""),
+            503 => ("Service Unavailable", ""),
             _ => ("Internal Server Error", ""),
         };
         write!(
@@ -331,9 +332,9 @@ impl Body {
     pub fn copy(
         self,
         reader: &mut impl BufRead,
-        destination: &mut impl Write,
         max_bytes: u64,
         received: &mut u64,
+        mut write: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         let mut framed = match self.framing {
             Framing::Length(remaining) => BodyReader::Length { reader, remaining },
@@ -370,9 +371,7 @@ impl Body {
             if count == 0 {
                 return Ok(());
             }
-            destination
-                .write_all(&buffer[..count])
-                .map_err(|_| Fault(500))?;
+            write(&buffer[..count])?;
         }
     }
 }

@@ -6,7 +6,7 @@ use std::io::{self, BufReader, Read, Seek, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -232,6 +232,7 @@ pub struct GitHttpServer {
 struct State {
     config: GitHttpConfig,
     users: Mutex<HashMap<String, usize>>,
+    staged_bytes: AtomicU64,
     stop: Arc<AtomicBool>,
 }
 
@@ -262,6 +263,7 @@ impl GitHttpServer {
         let state = Arc::new(State {
             config,
             users: Mutex::default(),
+            staged_bytes: AtomicU64::new(0),
             stop: Arc::clone(&stop),
         });
         let thread = thread::Builder::new()
@@ -436,6 +438,52 @@ impl Transfer {
     }
 }
 
+struct StagingReservation<'a> {
+    total: &'a AtomicU64,
+    limit: u64,
+    reserved: u64,
+}
+
+impl StagingReservation<'_> {
+    fn reserve(&mut self, bytes: u64) -> http::Result<()> {
+        self.total
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&next| next <= self.limit)
+            })
+            .map_err(|_| Fault(503))?;
+        self.reserved += bytes;
+        Ok(())
+    }
+}
+
+impl Drop for StagingReservation<'_> {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.reserved, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn staging_reservations_share_a_limit_and_release_on_drop() {
+    let total = AtomicU64::new(0);
+    let reservation = || StagingReservation {
+        total: &total,
+        limit: 128,
+        reserved: 0,
+    };
+    let mut first = reservation();
+    let mut second = reservation();
+    first.reserve(80).unwrap();
+    second.reserve(48).unwrap();
+    assert!(matches!(second.reserve(1), Err(Fault(503))));
+    drop(reservation());
+    assert!(matches!(second.reserve(1), Err(Fault(503))));
+    drop(first);
+    second.reserve(80).unwrap();
+    drop(second);
+    assert_eq!(total.load(Ordering::Relaxed), 0);
+}
+
 fn serve(socket: TcpStream, peer: SocketAddr, state: &State, permit: PreAuthPermit) {
     let start = Instant::now();
     let peer = peer.to_string();
@@ -454,6 +502,11 @@ fn serve(socket: TcpStream, peer: SocketAddr, state: &State, permit: PreAuthPerm
         outcome: "connection_closed",
     };
     let timeout = Duration::from_millis(state.config.limits.io_timeout_ms);
+    let mut staging = StagingReservation {
+        total: &state.staged_bytes,
+        limit: state.config.limits.max_request_body_bytes,
+        reserved: 0,
+    };
     let transfer = Transfer::default();
     if let Ok(interrupt) = socket.try_clone() {
         let duration = Duration::from_millis(state.config.limits.max_transfer_duration_ms);
@@ -478,7 +531,14 @@ fn serve(socket: TcpStream, peer: SocketAddr, state: &State, permit: PreAuthPerm
             if let Ok(mut stream) =
                 Stream::open(socket, state.config.tls.as_ref(), start, duration, timeout)
             {
-                let result = handle(&mut stream, state, transfer, &mut entry, permit);
+                let result = handle(
+                    &mut stream,
+                    state,
+                    transfer,
+                    &mut entry,
+                    permit,
+                    &mut staging,
+                );
                 if let Err(Fault(status)) = result {
                     if entry.status == 0 {
                         entry.status = status;
@@ -506,6 +566,7 @@ fn serve(socket: TcpStream, peer: SocketAddr, state: &State, permit: PreAuthPerm
         }
         transfer.reap();
     }
+    drop(staging);
     entry.duration_ms = millis(start.elapsed());
     if let Some(log) = &state.config.access_log {
         log(&entry);
@@ -518,6 +579,7 @@ fn handle<'a>(
     transfer: &Transfer,
     entry: &mut GitAccessLogEntry<'a>,
     permit: PreAuthPermit,
+    staging: &mut StagingReservation<'_>,
 ) -> http::Result<()> {
     let mut buffered = BufReader::new(&mut *stream);
     let request = Request::read(&mut buffered)?;
@@ -569,9 +631,12 @@ fn handle<'a>(
         let mut input = tempfile::tempfile().map_err(|_| Fault(500))?;
         body.copy(
             &mut buffered,
-            &mut input,
             limits.max_request_body_bytes,
             &mut entry.bytes_in,
+            |bytes| {
+                staging.reserve(bytes.len() as u64)?;
+                input.write_all(bytes).map_err(|_| Fault(500))
+            },
         )?;
         input.rewind().map_err(|_| Fault(500))?;
         command.stdin(Stdio::from(input));
