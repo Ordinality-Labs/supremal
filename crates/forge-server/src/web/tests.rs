@@ -1,3 +1,6 @@
+use std::io::Read;
+use std::time::Instant;
+
 use super::*;
 
 fn snapshot() -> Value {
@@ -91,6 +94,10 @@ fn review_diff_round_trips_and_uses_the_same_authenticated_views_and_csp() {
 }
 
 fn request(server: &WebServer, path: &str, headers: &str) -> String {
+    web_request(server, "GET", path, headers, "")
+}
+
+fn web_request(server: &WebServer, method: &str, path: &str, headers: &str, body: &str) -> String {
     let address = server.listener.local_addr().unwrap();
     let mut stream = TcpStream::connect(address).unwrap();
     std::thread::scope(|scope| {
@@ -100,7 +107,7 @@ fn request(server: &WebServer, path: &str, headers: &str) -> String {
         stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
         write!(
             stream,
-            "GET {path} HTTP/1.1\r\nHost: {address}\r\n{headers}\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{headers}\r\n{body}"
         )
         .unwrap();
         let mut response = String::new();
@@ -108,6 +115,40 @@ fn request(server: &WebServer, path: &str, headers: &str) -> String {
         worker.join().unwrap();
         response
     })
+}
+
+#[test]
+fn repository_routes_use_web_session_and_origin_checks() {
+    let directory = std::env::temp_dir().join(format!("sup-web-repository-{}", std::process::id()));
+    let database = directory.join("supremal.db");
+    let server = WebServer::bind_with_repositories(0, &Views::default(), &database).unwrap();
+    let auth = format!(
+        "Cookie: {}={}\r\n",
+        server.session_cookie_name,
+        server.session_token()
+    );
+    let list = request(&server, "/api/repos", &auth);
+    assert!(list.starts_with("HTTP/1.1 200 OK\r\n"));
+    let (_, body) = list.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap()["data"]["items"],
+        json!([])
+    );
+    assert!(!database.exists());
+    let body = r#"{"name":"Test"}"#;
+    let headers = format!(
+        "{auth}Content-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    let bad_origin = format!("{headers}Origin: http://other.invalid\r\n");
+    assert!(
+        web_request(&server, "POST", "/api/repos", &bad_origin, "").starts_with("HTTP/1.1 403")
+    );
+    assert!(!database.exists());
+    assert!(web_request(&server, "POST", "/api/repos", &headers, body).starts_with("HTTP/1.1 201"));
+    assert!(request(&server, "/api/repos/local/Test", &auth).starts_with("HTTP/1.1 200"));
+    assert!(request(&server, "/api/repos/local/Test", "").starts_with("HTTP/1.1 401"));
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

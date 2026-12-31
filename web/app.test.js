@@ -7,13 +7,47 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, safeText, start, t } = require("./app.js");
+const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
 const css = read("./app.css");
 
 const now = 1798648200000;
+
+test("Repositories shows visibility, lifecycle controls, empty state, and safe descriptions", () => {
+  const repo = { id: "a1", owner: "Local", name: "repo", state: "active", visibility: "private", description: "<img onerror='x'>", size_bytes: 42 };
+  assert.equal(renderRepositories(undefined), "");
+  assert.match(renderRepositories({ items: [] }), /No repositories/);
+  const render = (item, actor = "local") => renderRepositories({ actor, items: [item] });
+  const html = render(repo);
+  assert.match(html, /Private · Active · 42 bytes/);
+  assert.match(html, /&lt;img/);
+  assert.doesNotMatch(html, /<img/);
+  assert.match(html, /<label for="rename-name-a1">New name/);
+  for (const action of ["rename", "archive", "delete"]) assert.match(html, new RegExp(`data-repo-action="${action}"`));
+  assert.doesNotMatch(render({ ...repo, visibility: "public" }, "other"), /data-repo-action/);
+  assert.match(render({ ...repo, state: "archived" }), /data-repo-action="unarchive"/);
+  const deleted = render({ ...repo, state: "deleted", purge_after_ms: now });
+  assert.match(deleted, /Recoverable until.*data-repo-action="restore"/s);
+  assert.doesNotMatch(deleted, /data-repo-action="delete"/);
+  assert.match(index, /id="repositories-tab" aria-controls="repositories-panel"/);
+  assert.match(index, /id="repositories-panel" role="tabpanel" aria-labelledby="repositories-tab"/);
+  assert.match(index, /class="repo-result" role="status" aria-live="polite"/);
+});
+
+test("Repository controls issue the corresponding local API requests", () => {
+  const repo = { owner: "local", name: "one", id: "a1" };
+  const call = (action, values = []) => repositoryRequest(action, new Map(values), repo);
+  assert.deepEqual(call("create", [["name", "one"], ["description", "notes"]]), ["/api/repos", "POST", { name: "one", description: "notes", visibility: "private" }]);
+  assert.equal(call("create", [["public", "on"]])[2].visibility, "public");
+  assert.deepEqual(call("show", [["address", "local/old"]]), ["/api/repos/local/old", "GET"]);
+  assert.equal(call("show", [["address", "bad"]]), null);
+  assert.deepEqual(call("rename", [["new_name", "two"]]), ["/api/repos/local/one/rename", "POST", { new_name: "two" }]);
+  for (const action of ["archive", "unarchive"]) assert.deepEqual(call(action), [`/api/repos/local/one/${action}`, "POST", undefined]);
+  assert.deepEqual(call("delete"), ["/api/repos/local/one", "DELETE"]);
+  assert.deepEqual(call("restore", [["new_name", "two"]]), ["/api/repos/id/a1/restore", "POST", { new_name: "two" }]);
+});
 
 test("Landing answers all three questions on the first screen", () => {
   const html = renderLanding(landing, now);
@@ -274,7 +308,7 @@ function keyboardFixture(t, views = { landing, trunk }) {
     pushState: (_, __, hash) => { location.hash = hash; },
     replaceState: (_, __, hash) => { location.hash = hash; },
   };
-  const tabs = ["landing", "trunk", "reviews"].map(view => {
+  const tabs = ["landing", "trunk", "reviews", "repositories"].map(view => {
     const tab = new Element(`${view}-tab`, document);
     const panel = new Element(`${view}-panel`, document);
     const status = new Element("", panel);
@@ -313,7 +347,8 @@ function keyboardFixture(t, views = { landing, trunk }) {
   document.createElement = () => new Element();
   const fetch = async url => {
     calls.push(url);
-    return { ok: !fail, json: async () => structuredClone(views[url.split("/").at(-1)] ?? null) };
+    const key = url.startsWith("/api/repos?") ? "repositories" : url.split("/").at(-1);
+    return { ok: !fail, json: async () => structuredClone(views[key] ?? null) };
   };
   for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine: true }, fetch })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -359,7 +394,7 @@ test("keyboard palette filters commands, tracks selection, traps focus and runs 
   key(trigger, "k", { ctrlKey: true });
   assert.equal(dialog.open, true);
   assert.equal(document.activeElement, search);
-  assert.equal(matches.textContent, "8 matching commands");
+  assert.equal(matches.textContent, "9 matching commands");
   assert.equal(list.children[0].getAttribute("role"), "option");
   assert.equal(search.getAttribute("aria-activedescendant"), list.children[0].id);
   key(search, "ArrowDown");

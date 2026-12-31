@@ -10,6 +10,7 @@ pub mod dispatch;
 pub mod error;
 mod filesystem;
 mod git_data;
+pub mod hosted_repo;
 pub mod migrations;
 pub mod profile;
 mod queue_pauses;
@@ -140,6 +141,7 @@ impl SqliteStore {
             _writer_lock: Some(writer_lock),
         };
         store.finish_pending_stop()?;
+        store.reconcile_hosted_repos()?;
         Ok(store)
     }
 

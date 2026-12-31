@@ -13,6 +13,7 @@ mod packet;
 mod profile;
 mod refresh;
 mod rehearsal;
+mod repo;
 mod result;
 mod review;
 mod routing;
@@ -55,6 +56,7 @@ fn main() -> ExitCode {
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
         "result" => return result::run(&args[1..]),
+        "repo" => return repo::run(&args[1..]),
         "reviews" => return review::run(&args[1..]),
         "route-sim" => return routing::run(&args[1..]),
         _ => {}

@@ -23,6 +23,7 @@ const SECTIONS = [
   ["trunkState", "openIncident", "changes"],
   ["verdicts", "breakages", "exposure"],
   ["reviewFile", "outdatedComments"],
+  [],
 ];
 const LOCAL_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
@@ -228,7 +229,7 @@ function globalShortcut(event) {
   if (key === "k" && (event.ctrlKey !== event.metaKey)) return "palette";
   if (event.ctrlKey || event.metaKey || event.target?.isContentEditable ||
       event.target?.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
-  return ({ "1": "landing", "2": "trunk", "3": "reviews", r: "refresh", u: "utc" })[key];
+  return ({ "1": "landing", "2": "trunk", "3": "reviews", "4": "repositories", r: "refresh", u: "utc" })[key];
 }
 
 function filterCommands(commands, value) {
@@ -529,6 +530,60 @@ function windowRows(parent, rows, mode) {
   update();
 }
 
+const REPO_STATES = { active: "repoStateActive", archived: "repoStateArchived", deleted: "repoStateDeleted" };
+
+function repoSettings(repo) {
+  return {
+    repo: `${repo.owner}/${repo.name}`,
+    state: t(REPO_STATES[repo.state] ?? "unknown"),
+    visibility: t(repo.visibility === "public" ? "repoVisibilityPublic" : "repoVisibilityPrivate"),
+    size: repo.size_bytes,
+    description: repo.description,
+  };
+}
+
+function renderRepositories(data) {
+  if (!data) return "";
+  if (!data.items.length) return `<p>${t("repoEmpty")}</p>`;
+  return `<ul class="repo-list">${data.items.map(repo => {
+    const settings = repoSettings(repo);
+    const name = safeText(settings.repo);
+    const id = escapeHtml(repo.id);
+    const address = `data-owner="${escapeHtml(repo.owner)}" data-name="${escapeHtml(repo.name)}" data-id="${id}"`;
+    const form = (action, key, input = "") => `<form data-repo-action="${action}" ${address}>${input}
+      <button id="repo-${action}-${id}" type="submit" aria-label="${escapeHtml(`${t(key)} ${settings.repo}`)}">${t(key)}</button></form>`;
+    const field = (prefix, key, required) => `<label for="${prefix}-${id}">${t(key)}</label>
+      <input id="${prefix}-${id}" name="new_name" maxlength="100"${required ? " required" : ""}>`;
+    const deleted = repo.state === "deleted";
+    const own = repo.owner.toLowerCase() === data.actor.toLowerCase();
+    const deadline = deleted && Number.isFinite(repo.purge_after_ms)
+      ? `<p>${escapeHtml(t("repoRecoverUntil", { date: LOCAL_TIME.format(repo.purge_after_ms) }))}</p>` : "";
+    const actions = !own ? "" : deleted
+      ? form("restore", "repoRestore", field("restore-name", "repoRestoreName", false))
+      : form("rename", "repoRename", field("rename-name", "repoNewName", true)) +
+        (repo.state === "archived" ? form("unarchive", "repoUnarchive") : form("archive", "repoArchive")) +
+        form("delete", "repoDelete");
+    return `<li><h2>${name}</h2><p>${escapeHtml(t("repoSettings", settings))}</p>
+      ${repo.description ? `<p>${safeText(repo.description)}</p>` : ""}${deadline}${actions}</li>`;
+  }).join("")}</ul>`;
+}
+
+function repositoryRequest(action, fields, repo) {
+  const base = "/api/repos";
+  const path = (owner, name) => `${base}/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+  if (action === "create") return [base, "POST", { name: fields.get("name"), description: fields.get("description"),
+    visibility: fields.has("public") ? "public" : "private" }];
+  if (action === "show") {
+    const match = /^([^/]+)\/([^/]+)$/.exec(fields.get("address")?.trim());
+    return match ? [path(match[1], match[2]), "GET"] : null;
+  }
+  const target = path(repo.owner, repo.name);
+  if (action === "delete") return [target, "DELETE"];
+  const name = fields.get("new_name");
+  if (action === "restore") return [`${base}/id/${encodeURIComponent(repo.id)}/restore`, "POST", name ? { new_name: name } : {}];
+  return [`${target}/${action}`, "POST", action === "rename" ? { new_name: name } : undefined];
+}
+
 function start() {
   for (const element of document.querySelectorAll("[data-message]")) element.textContent = t(element.dataset.message);
   for (const element of document.querySelectorAll("[data-label]")) element.setAttribute("aria-label", t(element.dataset.label));
@@ -546,9 +601,11 @@ function start() {
   const characterShortcuts = document.getElementById("character-shortcuts");
   const paletteFocus = [search, characterShortcuts, closeButton];
   const cache = new Map();
-  const pending = new Set();
+  const pending = new Map();
   const failures = new Set();
   const renderers = [renderLanding, renderTrunk];
+  const repoIndex = tabs.findIndex(tab => tab.dataset.view === "repositories");
+  let repositoryRequestPending = false;
   let renderedReview = Symbol();
   let cachedReviewSnapshot;
   let active = 0;
@@ -569,7 +626,8 @@ function start() {
     const oldRetry = status.querySelector(".retry");
     const retryWasFocused = oldRetry && document.activeElement === oldRetry;
     const reviews = tabs[active].dataset.view === "reviews";
-    const markup = renderStatus(reviews && data ? { data_status: "ready" } : data, {
+    const repositories = active === repoIndex;
+    const markup = renderStatus((reviews || repositories) && data ? { data_status: "ready" } : data, {
       offline: !navigator.onLine || failures.has(active),
       loading: pending.has(active),
     });
@@ -586,7 +644,7 @@ function start() {
         if (focused) (document.getElementById(focused.id) ?? panel).focus();
       }
     } else {
-      const markupView = renderers[active](data, Date.now(), { showUtc });
+      const markupView = repositories ? renderRepositories(data) : renderers[active](data, Date.now(), { showUtc });
       if (content.innerHTML !== markupView) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
         content.innerHTML = markupView;
@@ -596,11 +654,13 @@ function start() {
   }
 
   async function load(index, refresh = false) {
-    if (pending.has(index)) return;
-    pending.add(index);
+    if (pending.has(index)) return pending.get(index);
+    const done = Promise.withResolvers();
+    pending.set(index, done.promise);
     paint();
     try {
-      const response = await fetch(`/api/v1/views/${tabs[index].dataset.view}`, { cache: "no-store" });
+      const url = index === repoIndex ? "/api/repos?include_deleted=true" : `/api/v1/views/${tabs[index].dataset.view}`;
+      const response = await fetch(url, { cache: "no-store" });
       if (!response.ok) {
         failures.add(index);
         return;
@@ -612,12 +672,13 @@ function start() {
           cache.set(index, data);
           cachedReviewSnapshot = snapshot;
         }
-      } else cache.set(index, data);
+      } else cache.set(index, index === repoIndex ? { ...data.data, data_status: "ready" } : data);
       failures.delete(index);
     } catch {
       failures.add(index);
     } finally {
       pending.delete(index);
+      done.resolve();
       if (index === active) {
         paint();
         const data = cache.get(index);
@@ -636,6 +697,50 @@ function start() {
         if (dialog.open) updateCommands();
       }
     }
+  }
+
+  if (repoIndex >= 0) {
+    const panel = panels[repoIndex];
+    panel.addEventListener("submit", async event => {
+      const form = event.target;
+      const action = form.dataset.repoAction;
+      if (!action) return;
+      event.preventDefault();
+      if (repositoryRequestPending) return;
+      const result = panel.querySelector(".repo-result");
+      const request = repositoryRequest(action, new FormData(form), form.dataset);
+      if (!request) { result.textContent = t("repoInvalidAddress"); return; }
+      const [url, method, payload] = request;
+      if (action === "delete" && !window.confirm(t("repoConfirmDelete", { repo: `${form.dataset.owner}/${form.dataset.name}` }))) return;
+      repositoryRequestPending = true;
+      try {
+        const options = { method, cache: "no-store" };
+        if (payload) {
+          options.headers = { "Content-Type": "application/json" };
+          options.body = JSON.stringify(payload);
+        }
+        const response = await fetch(url, options);
+        const value = await response.json();
+        if (!response.ok) {
+          result.textContent = value.error?.message ?? t("repoError");
+          return;
+        }
+        if (action === "show") {
+          const found = t("repoFound", repoSettings(value.data.repo));
+          result.textContent = value.data.redirected_from
+            ? `${found} ${t("repoRedirected", { name: value.data.redirected_from })}` : found;
+        } else {
+          form.reset();
+          await pending.get(repoIndex);
+          await load(repoIndex, true);
+          result.textContent = t("repoUpdated", repoSettings(value.data));
+        }
+      } catch {
+        result.textContent = t("repoError");
+      } finally {
+        repositoryRequestPending = false;
+      }
+    });
   }
 
   function select(index, focus = false) {
@@ -817,5 +922,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
 else start();
