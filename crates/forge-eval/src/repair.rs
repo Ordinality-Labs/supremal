@@ -243,6 +243,7 @@ pub fn find_repair_for_check(
                     verdict: CheckVerdict::NotEvaluated,
                     basis: VerdictBasis::NotEvaluated,
                     reason: Some(NotEvaluatedReason::Absent),
+                    ran_in_sandbox: false,
                 };
                 evaluations.push(CandidateEvaluation {
                     pr_number: prep.pr_number,
