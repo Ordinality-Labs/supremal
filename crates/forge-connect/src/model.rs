@@ -260,4 +260,9 @@ pub trait GraphQlTransport {
     }
 
     fn execute(&mut self, query: &str) -> Result<String, TransportError>;
+
+    /// A transport configured for a single host may use its bound endpoint.
+    fn execute_for_host(&mut self, _host: &str, query: &str) -> Result<String, TransportError> {
+        self.execute(query)
+    }
 }
