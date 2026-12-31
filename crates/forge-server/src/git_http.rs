@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -370,21 +370,21 @@ impl Transfer {
     }
 
     fn finish(&self) -> http::Result<()> {
+        if self.wait()?.success() {
+            Ok(())
+        } else {
+            Err(Fault(500))
+        }
+    }
+
+    fn wait(&self) -> http::Result<ExitStatus> {
         loop {
-            let status = self
-                .child
-                .lock()
-                .unwrap()
-                .as_mut()
-                .unwrap()
-                .try_wait()
-                .map_err(|_| Fault(500))?;
-            if let Some(status) = status {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(Fault(500))
-                };
+            {
+                let mut child = self.child.lock().unwrap();
+                if let Some(status) = child.as_mut().unwrap().try_wait().map_err(|_| Fault(500))? {
+                    child.take();
+                    return Ok(status);
+                }
             }
             thread::park_timeout(POLL);
         }
@@ -514,6 +514,9 @@ fn handle<'a>(
     let limits = &state.config.limits;
     let body = request.body(advertise, action, limits.max_request_body_bytes)?;
     let protocol = request.protocol()?;
+    if action == GitAction::Write {
+        check_receive_pack(&path, transfer)?;
+    }
     let (stdin, mut stdout) =
         transfer.start(git_command(&path, action, advertise, protocol, limits))?;
     if let Some(mut stdin) = stdin {
@@ -535,11 +538,14 @@ fn handle<'a>(
     let first = stdout
         .read(&mut frame[payload.clone()])
         .map_err(|_| Fault(500))?;
+    if first == 0 && advertise {
+        return Err(Fault(500));
+    }
     if first == 0 {
         transfer.finish()?;
-        if advertise {
-            return Err(Fault(500));
-        }
+        stream.success(action, advertise)?;
+        entry.status = 200;
+        return stream.end_chunks();
     }
     stream.success(action, advertise)?;
     entry.status = 200;
@@ -571,23 +577,8 @@ fn repository(root: &Path, repo: &str) -> http::Result<PathBuf> {
     Ok(path)
 }
 
-fn git_command(
-    path: &Path,
-    action: GitAction,
-    advertise: bool,
-    protocol: Option<&str>,
-    limits: &GitTransferLimits,
-) -> Command {
+fn repository_git(path: &Path) -> Command {
     let mut git = Command::new("git");
-    let pack_memory = limits.max_memory_bytes / 2;
-    git.args([
-        "-c",
-        &format!("pack.windowMemory={pack_memory}"),
-        "-c",
-        &format!("core.packedGitLimit={pack_memory}"),
-        "-c",
-        "pack.threads=1",
-    ]);
     for (name, _) in std::env::vars_os() {
         if name
             .to_string_lossy()
@@ -603,23 +594,65 @@ fn git_command(
             "GIT_CONFIG_GLOBAL",
             if cfg!(windows) { "NUL" } else { "/dev/null" },
         )
-        .arg(action.service().trim_start_matches("git-"))
-        .arg("--stateless-rpc");
+        .current_dir(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    git
+}
+
+fn check_receive_pack(path: &Path, transfer: &Transfer) -> http::Result<()> {
+    let mut command = repository_git(path);
+    command.args([
+        "config",
+        "--local",
+        "--includes",
+        "--bool",
+        "--get",
+        "http.receivepack",
+    ]);
+    let (_, stdout) = transfer.start(command)?;
+    let mut value = String::new();
+    stdout
+        .take(8)
+        .read_to_string(&mut value)
+        .map_err(|_| Fault(500))?;
+    match (transfer.wait()?.code(), value.trim()) {
+        (Some(0), "true") | (Some(1), "") => Ok(()),
+        (Some(0), "false") => Err(Fault(403)),
+        _ => Err(Fault(500)),
+    }
+}
+
+fn git_command(
+    path: &Path,
+    action: GitAction,
+    advertise: bool,
+    protocol: Option<&str>,
+    limits: &GitTransferLimits,
+) -> Command {
+    let mut git = repository_git(path);
+    let pack_memory = limits.max_memory_bytes / 2;
+    git.args([
+        "-c",
+        &format!("pack.windowMemory={pack_memory}"),
+        "-c",
+        &format!("core.packedGitLimit={pack_memory}"),
+        "-c",
+        "pack.threads=1",
+    ])
+    .arg(action.service().trim_start_matches("git-"))
+    .arg("--stateless-rpc");
     if advertise {
         git.arg("--advertise-refs");
     }
     if let Some(protocol) = protocol {
         git.env("GIT_PROTOCOL", protocol);
     }
-    git.current_dir(path)
-        .arg(".")
-        .stdin(if advertise {
-            Stdio::null()
-        } else {
-            Stdio::piped()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    git.arg(".");
+    if !advertise {
+        git.stdin(Stdio::piped());
+    }
     git
 }
 

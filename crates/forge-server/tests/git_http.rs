@@ -328,6 +328,39 @@ fn auth_errors_are_distinct_and_non_loopback_requires_tls() {
 }
 
 #[test]
+fn repository_can_disable_receive_pack_for_write_tokens() {
+    let temp = Temp::new();
+    init(&temp.0, "sha1");
+    let repo = temp.0.join("repo.git");
+    checked(git(&repo).args(["config", "http.receivepack", "false"]));
+    let server = GitHttpServer::bind(config(
+        &temp.0,
+        json!([token(
+            "writer",
+            "writer",
+            "repo",
+            "test-policy",
+            "write",
+            u64::MAX
+        )]),
+    ))
+    .unwrap();
+    let auth = "Authorization: Bearer test-policy\r\n";
+    let discovery = "/repo.git/info/refs?service=git-receive-pack";
+    assert!(get(&server, discovery, auth).starts_with("HTTP/1.1 403 "));
+    let post = format!(
+        "POST /repo.git/git-receive-pack HTTP/1.1\r\nHost: test\r\n{auth}Content-Type: application/x-git-receive-pack-request\r\nContent-Length: 0\r\n\r\n"
+    );
+    assert!(exchange(&server, post.as_bytes()).starts_with(b"HTTP/1.1 403 "));
+    assert!(
+        get(&server, "/repo.git/info/refs?service=git-upload-pack", auth)
+            .starts_with("HTTP/1.1 200 ")
+    );
+    checked(git(&repo).args(["config", "http.receivepack", "true"]));
+    assert!(get(&server, discovery, auth).starts_with("HTTP/1.1 200 "));
+}
+
+#[test]
 fn deadline_releases_user_slot_without_blocking_other_git_clients() {
     let temp = Temp::new();
     init(&temp.0, "sha1");
