@@ -9,6 +9,7 @@ export default defineConfig({
     sourcemap: false,
     cssCodeSplit: false,
     rollupOptions: {
+      input: 'console.html',
       output: {
         entryFileNames: 'assets/app.js',
         chunkFileNames: 'assets/[name].js',

@@ -1133,6 +1133,7 @@ fn evaluate_stored_verdict(v: &StoredVerdict) -> VerdictDecision {
         hit_timeout: v.hit_timeout,
         hit_memory_limit: v.hit_memory_limit,
         hit_network_block: v.hit_network_block,
+        ..EvaluationRun::default()
     });
     let previous_verdict = v.previous_verdict.as_deref().map(parse_check_verdict);
 
@@ -1199,7 +1200,10 @@ fn not_evaluated_reason_str(r: NotEvaluatedReason) -> &'static str {
         NotEvaluatedReason::Absent => "absent",
         NotEvaluatedReason::TimedOut => "timed_out",
         NotEvaluatedReason::MemoryLimit => "memory_limit",
+        NotEvaluatedReason::DiskLimit => "disk_limit",
+        NotEvaluatedReason::ProcessLimit => "process_limit",
         NotEvaluatedReason::NetworkBlocked => "network_blocked",
+        NotEvaluatedReason::SandboxUnavailable => "sandbox_unavailable",
         NotEvaluatedReason::CheckerModifiedByChange => "checker_modified_by_change",
         NotEvaluatedReason::InputsChanged => "inputs_changed",
         NotEvaluatedReason::UntrustedReporter => "untrusted_reporter",

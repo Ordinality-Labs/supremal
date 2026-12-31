@@ -2,15 +2,25 @@
 //!
 //! Exposes `forge_trunk`, `forge_next`, `forge_why`, and `forge_packet` over
 //! JSON-RPC 2.0 stdio, emitting `ordinality.forge.v1` JSON matching the `sup` CLI.
-//! Write and claim tools are explicitly refused in Phase F1 offline mode.
+//! Every piece of repository, PR, branch, or log text is explicitly tagged as
+//! untrusted and kept separate from Supremal's own answer.
+//! Write and claim tools are explicitly refused in Phase F1 offline mode unless
+//! an explicit host-bound `ClaimSession` is started.
 
+use std::fmt::Write as _;
 use std::io::{BufRead, Write};
+use std::sync::Arc;
 
-use forge_query::OfflineQueryEngine;
+use forge_core::claim::Actor;
+use forge_query::clock::FixedClock;
 use forge_query::model::Envelope;
 use forge_query::sanitize::{MAX_UNTRUSTED_BYTES, UntrustedText, truncate_utf8};
+use forge_query::{OfflineQueryEngine, QueryConfig};
+use forge_store::claim::ClaimStore;
 use serde_json::{Value, json};
 
+use crate::claims;
+use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json};
 pub const SCHEMA: &str = "ordinality.forge.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_TEXT_BYTES: usize = MAX_UNTRUSTED_BYTES;
@@ -70,6 +80,17 @@ pub fn handle_jsonrpc_line(engine: &OfflineQueryEngine, line: &str) -> Option<St
     }
     let id = id.unwrap_or(Value::Null);
 
+    let packet_schema: Value = serde_json::from_str(MCP_INPUT_SCHEMA).unwrap_or_else(|_| {
+        json!({
+            "type": "object",
+            "properties": {
+                "change": { "type": "string" },
+                "log_excerpt": { "type": "string" }
+            },
+            "required": ["change"]
+        })
+    });
+
     let response = match method {
         "initialize" => json!({
             "jsonrpc": "2.0",
@@ -82,6 +103,11 @@ pub fn handle_jsonrpc_line(engine: &OfflineQueryEngine, line: &str) -> Option<St
                     "version": env!("CARGO_PKG_VERSION")
                 }
             }
+        }),
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
         }),
         "tools/list" => json!({
             "jsonrpc": "2.0",
@@ -116,15 +142,8 @@ pub fn handle_jsonrpc_line(engine: &OfflineQueryEngine, line: &str) -> Option<St
                     },
                     {
                         "name": "forge_packet",
-                        "description": "Read-only offline query: return a bounded repair packet with untrusted repository text isolated.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "change": { "type": "string" },
-                                "log_excerpt": { "type": "string" }
-                            },
-                            "required": ["change"]
-                        }
+                        "description": "Read-only offline query: return exact repair work or a bounded repair packet with untrusted repository text isolated.",
+                        "inputSchema": packet_schema
                     }
                 ]
             }
@@ -200,6 +219,13 @@ pub fn dispatch_tool(
             serde_json::to_string(&env).map_err(|e| e.to_string())
         }
         "forge_packet" => {
+            if uses_exact_packet_fields(args) {
+                let raw = args.to_string();
+                let data = mcp_packet_json(&raw).map_err(|error| error.data_json())?;
+                return Ok(format!(
+                    r#"{{"schema":"{SCHEMA}","command":"packet","ok":true,"data":{data}}}"#
+                ));
+            }
             let change = args
                 .get("change")
                 .and_then(Value::as_str)
@@ -217,20 +243,239 @@ pub fn dispatch_tool(
     }
 }
 
+fn uses_exact_packet_fields(args: &Value) -> bool {
+    const STRUCTURED_KEYS: &[&str] = &[
+        "incident",
+        "failure_kind",
+        "revision",
+        "requested_revision",
+        "current_revision",
+        "replaced_by",
+        "base",
+        "signature",
+        "reproduction_command",
+        "paths",
+        "checks",
+        "other_change",
+        "conflict_paths",
+        "ord_repair_package",
+        "max_log_bytes",
+        "limits",
+        "repository_text",
+        "pr_body",
+        "branch_name",
+        "change_text",
+    ];
+    let target = args
+        .get("params")
+        .and_then(|params| params.get("arguments"))
+        .unwrap_or(args);
+    let Some(obj) = target.as_object() else {
+        return false;
+    };
+    STRUCTURED_KEYS.iter().any(|key| obj.contains_key(*key))
+}
+
 /// Run the stdio MCP JSON-RPC loop against `engine`.
 pub fn serve_stdio<R: BufRead, W: Write>(
     engine: &OfflineQueryEngine,
     reader: R,
-    mut writer: W,
+    writer: W,
 ) -> std::io::Result<()> {
+    serve_lines(reader, writer, |line| handle_jsonrpc_line(engine, line))
+}
+
+/// Stateful MCP session. The host binds the actor before accepting requests;
+/// neither actor identity nor role can be supplied by tool arguments.
+pub struct ClaimSession<'a> {
+    store: ClaimStore,
+    actor: Actor<'a>,
+    engine: OfflineQueryEngine,
+}
+
+impl<'a> ClaimSession<'a> {
+    pub fn new(store: ClaimStore, actor: Actor<'a>) -> Self {
+        Self {
+            store,
+            actor,
+            engine: OfflineQueryEngine::new(QueryConfig::default(), Arc::new(FixedClock::new(0))),
+        }
+    }
+
+    pub fn handle_jsonrpc_line(&mut self, line: &str) -> Option<String> {
+        let Ok(request) = serde_json::from_str::<Value>(line) else {
+            return (!line.trim().is_empty()).then(|| {
+                json!({
+                    "jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}
+                })
+                .to_string()
+            });
+        };
+        let id = request.get("id");
+        match request.get("method").and_then(Value::as_str) {
+            Some("tools/list") => {
+                id?;
+                let legacy = handle_jsonrpc_line(&self.engine, line)?;
+                let mut response: Value = serde_json::from_str(&legacy).ok()?;
+                response["id"] = id?.clone();
+                let tools = response["result"]["tools"].as_array_mut()?;
+                tools.extend(claims::TOOLS.iter().map(|(command, description)| {
+                    let properties = claims::arguments(command);
+                    let types: serde_json::Map<_, _> = properties
+                        .iter()
+                        .map(|(key, ty)| ((*key).to_owned(), json!({"type":ty})))
+                        .collect();
+                    json!({
+                        "name":format!("forge_{command}"), "description":description,
+                        "inputSchema":{
+                            "type":"object","properties":types,"additionalProperties":false,
+                            "required":properties.iter().map(|(key, _)| *key).collect::<Vec<_>>()
+                        }
+                    })
+                }));
+                Some(response.to_string())
+            }
+            Some("tools/call") => {
+                let id = id?;
+                let params = &request["params"];
+                let name = params["name"].as_str().unwrap_or_default();
+                let empty = json!({});
+                let args = params.get("arguments").unwrap_or(&empty);
+                let result = if let Some((command, _)) = claims::TOOLS
+                    .iter()
+                    .find(|(command, _)| name.strip_prefix("forge_") == Some(*command))
+                {
+                    let result = claims::dispatch(
+                        &mut self.store,
+                        self.actor,
+                        command,
+                        args,
+                        claims::now_ms,
+                    );
+                    let (ok, data) = match result {
+                        Ok(data) => (true, data),
+                        Err(error) => (false, error.data()),
+                    };
+                    let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
+                    (envelope.to_string(), !ok)
+                } else {
+                    match dispatch_tool(&self.engine, name, args) {
+                        Ok(data) => (data, false),
+                        Err(error) => (error, true),
+                    }
+                };
+                Some(
+                    json!({
+                        "jsonrpc":"2.0","id":id,
+                        "result":{"content":[{"type":"text","text":result.0}],"isError":result.1}
+                    })
+                    .to_string(),
+                )
+            }
+            _ => {
+                id?;
+                let legacy = handle_jsonrpc_line(&self.engine, line)?;
+                let mut response: Value = serde_json::from_str(&legacy).ok()?;
+                response["id"] = id?.clone();
+                Some(response.to_string())
+            }
+        }
+    }
+
+    pub fn serve_stdio<R: BufRead, W: Write>(
+        &mut self,
+        reader: R,
+        writer: W,
+    ) -> std::io::Result<()> {
+        serve_lines(reader, writer, |line| self.handle_jsonrpc_line(line))
+    }
+}
+
+fn serve_lines<R: BufRead, W: Write>(
+    reader: R,
+    mut writer: W,
+    mut handle: impl FnMut(&str) -> Option<String>,
+) -> std::io::Result<()> {
+    match forge_store::queue_pause_warnings() {
+        Ok(warnings) => {
+            for warning in warnings {
+                eprintln!("WARNING: {warning}. Run sup doctor.");
+            }
+        }
+        Err(_) => eprintln!("WARNING: could not read queue pause state. Run sup doctor."),
+    }
     for line in reader.lines() {
         let line = line?;
-        if let Some(resp) = handle_jsonrpc_line(engine, &line) {
+        if let Some(resp) = handle(&line) {
             writeln!(writer, "{resp}")?;
             writer.flush()?;
         }
     }
     Ok(())
+}
+
+pub(crate) fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c <= '\u{001f}' => {
+                write!(out, "\\u{:04x}", u32::from(c)).expect("writing to a string cannot fail");
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_json_str_body(rest: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                escaped @ ('"' | '\\' | '/') => out.push(escaped),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut scalar = parse_hex_quad(&mut chars)?;
+                    if (0xd800..=0xdbff).contains(&scalar) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let low = parse_hex_quad(&mut chars)?;
+                        if !(0xdc00..=0xdfff).contains(&low) {
+                            return None;
+                        }
+                        scalar = 0x10000 + ((scalar - 0xd800) << 10) + (low - 0xdc00);
+                    }
+                    out.push(char::from_u32(scalar)?);
+                }
+                _ => return None,
+            },
+            c if c <= '\u{001f}' => return None,
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+fn parse_hex_quad(chars: &mut std::str::Chars<'_>) -> Option<u32> {
+    let mut scalar = 0;
+    for _ in 0..4 {
+        scalar = (scalar << 4) | chars.next()?.to_digit(16)?;
+    }
+    Some(scalar)
 }
 
 #[cfg(test)]
@@ -245,6 +490,16 @@ mod tests {
             QueryConfig::default(),
             Arc::new(FixedClock::new(1_700_000_000_000)),
         )
+    }
+
+    #[test]
+    fn ping_returns_an_empty_success_result() {
+        let engine = empty_engine();
+        let response =
+            handle_jsonrpc_line(&engine, r#"{"jsonrpc":"2.0","id":"probe","method":"ping"}"#)
+                .unwrap();
+        let parsed: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(parsed, json!({"jsonrpc":"2.0","id":"probe","result":{}}));
     }
 
     #[test]
@@ -367,5 +622,93 @@ mod tests {
         assert!(lines[1].contains("ordinality.forge.v1"));
         assert!(lines[1].contains("trunk"));
         assert!(lines[1].contains("data_age"));
+    }
+
+    #[test]
+    fn packet_includes_exact_conflict_data_and_redacted_ord_package() {
+        let engine = empty_engine();
+        let args: Value = serde_json::from_str(
+            r#"{
+            "change":"first","revision":"head","base":"base","failure_kind":"conflict",
+            "signature":"content conflict","reproduction_command":"git merge other-head",
+            "paths":["config"],"checks":["git diff --check"],"other_change":"second",
+            "ord_repair_package":{"schema":"pqvcs/repair-package/v1","parts":[{"note":"Basic\tprivate-value"}]},
+            "limits":{"max_attempts":1}
+        }"#,
+        )
+        .unwrap();
+        let packet = dispatch_tool(&engine, "forge_packet", &args).unwrap();
+        for fragment in [
+            r#""step":"repair""#,
+            r#""revision":"head""#,
+            r#""base":"base""#,
+            r#""reproduction_command":"git merge other-head""#,
+            r#""paths":["config"]"#,
+            r#""checks":["git diff --check"]"#,
+            r#""max_attempts":1"#,
+            r#""schema":"pqvcs/repair-package/v1","source":"ord_repair_package""#,
+            r#""source":"other_change","truncated":false,"text":"second""#,
+            "[REDACTED]",
+        ] {
+            assert!(packet.contains(fragment), "{packet}");
+        }
+        assert!(!packet.contains("private-value"));
+    }
+
+    #[test]
+    fn trunk_packet_protects_unrelated_branches() {
+        let engine = empty_engine();
+        let args = json!({"incident":"broken-trunk","failure_kind":"trunk_incident"});
+        let packet = dispatch_tool(&engine, "forge_packet", &args).unwrap();
+        assert!(packet.contains(r#""do_not_push":true"#));
+        assert!(packet.contains("leave their branches alone"));
+        assert!(packet.contains(r#""source":"incident_id""#));
+    }
+
+    #[test]
+    fn replaced_packet_is_a_tool_error() {
+        let engine = empty_engine();
+        let response = handle_jsonrpc_line(
+            &engine,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+            "name":"forge_packet","arguments":{"change":"pr-42","revision":"old","current_revision":"new"}
+        }}"#,
+        )
+        .unwrap();
+        assert!(response.contains(r#""isError":true"#));
+        assert!(response.contains("revision_replaced"));
+    }
+
+    #[test]
+    fn nested_repair_metadata_cannot_select_an_mcp_tool() {
+        let engine = empty_engine();
+        let response = handle_jsonrpc_line(
+            &engine,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+            "arguments":{"change":"pr-42","other_change":"pr-43","ord_repair_package":{
+                "schema":"pqvcs/repair-package/v1","candidate":{"name":"not_a_tool"}
+            }},
+            "name":"forge_packet"
+        }}"#,
+        )
+        .unwrap();
+        assert!(response.contains(r#""isError":false"#));
+        assert!(response.contains(r#"\"command\":\"packet\""#));
+    }
+
+    #[test]
+    fn nested_text_cannot_override_packet_fields() {
+        let engine = empty_engine();
+        let args: Value = serde_json::from_str(
+            r#"{"params":{"arguments":{
+            "change":"pr-42","log_excerpt":"ok","max_log_bytes":3,
+            "unrelated":{"revision":"bad","log_excerpt":"BAD"}}
+        }}"#,
+        )
+        .unwrap();
+        let packet = dispatch_tool(&engine, "forge_packet", &args).unwrap();
+        assert!(packet.contains(r#""revision":null"#));
+        assert!(packet.contains(r#""source":"change_id","truncated":true,"text":"pr-""#));
+        assert!(!packet.contains("BAD"));
     }
 }

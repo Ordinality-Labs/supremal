@@ -14,6 +14,16 @@ use forge_server::mcp;
 use forge_store::SqliteStore;
 use serde_json::json;
 
+mod claim;
+mod packet;
+mod refresh;
+mod rehearsal;
+mod stop;
+mod suggest;
+mod web;
+
+const SCHEMA: &str = "ordinality.forge.v1";
+const DEFAULT_STORE_PATH: &str = ".supremal/supremal.db";
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
 const EXIT_INCOMPLETE: u8 = 2;
@@ -49,6 +59,12 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_OK);
     }
 
+    match args[0].as_str() {
+        "stop" => return stop::run(&args[1..]),
+        "resume" => return stop::resume(&args[1..]),
+        _ => {}
+    }
+
     // Preserve exact --version [--json] behavior.
     if args.iter().any(|a| a == "--version") {
         let mut version = false;
@@ -80,10 +96,38 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_FAILED);
     }
     let rest = &args[1..];
+    if matches!(
+        command,
+        "claim" | "claims" | "delegate" | "heartbeat" | "release" | "takeover"
+    ) || (command == "mcp" && rest.iter().any(|arg| arg == "--actor" || arg == "--human"))
+    {
+        return claim::run(command, rest);
+    }
+    if command == "packet" {
+        return packet::run(rest);
+    }
+    if command == "refresh" {
+        return refresh::run(rest);
+    }
+    if command == "ui" {
+        return web::run(rest);
+    }
+    let uses_offline_rehearse = rest.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--base" | "--mirror-dir" | "--now-ms" | "--store"
+        )
+    });
+    if (command == "rehearse" && !uses_offline_rehearse)
+        || (command == "next" && rest.iter().any(|arg| arg == "--head"))
+    {
+        return rehearsal::run(command, rest);
+    }
 
     let mut json_flag = false;
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
+    let mut input: Option<&str> = None;
     let mut store_path: Option<PathBuf> = None;
     let mut repo_path: Option<PathBuf> = None;
     let mut mirror_dir: Option<PathBuf> = None;
@@ -97,6 +141,14 @@ fn main() -> ExitCode {
     while i < rest.len() {
         match rest[i].as_str() {
             "--json" => json_flag = true,
+            "--input" if command == "suggest" && input.is_none() => {
+                let Some(path) = rest.get(i + 1).filter(|path| !path.starts_with('-')) else {
+                    return suggest::usage();
+                };
+                input = Some(path.as_str());
+                i += 1;
+            }
+            "--input" if command == "suggest" => return suggest::usage(),
             "--fail-on" => {
                 if command != "trunk" {
                     eprintln!("--fail-on is only supported by trunk");
@@ -206,6 +258,7 @@ fn main() -> ExitCode {
                 token_override = Some(val.clone());
                 i += 1;
             }
+            other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
             other if other.starts_with('-') => {
                 eprintln!("Usage: {NAME} --version [--json]");
                 return ExitCode::from(EXIT_FAILED);
@@ -213,6 +266,14 @@ fn main() -> ExitCode {
             other => positional.push(other.to_owned()),
         }
         i += 1;
+    }
+
+    if matches!(command, "init" | "trunk" | "next" | "incident")
+        || (command == "why" && !positional.is_empty())
+        || (command == "suggest" && positional == ["order"])
+        || (command == "report" && positional == ["landing"])
+    {
+        warn_on_startup_pause();
     }
 
     let resolved_store = resolve_store_path(store_path.clone());
@@ -235,6 +296,8 @@ fn main() -> ExitCode {
         "incident" => cmd_incident(&engine, json_flag),
         "rehearse" => cmd_rehearse(&engine, json_flag, base_rev.as_deref(), &positional),
         "doctor" => cmd_doctor(&engine, json_flag),
+        "suggest" if positional == ["order"] => suggest::run(json_flag, input),
+        "suggest" => suggest::usage(),
         "report" if positional == ["landing"] => cmd_report_landing(json_flag),
         "report" => {
             eprintln!("Usage: {NAME} report landing [--json]");
@@ -263,6 +326,21 @@ fn resolve_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
     }
     let default_path = PathBuf::from(".supremal").join("forge.db");
     default_path.exists().then_some(default_path)
+}
+
+fn warn_on_startup_pause() {
+    match forge_store::queue_pause_warnings() {
+        Ok(warnings) => {
+            for warning in warnings {
+                eprintln!("WARNING: {}. Run sup doctor.", redact_secrets(&warning));
+            }
+        }
+        Err(_) => eprintln!("WARNING: could not read queue pause state. Run sup doctor."),
+    }
+}
+
+fn emit_json(command: &str, ok: bool, data_json: &str) {
+    println!(r#"{{"schema":"{SCHEMA}","command":"{command}","ok":{ok},"data":{data_json}}}"#);
 }
 
 fn resolve_clock(explicit_ms: Option<u64>) -> Arc<dyn Clock> {
@@ -472,7 +550,25 @@ fn cmd_rehearse(
 }
 
 fn cmd_doctor(engine: &OfflineQueryEngine, json_flag: bool) -> ExitCode {
-    let data = engine.query_doctor();
+    let mut data = engine.query_doctor();
+    let (mut warnings, next_step) = match forge_store::queue_pause_warnings() {
+        Ok(warnings) => (warnings, "check the Mergify queue with the operator"),
+        Err(_) => (
+            vec!["could not read local queue pause state".to_owned()],
+            "check access to the Supremal store",
+        ),
+    };
+    for warning in &mut warnings {
+        *warning = redact_secrets(warning);
+    }
+    for warning in &warnings {
+        data.findings.push(forge_query::model::DoctorFindingView {
+            check: "queue_pause".to_owned(),
+            status: "warning".to_owned(),
+            value: warning.clone(),
+            next_step: next_step.to_owned(),
+        });
+    }
     if json_flag {
         emit_envelope(&Envelope::ok("doctor", data));
     } else {
@@ -481,10 +577,14 @@ fn cmd_doctor(engine: &OfflineQueryEngine, json_flag: bool) -> ExitCode {
             data.data_age.age_label
         );
         for f in &data.findings {
-            println!(
-                "  {}: {} ({}) -> next: {}",
-                f.check, f.status, f.value, f.next_step
-            );
+            if f.check == "queue_pause" {
+                println!("  WARNING: {} -> next: {}", f.value, f.next_step);
+            } else {
+                println!(
+                    "  {}: {} ({}) -> next: {}",
+                    f.check, f.status, f.value, f.next_step
+                );
+            }
         }
     }
     ExitCode::from(EXIT_OK)

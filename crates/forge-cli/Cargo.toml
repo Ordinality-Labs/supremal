@@ -3,9 +3,13 @@ name = "forge-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
 repository.workspace = true
 
 [dependencies]
+forge-connect = { path = "../forge-connect" }
+forge-core = { path = "../forge-core" }
+forge-git = { path = "../forge-git" }
 forge-query = { path = "../forge-query" }
 forge-server = { path = "../forge-server" }
 forge-store = { path = "../forge-store" }

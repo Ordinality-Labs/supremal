@@ -1,0 +1,12 @@
+{
+  "changes": [
+    {"id": "hub", "agent": "worker", "changed_lines": 20, "queue_position": 0, "rehearsal": {"state": "rehearsed"}},
+    {"id": "leaf-a", "agent": "worker", "changed_lines": 10, "queue_position": 1, "rehearsal": {"state": "rehearsed"}},
+    {"id": "leaf-b", "changed_lines": 5, "queue_position": 2, "rehearsal": {"state": "rehearsed"}},
+    {"id": "pending", "changed_lines": 13, "queue_position": 3, "rehearsal": {"state": "not_rehearsed", "reason": "timed out"}}
+  ],
+  "conflicts": [
+    {"change_a": "hub", "change_b": "leaf-a", "paths": ["baseline.json"], "derived_rule": "rebuild baseline", "collision_count": 2},
+    {"change_a": "hub", "change_b": "leaf-b", "paths": [], "check": "integration", "collision_count": 1}
+  ]
+}

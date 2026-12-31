@@ -1,13 +1,35 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="supremal-token" content="__SUPREMAL_SESSION_TOKEN__" />
-    <title>Supremal — Offline Forge Console</title>
-  </head>
-  <body>
-    <div id="app"></div>
-    <script type="module" src="/src/main.tsx"></script>
-  </body>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Landing · Supremal</title>
+  <link rel="stylesheet" href="/tokens.css">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#landing-panel">Skip to view</a>
+  <header class="masthead">
+    <div class="frame masthead-inner">
+      <div class="wordmark"><span aria-hidden="true">◆</span> Supremal</div>
+      <div role="tablist" aria-label="Forge views">
+        <button type="button" role="tab" id="landing-tab" aria-controls="landing-panel" aria-selected="true" data-view="landing">Landing</button>
+        <button type="button" role="tab" id="trunk-tab" aria-controls="trunk-panel" aria-selected="false" data-view="trunk" tabindex="-1">Trunk</button>
+      </div>
+    </div>
+  </header>
+  <main class="frame">
+    <div id="landing-panel" role="tabpanel" aria-labelledby="landing-tab" tabindex="0">
+      <h1>Landing</h1>
+      <div class="view-status" role="status"></div>
+      <div class="content"><noscript>Enable JavaScript to display local forge observations.</noscript></div>
+    </div>
+    <div id="trunk-panel" role="tabpanel" aria-labelledby="trunk-tab" tabindex="0" hidden>
+      <h1>Trunk</h1>
+      <div class="view-status" role="status"></div>
+      <div class="content"></div>
+    </div>
+  </main>
+</body>
 </html>
