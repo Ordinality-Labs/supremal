@@ -9,7 +9,7 @@ repository.workspace = true
 flate2 = "=1.1.1"
 forge-core = { path = "../forge-core" }
 forge-store = { path = "../forge-store" }
-serde = { version = "=1.0.230", features = ["derive"] }
+serde = "=1.0.230"
 serde_json = "=1.0.158"
 
 [lints]

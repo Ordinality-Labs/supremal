@@ -8,7 +8,8 @@ use forge_core::why::{
     ChangeEvidence, ChangeExplanation, RevisionFact, RevisionObservation, StateSpan, TimedState,
     TimelineEntry, TimelineKind, explain_change,
 };
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
 
 use super::{host_url, safe_link};
 
@@ -20,7 +21,7 @@ const REQUIRED_CHECKS: [&str; 5] = [
     "Privacy & hygiene guard",
 ];
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct Event {
     timestamp_ms: u64,
     sequence: u64,
@@ -29,7 +30,6 @@ struct Event {
     index: Option<u64>,
     oid: Option<String>,
     head: Option<String>,
-    #[serde(default)]
     members: Vec<u64>,
     name: Option<String>,
     detail: Option<String>,
@@ -37,9 +37,7 @@ struct Event {
     started_at: Option<u64>,
     completed_at: Option<u64>,
     checks_complete: Option<bool>,
-    #[serde(default)]
     paths: Vec<String>,
-    #[serde(default)]
     ratchet_files: Vec<String>,
     tried: Option<u64>,
     breaker_at: Option<u64>,
@@ -47,11 +45,43 @@ struct Event {
     landing_pr: Option<u64>,
     trunk_passes: Option<bool>,
     review_required: Option<bool>,
-    #[serde(alias = "details_url", alias = "detailsUrl")]
     url: Option<String>,
 }
 
 impl Event {
+    fn read(line: &[u8]) -> serde_json::Result<Self> {
+        let mut record: Map<String, Value> = serde_json::from_slice(line)?;
+        let url = ["url", "details_url", "detailsUrl"]
+            .into_iter()
+            .find_map(|name| record.remove(name))
+            .unwrap_or_default();
+        Ok(Self {
+            timestamp_ms: field(&mut record, "timestamp_ms")?,
+            sequence: field(&mut record, "sequence")?,
+            kind: field(&mut record, "kind")?,
+            number: field(&mut record, "number")?,
+            index: field(&mut record, "index")?,
+            oid: field(&mut record, "oid")?,
+            head: field(&mut record, "head")?,
+            members: field::<Option<_>>(&mut record, "members")?.unwrap_or_default(),
+            name: field(&mut record, "name")?,
+            detail: field(&mut record, "detail")?,
+            conclusion: field(&mut record, "conclusion")?,
+            started_at: field(&mut record, "started_at")?,
+            completed_at: field(&mut record, "completed_at")?,
+            checks_complete: field(&mut record, "checks_complete")?,
+            paths: field::<Option<_>>(&mut record, "paths")?.unwrap_or_default(),
+            ratchet_files: field::<Option<_>>(&mut record, "ratchet_files")?.unwrap_or_default(),
+            tried: field(&mut record, "tried")?,
+            breaker_at: field(&mut record, "breaker_at")?,
+            ratchet_broken: field(&mut record, "ratchet_broken")?,
+            landing_pr: field(&mut record, "landing_pr")?,
+            trunk_passes: field(&mut record, "trunk_passes")?,
+            review_required: field(&mut record, "review_required")?,
+            url: serde_json::from_value(url)?,
+        })
+    }
+
     fn order(&self) -> (u64, u64) {
         (self.timestamp_ms, self.sequence)
     }
@@ -72,6 +102,13 @@ impl Event {
             url: self.url.as_deref().and_then(safe_link),
         }
     }
+}
+
+fn field<T: DeserializeOwned>(
+    record: &mut Map<String, Value>,
+    name: &str,
+) -> serde_json::Result<T> {
+    serde_json::from_value(record.remove(name).unwrap_or_default())
 }
 
 /// Indexed, immutable replay. The last record is the replay clock, not wall time.
@@ -99,7 +136,7 @@ impl WhyReplay {
         while reader.read_until(b'\n', &mut line)? != 0 {
             line_number += 1;
             if !line.iter().all(u8::is_ascii_whitespace) {
-                let event: Event = serde_json::from_slice(&line).map_err(|_| {
+                let event = Event::read(&line).map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("invalid event at line {line_number}"),
