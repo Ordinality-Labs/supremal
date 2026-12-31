@@ -31,6 +31,12 @@ pub fn backup_path_for(db_path: &Path, from_version: u32) -> PathBuf {
 
 /// Apply all pending numbered migrations, creating a backup before each step on
 /// an existing database.
+///
+/// Multi-step upgrades defer intermediate fsyncs by temporarily setting
+/// `PRAGMA synchronous = OFF` and restoring the previous synchronous level plus
+/// a full WAL checkpoint upon completion (and via drop guard on error). When
+/// upgrading an existing database (`current > 0`), the initial pre-migration
+/// backup is durably synced to disk before any schema mutation runs.
 pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), StoreError> {
     let current = read_user_version(conn)?;
     if current > CURRENT_SCHEMA_VERSION {
@@ -39,20 +45,32 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
             supported: CURRENT_SCHEMA_VERSION,
         });
     }
+    if current == CURRENT_SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    if current > 0 {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    let prev_synchronous: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+    let guard = RestoreSynchronous::new(conn, prev_synchronous)?;
 
     let mut version = current;
     while version < CURRENT_SCHEMA_VERSION {
         let next = version + 1;
-        if version > 0 {
+        if current > 0 {
             let backup = backup_path_for(db_path, version);
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            std::fs::copy(db_path, &backup)?;
+            if version > current {
+                let _ = guard.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+            copy_backup(db_path, &backup, version == current)?;
         }
         let result = if next == 10 {
             let canonical = std::fs::canonicalize(db_path)?;
-            migrate_credential_keys(conn, &canonical)
+            migrate_credential_keys(guard.conn, &canonical)
         } else {
-            apply_migration(conn, next)
+            apply_migration(guard.conn, next)
         };
         result.map_err(|err| StoreError::Migration {
             version: next,
@@ -61,7 +79,59 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
         version = next;
     }
 
+    guard.restore_and_sync()?;
     Ok(())
+}
+
+fn copy_backup(src: &Path, dst: &Path, durable: bool) -> std::io::Result<()> {
+    std::fs::copy(src, dst)?;
+    if durable {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dst)?
+            .sync_all()?;
+    }
+    Ok(())
+}
+
+struct RestoreSynchronous<'a> {
+    conn: &'a mut Connection,
+    level: i64,
+    armed: bool,
+}
+
+impl<'a> RestoreSynchronous<'a> {
+    fn new(conn: &'a mut Connection, prev_level: i64) -> Result<Self, StoreError> {
+        if prev_level != 0 {
+            conn.execute_batch("PRAGMA synchronous = OFF;")?;
+        }
+        Ok(Self {
+            conn,
+            level: prev_level,
+            armed: prev_level != 0,
+        })
+    }
+
+    fn restore_and_sync(mut self) -> Result<(), StoreError> {
+        if self.armed {
+            self.armed = false;
+            self.conn
+                .execute_batch(&format!("PRAGMA synchronous = {};", self.level))?;
+        }
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+}
+
+impl Drop for RestoreSynchronous<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self
+                .conn
+                .execute_batch(&format!("PRAGMA synchronous = {};", self.level));
+        }
+    }
 }
 
 fn migrate_credential_keys(conn: &mut Connection, canonical: &Path) -> rusqlite::Result<()> {
@@ -851,5 +921,47 @@ mod tests {
         }
         drop((store, backup));
         crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migrate_restores_synchronous_on_success_and_error() {
+        // Fresh database: no spurious backup files, synchronous restored to FULL (2).
+        let fresh_db = crate::tests::temp_db("migrate-sync-fresh");
+        let fresh_store = crate::SqliteStore::open(&fresh_db).unwrap();
+        assert_eq!(
+            fresh_store.schema_version().unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        let sync_level: i64 = fresh_store
+            .conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sync_level, 2);
+        assert!(!backup_path_for(&fresh_db, 1).exists());
+        drop(fresh_store);
+        crate::tests::cleanup(&fresh_db);
+
+        // Failing migration: drop guard restores synchronous to FULL (2) and preserves backup.
+        let fail_db = crate::tests::temp_db("migrate-sync-fail");
+        let mut conn = Connection::open(&fail_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;",
+        )
+        .unwrap();
+        apply_migration(&mut conn, 1).unwrap();
+        // Pre-create rehearsal_cache so migration v2 (CREATE TABLE rehearsal_cache) fails.
+        conn.execute_batch("CREATE TABLE rehearsal_cache (id INTEGER PRIMARY KEY);")
+            .unwrap();
+
+        let err = migrate(&mut conn, &fail_db).unwrap_err();
+        assert!(matches!(err, StoreError::Migration { version: 2, .. }));
+        let sync_after_err: i64 = conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sync_after_err, 2);
+        assert!(backup_path_for(&fail_db, 1).exists());
+        drop(conn);
+        crate::tests::cleanup(&fail_db);
     }
 }
