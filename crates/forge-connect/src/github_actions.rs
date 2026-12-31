@@ -529,6 +529,35 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
 
         let existing_action = self.store.get_action(&request.action_id)?;
         let existing_record = self.store.get_dispatched_run(&request.action_id)?;
+
+        // Fast-path replay of an already-confirmed dispatch: return the saved outcome
+        // directly without re-checking runner availability or re-entering the pipeline.
+        if let (Some(act), Some(rec)) = (&existing_action, &existing_record)
+            && ActionState::parse(&act.state) == Some(ActionState::Confirmed)
+        {
+            let chosen = plan
+                .eligible
+                .iter()
+                .find(|c| {
+                    c.destination_id == rec.destination_id && c.runner_label == rec.runner_label
+                })
+                .cloned()
+                .unwrap_or_else(|| EligibleRunner {
+                    destination_id: rec.destination_id.clone(),
+                    runner_label: rec.runner_label.clone(),
+                    reliability_bps: 0,
+                    price_per_min_micro_usd: 0,
+                });
+            return Ok(DispatchOutcome {
+                action: act.clone(),
+                run_id: rec.github_run_id,
+                chosen,
+                rejected: plan.rejected,
+                skipped_unavailable: Vec::new(),
+                record: rec.clone(),
+            });
+        }
+
         let dispatch_window_start_ms = existing_record
             .as_ref()
             .map(|rec| rec.created_at_ms)
@@ -536,21 +565,31 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             .unwrap_or(request.now_ms);
 
         let mut skipped_unavailable = Vec::new();
-        let chosen = if let Some(ref prev) = existing_record {
-            // Replay or recovery of an existing dispatch reuses its original destination
-            // and runner label so offline runners never block replay or cause key conflicts.
-            plan.eligible
-                .iter()
-                .find(|c| {
+        let chosen = if let Some(ref act) = existing_action {
+            // Recovery/replay of an existing action must match an eligible destination
+            // from the current hard-limit plan without requiring an online runner check.
+            let prev_match = if let Some(ref prev) = existing_record {
+                plan.eligible.iter().find(|c| {
                     c.destination_id == prev.destination_id && c.runner_label == prev.runner_label
                 })
-                .cloned()
-                .unwrap_or_else(|| EligibleRunner {
-                    destination_id: prev.destination_id.clone(),
-                    runner_label: prev.runner_label.clone(),
-                    reliability_bps: 0,
-                    price_per_min_micro_usd: 0,
-                })
+            } else {
+                let prefix = format!(
+                    "gh-dispatch:{}:{}:{}:{}:",
+                    request.repository,
+                    request.workflow,
+                    request.target_ref,
+                    request.expected_revision
+                );
+                act.idempotency_key
+                    .strip_prefix(&prefix)
+                    .and_then(|label| plan.eligible.iter().find(|c| c.runner_label == label))
+            };
+            let Some(candidate) = prev_match.cloned() else {
+                return Err(DispatchError::NoEligibleDestination {
+                    rejected: plan.rejected,
+                });
+            };
+            candidate
         } else {
             if plan.eligible.is_empty() {
                 return Err(DispatchError::NoEligibleDestination {
@@ -989,12 +1028,12 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                     (secs, mins)
                 } else if let Ok(run) = self.transport.get_workflow_run(repository, run_id) {
                     // If the run already finished before cancellation took effect, record
-                    // its true terminal outcome and final usage so it does not stay active.
-                    if run.status == "completed" {
-                        let jobs = self
-                            .transport
-                            .list_run_jobs(repository, run_id)
-                            .unwrap_or_default();
+                    // its true terminal outcome and final job usage so it does not stay active.
+                    // If listing jobs fails, leave the run active so a later pass records
+                    // accurate job-level usage instead of falling back to workflow elapsed time.
+                    if run.status == "completed"
+                        && let Ok(jobs) = self.transport.list_run_jobs(repository, run_id)
+                    {
                         let (secs, mins) = compute_run_usage(&run, &jobs);
                         if let Some(mut rec) = active_records
                             .iter()
