@@ -14,17 +14,125 @@ use forge_store::{SqliteStore, StoreError};
 use serde_json::Value;
 
 use crate::action::Dispatch;
+use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate, is_oid};
 use crate::contract::{
     ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
     ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
     ListChangedRequest, RecordRef, denied_read, repository_parts, unsupported_action,
     valid_identifier,
 };
-use crate::credentials::{CredentialStore, SystemCredentials};
+use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
 use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
     RevisionRecord, TransportError, TrunkTip,
 };
+
+/// Resolve a GitHub `pull_request` test merge from the run's checkout
+/// SHA and its original event, not the check suite SHA or the current merge ref.
+pub fn resolve_pull_request_test_merge(
+    event: &Value,
+    checkout_ref: &str,
+    checkout_sha: &str,
+    object: Option<&CommitObject>,
+) -> TestedCandidate {
+    let Some(number) = event["number"].as_u64() else {
+        return TestedCandidate::default();
+    };
+    if checkout_ref != format!("refs/pull/{number}/merge") {
+        return TestedCandidate::default();
+    }
+    let base = event["pull_request"]["base"]["sha"].as_str();
+    let head = event["pull_request"]["head"]["sha"].as_str();
+    if head == Some(checkout_sha) {
+        return TestedCandidate::default();
+    }
+    let Some(object) = object else {
+        return TestedCandidate::resolve(Some(checkout_sha), None, None);
+    };
+    if object.oid != checkout_sha {
+        return TestedCandidate::resolve(Some(checkout_sha), None, None);
+    }
+    match object.parents.as_slice() {
+        [] => TestedCandidate::resolve(Some(checkout_sha), None, Some(object)),
+        [first, second]
+            if base.is_none_or(|base| base == first)
+                && head.is_none_or(|head| head == second)
+                && is_oid(second) =>
+        {
+            TestedCandidate::resolve(Some(checkout_sha), Some(first), Some(object))
+        }
+        _ => TestedCandidate::default(),
+    }
+}
+
+/// Resolve the candidate identified by a GitHub `merge_group` event.
+pub fn resolve_merge_group(
+    event: &Value,
+    checkout_sha: &str,
+    object: Option<&CommitObject>,
+) -> TestedCandidate {
+    let group = &event["merge_group"];
+    if group["head_sha"].as_str() != Some(checkout_sha) {
+        return TestedCandidate::default();
+    }
+    TestedCandidate::resolve(Some(checkout_sha), group["base_sha"].as_str(), object)
+}
+
+/// Verified checkout and metadata for one specific check run. A check run's
+/// own head SHA is not necessarily the SHA that its job checked out.
+pub struct VerifiedRun<'a> {
+    pub check_run_id: u64,
+    pub checkout_sha: &'a str,
+    pub workflow_digest: Option<&'a str>,
+    pub environment: Option<&'a str>,
+    pub attempt: Option<u32>,
+}
+
+/// Bind a native check run using metadata from the same verified run only.
+/// In particular, neither the check suite SHA nor the check name proves where
+/// the job ran or which workflow it executed.
+pub fn bind_check_run(
+    candidate: TestedCandidate,
+    run: &Value,
+    verified: Option<&VerifiedRun<'_>>,
+    reporter_trust: forge_core::ci_evidence::ReporterTrust,
+) -> forge_core::ci_evidence::CiResult {
+    let verified = verified.filter(|proof| {
+        proof.check_run_id != 0
+            && run["id"].as_u64() == Some(proof.check_run_id)
+            && is_oid(proof.checkout_sha)
+    });
+    let candidate =
+        if verified.is_some_and(|proof| candidate.commit.as_deref() == Some(proof.checkout_sha)) {
+            candidate
+        } else {
+            TestedCandidate::default()
+        };
+    candidate.bind(reported_check_run(run, verified, reporter_trust))
+}
+
+fn reported_check_run(
+    run: &Value,
+    verified: Option<&VerifiedRun<'_>>,
+    reporter_trust: forge_core::ci_evidence::ReporterTrust,
+) -> ReportedCheck {
+    ReportedCheck {
+        name: run["name"].as_str().map(str::to_owned),
+        reporter: run["app"]["id"]
+            .as_u64()
+            .filter(|id| *id != 0)
+            .map(|id| format!("github-app:{id}")),
+        conclusion: run["conclusion"].as_str().map(str::to_owned),
+        workflow_digest: verified
+            .and_then(|proof| proof.workflow_digest)
+            .map(str::to_owned),
+        environment: verified
+            .and_then(|proof| proof.environment)
+            .map(str::to_owned),
+        attempt: verified.and_then(|proof| proof.attempt),
+        reporter_trust,
+    }
+}
 
 /// Executes GraphQL queries through the installed `gh` CLI.
 ///
@@ -54,7 +162,7 @@ impl GhCliTransport {
             profile,
             account,
             executable: "gh".into(),
-            credentials: Arc::new(SystemCredentials),
+            credentials: Arc::new(SystemSecretStore::new().map_err(transport_error)?),
         })
     }
 
@@ -658,6 +766,77 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
 
     pub fn into_inner(self) -> T {
         self.transport
+    }
+
+    /// Look up a pinned checkout SHA, never a symbolic or moving ref.
+    pub fn fetch_ci_commit(
+        &mut self,
+        scope: &ConnectorScope,
+        oid: &str,
+        now_ms: i64,
+    ) -> FetchOutcome<CommitObject> {
+        let Some((owner, repo)) = repository_parts(scope) else {
+            return denied_read("invalid GitHub repository scope", now_ms);
+        };
+        if !is_oid(oid) {
+            return denied_read("invalid CI checkout commit OID", now_ms);
+        }
+        let query = format!(
+            "query{{{CONTRACT_RATE_FIELDS} {CONTRACT_VIEWER_FIELDS} repository(owner:\"{}\",name:\"{}\"){{object(expression:\"{oid}\"){{... on Commit{{oid tree{{oid}} parents(first:3){{nodes{{oid}}}}}}}}}}}}",
+            escape_gql(owner),
+            escape_gql(repo),
+        );
+        let data = match self.contract_query(scope, &query, now_ms) {
+            Ok(data) => data,
+            Err(outcome) => return outcome,
+        };
+        let object = &data.payload["repository"]["object"];
+        if object.is_null() && data.reason.is_none() && !data.payload["repository"].is_null() {
+            return FetchOutcome::Empty {
+                fetched_at_ms: now_ms,
+            };
+        }
+        if object["oid"].as_str() != Some(oid) {
+            return denied_read(
+                "GitHub did not return the requested CI checkout commit",
+                now_ms,
+            );
+        }
+        let value = CommitObject {
+            oid: oid.to_owned(),
+            tree: object["tree"]["oid"]
+                .as_str()
+                .filter(|oid| is_oid(oid))
+                .map(str::to_owned),
+            parents: object["parents"]["nodes"]
+                .as_array()
+                .and_then(|nodes| {
+                    nodes
+                        .iter()
+                        .map(|node| {
+                            node["oid"]
+                                .as_str()
+                                .filter(|oid| is_oid(oid))
+                                .map(str::to_owned)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .unwrap_or_default(),
+        };
+        match data.reason.or_else(|| {
+            (value.tree.is_none() || value.parents.is_empty())
+                .then(|| "missing CI checkout tree or parents".to_owned())
+        }) {
+            Some(reason) => FetchOutcome::Partial {
+                value,
+                reason,
+                fetched_at_ms: now_ms,
+            },
+            None => FetchOutcome::Complete {
+                value,
+                fetched_at_ms: now_ms,
+            },
+        }
     }
 
     /// Read the trunk branch tip commit and all its check runs.
