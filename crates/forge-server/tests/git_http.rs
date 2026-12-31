@@ -385,6 +385,36 @@ fn repository_can_disable_receive_pack_for_write_tokens() {
 }
 
 #[test]
+fn receive_pack_policy_is_rechecked_after_staging() {
+    let temp = Temp::new();
+    init(&temp.0, "sha1");
+    let repo = temp.0.join("repo.git");
+    let server = GitHttpServer::bind(config(
+        &temp.0,
+        json!([token(
+            "writer",
+            "writer",
+            "repo",
+            "test-policy",
+            "write",
+            u64::MAX
+        )]),
+    ))
+    .unwrap();
+    let mut stream = connect(&server);
+    stream.write_all(b"POST /repo.git/git-receive-pack HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer test-policy\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n").unwrap();
+    let expected = b"HTTP/1.1 100 Continue\r\n\r\n";
+    let mut interim = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+    stream.read_exact(&mut interim).unwrap();
+    assert_eq!(&interim, expected);
+    checked(git(&repo).args(["config", "http.receivepack", "false"]));
+    stream.write_all(b"0000").unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 403 "));
+}
+
+#[test]
 fn deadline_releases_user_slot_without_blocking_other_git_clients() {
     let temp = Temp::new();
     init(&temp.0, "sha1");

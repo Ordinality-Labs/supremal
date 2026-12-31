@@ -640,6 +640,9 @@ fn handle<'a>(
         )?;
         input.rewind().map_err(|_| Fault(500))?;
         command.stdin(Stdio::from(input));
+        if action == GitAction::Write {
+            check_receive_pack(&path, transfer)?;
+        }
     }
     let mut stdout = transfer.start(command)?;
     let mut frame = [0; RESPONSE_PAYLOAD + RESPONSE_OVERHEAD];
