@@ -24,6 +24,14 @@ addresses; review the remaining provider content before publishing a fixture.
 - `failed_batch_logs.json.gz`: 60 sampled failed batches with redacted job
   excerpts, the trunk ratchet status at opening, and a label with a reason.
   An excerpt that doesn't isolate the cause is labeled `unknown`.
+- `rejected-ci-trees.json`: 50 closed, unmerged Mergify drafts from that
+  sample. Each row gives the draft PR number, base SHA, draft SHA, and draft
+  tree; then the failing job ID, name, and conclusion; and finally the
+  actual checkout SHA, its tree, and the independently resolved rejected
+  draft tree. The checkout SHAs come from `actions/checkout` logs, not
+  check-run head SHAs. Base and checkout tree come from GitHub's Git Commit
+  API; the rejected trees come from the fetched draft refs in Ordinality's
+  Git history. Jobs were matched by name and failure against `events.jsonl.gz`.
 - `expected.json`: the original replay's numbers and ratchet incidents. The
   source report distinguishes 30% ratchet-broken from 44% ratchet-broken **or**
   Linux-gate red. One-off measurements outside the original report are not

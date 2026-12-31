@@ -9,6 +9,7 @@ pub mod action;
 pub mod auth;
 pub mod batch_rehearsal;
 pub mod check_class;
+pub mod ci_evidence;
 pub mod claim;
 pub mod culprit;
 pub mod derived;
