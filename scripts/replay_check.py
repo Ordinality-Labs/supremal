@@ -137,6 +137,7 @@ class Replay:
         self.landed = []
         self.conflicts = []
         self.merge_landings = []
+        self.pairwise_conflicts = []
 
     def observe(self, event):
         at = event["timestamp_ms"] // 1000
@@ -151,7 +152,11 @@ class Replay:
             case "batch_check":
                 self.batches[event["number"]]["checks"].append((at, event))
             case "pr_opened":
-                self.prs[event["number"]] = {"revisions": {}, "checks": defaultdict(list)}
+                self.prs[event["number"]] = {
+                    "revisions": {},
+                    "checks": defaultdict(list),
+                    "author_hash": event.get("author_hash"),
+                }
             case "revision":
                 self.prs[event["number"]]["revisions"][event["index"]] = event["committed_at"]
             case "pr_check":
@@ -164,6 +169,8 @@ class Replay:
                 self.conflicts.append(event)
             case "landing_replay":
                 self.merge_landings.append(event)
+            case "pairwise_conflict":
+                self.pairwise_conflicts.append(event)
             case kind:
                 raise ValueError(f"unexpected event kind: {kind}")
 
@@ -390,6 +397,128 @@ def evaluate_repair_fixture(root):
     }
 
 
+def _min_degree_order(order, edges):
+    """Order conflicting nodes by smallest remaining degree while keeping independent slots fixed."""
+    neighbors = defaultdict(set)
+    for a, b in edges:
+        neighbors[a].add(b)
+        neighbors[b].add(a)
+    positions = {node: index for index, node in enumerate(order)}
+    remaining = {node: len(adjacent) for node, adjacent in neighbors.items()}
+    suggested = []
+    for slot in order:
+        if slot in neighbors:
+            pick = min(
+                remaining,
+                key=lambda node: (remaining[node], len(neighbors[node]), positions[node], node),
+            )
+            del remaining[pick]
+            for neighbor in neighbors[pick]:
+                if neighbor in remaining:
+                    remaining[neighbor] -= 1
+            suggested.append(pick)
+        else:
+            suggested.append(slot)
+    return suggested
+
+
+def _count_repairs(order, edges):
+    """Count distinct changes that must be repaired because a conflicting peer landed earlier."""
+    positions = {node: index for index, node in enumerate(order)}
+    repaired = {
+        max((a, b), key=positions.__getitem__)
+        for a, b in edges
+        if a in positions and b in positions
+    }
+    return len(repaired)
+
+
+def _same_author_grouped_repairs(real_order, edges, authors):
+    """Simulate combining colliding same-author changes, then min-degree ordering cross-author conflicts."""
+    parent = {node: node for node in real_order}
+
+    def find(node):
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    for a, b in edges:
+        author_a, author_b = authors.get(a), authors.get(b)
+        if author_a is not None and author_a == author_b:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[max(ra, rb)] = min(ra, rb)
+
+    grouped_order = list(dict.fromkeys(find(node) for node in real_order))
+    grouped_edges = {
+        (min(ra, rb), max(ra, rb))
+        for a, b in edges
+        if (ra := find(a)) != (rb := find(b))
+    }
+    if not grouped_edges:
+        return 0
+    return _count_repairs(_min_degree_order(grouped_order, grouped_edges), grouped_edges)
+
+
+def evaluate_ordering(root):
+    """Simulate real vs. suggested landing order offline to evaluate the Linear ORD-24 gate."""
+    state = Replay()
+    for event in ReplayClock(read_events(root)):
+        state.observe(event)
+
+    real_order = [number for _, number, _ in state.landed]
+    landed_set = set(real_order)
+    if not state.pairwise_conflicts:
+        return {
+            "has_pairwise_conflicts": False,
+            "error": "fixture contains no pairwise_conflict events",
+            "landings": len(real_order),
+            "participating_prs": 0,
+            "pairwise_conflicts": 0,
+            "same_author_conflicts": 0,
+            "cross_author_conflicts": 0,
+            "real_repairs": 0,
+            "suggested_repairs": 0,
+            "same_author_grouped_repairs": 0,
+            "repair_reduction_pct": 0.0,
+            "passes_ord_24_gate": False,
+        }
+
+    edges = {
+        (min(row["pr_a"], row["pr_b"]), max(row["pr_a"], row["pr_b"]))
+        for row in state.pairwise_conflicts
+        if row["pr_a"] != row["pr_b"] and row["pr_a"] in landed_set and row["pr_b"] in landed_set
+    }
+    participating = {node for pair in edges for node in pair}
+    authors = {number: pr.get("author_hash") for number, pr in state.prs.items()}
+    same_author_conflicts = sum(
+        1 for a, b in edges if authors.get(a) is not None and authors.get(a) == authors.get(b)
+    )
+    real_repairs = _count_repairs(real_order, edges)
+    suggested_order = _min_degree_order(real_order, edges)
+    suggested_repairs = _count_repairs(suggested_order, edges)
+    same_author_grouped_repairs = _same_author_grouped_repairs(real_order, edges, authors)
+    repair_reduction_pct = (
+        round(100.0 * (real_repairs - suggested_repairs) / real_repairs, 1)
+        if real_repairs
+        else 0.0
+    )
+    return {
+        "has_pairwise_conflicts": True,
+        "landings": len(real_order),
+        "participating_prs": len(participating),
+        "pairwise_conflicts": len(edges),
+        "same_author_conflicts": same_author_conflicts,
+        "cross_author_conflicts": len(edges) - same_author_conflicts,
+        "real_repairs": real_repairs,
+        "suggested_repairs": suggested_repairs,
+        "same_author_grouped_repairs": same_author_grouped_repairs,
+        "repair_reduction_pct": repair_reduction_pct,
+        "passes_ord_24_gate": suggested_repairs < real_repairs,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, nargs="?", default=WINDOW)
@@ -402,6 +531,7 @@ def main():
         default=None,
         help="evaluate offline repair-candidate fixture against its expected.json",
     )
+    parser.add_argument("--ordering", action="store_true", help="evaluate real vs. suggested landing order offline")
     args = parser.parse_args()
     if args.scan:
         issues = scan(FIXTURES)
@@ -417,6 +547,12 @@ def main():
             differing = [name for name in sorted(actual.keys() | expected.keys()) if actual.get(name) != expected.get(name)]
             parser.exit(1, f"Repair fixture differs from expected.json: {', '.join(differing)}\n")
         print("Repair fixture matches expected.json")
+        return
+    if args.ordering:
+        report = evaluate_ordering(args.directory)
+        print(json.dumps(report, indent=2))
+        if not report["has_pairwise_conflicts"]:
+            parser.exit(1, report["error"] + "\n")
         return
     actual = replay(args.directory)
     expected = json.loads((args.directory / "expected.json").read_text(encoding="utf-8"))

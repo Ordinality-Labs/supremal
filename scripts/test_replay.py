@@ -1,10 +1,12 @@
 import gzip
+import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
 from collections import Counter
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -14,15 +16,19 @@ from scripts.replay_check import (
     FIXTURES,
     MAX_REPAIR_CANDIDATES,
     REPAIR_FIXTURES,
+    REQUIRED,
     WINDOW,
     Replay,
     ReplayClock,
+    evaluate_ordering,
     evaluate_repair_fixture,
+    main as replay_check_main,
     read_events,
     replay,
     scan,
     score_repair_outcomes,
 )
+from scripts.replay_fetch import event_stream, hash_author, put_gzip
 
 
 class LandingOrderReplayTests(unittest.TestCase):
@@ -178,6 +184,201 @@ class ReplayTests(unittest.TestCase):
             with gzip.open(root / "packed.json.gz", "wt", encoding="utf-8") as zipped:
                 json.dump({"value": "ghp" + "_" + "a" * 36}, zipped)
             self.assertEqual(scan(root), ["packed.json.gz:1: token", "plain.txt:1: email"])
+
+    def test_hash_author_truncates_sha256_and_handles_missing_author(self):
+        digest = hash_author("alice-dev")
+        self.assertIsNotNone(digest)
+        self.assertRegex(digest, r"^[0-9a-f]{12}$")
+        self.assertEqual(digest, hash_author("alice-dev"))
+        self.assertNotEqual(digest, hash_author("bob-dev"))
+        self.assertNotIn("alice", digest)
+        self.assertIsNone(hash_author(None))
+        self.assertIsNone(hash_author(""))
+
+    def test_event_stream_emits_author_hash_breaker_pr_and_pairwise_conflicts_in_order(self):
+        prs = [
+            {
+                "number": 10,
+                "opened": "2026-12-29T00:01:00Z",
+                "merged": "2026-12-29T00:10:00Z",
+                "author": "alice@example.com",
+                "commits": [
+                    {
+                        "oid": "a" * 40,
+                        "at": "2026-12-29T00:02:00Z",
+                        "checks": [
+                            {"name": name, "conclusion": "SUCCESS", "completedAt": "2026-12-29T00:05:00Z"}
+                            for name in REQUIRED
+                        ],
+                    }
+                ],
+            },
+            {
+                "number": 11,
+                "opened": "2026-12-29T00:03:00Z",
+                "merged": "2026-12-29T00:12:00Z",
+                "author": None,
+                "commits": [
+                    {
+                        "oid": "b" * 40,
+                        "at": "2026-12-29T00:04:00Z",
+                        "checks": [
+                            {"name": name, "conclusion": "SUCCESS", "completedAt": "2026-12-29T00:06:00Z"}
+                            for name in REQUIRED
+                        ],
+                    }
+                ],
+            },
+        ]
+        line = [("m0", 1798502400), ("m1", 1798502700), ("m2", 1798502800)]
+        subjects = {
+            "m0": "Initial commit",
+            "m1": "Merge pull request #10 from org/branch",
+            "m2": "Direct trunk hotfix without PR merge",
+        }
+        ratchet = [{"oid": "m0", "at": 1798502400, "broken": False, "files": []}]
+        conflicts = {
+            "reported": [
+                {
+                    "pr": 11,
+                    "head": "b" * 40,
+                    "tried": 2,
+                    "stop": 2,
+                    "breaker": ["m1", 1798502700],
+                    "at": 1798502640,
+                    "told": 1798502760,
+                    "predictable": True,
+                    "sibling_at": 1798502520,
+                    "paths": ["src/shared.rs"],
+                },
+                {
+                    "pr": 11,
+                    "head": "b" * 40,
+                    "tried": 1,
+                    "stop": 3,
+                    "breaker": ["m2", 1798502800],
+                    "at": 1798502640,
+                    "told": 1798502860,
+                    "predictable": False,
+                    "sibling_at": None,
+                    "paths": ["src/other.rs"],
+                },
+            ],
+            "landed": [],
+            "pairwise": [
+                {
+                    "pr_a": 10,
+                    "pr_b": 11,
+                    "head_a_at": 1798502520,
+                    "head_b_at": 1798502640,
+                    "paths": ["src/shared.rs", "owner@example.org/file.rs"],
+                }
+            ],
+        }
+        events = list(event_stream(prs, [], [], ratchet, conflicts, line, subjects))
+        # Strict chronological sequence validated by ReplayClock
+        observed = list(ReplayClock(events))
+        self.assertEqual(len(observed), len(events))
+
+        opened = {e["number"]: e for e in events if e["kind"] == "pr_opened"}
+        self.assertRegex(opened[10]["author_hash"], r"^[0-9a-f]{12}$")
+        self.assertIsNone(opened[11]["author_hash"])
+
+        replays = [e for e in events if e["kind"] == "conflict_replay"]
+        self.assertEqual([e["breaker_pr"] for e in replays], [10, None])
+
+        pairwise = [e for e in events if e["kind"] == "pairwise_conflict"]
+        self.assertEqual(len(pairwise), 1)
+        self.assertEqual(pairwise[0]["timestamp_ms"], 1798502640 * 1000)
+        self.assertEqual(pairwise[0]["pr_a"], 10)
+        self.assertEqual(pairwise[0]["pr_b"], 11)
+        self.assertEqual(pairwise[0]["paths"], ["src/shared.rs", "[REDACTED]/file.rs"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            put_gzip(root / "events.jsonl.gz", events)
+            self.assertEqual(scan(root), [])
+
+    @staticmethod
+    def _write_synthetic_fixture(root, prs, pairwise):
+        events = []
+        base = 1798500000
+        for idx, (number, author_hash) in enumerate(prs):
+            opened = base + idx * 10
+            events.append({"timestamp_ms": opened * 1000, "kind": "pr_opened", "number": number, **({"author_hash": author_hash} if author_hash is not False else {})})
+            events.append({"timestamp_ms": (opened + 1) * 1000, "kind": "revision", "number": number, "index": 0, "oid": f"{number:040x}", "committed_at": opened + 1})
+            for name in REQUIRED:
+                events.append({"timestamp_ms": (opened + 2) * 1000, "kind": "pr_check", "number": number, "index": 0, "name": name, "conclusion": "SUCCESS", "completed_at": opened + 2})
+            events.append({"timestamp_ms": (base + 1000 + idx * 10) * 1000, "kind": "pr_landed", "number": number})
+        for idx, (a, b) in enumerate(pairwise):
+            events.append({"timestamp_ms": (base + 500 + idx) * 1000, "kind": "pairwise_conflict", "pr_a": a, "pr_b": b, "paths": ["shared.rs"]})
+        ordered = [dict(row, sequence=seq) for seq, row in enumerate(sorted(events, key=lambda r: r["timestamp_ms"]))]
+        put_gzip(root / "events.jsonl.gz", ordered)
+
+    def test_evaluate_ordering_passes_and_fails_ord_24_gate_offline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Hub PR 1 lands first in real order -> 3 repairs; suggested moves hub behind leaves -> 1 repair (PASS)
+            same_author = hash_author("agent-a")
+            other_author = hash_author("agent-b")
+            self._write_synthetic_fixture(
+                root,
+                [(1, same_author), (2, same_author), (3, other_author), (4, other_author)],
+                [(1, 2), (1, 3), (1, 4)],
+            )
+            with patch("socket.socket", side_effect=AssertionError("opened socket")), patch(
+                "subprocess.Popen", side_effect=AssertionError("spawned process")
+            ):
+                report = evaluate_ordering(root)
+            self.assertTrue(report["has_pairwise_conflicts"])
+            self.assertEqual(report["real_repairs"], 3)
+            self.assertEqual(report["suggested_repairs"], 1)
+            self.assertEqual(report["repair_reduction_pct"], 66.7)
+            self.assertEqual(report["same_author_conflicts"], 1)
+            self.assertEqual(report["cross_author_conflicts"], 2)
+            self.assertTrue(report["passes_ord_24_gate"])
+
+            # Symmetric triangle -> any order requires 2 repairs -> NO-GO
+            nogo_dir = root / "nogo"
+            nogo_dir.mkdir()
+            self._write_synthetic_fixture(
+                nogo_dir,
+                [(10, same_author), (11, other_author), (12, None)],
+                [(10, 11), (11, 12), (10, 12)],
+            )
+            nogo = evaluate_ordering(nogo_dir)
+            self.assertEqual(nogo["real_repairs"], 2)
+            self.assertEqual(nogo["suggested_repairs"], 2)
+            self.assertEqual(nogo["repair_reduction_pct"], 0.0)
+            self.assertFalse(nogo["passes_ord_24_gate"])
+
+            # Legacy fixture without author_hash or pairwise_conflict events
+            legacy_dir = root / "legacy"
+            legacy_dir.mkdir()
+            self._write_synthetic_fixture(legacy_dir, [(20, False), (21, False)], [])
+            legacy = evaluate_ordering(legacy_dir)
+            self.assertFalse(legacy["has_pairwise_conflicts"])
+            self.assertFalse(legacy["passes_ord_24_gate"])
+            self.assertIn("pairwise_conflict", legacy["error"])
+
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch("sys.argv", ["replay_check.py", "--ordering", str(legacy_dir)]), redirect_stdout(stdout), redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as ctx:
+                    replay_check_main()
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertIn("pairwise_conflict", stderr.getvalue())
+
+    def test_evaluate_ordering_on_recorded_window_offline(self):
+        with patch("socket.socket", side_effect=AssertionError("offline ordering opened a socket")), patch(
+            "subprocess.Popen", side_effect=AssertionError("offline ordering spawned a process")
+        ):
+            report = evaluate_ordering(WINDOW)
+        self.assertTrue(report["has_pairwise_conflicts"])
+        self.assertGreater(report["pairwise_conflicts"], 0)
+        self.assertGreater(report["same_author_conflicts"], 0)
+        self.assertLess(report["suggested_repairs"], report["real_repairs"])
+        self.assertGreater(report["repair_reduction_pct"], 0.0)
+        self.assertTrue(report["passes_ord_24_gate"])
 
 
 class RepairFixtureTests(unittest.TestCase):

@@ -4,7 +4,10 @@
 //! and submodule recursion, and strip credentials except when fetching.
 
 pub mod derived;
+pub mod diff;
+pub mod jujutsu;
 mod open_rehearsal;
+pub mod ordinality;
 pub use open_rehearsal::{
     CacheKey, Comparison, Coverage, LandingComparison, MergeKind, Rehearsal, RehearsalCache,
     RehearsalError, RehearsalLimits, local_heads, rehearse, resolve_commits, share_history,
@@ -19,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub mod refresh;
 pub mod rehearsal;
 pub mod sandbox;
+pub mod vcs;
 pub use rehearsal::{QueuedHead, TrunkCheckCommand};
 
 pub(crate) static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);

@@ -83,6 +83,71 @@ fn json(out: &Output, command: &str, ok: bool) -> Value {
 }
 
 #[test]
+fn diff_renders_both_modes_and_since_review_summary() {
+    let repo = Repo::new();
+    fs::write(repo.0.join("counts"), "old\n").unwrap();
+    fs::write(repo.0.join(".supremal.json"), r#"{"derived_files":[{"path":"counts","rule":"add_differences","check":["{tool}/check"]}]}"#).unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "Configure rules"]);
+    fs::write(repo.0.join("counts"), "new\n").unwrap();
+    repo.git(&["commit", "-am", "Update counts"]);
+    let normal = ["--base", "HEAD~", "--head", "HEAD"];
+    let output = repo.run("diff", &[&normal[..], &["--json"]].concat(), 0);
+    let data = json(&output, "diff", true);
+    assert_eq!(data["mode"], "unified");
+    assert_eq!(data["files"][0]["hunks"][0]["lines"][1]["text"], "new");
+    assert_eq!(data["files"][0]["derived_rule"], "add_differences");
+    let output = repo.run(
+        "diff",
+        &[&normal[..], &["--mode", "split", "--json"]].concat(),
+        0,
+    );
+    let data = json(&output, "diff", true);
+    assert_eq!(data["mode"], "split");
+    assert_eq!(
+        data["files"][0]["hunks"][0]["rows"][0]["left"]["text"],
+        "old"
+    );
+    assert_eq!(
+        data["files"][0]["hunks"][0]["rows"][0]["right"]["text"],
+        "new"
+    );
+    let output = repo.run("diff", &normal, 0);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("[collapsed: add_differences]"));
+    let output = repo.run(
+        "diff",
+        &[
+            &normal[..],
+            &["--since-base", "HEAD~", "--since-head", "HEAD"],
+        ]
+        .concat(),
+        0,
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "Nothing changed since last review"
+    );
+
+    let output = repo.run(
+        "diff",
+        &[&normal[..], &["--since-head", "HEAD", "--json"]].concat(),
+        64,
+    );
+    assert!(
+        json(&output, "diff", false)["error"]
+            .as_str()
+            .unwrap()
+            .contains("Usage: sup diff")
+    );
+    let output = repo.run(
+        "diff",
+        &["--base", "missing", "--head", "HEAD", "--json"],
+        1,
+    );
+    assert!(json(&output, "diff", false)["error"].is_string());
+}
+
+#[test]
 fn refresh_resolves_head_from_current_checkout_when_reopening_mirror() {
     let repo = Repo::new();
     repo.branch("conflicting", "branch\n");
@@ -153,6 +218,171 @@ fn rehearsal_discovers_heads_caches_pairs_and_surfaces_queue_guidance() {
     args.extend(["--limit", "1"]);
     let data = json(&repo.run("next", &args, 2), "next", false);
     assert_eq!(data["shown"], 1);
+}
+
+fn run_with_mock_ord(repo: &Repo, scenario: &str, args: &[&str], exit_code: i32) -> Output {
+    let python = ["python3", "python"]
+        .into_iter()
+        .find(|program| {
+            Command::new(program)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        })
+        .expect("python3 or python is required for Ordinality rehearsal tests");
+    fs::write(
+        repo.0.join("mock_ord.py"),
+        include_str!("../../forge-git/tests/mock_ord.py"),
+    )
+    .unwrap();
+    #[cfg(windows)]
+    let shim = repo.0.join("ord.cmd");
+    #[cfg(unix)]
+    let shim = repo.0.join("ord");
+    #[cfg(windows)]
+    let body = format!("@echo off\r\n{python} mock_ord.py {scenario} %*\r\n");
+    #[cfg(unix)]
+    let body = format!("#!/bin/sh\nexec {python} mock_ord.py {scenario} \"$@\"\n");
+    fs::write(&shim, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_ORD_BIN", &shim)
+        .args(["rehearse", "--repo"])
+        .arg(&repo.0)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(exit_code),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+#[test]
+fn empty_plain_git_rehearsal_with_zero_budget_is_complete() {
+    let repo = Repo::new();
+    let report = json(
+        &run_with_mock_ord(&repo, "plain", &["--json", "--timeout-secs", "0"], 0),
+        "rehearse",
+        true,
+    );
+    assert_eq!(report["status"], "clean_text_merge");
+    assert_eq!(report["coverage"]["heads_total"], 0);
+    assert!(report.get("ord_rehearsal_incomplete_reason").is_none());
+}
+
+#[test]
+fn git_time_limit_skips_ordinality() {
+    let repo = Repo::new();
+    repo.branch("first", "first\n");
+    let report = json(
+        &run_with_mock_ord(&repo, "unknown", &["--json", "--timeout-secs", "0"], 2),
+        "rehearse",
+        false,
+    );
+    assert_eq!(report["status"], "incomplete");
+    assert_eq!(report["coverage"]["hit_time_limit"], true);
+    assert!(report.get("ord_rehearsal_incomplete_reason").is_none());
+}
+
+fn repo_with_clean_git_pair() -> Repo {
+    let repo = Repo::new();
+    repo.branch("first", "first\n");
+    repo.git(&["checkout", "-b", "second", "main"]);
+    fs::write(repo.0.join("other.txt"), "other\n").unwrap();
+    repo.git(&["add", "other.txt"]);
+    repo.git(&["commit", "-m", "second"]);
+    repo
+}
+
+#[test]
+fn plain_git_omits_ordinality_fields() {
+    let repo = Repo::new();
+    repo.branch("first", "first\n");
+    let plain = json(
+        &run_with_mock_ord(&repo, "plain", &["--json"], 0),
+        "rehearse",
+        true,
+    );
+    assert!(plain.get("ord_rehearsal").is_none());
+    assert!(plain.get("disagreements").is_none());
+}
+
+#[test]
+fn shows_ordinality_alongside_git_only_for_colocated_repositories() {
+    let repo = repo_with_clean_git_pair();
+    let data = json(
+        &run_with_mock_ord(&repo, "colocated", &["--json"], 0),
+        "rehearse",
+        true,
+    );
+    assert_eq!(data["status"], "conflicts");
+    assert_eq!(data["pairs"][0]["clean"], true);
+    assert_eq!(data["ord_rehearsal"][0]["outcome"]["status"], "conflict");
+    assert_eq!(data["disagreements"][0]["kind"], "git_clean_vcs_conflict");
+    assert_eq!(data["disagreements"][0]["ord"]["paths"][0], "a.txt");
+}
+
+#[test]
+fn ordinality_conflict_prevents_a_clean_text_summary() {
+    let repo = repo_with_clean_git_pair();
+    let text = String::from_utf8(run_with_mock_ord(&repo, "colocated", &[], 0).stdout).unwrap();
+    let summary = text.lines().next().unwrap();
+    assert!(!summary.starts_with("Rehearsal: clean text merge"));
+    assert!(summary.starts_with("Rehearsal: Git clean text merge, Ordinality reported conflicts"));
+    assert!(text.contains("Ordinality rehearsal: 1 pair(s)."));
+    assert!(text.contains("Git clean; ord conflict (a.txt)."));
+}
+
+#[test]
+fn ordinality_with_no_eligible_pairs_returns_empty_comparison() {
+    let repo = Repo::new();
+    repo.branch("first", "first\n");
+    let empty = json(
+        &run_with_mock_ord(&repo, "colocated", &["--json", "--head", "first"], 0),
+        "rehearse",
+        true,
+    );
+    assert_eq!(empty["ord_rehearsal"], serde_json::json!([]));
+    assert_eq!(empty["disagreements"], serde_json::json!([]));
+}
+
+#[test]
+fn missing_ordinality_verdicts_mark_the_report_incomplete() {
+    let repo = repo_with_clean_git_pair();
+    let incomplete = json(
+        &run_with_mock_ord(&repo, "pair-incomplete", &["--json"], 2),
+        "rehearse",
+        false,
+    );
+    assert_eq!(incomplete["status"], "incomplete");
+    assert_eq!(incomplete["coverage"]["complete"], true);
+    assert_eq!(incomplete["disagreements"][0]["kind"], "engine_error");
+}
+
+#[test]
+fn sup_refuses_unknown_ordinality_schema() {
+    let repo = Repo::new();
+    repo.branch("first", "first\n");
+    let unknown = json(
+        &run_with_mock_ord(&repo, "unknown", &["--json"], 1),
+        "rehearse",
+        false,
+    );
+    assert!(
+        unknown["error"]
+            .as_str()
+            .unwrap()
+            .contains("ordinality.cli.v2")
+    );
 }
 
 #[test]

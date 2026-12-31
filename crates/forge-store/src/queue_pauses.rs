@@ -2,7 +2,23 @@ use std::path::PathBuf;
 
 use rusqlite::{OptionalExtension, Row, params};
 
-use crate::{SqliteStore, StoreError};
+use crate::{NewActionLogEntry, SqliteStore, StoreError, update_action_with_log};
+
+pub enum QueuePauseUpdate<'a> {
+    Confirm {
+        repository: &'a str,
+        reason: &'a str,
+        at: &'a str,
+    },
+    Clear {
+        repository: &'a str,
+        reason: &'a str,
+    },
+    DiscardPending {
+        repository: &'a str,
+        reason: &'a str,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedQueuePause {
@@ -24,6 +40,51 @@ impl PersistedQueuePause {
 }
 
 impl SqliteStore {
+    pub fn update_action_state_and_queue_pause(
+        &mut self,
+        previous_state: &str,
+        outcome: Option<&str>,
+        entry: &NewActionLogEntry,
+        update: QueuePauseUpdate<'_>,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        update_action_with_log(&tx, previous_state, outcome, entry)?;
+        match update {
+            QueuePauseUpdate::Confirm {
+                repository,
+                reason,
+                at,
+            } => {
+                let changed = tx.execute(
+                    "UPDATE queue_pauses SET host_paused_at = ?3
+                     WHERE repository = ?1 AND reason = ?2
+                       AND (host_paused_at IS NULL OR host_paused_at = ?3)",
+                    params![repository, reason, at],
+                )?;
+                if changed != 1 {
+                    return Err(StoreError::InvalidInput(
+                        "no matching queue pause to confirm".to_owned(),
+                    ));
+                }
+            }
+            QueuePauseUpdate::Clear { repository, reason } => {
+                tx.execute(
+                    "DELETE FROM queue_pauses WHERE repository = ?1 AND reason = ?2",
+                    params![repository, reason],
+                )?;
+            }
+            QueuePauseUpdate::DiscardPending { repository, reason } => {
+                tx.execute(
+                    "DELETE FROM queue_pauses
+                     WHERE repository = ?1 AND reason = ?2 AND host_paused_at IS NULL",
+                    params![repository, reason],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn queue_pause(&self, repository: &str) -> Result<Option<PersistedQueuePause>, StoreError> {
         self.conn
             .query_row(
@@ -44,9 +105,7 @@ impl SqliteStore {
         incident_reason: &str,
         deadline_ms: i64,
     ) -> Result<String, StoreError> {
-        let id: String = self
-            .conn
-            .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
+        let id = self.new_action_id()?;
         let prefix = format!("Supremal {id}: ");
         let reason: String = incident_reason.chars().take(255 - prefix.len()).collect();
         let reason = prefix + &reason;
@@ -82,7 +141,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn queue_pause_warnings(&self) -> Result<Vec<String>, StoreError> {
+    pub fn list_queue_pauses(&self) -> Result<Vec<PersistedQueuePause>, StoreError> {
         let has_queue_pauses: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'queue_pauses')",
             [],
@@ -95,16 +154,22 @@ impl SqliteStore {
             "SELECT repository, deadline_ms, reason, host_paused_at FROM queue_pauses ORDER BY repository",
         )?;
         let rows = stmt.query_map([], PersistedQueuePause::read)?;
-        rows.map(|row| {
-            let pause = row?;
-            let message = if pause.host_paused_at.is_some() {
-                "Supremal recorded a queue pause that has not been cleared"
-            } else {
-                "Supremal sent or prepared a queue pause whose outcome is unconfirmed"
-            };
-            Ok(format!("{}: {message}", pause.repository.escape_default()))
-        })
-        .collect()
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn queue_pause_warnings(&self) -> Result<Vec<String>, StoreError> {
+        Ok(self
+            .list_queue_pauses()?
+            .into_iter()
+            .map(|pause| {
+                let message = if pause.host_paused_at.is_some() {
+                    "Supremal recorded a queue pause that has not been cleared"
+                } else {
+                    "Supremal sent or prepared a queue pause whose outcome is unconfirmed"
+                };
+                format!("{}: {message}", pause.repository.escape_default())
+            })
+            .collect())
     }
 }
 
@@ -125,5 +190,118 @@ impl SqliteStore {
         std::env::var_os("SUP_STORE_PATH")
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_pause_update_rolls_back_action_confirmation() {
+        let db = crate::tests::temp_db("atomic-pause");
+        let mut store = SqliteStore::open(&db).unwrap();
+        let reason = store
+            .record_queue_pause("owner/repo", "incident", 40)
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO actions VALUES ('action', 'key', 'A1', 'sending', 'operator',
+              'account', NULL, '{}', NULL, 1, 1);
+             CREATE TRIGGER fail_pause_update BEFORE UPDATE ON queue_pauses
+             BEGIN SELECT RAISE(ABORT, 'pause update failed'); END;",
+            )
+            .unwrap();
+        let entry = NewActionLogEntry {
+            action_id: "action".to_owned(),
+            idempotency_key: "key".to_owned(),
+            event_kind: "confirmed".to_owned(),
+            state: "confirmed".to_owned(),
+            initiator: "operator".to_owned(),
+            agent: None,
+            executor: "operator".to_owned(),
+            account: "account".to_owned(),
+            grant_id: None,
+            detail: "confirmed".to_owned(),
+            created_at_ms: 2,
+        };
+        assert!(
+            store
+                .update_action_state_and_queue_pause(
+                    "sending",
+                    Some("confirmed"),
+                    &entry,
+                    QueuePauseUpdate::Confirm {
+                        repository: "owner/repo",
+                        reason: &reason,
+                        at: "host time"
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.get_action("action").unwrap().unwrap().state,
+            "sending"
+        );
+        assert!(store.list_action_log("action").unwrap().is_empty());
+        assert!(
+            store
+                .queue_pause("owner/repo")
+                .unwrap()
+                .unwrap()
+                .host_paused_at
+                .is_none()
+        );
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_pause_update;")
+            .unwrap();
+        assert!(
+            store
+                .update_action_state_and_queue_pause(
+                    "sending",
+                    Some("confirmed"),
+                    &entry,
+                    QueuePauseUpdate::Confirm {
+                        repository: "owner/repo",
+                        reason: "another pause",
+                        at: "host time"
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.get_action("action").unwrap().unwrap().state,
+            "sending"
+        );
+        assert!(store.list_action_log("action").unwrap().is_empty());
+        store
+            .update_action_state_and_queue_pause(
+                "sending",
+                Some("confirmed"),
+                &entry,
+                QueuePauseUpdate::Confirm {
+                    repository: "owner/repo",
+                    reason: &reason,
+                    at: "host time",
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_action("action").unwrap().unwrap().state,
+            "confirmed"
+        );
+        assert_eq!(
+            store
+                .queue_pause("owner/repo")
+                .unwrap()
+                .unwrap()
+                .host_paused_at
+                .as_deref(),
+            Some("host time")
+        );
+        drop(store);
+        crate::tests::cleanup(&db);
     }
 }

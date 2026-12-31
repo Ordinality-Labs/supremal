@@ -1,15 +1,17 @@
-use std::io::Write;
 use std::process::{Command, Stdio};
 
 use forge_core::action::{ActionKind, ActionPreview, ActionTarget};
 use forge_git::refresh::RehearsedRefresh;
 use forge_git::safe_git_command;
 use forge_store::{ActionRecord, SqliteStore};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::TransportError;
+use crate::github::GhCliTransport;
 
-use super::{ActionConditions, ActionError, ActionPipeline, ActionRequest, ActionTransport};
+use super::{
+    ActionConditions, ActionError, ActionPipeline, ActionRequest, ActionTransport, Dispatch,
+};
 
 pub struct GitHubRefresh<'a> {
     github: GhCliActionTransport,
@@ -20,7 +22,7 @@ pub struct GitHubRefresh<'a> {
 
 impl<'a> GitHubRefresh<'a> {
     pub fn new(
-        account: &str,
+        transport: GhCliTransport,
         repo: &str,
         pull: u64,
         branch: &str,
@@ -37,7 +39,7 @@ impl<'a> GitHubRefresh<'a> {
             return Err(failed("invalid branch ref"));
         }
         Ok(Self {
-            github: GhCliActionTransport::new(account),
+            github: GhCliActionTransport::new(transport),
             rehearsal,
             target: ActionTarget {
                 repository: repo.to_owned(),
@@ -71,6 +73,7 @@ impl<'a> GitHubRefresh<'a> {
         request: &ActionRequest,
         conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
     ) -> Result<ActionRecord, ActionError> {
+        self.github.transport.require_store(store)?;
         self.validate_preview(&request.preview)?;
         ActionPipeline::new(store, &RefreshTransport(self)).execute(request, conditions)
     }
@@ -85,12 +88,10 @@ impl<'a> GitHubRefresh<'a> {
 
     fn pull(&self) -> Result<Value, TransportError> {
         let (_, number) = subject(&self.target.subject)?;
-        self.github.require_account()?;
-        gh_api(
-            "GET",
+        self.github.require_account(&self.target.repository)?;
+        self.github.api(
             &format!("repos/{}/pulls/{number}", self.target.repository),
             false,
-            None,
         )
     }
 
@@ -130,15 +131,12 @@ impl ActionTransport for RefreshTransport<'_> {
 
     fn permission_allowed(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
         self.validate_preview(preview)?;
-        if !self.github.is_active_account()? || !self.eligible_target(&self.pull()?) {
+        if !self.eligible_target(&self.pull()?) {
             return Ok(false);
         }
-        let repo = gh_api(
-            "GET",
-            &format!("repos/{}", self.target.repository),
-            false,
-            None,
-        )?;
+        let repo = self
+            .github
+            .api(&format!("repos/{}", self.target.repository), false)?;
         Ok(repo["permissions"]["push"].as_bool() == Some(true))
     }
 
@@ -158,7 +156,11 @@ impl ActionTransport for RefreshTransport<'_> {
             == self.rehearsal.candidate())
     }
 
-    fn send(&self, preview: &ActionPreview) -> Result<String, TransportError> {
+    fn send(
+        &self,
+        preview: &ActionPreview,
+        dispatch: Dispatch<'_>,
+    ) -> Result<String, TransportError> {
         self.validate_preview(preview)?;
         let pull = self.pull()?;
         if !self.eligible_target(&pull)
@@ -166,7 +168,9 @@ impl ActionTransport for RefreshTransport<'_> {
         {
             return Err(failed("pull request changed since rehearsal"));
         }
-        let url = format!("https://github.com/{}.git", self.target.repository);
+        let host = self.github.transport.account().instance();
+        let url = format!("https://{host}/{}.git", self.target.repository);
+        let credential_helper = format!("credential.https://{host}.helper=!gh auth git-credential");
         let lease = format!(
             "--force-with-lease={}:{}",
             self.branch,
@@ -175,7 +179,7 @@ impl ActionTransport for RefreshTransport<'_> {
         let refspec = format!("{}:{}", self.rehearsal.candidate(), self.branch);
         let args = [
             "-c",
-            "credential.https://github.com.helper=!gh auth git-credential",
+            &credential_helper,
             "push",
             "--porcelain",
             &lease,
@@ -183,14 +187,22 @@ impl ActionTransport for RefreshTransport<'_> {
             &url,
             &refspec,
         ];
-        let out = safe_git_command(Some(self.rehearsal.mirror()), &args, None, true)
-            .env("GH_PROMPT_DISABLED", "1")
+        let mut command = safe_git_command(Some(self.rehearsal.mirror()), &args, None, true);
+        self.github.transport.configure(&mut command)?;
+        command
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env_remove("GIT_ASKPASS")
             .env_remove("SSH_ASKPASS")
-            .output()
-            .map_err(|_| failed("could not run refresh push"))?;
-        if !out.status.success() {
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = dispatch.start(|| {
+            command
+                .spawn()
+                .map_err(|_| failed("could not run refresh push"))
+        })?;
+        let (status, _) = dispatch.wait_for_child(child)?;
+        if !status.success() {
             return Err(failed("refresh push was not confirmed"));
         }
         Ok("branch refreshed to resolve rehearsal conflict".to_owned())
@@ -236,33 +248,23 @@ impl AddLabelAction {
     }
 }
 
-/// GitHub.com transport using the active `gh` login, never reading its token.
+/// GitHub transport restricted to a profile and permanent account identity.
 pub struct GhCliActionTransport {
     account: String,
+    transport: GhCliTransport,
 }
 
 impl GhCliActionTransport {
-    pub fn new(account: &str) -> Self {
+    pub fn new(transport: GhCliTransport) -> Self {
         Self {
-            account: account.to_owned(),
+            account: transport.account().to_string(),
+            transport,
         }
     }
 
-    fn is_active_account(&self) -> Result<bool, TransportError> {
-        let user = gh_api("GET", "user", false, None)?;
-        let login = user["login"]
-            .as_str()
-            .ok_or_else(|| failed("missing GitHub login"))?;
-        Ok(!self.account.is_empty() && login.eq_ignore_ascii_case(&self.account))
-    }
-
-    fn require_account(&self) -> Result<(), TransportError> {
-        if !self.is_active_account()? {
-            return Err(failed(
-                "the active gh login does not match the selected account",
-            ));
-        }
-        Ok(())
+    fn require_account(&self, repository: &str) -> Result<(), TransportError> {
+        self.transport.require_repository(repository)?;
+        self.transport.verify_login()
     }
 
     fn label_endpoint(&self, preview: &ActionPreview) -> Result<String, TransportError> {
@@ -276,6 +278,30 @@ impl GhCliActionTransport {
         let repo = repository(&preview.target.repository)?;
         Ok(format!("repos/{repo}/issues/{number}/labels"))
     }
+
+    fn api(&self, endpoint: &str, paginate: bool) -> Result<Value, TransportError> {
+        let mut command = self.command("GET", endpoint)?;
+        if paginate {
+            command.args(["--paginate", "--slurp"]);
+        }
+        gh_response(spawn(&mut command)?)
+    }
+
+    fn command(&self, method: &str, endpoint: &str) -> Result<Command, TransportError> {
+        let mut command = self.transport.command(&[
+            "api",
+            "--hostname",
+            self.transport.account().instance(),
+            "--method",
+            method,
+            endpoint,
+        ])?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        Ok(command)
+    }
 }
 
 impl ActionTransport for GhCliActionTransport {
@@ -283,13 +309,8 @@ impl ActionTransport for GhCliActionTransport {
         let repo = repository(repo)?;
         let (is_pull, number) = subject(target)?;
         let collection = if is_pull { "pulls" } else { "issues" };
-        self.require_account()?;
-        let value = gh_api(
-            "GET",
-            &format!("repos/{repo}/{collection}/{number}"),
-            false,
-            None,
-        )?;
+        self.require_account(repo)?;
+        let value = self.api(&format!("repos/{repo}/{collection}/{number}"), false)?;
         let revision = if is_pull {
             &value["head"]["sha"]
         } else if value.get("pull_request").is_some() {
@@ -309,15 +330,8 @@ impl ActionTransport for GhCliActionTransport {
             return Ok(false);
         }
         self.label_endpoint(preview)?;
-        if !self.is_active_account()? {
-            return Ok(false);
-        }
-        let repo = gh_api(
-            "GET",
-            &format!("repos/{}", preview.target.repository),
-            false,
-            None,
-        )?;
+        self.require_account(&preview.target.repository)?;
+        let repo = self.api(&format!("repos/{}", preview.target.repository), false)?;
         let permissions = &repo["permissions"];
         Ok(["push", "triage", "maintain", "admin"]
             .iter()
@@ -326,23 +340,26 @@ impl ActionTransport for GhCliActionTransport {
 
     fn read_effect_applied(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
         let endpoint = self.label_endpoint(preview)?;
-        self.require_account()?;
-        let response = gh_api("GET", &endpoint, true, None)?;
+        self.require_account(&preview.target.repository)?;
+        let response = self.api(&endpoint, true)?;
         let pages = response
             .as_array()
             .ok_or_else(|| failed("invalid GitHub labels response"))?;
         labels_contain(pages, &preview.effect)
     }
 
-    fn send(&self, preview: &ActionPreview) -> Result<String, TransportError> {
+    fn send(
+        &self,
+        preview: &ActionPreview,
+        dispatch: Dispatch<'_>,
+    ) -> Result<String, TransportError> {
         let endpoint = self.label_endpoint(preview)?;
-        self.require_account()?;
-        let result = gh_api(
-            "POST",
-            &endpoint,
-            false,
-            Some(json!({"labels": [&preview.effect]})),
-        )?;
+        self.require_account(&preview.target.repository)?;
+        let mut command = self.command("POST", &endpoint)?;
+        command.args(["--raw-field", &format!("labels[]={}", preview.effect)]);
+        let child = dispatch.start(|| spawn(&mut command))?;
+        let (status, stdout) = dispatch.wait_for_child(child)?;
+        let result = parse_response(status, &stdout)?;
         let labels = result
             .as_array()
             .ok_or_else(|| failed("invalid GitHub labels response"))?;
@@ -411,48 +428,27 @@ fn subject(target: &str) -> Result<(bool, u64), TransportError> {
     }
 }
 
-fn gh_api(
-    method: &str,
-    endpoint: &str,
-    paginate: bool,
-    body: Option<Value>,
-) -> Result<Value, TransportError> {
-    let mut command = Command::new("gh");
+fn spawn(command: &mut Command) -> Result<std::process::Child, TransportError> {
     command
-        .args([
-            "api",
-            "--hostname",
-            "github.com",
-            "--method",
-            method,
-            endpoint,
-        ])
-        .env("GH_PROMPT_DISABLED", "1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if paginate {
-        command.args(["--paginate", "--slurp"]);
-    }
-    if body.is_some() {
-        command.args(["--input", "-"]).stdin(Stdio::piped());
-    } else {
-        command.stdin(Stdio::null());
-    }
-    let mut child = command
         .spawn()
-        .map_err(|error| TransportError::Offline(format!("could not invoke gh: {error}")))?;
-    let written = match (child.stdin.take(), body) {
-        (Some(mut stdin), Some(body)) => stdin.write_all(body.to_string().as_bytes()),
-        _ => Ok(()),
-    };
+        .map_err(|error| TransportError::Offline(format!("could not invoke gh: {error}")))
+}
+
+fn gh_response(child: std::process::Child) -> Result<Value, TransportError> {
     let result = child
         .wait_with_output()
         .map_err(|_| failed("could not wait for gh"))?;
-    written.map_err(|_| failed("could not write request to gh"))?;
-    if !result.status.success() {
+    parse_response(result.status, &result.stdout)
+}
+
+fn parse_response(
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+) -> Result<Value, TransportError> {
+    if !status.success() {
         return Err(failed("gh api request failed"));
     }
-    serde_json::from_slice(&result.stdout).map_err(|_| failed("invalid JSON from gh api"))
+    serde_json::from_slice(stdout).map_err(|_| failed("invalid JSON from gh api"))
 }
 
 fn failed(reason: &str) -> TransportError {
@@ -462,6 +458,7 @@ fn failed(reason: &str) -> TransportError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn reads_all_pages_and_does_not_treat_malformed_results_as_absence() {
@@ -473,13 +470,16 @@ mod tests {
 
     #[test]
     fn restricts_the_write_endpoint_to_the_previewed_label_and_account() {
-        let transport = GhCliActionTransport::new("bot");
+        let profile =
+            forge_store::profile::Profile::new(std::path::Path::new("."), "test").unwrap();
+        let account = forge_core::account::AccountId::new("github", "github.com", "1").unwrap();
+        let transport = GhCliActionTransport::new(GhCliTransport::new(profile, account).unwrap());
         let mut preview = AddLabelAction {
             repository: "owner/repo".to_owned(),
             subject: GitHubSubject::PullRequest(1),
             label: "ready".to_owned(),
         }
-        .preview("bot", "sha", "key");
+        .preview("github:github.com:1", "sha", "key");
         assert_eq!(
             transport.label_endpoint(&preview).unwrap(),
             "repos/owner/repo/issues/1/labels"
