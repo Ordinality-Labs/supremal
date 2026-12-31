@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::claims;
 use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name};
+use crate::why::{WhyReplay, render_change_json, unknown};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -101,6 +102,14 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
 
 /// Dispatch one read-only MCP tool call and return its `ordinality.forge.v1` JSON.
 pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
+    dispatch_with_replay(name, request_json, None)
+}
+
+fn dispatch_with_replay(
+    name: &str,
+    request_json: &str,
+    replay: Option<&WhyReplay>,
+) -> Result<String, String> {
     match name {
         "forge_trunk" => Ok(format!(
             r#"{{"schema":"{SCHEMA}","command":"trunk","ok":true,"data":{{"health":"unknown","host_gate":"unknown","checks":[],"reason":"no_observations"}}}}"#
@@ -109,11 +118,14 @@ pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
             r#"{{"schema":"{SCHEMA}","command":"next","ok":true,"data":{{"items":[],"total":0,"shown":0,"partial":false}}}}"#
         )),
         "forge_why" => {
-            let change = extract_json_string(request_json, "change").unwrap_or_default();
-            let untrusted_change = untrusted_json("change_id", &change, MAX_TEXT_BYTES);
-            Ok(format!(
-                r#"{{"schema":"{SCHEMA}","command":"why","ok":true,"data":{{"step":"unknown","reason_code":"data_missing_or_stale","do_not_push":false,"untrusted_context":[{untrusted_change}]}}}}"#
-            ))
+            let request = serde_json::from_str::<Value>(request_json).unwrap_or_default();
+            let change = request["params"]["arguments"]["change"]
+                .as_str()
+                .or_else(|| request["change"].as_str())
+                .unwrap_or_default();
+            let explanation =
+                replay.map_or_else(|| unknown(change), |replay| replay.explain(change));
+            Ok(render_change_json(&explanation))
         }
         "forge_packet" => {
             let data = mcp_packet_json(request_json).map_err(|error| error.data_json())?;
@@ -135,11 +147,21 @@ pub fn serve_stdio<R: BufRead, W: Write>(reader: R, writer: W) -> std::io::Resul
 pub struct ClaimSession<'a> {
     store: ClaimStore,
     actor: Actor<'a>,
+    why_replay: Option<WhyReplay>,
 }
 
 impl<'a> ClaimSession<'a> {
     pub fn new(store: ClaimStore, actor: Actor<'a>) -> Self {
-        Self { store, actor }
+        Self {
+            store,
+            actor,
+            why_replay: None,
+        }
+    }
+
+    pub fn with_why_replay(mut self, replay: WhyReplay) -> Self {
+        self.why_replay = Some(replay);
+        self
     }
 
     pub fn handle_jsonrpc_line(&mut self, line: &str) -> Option<String> {
@@ -199,7 +221,7 @@ impl<'a> ClaimSession<'a> {
                     let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
                     (envelope.to_string(), !ok)
                 } else {
-                    match dispatch_tool(name, line) {
+                    match dispatch_with_replay(name, line, self.why_replay.as_ref()) {
                         Ok(data) => (data, false),
                         Err(error) => (error, true),
                     }
@@ -434,6 +456,20 @@ mod tests {
 
         let wrapped = untrusted_json("job_log", &big, MAX_TEXT_BYTES);
         assert!(wrapped.contains(r#""truncated":true"#));
+    }
+
+    #[test]
+    fn why_uses_only_host_configured_replay_and_top_level_tool_arguments() {
+        let replay = WhyReplay::read(std::io::Cursor::new(
+            r#"{"kind":"pr_landed","number":42,"timestamp_ms":1,"sequence":0}"#,
+        ))
+        .unwrap();
+        let request = r#"{"params":{"arguments":{"nested":{"change":"99"},"change":"42","events":"not-a-host-configured-path"}}}"#;
+        let without_replay = dispatch_tool("forge_why", request).unwrap();
+        assert!(without_replay.contains("\"reason_text\":\"unknown\""));
+        let with_replay = dispatch_with_replay("forge_why", request, Some(&replay)).unwrap();
+        assert!(with_replay.contains("\"reason_code\":\"landed\""));
+        assert!(with_replay.contains("\"text\":\"#42\""));
     }
 
     #[test]

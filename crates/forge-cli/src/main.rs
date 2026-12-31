@@ -8,6 +8,8 @@ mod refresh;
 mod rehearsal;
 mod stop;
 mod suggest;
+mod web;
+mod why;
 
 const SCHEMA: &str = "ordinality.forge.v1";
 const DEFAULT_STORE_PATH: &str = ".supremal/supremal.db";
@@ -84,6 +86,9 @@ fn main() -> ExitCode {
     if command == "refresh" {
         return refresh::run(rest);
     }
+    if command == "ui" {
+        return web::run(rest);
+    }
     if command == "rehearse" || (command == "next" && rest.iter().any(|arg| arg == "--head")) {
         return rehearsal::run(command, rest);
     }
@@ -92,12 +97,31 @@ fn main() -> ExitCode {
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
     let mut input = None;
+    let mut events = None;
+    let mut html = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--json" => json = true,
+            flag @ ("--events" | "--html") if command == "why" => {
+                let target = if flag == "--events" {
+                    &mut events
+                } else {
+                    &mut html
+                };
+                let Some(path) = rest.get(i + 1).filter(|path| {
+                    !path.is_empty()
+                        && (!path.starts_with('-') || (flag == "--html" && *path == "-"))
+                }) else {
+                    return why::usage();
+                };
+                if target.replace(path.as_str()).is_some() {
+                    return why::usage();
+                }
+                i += 1;
+            }
             "--input" if command == "suggest" && input.is_none() => {
                 let Some(path) = rest.get(i + 1).filter(|path| !path.starts_with('-')) else {
                     return suggest::usage();
@@ -163,6 +187,7 @@ fn main() -> ExitCode {
         "init" => cmd_init(json),
         "trunk" => cmd_trunk(json, fail_on_broken),
         "next" => cmd_next(json, limit),
+        "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
         "why" => cmd_why(json, &positional),
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
