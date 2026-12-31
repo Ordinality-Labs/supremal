@@ -446,13 +446,23 @@ struct StagingReservation<'a> {
 
 impl StagingReservation<'_> {
     fn reserve(&mut self, bytes: u64) -> http::Result<()> {
-        self.total
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes).filter(|&next| next <= self.limit)
-            })
-            .map_err(|_| Fault(503))?;
-        self.reserved += bytes;
-        Ok(())
+        let mut used = self.total.load(Ordering::Relaxed);
+        loop {
+            let next = used
+                .checked_add(bytes)
+                .filter(|&next| next <= self.limit)
+                .ok_or(Fault(503))?;
+            match self
+                .total
+                .compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    self.reserved += bytes;
+                    return Ok(());
+                }
+                Err(actual) => used = actual,
+            }
+        }
     }
 }
 
