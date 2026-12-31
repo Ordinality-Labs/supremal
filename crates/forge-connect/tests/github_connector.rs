@@ -143,7 +143,7 @@ fn a_failed_later_page_preserves_trunk_checks_and_pull_requests() {
         else {
             panic!("expected a partial trunk tip");
         };
-        assert_eq!(value.acting_account, test_account());
+        assert_eq!(value.acting_account, Some(test_account()));
         assert!(!value.checks_complete);
         assert_eq!(value.checks[0].name, "first");
         assert!(!reason.is_empty());
@@ -158,7 +158,7 @@ fn a_failed_later_page_preserves_trunk_checks_and_pull_requests() {
         else {
             panic!("expected partial pull requests");
         };
-        assert_eq!(value[0].acting_account, test_account());
+        assert_eq!(value[0].acting_account, Some(test_account()));
         assert_eq!(value[0].number, 42);
         assert!(!reason.is_empty());
     }
@@ -236,7 +236,7 @@ fn trunk_pagination_queries_the_original_commit_not_the_branch() {
     else {
         panic!("expected a complete trunk tip");
     };
-    assert_eq!(value.acting_account, test_account());
+    assert_eq!(value.acting_account, Some(test_account()));
     assert_eq!(value.oid, "old-sha");
     assert_eq!(value.checks[1].name, "second");
     let queries = connector.into_inner().queries;
@@ -267,7 +267,7 @@ fn recorded_fixtures_classify_all_six_outcomes() {
     assert!(matches!(out, FetchOutcome::Partial { .. }));
     if let FetchOutcome::Partial { value, reason, .. } = out {
         assert_eq!(value.len(), 1);
-        assert_eq!(value[0].acting_account, test_account());
+        assert_eq!(value[0].acting_account, Some(test_account()));
         assert!(reason.contains("Something went wrong"));
     }
 
@@ -317,7 +317,7 @@ fn preserves_unknown_future_github_statuses_verbatim() {
     let FetchOutcome::Complete { value, .. } = out else {
         panic!("expected Complete, got {out:?}");
     };
-    assert_eq!(value[0].acting_account, test_account());
+    assert_eq!(value[0].acting_account, Some(test_account()));
     assert_eq!(value[0].state, "AWAITING_AUTO_QUEUE");
     assert_eq!(value[0].checks[0].status.as_deref(), Some("WAITING_QUOTA"));
     assert_eq!(
@@ -509,32 +509,25 @@ fn polling_200_open_changes_stays_under_1000_points_per_hour_and_backs_off() {
 
 #[test]
 fn gh_cli_transport_sets_per_account_gh_config_dir_when_configured() {
-    let default_transport = GhCliTransport::new();
-    assert!(default_transport.config_dir().is_none());
-    let default_cmd = default_transport.command_for("gh");
-    assert!(
-        !default_cmd
-            .get_envs()
-            .any(|(key, _)| key == "GH_CONFIG_DIR")
-    );
+    let root = std::env::temp_dir().join(format!("supremal-gh-dir-{}", std::process::id()));
+    let profile = forge_store::profile::Profile::new(&root, "work").unwrap();
+    let work = AccountId::try_new("github", "github.com", "101").unwrap();
+    let personal = AccountId::try_new("github", "github.com", "202").unwrap();
 
-    let isolated = GhCliTransport::with_config_dir("/tmp/supremal-gh-work");
+    let work_transport = GhCliTransport::new(profile.clone(), work.clone()).unwrap();
+    let personal_transport = GhCliTransport::new(profile.clone(), personal.clone()).unwrap();
+    assert_eq!(work_transport.config_dir(), profile.gh_config(&work));
     assert_eq!(
-        isolated.config_dir(),
-        Some(std::path::Path::new("/tmp/supremal-gh-work"))
+        personal_transport.config_dir(),
+        profile.gh_config(&personal)
     );
-    let isolated_cmd = isolated.command_for("gh");
-    let gh_dir = isolated_cmd
-        .get_envs()
-        .find(|(key, _)| *key == "GH_CONFIG_DIR")
-        .and_then(|(_, value)| value);
-    assert_eq!(gh_dir, Some(std::ffi::OsStr::new("/tmp/supremal-gh-work")));
+    assert_ne!(work_transport.config_dir(), personal_transport.config_dir());
 }
 
 #[test]
 fn resolves_acting_account_and_stops_on_ambiguity_before_connector_call() {
-    let work = AccountId::new("github", "github.com", "U_work_1").unwrap();
-    let personal = AccountId::new("github", "github.com", "U_personal_2").unwrap();
+    let work = AccountId::try_new("github", "github.com", "U_work_1").unwrap();
+    let personal = AccountId::try_new("github", "github.com", "U_personal_2").unwrap();
     let target = HostTarget {
         provider: "github",
         instance: "github.com",
@@ -542,11 +535,17 @@ fn resolves_acting_account_and_stops_on_ambiguity_before_connector_call() {
     };
 
     // Two matching accounts without binding or explicit choice must stop before any request.
-    let err = resolve_account(target, None, &[], &[work, personal]).unwrap_err();
+    let err = resolve_account(target, None, &[], &[work.clone(), personal.clone()]).unwrap_err();
     assert!(matches!(err, AccountResolutionError::Ambiguous { .. }));
 
     // Explicit choice resolves deterministically and attributes every fetched record.
-    let resolved = resolve_account(target, Some(personal), &[], &[work, personal]).unwrap();
+    let resolved = resolve_account(
+        target,
+        Some(personal.clone()),
+        &[],
+        &[work, personal.clone()],
+    )
+    .unwrap();
     let mut connector = GitHubConnector::from_resolved(
         MockTransport::from_responses([Ok(trunk_page(None))]),
         RateBudget::default_at(0),
@@ -554,12 +553,19 @@ fn resolves_acting_account_and_stops_on_ambiguity_before_connector_call() {
     );
     assert_eq!(
         connector.acting_account().to_string(),
-        "github/github.com/U_personal_2"
+        "github:github.com:U_personal_2"
     );
     let FetchOutcome::Complete { value, .. } =
         connector.fetch_trunk_tip("Ordinality-Labs", "supremal", "main", 1_000)
     else {
         panic!("expected Complete trunk tip");
     };
-    assert_eq!(value.acting_account.as_account_id(), personal);
+    assert_eq!(
+        value
+            .acting_account
+            .as_ref()
+            .map(ActingAccount::as_account_id),
+        Some(&personal)
+    );
+    assert_eq!(value.account.as_ref(), Some(&personal));
 }

@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -29,14 +30,14 @@ impl fmt::Display for AccountIdError {
             Self::InvalidProvider => {
                 write!(
                     f,
-                    "account provider must not contain whitespace, control characters, or '/'"
+                    "account provider must contain only ASCII alphanumeric characters or '-'"
                 )
             }
             Self::EmptyInstance => write!(f, "account instance must not be empty"),
             Self::InvalidInstance => {
                 write!(
                     f,
-                    "account instance must not contain whitespace, control characters, '/', or '@'"
+                    "account instance must be a valid host name without whitespace, control characters, '/', or '@'"
                 )
             }
             Self::EmptyPermanentUserId => {
@@ -48,34 +49,41 @@ impl fmt::Display for AccountIdError {
             ),
             Self::InvalidPermanentUserId => write!(
                 f,
-                "account permanent user ID must not contain control characters or '/'"
+                "account permanent user ID must contain only ASCII alphanumeric characters, '_', or '-'"
             ),
             Self::MalformedCanonicalId => write!(
                 f,
-                "canonical account ID must have the form '<provider>/<instance>/<permanent_user_id>'"
+                "canonical account ID must have the form '<provider>:<instance>:<permanent_user_id>' or '<provider>/<instance>/<permanent_user_id>'"
             ),
         }
     }
 }
 
+fn component(value: &str, punctuation: &[u8]) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || punctuation.contains(&byte))
+}
+
 /// Validate a provider's permanent user ID according to Design §11.
 ///
 /// Rejects empty values, email addresses (`@`), commit author strings (`<`, `>`,
-/// or whitespace), control characters, and canonical path delimiters (`/`).
+/// or whitespace), control characters, and canonical path delimiters (`/` or `:`).
 pub fn validate_permanent_user_id(id: &str) -> Result<&str, AccountIdError> {
-    if id.is_empty() {
-        return Err(AccountIdError::EmptyPermanentUserId);
-    }
-    if id.chars().all(char::is_whitespace) {
+    if id.is_empty() || id.chars().all(char::is_whitespace) {
         return Err(AccountIdError::EmptyPermanentUserId);
     }
     for ch in id.chars() {
         if ch == '@' || ch == '<' || ch == '>' || ch.is_whitespace() {
             return Err(AccountIdError::EmailOrCommitAuthorId);
         }
-        if ch.is_control() || ch == '/' {
+        if ch.is_control() || ch == '/' || ch == ':' {
             return Err(AccountIdError::InvalidPermanentUserId);
         }
+    }
+    if !component(id, b"_-") {
+        return Err(AccountIdError::InvalidPermanentUserId);
     }
     Ok(id)
 }
@@ -84,10 +92,7 @@ fn validate_provider(provider: &str) -> Result<&str, AccountIdError> {
     if provider.is_empty() || provider.chars().all(char::is_whitespace) {
         return Err(AccountIdError::EmptyProvider);
     }
-    if provider
-        .chars()
-        .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '/')
-    {
+    if !component(provider, b"-") {
         return Err(AccountIdError::InvalidProvider);
     }
     Ok(provider)
@@ -97,45 +102,66 @@ fn validate_instance(instance: &str) -> Result<&str, AccountIdError> {
     if instance.is_empty() || instance.chars().all(char::is_whitespace) {
         return Err(AccountIdError::EmptyInstance);
     }
-    if instance
-        .chars()
-        .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '/' || ch == '@')
+    if !instance
+        .split('.')
+        .all(|label| component(label, b"-") && !label.starts_with('-') && !label.ends_with('-'))
     {
         return Err(AccountIdError::InvalidInstance);
     }
     Ok(instance)
 }
 
-/// Permanent, typed account identity: `(provider, instance, permanent_user_id)`.
+/// Permanent, typed account identity: `(provider, instance, user_id)`.
 ///
-/// Every instance is guaranteed valid by construction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct AccountId<'a> {
-    provider: &'a str,
-    instance: &'a str,
-    permanent_user_id: &'a str,
+/// Every instance is guaranteed valid by construction, independent of commit
+/// authors, emails, and display names.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AccountId {
+    provider: String,
+    instance: String,
+    user_id: String,
 }
 
-impl<'a> AccountId<'a> {
-    /// Construct a validated [`AccountId`].
-    pub fn new(
-        provider: &'a str,
-        instance: &'a str,
-        permanent_user_id: &'a str,
+impl AccountId {
+    /// Construct a validated [`AccountId`], returning `None` if invalid.
+    pub fn new(provider: &str, instance: &str, user_id: &str) -> Option<Self> {
+        Self::try_new(provider, instance, user_id).ok()
+    }
+
+    /// Construct a validated [`AccountId`] with a typed [`AccountIdError`].
+    pub fn try_new(
+        provider: &str,
+        instance: &str,
+        permanent_user_id: &str,
     ) -> Result<Self, AccountIdError> {
         let provider = validate_provider(provider)?;
         let instance = validate_instance(instance)?;
-        let permanent_user_id = validate_permanent_user_id(permanent_user_id)?;
+        let user_id = validate_permanent_user_id(permanent_user_id)?;
         Ok(Self {
-            provider,
-            instance,
-            permanent_user_id,
+            provider: provider.to_ascii_lowercase(),
+            instance: instance.to_ascii_lowercase(),
+            user_id: user_id.into(),
         })
     }
 
-    /// Parse a canonical `<provider>/<instance>/<permanent_user_id>` account ID.
-    pub fn parse(canonical: &'a str) -> Result<Self, AccountIdError> {
-        let mut parts = canonical.split('/');
+    /// Parse a canonical `<provider>:<instance>:<user_id>` account ID.
+    pub fn parse(id: &str) -> Option<Self> {
+        let (provider, rest) = id.split_once(':')?;
+        let (instance, user_id) = rest.split_once(':')?;
+        Self::new(provider, instance, user_id)
+    }
+
+    /// Parse a canonical account ID delimited by either `:` or `/`, returning
+    /// a typed [`AccountIdError`] on failure.
+    pub fn parse_canonical(canonical: &str) -> Result<Self, AccountIdError> {
+        let delim = if canonical.contains(':') {
+            ':'
+        } else if canonical.contains('/') {
+            '/'
+        } else {
+            return Err(AccountIdError::MalformedCanonicalId);
+        };
+        let mut parts = canonical.split(delim);
         let Some(provider) = parts.next() else {
             return Err(AccountIdError::MalformedCanonicalId);
         };
@@ -148,33 +174,37 @@ impl<'a> AccountId<'a> {
         if parts.next().is_some() {
             return Err(AccountIdError::MalformedCanonicalId);
         }
-        Self::new(provider, instance, permanent_user_id)
+        Self::try_new(provider, instance, permanent_user_id)
     }
 
-    pub const fn provider(&self) -> &'a str {
-        self.provider
+    pub fn provider(&self) -> &str {
+        &self.provider
     }
 
-    pub const fn instance(&self) -> &'a str {
-        self.instance
+    pub fn instance(&self) -> &str {
+        &self.instance
     }
 
-    pub const fn permanent_user_id(&self) -> &'a str {
-        self.permanent_user_id
+    pub fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
+    pub fn permanent_user_id(&self) -> &str {
+        &self.user_id
     }
 
     /// Return true when this account belongs to `(provider, instance)`.
     pub fn matches_host(&self, provider: &str, instance: &str) -> bool {
-        self.provider == provider && self.instance == instance
+        self.provider.eq_ignore_ascii_case(provider) && self.instance.eq_ignore_ascii_case(instance)
     }
 }
 
-impl fmt::Display for AccountId<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl fmt::Display for AccountId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
-            f,
-            "{}/{}/{}",
-            self.provider, self.instance, self.permanent_user_id
+            formatter,
+            "{}:{}:{}",
+            self.provider, self.instance, self.user_id
         )
     }
 }
@@ -188,12 +218,12 @@ pub struct HostTarget<'a> {
 }
 
 /// Binding associating a repository on a host with a specific account.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryBinding<'a> {
     pub provider: &'a str,
     pub instance: &'a str,
     pub repository: &'a str,
-    pub account: AccountId<'a>,
+    pub account: AccountId,
 }
 
 /// How [`resolve_account`] chose the acting account.
@@ -205,9 +235,9 @@ pub enum ResolutionSource {
 }
 
 /// Result of resolving a single acting account for a request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResolvedAccount<'a> {
-    pub account: AccountId<'a>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAccount {
+    pub account: AccountId,
     pub source: ResolutionSource,
 }
 
@@ -216,7 +246,7 @@ pub struct ResolvedAccount<'a> {
 pub enum AccountResolutionError<'a> {
     /// The caller requested an explicit account that is not registered for the target host.
     ExplicitAccountNotRegistered {
-        requested: AccountId<'a>,
+        requested: AccountId,
         provider: &'a str,
         instance: &'a str,
     },
@@ -231,7 +261,7 @@ pub enum AccountResolutionError<'a> {
         provider: &'a str,
         instance: &'a str,
         repository: &'a str,
-        candidates: Vec<AccountId<'a>>,
+        candidates: Vec<AccountId>,
     },
 }
 
@@ -288,14 +318,14 @@ impl fmt::Display for AccountResolutionError<'_> {
 ///    deterministic sorted order.
 pub fn resolve_account<'a>(
     target: HostTarget<'a>,
-    explicit: Option<AccountId<'a>>,
+    explicit: Option<AccountId>,
     bindings: &[RepositoryBinding<'a>],
-    candidates: &[AccountId<'a>],
-) -> Result<ResolvedAccount<'a>, AccountResolutionError<'a>> {
-    let mut host_candidates: Vec<AccountId<'a>> = candidates
+    candidates: &[AccountId],
+) -> Result<ResolvedAccount, AccountResolutionError<'a>> {
+    let mut host_candidates: Vec<AccountId> = candidates
         .iter()
-        .copied()
         .filter(|acct| acct.matches_host(target.provider, target.instance))
+        .cloned()
         .collect();
     host_candidates.sort();
     host_candidates.dedup();
@@ -316,25 +346,25 @@ pub fn resolve_account<'a>(
         });
     }
 
-    let mut bound_accounts: Vec<AccountId<'a>> = bindings
+    let mut bound_accounts: Vec<AccountId> = bindings
         .iter()
         .filter(|binding| {
-            binding.provider == target.provider
-                && binding.instance == target.instance
+            binding.provider.eq_ignore_ascii_case(target.provider)
+                && binding.instance.eq_ignore_ascii_case(target.instance)
                 && binding.repository == target.repository
                 && binding
                     .account
                     .matches_host(target.provider, target.instance)
                 && host_candidates.contains(&binding.account)
         })
-        .map(|binding| binding.account)
+        .map(|binding| binding.account.clone())
         .collect();
     bound_accounts.sort();
     bound_accounts.dedup();
 
     if bound_accounts.len() == 1 {
         return Ok(ResolvedAccount {
-            account: bound_accounts[0],
+            account: bound_accounts.remove(0),
             source: ResolutionSource::RepositoryBinding,
         });
     }
@@ -354,7 +384,7 @@ pub fn resolve_account<'a>(
             repository: target.repository,
         }),
         1 => Ok(ResolvedAccount {
-            account: host_candidates[0],
+            account: host_candidates.remove(0),
             source: ResolutionSource::SingleHostCandidate,
         }),
         _ => Err(AccountResolutionError::Ambiguous {
@@ -368,64 +398,93 @@ pub fn resolve_account<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use alloc::string::ToString;
     use alloc::vec;
 
-    fn github_account(user_id: &str) -> AccountId<'_> {
-        AccountId::new("github", "github.com", user_id).unwrap()
+    use super::*;
+
+    fn github_account(user_id: &str) -> AccountId {
+        AccountId::try_new("github", "github.com", user_id).unwrap()
+    }
+
+    #[test]
+    fn identity_is_the_tuple_and_preserves_opaque_user_ids() {
+        let account = AccountId::new("GitHub", "GitHub.com", "AbC-123").unwrap();
+        assert_eq!(account.to_string(), "github:github.com:AbC-123");
+        assert_eq!(
+            AccountId::parse(&account.to_string()),
+            Some(account.clone())
+        );
+        assert_ne!(
+            AccountId::new("gitlab", "github.com", "AbC-123"),
+            Some(account.clone())
+        );
+        assert_ne!(
+            AccountId::new("github", "work.example", "AbC-123"),
+            Some(account.clone())
+        );
+        assert_ne!(
+            AccountId::new("github", "github.com", "abc-123"),
+            Some(account)
+        );
+        assert!(AccountId::new("github", "github.com", "me@example.com").is_none());
+        assert!(AccountId::new("github", "github.com", "Pat Example <me@example.com>").is_none());
     }
 
     #[test]
     fn rejects_empty_fields_and_email_or_commit_author_ids() {
         assert_eq!(
-            AccountId::new("", "github.com", "12345"),
+            AccountId::try_new("", "github.com", "12345"),
             Err(AccountIdError::EmptyProvider)
         );
         assert_eq!(
-            AccountId::new("github", "", "12345"),
+            AccountId::try_new("github", "", "12345"),
             Err(AccountIdError::EmptyInstance)
         );
         assert_eq!(
-            AccountId::new("github", "github.com", ""),
+            AccountId::try_new("github", "github.com", ""),
             Err(AccountIdError::EmptyPermanentUserId)
         );
         assert_eq!(
-            AccountId::new("github", "github.com", "   "),
+            AccountId::try_new("github", "github.com", "   "),
             Err(AccountIdError::EmptyPermanentUserId)
         );
         assert_eq!(
-            AccountId::new("github", "github.com", "alice@example.com"),
+            AccountId::try_new("github", "github.com", "alice@example.com"),
             Err(AccountIdError::EmailOrCommitAuthorId)
         );
         assert_eq!(
-            AccountId::new("github", "github.com", "Alice <alice@example.com>"),
+            AccountId::try_new("github", "github.com", "Alice <alice@example.com>"),
             Err(AccountIdError::EmailOrCommitAuthorId)
         );
         assert_eq!(
-            AccountId::new("github", "github.com", "Alice Smith"),
+            AccountId::try_new("github", "github.com", "Alice Smith"),
             Err(AccountIdError::EmailOrCommitAuthorId)
         );
         assert_eq!(
-            AccountId::new("github", "github.com", "U_kgDOA/123"),
+            AccountId::try_new("github", "github.com", "U_kgDOA/123"),
             Err(AccountIdError::InvalidPermanentUserId)
         );
         assert_eq!(
-            AccountId::parse("github/github.com"),
+            AccountId::parse_canonical("github/github.com"),
             Err(AccountIdError::MalformedCanonicalId)
         );
         assert_eq!(
-            AccountId::parse("github/github.com/alice@example.com"),
+            AccountId::parse_canonical("github/github.com/alice@example.com"),
             Err(AccountIdError::EmailOrCommitAuthorId)
         );
     }
 
     #[test]
     fn formats_and_parses_canonical_account_id() {
-        let account = AccountId::new("github", "github.com", "U_kgDOA12345").unwrap();
+        let account = AccountId::try_new("github", "github.com", "U_kgDOA12345").unwrap();
         let canonical = account.to_string();
-        assert_eq!(canonical, "github/github.com/U_kgDOA12345");
-        assert_eq!(AccountId::parse(&canonical), Ok(account));
+        assert_eq!(canonical, "github:github.com:U_kgDOA12345");
+        assert_eq!(AccountId::parse_canonical(&canonical), Ok(account.clone()));
+        assert_eq!(
+            AccountId::parse_canonical("github/github.com/U_kgDOA12345"),
+            Ok(account)
+        );
     }
 
     #[test]
@@ -441,11 +500,12 @@ mod tests {
             provider: "github",
             instance: "github.com",
             repository: "Ordinality-Labs/supremal",
-            account: work,
+            account: work.clone(),
         }];
-        let candidates = [work, personal];
+        let candidates = [work, personal.clone()];
 
-        let resolved = resolve_account(target, Some(personal), &bindings, &candidates).unwrap();
+        let resolved =
+            resolve_account(target, Some(personal.clone()), &bindings, &candidates).unwrap();
         assert_eq!(
             resolved,
             ResolvedAccount {
@@ -455,7 +515,8 @@ mod tests {
         );
 
         let unregistered = github_account("U_other_3");
-        let err = resolve_account(target, Some(unregistered), &bindings, &candidates).unwrap_err();
+        let err = resolve_account(target, Some(unregistered.clone()), &bindings, &candidates)
+            .unwrap_err();
         assert_eq!(
             err,
             AccountResolutionError::ExplicitAccountNotRegistered {
@@ -479,9 +540,9 @@ mod tests {
             provider: "github",
             instance: "github.com",
             repository: "Ordinality-Labs/supremal",
-            account: work,
+            account: work.clone(),
         }];
-        let candidates = [personal, work];
+        let candidates = [personal, work.clone()];
 
         let resolved = resolve_account(target, None, &bindings, &candidates).unwrap();
         assert_eq!(
@@ -496,13 +557,13 @@ mod tests {
     #[test]
     fn resolves_single_host_candidate_without_binding() {
         let work = github_account("U_work_1");
-        let gitlab = AccountId::new("gitlab", "gitlab.com", "9001").unwrap();
+        let gitlab = AccountId::try_new("gitlab", "gitlab.com", "9001").unwrap();
         let target = HostTarget {
             provider: "github",
             instance: "github.com",
             repository: "Ordinality-Labs/supremal",
         };
-        let candidates = [gitlab, work, work];
+        let candidates = [gitlab, work.clone(), work.clone()];
 
         let resolved = resolve_account(target, None, &[], &candidates).unwrap();
         assert_eq!(
@@ -516,7 +577,7 @@ mod tests {
 
     #[test]
     fn returns_missing_account_when_zero_candidates_match() {
-        let gitlab = AccountId::new("gitlab", "gitlab.com", "9001").unwrap();
+        let gitlab = AccountId::try_new("gitlab", "gitlab.com", "9001").unwrap();
         let target = HostTarget {
             provider: "github",
             instance: "github.com",
@@ -544,7 +605,8 @@ mod tests {
             repository: "Ordinality-Labs/supremal",
         };
 
-        let err = resolve_account(target, None, &[], &[acct_b, acct_a]).unwrap_err();
+        let err =
+            resolve_account(target, None, &[], &[acct_b.clone(), acct_a.clone()]).unwrap_err();
         assert_eq!(
             err,
             AccountResolutionError::Ambiguous {
@@ -554,8 +616,8 @@ mod tests {
                 candidates: vec![acct_a, acct_b],
             }
         );
-        assert!(err.to_string().contains("github/github.com/U_100"));
-        assert!(err.to_string().contains("github/github.com/U_200"));
+        assert!(err.to_string().contains("github:github.com:U_100"));
+        assert!(err.to_string().contains("github:github.com:U_200"));
     }
 
     #[test]
@@ -572,17 +634,18 @@ mod tests {
                 provider: "github",
                 instance: "github.com",
                 repository: "Ordinality-Labs/supremal",
-                account: acct_b,
+                account: acct_b.clone(),
             },
             RepositoryBinding {
                 provider: "github",
                 instance: "github.com",
                 repository: "Ordinality-Labs/supremal",
-                account: acct_a,
+                account: acct_a.clone(),
             },
         ];
 
-        let err = resolve_account(target, None, &bindings, &[acct_a, acct_b]).unwrap_err();
+        let err = resolve_account(target, None, &bindings, &[acct_a.clone(), acct_b.clone()])
+            .unwrap_err();
         assert_eq!(
             err,
             AccountResolutionError::Ambiguous {

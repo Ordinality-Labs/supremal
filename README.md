@@ -41,6 +41,64 @@ cargo run -p forge-cli -- --version --json
 
 See [merge gate setup](docs/merge-gate.md) for the required checks and repository settings.
 
+## Sign in directly
+
+`sup auth login` uses a public OAuth client you register with the provider.
+For GitHub, use a dedicated OAuth App with device flow enabled. For GitLab
+17.9 or later, use a non-confidential app with the device grant enabled and
+allow `read_user`. For Forgejo 15 or later, register a public client with
+`http://127.0.0.1/` as its redirect URI. The browser and `sup` must run on the
+same machine for Forgejo's loopback callback.
+
+```sh
+sup auth login --provider github --client-id YOUR_APP_ID
+sup auth login --provider gitlab --client-id YOUR_APP_ID
+sup auth login --provider forgejo --instance https://forge.example.com --client-id YOUR_APP_ID
+sup auth status
+sup auth logout --id CREDENTIAL_REFERENCE
+```
+
+These sign-ins identify your account and request no write permissions. Existing
+commands that reuse a provider CLI continue to use their existing login. Direct
+sign-in needs `curl` and an available Windows Credential Manager, macOS
+Keychain, or Linux Secret Service with `secret-tool`. The SQLite store keeps
+only account metadata and a credential reference. `sup auth status` checks
+the host, refreshes expired credentials when possible, and indicates when to
+sign in again. Logout removes local credentials; remove the app's authorization
+on the host to revoke its tokens there.
+
+## Keep remote accounts in separate profiles
+
+Use a distinct name such as `work` or `personal` for each profile. Profiles
+live under `SUP_DATA_DIR` (default `.supremal`) and do not share account
+bindings or repository caches. The commands that work on a local clone still
+require no account.
+
+For a GitHub account, use its numeric GitHub user ID, not its login or email.
+`connect` uses GitHub CLI 2.103 or later to import the existing login
+without refreshing its credential, verifies its permanent user ID, and
+keeps a separate copy in the operating system credential store.
+Use `--gh-user <login>` to import a non-active login
+without switching accounts in `gh`. On Linux, an available Secret Service
+session and `secret-tool` (from libsecret) are required.
+`sup profile work gh-config github:github.com:123`
+prints the isolated `GH_CONFIG_DIR` that Supremal uses after connecting.
+
+```sh
+sup profile work connect github:github.com:123
+sup profile work bind owner/repo github:github.com:123
+sup profile work fetch github.com owner/repo
+sup profile work open github.com owner/repo
+sup profile work search repo
+sup profile work suggest repo
+sup profile work disconnect github:github.com:123
+```
+
+With more than one account for a host, bind that repository explicitly.
+Disconnecting invalidates the profile cache and deletes Supremal's copy of
+the credential. It does not log out of `gh`, change its active account,
+or remove a credential used outside the profile.
+
 ## Explain a change
 
 `sup why <change> --events PATH` explains a pull request from a local JSONL

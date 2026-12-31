@@ -7,71 +7,64 @@ use forge_core::account::{AccountId, AccountIdError, ResolvedAccount};
 /// Validated owned acting account identity carried on connector requests and records.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ActingAccount {
-    provider: String,
-    instance: String,
-    permanent_user_id: String,
+    account: AccountId,
 }
 
 impl ActingAccount {
     /// Construct a validated [`ActingAccount`] using `forge-core` rules.
     pub fn new(
-        provider: impl Into<String>,
-        instance: impl Into<String>,
-        permanent_user_id: impl Into<String>,
+        provider: impl AsRef<str>,
+        instance: impl AsRef<str>,
+        permanent_user_id: impl AsRef<str>,
     ) -> Result<Self, AccountIdError> {
-        let provider = provider.into();
-        let instance = instance.into();
-        let permanent_user_id = permanent_user_id.into();
-        AccountId::new(&provider, &instance, &permanent_user_id)?;
-        Ok(Self {
-            provider,
-            instance,
-            permanent_user_id,
-        })
+        let account = AccountId::try_new(
+            provider.as_ref(),
+            instance.as_ref(),
+            permanent_user_id.as_ref(),
+        )?;
+        Ok(Self { account })
     }
 
-    /// Parse a canonical `<provider>/<instance>/<permanent_user_id>` string.
+    /// Parse a canonical `<provider>:<instance>:<permanent_user_id>` or
+    /// `<provider>/<instance>/<permanent_user_id>` string.
     pub fn parse(canonical: &str) -> Result<Self, AccountIdError> {
-        let id = AccountId::parse(canonical)?;
-        Ok(Self::from_account_id(id))
+        let account = AccountId::parse_canonical(canonical)?;
+        Ok(Self { account })
     }
 
-    /// Convert a validated [`AccountId`] into an owned [`ActingAccount`].
-    pub fn from_account_id(id: AccountId<'_>) -> Self {
+    /// Convert a validated [`AccountId`] into an [`ActingAccount`].
+    pub fn from_account_id(account: AccountId) -> Self {
+        Self { account }
+    }
+
+    /// Convert a [`ResolvedAccount`] into an [`ActingAccount`].
+    pub fn from_resolved(resolved: ResolvedAccount) -> Self {
         Self {
-            provider: id.provider().to_owned(),
-            instance: id.instance().to_owned(),
-            permanent_user_id: id.permanent_user_id().to_owned(),
+            account: resolved.account,
         }
     }
 
-    /// Convert a [`ResolvedAccount`] into an owned [`ActingAccount`].
-    pub fn from_resolved(resolved: ResolvedAccount<'_>) -> Self {
-        Self::from_account_id(resolved.account)
-    }
-
     /// Borrow this acting account as a `forge-core` [`AccountId`].
-    pub fn as_account_id(&self) -> AccountId<'_> {
-        AccountId::new(&self.provider, &self.instance, &self.permanent_user_id)
-            .expect("ActingAccount is validated at construction")
+    pub fn as_account_id(&self) -> &AccountId {
+        &self.account
     }
 
     pub fn provider(&self) -> &str {
-        &self.provider
+        self.account.provider()
     }
 
     pub fn instance(&self) -> &str {
-        &self.instance
+        self.account.instance()
     }
 
     pub fn permanent_user_id(&self) -> &str {
-        &self.permanent_user_id
+        self.account.permanent_user_id()
     }
 }
 
 impl fmt::Display for ActingAccount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.as_account_id())
+        write!(f, "{}", self.account)
     }
 }
 
@@ -275,7 +268,8 @@ pub fn merge_revisions(existing: &mut Vec<RevisionRecord>, incoming: RevisionRec
 /// Raw-preserving GitHub pull request / change proposal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposalRecord {
-    pub acting_account: ActingAccount,
+    pub account: Option<AccountId>,
+    pub acting_account: Option<ActingAccount>,
     pub provider_id: String,
     pub number: u64,
     pub title: String,
@@ -292,7 +286,8 @@ pub struct ProposalRecord {
 /// Trunk tip snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrunkTip {
-    pub acting_account: ActingAccount,
+    pub account: Option<AccountId>,
+    pub acting_account: Option<ActingAccount>,
     pub branch: String,
     pub oid: String,
     pub committed_at: Option<String>,
@@ -322,5 +317,13 @@ impl std::error::Error for TransportError {}
 
 /// Executes a GitHub GraphQL query string and returns raw JSON.
 pub trait GraphQlTransport {
+    fn account_id(&self) -> Option<&AccountId> {
+        None
+    }
+
+    fn authorize_repository(&self, _owner: &str, _repo: &str) -> Result<(), TransportError> {
+        Ok(())
+    }
+
     fn execute(&mut self, query: &str) -> Result<String, TransportError>;
 }

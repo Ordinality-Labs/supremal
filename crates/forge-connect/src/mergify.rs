@@ -305,7 +305,7 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
     }
 
     /// Construct a connector with an HTTP transport from a `forge-core` [`ResolvedAccount`].
-    pub fn with_resolved_transport(transport: T, resolved: ResolvedAccount<'_>) -> Self {
+    pub fn with_resolved_transport(transport: T, resolved: ResolvedAccount) -> Self {
         Self::with_transport(transport, ActingAccount::from_resolved(resolved))
     }
 

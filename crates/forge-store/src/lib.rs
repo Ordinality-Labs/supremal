@@ -5,8 +5,10 @@
 
 mod automation;
 pub mod claim;
+mod credentials;
 pub mod error;
 pub mod migrations;
+pub mod profile;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;
@@ -29,8 +31,9 @@ pub use records::{
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 
 fn validate_action_account(account: &str) -> Result<(), StoreError> {
-    if account.contains('/') {
-        AccountId::parse(account).map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+    if account.contains('/') || account.contains(':') {
+        AccountId::parse_canonical(account)
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
     } else {
         validate_permanent_user_id(account)
             .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
@@ -122,6 +125,12 @@ impl SqliteStore {
     /// [`CURRENT_SCHEMA_VERSION`] without modifying them.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
+        #[cfg(unix)]
+        let profile = profile::Profile::from_database(&path);
+        #[cfg(unix)]
+        if let Some(profile) = &profile {
+            profile.secure_directory()?;
+        }
         let writer_lock = WriterLock::acquire(&path)?;
 
         // Check version read-only first when the file already exists so a newer
@@ -137,6 +146,10 @@ impl SqliteStore {
             }
         }
 
+        #[cfg(unix)]
+        if let Some(profile) = &profile {
+            profile.secure_database_files()?;
+        }
         let mut conn = Connection::open(&path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -194,7 +207,7 @@ impl SqliteStore {
         &mut self,
         obs: &ObservationInput,
     ) -> Result<Option<i64>, StoreError> {
-        AccountId::new(&obs.provider, &obs.instance, &obs.account)
+        AccountId::try_new(&obs.provider, &obs.instance, &obs.account)
             .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
         if obs.native_id.is_empty() || obs.payload_digest.is_empty() {
             return Err(StoreError::InvalidInput(
@@ -467,7 +480,7 @@ impl SqliteStore {
 
     /// Insert or update a registered account (metadata and credential reference only).
     pub fn upsert_account(&mut self, account: &RegisteredAccount) -> Result<(), StoreError> {
-        AccountId::new(
+        AccountId::try_new(
             &account.provider,
             &account.instance,
             &account.permanent_user_id,
@@ -565,7 +578,7 @@ impl SqliteStore {
         &mut self,
         binding: &RepositoryAccountBinding,
     ) -> Result<(), StoreError> {
-        AccountId::new(
+        AccountId::try_new(
             &binding.provider,
             &binding.instance,
             &binding.permanent_user_id,
