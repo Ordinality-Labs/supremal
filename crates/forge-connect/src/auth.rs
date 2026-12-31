@@ -461,7 +461,11 @@ pub fn ensure_valid_token(
                 ("refresh_token", previous.expose_secret()),
             ],
         ))?;
-        if response.oauth_error().as_deref() == Some("invalid_grant") || response.status == 401 {
+        if matches!(
+            response.oauth_error().as_deref(),
+            Some("invalid_grant" | "unauthorized_client")
+        ) || response.status == 401
+        {
             row.status = CredentialStatus::Revoked;
         } else {
             tokens = Tokens::from_response(

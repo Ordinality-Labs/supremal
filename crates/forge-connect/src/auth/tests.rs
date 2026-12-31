@@ -209,6 +209,26 @@ fn early_host_unauthorized_refreshes_once_and_only_revokes_on_terminal_failure()
 }
 
 #[test]
+fn forgejo_rejected_refresh_requires_sign_in_again() {
+    let (mut row, mut secrets) = stored_account(Provider::Forgejo, Some(REFRESH));
+    let clock = Clock::default();
+    clock.ms.set(row.expires_at_ms.unwrap());
+    let mut http = Script::default();
+    http.reply(
+        400,
+        json!({"error":"unauthorized_client", "error_description":REFRESH}),
+    );
+    assert!(
+        ensure_valid_token(&mut row, &mut http, &mut secrets, &clock)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(row.status, CredentialStatus::Revoked);
+    assert!(row.status.message().unwrap().contains("Sign in again"));
+    assert_eq!(http.requests.len(), 1);
+}
+
+#[test]
 fn both_device_grants_honor_pending_and_slow_down_and_reject_denials() {
     for provider in [Provider::GitHub, Provider::GitLab] {
         let cfg = config(provider);
