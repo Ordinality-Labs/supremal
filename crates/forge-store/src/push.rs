@@ -363,11 +363,8 @@ impl PushRepository {
                     drop(file);
                     fs::hard_link(staged, &target)?;
                     installed.push(target.clone());
-                    #[cfg(windows)]
-                    sync_file(&target)?;
-                } else {
-                    sync_file(&target)?;
                 }
+                sync_file(&target)?;
             }
             sync_dir(&destination)?;
             sync_dir(&objects)?;
