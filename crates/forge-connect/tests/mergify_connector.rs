@@ -17,6 +17,7 @@ struct MockMergify {
 impl MergifyHttpTransport for MockMergify {
     fn get(&mut self, url: &str, mergify_version: &str) -> Result<String, TransportError> {
         assert_eq!(url, self.expected_url);
+        assert_eq!(mergify_version, "2026-11-16");
         self.seen_version = Some(mergify_version.to_owned());
         Ok(self.response.clone())
     }

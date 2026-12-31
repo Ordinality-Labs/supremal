@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::model::{CheckEntry, FetchOutcome, TransportError};
 
 /// Pinned `Mergify-Version` header value sent on every live API request.
-pub const DEFAULT_MERGIFY_API_VERSION: &str = "2024-06-01";
+pub const DEFAULT_MERGIFY_API_VERSION: &str = "2026-11-16";
 /// Required check name used by Mergify to record queue attempts on a PR head.
 pub const MERGIFY_CHECK_NAME: &str = "Mergify Merge Queue";
 /// Conclusions treated as batch failures.
