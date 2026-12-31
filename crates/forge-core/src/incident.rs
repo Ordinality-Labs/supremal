@@ -3,8 +3,10 @@
 extern crate alloc;
 
 use alloc::borrow::Cow;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use crate::culprit::RepairOutcome;
 use crate::trunk::CheckVerdict;
@@ -552,6 +554,209 @@ pub fn parse_python_unittest_signature<'a>(
     })
 }
 
+/// Extract deduplicated repository-relative failing file paths from all lines
+/// of a diagnostic, preserving first-seen order.
+///
+/// Recognizes ratchet and guardrail `ERROR: <path>:` lines, rustc/Clippy
+/// `--> <path>:<line>:<col>` locations, Python `File "<path>"` tracebacks,
+/// and parenthesized `(<path>:<line>)` / `(<path>:<line>:<col>)` references.
+/// Absolute runner paths, synthetic markers such as `<string>`, crate-only
+/// headers, and non-path messages are ignored.
+pub fn extract_failing_files(diagnostic: &str) -> Vec<Cow<'_, str>> {
+    let mut files = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for raw_line in diagnostic.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("ERROR: ")
+            && let Some((candidate, _)) = rest.split_once(": ")
+        {
+            push_if_valid_path(candidate, &mut seen, &mut files);
+        }
+
+        if let Some(rest) = line.strip_prefix("--> ")
+            && let Some(candidate) = rest.split_whitespace().next()
+        {
+            push_if_valid_path(candidate, &mut seen, &mut files);
+        }
+
+        extract_python_traceback_paths(line, &mut seen, &mut files);
+        extract_parenthesized_paths(line, &mut seen, &mut files);
+    }
+
+    files
+}
+
+fn extract_python_traceback_paths<'a>(
+    line: &'a str,
+    seen: &mut BTreeSet<Cow<'a, str>>,
+    files: &mut Vec<Cow<'a, str>>,
+) {
+    let mut rest = line;
+    while let Some(idx) = rest.find("File \"") {
+        let after_prefix = &rest[idx + "File \"".len()..];
+        let Some(end) = after_prefix.find('"') else {
+            break;
+        };
+        push_if_valid_path(&after_prefix[..end], seen, files);
+        rest = &after_prefix[end + 1..];
+    }
+}
+
+fn extract_parenthesized_paths<'a>(
+    line: &'a str,
+    seen: &mut BTreeSet<Cow<'a, str>>,
+    files: &mut Vec<Cow<'a, str>>,
+) {
+    let mut rest = line;
+    while let Some(open) = rest.find('(') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(')') else {
+            break;
+        };
+        let candidate_span = &after_open[..close];
+        let inner = candidate_span
+            .rsplit_once('(')
+            .map_or(candidate_span, |(_, tail)| tail)
+            .trim();
+        let (path_part, has_line_col) = strip_line_col(inner);
+        if has_line_col {
+            push_if_valid_path(path_part, seen, files);
+        }
+        rest = &after_open[close + 1..];
+    }
+}
+
+fn push_if_valid_path<'a>(
+    raw: &'a str,
+    seen: &mut BTreeSet<Cow<'a, str>>,
+    files: &mut Vec<Cow<'a, str>>,
+) {
+    if let Some(normalized) = normalize_repo_path(raw)
+        && seen.insert(normalized.clone())
+    {
+        files.push(normalized);
+    }
+}
+
+fn normalize_repo_path(raw: &str) -> Option<Cow<'_, str>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('<')
+        || trimmed.ends_with('>')
+        || trimmed.contains("://")
+    {
+        return None;
+    }
+
+    let (without_loc, _) = strip_line_col(trimmed);
+    if without_loc.is_empty()
+        || without_loc.starts_with('/')
+        || without_loc.starts_with('\\')
+        || without_loc.starts_with("~/")
+        || has_windows_drive_prefix(without_loc)
+    {
+        return None;
+    }
+
+    let mut path = without_loc;
+    while let Some(stripped) = path.strip_prefix("./") {
+        path = stripped;
+    }
+
+    if !is_valid_repo_relative_path(path) {
+        return None;
+    }
+
+    Some(Cow::Borrowed(path))
+}
+
+fn strip_line_col(input: &str) -> (&str, bool) {
+    let mut current = input;
+    let mut stripped_any = false;
+    for _ in 0..2 {
+        if let Some((prefix, suffix)) = current.rsplit_once(':')
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            current = prefix;
+            stripped_any = true;
+        } else {
+            break;
+        }
+    }
+    (current, stripped_any)
+}
+
+fn has_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_valid_repo_relative_path(path: &str) -> bool {
+    if path.is_empty() || path.contains(':') {
+        return false;
+    }
+    if path.chars().any(|ch| {
+        ch.is_whitespace()
+            || ch.is_control()
+            || matches!(
+                ch,
+                '<' | '>'
+                    | '"'
+                    | '\''
+                    | '`'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | ';'
+                    | ','
+                    | '*'
+                    | '?'
+                    | '|'
+                    | '\\'
+            )
+    }) {
+        return false;
+    }
+
+    let mut has_separator = false;
+    let mut last_segment = "";
+    for (idx, segment) in path.split('/').enumerate() {
+        if idx > 0 {
+            has_separator = true;
+        }
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false;
+        }
+        last_segment = segment;
+    }
+
+    if !last_segment.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+
+    has_separator || has_file_extension(last_segment)
+}
+
+fn has_file_extension(file_name: &str) -> bool {
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 16
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        && ext.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,5 +1133,173 @@ mod tests {
             5_000,
         );
         assert!(after_close.repair.is_none());
+    }
+
+    #[test]
+    fn extracts_single_and_multi_file_ratchet_paths() {
+        let single = "ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900";
+        assert_eq!(
+            extract_failing_files(single),
+            alloc::vec![Cow::Borrowed("docs/prototypes/app.js")]
+        );
+
+        // Modeled on 14-file ratchet excerpts such as batches #3755 and #4319.
+        let fourteen_files = "\
+ERROR: crates/pqvcs-cli-agent/src/commands/agent/close.rs: 978 lines exceeds recorded production baseline of 963 lines (+15 lines)
+ERROR: crates/pqvcs-cli-core/src/diagnostic/tests.rs: 964 lines exceeds recorded test baseline of 963 lines (+1 lines)
+ERROR: crates/pqvcs-cli-core/src/error.rs: 817 lines exceeds recorded production baseline of 802 lines (+15 lines)
+ERROR: crates/pqvcs-cli-core/src/keys.rs: 898 lines exceeds recorded production baseline of 896 lines (+2 lines)
+ERROR: crates/pqvcs-cli-core/src/prefs.rs: 982 lines exceeds recorded production baseline of 970 lines (+12 lines)
+ERROR: crates/pqvcs-cli-core/src/prefs/tests.rs: 964 lines exceeds recorded test baseline of 905 lines (+59 lines)
+ERROR: crates/pqvcs-cli-engine/src/commands/diff_core/mod.rs: 881 lines exceeds recorded production baseline of 879 lines (+2 lines)
+ERROR: crates/pqvcs-cli-engine/src/commands/diff_core/render.rs: 993 lines exceeds recorded production baseline of 883 lines (+110 lines)
+ERROR: crates/pqvcs-cli/src/cli/tests.rs: 976 lines exceeds recorded test baseline of 959 lines (+17 lines)
+ERROR: crates/pqvcs-cli/tests/integration/common_tests.rs: 817 lines exceeds recorded test baseline of 800 lines (+17 lines)
+ERROR: crates/pqvcs-hosted-service/src/appliance/admin_api.rs: 925 lines exceeds recorded production baseline of 923 lines (+2 lines)
+ERROR: crates/pqvcs-hosted-service/src/appliance/oidc.rs: 837 lines exceeds recorded production baseline of 832 lines (+5 lines)
+ERROR: crates/pqvcs-hosted-service/src/appliance/scim_api.rs: 955 lines exceeds recorded production baseline of 900 lines (+55 lines)
+ERROR: editors/vscode/test/scmWorkflows.test.ts: 1111 lines exceeds recorded test baseline of 926 lines (+185 lines)
+File-size ratchet failed with 14 violation(s) across 1702 production files and 1509 test files.";
+
+        let extracted = extract_failing_files(fourteen_files);
+        assert_eq!(extracted.len(), 14);
+        assert_eq!(
+            extracted[0],
+            "crates/pqvcs-cli-agent/src/commands/agent/close.rs"
+        );
+        assert_eq!(extracted[13], "editors/vscode/test/scmWorkflows.test.ts");
+    }
+
+    #[test]
+    fn extracts_ratchet_lines_masked_by_rustc_or_python_guardrail_headers() {
+        // Modeled on batches #3990, #4136, and #4192.
+        let masked_by_rustc = "\
+error[E0432]: unresolved import `super::paths::os_bytes`
+error: could not compile `pqvcs-cli-wc` (lib) due to 1 previous error
+FAILED: cargo clippy
+ERROR: docs/prototypes/test_focus_manager.py: 1079 lines exceeds the 1000-line limit (new oversized test file; split test module)
+ERROR: scripts/ci_scope_graph.py: 1032 lines exceeds the 1000-line limit (new oversized production file; split module or extract helpers)
+File-size ratchet failed with 2 violation(s) across 1533 production files and 1376 test files.
+FAILED: file-size ratchet";
+
+        assert_eq!(
+            extract_failing_files(masked_by_rustc),
+            alloc::vec![
+                Cow::Borrowed("docs/prototypes/test_focus_manager.py"),
+                Cow::Borrowed("scripts/ci_scope_graph.py"),
+            ]
+        );
+
+        // Modeled on batch #4630.
+        let masked_by_python_guardrail = "\
+ERROR: Found 1 Python import guardrail violation(s):
+FAILED: python import hygiene check
+ERROR: scripts/experiment-2/selftest-perf.sh: 836 lines exceeds the 800-line limit (new oversized production file; split module or extract helpers)
+File-size ratchet failed with 1 violation(s) across 1687 production files and 1498 test files.
+FAILED: file-size ratchet
+FAIL: test_repo_tree_has_zero_sys_path_mutations (scripts.test_check_python_imports.CheckPythonImportsTests.test_repo_tree_has_zero_sys_path_mutations)
+AssertionError: False is not true : CI python-imports receipt missing at /home/runner/work/_temp/ord-ci-static-ax8tzZ/python-imports.json; refusing to skip full-repo sys.path mutation check
+FAILED: static guardrail unit tests";
+
+        assert_eq!(
+            extract_failing_files(masked_by_python_guardrail),
+            alloc::vec![Cow::Borrowed("scripts/experiment-2/selftest-perf.sh")]
+        );
+    }
+
+    #[test]
+    fn extracts_clippy_and_rustc_arrow_locations() {
+        let diagnostic = "\
+error: manual checked division
+  --> ./crates/forge-core/src/incident.rs:12:9
+   |
+   = note: `-D clippy::manual_checked_ops` implied by `-D warnings`
+error[E0425]: cannot find value `x`
+  --> crates/forge-core/src/culprit.rs:140:13
+  --> /home/runner/work/_temp/generated.rs:1:1";
+
+        assert_eq!(
+            extract_failing_files(diagnostic),
+            alloc::vec![
+                Cow::Borrowed("crates/forge-core/src/incident.rs"),
+                Cow::Borrowed("crates/forge-core/src/culprit.rs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_python_traceback_paths_and_rejects_absolute_or_synthetic() {
+        let traceback = "\
+Traceback (most recent call last):
+  File \"/usr/lib/python3.12/unittest/case.py\", line 58, in testPartExecutor
+    yield
+  File \"<string>\", line 1, in <module>
+  File \"/home/runner/work/_temp/run.py\", line 12, in main
+  File \"./scripts/check-file-size-ratchet.py\", line 42, in check_tree
+  File \"scripts/automation/test_file_size_ratchet.py\", line 88, in test_repo_tree
+AssertionError: ratchet failed";
+
+        assert_eq!(
+            extract_failing_files(traceback),
+            alloc::vec![
+                Cow::Borrowed("scripts/check-file-size-ratchet.py"),
+                Cow::Borrowed("scripts/automation/test_file_size_ratchet.py"),
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_visibility_ratchet_parenthesized_samples_and_rejects_crate_headers() {
+        // Modeled on batch #4219.
+        let visibility = "\
+ERROR: pqvcs-cli-core: 72 unreferenced `pub` item(s) exceeds baseline cap of 71 (+1; narrow new internal items to `pub(crate)`). Sample: enum CommandTokenizerMode (crates/pqvcs-cli-core/src/command_tokens.rs:23), fn tokenize_comma (./crates/pqvcs-cli-core/src/command_tokens.rs:45:9), fn other (crates/pqvcs-cli-core/src/other.rs:10)
+FAILED: visibility ratchet";
+
+        assert_eq!(
+            extract_failing_files(visibility),
+            alloc::vec![
+                Cow::Borrowed("crates/pqvcs-cli-core/src/command_tokens.rs"),
+                Cow::Borrowed("crates/pqvcs-cli-core/src/other.rs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn deduplicates_preserving_first_seen_order_across_formats() {
+        let diagnostic = "\
+  --> ./src/lib.rs:10:5
+ERROR: src/main.rs: 920 lines exceeds allowlist cap 900
+  File \"src/lib.rs\", line 44, in run
+Sample: fn helper (src/main.rs:99)
+  --> src/util.rs:3:1
+  --> ././src/lib.rs:20:1";
+
+        assert_eq!(
+            extract_failing_files(diagnostic),
+            alloc::vec![
+                Cow::Borrowed("src/lib.rs"),
+                Cow::Borrowed("src/main.rs"),
+                Cow::Borrowed("src/util.rs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn returns_empty_for_non_path_headers_module_names_and_runner_temp_paths() {
+        // Modeled on batch #4599.
+        let batch_4599 = "\
+ERROR: Found 1 Python import guardrail violation(s):
+FAILED: python import hygiene check
+FAIL: test_repo_tree_has_zero_sys_path_mutations (scripts.test_check_python_imports.CheckPythonImportsTests.test_repo_tree_has_zero_sys_path_mutations)
+AssertionError: False is not true : CI python-imports receipt missing at /home/runner/work/_temp/ord-ci-static-07gInA/python-imports.json; refusing to skip full-repo sys.path mutation check
+FAILED: static guardrail unit tests";
+        assert!(extract_failing_files(batch_4599).is_empty());
+
+        let generic = "\
+FAIL [ 0.120s] ( 3/12) forge-core trunk::tests::example
+error: could not compile `pqvcs-cli-wc` (lib) due to 1 previous error
+unexpected boom";
+        assert!(extract_failing_files(generic).is_empty());
+        assert!(extract_failing_files("").is_empty());
     }
 }
