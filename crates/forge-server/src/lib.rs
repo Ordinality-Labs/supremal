@@ -1,6 +1,8 @@
-//! Local forge server, read-only stdio MCP server, and background service state.
+//! Local forge server, stdio MCP, and background service state.
 
+pub mod claims;
 pub mod mcp;
+pub mod packet;
 pub mod service;
 
 pub use mcp::{

@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup rehearse",
+  "type": "object",
+  "required": ["schema", "command", "ok", "freshness", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "rehearse" },
+    "ok": { "type": "boolean" },
+    "freshness": { "$ref": "freshness.schema.json" },
+    "data": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["status", "trunk_commit", "coverage", "trunk", "pairs"],
+          "properties": {
+            "status": { "enum": ["clean_text_merge", "conflicts", "incomplete"] },
+            "trunk_commit": { "$ref": "#/$defs/oid" },
+            "coverage": {
+              "type": "object",
+              "required": ["heads_total", "heads_checked", "pairs_total", "pairs_checked", "hit_head_limit", "hit_time_limit", "complete"],
+              "properties": {
+                "heads_total": { "$ref": "#/$defs/count" },
+                "heads_checked": { "$ref": "#/$defs/count" },
+                "pairs_total": { "$ref": "#/$defs/count" },
+                "pairs_checked": { "$ref": "#/$defs/count" },
+                "hit_head_limit": { "type": "boolean" },
+                "hit_time_limit": { "type": "boolean" },
+                "complete": { "type": "boolean" }
+              }
+            },
+            "trunk": { "type": "array", "items": { "$ref": "#/$defs/comparison" } },
+            "pairs": { "type": "array", "items": { "$ref": "#/$defs/comparison" } },
+            "landing_order": {
+              "type": "object",
+              "required": ["direct_conflicts", "landing_order_conflicts", "only_in_landing_order", "only_in_direct"],
+              "properties": {
+                "direct_conflicts": { "$ref": "#/$defs/count" },
+                "landing_order_conflicts": { "$ref": "#/$defs/count" },
+                "only_in_landing_order": { "$ref": "#/$defs/count" },
+                "only_in_direct": { "$ref": "#/$defs/count" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["error"],
+          "properties": { "error": { "type": "string" } }
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "count": { "type": "integer", "minimum": 0 },
+    "oid": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+    "comparison": {
+      "type": "object",
+      "required": ["left_commit", "right_commit", "left", "right", "clean", "tree_oid", "conflict_paths"],
+      "properties": {
+        "left_commit": { "$ref": "#/$defs/oid" },
+        "right_commit": { "$ref": "#/$defs/oid" },
+        "left": { "type": ["string", "null"] },
+        "right": { "type": "string" },
+        "clean": { "type": "boolean" },
+        "tree_oid": { "anyOf": [{ "$ref": "#/$defs/oid" }, { "type": "null" }] },
+        "conflict_paths": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

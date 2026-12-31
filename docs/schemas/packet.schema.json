@@ -8,22 +8,62 @@
     "command": { "const": "packet" },
     "ok": { "type": "boolean" },
     "freshness": { "$ref": "freshness.schema.json" },
-    "data": {
-      "type": "object",
+    "data": { "type": "object" }
+  },
+  "if": { "properties": { "ok": { "const": true } } },
+  "then": { "properties": { "data": { "$ref": "#/$defs/packet" } } },
+  "else": { "properties": { "data": { "$ref": "#/$defs/error" } } },
+  "$defs": {
+    "textOrNull": { "type": ["string", "null"] },
+    "textList": { "type": "array", "items": { "type": "string" } },
+    "count": { "type": "integer", "minimum": 0 },
+    "packet": {
       "required": [
-        "mode",
-        "step",
-        "reason_code",
-        "do_not_push",
-        "evidence_age_ms",
+        "mode", "step", "reason_code", "target_kind", "revision", "base",
+        "failure_kind", "signature", "reproduction_command", "paths", "checks",
+        "conflict", "limits", "do_not_push", "do_not", "evidence_age_ms",
         "untrusted_context"
       ],
       "properties": {
         "mode": { "const": "read_only" },
-        "step": { "enum": ["wait", "repair", "decide", "unknown"] },
+        "step": { "enum": ["repair", "unknown"] },
         "reason_code": { "type": "string" },
+        "target_kind": { "enum": ["change", "incident"] },
+        "revision": { "$ref": "#/$defs/textOrNull" },
+        "base": { "$ref": "#/$defs/textOrNull" },
+        "failure_kind": { "enum": ["ratchet", "test", "conflict", "trunk_incident", "other"] },
+        "signature": { "$ref": "#/$defs/textOrNull" },
+        "reproduction_command": { "$ref": "#/$defs/textOrNull" },
+        "paths": { "$ref": "#/$defs/textList" },
+        "checks": { "$ref": "#/$defs/textList" },
+        "conflict": {
+          "type": ["object", "null"],
+          "required": ["other_change", "paths", "ord_repair_package"],
+          "properties": {
+            "other_change": { "const": "other_change" },
+            "paths": { "$ref": "#/$defs/textList" },
+            "ord_repair_package": {
+              "type": ["object", "null"],
+              "required": ["schema", "source"],
+              "properties": {
+                "schema": { "const": "pqvcs/repair-package/v1" },
+                "source": { "const": "ord_repair_package" }
+              }
+            }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "required": ["max_attempts", "max_time_secs", "max_concurrent_repairs"],
+          "properties": {
+            "max_attempts": { "$ref": "#/$defs/count" },
+            "max_time_secs": { "$ref": "#/$defs/count" },
+            "max_concurrent_repairs": { "$ref": "#/$defs/count" }
+          }
+        },
         "do_not_push": { "type": "boolean" },
-        "evidence_age_ms": { "type": "integer", "minimum": 0 },
+        "do_not": { "$ref": "#/$defs/textList" },
+        "evidence_age_ms": { "$ref": "#/$defs/count" },
         "untrusted_context": {
           "type": "array",
           "items": {
@@ -37,6 +77,19 @@
             }
           }
         }
+      }
+    },
+    "error": {
+      "required": ["reason_code"],
+      "properties": {
+        "reason_code": {
+          "enum": [
+            "invalid_packet_input", "unreadable_packet_input",
+            "revision_replaced", "sensitive_reproduction_data"
+          ]
+        },
+        "requested": { "$ref": "#/$defs/textOrNull" },
+        "current": { "$ref": "#/$defs/textOrNull" }
       }
     }
   }
