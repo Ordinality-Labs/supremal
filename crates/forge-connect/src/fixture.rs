@@ -71,7 +71,7 @@ pub fn clean_fixture_json(raw: &str) -> Result<Value, FixtureError> {
 /// Redact known secret patterns while retaining the document's provider shape.
 /// Review cleaned fixtures before publishing; this is not a general PII filter.
 pub fn clean_fixture_value(value: &mut Value) {
-    clean(value, None);
+    clean(value, None, false);
 }
 
 fn parse(raw: &str) -> Result<Value, FixtureError> {
@@ -87,7 +87,7 @@ fn sensitive_header(name: &str) -> bool {
         .any(|key| name.trim().eq_ignore_ascii_case(key))
 }
 
-fn clean(value: &mut Value, credential: Option<&str>) {
+fn clean(value: &mut Value, credential: Option<&str>, in_headers: bool) {
     match value {
         Value::Object(fields) => {
             let header_entry = fields
@@ -98,19 +98,20 @@ fn clean(value: &mut Value, credential: Option<&str>) {
                 if sensitive_header(key) || (header_entry && key == "value") {
                     *value = Value::String(REDACTED.to_owned());
                 } else {
-                    clean(value, credential);
+                    clean(value, credential, key.eq_ignore_ascii_case("headers"));
                 }
             }
         }
         Value::Array(items) => {
-            if let [Value::String(header), value] = items.as_mut_slice()
+            if in_headers
+                && let [Value::String(header), value] = items.as_mut_slice()
                 && sensitive_header(header)
             {
                 *value = Value::String(REDACTED.to_owned());
                 return;
             }
             for item in items {
-                clean(item, credential);
+                clean(item, credential, in_headers);
             }
         }
         Value::String(text) => {
@@ -197,7 +198,7 @@ fn clean_mergify_response(raw: &str, credential: Option<&str>) -> Result<Value, 
     if !value.is_object() {
         return Err(FixtureError::InvalidResponse);
     }
-    clean(&mut value, credential);
+    clean(&mut value, credential, false);
     Ok(value)
 }
 
@@ -216,10 +217,10 @@ mod tests {
                 "X-API-Key": "opaque-id",
                 "Content-Type": "application/json"
             },
-            "header_pairs": [
+            "capture": {"headers": [
                 {"name":"Authorization", "value":"custom secret", "extra":false},
                 ["X-API-Key", "another opaque secret"]
-            ],
+            ]},
             "text": "HTTP/1.1 200 OK\r\nSet-Cookie: session=abcd\r\n\tfolded value\r\nX-Response: ok"
         });
         clean_fixture_value(&mut value);
@@ -230,13 +231,24 @@ mod tests {
                     "aUtHoRiZaTiOn": REDACTED, "Cookie": REDACTED, "SET-COOKIE": REDACTED,
                     "X-API-Key": REDACTED, "Content-Type": "application/json"
                 },
-                "header_pairs": [
+                "capture": {"headers": [
                     {"name":"Authorization", "value":REDACTED, "extra":false},
                     ["X-API-Key", REDACTED]
-                ],
+                ]},
                 "text": "HTTP/1.1 200 OK\r\nSet-Cookie: [REDACTED]\r\nX-Response: ok"
             })
         );
+    }
+
+    #[test]
+    fn preserves_topic_lists_but_redacts_header_pairs() {
+        let mut value = json!({
+            "topics": ["cookie", "rust"],
+            "headers": [["cookie", "session=abc"]],
+        });
+        clean_fixture_value(&mut value);
+        assert_eq!(value["topics"], json!(["cookie", "rust"]));
+        assert_eq!(value["headers"], json!([["cookie", REDACTED]]));
     }
 
     #[test]
