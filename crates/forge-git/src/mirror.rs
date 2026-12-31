@@ -435,42 +435,60 @@ pub fn sync_outgoing(
         .behind(changes.len()));
     }
     let source_commit_at_ms = latest_commit_time(path, "refs/")?;
-    if !changes.is_empty() {
-        let leases: Vec<_> = changes
-            .iter()
-            .map(|name| {
-                format!(
-                    "--force-with-lease={name}:{}",
-                    actual.get(*name).map_or("", String::as_str)
-                )
-            })
-            .collect();
-        let refspecs: Vec<_> = changes
-            .iter()
-            .map(|name| format!("{}:{name}", desired.get(*name).map_or("", String::as_str)))
-            .collect();
-        let mut args = vec![
-            "push",
-            "--atomic",
-            "--no-follow-tags",
-            "--recurse-submodules=no",
-        ];
-        if Path::new(&remote).is_absolute() || remote.starts_with("file://") {
-            args.push("--receive-pack=unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM; exec git-receive-pack");
-        }
-        args.extend(leases.iter().map(String::as_str));
-        args.extend(["--", &remote]);
-        args.extend(refspecs.iter().map(String::as_str));
-        checked(Some(path), &args, true).map_err(|error| {
-            MirrorError::new(format!("destination push failed: {error}")).behind(changes.len())
-        })?;
-    }
+    let (unblock, remaining): (Vec<_>, Vec<_>) = changes
+        .iter()
+        .copied()
+        .partition(|name| !desired.contains_key(*name) && has_namespace_conflict(name, &desired));
+    push_refs(path, &remote, &actual, &desired, &unblock)
+        .map_err(|err| err.behind(changes.len()))?;
+    push_refs(path, &remote, &actual, &desired, &remaining)
+        .map_err(|err| err.behind(remaining.len()))?;
     Ok(SyncSummary {
         updated_refs: changes.len(),
         retained: Vec::new(),
         remote_refs: desired,
         source_commit_at_ms,
     })
+}
+
+fn push_refs(
+    path: &Path,
+    remote: &str,
+    actual: &Refs,
+    desired: &Refs,
+    changes: &[&str],
+) -> Result<(), MirrorError> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let leases: Vec<_> = changes
+        .iter()
+        .map(|name| {
+            format!(
+                "--force-with-lease={name}:{}",
+                actual.get(*name).map_or("", String::as_str)
+            )
+        })
+        .collect();
+    let refspecs: Vec<_> = changes
+        .iter()
+        .map(|name| format!("{}:{name}", desired.get(*name).map_or("", String::as_str)))
+        .collect();
+    let mut args = vec![
+        "push",
+        "--atomic",
+        "--no-follow-tags",
+        "--recurse-submodules=no",
+    ];
+    if Path::new(remote).is_absolute() || remote.starts_with("file://") {
+        args.push("--receive-pack=unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM; exec git-receive-pack");
+    }
+    args.extend(leases.iter().map(String::as_str));
+    args.extend(["--", remote]);
+    args.extend(refspecs.iter().map(String::as_str));
+    checked(Some(path), &args, true)
+        .map_err(|error| MirrorError::new(format!("destination push failed: {error}")))?;
+    Ok(())
 }
 
 /// Expiry is encoded in the ref so a store failure after Git commits cannot leak it indefinitely.

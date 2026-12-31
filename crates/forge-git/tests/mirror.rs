@@ -457,3 +457,27 @@ fn outgoing_retries_after_destination_accepted_an_unrecorded_push() {
     assert_eq!(retried.updated_refs, 0);
     assert_eq!(retried.remote_refs, pushed.remote_refs);
 }
+
+#[test]
+fn outgoing_syncs_nested_branch_renames_in_both_directions() {
+    let sandbox = Sandbox::new();
+    let (work, source, mirror) = sandbox.repos();
+    let destination = mirror.to_str().unwrap();
+    git(&work, &["commit", "--allow-empty", "-m", "source"]);
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    git(
+        &work,
+        &["push", source.to_str().unwrap(), "HEAD:refs/heads/topic"],
+    );
+    let mut baseline = sync_outgoing(&source, destination, &Refs::new()).unwrap();
+    for (old, new) in [
+        ("refs/heads/topic", "refs/heads/topic/child"),
+        ("refs/heads/topic/child", "refs/heads/topic"),
+    ] {
+        git(&source, &["update-ref", "-d", old]);
+        git(&source, &["update-ref", new, &commit]);
+        baseline = sync_outgoing(&source, destination, &baseline.remote_refs).unwrap();
+        assert_eq!(baseline.updated_refs, 2);
+        assert_eq!(refs(&source), refs(&mirror));
+    }
+}
