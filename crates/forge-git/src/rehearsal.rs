@@ -16,6 +16,7 @@ use forge_core::batch_rehearsal::{
 };
 use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 
+use crate::sandbox::{SandboxConfig, run_check_in_sandbox};
 use crate::{
     GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, remove_dir_force, run_git,
     safe_git_command, validate_safe_rev,
@@ -43,6 +44,8 @@ pub struct TrunkCheckCommand {
     pub checker_paths: Vec<String>,
     /// Hard wall-clock timeout for each check invocation.
     pub timeout: Duration,
+    /// Local container configuration for checks that must run in a sandbox.
+    pub sandbox: Option<SandboxConfig>,
 }
 
 impl ManagedMirror {
@@ -106,7 +109,7 @@ impl ManagedMirror {
         fs::create_dir_all(&trees_dir)?;
         let _guard = ScratchGuard {
             path: scratch_root.clone(),
-            _lease: lease,
+            _lease: Some(lease),
         };
 
         let mirror_objects = self.mirror_dir.join("objects");
@@ -154,7 +157,7 @@ impl ManagedMirror {
                     }
                 }
             },
-            |candidate_commit, spec| {
+            |candidate_commit, spec, requires_sandbox| {
                 if check_error.is_some() {
                     return CandidateCheckOutcome {
                         check: spec.name.clone(),
@@ -162,6 +165,7 @@ impl ManagedMirror {
                         verdict: CheckVerdict::NotEvaluated,
                         reason: Some(NotEvaluatedReason::Absent),
                         used_trusted_trunk_tool: true,
+                        ran_in_sandbox: false,
                         diagnostic: Some(String::from("aborted after earlier git error")),
                     };
                 }
@@ -172,6 +176,7 @@ impl ManagedMirror {
                         verdict: CheckVerdict::NotEvaluated,
                         reason: Some(NotEvaluatedReason::Absent),
                         used_trusted_trunk_tool: true,
+                        ran_in_sandbox: false,
                         diagnostic: Some(String::from("no command configured for check")),
                     };
                 };
@@ -195,6 +200,7 @@ impl ManagedMirror {
                             verdict: CheckVerdict::NotEvaluated,
                             reason: Some(NotEvaluatedReason::Absent),
                             used_trusted_trunk_tool: true,
+                            ran_in_sandbox: false,
                             diagnostic: Some(String::from("failed to materialize candidate tree")),
                         };
                     }
@@ -202,7 +208,27 @@ impl ManagedMirror {
                     dir
                 };
 
-                run_trusted_check(cmd_cfg, &tool_dir, &tree_dir)
+                if requires_sandbox {
+                    if let Some(config) = &cmd_cfg.sandbox {
+                        run_check_in_sandbox(config, cmd_cfg, &tool_dir, &tree_dir)
+                    } else {
+                        CandidateCheckOutcome {
+                            check: spec.name.clone(),
+                            class: spec.class,
+                            verdict: CheckVerdict::NotEvaluated,
+                            reason: Some(if spec.requires_sandbox {
+                                NotEvaluatedReason::SandboxUnavailable
+                            } else {
+                                NotEvaluatedReason::CheckerModifiedByChange
+                            }),
+                            used_trusted_trunk_tool: false,
+                            ran_in_sandbox: false,
+                            diagnostic: Some(String::from("no sandbox configured for check")),
+                        }
+                    }
+                } else {
+                    run_trusted_check(cmd_cfg, &tool_dir, &tree_dir)
+                }
             },
         );
 
@@ -377,6 +403,7 @@ fn run_trusted_check(
             verdict: CheckVerdict::NotEvaluated,
             reason: Some(NotEvaluatedReason::UntrustedReporter),
             used_trusted_trunk_tool: false,
+            ran_in_sandbox: false,
             diagnostic: Some(String::from(
                 "check program must come from trusted trunk ({tool}), not candidate tree ({tree})",
             )),
@@ -407,6 +434,7 @@ fn run_trusted_check(
             verdict: CheckVerdict::NotEvaluated,
             reason: Some(NotEvaluatedReason::UntrustedReporter),
             used_trusted_trunk_tool: false,
+            ran_in_sandbox: false,
             diagnostic: Some(String::from(
                 "check program resolves inside candidate tree ({tree})",
             )),
@@ -436,6 +464,7 @@ fn run_trusted_check(
                 verdict: CheckVerdict::NotEvaluated,
                 reason: Some(NotEvaluatedReason::Absent),
                 used_trusted_trunk_tool: true,
+                ran_in_sandbox: false,
                 diagnostic: Some(format!("failed to spawn check command: {err}")),
             };
         }
@@ -493,6 +522,7 @@ fn run_trusted_check(
             verdict: CheckVerdict::NotEvaluated,
             reason: Some(NotEvaluatedReason::TimedOut),
             used_trusted_trunk_tool: true,
+            ran_in_sandbox: false,
             diagnostic: Some(format!("timed out after {:?}", cfg.timeout)),
         };
     };
@@ -507,6 +537,7 @@ fn run_trusted_check(
                 verdict: CheckVerdict::NotEvaluated,
                 reason: Some(NotEvaluatedReason::TimedOut),
                 used_trusted_trunk_tool: true,
+                ran_in_sandbox: false,
                 diagnostic: Some(format!("timed out draining stdout after {:?}", cfg.timeout)),
             };
         }
@@ -522,6 +553,7 @@ fn run_trusted_check(
                 verdict: CheckVerdict::NotEvaluated,
                 reason: Some(NotEvaluatedReason::TimedOut),
                 used_trusted_trunk_tool: true,
+                ran_in_sandbox: false,
                 diagnostic: Some(format!("timed out draining stderr after {:?}", cfg.timeout)),
             };
         }
@@ -535,6 +567,7 @@ fn run_trusted_check(
             verdict: CheckVerdict::Pass,
             reason: None,
             used_trusted_trunk_tool: true,
+            ran_in_sandbox: false,
             diagnostic: None,
         }
     } else {
@@ -552,6 +585,7 @@ fn run_trusted_check(
             verdict: CheckVerdict::Fail,
             reason: None,
             used_trusted_trunk_tool: true,
+            ran_in_sandbox: false,
             diagnostic,
         }
     }

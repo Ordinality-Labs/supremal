@@ -4,6 +4,11 @@
 //! and submodule recursion, and strip credentials except when fetching.
 
 pub mod derived;
+mod open_rehearsal;
+pub use open_rehearsal::{
+    CacheKey, Comparison, Coverage, LandingComparison, MergeKind, Rehearsal, RehearsalCache,
+    RehearsalError, RehearsalLimits, local_heads, rehearse, resolve_commits, share_history,
+};
 
 use std::fmt;
 use std::fs;
@@ -12,6 +17,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod rehearsal;
+pub mod sandbox;
 pub use rehearsal::{QueuedHead, TrunkCheckCommand};
 pub mod repair;
 pub use repair::{OpenPrHead, RepairSearchResult};
@@ -255,7 +261,7 @@ impl ManagedMirror {
         fs::create_dir_all(&scratch)?;
         let _guard = ScratchGuard {
             path: scratch.clone(),
-            _lease: lease,
+            _lease: Some(lease),
         };
 
         let objects_dir = self.mirror_dir.join("objects");
@@ -536,7 +542,7 @@ impl Drop for WorktreeGuard {
 
 pub(crate) struct ScratchGuard {
     pub(crate) path: PathBuf,
-    pub(crate) _lease: fs::File,
+    pub(crate) _lease: Option<fs::File>,
 }
 
 impl Drop for ScratchGuard {
