@@ -1,12 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "ord-forge why",
+  "title": "sup why",
   "type": "object",
-  "required": ["schema", "command", "ok", "data"],
+  "required": ["schema", "command", "ok", "freshness", "data"],
   "properties": {
     "schema": { "const": "ordinality.forge.v1" },
     "command": { "const": "why" },
     "ok": { "type": "boolean" },
+    "freshness": { "$ref": "freshness.schema.json" },
     "data": {
       "type": "object",
       "properties": {
@@ -14,6 +15,20 @@
         "step": { "enum": ["wait", "repair", "decide", "unknown"] },
         "reason_code": { "type": "string" },
         "do_not_push": { "type": "boolean" },
+        "evidence_age_ms": { "type": "integer", "minimum": 0 },
+        "untrusted_context": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["trust", "source", "truncated", "text"],
+            "properties": {
+              "trust": { "const": "untrusted" },
+              "source": { "type": "string" },
+              "truncated": { "type": "boolean" },
+              "text": { "type": "string" }
+            }
+          }
+        },
         "error": { "type": "string" }
       }
     }

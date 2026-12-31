@@ -17,7 +17,7 @@ Add the following stdio server entry to your agent's MCP config (e.g., Claude Co
 {
   "mcpServers": {
     "supremal": {
-      "command": "ord-forge",
+      "command": "sup",
       "args": ["mcp"]
     }
   }
@@ -28,4 +28,4 @@ Add the following stdio server entry to your agent's MCP config (e.g., Claude Co
 
 - All text originating from repositories, PR bodies, branch names, or job logs is wrapped with `"trust": "untrusted"` and `"source": "..."` inside `untrusted_context`.
 - Output text is bounded (`MAX_TEXT_BYTES = 4096`) and sets `"truncated": true` whenever content is cut.
-- Every tool returns the same `ordinality.forge.v1` envelope as the CLI.
+- Every tool returns the same `ordinality.forge.v1` envelope as the CLI, including top-level `freshness` metadata and per-decision `evidence_age_ms`.

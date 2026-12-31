@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "freshness.schema.json",
+  "title": "ordinality.forge.v1 freshness",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "observed_at_ms",
+    "age_ms",
+    "stale",
+    "staleness_reason",
+    "offline"
+  ],
+  "properties": {
+    "observed_at_ms": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "age_ms": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "stale": {
+      "type": "boolean"
+    },
+    "staleness_reason": {
+      "type": ["string", "null"],
+      "enum": [
+        "no_observations",
+        "offline",
+        "empty",
+        "partial",
+        "denied",
+        "deleted",
+        "rate_limited",
+        "stale",
+        null
+      ]
+    },
+    "offline": {
+      "type": "boolean"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "stale": { "const": false } },
+        "required": ["stale"]
+      },
+      "then": {
+        "properties": {
+          "staleness_reason": { "type": "null" },
+          "observed_at_ms": { "type": "integer", "minimum": 0 },
+          "age_ms": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "stale": { "const": true } },
+        "required": ["stale"]
+      },
+      "then": {
+        "properties": {
+          "staleness_reason": {
+            "type": "string",
+            "enum": [
+              "no_observations",
+              "offline",
+              "empty",
+              "partial",
+              "denied",
+              "deleted",
+              "rate_limited",
+              "stale"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "observed_at_ms": { "type": "null" } },
+        "required": ["observed_at_ms"]
+      },
+      "then": {
+        "properties": {
+          "age_ms": { "type": "null" },
+          "stale": { "const": true }
+        }
+      }
+    }
+  ]
+}

@@ -9,6 +9,18 @@ pub enum NextStep {
     Unknown,
 }
 
+impl NextStep {
+    /// Stable lowercase step label serialized into `ordinality.forge.v1` JSON.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wait => "wait",
+            Self::Repair => "repair",
+            Self::Decide => "decide",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Who or what can act on the next step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Actor {

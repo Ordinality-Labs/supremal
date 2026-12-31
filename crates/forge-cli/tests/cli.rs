@@ -162,3 +162,108 @@ fn next_json_completes_under_200ms() {
         elapsed.as_millis()
     );
 }
+
+#[test]
+fn all_six_commands_emit_freshness_json_and_human_age_labels() {
+    let cases = [
+        (&["init"][..], "init"),
+        (&["trunk"][..], "trunk"),
+        (&["next"][..], "next"),
+        (&["why", "pr-42"][..], "why"),
+        (&["incident"][..], "incident"),
+        (&["doctor"][..], "doctor"),
+    ];
+
+    for (args, command) in cases {
+        let text = run(args);
+        assert_eq!(text.status.code(), Some(0), "text failed for {command}");
+        let text_out = String::from_utf8(text.stdout).unwrap();
+        let first_line = text_out.lines().next().unwrap_or("");
+        assert!(
+            first_line.contains("[age: unknown, stale: no_observations, offline]"),
+            "missing age/staleness label in `{first_line}` for {command}"
+        );
+
+        let mut json_args = args.to_vec();
+        json_args.push("--json");
+        let out = run(&json_args);
+        assert_eq!(out.status.code(), Some(0), "json failed for {command}");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&String::from_utf8(out.stdout).unwrap()).unwrap();
+        assert_eq!(parsed["schema"], "ordinality.forge.v1");
+        assert_eq!(parsed["command"], command);
+        assert_eq!(parsed["ok"], true);
+        let freshness = &parsed["freshness"];
+        assert!(freshness["observed_at_ms"].is_null());
+        assert!(freshness["age_ms"].is_null());
+        assert_eq!(freshness["stale"], true);
+        assert_eq!(freshness["staleness_reason"], "no_observations");
+        assert_eq!(freshness["offline"], true);
+        if command == "why" {
+            assert_eq!(parsed["data"]["evidence_age_ms"], 0);
+        }
+    }
+}
+
+#[test]
+fn why_usage_and_doctor_hints_use_sup_name() {
+    let why = run(&["why"]);
+    assert_eq!(why.status.code(), Some(64));
+    let why_err = String::from_utf8(why.stderr).unwrap();
+    assert!(why_err.contains("Usage: sup why"));
+    assert!(!why_err.contains("ord-forge"));
+
+    let doctor = run(&["doctor"]);
+    let doctor_out = String::from_utf8(doctor.stdout).unwrap();
+    assert!(doctor_out.contains("run sup init"));
+    assert!(!doctor_out.contains("ord-forge"));
+}
+
+#[test]
+fn published_schemas_require_freshness_and_use_sup_titles() {
+    let schema_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/schemas");
+    let freshness_schema: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(schema_dir.join("freshness.schema.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        freshness_schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    let freshness_req = freshness_schema["required"].as_array().unwrap();
+    for key in [
+        "observed_at_ms",
+        "age_ms",
+        "stale",
+        "staleness_reason",
+        "offline",
+    ] {
+        assert!(
+            freshness_req.iter().any(|v| v == key),
+            "freshness.schema.json missing required key {key}"
+        );
+    }
+
+    for cmd in [
+        "doctor", "incident", "init", "next", "trunk", "why", "packet",
+    ] {
+        let raw = std::fs::read_to_string(schema_dir.join(format!("{cmd}.schema.json"))).unwrap();
+        let schema: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            schema["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        assert_eq!(schema["title"], format!("sup {cmd}"));
+        let req = schema["required"].as_array().unwrap();
+        for key in ["schema", "command", "ok", "freshness", "data"] {
+            assert!(
+                req.iter().any(|v| v == key),
+                "{cmd}.schema.json missing required key {key}"
+            );
+        }
+        assert_eq!(
+            schema["properties"]["freshness"]["$ref"],
+            "freshness.schema.json"
+        );
+    }
+}

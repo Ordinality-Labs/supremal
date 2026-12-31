@@ -1,12 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "ord-forge incident",
+  "title": "sup incident",
   "type": "object",
-  "required": ["schema", "command", "ok", "data"],
+  "required": ["schema", "command", "ok", "freshness", "data"],
   "properties": {
     "schema": { "const": "ordinality.forge.v1" },
     "command": { "const": "incident" },
     "ok": { "type": "boolean" },
+    "freshness": { "$ref": "freshness.schema.json" },
     "data": {
       "type": "object",
       "required": ["open_incidents"],

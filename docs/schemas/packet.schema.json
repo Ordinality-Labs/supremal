@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup packet",
+  "type": "object",
+  "required": ["schema", "command", "ok", "freshness", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "packet" },
+    "ok": { "type": "boolean" },
+    "freshness": { "$ref": "freshness.schema.json" },
+    "data": {
+      "type": "object",
+      "required": [
+        "mode",
+        "step",
+        "reason_code",
+        "do_not_push",
+        "evidence_age_ms",
+        "untrusted_context"
+      ],
+      "properties": {
+        "mode": { "const": "read_only" },
+        "step": { "enum": ["wait", "repair", "decide", "unknown"] },
+        "reason_code": { "type": "string" },
+        "do_not_push": { "type": "boolean" },
+        "evidence_age_ms": { "type": "integer", "minimum": 0 },
+        "untrusted_context": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["trust", "source", "truncated", "text"],
+            "properties": {
+              "trust": { "const": "untrusted" },
+              "source": { "type": "string" },
+              "truncated": { "type": "boolean" },
+              "text": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

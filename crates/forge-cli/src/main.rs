@@ -1,7 +1,10 @@
 use std::env;
 use std::process::ExitCode;
 
-const SCHEMA: &str = "ordinality.forge.v1";
+use forge_core::envelope::Envelope;
+use forge_core::freshness::Freshness;
+use forge_core::next_step::{ChangeState, NextStepDecision, decide_next_step};
+
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
 const EXIT_INCOMPLETE: u8 = 2;
@@ -124,25 +127,98 @@ fn main() -> ExitCode {
     }
 }
 
-fn emit_json(command: &str, ok: bool, data_json: &str) {
-    println!(r#"{{"schema":"{SCHEMA}","command":"{command}","ok":{ok},"data":{data_json}}}"#);
+fn emit_json(command: &str, ok: bool, freshness: Freshness, data_json: &str) {
+    println!("{}", Envelope::new(command, ok, freshness, data_json));
+}
+
+fn default_freshness() -> Freshness {
+    Freshness::no_observations(true)
+}
+
+fn default_missing_decision(freshness: Freshness) -> NextStepDecision {
+    decide_next_step(&ChangeState {
+        data_missing_or_stale: true,
+        own_check_failed_while_trunk_passes: false,
+        conflicts_with_trunk: false,
+        incident_open: false,
+        repairs_open_incident: false,
+        needs_decision: false,
+        conflicts_with_change_ahead: false,
+        queued: false,
+        evidence_age_ms: freshness.age_ms.unwrap_or(0),
+    })
+}
+
+fn format_next_item_json(change: &str, decision: &NextStepDecision) -> String {
+    format!(
+        r#"{{"change":"{}","step":"{}","reason_code":"{}","do_not_push":{},"evidence_age_ms":{}}}"#,
+        json_escape(&redact_secrets(change)),
+        decision.step.as_str(),
+        decision.reason_code,
+        decision.do_not_push,
+        decision.evidence_age_ms,
+    )
+}
+
+fn format_next_envelope(
+    items: &[(&str, NextStepDecision)],
+    limit: Option<usize>,
+    freshness: Freshness,
+) -> (String, u8) {
+    let total_items = items.len();
+    let partial = limit.is_some_and(|n| total_items > n);
+    let shown = limit.map_or(total_items, |n| n.min(total_items));
+    let exit = if partial { EXIT_INCOMPLETE } else { EXIT_OK };
+
+    let encoded_items: Vec<String> = items
+        .iter()
+        .take(shown)
+        .map(|(change, decision)| format_next_item_json(change, decision))
+        .collect();
+    let data = format!(
+        r#"{{"items":[{}],"total":{total_items},"shown":{shown},"partial":{partial}}}"#,
+        encoded_items.join(","),
+    );
+    let envelope = Envelope::new("next", !partial, freshness, &data).to_string();
+    (envelope, exit)
+}
+
+fn format_why_envelope(
+    safe_change: &str,
+    decision: &NextStepDecision,
+    freshness: Freshness,
+) -> String {
+    let data = format!(
+        r#"{{"change":"{safe_change}","step":"{}","reason_code":"{}","do_not_push":{},"evidence_age_ms":{}}}"#,
+        decision.step.as_str(),
+        decision.reason_code,
+        decision.do_not_push,
+        decision.evidence_age_ms,
+    );
+    Envelope::new("why", true, freshness, &data).to_string()
 }
 
 fn cmd_init(json: bool) -> ExitCode {
+    let freshness = default_freshness();
     if json {
         emit_json(
             "init",
             true,
+            freshness,
             r#"{"status":"ready","store":"sqlite","telemetry":false}"#,
         );
     } else {
-        println!("Supremal initialized (local SQLite store, telemetry disabled).");
+        println!(
+            "Supremal initialized (local SQLite store, telemetry disabled). {}",
+            freshness.human_label()
+        );
     }
     ExitCode::from(EXIT_OK)
 }
 
 fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
     // Trunk health defaults to unknown until a repository store is populated.
+    let freshness = default_freshness();
     let health = "unknown";
     let host_gate = "unknown";
     let exit = if fail_on_broken && health == "broken" {
@@ -155,41 +231,43 @@ fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
         emit_json(
             "trunk",
             true,
+            freshness,
             &format!(
                 r#"{{"health":"{health}","host_gate":"{host_gate}","checks":[],"reason":"no_observations"}}"#
             ),
         );
     } else {
-        println!("Trunk: {health} (host gate: {host_gate}, reason: no observations yet)");
+        println!(
+            "Trunk: {health} (host gate: {host_gate}, reason: no observations yet) {}",
+            freshness.human_label()
+        );
     }
     ExitCode::from(exit)
 }
 
 fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
-    let total_items = 0_usize;
+    let freshness = default_freshness();
+    let items: [(&str, NextStepDecision); 0] = [];
+    let total_items = items.len();
     let partial = limit.is_some_and(|n| total_items > n);
     let shown = limit.map_or(total_items, |n| n.min(total_items));
 
-    // When a caller asks for a strict subset smaller than a synthetic/large run
-    // or explicitly hits a cap, report partial=true and exit 2.
-    let hit_limit = partial;
-    let exit = if hit_limit { EXIT_INCOMPLETE } else { EXIT_OK };
-
     if json {
-        emit_json(
-            "next",
-            !hit_limit,
-            &format!(
-                r#"{{"items":[],"total":{total_items},"shown":{shown},"partial":{hit_limit}}}"#
-            ),
-        );
-    } else {
-        println!("Next steps: {shown} of {total_items} open changes (partial: {hit_limit}).");
+        let (envelope, exit) = format_next_envelope(&items, limit, freshness);
+        println!("{envelope}");
+        return ExitCode::from(exit);
     }
+
+    let exit = if partial { EXIT_INCOMPLETE } else { EXIT_OK };
+    println!(
+        "Next steps: {shown} of {total_items} open changes (partial: {partial}). {}",
+        freshness.human_label()
+    );
     ExitCode::from(exit)
 }
 
 fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
+    let freshness = default_freshness();
     let [raw_change] = changes else {
         if json {
             let data = if changes.is_empty() {
@@ -197,9 +275,9 @@ fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
             } else {
                 r#"{"error":"expected exactly one change identifier"}"#
             };
-            emit_json("why", false, data);
+            emit_json("why", false, freshness, data);
         } else {
-            eprintln!("Usage: ord-forge why <change> [--json]");
+            eprintln!("Usage: sup why <change> [--json]");
         }
         return ExitCode::from(EXIT_USAGE);
     };
@@ -209,47 +287,54 @@ fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
         return ExitCode::from(EXIT_UNREADABLE);
     }
 
+    let decision = default_missing_decision(freshness);
     if json {
-        emit_json(
-            "why",
-            true,
-            &format!(
-                r#"{{"change":"{safe_change}","step":"unknown","reason_code":"data_missing_or_stale","do_not_push":false}}"#
-            ),
+        println!(
+            "{}",
+            format_why_envelope(&safe_change, &decision, freshness)
         );
     } else {
         println!(
-            "Change {}: unknown (data_missing_or_stale — no observations recorded yet).",
-            redact_secrets(raw_change)
+            "Change {}: {} ({} — no observations recorded yet). {}",
+            redact_secrets(raw_change),
+            decision.step.as_str(),
+            decision.reason_code,
+            freshness.human_label()
         );
     }
     ExitCode::from(EXIT_OK)
 }
 
 fn cmd_incident(json: bool) -> ExitCode {
+    let freshness = default_freshness();
     if json {
-        emit_json("incident", true, r#"{"open_incidents":[]}"#);
+        emit_json("incident", true, freshness, r#"{"open_incidents":[]}"#);
     } else {
-        println!("Open incidents: none.");
+        println!("Open incidents: none. {}", freshness.human_label());
     }
     ExitCode::from(EXIT_OK)
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {
-    let findings = r#"[{"check":"stalled_reads","status":"ok","value":"0","next_step":"none"},{"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"},{"check":"disk_use","status":"ok","value":"0B","next_step":"none"},{"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run ord-forge init to configure a repository"},{"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}]"#;
+    let freshness = default_freshness();
+    let findings = r#"[{"check":"stalled_reads","status":"ok","value":"0","next_step":"none"},{"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"},{"check":"disk_use","status":"ok","value":"0B","next_step":"none"},{"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run sup init to configure a repository"},{"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}]"#;
     if json {
         emit_json(
             "doctor",
             true,
+            freshness,
             &format!(r#"{{"telemetry":false,"endpoints_contacted":[],"findings":{findings}}}"#),
         );
     } else {
-        println!("Doctor (telemetry: off, endpoints contacted: none)");
+        println!(
+            "Doctor (telemetry: off, endpoints contacted: none) {}",
+            freshness.human_label()
+        );
         println!("  stalled_reads: ok (0) -> next: none");
         println!("  unevaluated_checks: ok (0) -> next: none");
         println!("  disk_use: ok (0B) -> next: none");
         println!(
-            "  api_allowance_left: unknown (not_connected) -> next: run ord-forge init to configure a repository"
+            "  api_allowance_left: unknown (not_connected) -> next: run sup init to configure a repository"
         );
         println!("  endpoints_contacted: ok (none) -> next: none");
     }
@@ -292,4 +377,93 @@ fn redact_secrets(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_core::freshness::{DEFAULT_FRESHNESS_THRESHOLD_MS, SyncOutcome};
+    use serde_json::Value;
+
+    #[test]
+    fn next_and_why_envelopes_surface_evidence_age_ms_and_freshness() {
+        let freshness = Freshness::evaluate(
+            Some(2_000_000),
+            2_030_000,
+            DEFAULT_FRESHNESS_THRESHOLD_MS,
+            true,
+            SyncOutcome::Complete,
+        );
+        let decision = decide_next_step(&ChangeState {
+            data_missing_or_stale: false,
+            own_check_failed_while_trunk_passes: true,
+            conflicts_with_trunk: false,
+            incident_open: false,
+            repairs_open_incident: false,
+            needs_decision: false,
+            conflicts_with_change_ahead: false,
+            queued: false,
+            evidence_age_ms: 30_000,
+        });
+
+        let (next_raw, exit) = format_next_envelope(&[("pr-99", decision)], None, freshness);
+        assert_eq!(exit, EXIT_OK);
+        let next: Value = serde_json::from_str(&next_raw).unwrap();
+        assert_eq!(next["freshness"]["observed_at_ms"], 2_000_000);
+        assert_eq!(next["freshness"]["age_ms"], 30_000);
+        assert_eq!(next["freshness"]["stale"], true);
+        assert_eq!(next["freshness"]["staleness_reason"], "offline");
+        assert_eq!(next["freshness"]["offline"], true);
+        assert_eq!(next["data"]["items"][0]["change"], "pr-99");
+        assert_eq!(next["data"]["items"][0]["step"], "repair");
+        assert_eq!(next["data"]["items"][0]["evidence_age_ms"], 30_000);
+
+        let why_raw = format_why_envelope("pr-99", &decision, freshness);
+        let why: Value = serde_json::from_str(&why_raw).unwrap();
+        assert_eq!(why["freshness"]["staleness_reason"], "offline");
+        assert_eq!(why["data"]["step"], "repair");
+        assert_eq!(why["data"]["evidence_age_ms"], 30_000);
+    }
+
+    #[test]
+    fn human_labels_render_age_and_staleness_concisely() {
+        let missing = Freshness::no_observations(true);
+        assert_eq!(
+            missing.human_label().to_string(),
+            "[age: unknown, stale: no_observations, offline]"
+        );
+
+        let offline_cached = Freshness::evaluate(
+            Some(1_000_000),
+            1_125_000,
+            DEFAULT_FRESHNESS_THRESHOLD_MS,
+            true,
+            SyncOutcome::Complete,
+        );
+        assert_eq!(
+            offline_cached.human_label().to_string(),
+            "[age: 2m 5s, stale: offline]"
+        );
+
+        let rate_limited = Freshness::evaluate(
+            Some(1_000_000),
+            1_045_000,
+            DEFAULT_FRESHNESS_THRESHOLD_MS,
+            false,
+            SyncOutcome::RateLimited,
+        );
+        assert_eq!(
+            rate_limited.human_label().to_string(),
+            "[age: 45s, stale: rate_limited]"
+        );
+
+        let fresh = Freshness::evaluate(
+            Some(1_000_000),
+            1_010_000,
+            DEFAULT_FRESHNESS_THRESHOLD_MS,
+            false,
+            SyncOutcome::Complete,
+        );
+        assert_eq!(fresh.human_label().to_string(), "[age: 10s]");
+    }
 }
