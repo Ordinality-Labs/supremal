@@ -53,6 +53,147 @@ cargo run -p forge-cli -- --version --json
 
 See [merge gate setup](docs/merge-gate.md) for the required checks and repository settings.
 
+## Serve Git
+
+`sup serve --git` serves bare repositories to ordinary Git clients. An
+existing bare repository at `PATH/team/project.git` is available as
+`/team/project.git`. Repository names are case-sensitive; use letters, digits,
+dots, hyphens and underscores in each path segment. Manage the repository
+root and Git configuration as trusted server files.
+
+```sh
+sup serve --git --repos-dir PATH --bind 127.0.0.1:8443 \
+  --tls-cert chain.pem --tls-key key.pem \
+  --token-file tokens.json --access-log git-access.jsonl
+git clone https://127.0.0.1:8443/team/project.git
+```
+
+The certificate file is a PEM certificate chain, and the key file is an
+unencrypted PKCS#8 PEM private key. Trust the issuing CA on clients. Plain HTTP
+is allowed only on loopback. HTTPS uses the operating system TLS stack on
+Windows and macOS and requires OpenSSL on Linux. On Windows, put the leaf
+certificate first and use an RSA private key: the Schannel PEM loader does not
+support ECDSA keys. Supremal loads only the leaf on Windows; ensure any required
+intermediate certificates are available separately for chain building.
+
+The token file is a JSON array with `id`, `user`, `repo` (for example,
+`team/project`), `secret`, `allowed_action` (`read` or `write`), and
+`expires_at_ms` (Unix milliseconds) for each record. Keep the file private, use
+unique random secrets, and restart the server to reload credentials. Without
+a token file, no requests are authorized. For HTTP Basic, enter the
+configured user and use the secret as the password; avoid putting secrets in
+remote URLs. Bearer authentication also works. Writes include read access.
+
+Access logs are JSON Lines (stderr by default); they include the authenticated
+identity and route template, not request headers or raw request targets.
+Use `--max-concurrent-per-user`, `--transfer-timeout-secs`, and
+`--max-memory-mb` to tune the defaults of four transfers per user, five
+minutes per connection, and a 64 MiB Git packing and pack-cache budget.
+The memory budget is not an operating-system process memory limit.
+RPC request bodies are staged in temporary files so Git can read the request
+while its response streams to the client. The default 1 GiB limit applies per
+request and across all active staging files; the server returns HTTP 503 when
+the shared staging budget is full.
+`--json` prints the startup address and URL as JSON.
+
+## Budget CI and agent jobs
+
+Use `sup budget` to set and check spending limits in the local SQLite store.
+Limits can combine repository, provider, agent, and a UTC date (`YYYY-MM-DD`)
+or recurring `daily` period. An omitted date gives an all-time limit. Run
+`sup budget --help` for the complete command list and flags.
+
+```sh
+sup budget set --day daily --repository org/repo --money 2000000 --minutes 120
+sup budget credit --provider ci --account work --balance 0 --expires-at-ms 0
+sup budget reserve --id job-1 --repository org/repo --provider ci --account work --agent build --money 100000 --minutes 5 --quota-minutes 60
+sup budget settle --id job-1 --money 80000 --minutes 4 --net-money 80000
+```
+
+Money is in integer USD microdollars. Limits use list price before credits, so
+expired or depleted credits cannot make an otherwise over-budget job look safe.
+The estimate shows list price, net price and credit expiry separately. Record a
+zero balance explicitly when there are no credits; an absent credit record is
+unknown. Unbilled jobs retain first claim on available credits up to their
+authorized list prices, even after a balance refresh. If the refreshed balance
+already reflects a job that is still reserved locally, pass `--billed-job JOB`
+for each such job so settlement does not debit its credits again. Quota is the
+provider account's remaining minutes before subtracting active reservations in
+this store. `sup budget list` shows reserved and settled totals as exact decimal
+strings.
+
+Only start a job after its state is `reserved`. When a job is
+`pending_approval`, inspect its estimate and reason with `sup budget status`,
+then use `approve` or `deny`. Approval is a one-job override and requires a
+ceiling for any unknown estimated amount. Cancel a reservation only if there
+is no charge; otherwise settle with the provider's actual list and net costs
+and actual minutes. Settlement releases the reservation, records any overage,
+and compares the actual cost with the original estimate.
+
+This is a local admission ledger, not a runner or a provider billing integration.
+Use the same store and trusted inputs for all jobs charged to a budget. Only
+trusted operators should change limits or approve exceptions. The dispatching
+process must enforce the authorized amounts; the ledger cannot stop a job
+running elsewhere.
+
+## Explain a CI result
+
+```sh
+sup result explain --input comparison.json --json
+sup result declare-inputs --input declaration.json
+sup result reuse-policy --check lint --enable
+sup result reuse-log --check lint
+```
+
+The comparison file contains a `result` and a `candidate`, each with `tree`,
+`base_commit`, `check_name`, `workflow_digest`, `environment`, `reporter`,
+and `reporter_trusted`. Omit fields or use `null` for unknown values. The
+recorded result also has an `id` and a `verdict` (`pass`, `fail`, or
+`not-evaluated`). Each side can provide an `inputs` array, for example
+`[{"kind":"lockfile","name":"Cargo.lock","fingerprint":"recorded-digest"}]`.
+The other input kinds are `path` and `tool-version`. Supply evidence from
+trusted sources; this command compares supplied metadata, not CI artifacts or
+attestations. Do not include credentials in these files.
+
+The declaration file contains a `declaration` object with `check_name`,
+`class` (such as `composable`), and optional `paths`, `lockfiles`, and
+`tool_versions` arrays of names. It also contains a `history` array of
+previous results in the same format as `result`. A contradictory history
+names the pass and fail that invalidate the declaration.
+
+Only composable checks with a verified declaration, matching non-tree
+bindings, and identical declared inputs may be reused across trees. Reuse is
+off by default and resets when the declaration or its evidence changes.
+`reuse-policy --check lint` shows the setting; use `--disable` to turn it off.
+`explain` exits 0 for applies, 1 for stale, and 2 when it cannot tell.
+Applicability does not change the recorded verdict.
+
+## Classify check failures
+
+```sh
+sup classify --input attempts.json --json
+```
+
+The input is an object with an `attempts` array; use `--input -` to read from
+stdin. Each attempt needs a distinct execution `id` within its `check` and
+an `exit_reason`: `passed`, `failed`, `infrastructure`, `quota`, or
+`unknown`. Optional `diagnostics` are excerpts, one per failure diagnostic;
+an excerpt may include continuation lines. The report distinguishes a code
+or test failure from a provider failure, quota exhaustion, and an unknown
+failure. A report can list several failures from a single check.
+
+For comparable attempts, supply a `scope` with `tree`, `base`, `workflow`
+(check/workflow digest), `environment`, and `reporter` (trusted reporter
+identity). A flaky label requires the same test to fail and appear in another
+attempt's `passed_tests` under the same scope and check. Use the signature's
+`subject` as the test name. A repeated matching failure takes precedence
+over a pass. Keep missing scope unknown rather than filling in guessed values.
+
+For each test observed to be flaky, the report gives observed failed and
+passed executions (the denominator for frequency), and counts distinct
+`delayed_landings` IDs associated with its failures. An infrastructure
+failure can suggest a rerun; a repeatable failure never does.
+
 ## Sign in directly
 
 `sup auth login` uses a public OAuth client you register with the provider.

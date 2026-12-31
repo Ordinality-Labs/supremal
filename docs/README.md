@@ -6,5 +6,7 @@
 - [Evidence](evidence.md): the Ordinality replay and what it showed about landing time.
 - [Baseline](baseline.md): the pre-fix time-to-verified-landing baseline and Design section 19 status (ORD-7).
 
-See also [Forgejo and Gitea](forgejo-gitea.md), [merge gate setup](merge-gate.md),
-and [sandboxed checks](sandbox.md).
+See also [Forgejo and Gitea](forgejo-gitea.md), [Azure DevOps](azure-devops.md),
+[merge gate setup](merge-gate.md), [sandboxed checks](sandbox.md), and [export bundle format](export-format.md).
+
+See [runner result reporting](runner-reporting.md) for host setup and retry instructions.
