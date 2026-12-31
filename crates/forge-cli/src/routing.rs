@@ -12,7 +12,7 @@ use forge_core::routing::{
 };
 use serde_json::{Value, json};
 
-use crate::{EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, default_freshness, emit_json};
 
 const DEFAULT_EVENTS: &str = "fixtures/ordinality-2026-12-28/events.jsonl.gz";
 const LINUX: &str = "github-linux-x64";
@@ -57,6 +57,7 @@ pub fn run(args: &[String]) -> ExitCode {
                 emit_json(
                     "route-sim",
                     true,
+                    default_freshness(),
                     &report_json(&replay, &report).to_string(),
                 );
             } else {
@@ -70,7 +71,12 @@ pub fn run(args: &[String]) -> ExitCode {
                 _ => "could not read recorded events",
             };
             if json {
-                emit_json("route-sim", false, &json!({"error": message}).to_string());
+                emit_json(
+                    "route-sim",
+                    false,
+                    default_freshness(),
+                    &json!({"error": message}).to_string(),
+                );
             } else {
                 eprintln!("sup route-sim: {message}");
             }
