@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 
 use crate::error::StoreError;
-use crate::records::RecordKind;
+use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_SCHEMA_VERSION: u32 = 14;
+
+pub(crate) const REVIEW_SCHEMA_VERSION: u32 = 13;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -44,7 +46,13 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             std::fs::copy(db_path, &backup)?;
         }
-        apply_migration(conn, next).map_err(|err| StoreError::Migration {
+        let result = if next == 10 {
+            let canonical = std::fs::canonicalize(db_path)?;
+            migrate_credential_keys(conn, &canonical)
+        } else {
+            apply_migration(conn, next)
+        };
+        result.map_err(|err| StoreError::Migration {
             version: next,
             message: err.to_string(),
         })?;
@@ -52,6 +60,31 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
     }
 
     Ok(())
+}
+
+fn migrate_credential_keys(conn: &mut Connection, canonical: &Path) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch("ALTER TABLE profile_accounts ADD COLUMN credential_key TEXT;")?;
+    let accounts = {
+        let mut stmt = tx.prepare("SELECT id FROM profile_accounts WHERE credential_owned = 1")?;
+        stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for account in accounts {
+        let mut input = canonical.as_os_str().as_encoded_bytes().to_vec();
+        input.push(0);
+        input.extend_from_slice(account.as_bytes());
+        tx.execute(
+            "UPDATE profile_accounts SET credential_key = ?1 WHERE id = ?2",
+            (sha256_hex(&input), account),
+        )?;
+    }
+    tx.execute_batch(
+        "ALTER TABLE profile_accounts DROP COLUMN credential_owned;
+         INSERT INTO schema_migrations (version) VALUES (10);
+         PRAGMA user_version = 10;",
+    )?;
+    tx.commit()
 }
 
 pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::Error> {
@@ -249,6 +282,104 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
         }
         8 => {
             let tx = conn.transaction()?;
+            create_api_events(&tx)?;
+            tx.execute_batch(
+                "INSERT INTO schema_migrations (version) VALUES (8);
+                 PRAGMA user_version = 8;",
+            )?;
+            tx.commit()
+        }
+        9 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS profile_accounts (
+                    id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    active INTEGER NOT NULL CHECK (active IN (0, 1))
+                );
+                CREATE INDEX IF NOT EXISTS profile_accounts_host ON profile_accounts (provider, instance, active);
+                CREATE TABLE IF NOT EXISTS repository_bindings (
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    account TEXT NOT NULL REFERENCES profile_accounts(id),
+                    PRIMARY KEY (provider, instance, repository)
+                );
+                CREATE TABLE IF NOT EXISTS repository_cache (
+                    account TEXT NOT NULL REFERENCES profile_accounts(id),
+                    repository TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (account, repository)
+                );
+                ALTER TABLE profile_accounts ADD COLUMN credential_owned INTEGER NOT NULL
+                    DEFAULT 0 CHECK (credential_owned IN (0, 1));
+                INSERT INTO schema_migrations (version) VALUES (9);
+                PRAGMA user_version = 9;",
+            )?;
+            tx.commit()
+        }
+        11 => {
+            let tx = conn.transaction()?;
+            let has_api_events: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'api_events')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_api_events {
+                create_api_events(&tx)?;
+            }
+            tx.execute_batch(
+                "INSERT INTO schema_migrations (version) VALUES (11);
+                 PRAGMA user_version = 11;",
+            )?;
+            tx.commit()
+        }
+        12 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS credential_refs (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    provider_user_id TEXT NOT NULL,
+                    login TEXT NOT NULL,
+                    scopes TEXT NOT NULL,
+                    store_backend TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    status_message TEXT,
+                    expires_at_ms INTEGER,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    UNIQUE (provider, instance, provider_user_id)
+                );
+                INSERT INTO schema_migrations (version) VALUES (12);
+                PRAGMA user_version = 12;",
+            )?;
+            tx.commit()
+        }
+        REVIEW_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE review_items (
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (provider, instance, account, id)
+                );
+                CREATE TABLE review_drafts (
+                    id TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL
+                );
+                INSERT INTO schema_migrations (version) VALUES (13);
+                PRAGMA user_version = 13;",
+            )?;
+            tx.commit()
+        }
+        14 => {
+            let tx = conn.transaction()?;
             tx.execute_batch(
                 r#"
                 CREATE TABLE IF NOT EXISTS grants (
@@ -305,6 +436,26 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
     }
 }
 
+fn create_api_events(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE api_events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL,
+            source_seq INTEGER NOT NULL
+        );
+        INSERT INTO api_events (kind, source_seq)
+            SELECT 'observation', seq FROM observations ORDER BY seq;
+        INSERT INTO api_events (kind, source_seq)
+            SELECT 'action', seq FROM action_log ORDER BY seq;
+        CREATE TRIGGER api_observation_event AFTER INSERT ON observations BEGIN
+            INSERT INTO api_events (kind, source_seq) VALUES ('observation', NEW.seq);
+        END;
+        CREATE TRIGGER api_action_event AFTER INSERT ON action_log BEGIN
+            INSERT INTO api_events (kind, source_seq) VALUES ('action', NEW.seq);
+        END;",
+    )
+}
+
 fn create_action_ledger(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS action_grants (
@@ -344,6 +495,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pre_review_schema_reads_as_an_empty_inbox_without_migrating() {
+        let db = crate::tests::temp_db("readonly-before-reviews");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=8 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        drop(conn);
+
+        let assert_empty = |version| {
+            let store = crate::SqliteStore::open_readonly(&db).unwrap();
+            assert!(store.list_review_items().unwrap().is_empty());
+            assert!(store.list_review_drafts().unwrap().is_empty());
+            assert!(store.get_review_draft("missing").unwrap().is_none());
+            assert_eq!(store.schema_version().unwrap(), version);
+        };
+        assert_empty(8);
+
+        let mut conn = Connection::open(&db).unwrap();
+        apply_migration(&mut conn, 9).unwrap();
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        apply_migration(&mut conn, 11).unwrap();
+        apply_migration(&mut conn, 12).unwrap();
+        drop(conn);
+        assert_empty(12);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(store.list_review_items().unwrap().is_empty());
+        assert!(store.list_review_drafts().unwrap().is_empty());
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_ten_retains_the_original_credential_key() {
+        let db = crate::tests::temp_db("migration-ten");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "DROP TRIGGER api_observation_event;
+             DROP TRIGGER api_action_event;
+             DROP TABLE api_events;
+             INSERT INTO observations VALUES (1, 'github', 'github.com', 'bot', 'pull/42', 1, 1, 'digest', '{}');",
+        ).unwrap();
+        let account = forge_core::account::AccountId::new("github", "github.com", "42").unwrap();
+        conn.execute(
+            "INSERT INTO profile_accounts VALUES (?1, 'github', 'github.com', 1, 1)",
+            [account.to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let mut legacy = std::fs::canonicalize(&db)
+            .unwrap()
+            .into_os_string()
+            .into_encoded_bytes();
+        legacy.push(0);
+        legacy.extend(account.to_string().bytes());
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(
+            store.account_credential_key(&account).unwrap(),
+            Some(sha256_hex(&legacy))
+        );
+        let events = store.api_events_after(0, 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].changed_id, "pull/42");
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
     fn migration_seven_preserves_v6_queue_metadata_and_starts_enabled() {
         let db = crate::tests::temp_db("migration-seven");
         let mut connection = Connection::open(&db).unwrap();
@@ -359,6 +582,7 @@ mod tests {
         drop(connection);
         let store = crate::SqliteStore::open(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, 7).exists());
         assert!(backup_path_for(&db, 6).exists());
         assert!(!store.is_automation_stopped().unwrap());
         assert_eq!(
@@ -366,6 +590,86 @@ mod tests {
                 .host_paused_at
                 .as_deref(),
             Some("host time")
+        );
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twelve_adds_credential_refs_without_resetting_the_api_event_feed() {
+        let db = crate::tests::temp_db("migration-twelve");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        apply_migration(&mut conn, 11).unwrap();
+        let account = forge_core::account::AccountId::new("github", "github.com", "42").unwrap();
+        conn.execute(
+            "INSERT INTO profile_accounts (id, provider, instance, active, credential_key)
+             VALUES (?1, 'github', 'github.com', 1, 'profile-key')",
+            [account.to_string()],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO observations VALUES (1, 'github', 'github.com', 'bot', 'pull/42', 1, 1, 'digest', '{}');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, 11).exists());
+        assert!(store.credential_refs().unwrap().is_empty());
+        assert_eq!(
+            store.account_credential_key(&account).unwrap().as_deref(),
+            Some("profile-key")
+        );
+        let events = store.api_events_after(0, 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "observation");
+        assert_eq!(events[0].source_seq, 1);
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_eight_backfills_events_without_resetting_automation_state() {
+        let db = crate::tests::temp_db("migration-eight");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=7 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "UPDATE automation_state SET stopped = 1, generation = 3 WHERE singleton = 1;
+             INSERT INTO observations VALUES (1, 'github', 'github.com', 'bot', 'pull/42', 1, 1, 'digest', '{}');
+             INSERT INTO action_log VALUES (1, 'action-1', 'key', 'confirmed', 'confirmed',
+                 'bot', NULL, 'sup', 'login', NULL, 'confirmed', 2);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert!(store.is_automation_stopped().unwrap());
+        assert_eq!(store.automation_generation().unwrap(), 3);
+        assert!(backup_path_for(&db, 7).exists());
+        let events = store.api_events_after(0, 10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            (
+                events[0].seq,
+                events[0].kind.as_str(),
+                events[0].changed_id.as_str()
+            ),
+            (1, "observation", "pull/42")
+        );
+        assert_eq!(
+            (
+                events[1].seq,
+                events[1].kind.as_str(),
+                events[1].changed_id.as_str()
+            ),
+            (2, "action", "action-1")
         );
         drop(store);
         crate::tests::cleanup(&db);
