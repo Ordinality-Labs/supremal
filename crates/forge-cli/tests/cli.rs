@@ -221,6 +221,32 @@ fn why_rejects_extra_change_identifiers() {
 }
 
 #[test]
+fn why_replays_to_json_and_html_and_reports_unreadable_events() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/ordinality-2026-12-28/events.jsonl.gz"
+    );
+    let json = run(&["why", "#4791", "--events", fixture, "--json"]);
+    assert!(json.status.success());
+    let data: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(data["data"]["reason_code"], "landed");
+
+    let html = run(&["why", "3879", "--events", fixture, "--html", "-"]);
+    assert!(html.status.success());
+    assert!(
+        String::from_utf8(html.stdout)
+            .unwrap()
+            .contains("<h1>Change #3879</h1>")
+    );
+
+    let missing = run(&["why", "4791", "--events", "not-an-events-file", "--json"]);
+    assert_eq!(missing.status.code(), Some(74));
+    let data: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(data["ok"], false);
+    assert_eq!(run(&["why", "4791", "--events"]).status.code(), Some(64));
+}
+
+#[test]
 fn flags_are_only_accepted_by_their_commands() {
     for (args, message) in [
         (

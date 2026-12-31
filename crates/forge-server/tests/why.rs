@@ -1,0 +1,163 @@
+use std::fmt::Write as _;
+use std::io::Cursor;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use forge_core::next_step::NextStep;
+use forge_core::why::{RevisionStatus, TimelineKind};
+use forge_server::why::{WhyReplay, render_change_json, render_change_page_html};
+use serde_json::Value;
+
+#[test]
+fn recorded_4791_and_3879_have_distinct_landing_histories() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/ordinality-2026-12-28/events.jsonl.gz");
+    let replay = WhyReplay::load(&fixture).unwrap();
+    let fast_ci = replay.explain("#4791");
+    assert_eq!(fast_ci.reason_code, "landed");
+    assert!(!fast_ci.do_not_push);
+    assert_eq!(
+        fast_ci.first_green_ms.unwrap() - fast_ci.opened_ms.unwrap(),
+        72_000
+    );
+    assert_eq!(
+        fast_ci.landed_ms.unwrap() - fast_ci.opened_ms.unwrap(),
+        39_835_000
+    );
+    assert_eq!(fast_ci.revisions.len(), 3);
+    assert!(fast_ci.state_durations.waiting_on_broken_trunk_secs > 10_000);
+    assert_eq!(
+        fast_ci.links.latest_batch_url.as_deref(),
+        Some("https://github.com/Ordinality-Labs/ordinality/pull/5187")
+    );
+    assert!(fast_ci.links.latest_job_url.is_none());
+    let page = render_change_page_html(&fast_ci);
+    for expected in [
+        "First green in 72 seconds",
+        "Waiting on broken trunk",
+        "Old revision",
+        "Batch #5181",
+        "Batch #5186",
+        "Batch #5187",
+        "Trunk ratchet broke",
+    ] {
+        assert!(page.contains(expected), "{expected}");
+    }
+
+    let rewrites = replay.explain("3879");
+    assert_eq!(rewrites.reason_code, "landed");
+    assert!(rewrites.summary.contains("no action"));
+    assert_eq!(rewrites.revisions.len(), 18);
+    assert_eq!(
+        rewrites
+            .revisions
+            .iter()
+            .filter(|r| r.status == RevisionStatus::Replaced)
+            .count(),
+        17
+    );
+    assert_eq!(rewrites.state_durations.waiting_on_broken_trunk_secs, 0);
+    assert_eq!(
+        rewrites
+            .timeline
+            .iter()
+            .filter(|entry| entry.kind == TimelineKind::QueueAttempt)
+            .count(),
+        6
+    );
+    assert!(
+        rewrites
+            .timeline
+            .iter()
+            .any(|entry| entry.kind == TimelineKind::Check
+                && entry.is_old_revision
+                && entry.detail == "FAILURE")
+    );
+    assert!(render_change_page_html(&rewrites).contains("pull/4449"));
+}
+
+#[test]
+fn exact_evidence_is_linked_and_untrusted_text_cannot_execute() {
+    let events = r#"
+{"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0}
+{"kind":"revision","number":42,"timestamp_ms":1000,"sequence":1,"oid":"old","index":0}
+{"kind":"batch_opened","number":51,"members":[42],"timestamp_ms":2000,"sequence":2}
+{"kind":"revision","number":42,"timestamp_ms":3000,"sequence":3,"oid":"now","index":1}
+{"kind":"batch_check","number":51,"timestamp_ms":4000,"sequence":4,"name":"check","conclusion":"FAILURE"}
+{"kind":"pr_check","number":42,"index":0,"timestamp_ms":5000,"sequence":5,"name":"check","conclusion":"FAILURE","trunk_passes":true}
+{"kind":"pr_review","number":42,"index":1,"timestamp_ms":6000,"sequence":6,"review_required":true,"detail":"<script>alert(1)</script> ghp_mockValue","url":"javascript:alert(1)"}
+{"kind":"pr_check","number":42,"index":1,"timestamp_ms":7000,"sequence":7,"name":"good","conclusion":"SUCCESS","detailsUrl":"https://github.com/Ordinality-Labs/ordinality/actions/runs/5/job/10"}
+{"kind":"pr_action","number":42,"timestamp_ms":8000,"sequence":8,"detail":"Rehearsal requested"}
+"#;
+    let replay = WhyReplay::read(Cursor::new(events)).unwrap();
+    let change = replay.explain("#42");
+    assert_eq!(change.step, NextStep::Decide);
+    assert_eq!(change.reason_code, "needs_decision");
+    assert_eq!(change.state_durations.review_secs, 2);
+    assert!(
+        change
+            .timeline
+            .iter()
+            .filter(|entry| entry.detail == "FAILURE")
+            .all(|entry| entry.is_old_revision)
+    );
+    assert!(change.links.latest_batch_url.is_none());
+    let json = render_change_json(&change);
+    let parsed: Value = serde_json::from_str(&json).unwrap();
+    let review = parsed["data"]["timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["kind"] == "review")
+        .unwrap();
+    assert_eq!(review["detail"]["trust"], "untrusted");
+    assert!(review["url"].is_null());
+    assert!(!json.contains("ghp_mockValue"));
+    let page = render_change_page_html(&change);
+    assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(page.contains("actions/runs/5/job/10"));
+    assert!(!page.contains("javascript:"));
+    assert!(!page.contains("ghp_mockValue"));
+    assert!(!page.contains("<script>"));
+}
+
+#[test]
+fn missing_evidence_is_unknown_and_malformed_input_is_an_error() {
+    let replay = WhyReplay::read(Cursor::new("")).unwrap();
+    let change = replay.explain("42");
+    assert_eq!(change.step, NextStep::Unknown);
+    assert_eq!(change.reason_text, "unknown");
+    assert!(render_change_page_html(&change).contains("No events recorded."));
+
+    let error = WhyReplay::read(Cursor::new("not an event")).err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "invalid event at line 1");
+}
+
+#[test]
+fn a_45_revision_change_opens_within_budget() {
+    let mut events = String::new();
+    for index in 0..45_u64 {
+        let timestamp_ms = index * 1000;
+        writeln!(events, r#"{{"kind":"revision","number":42,"index":{index},"oid":"revision{index}","sequence":{index},"timestamp_ms":{timestamp_ms}}}"#).unwrap();
+    }
+    let start = Instant::now();
+    let change = WhyReplay::read(Cursor::new(events)).unwrap().explain("42");
+    let json = render_change_json(&change);
+    let json_elapsed = start.elapsed();
+    let page = render_change_page_html(&change);
+    let page_elapsed = start.elapsed();
+    assert_eq!(change.revisions.len(), 45);
+    assert_eq!(change.current_revision.as_deref(), Some("revision44"));
+    assert!(json.contains("revision44"));
+    assert_eq!(page.matches("Old revision").count(), 44);
+    assert!(
+        json_elapsed < Duration::from_millis(200),
+        "JSON/core: {json_elapsed:?}"
+    );
+    assert!(
+        page_elapsed < Duration::from_secs(1),
+        "HTML: {page_elapsed:?}"
+    );
+    println!("45 revisions: JSON/core {json_elapsed:?}; HTML {page_elapsed:?}");
+}
