@@ -6,6 +6,7 @@
 pub mod error;
 pub mod migrations;
 pub mod records;
+mod rehearsal;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ pub use records::{
     ActionRecord, DerivedRecord, NewAction, Observation, ObservationInput, RecordKind, ViewMeta,
     sha256_hex,
 };
+pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
 struct WriterLock {
@@ -471,7 +473,7 @@ mod tests {
 
     static NEXT_DB_ID: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_db(label: &str) -> PathBuf {
+    pub(super) fn temp_db(label: &str) -> PathBuf {
         let id = NEXT_DB_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "supremal-store-{label}-{}-{id}",
@@ -481,7 +483,7 @@ mod tests {
         dir.join("forge.db")
     }
 
-    fn cleanup(db: &Path) {
+    pub(super) fn cleanup(db: &Path) {
         if let Some(parent) = db.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
@@ -830,8 +832,8 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v1_database_to_v2_and_backfills_timestamps() {
-        let db = temp_db("migrate-v1-v2");
+    fn migrates_v1_database_to_v4_and_backfills_timestamps() {
+        let db = temp_db("migrate-v1-v4");
         {
             let conn = create_v1_database(&db);
             conn.execute(
@@ -884,8 +886,9 @@ mod tests {
         }
 
         let store = SqliteStore::open(&db).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert!(backup_path_for(&db, 1).exists());
+        assert!(backup_path_for(&db, 3).exists());
         assert!(store.integrity_check().unwrap());
 
         assert_eq!(
@@ -917,8 +920,8 @@ mod tests {
     }
 
     #[test]
-    fn migrates_empty_v1_database_to_v2_with_null_last_observed_at_ms() {
-        let db = temp_db("migrate-empty-v1-v2");
+    fn migrates_empty_v1_database_to_v4_with_null_last_observed_at_ms() {
+        let db = temp_db("migrate-empty-v1-v4");
         {
             let conn = create_v1_database(&db);
             conn.execute(
@@ -929,7 +932,7 @@ mod tests {
         }
 
         let store = SqliteStore::open(&db).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert_eq!(
             store.view_meta().unwrap(),
             Some(ViewMeta {
