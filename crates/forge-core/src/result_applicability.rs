@@ -2,7 +2,7 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
@@ -247,27 +247,30 @@ impl fmt::Display for DeclarationContradiction {
 #[derive(Debug)]
 pub struct VerifiedDeclaration<'a> {
     declaration: &'a CheckInputDeclaration,
-    has_evidence: bool,
+    verified_workflows: BTreeSet<&'a str>,
 }
 
 impl VerifiedDeclaration<'_> {
-    pub const fn has_evidence(&self) -> bool {
-        self.has_evidence
+    fn covers_workflow(&self, digest: Option<&String>) -> bool {
+        known(digest).is_some_and(|digest| self.verified_workflows.contains(digest))
     }
 }
 
 pub fn verify_declaration_against_history<'a>(
     declaration: &'a CheckInputDeclaration,
-    history: &[HistoricalRun],
+    history: &'a [HistoricalRun],
 ) -> Result<VerifiedDeclaration<'a>, DeclarationContradiction> {
     let keys: Vec<_> = declaration.inputs().collect();
-    let mut seen = BTreeMap::<Vec<&str>, &HistoricalRun>::new();
+    let mut seen = BTreeMap::<(&str, Vec<&str>), &HistoricalRun>::new();
     for run in history {
         if run.verdict == CheckVerdict::NotEvaluated
             || run.scope.check_name.as_deref() != Some(&declaration.check_name)
         {
             continue;
         }
+        let Some(workflow) = known(run.scope.workflow_digest.as_ref()) else {
+            continue;
+        };
         let Some(values) = keys
             .iter()
             .map(|key| known(run.scope.inputs.get(key)))
@@ -275,7 +278,7 @@ pub fn verify_declaration_against_history<'a>(
         else {
             continue;
         };
-        match seen.entry(values) {
+        match seen.entry((workflow, values)) {
             alloc::collections::btree_map::Entry::Occupied(first) => {
                 if first.get().verdict != run.verdict {
                     return Err(DeclarationContradiction {
@@ -291,7 +294,7 @@ pub fn verify_declaration_against_history<'a>(
     }
     Ok(VerifiedDeclaration {
         declaration,
-        has_evidence: !seen.is_empty(),
+        verified_workflows: seen.into_keys().map(|(workflow, _)| workflow).collect(),
     })
 }
 
@@ -322,7 +325,9 @@ pub fn compare_result<E>(
         candidate,
         declaration.map(|proof| proof.declaration),
         ReusePolicy {
-            enabled: policy.enabled && declaration.is_some_and(VerifiedDeclaration::has_evidence),
+            enabled: policy.enabled
+                && declaration
+                    .is_some_and(|proof| proof.covers_workflow(candidate.workflow_digest.as_ref())),
         },
     );
     if let Some(entry) = audit {
@@ -748,6 +753,42 @@ mod tests {
             candidate.inputs.insert(key, "original".into());
         }
         assert_eq!(log.len(), 1);
+    }
+
+    #[test]
+    fn reuse_requires_historical_evidence_for_the_matching_workflow() {
+        let decl = declaration();
+        let old = run("old", CheckVerdict::Fail);
+        let mut result = run("a", CheckVerdict::Pass);
+        result.scope.workflow_digest = Some("new-digest".into());
+        let mut candidate = result.scope.clone();
+        candidate.tree = Some("b".into());
+
+        let old_proof =
+            verify_declaration_against_history(&decl, core::slice::from_ref(&old)).unwrap();
+        assert!(matches!(
+            compare_result(
+                &result,
+                &candidate,
+                Some(&old_proof),
+                ENABLED,
+                |_| -> Result<(), ()> { panic!("an unverified workflow must not be reused") }
+            )
+            .unwrap(),
+            Applicability::Stale { .. }
+        ));
+
+        let history = [old, result.clone()];
+        let proof = verify_declaration_against_history(&decl, &history).unwrap();
+        assert_eq!(
+            compare_result(&result, &candidate, Some(&proof), ENABLED, |_| Ok::<_, ()>(
+                ()
+            ))
+            .unwrap(),
+            Applicability::Applies {
+                reused_across_trees: true
+            }
+        );
     }
 
     #[test]
