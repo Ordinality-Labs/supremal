@@ -70,19 +70,51 @@ fn offline_connector_read_uses_cache_only_when_available() {
     );
     let outcome = connector.fetch_open_changes("o", "r", 1_000);
     assert_eq!(
+        outcome,
+        FetchOutcome::Offline {
+            message: "no network".to_owned(),
+            fetched_at_ms: 1_000,
+        }
+    );
+    assert_eq!(outcome.kind(), "offline");
+    assert_eq!(
         with_offline_fallback(outcome, Some((Vec::new(), 400)), 1_000),
         FetchOutcome::Stale {
             value: Vec::new(),
             age_ms: 600,
-            reason: "offline: no network".to_owned(),
+            reason: "no network".to_owned(),
         }
     );
     let outcome = connector.fetch_open_changes("o", "r", 1_000);
-    assert_eq!(with_offline_fallback(outcome, None, 1_000).kind(), "denied");
+    assert_eq!(
+        with_offline_fallback(outcome, None, 1_000).kind(),
+        "offline"
+    );
     let outcome = connector.fetch_open_changes("o", "r", 1_000);
     assert_eq!(
         with_offline_fallback(outcome, Some((Vec::new(), 400)), 1_000).kind(),
         "denied"
+    );
+
+    // A Denied outcome whose message happens to start with "offline: " must
+    // stay Denied and never trigger cached fallback.
+    let spoofed_denied: FetchOutcome<Vec<()>> = FetchOutcome::Denied {
+        message: "offline: not actually offline".to_owned(),
+        fetched_at_ms: 1_000,
+    };
+    assert_eq!(
+        with_offline_fallback(spoofed_denied.clone(), Some((Vec::new(), 400)), 1_000),
+        spoofed_denied
+    );
+
+    // Clock skew where now_ms < cached_at_ms clamps age_ms to 0.
+    assert_eq!(
+        stale_from_cache(vec!["cached"], 2_000, 1_000, "no network"),
+        FetchOutcome::Stale {
+            value: vec!["cached"],
+            age_ms: 0,
+            reason: "no network".to_owned(),
+        }
     );
 }
 
@@ -122,35 +154,112 @@ fn pr_page(rollup: serde_json::Value, next_cursor: Option<&str>) -> serde_json::
 
 #[test]
 fn a_failed_later_page_preserves_trunk_checks_and_pull_requests() {
-    for failed_page in [
-        Err(TransportError::Offline("network faded".to_owned())),
-        Ok(serde_json::json!({"message": "API rate limit exceeded"}).to_string()),
-    ] {
-        let mut trunk = GitHubConnector::new(
-            MockTransport::from_responses([Ok(trunk_page(Some("next"))), failed_page.clone()]),
-            RateBudget::default_at(0),
-        );
-        let FetchOutcome::Partial { value, reason, .. } =
-            trunk.fetch_trunk_tip("o", "r", "main", 0)
-        else {
-            panic!("expected a partial trunk tip");
-        };
-        assert!(!value.checks_complete);
-        assert_eq!(value.checks[0].name, "first");
-        assert!(!reason.is_empty());
+    let rate_limited_page =
+        Ok(serde_json::json!({"message": "API rate limit exceeded"}).to_string());
 
-        let page = pr_page(check_rollup("first", None), Some("next"));
-        let mut changes = GitHubConnector::new(
-            MockTransport::from_responses([Ok(page.to_string()), failed_page]),
-            RateBudget::default_at(0),
-        );
-        let FetchOutcome::Partial { value, reason, .. } = changes.fetch_open_changes("o", "r", 0)
-        else {
-            panic!("expected partial pull requests");
-        };
-        assert_eq!(value[0].number, 42);
-        assert!(!reason.is_empty());
-    }
+    let mut trunk = GitHubConnector::new(
+        MockTransport::from_responses([Ok(trunk_page(Some("next"))), rate_limited_page.clone()]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = trunk.fetch_trunk_tip("o", "r", "main", 0)
+    else {
+        panic!("expected a partial trunk tip");
+    };
+    assert!(!value.checks_complete);
+    assert_eq!(value.checks[0].name, "first");
+    assert!(!reason.is_empty());
+
+    let page = pr_page(check_rollup("first", None), Some("next"));
+    let mut changes = GitHubConnector::new(
+        MockTransport::from_responses([Ok(page.to_string()), rate_limited_page]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = changes.fetch_open_changes("o", "r", 0)
+    else {
+        panic!("expected partial pull requests");
+    };
+    assert_eq!(value[0].number, 42);
+    assert!(!reason.is_empty());
+}
+
+#[test]
+fn mid_pagination_offline_returns_offline_and_falls_back_to_cache() {
+    let offline = Err(TransportError::Offline("network faded".to_owned()));
+
+    // 1. Trunk check pagination hits offline on page 2.
+    let mut trunk = GitHubConnector::new(
+        MockTransport::from_responses([Ok(trunk_page(Some("next"))), offline.clone()]),
+        RateBudget::default_at(0),
+    );
+    let trunk_outcome = trunk.fetch_trunk_tip("o", "r", "main", 1_000);
+    assert_eq!(
+        trunk_outcome,
+        FetchOutcome::Offline {
+            message: "network faded".to_owned(),
+            fetched_at_ms: 1_000,
+        }
+    );
+    let cached_trunk = forge_connect::TrunkTip {
+        branch: "main".to_owned(),
+        oid: "cached-sha".to_owned(),
+        committed_at: None,
+        checks: Vec::new(),
+        checks_complete: true,
+    };
+    assert_eq!(
+        with_offline_fallback(trunk_outcome, Some((cached_trunk.clone(), 400)), 1_000),
+        FetchOutcome::Stale {
+            value: cached_trunk,
+            age_ms: 600,
+            reason: "network faded".to_owned(),
+        }
+    );
+
+    // 2. Open PR pagination hits offline on PR page 2.
+    let pr_p1 = pr_page(check_rollup("first", None), Some("next"));
+    let mut changes = GitHubConnector::new(
+        MockTransport::from_responses([Ok(pr_p1.to_string()), offline.clone()]),
+        RateBudget::default_at(0),
+    );
+    let pr_outcome = changes.fetch_open_changes("o", "r", 1_000);
+    assert_eq!(
+        pr_outcome,
+        FetchOutcome::Offline {
+            message: "network faded".to_owned(),
+            fetched_at_ms: 1_000,
+        }
+    );
+    assert_eq!(
+        with_offline_fallback(pr_outcome, Some((Vec::new(), 250)), 1_000),
+        FetchOutcome::Stale {
+            value: Vec::new(),
+            age_ms: 750,
+            reason: "network faded".to_owned(),
+        }
+    );
+
+    // 3. PR check pagination hits offline in fetch_remaining_checks.
+    let pr_with_more_checks = pr_page(check_rollup("first", Some("check-next")), None);
+    let mut check_pages = GitHubConnector::new(
+        MockTransport::from_responses([Ok(pr_with_more_checks.to_string()), offline]),
+        RateBudget::default_at(0),
+    );
+    let check_outcome = check_pages.fetch_open_changes("o", "r", 1_000);
+    assert_eq!(
+        check_outcome,
+        FetchOutcome::Offline {
+            message: "network faded".to_owned(),
+            fetched_at_ms: 1_000,
+        }
+    );
+    assert_eq!(
+        with_offline_fallback(check_outcome, Some((Vec::new(), 700)), 1_000),
+        FetchOutcome::Stale {
+            value: Vec::new(),
+            age_ms: 300,
+            reason: "network faded".to_owned(),
+        }
+    );
 }
 
 #[test]

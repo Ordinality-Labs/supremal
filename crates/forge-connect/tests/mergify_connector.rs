@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
 use forge_connect::{
-    BatchOutcome, CheckEntry, DEFAULT_MERGIFY_API_VERSION, FetchOutcome, MERGIFY_CHECK_NAME,
-    MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, TransportError,
-    classify_batch_jobs, parse_attempt_from_check, parse_batch_members_and_stack,
-    parse_live_status_json, summarize_dequeue_reasons,
+    BatchOutcome, CheckEntry, DEFAULT_MERGIFY_API_VERSION, FetchOutcome, LiveQueueStatus,
+    MERGIFY_CHECK_NAME, MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, QueueSnapshot,
+    TransportError, classify_batch_jobs, parse_attempt_from_check, parse_batch_members_and_stack,
+    parse_live_status_json, summarize_dequeue_reasons, with_offline_fallback,
 };
 use serde_json::Value;
 
@@ -122,11 +122,109 @@ fn history_only_mode_reports_missing_live_state_explicitly() {
 
     let snap = connector.snapshot_from_history(Vec::new(), Vec::new(), 1_000);
     assert!(snap.live.is_none());
+    assert!(!snap.is_stale);
+    assert_eq!(snap.live_age_ms, None);
     assert!(
         snap.live_missing_reason
             .as_deref()
             .is_some_and(|r| r.contains("live state is missing"))
     );
+}
+
+struct ResultMergify(Result<String, TransportError>);
+
+impl MergifyHttpTransport for ResultMergify {
+    fn get(&mut self, _url: &str, _mergify_version: &str) -> Result<String, TransportError> {
+        self.0.clone()
+    }
+}
+
+#[test]
+fn offline_live_status_and_cached_fallback_populate_queue_snapshot() {
+    let mut offline_connector = MergifyConnector::with_transport(ResultMergify(Err(
+        TransportError::Offline("dns lookup failed".to_owned()),
+    )));
+    let outcome = offline_connector.fetch_live_status("Ordinality-Labs", "ordinality", 5_000);
+    assert_eq!(
+        outcome,
+        FetchOutcome::Offline {
+            message: "dns lookup failed".to_owned(),
+            fetched_at_ms: 5_000,
+        }
+    );
+    assert_eq!(outcome.kind(), "offline");
+
+    // Without cached data, offline stays Offline and QueueSnapshot marks live as missing.
+    let uncached = with_offline_fallback(outcome.clone(), None, 5_000);
+    assert_eq!(uncached.kind(), "offline");
+    let offline_snap = QueueSnapshot::from_live_outcome(uncached, Vec::new(), Vec::new(), 5_000);
+    assert!(offline_snap.live.is_none());
+    assert_eq!(
+        offline_snap.live_missing_reason.as_deref(),
+        Some("dns lookup failed")
+    );
+    assert!(!offline_snap.is_stale);
+    assert_eq!(offline_snap.live_age_ms, None);
+    assert_eq!(offline_snap.fetched_at_ms, 5_000);
+
+    // With cached live status, offline falls back to Stale with age metadata.
+    let cached_live = LiveQueueStatus {
+        paused: true,
+        api_version: DEFAULT_MERGIFY_API_VERSION.to_owned(),
+        batches: Vec::new(),
+    };
+    let stale = with_offline_fallback(outcome, Some((cached_live.clone(), 3_500)), 5_000);
+    assert_eq!(
+        stale,
+        FetchOutcome::Stale {
+            value: cached_live.clone(),
+            age_ms: 1_500,
+            reason: "dns lookup failed".to_owned(),
+        }
+    );
+    let stale_snap = QueueSnapshot::from_live_outcome(stale, Vec::new(), Vec::new(), 5_000);
+    assert_eq!(stale_snap.live, Some(cached_live.clone()));
+    assert_eq!(
+        stale_snap.live_missing_reason.as_deref(),
+        Some("dns lookup failed")
+    );
+    assert!(stale_snap.is_stale);
+    assert_eq!(stale_snap.live_age_ms, Some(1_500));
+    assert_eq!(stale_snap.fetched_at_ms, 5_000);
+
+    // Complete live status sets is_stale = false and live_age_ms = Some(0).
+    let complete_snap = QueueSnapshot::from_live_outcome(
+        FetchOutcome::Complete {
+            value: cached_live.clone(),
+            fetched_at_ms: 5_000,
+        },
+        Vec::new(),
+        Vec::new(),
+        5_000,
+    );
+    assert_eq!(complete_snap.live, Some(cached_live.clone()));
+    assert_eq!(complete_snap.live_missing_reason, None);
+    assert!(!complete_snap.is_stale);
+    assert_eq!(complete_snap.live_age_ms, Some(0));
+    assert_eq!(complete_snap.fetched_at_ms, 5_000);
+
+    // Denied live status (even with an "offline: " prefix) does not trigger fallback.
+    let mut denied_connector = MergifyConnector::with_transport(ResultMergify(Err(
+        TransportError::Failed("offline: forbidden".to_owned()),
+    )));
+    let denied = denied_connector.fetch_live_status("Ordinality-Labs", "ordinality", 5_000);
+    let denied_after_fallback = with_offline_fallback(denied, Some((cached_live, 3_500)), 5_000);
+    assert_eq!(denied_after_fallback.kind(), "denied");
+    let denied_snap =
+        QueueSnapshot::from_live_outcome(denied_after_fallback, Vec::new(), Vec::new(), 5_000);
+    assert!(denied_snap.live.is_none());
+    assert_eq!(
+        denied_snap.live_missing_reason.as_deref(),
+        Some("offline: forbidden")
+    );
+    assert!(!denied_snap.is_stale);
+    assert_eq!(denied_snap.live_age_ms, None);
+    assert_eq!(denied_snap.fetched_at_ms, 5_000);
 }
 
 #[test]

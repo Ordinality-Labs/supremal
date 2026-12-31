@@ -10,7 +10,8 @@ pub const TRUNK_POLL_INTERVAL_MS: u64 = 30_000;
 pub const OPEN_CHANGES_POLL_INTERVAL_MS: u64 = 60_000;
 
 /// Outcome returned by every connector read. Never conflates missing, denied,
-/// deleted, partial, rate-limited, or stale data with an empty or clean result.
+/// deleted, partial, offline, rate-limited, or stale data with an empty or
+/// clean result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchOutcome<T> {
     Complete {
@@ -31,6 +32,10 @@ pub enum FetchOutcome<T> {
     },
     Deleted {
         target: String,
+        message: String,
+        fetched_at_ms: i64,
+    },
+    Offline {
         message: String,
         fetched_at_ms: i64,
     },
@@ -56,6 +61,7 @@ impl<T> FetchOutcome<T> {
             Self::Partial { .. } => "partial",
             Self::Denied { .. } => "denied",
             Self::Deleted { .. } => "deleted",
+            Self::Offline { .. } => "offline",
             Self::RateLimited { .. } => "rate_limited",
             Self::Stale { .. } => "stale",
         }
@@ -63,6 +69,40 @@ impl<T> FetchOutcome<T> {
 
     pub const fn is_complete(&self) -> bool {
         matches!(self, Self::Complete { .. })
+    }
+}
+
+/// Convert an offline failure into a `Stale` outcome carrying the cached value
+/// and its age when cached data exists.
+pub fn with_offline_fallback<T>(
+    outcome: FetchOutcome<T>,
+    cached: Option<(T, i64)>,
+    now_ms: i64,
+) -> FetchOutcome<T> {
+    if let Some((value, cached_at_ms)) = cached {
+        let reason = match &outcome {
+            FetchOutcome::Stale { reason, .. } => Some(reason.as_str()),
+            FetchOutcome::Offline { message, .. } => Some(message.as_str()),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            return stale_from_cache(value, cached_at_ms, now_ms, reason);
+        }
+    }
+    outcome
+}
+
+/// Wrap cached data as `Stale` when the transport is offline.
+pub fn stale_from_cache<T>(
+    value: T,
+    cached_at_ms: i64,
+    now_ms: i64,
+    reason: &str,
+) -> FetchOutcome<T> {
+    FetchOutcome::Stale {
+        value,
+        age_ms: now_ms.saturating_sub(cached_at_ms).max(0),
+        reason: reason.to_owned(),
     }
 }
 

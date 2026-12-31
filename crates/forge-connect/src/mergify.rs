@@ -77,9 +77,98 @@ pub struct LiveQueueStatus {
 pub struct QueueSnapshot {
     pub live: Option<LiveQueueStatus>,
     pub live_missing_reason: Option<String>,
+    pub is_stale: bool,
+    pub live_age_ms: Option<i64>,
     pub history_batches: Vec<QueueBatchRecord>,
     pub attempts: Vec<QueueAttemptRecord>,
     pub fetched_at_ms: i64,
+}
+
+impl QueueSnapshot {
+    /// Build a queue snapshot from a live status fetch outcome (including
+    /// stale outcomes produced by `with_offline_fallback`) and history data.
+    pub fn from_live_outcome(
+        live_outcome: FetchOutcome<LiveQueueStatus>,
+        history_batches: Vec<QueueBatchRecord>,
+        attempts: Vec<QueueAttemptRecord>,
+        now_ms: i64,
+    ) -> Self {
+        match live_outcome {
+            FetchOutcome::Complete {
+                value,
+                fetched_at_ms,
+            } => Self {
+                live: Some(value),
+                live_missing_reason: None,
+                is_stale: false,
+                live_age_ms: Some(now_ms.saturating_sub(fetched_at_ms).max(0)),
+                history_batches,
+                attempts,
+                fetched_at_ms,
+            },
+            FetchOutcome::Stale {
+                value,
+                age_ms,
+                reason,
+            } => Self {
+                live: Some(value),
+                live_missing_reason: Some(reason),
+                is_stale: true,
+                live_age_ms: Some(age_ms.max(0)),
+                history_batches,
+                attempts,
+                fetched_at_ms: now_ms,
+            },
+            FetchOutcome::Partial {
+                value,
+                reason,
+                fetched_at_ms,
+            } => Self {
+                live: Some(value),
+                live_missing_reason: Some(reason),
+                is_stale: false,
+                live_age_ms: Some(now_ms.saturating_sub(fetched_at_ms).max(0)),
+                history_batches,
+                attempts,
+                fetched_at_ms,
+            },
+            FetchOutcome::Offline {
+                message,
+                fetched_at_ms,
+            }
+            | FetchOutcome::Denied {
+                message,
+                fetched_at_ms,
+            }
+            | FetchOutcome::Deleted {
+                message,
+                fetched_at_ms,
+                ..
+            }
+            | FetchOutcome::RateLimited {
+                message,
+                fetched_at_ms,
+                ..
+            } => Self {
+                live: None,
+                live_missing_reason: Some(message),
+                is_stale: false,
+                live_age_ms: None,
+                history_batches,
+                attempts,
+                fetched_at_ms,
+            },
+            FetchOutcome::Empty { fetched_at_ms } => Self {
+                live: None,
+                live_missing_reason: Some("live queue status is empty".to_owned()),
+                is_stale: false,
+                live_age_ms: None,
+                history_batches,
+                attempts,
+                fetched_at_ms,
+            },
+        }
+    }
 }
 
 /// Minimal read-only HTTP transport for Mergify API calls.
@@ -136,8 +225,8 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
         let raw = match transport.get(&url, &self.api_version) {
             Ok(raw) => raw,
             Err(TransportError::Offline(msg)) => {
-                return FetchOutcome::Denied {
-                    message: format!("offline: {msg}"),
+                return FetchOutcome::Offline {
+                    message: msg,
                     fetched_at_ms: now_ms,
                 };
             }
@@ -173,6 +262,8 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
             live_missing_reason: Some(
                 "live state is missing: no Mergify API key configured".to_owned(),
             ),
+            is_stale: false,
+            live_age_ms: None,
             history_batches,
             attempts,
             fetched_at_ms: now_ms,

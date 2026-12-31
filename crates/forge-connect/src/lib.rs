@@ -4,7 +4,7 @@ pub mod github;
 pub mod mergify;
 pub mod model;
 
-pub use github::{GhCliTransport, GitHubConnector, stale_from_cache, with_offline_fallback};
+pub use github::{GhCliTransport, GitHubConnector};
 pub use mergify::{
     BatchOutcome, DEFAULT_MERGIFY_API_VERSION, LiveQueueStatus, MERGIFY_CHECK_NAME,
     MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, QueueBatchRecord, QueueSnapshot,
@@ -14,5 +14,6 @@ pub use mergify::{
 pub use model::{
     CheckEntry, DEFAULT_HOURLY_BUDGET, FetchOutcome, GraphQlTransport,
     OPEN_CHANGES_POLL_INTERVAL_MS, ProposalRecord, RateBudget, RateLimitSnapshot, RevisionRecord,
-    TRUNK_POLL_INTERVAL_MS, TransportError, TrunkTip, merge_revisions,
+    TRUNK_POLL_INTERVAL_MS, TransportError, TrunkTip, merge_revisions, stale_from_cache,
+    with_offline_fallback,
 };

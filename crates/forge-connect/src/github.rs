@@ -11,6 +11,7 @@ use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
     RevisionRecord, TransportError, TrunkTip,
 };
+pub use crate::model::{stale_from_cache, with_offline_fallback};
 
 /// Executes GraphQL queries through the installed `gh` CLI.
 ///
@@ -133,6 +134,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     partial_reason = Some(reason);
                     (data, rate)
                 }
+                ParsedEnvelope::Terminal(outcome @ FetchOutcome::Offline { .. }) => return outcome,
                 ParsedEnvelope::Terminal(outcome) if oid.is_some() => {
                     complete = false;
                     partial_reason = Some(terminal_reason(outcome));
@@ -291,6 +293,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     partial_reasons.push(reason);
                     (data, rate)
                 }
+                ParsedEnvelope::Terminal(outcome @ FetchOutcome::Offline { .. }) => return outcome,
                 ParsedEnvelope::Terminal(outcome) if !proposals.is_empty() => {
                     partial_reasons.push(terminal_reason(outcome));
                     break;
@@ -326,13 +329,21 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                             let contexts = &node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
                                 ["contexts"];
                             let (more, reason) = match contexts["pageInfo"]["endCursor"].as_str() {
-                                Some(cursor) => self.fetch_remaining_checks(
+                                Some(cursor) => match self.fetch_remaining_checks(
                                     owner,
                                     repo,
                                     head_oid,
                                     cursor.to_owned(),
                                     now_ms,
-                                ),
+                                ) {
+                                    RemainingChecks::Collected(more, reason) => (more, reason),
+                                    RemainingChecks::Offline(message) => {
+                                        return FetchOutcome::Offline {
+                                            message,
+                                            fetched_at_ms: now_ms,
+                                        };
+                                    }
+                                },
                                 None if contexts.is_null() => {
                                     (Vec::new(), Some("check rollup unavailable".to_owned()))
                                 }
@@ -404,12 +415,12 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         oid: &str,
         cursor: String,
         now_ms: i64,
-    ) -> (Vec<CheckEntry>, Option<String>) {
+    ) -> RemainingChecks {
         let mut collected = Vec::new();
         let mut cursor = Some(cursor);
         while let Some(cur) = cursor.take() {
             if !self.budget.can_spend(1, now_ms) {
-                return (
+                return RemainingChecks::Collected(
                     collected,
                     Some("hourly API budget exhausted before finishing check pages".to_owned()),
                 );
@@ -417,7 +428,8 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             let query = checks_page_query(owner, repo, oid, &cur);
             let raw = match self.transport.execute(&query) {
                 Ok(raw) => raw,
-                Err(err) => return (collected, Some(err.to_string())),
+                Err(TransportError::Offline(msg)) => return RemainingChecks::Offline(msg),
+                Err(err) => return RemainingChecks::Collected(collected, Some(err.to_string())),
             };
             let (data, rate) = match parse_envelope::<()>(&raw, &format!("{owner}/{repo}"), now_ms)
             {
@@ -428,10 +440,10 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     }
                     let contexts = &data["repository"]["object"]["statusCheckRollup"]["contexts"];
                     extend_checks(contexts, &mut collected);
-                    return (collected, Some(reason));
+                    return RemainingChecks::Collected(collected, Some(reason));
                 }
                 ParsedEnvelope::Terminal(outcome) => {
-                    return (collected, Some(terminal_reason(outcome)));
+                    return RemainingChecks::Collected(collected, Some(terminal_reason(outcome)));
                 }
             };
             if let Some(ref snap) = rate {
@@ -439,7 +451,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             }
             let contexts = &data["repository"]["object"]["statusCheckRollup"]["contexts"];
             if contexts["nodes"].is_null() {
-                return (
+                return RemainingChecks::Collected(
                     collected,
                     Some("missing pull request check page".to_owned()),
                 );
@@ -453,51 +465,20 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     .as_str()
                     .map(ToOwned::to_owned);
                 if cursor.is_none() {
-                    return (
+                    return RemainingChecks::Collected(
                         collected,
                         Some("missing endCursor for next check page".to_owned()),
                     );
                 }
             }
         }
-        (collected, None)
+        RemainingChecks::Collected(collected, None)
     }
 }
 
-/// Convert a network failure into a `Stale` outcome carrying the cached value
-/// and its age when cached data exists.
-pub fn with_offline_fallback<T>(
-    outcome: FetchOutcome<T>,
-    cached: Option<(T, i64)>,
-    now_ms: i64,
-) -> FetchOutcome<T> {
-    if let Some((value, cached_at_ms)) = cached {
-        let reason = match &outcome {
-            FetchOutcome::Stale { reason, .. } => Some(reason.as_str()),
-            FetchOutcome::Denied { message, .. } if message.starts_with(OFFLINE_PREFIX) => {
-                Some(message.as_str())
-            }
-            _ => None,
-        };
-        if let Some(reason) = reason {
-            return stale_from_cache(value, cached_at_ms, now_ms, reason);
-        }
-    }
-    outcome
-}
-
-/// Wrap cached data as `Stale` when the transport is offline.
-pub fn stale_from_cache<T>(
-    value: T,
-    cached_at_ms: i64,
-    now_ms: i64,
-    reason: &str,
-) -> FetchOutcome<T> {
-    FetchOutcome::Stale {
-        value,
-        age_ms: now_ms.saturating_sub(cached_at_ms),
-        reason: reason.to_owned(),
-    }
+enum RemainingChecks {
+    Collected(Vec<CheckEntry>, Option<String>),
+    Offline(String),
 }
 
 enum ParsedEnvelope<T> {
@@ -622,12 +603,11 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
     ParsedEnvelope::Ok { data, rate }
 }
 
-const OFFLINE_PREFIX: &str = "offline: ";
-
 fn terminal_reason<T>(outcome: FetchOutcome<T>) -> String {
     match outcome {
         FetchOutcome::Denied { message, .. }
         | FetchOutcome::Deleted { message, .. }
+        | FetchOutcome::Offline { message, .. }
         | FetchOutcome::RateLimited { message, .. } => message,
         outcome => outcome.kind().to_owned(),
     }
@@ -635,8 +615,8 @@ fn terminal_reason<T>(outcome: FetchOutcome<T>) -> String {
 
 fn outcome_from_transport<T>(err: TransportError, now_ms: i64) -> FetchOutcome<T> {
     match err {
-        TransportError::Offline(msg) => FetchOutcome::Denied {
-            message: format!("{OFFLINE_PREFIX}{msg}"),
+        TransportError::Offline(msg) => FetchOutcome::Offline {
+            message: msg,
             fetched_at_ms: now_ms,
         },
         TransportError::Failed(msg) => FetchOutcome::Denied {
