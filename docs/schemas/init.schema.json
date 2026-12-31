@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ord-forge init",
+  "type": "object",
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "init" },
+    "ok": { "type": "boolean" },
+    "data": {
+      "type": "object",
+      "required": ["status", "store", "telemetry"],
+      "properties": {
+        "status": { "type": "string" },
+        "store": { "type": "string" },
+        "telemetry": { "const": false }
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ord-forge next",
+  "type": "object",
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "next" },
+    "ok": { "type": "boolean" },
+    "data": {
+      "type": "object",
+      "required": ["items", "total", "shown", "partial"],
+      "properties": {
+        "items": { "type": "array" },
+        "total": { "type": "integer", "minimum": 0 },
+        "shown": { "type": "integer", "minimum": 0 },
+        "partial": { "type": "boolean" }
+      }
+    }
+  }
+}

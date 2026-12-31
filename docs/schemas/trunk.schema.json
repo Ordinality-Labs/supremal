@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ord-forge trunk",
+  "type": "object",
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "trunk" },
+    "ok": { "type": "boolean" },
+    "data": {
+      "type": "object",
+      "required": ["health", "host_gate", "checks", "reason"],
+      "properties": {
+        "health": { "enum": ["working", "broken", "unknown"] },
+        "host_gate": { "enum": ["green", "red", "unknown"] },
+        "checks": { "type": "array" },
+        "reason": { "type": "string" }
+      }
+    }
+  }
+}
