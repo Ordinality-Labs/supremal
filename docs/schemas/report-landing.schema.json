@@ -1,0 +1,189 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup report landing",
+  "type": "object",
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "report landing" },
+    "ok": { "type": "boolean" },
+    "data": {
+      "type": "object",
+      "required": [
+        "merged",
+        "open",
+        "abandoned",
+        "window",
+        "volume",
+        "trunk",
+        "time_to_verified_landing",
+        "breakdown",
+        "largest_cause",
+        "d2_evaluation",
+        "caveat",
+        "data_limits"
+      ],
+      "properties": {
+        "merged": { "$ref": "#/$defs/group_summary" },
+        "open": { "$ref": "#/$defs/group_summary" },
+        "abandoned": { "$ref": "#/$defs/group_summary" },
+        "window": {
+          "type": "object",
+          "required": ["from", "to", "days", "main_commits", "main_span_hours"],
+          "properties": {
+            "from": { "type": ["string", "null"] },
+            "to": { "type": ["string", "null"] },
+            "days": { "type": "number", "minimum": 0 },
+            "main_commits": { "type": "integer", "minimum": 0 },
+            "main_span_hours": { "type": "number", "minimum": 0 }
+          }
+        },
+        "volume": {
+          "type": "object",
+          "required": [
+            "landed_prs",
+            "landings_per_day_window",
+            "landings_per_day_active_span",
+            "active_landing_span_days",
+            "queue_batches",
+            "failed_queue_batches",
+            "failed_batch_percent"
+          ],
+          "properties": {
+            "landed_prs": { "type": "integer", "minimum": 0 },
+            "landings_per_day_window": { "type": "number", "minimum": 0 },
+            "landings_per_day_active_span": { "type": "number", "minimum": 0 },
+            "active_landing_span_days": { "type": "number", "minimum": 0 },
+            "queue_batches": { "type": "integer", "minimum": 0 },
+            "failed_queue_batches": { "type": "integer", "minimum": 0 },
+            "failed_batch_percent": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 }
+          }
+        },
+        "trunk": {
+          "type": "object",
+          "required": [
+            "ratchet_broken_percent",
+            "linux_gate_red_percent",
+            "either_broken_percent",
+            "broken_but_not_red_hours"
+          ],
+          "properties": {
+            "ratchet_broken_percent": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+            "linux_gate_red_percent": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+            "either_broken_percent": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+            "broken_but_not_red_hours": { "type": "number", "minimum": 0 }
+          }
+        },
+        "time_to_verified_landing": {
+          "type": "object",
+          "required": [
+            "publication_to_merge",
+            "publication_to_ratchet_verified",
+            "publication_to_strict_verified",
+            "first_green_to_merge",
+            "first_green_to_ratchet_verified",
+            "unverified_at_end_ratchet",
+            "unverified_at_end_strict"
+          ],
+          "properties": {
+            "publication_to_merge": { "$ref": "#/$defs/group_summary" },
+            "publication_to_ratchet_verified": { "$ref": "#/$defs/group_summary" },
+            "publication_to_strict_verified": { "$ref": "#/$defs/group_summary" },
+            "first_green_to_merge": { "$ref": "#/$defs/group_summary" },
+            "first_green_to_ratchet_verified": { "$ref": "#/$defs/group_summary" },
+            "unverified_at_end_ratchet": { "type": "integer", "minimum": 0 },
+            "unverified_at_end_strict": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "breakdown": {
+          "type": "object",
+          "required": [
+            "broken_trunk_secs",
+            "queue_secs",
+            "ci_secs",
+            "repair_secs",
+            "review_secs",
+            "broken_trunk_ratchet_total",
+            "broken_trunk_either_total",
+            "broken_trunk_ratchet_after_green",
+            "broken_trunk_either_after_green",
+            "broken_trunk_ratchet_share_of_green_to_merge_percent",
+            "broken_trunk_either_share_of_green_to_merge_percent",
+            "queue_wall_time",
+            "batch_ci_wall_time",
+            "batch_ci_job_time",
+            "repair_post_anchor",
+            "review_events"
+          ],
+          "properties": {
+            "broken_trunk_secs": { "type": "integer", "minimum": 0 },
+            "queue_secs": { "type": "integer", "minimum": 0 },
+            "ci_secs": { "type": "integer", "minimum": 0 },
+            "repair_secs": { "type": "integer", "minimum": 0 },
+            "review_secs": { "type": "integer", "minimum": 0 },
+            "broken_trunk_ratchet_total": { "$ref": "#/$defs/group_summary" },
+            "broken_trunk_either_total": { "$ref": "#/$defs/group_summary" },
+            "broken_trunk_ratchet_after_green": { "$ref": "#/$defs/group_summary" },
+            "broken_trunk_either_after_green": { "$ref": "#/$defs/group_summary" },
+            "broken_trunk_ratchet_share_of_green_to_merge_percent": {
+              "type": ["integer", "null"],
+              "minimum": 0,
+              "maximum": 100
+            },
+            "broken_trunk_either_share_of_green_to_merge_percent": {
+              "type": ["integer", "null"],
+              "minimum": 0,
+              "maximum": 100
+            },
+            "queue_wall_time": { "$ref": "#/$defs/group_summary" },
+            "batch_ci_wall_time": { "$ref": "#/$defs/group_summary" },
+            "batch_ci_job_time": { "$ref": "#/$defs/group_summary" },
+            "repair_post_anchor": { "$ref": "#/$defs/group_summary" },
+            "review_events": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "largest_cause": {
+          "enum": ["broken_trunk", "queue", "ci", "repair", "review", "none"]
+        },
+        "d2_evaluation": {
+          "type": "object",
+          "required": [
+            "target_median_green_to_merge_minutes",
+            "target_landings_per_day",
+            "measured_median_green_to_merge_minutes",
+            "measured_landings_per_day_window",
+            "meets_time_target",
+            "meets_volume_target",
+            "meets_d2"
+          ],
+          "properties": {
+            "target_median_green_to_merge_minutes": { "type": "number", "minimum": 0 },
+            "target_landings_per_day": { "type": "number", "minimum": 0 },
+            "measured_median_green_to_merge_minutes": { "type": ["number", "null"], "minimum": 0 },
+            "measured_landings_per_day_window": { "type": "number", "minimum": 0 },
+            "meets_time_target": { "type": "boolean" },
+            "meets_volume_target": { "type": "boolean" },
+            "meets_d2": { "type": "boolean" }
+          }
+        },
+        "caveat": { "type": "string" },
+        "data_limits": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "group_summary": {
+      "type": "object",
+      "required": ["count", "median_minutes", "p90_minutes", "max_minutes"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 0 },
+        "median_minutes": { "type": ["number", "null"], "minimum": 0 },
+        "p90_minutes": { "type": ["number", "null"], "minimum": 0 },
+        "max_minutes": { "type": ["number", "null"], "minimum": 0 }
+      }
+    }
+  }
+}

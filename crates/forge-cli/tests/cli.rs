@@ -287,3 +287,258 @@ fn next_json_completes_under_200ms() {
         elapsed.as_millis()
     );
 }
+
+#[test]
+fn landing_report_replays_checked_in_fixture_with_baseline_parity() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/ordinality-2026-12-28"
+    );
+    let out = run(&["report", "landing", "--fixture", fixture, "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["schema"], "ordinality.forge.v1");
+    assert_eq!(body["command"], "report landing");
+    assert_eq!(body["ok"], true);
+
+    let data = &body["data"];
+    assert_eq!(data["volume"]["landed_prs"], 200);
+    assert_eq!(data["volume"]["landings_per_day_window"], 111.4);
+    assert_eq!(data["volume"]["landings_per_day_active_span"], 161.5);
+    assert_eq!(data["volume"]["queue_batches"], 941);
+    assert_eq!(data["volume"]["failed_queue_batches"], 659);
+    assert_eq!(data["volume"]["failed_batch_percent"], 70);
+
+    assert_eq!(data["trunk"]["ratchet_broken_percent"], 30);
+    assert_eq!(data["trunk"]["linux_gate_red_percent"], 32);
+    assert_eq!(data["trunk"]["either_broken_percent"], 44);
+    assert_eq!(data["trunk"]["broken_but_not_red_hours"], 5.1);
+
+    let ttvl = &data["time_to_verified_landing"];
+    assert_eq!(ttvl["first_green_to_merge"]["count"], 200);
+    assert_eq!(ttvl["first_green_to_merge"]["median_minutes"], 203.1);
+    assert_eq!(ttvl["first_green_to_merge"]["p90_minutes"], 600.0);
+    assert_eq!(ttvl["first_green_to_merge"]["max_minutes"], 2691.0);
+    assert_eq!(ttvl["publication_to_merge"]["median_minutes"], 234.1);
+    assert_eq!(
+        ttvl["publication_to_ratchet_verified"]["median_minutes"],
+        235.6
+    );
+    assert_eq!(
+        ttvl["publication_to_strict_verified"]["median_minutes"],
+        255.1
+    );
+    assert_eq!(
+        ttvl["first_green_to_ratchet_verified"]["median_minutes"],
+        205.8
+    );
+    assert_eq!(ttvl["unverified_at_end_ratchet"], 6);
+    assert_eq!(ttvl["unverified_at_end_strict"], 7);
+
+    assert_eq!(data["d2_evaluation"]["meets_time_target"], false);
+    assert_eq!(data["d2_evaluation"]["meets_volume_target"], true);
+    assert_eq!(data["d2_evaluation"]["meets_d2"], false);
+
+    // Also verify --from / --to windowing narrows the fixture range.
+    let windowed = run(&[
+        "report",
+        "landing",
+        "--fixture",
+        fixture,
+        "--from",
+        "2026-12-30",
+        "--to",
+        "2026-12-30",
+        "--json",
+    ]);
+    assert_eq!(windowed.status.code(), Some(0));
+    let wbody: serde_json::Value = serde_json::from_slice(&windowed.stdout).unwrap();
+    let w_landed = wbody["data"]["volume"]["landed_prs"].as_u64().unwrap();
+    assert!(w_landed > 0 && w_landed < 200);
+
+    // Verify plain text mode includes D2 status and caveat.
+    let text = run(&["report", "landing", "--fixture", fixture]);
+    assert_eq!(text.status.code(), Some(0));
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    assert!(stdout.contains("Landed PRs: 200"));
+    assert!(stdout.contains("FAIL"));
+    assert!(stdout.contains("must not be read as working hours"));
+}
+
+#[test]
+fn landing_report_reads_seeded_store_readonly_with_date_windowing() {
+    use forge_store::{ObservationInput, SqliteStore, sha256_hex};
+
+    let dir = std::env::temp_dir().join(format!("supremal-cli-report-db-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("forge.db");
+
+    // Hold the writer lock open while `sup report landing --db` reads read-only!
+    let mut store = SqliteStore::open(&db_path).unwrap();
+    let rows = [
+        (
+            "pr/1",
+            r#"{"state":"merged","opened_at":"2026-12-27T10:00:00Z","first_green_at":"2026-12-27T10:15:00Z","landed_at":"2026-12-27T10:30:00Z","ratchet_verified_at":"2026-12-27T10:35:00Z","strict_verified_at":"2026-12-27T10:40:00Z"}"#,
+            1_798_367_400_000_i64,
+        ),
+        (
+            "pr/2",
+            r#"{"state":"merged","opened_at":"2026-12-29T10:00:00Z","first_green_at":"2026-12-29T10:10:00Z","landed_at":"2026-12-29T10:40:00Z","ratchet_verified_at":"2026-12-29T10:45:00Z","strict_verified_at":"2026-12-29T10:50:00Z","queue_wall_secs":600}"#,
+            1_798_540_800_000_i64,
+        ),
+        (
+            "pr/3",
+            r#"{"state":"open","opened_at":"2026-12-29T12:00:00Z"}"#,
+            1_798_545_600_000_i64,
+        ),
+        (
+            "pr/4",
+            r#"{"state":"abandoned","opened_at":"2026-12-29T08:00:00Z","closed_at":"2026-12-29T09:00:00Z"}"#,
+            1_798_534_800_000_i64,
+        ),
+    ];
+    for (id, payload, ts_ms) in rows {
+        store
+            .append_observation(&ObservationInput {
+                provider: "github".to_owned(),
+                instance: "github.com".to_owned(),
+                account: "acct".to_owned(),
+                native_id: id.to_owned(),
+                observed_at_ms: ts_ms,
+                occurred_at_ms: ts_ms,
+                payload_digest: sha256_hex(payload.as_bytes()),
+                payload: payload.to_owned(),
+            })
+            .unwrap();
+    }
+
+    let db_str = db_path.to_str().unwrap();
+    let out = run(&[
+        "report",
+        "landing",
+        "--db",
+        db_str,
+        "--from",
+        "2026-12-28",
+        "--to",
+        "2026-12-30",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let data = &body["data"];
+    assert_eq!(data["merged"]["count"], 1);
+    assert_eq!(data["merged"]["median_minutes"], 40.0);
+    assert_eq!(data["open"]["count"], 1);
+    assert_eq!(data["abandoned"]["count"], 1);
+    assert_eq!(data["abandoned"]["median_minutes"], 60.0);
+    assert_eq!(
+        data["time_to_verified_landing"]["first_green_to_merge"]["median_minutes"],
+        30.0
+    );
+    assert_eq!(data["largest_cause"], "queue");
+    assert_eq!(data["d2_evaluation"]["meets_time_target"], true);
+    assert_eq!(data["d2_evaluation"]["meets_volume_target"], false);
+    assert_eq!(data["d2_evaluation"]["meets_d2"], false);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn landing_report_rejects_bad_flags_dates_and_unreadable_paths_with_redaction() {
+    let secret = "ghp_secretToken1234567890abcdef";
+    let bad_flag = run(&["report", "landing", &format!("--{secret}")]);
+    assert_eq!(bad_flag.status.code(), Some(64));
+    let stderr = String::from_utf8(bad_flag.stderr).unwrap();
+    assert!(!stderr.contains(secret));
+    assert!(stderr.contains("[REDACTED]"));
+
+    let bad_date = run(&["report", "landing", "--from", "not-a-date", "--json"]);
+    assert_eq!(bad_date.status.code(), Some(64));
+
+    let inverted = run(&[
+        "report",
+        "landing",
+        "--from",
+        "2026-12-30",
+        "--to",
+        "2026-12-28",
+    ]);
+    assert_eq!(inverted.status.code(), Some(64));
+
+    let both = run(&[
+        "report",
+        "landing",
+        "--db",
+        "/tmp/a.db",
+        "--fixture",
+        "/tmp/b",
+    ]);
+    assert_eq!(both.status.code(), Some(64));
+
+    let missing_db = run(&[
+        "report",
+        "landing",
+        "--db",
+        "/tmp/nonexistent-supremal-db-99999.sqlite",
+        "--json",
+    ]);
+    assert_eq!(missing_db.status.code(), Some(74));
+    let body: serde_json::Value = serde_json::from_slice(&missing_db.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+
+    let missing_fixture = run(&[
+        "report",
+        "landing",
+        "--fixture",
+        "/tmp/nonexistent-supremal-fixture-99999",
+        "--json",
+    ]);
+    assert_eq!(missing_fixture.status.code(), Some(74));
+}
+
+#[test]
+fn landing_report_schema_matches_empty_and_populated_json() {
+    let schema_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/schemas/report-landing.schema.json"
+    );
+    let schema: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(schema_path).unwrap()).unwrap();
+    let required_top = schema["required"].as_array().unwrap();
+    let required_data = schema["properties"]["data"]["required"].as_array().unwrap();
+    let required_summary = schema["$defs"]["group_summary"]["required"]
+        .as_array()
+        .unwrap();
+
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/ordinality-2026-12-28"
+    );
+    for args in [
+        &["report", "landing", "--json"][..],
+        &["report", "landing", "--fixture", fixture, "--json"][..],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(0));
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        for key in required_top {
+            let k = key.as_str().unwrap();
+            assert!(body.get(k).is_some(), "missing top-level key {k}");
+        }
+        assert_eq!(body["schema"], schema["properties"]["schema"]["const"]);
+        assert_eq!(body["command"], schema["properties"]["command"]["const"]);
+        let data = &body["data"];
+        for key in required_data {
+            let k = key.as_str().unwrap();
+            assert!(data.get(k).is_some(), "missing data key {k}");
+        }
+        for group_key in ["merged", "open", "abandoned"] {
+            for sk in required_summary {
+                let s = sk.as_str().unwrap();
+                assert!(data[group_key].get(s).is_some(), "missing {group_key}.{s}");
+            }
+        }
+    }
+}

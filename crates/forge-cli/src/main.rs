@@ -1,6 +1,8 @@
 use std::env;
 use std::process::ExitCode;
 
+mod gzip;
+mod report;
 mod suggest;
 
 const SCHEMA: &str = "ordinality.forge.v1";
@@ -63,6 +65,10 @@ fn main() -> ExitCode {
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
     let mut input = None;
+    let mut from_arg: Option<&str> = None;
+    let mut to_arg: Option<&str> = None;
+    let mut db_arg: Option<&str> = None;
+    let mut fixture_arg: Option<&str> = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
@@ -77,6 +83,30 @@ fn main() -> ExitCode {
                 i += 1;
             }
             "--input" if command == "suggest" => return suggest::usage(),
+            "--from" | "--to" | "--db" | "--fixture" => {
+                let flag = rest[i].as_str();
+                if command != "report" {
+                    eprintln!("{flag} is only supported by report landing");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                let Some(val) = rest.get(i + 1).filter(|v| !v.starts_with('-')) else {
+                    eprintln!("Missing value for {flag}");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                let slot = match flag {
+                    "--from" => &mut from_arg,
+                    "--to" => &mut to_arg,
+                    "--db" => &mut db_arg,
+                    "--fixture" => &mut fixture_arg,
+                    _ => unreachable!(),
+                };
+                if slot.is_some() {
+                    eprintln!("Duplicate option: {flag}");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                *slot = Some(val.as_str());
+                i += 1;
+            }
             "--fail-on" => {
                 if command != "trunk" {
                     eprintln!("--fail-on is only supported by trunk");
@@ -113,6 +143,13 @@ fn main() -> ExitCode {
                 i += 1;
             }
             other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
+            other if other.starts_with('-') && command == "report" => {
+                eprintln!(
+                    "Unsupported option for report landing: {}",
+                    redact_secrets(other)
+                );
+                return ExitCode::from(EXIT_USAGE);
+            }
             other if other.starts_with('-') => {
                 eprintln!("Usage: {NAME} --version [--json]");
                 return ExitCode::from(EXIT_FAILED);
@@ -131,11 +168,14 @@ fn main() -> ExitCode {
         "doctor" => cmd_doctor(json),
         "suggest" if positional == ["order"] => suggest::run(json, input),
         "suggest" => suggest::usage(),
-        "report" if positional == ["landing"] => cmd_report_landing(json),
-        "report" => {
-            eprintln!("Usage: {NAME} report landing [--json]");
-            ExitCode::from(EXIT_USAGE)
-        }
+        "report" if positional == ["landing"] => report::run(report::ReportArgs {
+            json,
+            from: from_arg,
+            to: to_arg,
+            db: db_arg,
+            fixture: fixture_arg,
+        }),
+        "report" => report::usage(),
         _ => {
             eprintln!("Unknown command: {}", redact_secrets(command));
             ExitCode::from(EXIT_USAGE)
@@ -271,26 +311,6 @@ fn cmd_doctor(json: bool) -> ExitCode {
             "  api_allowance_left: unknown (not_connected) -> next: run sup init to configure a repository"
         );
         println!("  endpoints_contacted: ok (none) -> next: none");
-    }
-    ExitCode::from(EXIT_OK)
-}
-
-fn cmd_report_landing(json: bool) -> ExitCode {
-    if json {
-        emit_json(
-            "report landing",
-            true,
-            r#"{"merged":{"count":0,"median_minutes":null,"p90_minutes":null},"open":{"count":0,"median_minutes":null,"p90_minutes":null},"abandoned":{"count":0,"median_minutes":null,"p90_minutes":null},"breakdown":{"broken_trunk_secs":0,"queue_secs":0,"ci_secs":0,"repair_secs":0,"review_secs":0},"largest_cause":"none","caveat":"Concurrent waiting overlaps across changes and must not be read as working hours or proven savings.","data_limits":["Does not show when an agent started working before first publication.","Commit timestamps stand in for push times when push events are absent.","Review timing is unmeasured when review events are absent."]}"#,
-        );
-    } else {
-        println!("Landing report: no observations recorded yet.");
-        println!("  largest_cause: none");
-        println!(
-            "  caveat: Concurrent waiting overlaps across changes and must not be read as working hours or proven savings."
-        );
-        println!(
-            "  limits: agent start time unknown; commit times stand in for push times; review timing unmeasured when absent."
-        );
     }
     ExitCode::from(EXIT_OK)
 }

@@ -22,17 +22,17 @@ JSON output uses schema `ordinality.forge.v1` with command `baseline-report`.
 | Queue batches | 941 (659 failed, 70%) |
 | Trunk broken | ratchet 30%, linux-gate red 32%, either 44% (5.1h broken while gate not red) |
 | Publication -> merge | median 234.1m, p90 643.1m, max 2747.3m (n=200) |
-| Publication -> ratchet verified | median 240.5m, p90 612.7m, max 2747.3m (n=193; 7 unverified at end) |
-| Publication -> strict verified | median 271.5m, p90 612.7m, max 2747.3m (n=192; 8 unverified at end) |
+| Publication -> ratchet verified | median 235.6m, p90 620.2m, max 2747.3m (n=194; 6 unverified at end) |
+| Publication -> strict verified | median 255.1m, p90 612.7m, max 2747.3m (n=193; 7 unverified at end) |
 | First green -> merge (D2) | median 203.1m, p90 600.0m, max 2691.0m (n=200) |
-| First green -> ratchet verified | median 208.8m, p90 577.7m, max 2691.0m (n=193) |
+| First green -> ratchet verified | median 205.8m, p90 589.6m, max 2691.0m (n=194) |
 
 ### Time breakdown
 
 | Part | Result |
 | -- | -- |
 | Broken trunk (ratchet, total) | median 0.0m, p90 440.6m, max 747.1m (n=200) |
-| Broken trunk (either, total) | median 221.7m, p90 444.0m, max 775.5m (n=200) |
+| Broken trunk (either, total) | median 215.8m, p90 440.6m, max 775.5m (n=200) |
 | Broken trunk (ratchet, after first green) | median 0.0m, p90 438.5m, max 690.2m (28% of green->merge) |
 | Broken trunk (either, after first green) | median 144.7m, p90 438.5m, max 690.2m (57% of green->merge) |
 | Queue wall time (batches) | median 16.4m, p90 72.1m, max 143.9m (n=200) |
