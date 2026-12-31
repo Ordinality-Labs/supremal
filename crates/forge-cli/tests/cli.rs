@@ -34,6 +34,7 @@ fn profile_fetch_upgrades_schema_nine_before_reading_the_credential() {
         "DROP TABLE mirror_remote_refs;
          DROP TABLE mirror_retained_commits;
          DROP TABLE repository_mirrors;
+         DROP TABLE runner_report_deliveries;
          DROP TABLE runner_job_logs;
          DROP TABLE runner_jobs;
          DROP TABLE runners;

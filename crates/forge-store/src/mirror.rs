@@ -244,7 +244,7 @@ fn read_mirror(row: &Row<'_>) -> rusqlite::Result<RepositoryMirror> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::migrations::{MIRROR_SCHEMA_VERSION, RUNNER_SCHEMA_VERSION, backup_path_for};
+    use crate::migrations::{MIRROR_SCHEMA_VERSION, RUNNER_REPORT_SCHEMA_VERSION, backup_path_for};
 
     #[test]
     fn migrates_runner_database_and_persists_one_authority() {
@@ -254,15 +254,18 @@ mod tests {
             .conn
             .execute_batch(
                 "DROP TABLE mirror_remote_refs; DROP TABLE mirror_retained_commits;
-             DROP TABLE repository_mirrors; DELETE FROM schema_migrations WHERE version = 19;
-             PRAGMA user_version = 18;",
+             DROP TABLE repository_mirrors; DELETE FROM schema_migrations WHERE version = 20;
+             PRAGMA user_version = 19;
+             INSERT INTO runner_report_deliveries (stream_id, attempt, payload_id, tries)
+             VALUES ('preserved', 1, 'payload', 1);",
             )
             .unwrap();
         drop(store);
 
         let store = SqliteStore::open(&db).unwrap();
-        assert!(backup_path_for(&db, RUNNER_SCHEMA_VERSION).exists());
+        assert!(backup_path_for(&db, RUNNER_REPORT_SCHEMA_VERSION).exists());
         assert_eq!(store.schema_version().unwrap(), MIRROR_SCHEMA_VERSION);
+        assert!(store.latest_runner_delivery("preserved").unwrap().is_some());
         assert!(store.list_mirrors().unwrap().is_empty());
         let config = MirrorConfig::Incoming {
             source: "source".into(),

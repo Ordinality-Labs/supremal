@@ -23,6 +23,7 @@ pub mod result_applicability;
 pub mod review;
 pub mod roles;
 pub mod runner;
+pub mod runner_report;
 mod sqlite_roles;
 mod storage_config;
 
