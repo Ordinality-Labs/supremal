@@ -561,3 +561,26 @@ fn restored_head_is_the_only_current_revision() {
         ]
     );
 }
+
+#[test]
+fn canonical_project_casing_does_not_indicate_a_move() {
+    for (canonical, renamed, transferred) in [
+        ("Org/Team/Sub/Repo", None, None),
+        ("Org/Team/Sub/New", Some(REPO), None),
+        ("Other/Team/Sub/Repo", None, Some(REPO)),
+    ] {
+        let mut script = Script::new(HOSTED);
+        script.ok("", json!({"id":42,"path_with_namespace":canonical}));
+        script.ok("/merge_requests/8", json!({"iid":8,"target_project_id":42}));
+        let record = complete(script.connector().read_one(
+            &scope(HOSTED),
+            &RecordRef {
+                provider_id: "8".into(),
+            },
+            NOW,
+        ));
+        assert_eq!(record.repository.as_deref(), Some(canonical));
+        assert_eq!(record.renamed_from.as_deref(), renamed);
+        assert_eq!(record.transferred_from.as_deref(), transferred);
+    }
+}

@@ -944,12 +944,12 @@ fn connector_record(
     let repository = field(project, "path_with_namespace")
         .filter(|path| valid_project(path))
         .unwrap_or(selected);
-    let moved = selected.contains('/') && selected != repository;
-    let namespace = |path: &str| {
-        path.rsplit_once('/')
-            .map(|(namespace, _)| namespace.to_owned())
-    };
-    let transferred = moved && namespace(selected) != namespace(repository);
+    let moved = selected.contains('/') && !selected.eq_ignore_ascii_case(repository);
+    let transferred = moved
+        && match (selected.rsplit_once('/'), repository.rsplit_once('/')) {
+            (Some((old, _)), Some((new, _))) => !old.eq_ignore_ascii_case(new),
+            _ => true,
+        };
     Some(ConnectorRecord {
         provider_id: number.to_string(),
         kind: "merge_request".into(),
