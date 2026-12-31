@@ -7,6 +7,7 @@ pub mod error;
 pub mod migrations;
 pub mod profile;
 pub mod records;
+mod rehearsal;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ pub use records::{
     ActionRecord, DerivedRecord, NewAction, Observation, ObservationInput, RecordKind, ViewMeta,
     sha256_hex,
 };
+pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
 pub(crate) struct WriterLock {
@@ -422,7 +424,7 @@ mod tests {
 
     static NEXT_DB_ID: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_db(label: &str) -> PathBuf {
+    pub(super) fn temp_db(label: &str) -> PathBuf {
         let id = NEXT_DB_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "supremal-store-{label}-{}-{id}",
@@ -432,7 +434,7 @@ mod tests {
         dir.join("forge.db")
     }
 
-    fn cleanup(db: &Path) {
+    pub(super) fn cleanup(db: &Path) {
         if let Some(parent) = db.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
@@ -975,7 +977,7 @@ mod tests {
 
         let mut store = manager.open(&profile).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 2);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 4);
 
         // Backup of v1 database was created before altering tables.
         let backup = backup_path_for(&db_path, 1);

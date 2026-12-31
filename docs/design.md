@@ -162,6 +162,43 @@ New checks start as whole-tree. A check is relaxed only by an owner's decision, 
 
 The check then runs on the result. If the result is looser than the changes themselves introduced, Supremal refuses and asks. Supremal applies a rule only inside a granted action or its own queue, because a connected host does its own merge.
 
+Set the rules in `.supremal.json` on trusted trunk. For example, Ordinality's
+line-count baseline uses:
+
+```json
+{
+  "derived_files": [
+    {
+      "path": "scripts/file-size-ratchet-baseline.json",
+      "rule": "add_differences",
+      "format": "file_size_ratchet",
+      "check": ["python", "{tool}/scripts/check-file-size-ratchet.py", "--root", "{tree}", "--check-slack"]
+    }
+  ]
+}
+```
+
+Paths match exactly. Omit `format` for a flat JSON object of unsigned
+integer caps. The `file_size_ratchet` format has a required `max_lines` cap
+and separate numeric tables for `allowlist`, `test_allowlist`, and
+`inline_test_allowlist`. For `regenerate`, add a `generate` argument array:
+the generator writes the proposed table to stdout, not to the candidate.
+The same budget applies to both rules, including regenerated caps.
+
+Commands run without a shell, with the pinned trunk checkout as their
+working directory. Start with `{tool}/path` for an executable, or a host
+interpreter name followed by `{tool}/path` for a script. Pass `{tree}`
+as the directory to inspect, not to execute from.
+`{path}` is the repository-relative derived path and `{trunk}` is the
+pinned trunk commit. A check must exit successfully and leave the
+candidate unchanged.
+
+`ManagedMirror::resolve_derived_files` returns a Git patch against the
+pinned trunk, including the clean source edits and the checked derived
+files. It returns no patch if there are no affected derived files, the
+checked candidate is identical to trunk, or a resolution is refused.
+It does not update a branch or the user's checkout.
+
 ## 8. Rehearsal
 
 **Engine.** `git merge-tree --write-tree --stdin`, because GitHub and Mergify merge with Git. New objects go to a scratch directory that is deleted afterwards. Never use `--quiet`: it reported 23 of 96 real conflicts as clean. Repositories hosted natively by Ordinality use `ord rehearse`, and any disagreement between the two is shown.
@@ -412,30 +449,40 @@ F0 records the missing baselines it can. When a budget is missed, the output say
 
 ## 20. Security
 
+The [threat model](threat-model.md) is the canonical record of the protections, proving tests, accepted risks and approval gates for [ORD-25](https://linear.app/ordinality/issue/ORD-25) and [R18.1](requirements.md#r18-security-and-privacy).
+
+**What we protect.** The local SQLite observations and action ledger; managed bare mirrors, disposable worktrees and the user's own checkout; GitHub and Mergify credentials and future GitLab, Gitea/Forgejo and Azure DevOps credentials; host repository, queue and PR state (F2); the local API (F3); hosted repositories and private forks (F6); and CI evidence and release provenance (F4/F8/F9).
+
+**From whom.** Untrusted repository, PR, issue and log authors; compromised or misbehaving agents and MCP clients; untrusted or compromised runners; malicious web pages; network interceptors and forged webhook senders; and compromised dependencies or extensions.
+
 | Zone | Contains | Rule |
 | -- | -- | -- |
-| Outside | Repository content, PR text, logs, webhooks | Data only |
-| Workers | Git, parsers, checks, previews | No credentials, limited time, memory, disk and network |
-| Core | Decisions and records | Accepts only typed records |
-| Credentials | Tokens and keys | Reachable only by the connector that needs one |
-| Agents and runners | Other people's code and models | Only what a grant, claim or lease gives |
+| Outside | Repository content, PR/issue text, logs, webhooks | Treat as data, not commands or authority. |
+| Workers | Git, parsers, checks, previews | No host credentials; limit time, memory, disk and network. |
+| Core | `forge-core` decisions | Pure, dependency-free `no_std`; accept typed records, with provenance checked separately. |
+| Store | `forge-store` observations, views and action ledger | Single-writer SQLite WAL; rebuilding views cannot replay actions. |
+| Connectors and credentials | `forge-connect` provider I/O, tokens and keys | Use the bound account and least scope; only the connector that needs a credential can use it. |
+| Agents and runners | Other people's code and models | Grants authorize actions, claims coordinate work, and fenced leases limit runner authority. |
 
-| Threat | Protection |
-| -- | -- |
-| Instructions hidden in a PR, issue or log | Text is labelled as untrusted and never read as a command. Actions need a grant. |
-| A change edits the check that judges it | Checks run from the trusted trunk checkout, or sandboxed. |
-| A repository runs code through Git hooks or configuration | Managed mirrors with hooks, filters, external diff tools and submodule recursion off. |
-| A crafted name becomes a command option | Values are validated and passed after `--`. |
-| A web page attacks the local service | Loopback only, a session token, and strict checks of host and origin. |
-| Stolen or leaked tokens | System credential store, least scope, and redaction tested with seeded secrets. |
-| Forged or repeated webhooks | Signature check, delivery ID, then a fresh read. |
-| A compromised runner reports a false pass | Trust classes, fences, reporter identity and protected runners for releases. |
-| Private data crosses a fork or profile | Separate stores, and permission checks before counting or searching. |
-| A bad dependency or extension | Pinned versions, review, isolation and removal without losing data. |
+These are design boundaries; the [evidence table](threat-model.md#threats-and-proving-tests) distinguishes current coverage from future acceptance tests.
 
-**The sandbox** is a container or virtual machine with no network, no credentials and a read-only view of the tree. Where neither is available, the check is not run and stays not evaluated.
+| Threat | Protection and owner | Evidence or acceptance test |
+| -- | -- | -- |
+| Instructions hidden in a repository, PR, issue or log | Read-only dispatch and bounded, labelled MCP data (ORD-17); complete packets preserve the split (ORD-29); text grants no authority (ORD-27). | Existing: `marks_planted_instructions_as_untrusted_and_isolated`. Planned: planted instructions never authorize a write. |
+| A change edits its own checker | Trusted trunk checker and typed verdict rules (ORD-12); check code that needs isolation runs only in a sandbox (ORD-26). | Existing: `change_editing_checker_cannot_be_judged_by_its_own_version`. Planned: the candidate cannot choose its checker; no sandbox means not evaluated. |
+| Git hooks, configuration and crafted options | Managed mirrors disable hooks, fsmonitor, external diff, LFS filter commands and submodule recursion; validate names and revisions and use option delimiters where supported (ORD-11). | Existing: `user_checkout_and_hooks_stay_byte_identical_and_hostile_hooks_never_run`, `rejects_option_injection_arguments`. Planned (ORD-11/26): worker cannot access credentials or network. |
+| Stolen or leaked tokens | Delegated GitHub auth (ORD-9), selected CLI/packet redaction (ORD-16/17), CI secret scan (ORD-5), scoped profiles and OS credential storage (ORD-38/39). | Existing: `seeded_token_never_appears_in_output`, `packet_redacts_log_credentials_before_bounding`, Gitleaks. Planned: seed secrets across storage, logs, exports and packets. |
+| Agent exceeds its grant or claim | Scoped grants, previews, rechecks and confirmation (ORD-27); claims and attempt limits (ORD-30); stop and revoke (ORD-32). | Planned: out-of-scope or stale authorization sends nothing; claim limits and stop fence new sends. |
+| Duplicate or lost action after a crash or lost reply | WAL and unique ledger keys (ORD-8); persist intent before send, recheck, then read back an uncertain result before retrying (ORD-27). | Existing: `rebuild_views_is_deterministic_and_leaves_actions_untouched`. Planned: interrupted send is reconciled without a duplicate. |
+| Web page attacks the local service | Loopback only, a session token, strict Host/Origin checks and no cross-origin access (ORD-35). | Planned: cross-origin, remote and rebound requests fail. |
+| Forged or repeated webhooks | Signed outbound deliveries (ORD-93); inbound verification, deduplication by delivery ID and a fresh source read (ORD-98). | Planned: forged, repeated, delayed and reordered deliveries cannot change state incorrectly. |
+| Compromised runner reports a false pass | Exact input binding (ORD-49); trust classes, fences, authenticated reporting and protected release runners (ORD-55/56). | Existing: `untrusted_reporter_is_not_accepted_as_pass` on typed inputs. Planned: wrong-tree, expired-fence and untrusted results do not pass. |
+| Private data crosses a fork or profile | Separate profile stores and account selection (ORD-38); separate fork object stores by default and permission checks before disclosure (ORD-77). | Planned: another profile or fork cannot infer private objects. |
+| Compromised dependency, extension or release | Locked dependencies and advisory/license checks (ORD-5); isolated, permission-scoped extensions (ORD-95); signed releases with provenance (ORD-102). | Existing: CI **Licenses and advisories**. Planned: extensions stay within permissions and releases verify offline. |
 
-The threat model is reviewed before F2 writes anything, again before F6 accepts pushes, and by someone independent before F9.
+**Accepted risks.** A compromised workstation is outside the single-user F1 boundary; delegated `gh` authentication avoids storing another token until direct sign-in ships; agents with external shell or host access are outside `sup`'s enforcement. F1 has no host-write interface, so it has no runtime grant enforcement; that is not acceptable once a write path exists. If a fresh container or VM with no credentials, no network, a read-only tree and resource limits is unavailable, accept a not-evaluated verdict rather than running unsandboxed. See the [risk limits and rationale](threat-model.md#accepted-risks-and-rationale).
+
+**Approval and re-review.** R18.1 is pending until someone other than the author reviews the model and Daniel approves it in an ORD-25 comment; before the first F2 host write, also require ORD-27 authorization and fault-test evidence. Before F6 accepts pushes, re-review private defaults and safe namespaces (ORD-68), HTTPS/SSH authentication and scopes (ORD-69/72), quarantine, atomic refs and crash recovery (ORD-70), unified write policy (ORD-71), single authority and reversible switching (ORD-73/75), private forks and maintenance safety (ORD-77), and the private-repository pilot and restores (ORD-80). Before F9 holds other people's data, require an independent review with no open high-severity findings (ORD-106). See the [review checklists](threat-model.md#review-and-release-gates).
 
 ## 21. Failure behavior
 
