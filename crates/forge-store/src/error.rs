@@ -1,9 +1,10 @@
-//! Error types for Supremal's local SQLite store.
+//! Error types for Supremal storage.
 
 use std::fmt;
 use std::path::PathBuf;
 
-/// Errors returned by [`crate::SqliteStore`].
+use crate::roles::{Guarantee, StorageRole};
+
 #[derive(Debug)]
 pub enum StoreError {
     AutomationStopped,
@@ -34,8 +35,19 @@ pub enum StoreError {
     NotFound(String),
     /// Filesystem error (lock file, backup, or directory access).
     Io(std::io::Error),
-    /// Underlying SQLite error.
-    Sqlite(rusqlite::Error),
+    Backend {
+        backend: String,
+        message: String,
+    },
+    MissingGuarantee {
+        role: StorageRole,
+        backend: String,
+        guarantee: Guarantee,
+    },
+    UnknownBackend {
+        role: StorageRole,
+        backend: String,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -66,7 +78,18 @@ impl fmt::Display for StoreError {
             Self::Conflict(message) => write!(f, "store conflict: {message}"),
             Self::NotFound(message) => write!(f, "record not found: {message}"),
             Self::Io(err) => write!(f, "store I/O error: {err}"),
-            Self::Sqlite(err) => write!(f, "SQLite error: {err}"),
+            Self::Backend { backend, message } => write!(f, "{backend} error: {message}"),
+            Self::MissingGuarantee {
+                role,
+                backend,
+                guarantee,
+            } => write!(
+                f,
+                "backend {backend} for storage role {role} is missing guarantee {guarantee}"
+            ),
+            Self::UnknownBackend { role, backend } => {
+                write!(f, "unknown backend {backend} for storage role {role}")
+            }
         }
     }
 }
@@ -75,7 +98,6 @@ impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::Sqlite(err) => Some(err),
             _ => None,
         }
     }
@@ -84,18 +106,5 @@ impl std::error::Error for StoreError {
 impl From<std::io::Error> for StoreError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err)
-    }
-}
-
-impl From<rusqlite::Error> for StoreError {
-    fn from(err: rusqlite::Error) -> Self {
-        if let rusqlite::Error::SqliteFailure(inner, msg) = &err
-            && inner.code == rusqlite::ErrorCode::DiskFull
-        {
-            return Self::DiskFull {
-                message: msg.clone().unwrap_or_else(|| inner.to_string()),
-            };
-        }
-        Self::Sqlite(err)
     }
 }
