@@ -1,13 +1,19 @@
-//! GitHub GraphQL connector using the user's existing `gh` CLI login.
+//! GitHub GraphQL connector using an isolated `gh` CLI environment.
 //!
-//! Supremal never reads, stores, or logs GitHub tokens.
-
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
 
+use forge_core::account::AccountId;
+use forge_store::profile::Profile;
+use forge_store::{SqliteStore, StoreError};
 use serde_json::Value;
 
+use crate::action::Dispatch;
+use crate::credentials::{CredentialStore, SystemCredentials};
 use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
     RevisionRecord, TransportError, TrunkTip,
@@ -15,31 +21,381 @@ use crate::model::{
 
 /// Executes GraphQL queries through the installed `gh` CLI.
 ///
-/// The user's `gh` login owns authentication; Supremal never inspects tokens.
-pub struct GhCliTransport;
+/// Uses the profile's OS keyring credential, not the active `gh` account.
+pub struct GhCliTransport {
+    profile: Profile,
+    account: AccountId,
+    executable: PathBuf,
+    credentials: Arc<dyn CredentialStore>,
+}
+
+impl GhCliTransport {
+    pub fn new(profile: Profile, account: AccountId) -> Result<Self, TransportError> {
+        if account.provider() != "github"
+            || account
+                .user_id()
+                .parse::<u64>()
+                .ok()
+                .filter(|id| *id != 0)
+                .is_none_or(|id| id.to_string() != account.user_id())
+        {
+            return Err(TransportError::Failed(
+                "expected a permanent numeric GitHub user ID".into(),
+            ));
+        }
+        Ok(Self {
+            profile,
+            account,
+            executable: "gh".into(),
+            credentials: Arc::new(SystemCredentials),
+        })
+    }
+
+    pub(crate) fn account(&self) -> &AccountId {
+        &self.account
+    }
+
+    pub(crate) fn command(&self, args: &[&str]) -> Result<Command, TransportError> {
+        let mut command = Command::new(&self.executable);
+        command.args(args);
+        self.configure(&mut command)?;
+        Ok(command)
+    }
+
+    pub(crate) fn configure(&self, command: &mut Command) -> Result<(), TransportError> {
+        let token = self.token()?;
+        self.configure_token(command, &token);
+        Ok(())
+    }
+
+    fn scrub_environment(command: &mut Command) {
+        for var in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "GH_REPO",
+            "GH_DEBUG",
+        ] {
+            command.env_remove(var);
+        }
+        command.env("GH_PROMPT_DISABLED", "1");
+    }
+
+    fn configure_token(&self, command: &mut Command, token: &str) {
+        Self::scrub_environment(command);
+        command
+            .env("GH_CONFIG_DIR", self.profile.gh_config(&self.account))
+            .env("GH_HOST", self.account.instance())
+            .env("GH_TOKEN", token);
+        if self.account.instance() != "github.com" {
+            command.env("GH_ENTERPRISE_TOKEN", token);
+        }
+    }
+
+    fn credential_key(&self) -> Result<String, TransportError> {
+        self.store()?
+            .account_credential_key(&self.account)
+            .map_err(account_store_error)?
+            .ok_or_else(|| {
+                TransportError::Failed(
+                    "no Supremal credential for this account; connect it first".into(),
+                )
+            })
+    }
+
+    fn token(&self) -> Result<String, TransportError> {
+        let token = self.credentials.get(&self.credential_key()?)?;
+        if valid_token(&token) {
+            Ok(token)
+        } else {
+            Err(TransportError::Failed("invalid Supremal credential".into()))
+        }
+    }
+
+    fn store(&self) -> Result<SqliteStore, TransportError> {
+        SqliteStore::open_readonly(self.profile.database())
+            .map_err(|_| TransportError::Failed("could not read account profile".into()))
+    }
+
+    pub(crate) fn require_store(&self, store: &SqliteStore) -> Result<(), TransportError> {
+        if std::path::absolute(store.path())
+            .ok()
+            .is_none_or(|path| path != self.profile.database())
+        {
+            return Err(TransportError::Failed(
+                "action store is outside the selected profile".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_repository(&self, repo: &str) -> Result<(), TransportError> {
+        let account = self
+            .store()?
+            .resolve_repository_account(&self.account, repo)
+            .map_err(|err| TransportError::Failed(err.to_string()))?;
+        if account != self.account {
+            return Err(TransportError::Failed(
+                "repository is bound to a different account".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_active(&self) -> Result<(), TransportError> {
+        if !self
+            .store()?
+            .is_account_active(&self.account)
+            .map_err(|_| TransportError::Failed("could not read account state".into()))?
+        {
+            return Err(TransportError::Failed("account is disconnected".into()));
+        }
+        Ok(())
+    }
+
+    pub fn connect_account(
+        &self,
+        store: &mut SqliteStore,
+        login: Option<&str>,
+    ) -> Result<(), TransportError> {
+        self.require_store(store)?;
+        let token = self.import_token(login)?;
+        self.verify_token(&token)?;
+        let key = store
+            .prepare_account_credential(&self.account)
+            .map_err(account_store_error)?;
+        self.credentials.set(&key, &token)?;
+        store
+            .activate_account(&self.account)
+            .map_err(account_store_error)
+    }
+
+    pub fn disconnect_account(&self, store: &mut SqliteStore) -> Result<(), TransportError> {
+        self.require_store(store)?;
+        store
+            .disconnect_account(&self.account)
+            .map_err(account_store_error)?;
+        if let Some(key) = store
+            .account_credential_key(&self.account)
+            .map_err(account_store_error)?
+        {
+            self.credentials.delete(&key)?;
+            store
+                .clear_account_credential(&self.account)
+                .map_err(account_store_error)?;
+        }
+        Ok(())
+    }
+
+    fn import_token(&self, login: Option<&str>) -> Result<String, TransportError> {
+        let output = self
+            .import_command(login)
+            .output()
+            .map_err(|_| TransportError::Offline("could not invoke gh".into()))?;
+        if output.status.success()
+            && let Ok(mut token) = String::from_utf8(output.stdout)
+        {
+            token.truncate(token.trim_end_matches(['\r', '\n']).len());
+            if valid_token(&token) {
+                return Ok(token);
+            }
+        }
+        Err(TransportError::Failed(
+            "could not import a credential from the selected gh login (requires gh 2.103 or later)"
+                .into(),
+        ))
+    }
+
+    fn import_command(&self, login: Option<&str>) -> Command {
+        let mut command = Command::new(&self.executable);
+        Self::scrub_environment(&mut command);
+        command.env_remove("GH_HOST").args([
+            "auth",
+            "token",
+            "--no-refresh",
+            "--hostname",
+            self.account.instance(),
+        ]);
+        if let Some(login) = login {
+            command.arg(format!("--user={login}"));
+        }
+        command.stdin(Stdio::null()).stderr(Stdio::null());
+        command
+    }
+
+    pub(crate) fn verify_login(&self) -> Result<(), TransportError> {
+        self.verify_token(&self.token()?)
+    }
+
+    fn verify_token(&self, token: &str) -> Result<(), TransportError> {
+        let mut command = Command::new(&self.executable);
+        command.args(["api", "--hostname", self.account.instance(), "user"]);
+        self.configure_token(&mut command, token);
+        let output = command
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|_| TransportError::Offline("could not invoke gh".into()))?;
+        let user = parse_api_response(output)?;
+        if user["id"]
+            .as_u64()
+            .is_none_or(|id| id.to_string() != self.account.user_id())
+        {
+            return Err(TransportError::Failed(
+                "isolated gh login does not match the selected permanent GitHub user ID".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn api(&self, endpoint: &str) -> Result<Value, TransportError> {
+        let mut command =
+            self.command(&["api", "--hostname", self.account.instance(), endpoint])?;
+        command.stdin(Stdio::null()).stderr(Stdio::piped());
+        parse_api_response(self.run_read(&mut command, None)?)
+    }
+
+    pub fn read_repository(&self, repository: &str) -> Result<Value, TransportError> {
+        self.require_repository(repository)?;
+        self.verify_login()?;
+        let value = self.api(&format!("repos/{repository}"))?;
+        self.require_repository(repository)?;
+        Ok(value)
+    }
+
+    fn run_read(
+        &self,
+        command: &mut Command,
+        body: Option<&[u8]>,
+    ) -> Result<std::process::Output, TransportError> {
+        self.require_active()?;
+        let mut child = command
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|_| TransportError::Offline("could not invoke gh".into()))?;
+        std::thread::scope(|scope| {
+            let stdin = child
+                .stdin
+                .take()
+                .zip(body)
+                .map(|(mut stream, body)| scope.spawn(move || stream.write_all(body)));
+            let stdout = scope.spawn(read_pipe(child.stdout.take()));
+            let stderr = scope.spawn(read_pipe(child.stderr.take()));
+            let status = loop {
+                if let Err(err) = self.require_active() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err);
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => std::thread::park_timeout(Duration::from_millis(50)),
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(TransportError::Failed("could not wait for gh".into()));
+                    }
+                }
+            };
+            if let Some(stdin) = stdin {
+                stdin
+                    .join()
+                    .expect("gh stdin worker panicked")
+                    .map_err(|_| TransportError::Failed("could not write gh request".into()))?;
+            }
+            let output = std::process::Output {
+                status,
+                stdout: stdout.join().expect("gh stdout worker panicked")?,
+                stderr: stderr.join().expect("gh stderr worker panicked")?,
+            };
+            self.require_active()?;
+            Ok(output)
+        })
+    }
+}
+
+fn account_store_error(error: StoreError) -> TransportError {
+    TransportError::Failed(error.to_string())
+}
+
+fn valid_token(token: &str) -> bool {
+    !token.is_empty() && token.len() < 8192 && token.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn parse_api_response(output: std::process::Output) -> Result<Value, TransportError> {
+    if !output.status.success() {
+        if is_offline_message(&String::from_utf8_lossy(&output.stderr)) {
+            return Err(TransportError::Offline(
+                "gh could not connect to GitHub".into(),
+            ));
+        }
+        return Err(TransportError::Failed("gh api request failed".into()));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|_| TransportError::Failed("invalid JSON from gh api".into()))
+}
+
+fn read_pipe(pipe: Option<impl Read>) -> impl FnOnce() -> Result<Vec<u8>, TransportError> {
+    move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut bytes)
+                .map_err(|_| TransportError::Failed("could not read gh response".into()))?;
+        }
+        Ok(bytes)
+    }
+}
 
 /// Write access for the repair label is separate from the read connector.
 pub trait GitHubPrLabelTransport {
+    fn account(&self) -> String;
+
+    fn authorize_for_store(
+        &self,
+        _store: &SqliteStore,
+        _repository: &str,
+    ) -> Result<(), TransportError> {
+        Ok(())
+    }
+
     fn add_label(
         &mut self,
         repository: &str,
         pull_request: u64,
         label: &str,
+        dispatch: Dispatch<'_>,
     ) -> Result<(), TransportError>;
 }
 
 impl GitHubPrLabelTransport for GhCliTransport {
+    fn account(&self) -> String {
+        self.account.to_string()
+    }
+
+    fn authorize_for_store(
+        &self,
+        store: &SqliteStore,
+        repository: &str,
+    ) -> Result<(), TransportError> {
+        self.require_store(store)?;
+        self.require_repository(repository)
+    }
+
     fn add_label(
         &mut self,
         repository: &str,
         pull_request: u64,
         label: &str,
+        dispatch: Dispatch<'_>,
     ) -> Result<(), TransportError> {
-        let status = Command::new("gh")
+        self.require_repository(repository)?;
+        self.verify_login()?;
+        let mut command = self.command(&[])?;
+        command
             .args([
                 "api",
                 "--hostname",
-                "github.com",
+                self.account.instance(),
                 "--method",
                 "POST",
                 &format!("repos/{repository}/issues/{pull_request}/labels"),
@@ -48,11 +404,13 @@ impl GitHubPrLabelTransport for GhCliTransport {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|_| {
+            .stderr(Stdio::null());
+        let child = dispatch.start(|| {
+            command.spawn().map_err(|_| {
                 TransportError::Offline("could not invoke gh for the repair label".to_owned())
-            })?;
+            })
+        })?;
+        let (status, _) = dispatch.wait_for_child(child)?;
         if !status.success() {
             return Err(TransportError::Failed(
                 "GitHub did not confirm the repair label".to_owned(),
@@ -63,32 +421,37 @@ impl GitHubPrLabelTransport for GhCliTransport {
 }
 
 impl GraphQlTransport for GhCliTransport {
+    fn account_id(&self) -> Option<&AccountId> {
+        Some(&self.account)
+    }
+
+    fn authorize_repository(&self, owner: &str, repo: &str) -> Result<(), TransportError> {
+        self.require_repository(&format!("{owner}/{repo}"))
+    }
+
     fn execute(&mut self, query: &str) -> Result<String, TransportError> {
         let body = serde_json::json!({ "query": query }).to_string();
-        let mut child = Command::new("gh")
-            .args(["api", "graphql", "--input", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| TransportError::Offline(format!("could not invoke gh: {err}")))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(body.as_bytes())
-                .map_err(|err| TransportError::Failed(format!("could not write query: {err}")))?;
-        }
-
-        let output = child
-            .wait_with_output()
-            .map_err(|err| TransportError::Failed(format!("could not wait for gh: {err}")))?;
+        self.require_active()?;
+        self.verify_login()?;
+        let mut command = self.command(&[
+            "api",
+            "graphql",
+            "--hostname",
+            self.account.instance(),
+            "--input",
+            "-",
+        ])?;
+        command.stdin(Stdio::piped()).stderr(Stdio::piped());
+        let output = self.run_read(&mut command, Some(body.as_bytes()))?;
 
         if output.stdout.is_empty() && !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             if is_offline_message(&stderr) {
-                return Err(TransportError::Offline(stderr));
+                return Err(TransportError::Offline(
+                    "gh could not connect to GitHub".into(),
+                ));
             }
-            return Err(TransportError::Failed(stderr));
+            return Err(TransportError::Failed("gh GraphQL request failed".into()));
         }
 
         // `gh` prints GraphQL JSON (including `errors`) on stdout even when exiting non-zero.
@@ -289,6 +652,23 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         branch: &str,
         now_ms: i64,
     ) -> FetchOutcome<TrunkTip> {
+        if let Err(err) = self.transport.authorize_repository(owner, repo) {
+            return outcome_from_transport(err, now_ms);
+        }
+        let outcome = self.fetch_trunk_tip_inner(owner, repo, branch, now_ms);
+        match self.transport.authorize_repository(owner, repo) {
+            Ok(()) => outcome,
+            Err(err) => outcome_from_transport(err, now_ms),
+        }
+    }
+
+    fn fetch_trunk_tip_inner(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        now_ms: i64,
+    ) -> FetchOutcome<TrunkTip> {
         let mut cursor: Option<String> = None;
         let mut checks = Vec::new();
         let mut oid: Option<String> = None;
@@ -307,6 +687,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     self.check_cache.remove(owner, repo, &oid);
                     FetchOutcome::Partial {
                         value: TrunkTip {
+                            account: self.transport.account_id().cloned(),
                             branch: branch.to_owned(),
                             oid,
                             committed_at,
@@ -465,6 +846,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         }
 
         let tip = TrunkTip {
+            account: self.transport.account_id().cloned(),
             branch: branch.to_owned(),
             oid,
             committed_at,
@@ -507,6 +889,24 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
     }
 
     fn fetch_changes_by_state(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        states: &str,
+        max_items: Option<usize>,
+        now_ms: i64,
+    ) -> FetchOutcome<Vec<ProposalRecord>> {
+        if let Err(err) = self.transport.authorize_repository(owner, repo) {
+            return outcome_from_transport(err, now_ms);
+        }
+        let outcome = self.fetch_changes_by_state_inner(owner, repo, states, max_items, now_ms);
+        match self.transport.authorize_repository(owner, repo) {
+            Ok(()) => outcome,
+            Err(err) => outcome_from_transport(err, now_ms),
+        }
+    }
+
+    fn fetch_changes_by_state_inner(
         &mut self,
         owner: &str,
         repo: &str,
@@ -580,6 +980,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             if let Some(nodes) = pr_conn["nodes"].as_array() {
                 for node in nodes {
                     if let Some(mut pr) = parse_proposal(node, page_has_errors) {
+                        pr.account = self.transport.account_id().cloned();
                         // Follow remaining check pages when a commit has >100 checks.
                         if !pr.checks_complete
                             && let Some(ref head_oid) = pr.head_oid.clone()
@@ -1093,6 +1494,7 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         .unwrap_or_default();
 
     Some(ProposalRecord {
+        account: None,
         provider_id,
         number,
         title,
@@ -1152,4 +1554,234 @@ fn checks_page_query(owner: &str, repo: &str, oid: &str, cursor: &str) -> String
         escape_gql(oid),
         escape_gql(cursor),
     )
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use std::collections::BTreeMap;
+    use std::ffi::OsStr;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MemoryCredentials(Mutex<BTreeMap<String, String>>);
+
+    impl CredentialStore for MemoryCredentials {
+        fn get(&self, key: &str) -> Result<String, TransportError> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .ok_or_else(|| TransportError::Failed("no test credential".into()))
+        }
+
+        fn set(&self, key: &str, token: &str) -> Result<(), TransportError> {
+            self.0.lock().unwrap().insert(key.into(), token.into());
+            Ok(())
+        }
+
+        fn delete(&self, key: &str) -> Result<(), TransportError> {
+            self.0.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn disconnect_deletes_only_this_profiles_credential_and_never_falls_back_to_gh() {
+        let root =
+            std::env::temp_dir().join(format!("sup-credential-scope-{}", std::process::id()));
+        let work = Profile::new(&root, "work").unwrap();
+        let home = Profile::new(&root, "home").unwrap();
+        let account = AccountId::new("github", "github.com", "1").unwrap();
+        let credentials = Arc::new(MemoryCredentials::default());
+        let make = |profile: &Profile, token| {
+            let mut store = SqliteStore::open(profile.database()).unwrap();
+            let key = store.prepare_account_credential(&account).unwrap();
+            store.activate_account(&account).unwrap();
+            let mut transport = GhCliTransport::new(profile.clone(), account.clone()).unwrap();
+            transport.credentials = credentials.clone();
+            credentials.set(&key, token).unwrap();
+            (store, transport)
+        };
+        let (store, transport) = make(&work, "fixture-work");
+        let work_key = transport.credential_key().unwrap();
+        let (other_store, other) = make(&home, "fixture-home");
+        let import = transport.import_command(Some("user"));
+        assert!(import.get_envs().all(|(name, _)| name != "GH_CONFIG_DIR"));
+        assert_eq!(
+            import.get_args().collect::<Vec<_>>(),
+            [
+                "auth",
+                "token",
+                "--no-refresh",
+                "--hostname",
+                "github.com",
+                "--user=user"
+            ]
+        );
+        let command = transport.command(&["api", "user"]).unwrap();
+        let environment = command.get_envs().collect::<BTreeMap<_, _>>();
+        assert!(environment[OsStr::new("GH_TOKEN")] == Some(OsStr::new("fixture-work")));
+        assert_eq!(
+            environment[OsStr::new("GH_CONFIG_DIR")],
+            Some(work.gh_config(&account).as_os_str())
+        );
+        assert_eq!(environment[OsStr::new("GITHUB_TOKEN")], None);
+        assert_eq!(environment[OsStr::new("GH_ENTERPRISE_TOKEN")], None);
+        drop(store);
+        let moved = Profile::new(&root, "moved").unwrap();
+        fs::rename(
+            work.database().parent().unwrap(),
+            moved.database().parent().unwrap(),
+        )
+        .unwrap();
+        let (replacement_store, replacement) = make(&work, "fixture-replacement");
+        assert_ne!(replacement.credential_key().unwrap(), work_key);
+        let mut store = SqliteStore::open(moved.database()).unwrap();
+        let mut transport = GhCliTransport::new(moved, account.clone()).unwrap();
+        transport.credentials = credentials.clone();
+        assert_eq!(transport.credential_key().unwrap(), work_key);
+        assert!(transport.token().is_ok_and(|value| value == "fixture-work"));
+        transport.disconnect_account(&mut store).unwrap();
+        transport.disconnect_account(&mut store).unwrap();
+        assert!(!store.is_account_active(&account).unwrap());
+        assert_eq!(store.account_credential_key(&account).unwrap(), None);
+        assert!(credentials.get(&work_key).is_err());
+        assert!(transport.command(&["api", "user"]).is_err());
+        assert!(other.token().is_ok_and(|value| value == "fixture-home"));
+        assert!(
+            replacement
+                .token()
+                .is_ok_and(|value| value == "fixture-replacement")
+        );
+        drop(store);
+        drop(other_store);
+        drop(replacement_store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_gh_accounts_remain_isolated_and_verify_the_permanent_id() {
+        let root = std::env::temp_dir().join(format!("sup-gh-profiles-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("fake-gh");
+        let original_config = root.join("hosts.yml");
+        fs::write(&original_config, "first\n").unwrap();
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = auth ]; then
+  test "$2 $3 $4 $5" = 'token --no-refresh --hostname github.com'
+  test "${GH_TOKEN-unset}" = unset
+  test "$(cat "${0%/*}/hosts.yml")" = first
+  case "${6-}" in
+    --user=second) printf 'fixture-2\n';;
+    '') printf 'fixture-1\n';;
+    *) exit 1;;
+  esac
+  exit 0
+fi
+test "$1 $2 $3" = 'api --hostname github.com'
+test "${GITHUB_TOKEN-unset}" = unset
+test "${GH_ENTERPRISE_TOKEN-unset}" = unset
+test "${GITHUB_ENTERPRISE_TOKEN-unset}" = unset
+case "${GH_TOKEN-unset}" in
+  fixture-1) id=1;;
+  fixture-2) id=2;;
+  *) exit 1;;
+esac
+test "$(cat "$GH_CONFIG_DIR/id")" = "$id"
+case "$4" in
+  user)
+    if [ -f "${0%/*}/user-error" ]; then
+      cat "${0%/*}/user-error" >&2
+      exit 1
+    fi
+    printf '{"id":%s,"login":"same-display-name"}' "$id";;
+  repos/org/*) printf '{"from_account":%s}' "$id";;
+  *) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let ambient = std::env::var_os("GH_CONFIG_DIR");
+        let profile = Profile::new(&root, "work").unwrap();
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let credentials = Arc::new(MemoryCredentials::default());
+        let build = |store: &mut SqliteStore, id: &str, repository: &str, login| {
+            let account = AccountId::new("github", "github.com", id).unwrap();
+            let path = profile.gh_config(&account);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("id"), id).unwrap();
+            let mut transport = GhCliTransport::new(profile.clone(), account).unwrap();
+            transport.executable = executable.clone();
+            transport.credentials = credentials.clone();
+            transport.connect_account(store, login).unwrap();
+            store
+                .bind_repository(repository, transport.account())
+                .unwrap();
+            transport
+        };
+        let first = build(&mut store, "1", "org/one", None);
+        let second = build(&mut store, "2", "org/two", Some("second"));
+        std::thread::scope(|scope| {
+            let one = scope.spawn(|| first.read_repository("org/one").unwrap());
+            let two = scope.spawn(|| second.read_repository("org/two").unwrap());
+            assert_eq!(one.join().unwrap()["from_account"], 1);
+            assert_eq!(two.join().unwrap()["from_account"], 2);
+        });
+        assert_eq!(std::env::var_os("GH_CONFIG_DIR"), ambient);
+        assert!(first.read_repository("org/two").is_err());
+        assert!(second.connect_account(&mut store, None).is_err());
+        assert_eq!(
+            second.read_repository("org/two").unwrap()["from_account"],
+            2
+        );
+        let first_key = first.credential_key().unwrap();
+        first.disconnect_account(&mut store).unwrap();
+        assert!(credentials.get(&first_key).is_err());
+        assert!(first.read_repository("org/one").is_err());
+        assert_eq!(
+            second.read_repository("org/two").unwrap()["from_account"],
+            2
+        );
+        assert_eq!(fs::read_to_string(&original_config).unwrap(), "first\n");
+        assert!(
+            first
+                .import_token(None)
+                .is_ok_and(|token| token == "fixture-1")
+        );
+        let user_error = root.join("user-error");
+        let mut connector = GitHubConnector::new(second, RateBudget::default_at(0));
+        fs::write(
+            &user_error,
+            "dial tcp: lookup api.github.com: no such host\n",
+        )
+        .unwrap();
+        let outcome = connector.fetch_open_changes("org", "two", 1_000);
+        assert_eq!(
+            with_offline_fallback(outcome, Some((Vec::new(), 400)), 1_000),
+            FetchOutcome::Stale {
+                value: Vec::new(),
+                age_ms: 600,
+                reason: "offline: gh could not connect to GitHub".into(),
+            }
+        );
+        fs::write(&user_error, "gh: Bad credentials (HTTP 401)\n").unwrap();
+        let outcome = connector.fetch_open_changes("org", "two", 1_000);
+        assert_eq!(
+            with_offline_fallback(outcome, Some((Vec::new(), 400)), 1_000).kind(),
+            "denied"
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

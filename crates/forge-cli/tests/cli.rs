@@ -13,6 +13,215 @@ fn run(args: &[&str]) -> Output {
         .expect("run sup")
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn profile_fetch_upgrades_schema_nine_before_reading_the_credential() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    use forge_core::account::AccountId;
+    use forge_store::profile::Profile;
+    use forge_store::{CURRENT_SCHEMA_VERSION, SqliteStore};
+
+    let root = std::env::temp_dir().join(format!("sup-profile-upgrade-{}", std::process::id()));
+    let account = AccountId::new("github", "github.com", "123").unwrap();
+    let profile = Profile::new(&root, "work").unwrap();
+    let mut store = SqliteStore::open(profile.database()).unwrap();
+    store.activate_account(&account).unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(profile.database()).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE profile_accounts DROP COLUMN credential_key;
+         ALTER TABLE profile_accounts ADD COLUMN credential_owned INTEGER NOT NULL DEFAULT 1;
+         DELETE FROM schema_migrations WHERE version > 9;
+         PRAGMA user_version = 9;",
+    )
+    .unwrap();
+    drop(conn);
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let fixture = |name: &str, body: &str| {
+        let path = bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
+    };
+    fixture(
+        "secret-tool",
+        r#"test "$1" = lookup
+printf 'fixture-token'"#,
+    );
+    fixture(
+        "gh",
+        r#"test "$GH_TOKEN" = fixture-token
+case "$4" in
+  user) printf '{"id":123}';;
+  repos/org/private) printf '{"private":true}';;
+  *) exit 1;;
+esac"#,
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_DATA_DIR", &root)
+        .env("PATH", &bin)
+        .args([
+            "profile",
+            "work",
+            "fetch",
+            "github.com",
+            "org/private",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["data"]["payload"]["private"], true);
+    let store = SqliteStore::open_readonly(profile.database()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn profile_commands_hide_private_rows_counts_and_suggestions() {
+    use forge_core::account::AccountId;
+    use forge_store::SqliteStore;
+    use forge_store::profile::{CachedRepository, Profile};
+
+    let root = std::env::temp_dir().join(format!("sup-profile-cli-{}", std::process::id()));
+    let account = AccountId::new("github", "github.com", "123").unwrap();
+    let work = Profile::new(&root, "work").unwrap();
+    let personal = Profile::new(&root, "personal").unwrap();
+    for profile in [&work, &personal] {
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        store.activate_account(&account).unwrap();
+        if profile.database() == work.database() {
+            store
+                .cache_repository(&CachedRepository {
+                    account: account.clone(),
+                    repository: "org/private".into(),
+                    payload: r#"{"private":true}"#.into(),
+                })
+                .unwrap();
+        }
+    }
+    let cli = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .env("SUP_DATA_DIR", &root)
+            .arg("profile")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.success(), data["data"].clone())
+    };
+    for command in ["search", "suggest"] {
+        let (ok, work_data) = cli(&["work", command, "private"]);
+        assert!(ok);
+        assert_eq!(work_data["count"], 1);
+        assert_eq!(work_data["rows"][0]["account"], account.to_string());
+        let (ok, personal_data) = cli(&["personal", command, "private"]);
+        assert!(ok);
+        assert_eq!(personal_data, serde_json::json!({ "count": 0, "rows": [] }));
+    }
+    assert!(cli(&["work", "open", "github.com", "org/private"]).0);
+    assert!(!cli(&["personal", "open", "github.com", "org/private"]).0);
+    assert!(cli(&["work", "disconnect", &account.to_string()]).0);
+    assert!(!cli(&["work", "open", "github.com", "org/private"]).0);
+    assert_eq!(cli(&["work", "search", "private"]).1["count"], 0);
+    assert!(
+        SqliteStore::open_readonly(personal.database())
+            .unwrap()
+            .is_account_active(&account)
+            .unwrap()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn stop_reports_persisted_state_and_offers_only_owned_queue_pauses() {
+    let root = std::env::temp_dir().join(format!("sup-stop-cli-{}", std::process::id()));
+    let path = root.join("forge.db");
+    let mut store = forge_store::SqliteStore::open(&path).unwrap();
+    for repo in ["owner/confirmed", "owner/pending"] {
+        store.record_queue_pause(repo, "incident", 100).unwrap();
+    }
+    store
+        .confirm_queue_pause("owner/confirmed", "host time")
+        .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .env("SUP_STORE_PATH", &path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let text = run(&["stop", "--reason", "incident"]);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("Automation stopped."));
+    assert!(text.contains("Resume it on the host"));
+    assert!(text.contains("pause attempt is unconfirmed"));
+    let json = run(&["stop", "--json"]);
+    assert!(json.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(json["schema"], "ordinality.forge.v1");
+    assert_eq!(json["data"]["stopped"], true);
+    assert_eq!(json["data"]["revoked_grants"], 0);
+    assert_eq!(json["data"]["revoked_claims"], 0);
+    assert_eq!(json["data"]["paused_queues"][0]["offer_resume"], true);
+    assert_eq!(json["data"]["paused_queues"][1]["offer_resume"], false);
+    assert_eq!(run(&["resume"]).status.code(), Some(64));
+    assert_eq!(run(&["stop", "--reason", "--json"]).status.code(), Some(64));
+    assert!(store.is_automation_stopped().unwrap());
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn stop_rejects_a_missing_configured_database_without_creating_a_latch() {
+    let root = std::env::temp_dir().join(format!("sup-missing-stop-{}", std::process::id()));
+    let path = root.join("forge.db");
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_STORE_PATH", &path)
+        .args(["stop", "--json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        json["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not exist")
+    );
+    assert!(!root.exists());
+}
+
+#[test]
+fn stop_rejects_a_missing_default_database_without_creating_it() {
+    let root =
+        std::env::temp_dir().join(format!("sup-missing-default-stop-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&root)
+        .env_remove("SUP_STORE_PATH")
+        .args(["stop", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let error = json["data"]["error"].as_str().unwrap();
+    assert!(error.contains(".supremal/supremal.db"), "{error}");
+    assert!(error.contains("does not exist"), "{error}");
+    assert!(!root.join(".supremal").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn startup_and_doctor_warn_about_an_uncleared_pause() {
     let root = std::env::temp_dir().join(format!("sup-doctor-pause-{}", std::process::id()));
@@ -98,6 +307,13 @@ fn rehearsal_commands_warn_on_startup_but_usage_and_version_stay_quiet() {
     }
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn refresh_requires_explicit_landing_and_incident_context() {
+    let output = run(&["refresh", ".", "unused", "main", "HEAD", "near"]);
+    assert_eq!(output.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Usage: sup refresh"));
 }
 
 #[test]
@@ -211,6 +427,65 @@ fn why_rejects_extra_change_identifiers() {
     let body = String::from_utf8(out.stdout).unwrap();
     assert!(body.contains(r#""ok":false"#));
     assert!(body.contains("expected exactly one change identifier"));
+}
+
+#[test]
+fn why_replays_to_json_and_html_and_reports_unreadable_events() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/ordinality-2026-12-28/events.jsonl.gz"
+    );
+    let json = run(&["why", "#4791", "--events", fixture, "--json"]);
+    assert!(json.status.success());
+    let data: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(data["data"]["reason_code"], "landed");
+
+    let html = run(&["why", "3879", "--events", fixture, "--html", "-"]);
+    assert!(html.status.success());
+    assert!(
+        String::from_utf8(html.stdout)
+            .unwrap()
+            .contains("<h1>Change #3879</h1>")
+    );
+
+    let missing = run(&["why", "4791", "--events", "not-an-events-file", "--json"]);
+    assert_eq!(missing.status.code(), Some(74));
+    let data: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(data["ok"], false);
+    assert_eq!(run(&["why", "4791", "--events"]).status.code(), Some(64));
+}
+
+#[test]
+fn why_html_export_cannot_overwrite_the_replay() {
+    let root = std::env::temp_dir().join(format!("sup-why-html-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("events.jsonl");
+    let source_alias = root.join(".").join("events.jsonl");
+    let html = root.join("page.html");
+    let record = r#"{"kind":"pr_landed","number":42,"timestamp_ms":1,"sequence":0}"#;
+    std::fs::write(&source, record).unwrap();
+    let events = source.to_str().unwrap();
+    let alias = source_alias.to_str().unwrap();
+    let output = run(&["why", "42", "--events", events, "--html", alias]);
+    assert_eq!(output.status.code(), Some(74));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be the source replay"));
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), record);
+
+    let output = run(&[
+        "why",
+        "42",
+        "--events",
+        events,
+        "--html",
+        html.to_str().unwrap(),
+    ]);
+    assert!(output.status.success());
+    assert!(
+        std::fs::read_to_string(&html)
+            .unwrap()
+            .contains("<h1>Change #42</h1>")
+    );
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
