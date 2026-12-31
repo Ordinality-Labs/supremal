@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = REVIEW_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = CI_EVIDENCE_SCHEMA_VERSION;
 
+pub(crate) const CI_EVIDENCE_SCHEMA_VERSION: u32 = 14;
 pub(crate) const REVIEW_SCHEMA_VERSION: u32 = 13;
 
 /// Read `PRAGMA user_version` without modifying the database.
@@ -378,6 +379,31 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        CI_EVIDENCE_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE ci_results (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    tree_oid TEXT,
+                    commit_oid TEXT,
+                    base_oid TEXT,
+                    check_name TEXT,
+                    workflow_digest TEXT,
+                    environment TEXT,
+                    reporter TEXT,
+                    reporter_trust TEXT NOT NULL CHECK (reporter_trust IN ('trusted', 'untrusted', 'unknown')),
+                    attempt INTEGER CHECK (attempt > 0),
+                    conclusion TEXT
+                );
+                CREATE INDEX ci_results_scope ON ci_results (provider, instance, repository, seq);
+                INSERT INTO schema_migrations (version) VALUES (14);
+                PRAGMA user_version = 14;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -469,7 +495,7 @@ mod tests {
         assert_empty(12);
 
         let store = crate::SqliteStore::open(&db).unwrap();
-        assert_eq!(store.schema_version().unwrap(), REVIEW_SCHEMA_VERSION);
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert!(store.list_review_items().unwrap().is_empty());
         assert!(store.list_review_drafts().unwrap().is_empty());
         drop(store);
