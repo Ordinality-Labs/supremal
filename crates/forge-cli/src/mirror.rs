@@ -8,8 +8,8 @@ use forge_core::mirror::{
 use forge_core::packet::redact_secrets;
 use forge_git::mirror as git;
 use forge_server::{claims::now_ms, views};
-use forge_store::mirror::{RepositoryMirror, RetainedCommit};
-use forge_store::{SqliteStore, StorageConfig, sha256_hex};
+use forge_store::mirror::{RepositoryMirror, RetainedCommit, mirror_repository_name};
+use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
@@ -193,10 +193,10 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
                 destination: remote,
             },
         };
-        let path = options.path.map(PathBuf::from).unwrap_or_else(|| {
-            root.join("repository-mirrors")
-                .join(format!("{}.git", sha256_hex(repo.as_bytes())))
-        });
+        let path = options
+            .path
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("git").join(mirror_repository_name(repo)));
         git::init_bare_mirror(&path)?;
         let path = path.canonicalize()?;
         let path_str = path.to_str().ok_or("mirror path must be UTF-8")?;

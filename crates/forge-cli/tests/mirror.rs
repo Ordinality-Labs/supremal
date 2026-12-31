@@ -204,3 +204,126 @@ fn outgoing_registration_and_bad_inputs() {
     );
     assert!(!unsafe_remote.to_string().contains("embedded-password"));
 }
+
+#[test]
+fn backup_restores_mirror_repositories_retention_and_outgoing_leases() {
+    let dir = Sandbox::new();
+    dir.git(&["init", "--bare", "-b", "parking", "source.git"]);
+    dir.git(&["init", "--bare", "destination.git"]);
+    dir.git(&["init", "-b", "main", "work"]);
+    dir.git(&[
+        "-C",
+        "work",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "original",
+    ]);
+    dir.git(&[
+        "-C",
+        "work",
+        "push",
+        "../source.git",
+        "main",
+        "HEAD:refs/heads/topic",
+    ]);
+
+    json(
+        dir.sup(&[
+            "add",
+            "--repo",
+            "in",
+            "--direction",
+            "incoming",
+            "--remote",
+            "source.git",
+            "--path",
+            "external.git",
+            "--json",
+        ]),
+        true,
+    );
+    json(dir.sup(&["sync", "--repo", "in", "--json"]), true);
+    dir.git(&["-C", "work", "push", "../source.git", ":refs/heads/topic"]);
+    assert_eq!(
+        json(dir.sup(&["sync", "--repo", "in", "--json"]), true)["retained"],
+        1
+    );
+
+    let out = json(
+        dir.sup(&[
+            "add",
+            "--repo",
+            "out",
+            "--direction",
+            "outgoing",
+            "--remote",
+            "destination.git",
+            "--json",
+        ]),
+        true,
+    );
+    let out_path = out["path"].as_str().unwrap();
+    assert!(PathBuf::from(out_path).starts_with(dir.0.join("git").canonicalize().unwrap()));
+    let out_name = forge_store::mirror::mirror_repository_name("out");
+    dir.git(&["-C", "work", "push", &format!("../git/{out_name}"), "main"]);
+    json(dir.sup(&["sync", "--repo", "out", "--json"]), true);
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .current_dir(&dir.0)
+            .env_remove("SUP_DATA_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let export = run(&[
+        "export",
+        "--db",
+        "mirror.db",
+        "--output",
+        "backup",
+        "--json",
+    ]);
+    let export = human(export, true);
+    let export: Value = serde_json::from_str(&export).unwrap();
+    let counts = &export["data"]["manifest"]["counts"];
+    assert_eq!(counts["git_repositories"], 2);
+    assert_eq!(counts["tables"]["repository_mirrors"], 2);
+    assert_eq!(counts["tables"]["mirror_retained_commits"], 1);
+    assert_eq!(counts["tables"]["mirror_remote_refs"], 1);
+    human(
+        run(&["restore", "--bundle", "backup", "--target", "restored"]),
+        true,
+    );
+
+    let db = forge_store::SqliteStore::open(dir.0.join("restored/supremal.db")).unwrap();
+    let restored = db.get_mirror("in").unwrap().unwrap();
+    let retained = db.list_retained_mirror_commits("in").unwrap();
+    assert_eq!(retained.len(), 1);
+    assert!(
+        PathBuf::from(&restored.local_path)
+            .starts_with(dir.0.join("restored/git").canonicalize().unwrap())
+    );
+    let path = PathBuf::from(restored.local_path);
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(&path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(
+        human(git(&["rev-parse", &retained[0].retention_ref]), true).trim(),
+        retained[0].old_oid
+    );
+    assert_eq!(
+        human(git(&["config", "--get", "receive.hideRefs"]), true).trim(),
+        "refs/"
+    );
+    assert_eq!(db.mirror_remote_refs("out").unwrap().len(), 1);
+}

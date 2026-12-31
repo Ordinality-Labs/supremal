@@ -5,6 +5,13 @@ use rusqlite::{OptionalExtension, Row, params};
 
 use crate::{SqliteStore, StoreError};
 
+pub fn mirror_repository_name(repo_id: &str) -> String {
+    format!(
+        "repository-mirrors/{}.git",
+        crate::sha256_hex(repo_id.as_bytes())
+    )
+}
+
 const SELECT: &str = "SELECT repo_id, direction, remote_address, local_path, retention_secs,
     state, stopped_reason, last_attempt_at_ms, last_success_at_ms, last_source_commit_at_ms,
     refs_behind FROM repository_mirrors";
