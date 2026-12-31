@@ -54,21 +54,33 @@ impl SqliteStore {
                 repository,
                 reason,
                 at,
-            } => tx.execute(
-                "UPDATE queue_pauses SET host_paused_at = ?3
-                 WHERE repository = ?1 AND reason = ?2 AND host_paused_at IS NULL",
-                params![repository, reason, at],
-            )?,
-            QueuePauseUpdate::Clear { repository, reason } => tx.execute(
-                "DELETE FROM queue_pauses WHERE repository = ?1 AND reason = ?2",
-                params![repository, reason],
-            )?,
-            QueuePauseUpdate::DiscardPending { repository, reason } => tx.execute(
-                "DELETE FROM queue_pauses
-                 WHERE repository = ?1 AND reason = ?2 AND host_paused_at IS NULL",
-                params![repository, reason],
-            )?,
-        };
+            } => {
+                let changed = tx.execute(
+                    "UPDATE queue_pauses SET host_paused_at = ?3
+                     WHERE repository = ?1 AND reason = ?2
+                       AND (host_paused_at IS NULL OR host_paused_at = ?3)",
+                    params![repository, reason, at],
+                )?;
+                if changed != 1 {
+                    return Err(StoreError::InvalidInput(
+                        "no matching queue pause to confirm".to_owned(),
+                    ));
+                }
+            }
+            QueuePauseUpdate::Clear { repository, reason } => {
+                tx.execute(
+                    "DELETE FROM queue_pauses WHERE repository = ?1 AND reason = ?2",
+                    params![repository, reason],
+                )?;
+            }
+            QueuePauseUpdate::DiscardPending { repository, reason } => {
+                tx.execute(
+                    "DELETE FROM queue_pauses
+                     WHERE repository = ?1 AND reason = ?2 AND host_paused_at IS NULL",
+                    params![repository, reason],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
@@ -240,6 +252,54 @@ mod tests {
                 .unwrap()
                 .host_paused_at
                 .is_none()
+        );
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_pause_update;")
+            .unwrap();
+        assert!(
+            store
+                .update_action_state_and_queue_pause(
+                    "sending",
+                    Some("confirmed"),
+                    &entry,
+                    QueuePauseUpdate::Confirm {
+                        repository: "owner/repo",
+                        reason: "another pause",
+                        at: "host time"
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.get_action("action").unwrap().unwrap().state,
+            "sending"
+        );
+        assert!(store.list_action_log("action").unwrap().is_empty());
+        store
+            .update_action_state_and_queue_pause(
+                "sending",
+                Some("confirmed"),
+                &entry,
+                QueuePauseUpdate::Confirm {
+                    repository: "owner/repo",
+                    reason: &reason,
+                    at: "host time",
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_action("action").unwrap().unwrap().state,
+            "confirmed"
+        );
+        assert_eq!(
+            store
+                .queue_pause("owner/repo")
+                .unwrap()
+                .unwrap()
+                .host_paused_at
+                .as_deref(),
+            Some("host time")
         );
         drop(store);
         crate::tests::cleanup(&db);
