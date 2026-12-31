@@ -13,6 +13,7 @@ use forge_store::{EmergencyStopRequest, SqliteStore, StoreError};
 
 mod auth;
 mod claim;
+mod classify;
 mod diff;
 mod fixture;
 mod packet;
@@ -52,6 +53,7 @@ pub fn run(name: &str) -> ExitCode {
 
     match args[0].as_str() {
         "auth" => return auth::run(&args[1..]),
+        "classify" => return classify::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
         "stop" if !uses_server_stop_mode(&args[1..]) => return stop::run(&args[1..]),
