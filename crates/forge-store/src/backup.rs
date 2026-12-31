@@ -363,12 +363,11 @@ pub fn run_scheduled_backup(
         latest.last_backup_path = Some(bundle_path.clone());
     })?;
 
-    let pruned = if destination_override.is_none()
-        && let Some(retain) = updated
-            .schedule
-            .as_ref()
-            .filter(|s| s.destination == destination)
-            .and_then(|s| s.retain)
+    let pruned = if let Some(retain) = updated
+        .schedule
+        .as_ref()
+        .filter(|s| s.destination == destination)
+        .and_then(|s| s.retain)
     {
         prune_old_backups(&destination, &tag, retain)?
     } else {
