@@ -375,6 +375,39 @@ fn unconfigured_conflict_is_refused_even_if_a_change_adds_a_rule_for_it() {
 }
 
 #[test]
+fn resolving_an_executable_derived_file_preserves_its_mode() {
+    let repo = Repo::new();
+    repo.write("counts.json", r#"{"total": 1}"#);
+    repo.write("check.py", "pass\n");
+    repo.config("counts.json", "add_differences", None, None);
+    repo.git(&["config", "core.filemode", "false"]);
+    repo.git(&["add", "--all"]);
+    repo.git(&["update-index", "--chmod=+x", "counts.json"]);
+    repo.git(&["commit", "-m", "trunk"]);
+    repo.git(&["switch", "-c", "change"]);
+    repo.write("counts.json", r#"{"total": 2}"#);
+    repo.commit("change");
+    assert!(
+        repo.git(&["ls-tree", "HEAD", "counts.json"])
+            .starts_with("100755 ")
+    );
+
+    let patch = repo
+        .mirror()
+        .resolve_derived_files("main", &["change"])
+        .unwrap()
+        .unwrap();
+    let diff = String::from_utf8_lossy(&patch.patch);
+    assert!(
+        diff.lines()
+            .any(|line| line.starts_with("index ") && line.ends_with(" 100755")),
+        "{diff}"
+    );
+    assert!(!diff.contains("new mode"));
+    repo.apply(&patch);
+}
+
+#[test]
 fn no_derived_edits_need_no_proposal() {
     let repo = Repo::new();
     repo.write("counts.json", r#"{"total": 1}"#);

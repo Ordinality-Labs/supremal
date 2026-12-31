@@ -253,6 +253,12 @@ impl ManagedMirror {
                 tools,
                 original: original.clone(),
                 budget,
+                mode: match git.regular_file(&tree, path)? {
+                    Some((mode, _)) => mode,
+                    None => git
+                        .regular_file(&trunk, path)?
+                        .map_or("100644", |(mode, _)| mode),
+                },
             });
         }
         if files.is_empty() {
@@ -270,7 +276,7 @@ impl ManagedMirror {
             } else {
                 Some(git.hash_blob(&file.render()?)?)
             };
-            git.set_file(file.path, initial.as_deref())?;
+            git.set_file(file.path, file.mode, initial.as_deref())?;
         }
         tree = git.proposed_tree()?;
         git.require_data_tree(&tree)?;
@@ -294,7 +300,7 @@ impl ManagedMirror {
                 file.compare(&proposed)?;
                 git.require_unchanged(candidate.path(), &tree)?;
                 let blob = git.hash_blob(&data)?;
-                git.set_file(file.path, Some(&blob))?;
+                git.set_file(file.path, file.mode, Some(&blob))?;
                 tree = git.proposed_tree()?;
                 git.checkout(candidate.path(), &tree)?;
             }
@@ -347,6 +353,7 @@ struct Resolution<'a> {
     tools: &'a RuleTools,
     original: Option<String>,
     budget: Table,
+    mode: &'static str,
 }
 
 impl Resolution<'_> {
@@ -506,17 +513,25 @@ impl CandidateGit<'_> {
     }
 
     fn blob(&self, rev: &str, path: &str) -> Result<Option<String>> {
+        Ok(self.regular_file(rev, path)?.map(|(_, oid)| oid))
+    }
+
+    fn regular_file(&self, rev: &str, path: &str) -> Result<Option<(&'static str, String)>> {
         let out = self.checked(None, &["ls-tree", "--full-tree", "-z", rev, "--", path])?;
         if out.is_empty() {
             return Ok(None);
         }
         let (mode, oid, _) = tree_entry(out.strip_suffix(&[0]).unwrap_or(&out))?;
-        if !matches!(mode, "100644" | "100755") {
-            return Err(unsafe_candidate(format!(
-                "{path} is not a regular file at {rev}"
-            )));
-        }
-        Ok(Some(oid.to_owned()))
+        let mode = match mode {
+            "100644" => "100644",
+            "100755" => "100755",
+            _ => {
+                return Err(unsafe_candidate(format!(
+                    "{path} is not a regular file at {rev}"
+                )));
+            }
+        };
+        Ok(Some((mode, oid.to_owned())))
     }
 
     fn read_blob(&self, oid: &str) -> Result<Vec<u8>> {
@@ -599,10 +614,10 @@ impl CandidateGit<'_> {
         )
     }
 
-    fn set_file(&self, path: &str, oid: Option<&str>) -> Result<()> {
+    fn set_file(&self, path: &str, mode: &str, oid: Option<&str>) -> Result<()> {
         match oid {
             Some(oid) => {
-                self.checked_index(&["update-index", "--add", "--cacheinfo", "100644", oid, path])?
+                self.checked_index(&["update-index", "--add", "--cacheinfo", mode, oid, path])?
             }
             None => self.checked_index(&["update-index", "--force-remove", "--", path])?,
         };
