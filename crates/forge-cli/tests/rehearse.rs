@@ -167,18 +167,30 @@ fn run_with_mock_ord(repo: &Repo, scenario: &str, args: &[&str], exit_code: i32)
 }
 
 #[test]
-fn exhausted_rehearsal_budget_skips_ordinality() {
+fn empty_plain_git_rehearsal_with_zero_budget_is_complete() {
     let repo = Repo::new();
+    let report = json(
+        &run_with_mock_ord(&repo, "plain", &["--json", "--timeout-secs", "0"], 0),
+        "rehearse",
+        true,
+    );
+    assert_eq!(report["status"], "clean_text_merge");
+    assert_eq!(report["coverage"]["heads_total"], 0);
+    assert!(report.get("ord_rehearsal_incomplete_reason").is_none());
+}
+
+#[test]
+fn git_time_limit_skips_ordinality() {
+    let repo = Repo::new();
+    repo.branch("first", "first\n");
     let report = json(
         &run_with_mock_ord(&repo, "unknown", &["--json", "--timeout-secs", "0"], 2),
         "rehearse",
         false,
     );
     assert_eq!(report["status"], "incomplete");
-    assert_eq!(
-        report["ord_rehearsal_incomplete_reason"],
-        "Ordinality rehearsal time limit reached"
-    );
+    assert_eq!(report["coverage"]["hit_time_limit"], true);
+    assert!(report.get("ord_rehearsal_incomplete_reason").is_none());
 }
 
 fn repo_with_clean_git_pair() -> Repo {
@@ -194,6 +206,7 @@ fn repo_with_clean_git_pair() -> Repo {
 #[test]
 fn plain_git_omits_ordinality_fields() {
     let repo = Repo::new();
+    repo.branch("first", "first\n");
     let plain = json(
         &run_with_mock_ord(&repo, "plain", &["--json"], 0),
         "rehearse",
@@ -258,6 +271,7 @@ fn missing_ordinality_verdicts_mark_the_report_incomplete() {
 #[test]
 fn sup_refuses_unknown_ordinality_schema() {
     let repo = Repo::new();
+    repo.branch("first", "first\n");
     let unknown = json(
         &run_with_mock_ord(&repo, "unknown", &["--json"], 1),
         "rehearse",

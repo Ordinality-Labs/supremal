@@ -133,7 +133,7 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
         .limits
         .max_duration
         .saturating_sub(started.elapsed());
-    let ord = match ord_rehearsal(options.repo, &trunk, &report, remaining) {
+    let ord = match ord_rehearsal(options.repo, &trunk, &heads, &report, remaining) {
         Ok(ord) => ord,
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
@@ -161,10 +161,14 @@ impl OrdRehearsal {
 fn ord_rehearsal(
     repo: &Path,
     trunk: &str,
+    heads: &[String],
     report: &Rehearsal,
     remaining: Duration,
 ) -> Result<Option<OrdRehearsal>, VcsError> {
-    if report.coverage.hit_time_limit || remaining.is_zero() {
+    if heads.is_empty() || report.coverage.hit_time_limit {
+        return Ok(None);
+    }
+    if remaining.is_zero() {
         return Ok(Some(OrdRehearsal::timed_out()));
     }
     let ord = std::env::var_os("SUP_ORD_BIN")
