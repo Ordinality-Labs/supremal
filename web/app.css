@@ -1,0 +1,87 @@
+*, *::before, *::after { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--text);
+  font: var(--text-body) / var(--leading) var(--font-body);
+}
+
+button { font: inherit; }
+button, a { touch-action: manipulation; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+[hidden] { display: none !important; }
+h1, h2, h3, p, dl { margin: 0; }
+h1 { font-size: var(--text-title); line-height: 1.15; margin-block-end: var(--space-4); }
+h2 { font-size: var(--text-heading); }
+h3 { font-size: var(--text-body); }
+code, .history-mark { font-family: var(--font-mono); }
+
+.frame { width: min(100% - 2rem, 68rem); margin-inline: auto; }
+.skip { position: absolute; z-index: 1; inset: var(--space-2) auto auto var(--space-2); background: var(--surface); color: var(--accent); padding: var(--space-2); }
+.skip:not(:focus) { clip-path: inset(50%); }
+.masthead { background: var(--surface); border-bottom: 1px solid var(--border); }
+.masthead-inner { min-height: 4rem; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-6); }
+.wordmark { font-size: var(--text-heading); font-weight: 700; }
+.wordmark span { color: var(--accent); }
+[role="tablist"] { display: flex; gap: var(--space-2); align-self: stretch; }
+[role="tab"] {
+  padding: var(--space-2) var(--space-4);
+  background: transparent;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  color: var(--muted);
+  cursor: pointer;
+  min-height: 2.75rem;
+}
+[role="tab"][aria-selected="true"] { border-bottom-color: currentColor; color: var(--accent); font-weight: 700; }
+main { padding-block: var(--space-5) var(--space-7); }
+[role="tabpanel"] { overflow-wrap: anywhere; }
+.content, .sections { display: grid; gap: var(--space-4); }
+.view-status:not(:empty) { margin-block-end: var(--space-4); }
+
+.card, .notice {
+  padding: var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--corner);
+}
+.notice { border-inline-start: .35rem solid var(--state, var(--neutral)); }
+.state-positive { --state: var(--positive); }
+.state-negative { --state: var(--negative); }
+.state-caution { --state: var(--caution); }
+.state-neutral { --state: var(--neutral); }
+.status { color: var(--state, var(--neutral)); font-weight: 700; }
+.notice p, .muted { color: var(--muted); }
+.meta { color: var(--muted); font-size: var(--text-small); }
+.retry { margin-top: var(--space-2); border: 1px solid currentColor; border-radius: var(--corner); color: var(--accent); background: var(--surface); padding: var(--space-1) var(--space-3); min-height: 2.75rem; cursor: pointer; }
+.overview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: var(--space-4); }
+.fields { display: flex; gap: var(--space-2) var(--space-4); flex-wrap: wrap; margin-block-start: var(--space-2); }
+.fields > div { min-width: 0; }
+dt { color: var(--muted); font-size: var(--text-small); }
+dd { margin: 0; }
+.section-title { margin-block-end: var(--space-1); }
+.bucket { padding: 0; }
+.bucket h3, .bucket > p { padding: var(--space-2) var(--space-4); }
+.bucket h3 { background: var(--inset); border-radius: var(--corner) var(--corner) 0 0; }
+.count { margin-inline-start: var(--space-2); color: var(--muted); }
+.rows, .history { margin: 0; padding: 0; list-style: none; }
+.rows > li { padding: var(--space-3) var(--space-4); }
+.rows > li + li { border-top: 1px solid var(--border); }
+.change { display: grid; grid-template-columns: minmax(8rem, 1fr) minmax(10rem, 2fr) minmax(10rem, auto); gap: var(--space-1) var(--space-4); }
+.change .meta, .change strong { display: block; }
+.history { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-block-start: var(--space-2); }
+.history-mark {
+  display: inline-flex;
+  place-content: center;
+  min-width: 1.75rem;
+  border: 1px solid currentColor;
+  border-radius: var(--corner);
+  color: var(--state, var(--neutral));
+}
+.history-mark.state-neutral { border-style: dashed; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+@media (max-width: 42rem) {
+  .change { grid-template-columns: 1fr; }
+}

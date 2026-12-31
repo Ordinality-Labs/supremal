@@ -6,6 +6,7 @@ mod packet;
 mod refresh;
 mod rehearsal;
 mod suggest;
+mod web;
 
 const SCHEMA: &str = "ordinality.forge.v1";
 const EXIT_OK: u8 = 0;
@@ -73,6 +74,9 @@ fn main() -> ExitCode {
     }
     if command == "refresh" {
         return refresh::run(rest);
+    }
+    if command == "ui" {
+        return web::run(rest);
     }
     if command == "rehearse" || (command == "next" && rest.iter().any(|arg| arg == "--head")) {
         return rehearsal::run(command, rest);
