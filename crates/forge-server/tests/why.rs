@@ -110,7 +110,22 @@ fn exact_evidence_is_linked_and_untrusted_text_cannot_execute() {
         .iter()
         .find(|entry| entry["kind"] == "review")
         .unwrap();
-    assert_eq!(review["detail"]["trust"], "untrusted");
+    let context = parsed["data"]["untrusted_context"].as_array().unwrap();
+    let text = |reference: &Value| &context[reference.as_u64().unwrap() as usize];
+    assert_eq!(text(&review["detail"])["trust"], "untrusted");
+    assert_eq!(
+        text(&review["detail"])["text"],
+        "<script>alert(1)</script> [REDACTED]"
+    );
+    let timeline = parsed["data"]["timeline"].as_array().unwrap();
+    for entry in timeline {
+        assert_eq!(text(&entry["title"])["source"], "event_title");
+        assert_eq!(text(&entry["detail"])["source"], "event_detail");
+        if !entry["revision_oid"].is_null() {
+            assert_eq!(text(&entry["revision_oid"])["source"], "revision_oid");
+        }
+    }
+    assert_eq!(text(&parsed["data"]["current_revision"])["text"], "now");
     assert!(review["url"].is_null());
     assert!(!json.contains("ghp_mockValue"));
     let page = render_change_page_html(&change);

@@ -72,9 +72,15 @@ fn kind_name(kind: TimelineKind) -> &'static str {
 
 pub fn render_change_json(change: &ChangeExplanation) -> String {
     let durations = change.state_durations;
+    let mut context = vec![untrusted("change_id", &change.change_id)];
+    let mut text_ref = |source, text: &str| {
+        let index = context.len();
+        context.push(untrusted(source, text));
+        index
+    };
     let revisions: Vec<_> = change.revisions.iter().map(|revision| {
         json!({
-            "oid": untrusted("revision_oid", &revision.oid),
+            "oid": text_ref("revision_oid", &revision.oid),
             "timestamp_ms": revision.timestamp_ms,
             "status": if revision.status == RevisionStatus::Current { "current" } else { "replaced" }
         })
@@ -82,19 +88,22 @@ pub fn render_change_json(change: &ChangeExplanation) -> String {
     let timeline: Vec<_> = change.timeline.iter().map(|entry| {
         json!({
             "timestamp_ms": entry.timestamp_ms, "sequence": entry.sequence,
-            "kind": kind_name(entry.kind), "title": untrusted("event_title", &entry.title),
-            "detail": untrusted("event_detail", &entry.detail), "is_old_revision":entry.is_old_revision,
-            "revision_oid": entry.revision_oid.as_deref().map(|oid| untrusted("revision_oid", oid)),
+            "kind": kind_name(entry.kind), "title": text_ref("event_title", &entry.title),
+            "detail": text_ref("event_detail", &entry.detail), "is_old_revision":entry.is_old_revision,
+            "revision_oid": entry.revision_oid.as_deref().map(|oid| text_ref("revision_oid", oid)),
             "url": entry.url.as_deref().and_then(safe_link),
         })
     }).collect();
-    let id = untrusted("change_id", &change.change_id);
+    let current_revision = change
+        .current_revision
+        .as_deref()
+        .map(|oid| text_ref("revision_oid", oid));
     json!({
         "schema":SCHEMA, "command":"why", "ok":true, "data":{
-            "untrusted_context":[id],
+            "untrusted_context":context,
             "step":step_name(change.step), "reason_code":change.reason_code, "reason_text":change.reason_text,
             "summary":change.summary, "do_not_push":change.do_not_push, "evidence_age_ms":change.evidence_age_ms,
-            "current_revision":change.current_revision.as_deref().map(|oid| untrusted("revision_oid", oid)),
+            "current_revision":current_revision,
             "opened_ms":change.opened_ms, "first_green_ms":change.first_green_ms, "landed_ms":change.landed_ms,
             "revisions":revisions, "timeline":timeline,
             "state_durations":{
