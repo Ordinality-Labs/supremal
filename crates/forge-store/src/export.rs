@@ -854,9 +854,10 @@ pub fn export_bundle(
         )));
     }
 
-    fs::create_dir_all(output_dir.join("records"))?;
-    fs::create_dir_all(output_dir.join("files"))?;
-    fs::create_dir_all(output_dir.join("git"))?;
+    create_private_dir_all(output_dir)?;
+    create_private_dir_all(&output_dir.join("records"))?;
+    create_private_dir_all(&output_dir.join("files"))?;
+    create_private_dir_all(&output_dir.join("git"))?;
 
     let mut parts = Vec::new();
     let mut table_counts = BTreeMap::new();
@@ -975,6 +976,7 @@ pub fn export_bundle(
                     .arg("--all")
                     .output()?,
             )?;
+            restrict_file_permissions(&bundle_abs)?;
             let bundle_refs = list_bundle_heads(&bundle_abs)?;
             total_git_refs += bundle_refs.len();
             parts.push(part_for_file(output_dir, &bundle_rel, "git_bundle")?);
@@ -993,7 +995,7 @@ pub fn export_bundle(
     if storage_json_path.try_exists()? {
         let raw = fs::read_to_string(&storage_json_path)?;
         StorageConfig::from_json_str(&raw)?;
-        fs::create_dir_all(output_dir.join("config"))?;
+        create_private_dir_all(&output_dir.join("config"))?;
         let rel_path = "config/storage.json".to_owned();
         write_synced(&output_dir.join(&rel_path), raw.as_bytes())?;
         parts.push(part_for_file(output_dir, &rel_path, "config")?);
@@ -1617,7 +1619,7 @@ fn export_table_jsonl(
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query([])?;
 
-    let mut file = File::create(dest)?;
+    let mut file = create_private_file(dest)?;
     let mut count = 0usize;
     while let Some(row) = rows.next()? {
         let mut obj = Map::with_capacity(spec.columns.len());
@@ -1783,9 +1785,51 @@ fn part_for_file(root: &Path, rel_path: &str, kind: &str) -> Result<BundlePart, 
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-    let mut file = File::create(path)?;
+    let mut file = create_private_file(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
+    Ok(())
+}
+
+fn create_private_dir_all(path: &Path) -> Result<(), StoreError> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn create_private_file(path: &Path) -> Result<File, StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(File::create(path)?)
+    }
+}
+
+fn restrict_file_permissions(path: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
     Ok(())
 }
 
