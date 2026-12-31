@@ -14,6 +14,10 @@ pub enum QueuePauseUpdate<'a> {
         repository: &'a str,
         reason: &'a str,
     },
+    DiscardPending {
+        repository: &'a str,
+        reason: &'a str,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +61,11 @@ impl SqliteStore {
             )?,
             QueuePauseUpdate::Clear { repository, reason } => tx.execute(
                 "DELETE FROM queue_pauses WHERE repository = ?1 AND reason = ?2",
+                params![repository, reason],
+            )?,
+            QueuePauseUpdate::DiscardPending { repository, reason } => tx.execute(
+                "DELETE FROM queue_pauses
+                 WHERE repository = ?1 AND reason = ?2 AND host_paused_at IS NULL",
                 params![repository, reason],
             )?,
         };
@@ -117,27 +126,6 @@ impl SqliteStore {
             "DELETE FROM queue_pauses WHERE repository = ?1",
             [repository],
         )?;
-        Ok(())
-    }
-
-    pub fn reconcile_queue_pause_readback(
-        &mut self,
-        repository: &str,
-        reason: &str,
-        host_paused_at: Option<&str>,
-    ) -> Result<(), StoreError> {
-        if let Some(at) = host_paused_at {
-            self.conn.execute(
-                "UPDATE queue_pauses SET host_paused_at = ?3
-                 WHERE repository = ?1 AND reason = ?2 AND host_paused_at IS NULL",
-                params![repository, reason, at],
-            )?;
-        } else {
-            self.conn.execute(
-                "DELETE FROM queue_pauses WHERE repository = ?1 AND reason = ?2",
-                params![repository, reason],
-            )?;
-        }
         Ok(())
     }
 

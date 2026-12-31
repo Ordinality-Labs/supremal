@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use forge_core::action::{ActionKind, ActionPreview, ActionState, ActionTarget};
-use forge_store::{ActionRecord, PersistedQueuePause, SqliteStore, StopStoreSummary, StoreError};
+use forge_store::{
+    ActionRecord, PersistedQueuePause, QueuePauseUpdate, SqliteStore, StopStoreSummary, StoreError,
+};
 use serde_json::Value;
 
 use crate::TransportError;
@@ -233,48 +235,38 @@ fn stop_with_reader(
             }
             _ => continue,
         };
-        if let Ok(ReadBack {
-            owned_pause_at: Some(at),
-            ..
-        }) = result
-            && let Some(pause) = report.paused_queues.iter_mut().find(|pause| {
-                pause
-                    .repository
-                    .eq_ignore_ascii_case(&preview.target.repository)
-                    && pause.reason == preview.effect
-            })
-        {
-            if let Err(error) =
-                store.reconcile_queue_pause_readback(&pause.repository, &pause.reason, Some(&at))
-            {
-                report
-                    .warnings
-                    .push(format!("Pause ownership could not be saved: {error}"));
+        let repository = preview.target.repository.as_str();
+        let reason = preview.effect.as_str();
+        let owned_at = result.ok().and_then(|read| read.owned_pause_at);
+        let queue = match (preview.action_kind, state, owned_at.as_deref()) {
+            (ActionKind::PauseQueue, ActionState::Confirmed, Some(at)) => {
+                Some(QueuePauseUpdate::Confirm {
+                    repository,
+                    reason,
+                    at,
+                })
             }
-            pause.host_paused_at = Some(at);
-        }
-        if state == ActionState::Confirmed && preview.action_kind == ActionKind::ResumeQueue {
-            if let Err(error) = store.reconcile_queue_pause_readback(
-                &preview.target.repository,
-                &preview.effect,
-                None,
-            ) {
-                report
-                    .warnings
-                    .push(format!("Queue resumption could not be saved: {error}"));
+            (ActionKind::PauseQueue, ActionState::NotSent, _) => {
+                Some(QueuePauseUpdate::DiscardPending { repository, reason })
             }
-            report.paused_queues.retain(|pause| {
-                !pause
-                    .repository
-                    .eq_ignore_ascii_case(&preview.target.repository)
-                    || pause.reason != preview.effect
-            });
-        }
+            (ActionKind::ResumeQueue, ActionState::Confirmed, _) => {
+                Some(QueuePauseUpdate::Clear { repository, reason })
+            }
+            _ => None,
+        };
+        let queues_updated = queue.is_some();
         report.actions[index].outcome = outcome;
-        if let Err(error) = store.record_stop_read_back(&action, state.as_str(), now_ms) {
+        if let Err(error) = store.record_stop_read_back(&action, state.as_str(), now_ms, queue) {
             report
                 .warnings
                 .push(format!("Read-back result could not be saved: {error}"));
+        } else if queues_updated {
+            match store.list_queue_pauses() {
+                Ok(pauses) => report.paused_queues = pauses,
+                Err(error) => report
+                    .warnings
+                    .push(format!("Queue pause history unavailable: {error}")),
+            }
         }
         if Instant::now() >= deadline {
             break;

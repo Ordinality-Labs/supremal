@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use forge_core::action::{ActorRole, validate_automation_resume};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
-use crate::{ActionRecord, NewActionLogEntry, SqliteStore, StoreError};
+use crate::{ActionRecord, NewActionLogEntry, QueuePauseUpdate, SqliteStore, StoreError};
 
 /// Held only through local dispatch, never while waiting for a host response.
 pub struct AutomationFence(File);
@@ -237,6 +237,7 @@ impl SqliteStore {
         action: &ActionRecord,
         state: &str,
         now_ms: i64,
+        queue: Option<QueuePauseUpdate<'_>>,
     ) -> Result<(), StoreError> {
         if !self.is_automation_stopped()? {
             return Ok(());
@@ -247,26 +248,31 @@ impl SqliteStore {
         } else {
             "effect absent on stop read-back"
         };
-        self.update_action_state(
-            &action.state,
-            Some(detail),
-            &NewActionLogEntry {
-                action_id: action.id.clone(),
-                idempotency_key: action.idempotency_key.clone(),
-                event_kind: "stop_read_back".to_owned(),
-                state: state.to_owned(),
-                initiator: original
-                    .as_ref()
-                    .map_or_else(|| action.actor.clone(), |log| log.entry.initiator.clone()),
-                agent: original.as_ref().and_then(|log| log.entry.agent.clone()),
-                executor: original
-                    .map_or_else(|| "local operator".to_owned(), |log| log.entry.executor),
-                account: action.account.clone(),
-                grant_id: action.grant_id.clone(),
-                detail: detail.to_owned(),
-                created_at_ms: now_ms,
-            },
-        )
+        let entry = NewActionLogEntry {
+            action_id: action.id.clone(),
+            idempotency_key: action.idempotency_key.clone(),
+            event_kind: "stop_read_back".to_owned(),
+            state: state.to_owned(),
+            initiator: original
+                .as_ref()
+                .map_or_else(|| action.actor.clone(), |log| log.entry.initiator.clone()),
+            agent: original.as_ref().and_then(|log| log.entry.agent.clone()),
+            executor: original
+                .map_or_else(|| "local operator".to_owned(), |log| log.entry.executor),
+            account: action.account.clone(),
+            grant_id: action.grant_id.clone(),
+            detail: detail.to_owned(),
+            created_at_ms: now_ms,
+        };
+        match queue {
+            Some(update) => self.update_action_state_and_queue_pause(
+                &action.state,
+                Some(detail),
+                &entry,
+                update,
+            ),
+            None => self.update_action_state(&action.state, Some(detail), &entry),
+        }
     }
 
     fn stop_connection(path: &Path) -> Result<Connection, StoreError> {
