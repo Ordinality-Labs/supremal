@@ -163,6 +163,25 @@ pub struct ActionRecord {
     pub updated_at_ms: i64,
 }
 
+/// Persisted per-account API rate-budget state.
+///
+/// Keyed only by `(provider, instance, account)` permanent identity; never
+/// stores tokens or secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateBudgetRecord {
+    pub provider: String,
+    pub instance: String,
+    pub account: String,
+    pub hourly_limit: u32,
+    pub window_start_ms: i64,
+    pub spent: u32,
+    pub last_remaining: Option<u32>,
+    pub remote_limit: Option<u32>,
+    pub reset_at_ms: Option<i64>,
+    pub reset_at_raw: Option<String>,
+    pub updated_at_ms: i64,
+}
+
 /// Compute a lowercase hex SHA-256 digest of `bytes` without external crates.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     const K: [u32; 64] = [

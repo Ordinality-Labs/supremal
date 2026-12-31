@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -39,7 +39,7 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
     let mut version = current;
     while version < CURRENT_SCHEMA_VERSION {
         let next = version + 1;
-        if version > 0 {
+        if current > 0 {
             let backup = backup_path_for(db_path, version);
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             std::fs::copy(db_path, &backup)?;
@@ -113,6 +113,34 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
                 tx.execute_batch(&sql)?;
             }
 
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?1)",
+                [version],
+            )?;
+            tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+            tx.commit()?;
+            Ok(())
+        }
+        2 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS rate_budgets (
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    hourly_limit INTEGER NOT NULL,
+                    window_start_ms INTEGER NOT NULL,
+                    spent INTEGER NOT NULL,
+                    last_remaining INTEGER,
+                    remote_limit INTEGER,
+                    reset_at_ms INTEGER,
+                    reset_at_raw TEXT,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (provider, instance, account)
+                );
+                "#,
+            )?;
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?1)",
                 [version],
