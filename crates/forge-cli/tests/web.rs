@@ -1,0 +1,54 @@
+use std::path::Path;
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+fn ui(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_sup"))
+        .arg("ui")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn ui_json_is_an_empty_envelope_without_input() {
+    let output = ui(&["--json", "--port", "0"]);
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(view["schema"], "ordinality.forge.v1");
+    assert_eq!(view["command"], "ui");
+    assert_eq!(view["ok"], true);
+    assert_eq!(view["data"]["landing"]["data_status"], "empty");
+    assert_eq!(view["data"]["trunk"]["data_status"], "empty");
+}
+
+#[test]
+fn ui_json_reports_both_snapshot_views() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/ui-view.json");
+    let output = ui(&["--input", fixture.to_str().unwrap(), "--json"]);
+    assert!(output.status.success());
+    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let expected: Value =
+        serde_json::from_str(include_str!("../../../fixtures/ui-view.json")).unwrap();
+    assert_eq!(view["data"], expected);
+}
+
+#[test]
+fn ui_rejects_invalid_ports_and_reports_unreadable_snapshots() {
+    for args in [
+        &["--port"][..],
+        &["--port", "65536"],
+        &["--port", "1", "--port", "2"],
+    ] {
+        let output = ui(args);
+        assert_eq!(output.status.code(), Some(64));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Usage: sup ui"));
+    }
+    let output = ui(&["--input", "does-not-exist.json", "--json"]);
+    assert_eq!(output.status.code(), Some(74));
+    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(view["ok"], false);
+    assert_eq!(view["data"]["error"], "cannot read view snapshot");
+}
