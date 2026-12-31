@@ -45,7 +45,7 @@ See [merge gate setup](docs/merge-gate.md) for the required checks and repositor
 
 `sup why <change> --events PATH` explains a pull request from a local JSONL
 or gzip-compressed JSONL replay. Add `--json` for the machine-readable timeline,
-or `--html PATH` to write a single change page (`--html -` prints it).
+or `--html PATH` to write a single change page to a new file (`--html -` prints it).
 
 ```sh
 sup why 4791 --events fixtures/ordinality-2026-12-28/events.jsonl.gz --html 4791.html

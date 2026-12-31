@@ -1,3 +1,4 @@
+use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::process::ExitCode;
@@ -33,7 +34,17 @@ pub fn run(json: bool, changes: &[&str], events: Option<&str>, html: Option<&str
         Some("-") => io::stdout()
             .lock()
             .write_all(render_change_page_html(&explanation).as_bytes()),
-        Some(path) => std::fs::write(path, render_change_page_html(&explanation)),
+        Some(path) => {
+            let same_path = fs::canonicalize(events).ok().is_some_and(|source| {
+                fs::canonicalize(path).is_ok_and(|destination| source == destination)
+            });
+            if same_path {
+                return unreadable(json, "HTML output cannot be the source replay");
+            }
+            File::create_new(path).and_then(|mut file| {
+                file.write_all(render_change_page_html(&explanation).as_bytes())
+            })
+        }
         None => {
             let output = if json {
                 render_change_json(&explanation)
