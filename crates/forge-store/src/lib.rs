@@ -6,6 +6,7 @@ mod automation;
 pub mod ci_evidence;
 pub mod claim;
 mod credentials;
+pub mod dispatch;
 pub mod error;
 mod filesystem;
 mod git_data;

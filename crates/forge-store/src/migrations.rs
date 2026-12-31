@@ -10,10 +10,11 @@ use crate::records::{RecordKind, sha256_hex};
 /// Current schema version understood by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = RUNNER_SCHEMA_VERSION;
 
-pub(crate) const RUNNER_SCHEMA_VERSION: u32 = 16;
+pub(crate) const RUNNER_SCHEMA_VERSION: u32 = 17;
+pub(crate) const DISPATCH_RUNS_SCHEMA_VERSION: u32 = 16;
+pub(crate) const RESULT_APPLICABILITY_SCHEMA_VERSION: u32 = 15;
 pub(crate) const CI_EVIDENCE_SCHEMA_VERSION: u32 = 14;
 pub(crate) const REVIEW_SCHEMA_VERSION: u32 = 13;
-pub(crate) const RESULT_APPLICABILITY_SCHEMA_VERSION: u32 = 15;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -409,13 +410,13 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
         RESULT_APPLICABILITY_SCHEMA_VERSION => {
             let tx = conn.transaction()?;
             tx.execute_batch(
-                "CREATE TABLE check_input_declarations (
+                "CREATE TABLE IF NOT EXISTS check_input_declarations (
                     check_name TEXT NOT NULL PRIMARY KEY,
                     declaration TEXT NOT NULL,
                     history TEXT NOT NULL,
                     reuse_enabled INTEGER NOT NULL DEFAULT 0 CHECK (reuse_enabled IN (0, 1))
                 );
-                CREATE TABLE result_reuse_log (
+                CREATE TABLE IF NOT EXISTS result_reuse_log (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     check_name TEXT NOT NULL,
                     source_result_id TEXT NOT NULL,
@@ -423,9 +424,37 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                     target_tree TEXT NOT NULL,
                     matched_inputs TEXT NOT NULL
                 );
-                CREATE INDEX idx_result_reuse_log_check ON result_reuse_log (check_name, seq);
-                INSERT INTO schema_migrations (version) VALUES (15);
+                CREATE INDEX IF NOT EXISTS idx_result_reuse_log_check ON result_reuse_log (check_name, seq);
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (15);
                 PRAGMA user_version = 15;",
+            )?;
+            tx.commit()
+        }
+        DISPATCH_RUNS_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS dispatched_runs (
+                    id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    repository TEXT NOT NULL,
+                    workflow TEXT NOT NULL,
+                    target_ref TEXT NOT NULL,
+                    head_sha TEXT NOT NULL,
+                    runner_label TEXT NOT NULL,
+                    destination_id TEXT NOT NULL,
+                    github_run_id INTEGER,
+                    status TEXT NOT NULL,
+                    conclusion TEXT,
+                    superseded_by TEXT,
+                    duration_secs INTEGER NOT NULL DEFAULT 0,
+                    minutes_used INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS dispatched_runs_target ON dispatched_runs (repository, target_ref, status);
+                CREATE INDEX IF NOT EXISTS dispatched_runs_github_id ON dispatched_runs (github_run_id);
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (16);
+                PRAGMA user_version = 16;",
             )?;
             tx.commit()
         }
@@ -461,8 +490,8 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                     text TEXT NOT NULL
                 );
                 CREATE INDEX runner_job_logs_attempt ON runner_job_logs (job_id, fence, seq);
-                INSERT INTO schema_migrations (version) VALUES (16);
-                PRAGMA user_version = 16;",
+                INSERT INTO schema_migrations (version) VALUES (17);
+                PRAGMA user_version = 17;",
             )?;
             tx.commit()
         }
@@ -839,7 +868,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_sixteen_preserves_prior_evidence_and_backs_up_v15() {
+    fn migration_seventeen_preserves_prior_evidence_and_backs_up_v16() {
         let db = crate::tests::temp_db("migration-runner");
         let store = crate::SqliteStore::open(&db).unwrap();
         store
@@ -848,22 +877,25 @@ mod tests {
                 "DROP TABLE runner_job_logs;
              DROP TABLE runner_jobs;
              DROP TABLE runners;
-             DELETE FROM schema_migrations WHERE version > 15;
-             PRAGMA user_version = 15;
+             DELETE FROM schema_migrations WHERE version > 16;
+             PRAGMA user_version = 16;
              INSERT INTO ci_results (provider, instance, repository, reporter_trust)
              VALUES ('github', 'github.com', 'owner/repo', 'trusted');
              INSERT INTO result_reuse_log (check_name, source_result_id, source_tree, target_tree, matched_inputs)
-             VALUES ('build', 'result-1', 'source', 'target', '[]');",
+             VALUES ('build', 'result-1', 'source', 'target', '[]');
+             INSERT INTO dispatched_runs (id, idempotency_key, repository, workflow, target_ref, head_sha,
+                 runner_label, destination_id, status, created_at_ms, updated_at_ms)
+             VALUES ('dispatch-1', 'key', 'owner/repo', 'check.yml', 'refs/heads/main', 'head',
+                 'linux', 'destination', 'queued', 1, 1);",
             )
             .unwrap();
         drop(store);
 
         let store = crate::SqliteStore::open(&db).unwrap();
-        let backup =
-            Connection::open(backup_path_for(&db, RESULT_APPLICABILITY_SCHEMA_VERSION)).unwrap();
+        let backup = Connection::open(backup_path_for(&db, DISPATCH_RUNS_SCHEMA_VERSION)).unwrap();
         assert_eq!(
             read_user_version(&backup).unwrap(),
-            RESULT_APPLICABILITY_SCHEMA_VERSION
+            DISPATCH_RUNS_SCHEMA_VERSION
         );
         assert_eq!(store.schema_version().unwrap(), RUNNER_SCHEMA_VERSION);
         assert_eq!(
@@ -884,6 +916,14 @@ mod tests {
                 })
                 .unwrap(),
             "result-1"
+        );
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT id FROM dispatched_runs", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            "dispatch-1"
         );
         drop((store, backup));
         crate::tests::cleanup(&db);
