@@ -119,7 +119,8 @@ impl ManagedMirror {
     /// tools come exclusively from that pinned commit. Configured tools must
     /// treat the candidate directory as data and leave it unchanged.
     ///
-    /// Returns `None` when no derived file needed a rule.
+    /// Returns `None` when no derived file needs a rule or the checked
+    /// candidate is identical to trunk.
     pub fn resolve_derived_files(
         &self,
         trusted_trunk: &str,
@@ -340,6 +341,9 @@ impl ManagedMirror {
                 "--",
             ],
         )?;
+        if patch.is_empty() {
+            return Ok(None);
+        }
         Ok(Some(DerivedPatch {
             trunk,
             paths: files.iter().map(|file| file.path.to_owned()).collect(),

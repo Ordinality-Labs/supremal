@@ -408,6 +408,24 @@ fn resolving_an_executable_derived_file_preserves_its_mode() {
 }
 
 #[test]
+fn formatting_only_resolution_offers_no_empty_patch() {
+    let repo = Repo::new();
+    repo.write("counts.json", "{\n  \"total\": 1\n}\n");
+    repo.write("check.py", "pass\n");
+    repo.config("counts.json", "add_differences", None, None);
+    repo.commit("trunk");
+    repo.git(&["switch", "-c", "change"]);
+    repo.write("counts.json", r#"{"total":1}"#);
+    repo.commit("change");
+    assert_eq!(
+        repo.mirror()
+            .resolve_derived_files("main", &["change"])
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
 fn no_derived_edits_need_no_proposal() {
     let repo = Repo::new();
     repo.write("counts.json", r#"{"total": 1}"#);

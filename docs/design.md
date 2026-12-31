@@ -195,8 +195,9 @@ candidate unchanged.
 
 `ManagedMirror::resolve_derived_files` returns a Git patch against the
 pinned trunk, including the clean source edits and the checked derived
-files. It returns no patch if there are no affected derived files or a
-resolution is refused. It does not update a branch or the user's checkout.
+files. It returns no patch if there are no affected derived files, the
+checked candidate is identical to trunk, or a resolution is refused.
+It does not update a branch or the user's checkout.
 
 ## 8. Rehearsal
 
