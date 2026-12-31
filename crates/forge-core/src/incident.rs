@@ -151,18 +151,20 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-/// Parse `"ERROR: path/to/file.js: 912 lines exceeds allowlist cap 900"` into
-/// `(file-size-ratchet, over-baseline, path/to/file.js)` so differing line
-/// counts collapse to one signature.
+/// Parse ratchet diagnostics by path and by which side of the cap failed.
 pub fn parse_ratchet_signature(line: &str) -> Option<FailureSignature<'_>> {
     let rest = line.strip_prefix("ERROR: ")?;
-    if !rest.contains("lines exceeds") && !rest.contains("allowlist cap") {
+    let (path, diagnostic) = rest.split_once(": ")?;
+    let kind = if diagnostic.contains("lines exceeds") {
+        "over-baseline"
+    } else if diagnostic.contains("allowlist cap ") && diagnostic.contains(" exceeds current ") {
+        "cap-too-high"
+    } else {
         return None;
-    }
-    let (path, _) = rest.split_once(':')?;
+    };
     Some(FailureSignature {
         check: "file-size-ratchet",
-        kind: "over-baseline",
+        kind,
         subject: path.trim().into(),
     })
 }
@@ -237,6 +239,21 @@ mod tests {
         assert_eq!(a.check, "file-size-ratchet");
         assert_eq!(a.kind, "over-baseline");
         assert_eq!(a.subject, "docs/prototypes/app.js");
+    }
+
+    #[test]
+    fn ratchet_slack_and_oversize_have_distinct_signatures() {
+        let oversize = "ERROR: src/main.rs: 920 lines exceeds allowlist cap 900";
+        let slack = "ERROR: src/main.rs: allowlist cap 950 exceeds current 910 lines by 40 lines";
+        let inline_slack = "ERROR: src/main.rs: inline_test_allowlist cap 500 exceeds current 350 lines by 150 lines";
+        let over = parse_failure_signature("ratchet", oversize);
+        let high = parse_failure_signature("ratchet", slack);
+        assert_eq!(high.kind, "cap-too-high");
+        assert_eq!(high.check, over.check);
+        assert_eq!(high.subject, over.subject);
+        assert_ne!(over, high);
+        assert_eq!(parse_failure_signature("ratchet", inline_slack), high);
+        assert!(parse_ratchet_signature("ERROR: src/main.rs: cannot read allowlist cap").is_none());
     }
 
     #[test]
