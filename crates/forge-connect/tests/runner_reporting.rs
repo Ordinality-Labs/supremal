@@ -2,7 +2,9 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use forge_connect::runner_report::{Authorization, Destination, Host, Outcome, Transport, publish};
+use forge_connect::runner_report::{
+    Authorization, Destination, Host, Outcome, ReportError, Transport, publish,
+};
 use forge_connect::{ForgejoHttpResponse, TransportError};
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
@@ -357,6 +359,90 @@ fn gitlab_scopes_commit_status_and_retry_to_the_source_ref() {
         )
         .unwrap(),
         Outcome::Delivered
+    );
+    assert!(transport.0.is_empty());
+}
+
+#[test]
+fn gitlab_rejects_an_oversized_log_link_without_reserving_the_attempt() {
+    let db = Db::new();
+    let mut store = db.open();
+    let origin = "https://gitlab.example";
+    let dest = Destination::new(Host::GitLab, origin, "123").unwrap();
+    let first = report(1, Conclusion::Success, TrustClass::Trusted).result();
+    let limit = format!("{LOGS}/{}", "a".repeat(254 - LOGS.len()));
+    let oversized = format!("{limit}a");
+    let too_long = RunnerReport::new(
+        RunnerResult {
+            log_url: &oversized,
+            ..first
+        },
+        CURRENT,
+        TrustClass::Trusted,
+    )
+    .unwrap();
+    let corrected = RunnerReport::new(
+        RunnerResult {
+            log_url: &limit,
+            ..first
+        },
+        CURRENT,
+        TrustClass::Trusted,
+    )
+    .unwrap();
+    let stream = dest.stream_id(&too_long);
+    assert_eq!(stream, dest.stream_id(&corrected));
+    assert!(matches!(
+        publish(
+            &mut store,
+            &mut Script(VecDeque::new()),
+            &dest,
+            Authorization::GitLabToken("fixture"),
+            &too_long
+        ),
+        Err(ReportError::InvalidPayload(_))
+    ));
+    assert_eq!(store.latest_runner_delivery(&stream).unwrap(), None);
+    let base = format!("{origin}/api/v4/projects/123");
+    let mut transport = Script(VecDeque::from([
+        Exchange {
+            method: "GET",
+            url: format!(
+                "{base}/repository/commits/{SHA}/statuses?name=supremal%2Ftrusted%2Fbuild&order_by=id&sort=desc"
+            ),
+            auth: "Bearer fixture",
+            body: None,
+            status: 200,
+            response: json!([]),
+        },
+        Exchange {
+            method: "POST",
+            url: format!("{base}/statuses/{SHA}"),
+            auth: "Bearer fixture",
+            body: Some(json!({"name": corrected.name(), "state": "success",
+                "description": format!("tree={TREE} trust=trusted attempt=1"), "target_url": limit})),
+            status: 201,
+            response: json!({}),
+        },
+    ]));
+    assert_eq!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            Authorization::GitLabToken("fixture"),
+            &corrected
+        )
+        .unwrap(),
+        Outcome::Delivered
+    );
+    assert_eq!(
+        store
+            .latest_runner_delivery(&stream)
+            .unwrap()
+            .unwrap()
+            .tries,
+        1
     );
     assert!(transport.0.is_empty());
 }

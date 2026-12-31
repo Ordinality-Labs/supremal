@@ -62,6 +62,7 @@ pub enum Outcome {
 
 #[derive(Debug)]
 pub enum ReportError {
+    InvalidPayload(&'static str),
     Store(StoreError),
     Delivery(TransportError),
     DeliveryAndStore(TransportError, StoreError),
@@ -70,6 +71,7 @@ pub enum ReportError {
 impl fmt::Display for ReportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidPayload(error) => f.write_str(error),
             Self::Store(error) => write!(f, "{error}"),
             Self::Delivery(error) => write!(f, "{error}"),
             Self::DeliveryAndStore(delivery, store) => {
@@ -163,8 +165,13 @@ pub fn publish(
     authorization: Authorization<'_>,
     report: &RunnerReport<'_>,
 ) -> Result<Outcome, ReportError> {
-    let stream = destination.stream_id(report);
     let result = report.result();
+    if destination.host == Host::GitLab && result.log_url.len() > 255 {
+        return Err(ReportError::InvalidPayload(
+            "GitLab runner log URL exceeds the 255-character target_url limit",
+        ));
+    }
+    let stream = destination.stream_id(report);
     let payload = fingerprint(&[
         &stream,
         &result.attempt.to_string(),
