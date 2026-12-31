@@ -13,6 +13,7 @@ mod profile;
 mod refresh;
 mod rehearsal;
 mod review;
+mod routing;
 mod serve;
 mod stop;
 mod suggest;
@@ -52,6 +53,7 @@ fn main() -> ExitCode {
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
         "reviews" => return review::run(&args[1..]),
+        "route-sim" => return routing::run(&args[1..]),
         _ => {}
     }
 
