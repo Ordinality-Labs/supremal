@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::process::{self, Command};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use forge_connect::TransportError;
@@ -105,7 +106,19 @@ impl Database {
     }
 
     fn open(&self) -> SqliteStore {
-        SqliteStore::open(self.0.join("store.db")).unwrap()
+        static EMPTY_STORE: OnceLock<Vec<u8>> = OnceLock::new();
+        let path = self.0.join("store.db");
+        if !path.exists() {
+            let empty_store = EMPTY_STORE.get_or_init(|| {
+                let seed = Self::new();
+                let path = seed.0.join("store.db");
+                drop(SqliteStore::open(&path).unwrap());
+                std::fs::read(path).unwrap()
+            });
+            std::fs::create_dir_all(&self.0).unwrap();
+            std::fs::write(&path, empty_store).unwrap();
+        }
+        SqliteStore::open(path).unwrap()
     }
 }
 

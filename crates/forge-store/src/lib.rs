@@ -4,12 +4,16 @@
 //! added in F5 without leaking SQLite details.
 
 mod automation;
+pub mod ci_evidence;
 pub mod claim;
+mod credentials;
 pub mod error;
 pub mod migrations;
+pub mod profile;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;
+pub mod review;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -88,6 +92,12 @@ impl SqliteStore {
     /// [`CURRENT_SCHEMA_VERSION`] without modifying them.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
+        #[cfg(unix)]
+        let profile = profile::Profile::from_database(&path);
+        #[cfg(unix)]
+        if let Some(profile) = &profile {
+            profile.secure_directory()?;
+        }
         let writer_lock = WriterLock::acquire(&path)?;
 
         // Check version read-only first when the file already exists so a newer
@@ -103,6 +113,10 @@ impl SqliteStore {
             }
         }
 
+        #[cfg(unix)]
+        if let Some(profile) = &profile {
+            profile.secure_database_files()?;
+        }
         let mut conn = Connection::open(&path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -1910,7 +1924,7 @@ mod tests {
 
         let store = SqliteStore::open(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 9);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 15);
 
         // Pre-migration backup must exist.
         let backup = backup_path_for(&db, 1);

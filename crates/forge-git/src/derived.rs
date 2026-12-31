@@ -22,6 +22,12 @@ use self::config::{CONFIG_PATH, Config, RuleTools, is_config_path};
 pub use self::format::CapKey;
 use self::format::{Format, Table};
 
+pub(crate) fn parse_diff_rules(bytes: &[u8]) -> Result<forge_core::derived::DerivedFileConfig> {
+    Config::parse(bytes)
+        .map(|config| config.files)
+        .map_err(DerivedMergeError::InvalidConfig)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct DerivedPatch {
     pub trunk: String,
