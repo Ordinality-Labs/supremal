@@ -5,11 +5,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use forge_core::next_step::{Actor, ChangeState, NextStep, decide_next_step};
 use forge_core::vcs::{
-    DisagreementKind, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
-    compare_rehearsal_outcomes,
+    DisagreementKind, GitBackendLoss, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
+    UnsupportedOperation, compare_rehearsal_outcomes, describe_git_backend_losses, track_changes,
 };
+use forge_git::jujutsu::JujutsuAdapter;
 use forge_git::ordinality::OrdinalityAdapter;
-use forge_git::vcs::{VcsError, detect_adapter};
+use forge_git::vcs::{VcsAdapter, VcsError, detect_adapter, pair_verdict};
 use forge_git::{
     CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
 };
@@ -100,7 +101,14 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
         }
     };
     warn_on_startup_pause();
-    let (trunk, heads, labels) = match inputs(&options) {
+    let jj = match JujutsuGitBackend::discover(options.repo) {
+        Ok(jj) => jj,
+        Err(error) => return failure(command, options.json, EXIT_UNREADABLE, &error.to_string()),
+    };
+    let git_repo = jj
+        .as_ref()
+        .map_or(options.repo, |jj| jj.directory.as_path());
+    let (trunk, heads, labels) = match inputs(git_repo, &options) {
         Ok(inputs) => inputs,
         Err(error) => return failure(command, options.json, EXIT_UNREADABLE, &error.to_string()),
     };
@@ -110,7 +118,7 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
     };
     let started = Instant::now();
     let result = forge_git::rehearse(
-        options.repo,
+        git_repo,
         &trunk,
         &heads,
         options.limits,
@@ -127,17 +135,72 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
         return failure(command, options.json, EXIT_FAILED, &error.to_string());
     }
     if command == "next" {
-        return output_next(&options, &heads, &labels, &report);
+        return output_next(&options, &heads, &labels, &report, jj.as_ref());
     }
     let remaining = options
         .limits
         .max_duration
         .saturating_sub(started.elapsed());
-    let ord = match ord_rehearsal(options.repo, &trunk, &heads, &report, remaining) {
-        Ok(ord) => ord,
-        Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
+    let ord = if jj.is_some() {
+        None
+    } else {
+        match ord_rehearsal(options.repo, &trunk, &heads, &report, remaining) {
+            Ok(ord) => ord,
+            Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
+        }
     };
-    output_rehearsal(options.json, &trunk, &labels, &report, ord.as_ref())
+    output_rehearsal(
+        options.json,
+        &trunk,
+        &labels,
+        &report,
+        ord.as_ref(),
+        jj.as_ref(),
+    )
+}
+
+struct JujutsuGitBackend {
+    directory: PathBuf,
+    losses: Vec<GitBackendLoss>,
+    unsupported: Vec<UnsupportedOperation>,
+}
+
+impl JujutsuGitBackend {
+    fn discover(repo: &Path) -> Result<Option<Self>, VcsError> {
+        let jj = JujutsuAdapter::new().with_timeout(RehearsalLimits::default().max_duration);
+        if !jj.probe(repo)? {
+            return Ok(None);
+        }
+        let directory = jj.git_backend_dir(repo)?;
+        let standalone = jj.is_standalone(repo)?;
+        let changes = track_changes(&jj.list_revisions(repo)?);
+        Ok(Some(Self {
+            directory,
+            losses: describe_git_backend_losses(&changes, standalone),
+            unsupported: jj.unsupported_operations(),
+        }))
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "losses": self.losses.iter().map(|loss| json!({
+                "kind": loss.kind, "message": loss.message,
+            })).collect::<Vec<_>>(),
+            "unsupported_operations": self.unsupported.iter().map(|item| json!({
+                "operation": item.operation, "reason": item.reason,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    fn print(&self) {
+        println!("Using the Jujutsu Git backend.");
+        for loss in &self.losses {
+            println!("  {}", loss.message);
+        }
+        for item in &self.unsupported {
+            println!("  Unsupported ({}): {}", item.operation, item.reason);
+        }
+    }
 }
 
 struct OrdRehearsal {
@@ -201,20 +264,7 @@ fn compare_ordinality_rehearsal(
     let Some(mut ord_pairs) = adapter.rehearse_pairs(repo, trunk, &heads)? else {
         return Ok(None);
     };
-    let git = pairs
-        .iter()
-        .map(|row| PairVerdict {
-            left: row.left_commit.clone(),
-            right: row.right_commit.clone(),
-            outcome: if row.result.clean {
-                RehearsalOutcome::Clean
-            } else {
-                RehearsalOutcome::Conflict {
-                    paths: row.result.conflict_paths.clone(),
-                }
-            },
-        })
-        .collect::<Vec<_>>();
+    let git = pairs.iter().map(pair_verdict).collect::<Vec<_>>();
     let disagreements = compare_rehearsal_outcomes(&git, "ord", &ord_pairs);
     let git_pairs: HashSet<_> = git.iter().map(PairVerdict::unordered_key).collect();
     ord_pairs.retain(|pair| git_pairs.contains(&pair.unordered_key()));
@@ -232,11 +282,11 @@ fn compare_ordinality_rehearsal(
 type Labels = HashMap<String, String>;
 type Inputs = (String, Vec<String>, Labels);
 
-fn inputs(options: &Options<'_>) -> Result<Inputs, forge_git::GitError> {
+fn inputs(repo: &Path, options: &Options<'_>) -> Result<Inputs, forge_git::GitError> {
     let trunk_ref = if let Some(trunk) = options.trunk {
         trunk
     } else {
-        let branches = forge_git::local_heads(options.repo, None)?;
+        let branches = forge_git::local_heads(repo, None)?;
         if branches.iter().any(|(name, _)| name == "refs/heads/main") {
             "refs/heads/main"
         } else {
@@ -245,13 +295,13 @@ fn inputs(options: &Options<'_>) -> Result<Inputs, forge_git::GitError> {
     };
     let mut revs = vec![trunk_ref];
     revs.extend(&options.heads);
-    let commits = forge_git::resolve_commits(options.repo, &revs)?;
+    let commits = forge_git::resolve_commits(repo, &revs)?;
     let mut commits = commits.into_iter();
     let trunk = commits.next().expect("trunk");
     let candidates: Vec<_> = if options.heads.is_empty() {
         let mut discovered = Vec::new();
-        for (name, oid) in forge_git::local_heads(options.repo, Some(&trunk))? {
-            if forge_git::share_history(options.repo, &trunk, &oid)? {
+        for (name, oid) in forge_git::local_heads(repo, Some(&trunk))? {
+            if forge_git::share_history(repo, &trunk, &oid)? {
                 discovered.push((name.trim_start_matches("refs/heads/").to_owned(), oid));
             }
         }
@@ -296,6 +346,7 @@ fn output_rehearsal(
     labels: &Labels,
     report: &Rehearsal,
     ord: Option<&OrdRehearsal>,
+    jj: Option<&JujutsuGitBackend>,
 ) -> ExitCode {
     let coverage = &report.coverage;
     let complete = coverage.complete() && ord.is_none_or(|ord| ord.complete);
@@ -378,8 +429,14 @@ fn output_rehearsal(
                     .collect::<Vec<_>>()
             );
         }
+        if let Some(jj) = jj {
+            data["jujutsu_git_backend"] = jj.json();
+        }
         emit_json("rehearse", complete, &data.to_string());
     } else {
+        if let Some(jj) = jj {
+            jj.print();
+        }
         println!(
             "Rehearsal: {description}. Checked {}/{} heads and {}/{} eligible pairs.",
             coverage.heads_checked,
@@ -497,7 +554,13 @@ fn output_next(
     heads: &[String],
     labels: &Labels,
     report: &Rehearsal,
+    jj: Option<&JujutsuGitBackend>,
 ) -> ExitCode {
+    if !options.json
+        && let Some(jj) = jj
+    {
+        jj.print();
+    }
     let mut earlier_conflict = HashSet::new();
     let indices: HashMap<_, _> = heads
         .iter()
@@ -545,14 +608,13 @@ fn output_next(
         })
     }).collect();
     if options.json {
-        emit_json(
-            "next",
-            !partial,
-            &json!({
-                "items": items, "total": heads.len(), "shown": shown, "partial": partial,
-            })
-            .to_string(),
-        );
+        let mut data = json!({
+            "items": items, "total": heads.len(), "shown": shown, "partial": partial,
+        });
+        if let Some(jj) = jj {
+            data["jujutsu_git_backend"] = jj.json();
+        }
+        emit_json("next", !partial, &data.to_string());
     } else {
         println!(
             "Next steps: {shown} of {} open changes (partial: {partial}).",

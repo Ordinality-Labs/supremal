@@ -4,6 +4,7 @@
 //! and submodule recursion, and strip credentials except when fetching.
 
 pub mod derived;
+pub mod jujutsu;
 mod open_rehearsal;
 pub mod ordinality;
 pub use open_rehearsal::{

@@ -19,6 +19,16 @@ In a colocated Ordinality repository, Supremal also shows `ord rehearse`
 pair verdicts and highlights disagreements with Git. Plain Git reports are
 unchanged. Set `SUP_ORD_BIN` to use a different path to the `ord` executable.
 
+With `jj` on PATH, `sup rehearse` and local `sup next` also work in colocated
+and standalone Jujutsu workspaces. Supremal reads Jujutsu without snapshotting
+or changing its working copy or operation log. It checks trunk and candidates
+through the Git backend, not Jujutsu's merge engine. Git does not interpret
+stored Jujutsu conflicts or group divergent revisions by change ID. When Git
+branch discovery omits a commit, use its full commit ID with `--trunk` or
+`--head`. The report lists these limitations and unsupported operations. If
+Jujutsu has concurrent operations, Supremal asks Jujutsu to read without
+reconciling them, so it can fail until you resolve them in Jujutsu.
+
 Pass `--landing-order` to compare direct conflicts against earlier heads with
 conflicts found by merging onto an accumulated tree in the supplied order.
 The measurement counts affected heads and skips conflicted merges. For local
