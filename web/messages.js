@@ -106,6 +106,7 @@ const messages = Object.freeze({
   viewRefreshed: "{view} observations refreshed.",
   viewLoadFailed: "Could not load {view} observations.",
   viewRefreshFailed: "Could not refresh {view} observations.",
+  viewStatus: "{complete} {status}. {detail}",
   utcOn: "UTC time shown.",
   utcOff: "UTC time hidden.",
 });

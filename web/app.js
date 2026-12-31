@@ -93,20 +93,25 @@ function notice(key, glyph, tone, detail, retry = false) {
   return `<div class="notice state-${tone}">${label([key, glyph, tone])}<p>${detail}</p>${retry ? `<button type="button" class="retry">${t("retry")}</button>` : ""}</div>`;
 }
 
-function renderStatus(data, { offline = false, loading = false } = {}) {
+function viewStatus(data, { offline = false, loading = false } = {}, formatSource = safeText) {
   if (offline || data?.data_status === "offline") {
     const lastKnown = data && data.data_status !== "empty";
-    return notice("offline", "×", "negative", t(lastKnown ? "offlineCached" : "offlineEmpty"), true);
+    return ["offline", "×", "negative", t(lastKnown ? "offlineCached" : "offlineEmpty"), true];
   }
-  if (loading && !data) return notice("loading", "…", "neutral", t("reading"));
+  if (loading && !data) return ["loading", "…", "neutral", t("reading")];
   if (data?.data_status === "empty") {
-    return notice("noObservations", "○", "neutral", t("emptyObservations"));
+    return ["noObservations", "○", "neutral", t("emptyObservations")];
   }
   if (data?.data_status === "partial") {
-    const sources = data.missing_sources.map(safeText).join(", ");
-    return notice("partial", "!", "caution", sources ? t("missingSources", { sources }) : t("unknownSources"));
+    const sources = data.missing_sources.map(formatSource).join(", ");
+    return ["partial", "!", "caution", sources ? t("missingSources", { sources }) : t("unknownSources")];
   }
-  return "";
+  return null;
+}
+
+function renderStatus(data, options) {
+  const status = viewStatus(data, options);
+  return status ? notice(...status) : "";
 }
 
 function sectionHeading(key, className = "") {
@@ -302,9 +307,17 @@ function start() {
       pending.delete(index);
       if (index === active) {
         paint();
-        const offline = !navigator.onLine || failures.has(index) || cache.get(index)?.data_status === "offline";
-        announce(offline ? (refresh ? "viewRefreshFailed" : "viewLoadFailed")
-          : (refresh ? "viewRefreshed" : "viewLoaded"), { view: t(tabs[index].dataset.view) });
+        const data = cache.get(index);
+        const offline = !navigator.onLine || failures.has(index);
+        const status = viewStatus(data, { offline }, plainText);
+        const view = t(tabs[index].dataset.view);
+        const complete = t(offline || data?.data_status === "offline"
+          ? (refresh ? "viewRefreshFailed" : "viewLoadFailed")
+          : (refresh ? "viewRefreshed" : "viewLoaded"), { view });
+        if (status) {
+          const [label, , , detail] = status;
+          announce("viewStatus", { complete, status: t(label), detail });
+        } else announcer.textContent = complete;
         if (dialog.open) updateCommands();
       }
     }

@@ -208,7 +208,7 @@ test("view landmarks, section headings, live regions and accessibility styles ar
   assert.match(css, /forced-colors: active.*outline-color: Highlight.*CanvasText.*ButtonBorder/s);
 });
 
-function keyboardFixture(t) {
+function keyboardFixture(t, views = { landing, trunk }) {
   const elements = new Map();
   const calls = [];
   let fail = false;
@@ -295,7 +295,7 @@ function keyboardFixture(t) {
   document.createElement = () => new Element();
   const fetch = async url => {
     calls.push(url);
-    return { ok: !fail, json: async () => url.endsWith("/landing") ? landing : trunk };
+    return { ok: !fail, json: async () => url.endsWith("/landing") ? views.landing : views.trunk };
   };
   for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine: true }, fetch })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -312,6 +312,22 @@ function keyboardFixture(t) {
     key: (target, key, options) => target.dispatch("keydown", { key, ...options }),
   };
 }
+
+test("loading and refreshing announce empty, partial, and offline observations", async t => {
+  const views = { landing: { data_status: "empty" }, trunk };
+  const { get, key, settle } = keyboardFixture(t, views);
+  const live = get("live-announcer");
+  await settle();
+  assert.match(live.textContent, /Landing observations loaded\. No observations yet\. There is no local data/);
+  views.landing = { ...landing, data_status: "partial", missing_sources: ["Queue <stale>\u202E", "Checks"] };
+  key(get("landing-tab"), "r");
+  await settle();
+  assert.equal(live.textContent, "Landing observations refreshed. Partial data. Missing or stale: Queue <stale>[Bidirectional control character U+202E (RLO)], Checks.");
+  views.landing = { ...landing, data_status: "offline" };
+  key(get("landing-tab"), "r");
+  await settle();
+  assert.match(live.textContent, /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
+});
 
 test("keyboard palette filters commands, tracks selection, traps focus and runs the selected action", async t => {
   const { get, document, key, settle } = keyboardFixture(t);
@@ -389,7 +405,7 @@ test("view shortcuts, refresh, UTC, and skip work without stealing editing keys"
   rejectNext();
   key(document.activeElement, "r");
   await settle();
-  assert.equal(live.textContent, "Could not refresh Trunk observations.");
+  assert.match(live.textContent, /Could not refresh Trunk observations\. Offline\. Showing last-known observations/);
   assert.match(get("trunk-panel").querySelector(".view-status").innerHTML, /Offline.*Retry/);
   assert.deepEqual(calls, ["/api/v1/views/landing", ...Array(3).fill("/api/v1/views/trunk")]);
   key(document.activeElement, "k", { metaKey: true });
