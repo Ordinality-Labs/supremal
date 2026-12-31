@@ -2,7 +2,7 @@
 
 Run `sup ui` and open the printed loopback URL. It contains the private
 session token; do not share it. The Landing view opens
-first; use the Landing and Trunk tabs to switch views. The browser makes
+first; use the Landing, Trunk and Reviews tabs to switch views. The browser makes
 no requests outside the local server.
 
 Without a snapshot, the UI reports that no observations are available.
@@ -18,8 +18,10 @@ sup ui --input fixtures/ui-view.json --json
 timestamps in milliseconds; unavailable optional fields can be `null`.
 A snapshot can mark either view `partial` with a list of
 `missing_sources`, or `offline` to show its observations as last known.
+Include an optional `diff` field (the `data` object from `sup diff --json`)
+to browse that comparison in Reviews.
 
 `--port PORT` picks a port; the default, `0`, lets the OS choose an
-available port. `--json` prints both views without starting a listener.
+available port. `--json` prints the snapshot views without starting a listener.
 
 Run the browser rendering tests with `node --test web/app.test.js`.

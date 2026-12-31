@@ -7,9 +7,16 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use forge_core::action::ActionKind;
 use serde_json::Value;
 
 use crate::action::Dispatch;
+use crate::contract::{
+    ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
+    ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
+    ListChangedRequest, RecordRef, denied_read, repository_parts, unsupported_action,
+    valid_identifier,
+};
 use crate::model::{CheckEntry, FetchOutcome, TransportError};
 
 /// Pinned `Mergify-Version` header value sent on every live API request.
@@ -207,11 +214,7 @@ pub struct CurlMergifyQueuePauseTransport {
 
 impl CurlMergifyQueuePauseTransport {
     pub fn new(application_key: String) -> Result<Self, TransportError> {
-        if application_key.is_empty()
-            || !application_key
-                .bytes()
-                .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"'))
-        {
+        if !valid_application_key(&application_key) {
             return Err(TransportError::Failed(
                 "invalid Mergify application key".to_owned(),
             ));
@@ -233,6 +236,42 @@ impl CurlMergifyQueuePauseTransport {
         let (status, stdout) = dispatch.wait_for_child(child)?;
         queue_response(method, status, stdout)
     }
+}
+
+fn valid_application_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"'))
+}
+
+pub(crate) fn record_live_status(
+    key: &str,
+    owner: &str,
+    repo: &str,
+) -> Result<String, TransportError> {
+    if !valid_application_key(key) {
+        return Err(TransportError::Failed(
+            "invalid Mergify application key".to_owned(),
+        ));
+    }
+    let output = start_queue_request(
+        "GET",
+        &live_status_url(owner, repo),
+        DEFAULT_MERGIFY_API_VERSION,
+        None,
+        key,
+        "30",
+    )?
+    .wait_with_output()
+    .map_err(|_| TransportError::Offline("Mergify status read unavailable".to_owned()))?;
+    if !output.status.success() {
+        return Err(TransportError::Failed(
+            "Mergify status request failed".to_owned(),
+        ));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|_| TransportError::Failed("Mergify status response was not UTF-8".to_owned()))
 }
 
 pub(crate) fn read_configured_queue_pause(repository: &str) -> Result<HostPause, TransportError> {
@@ -408,16 +447,7 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
         repo: &str,
         now_ms: i64,
     ) -> FetchOutcome<LiveQueueStatus> {
-        let Some(ref mut transport) = self.transport else {
-            return FetchOutcome::Denied {
-                message: "live state is missing: no Mergify API key configured (merge_queue: read)"
-                    .to_owned(),
-                fetched_at_ms: now_ms,
-            };
-        };
-
-        let url = format!("https://api.mergify.com/v1/repos/{owner}/{repo}/merge-queue/status");
-        let raw = match transport.get(&url, &self.api_version) {
+        let raw = match self.get_live_status(owner, repo) {
             Ok(raw) => raw,
             Err(TransportError::Offline(msg)) => {
                 return FetchOutcome::Offline {
@@ -425,24 +455,63 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
                     fetched_at_ms: now_ms,
                 };
             }
-            Err(TransportError::Failed(msg)) => {
-                return FetchOutcome::Denied {
-                    message: msg,
-                    fetched_at_ms: now_ms,
-                };
-            }
+            Err(TransportError::Failed(msg)) => return denied_read(msg, now_ms),
         };
-
         match parse_live_status_json(&raw, &self.api_version) {
             Ok(status) => FetchOutcome::Complete {
                 value: status,
                 fetched_at_ms: now_ms,
             },
-            Err(reason) => FetchOutcome::Denied {
-                message: reason,
-                fetched_at_ms: now_ms,
-            },
+            Err(reason) => denied_read(reason, now_ms),
         }
+    }
+
+    fn get_live_status(&mut self, owner: &str, repo: &str) -> Result<String, TransportError> {
+        let Some(ref mut transport) = self.transport else {
+            return Err(TransportError::Failed(
+                "live state is missing: no Mergify API key configured (merge_queue: read)"
+                    .to_owned(),
+            ));
+        };
+        let url = live_status_url(owner, repo);
+        transport.get(&url, &self.api_version)
+    }
+
+    fn contract_status<R>(
+        &mut self,
+        scope: &ConnectorScope,
+        now_ms: i64,
+    ) -> Result<Value, FetchOutcome<R>> {
+        let Some((owner, repo)) = mergify_repository(scope) else {
+            return Err(denied_read(
+                "Mergify requires an api.mergify.com owner/repository scope",
+                now_ms,
+            ));
+        };
+        let raw = self
+            .get_live_status(owner, repo)
+            .map_err(|error| match error {
+                TransportError::Offline(message) => FetchOutcome::Offline {
+                    message,
+                    fetched_at_ms: now_ms,
+                },
+                TransportError::Failed(message) => denied_read(message, now_ms),
+            })?;
+        let root: Value = serde_json::from_str(&raw).map_err(|error| {
+            denied_read(format!("invalid Mergify status JSON: {error}"), now_ms)
+        })?;
+        if !root.is_object() {
+            return Err(denied_read(
+                "invalid Mergify status response: expected an object",
+                now_ms,
+            ));
+        }
+        if root["batches"].is_null()
+            && let Some(message) = root["message"].as_str()
+        {
+            return Err(denied_read(message, now_ms));
+        }
+        Ok(root)
     }
 
     /// Build a snapshot from history alone when no Mergify key is configured.
@@ -464,6 +533,254 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
             fetched_at_ms: now_ms,
         }
     }
+}
+
+pub(crate) fn live_status_url(owner: &str, repo: &str) -> String {
+    format!("https://api.mergify.com/v1/repos/{owner}/{repo}/merge-queue/status")
+}
+
+pub(crate) fn mergify_repository(scope: &ConnectorScope) -> Option<(&str, &str)> {
+    if scope.host.eq_ignore_ascii_case("api.mergify.com") {
+        repository_parts(scope)
+    } else {
+        None
+    }
+}
+
+impl<T: MergifyHttpTransport> Connector for MergifyConnector<T> {
+    fn id(&self) -> &str {
+        "mergify"
+    }
+
+    fn identify(&mut self, scope: &ConnectorScope, now_ms: i64) -> FetchOutcome<ConnectorIdentity> {
+        let raw_provider = match self.contract_status(scope, now_ms) {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        if !raw_provider["batches"].is_array() {
+            return denied_read("Mergify did not return a live queue snapshot", now_ms);
+        }
+        // The status endpoint identifies a repository queue, not the key holder.
+        let repository = scope.repository.clone().unwrap_or_default();
+        FetchOutcome::Complete {
+            value: ConnectorIdentity {
+                provider_id: repository.clone(),
+                name: Some(repository),
+                raw_provider,
+            },
+            fetched_at_ms: now_ms,
+        }
+    }
+
+    fn list_changed(
+        &mut self,
+        scope: &ConnectorScope,
+        request: &ListChangedRequest,
+        now_ms: i64,
+    ) -> FetchOutcome<ChangedPage> {
+        if request.cursor.is_some() {
+            return denied_read(
+                "the Mergify live queue endpoint does not accept a page cursor",
+                now_ms,
+            );
+        }
+        let root = match self.contract_status(scope, now_ms) {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        let nodes = root["batches"].as_array();
+        let records: Vec<_> = nodes
+            .into_iter()
+            .flatten()
+            .filter_map(|item| contract_batch(item, scope))
+            .collect();
+        let complete = nodes.is_some_and(|items| records.len() == items.len());
+        let value = ChangedPage {
+            records,
+            complete,
+            next_cursor: None,
+        };
+        if complete {
+            FetchOutcome::Complete {
+                value,
+                fetched_at_ms: now_ms,
+            }
+        } else {
+            FetchOutcome::Partial {
+                value,
+                reason: "Mergify snapshot is missing valid batch data".to_owned(),
+                fetched_at_ms: now_ms,
+            }
+        }
+    }
+
+    fn read_one(
+        &mut self,
+        scope: &ConnectorScope,
+        target: &RecordRef,
+        now_ms: i64,
+    ) -> FetchOutcome<ConnectorRecord> {
+        if !valid_identifier(&target.provider_id) {
+            return denied_read("invalid Mergify batch ID", now_ms);
+        }
+        match self.list_changed(scope, &ListChangedRequest::default(), now_ms) {
+            FetchOutcome::Complete {
+                value,
+                fetched_at_ms,
+            } => value
+                .records
+                .into_iter()
+                .find(|record| record.provider_id == target.provider_id)
+                .map_or(FetchOutcome::Empty { fetched_at_ms }, |value| {
+                    FetchOutcome::Complete {
+                        value,
+                        fetched_at_ms,
+                    }
+                }),
+            FetchOutcome::Partial {
+                value,
+                reason,
+                fetched_at_ms,
+            } => {
+                match value
+                    .records
+                    .into_iter()
+                    .find(|record| record.provider_id == target.provider_id)
+                {
+                    Some(value) => FetchOutcome::Partial {
+                        value,
+                        reason,
+                        fetched_at_ms,
+                    },
+                    None => denied_read(reason, fetched_at_ms),
+                }
+            }
+            FetchOutcome::Denied {
+                message,
+                fetched_at_ms,
+            } => denied_read(message, fetched_at_ms),
+            FetchOutcome::Offline {
+                message,
+                fetched_at_ms,
+            } => FetchOutcome::Offline {
+                message,
+                fetched_at_ms,
+            },
+            _ => denied_read("Mergify live queue snapshot unavailable", now_ms),
+        }
+    }
+
+    fn capabilities(&mut self, scope: &ConnectorScope) -> CapabilityReport {
+        use CapabilityKind::{
+            Act, Checks, DiffAndEdit, InlineComments, MergeQueue, ReadChanges, Reviews,
+        };
+        use CapabilitySupport::{Delegated, Native, Unsupported};
+        let scoped = mergify_repository(scope).is_some();
+        let live = scoped && self.transport.is_some();
+        let read_support = if live { Native } else { Unsupported };
+        let read_reason = if !scoped {
+            "an api.mergify.com owner/repository scope is required"
+        } else if live {
+            "live merge queue status via the Mergify API"
+        } else {
+            "live queue state is unavailable without a Mergify API key"
+        };
+        let reads: &[_] = if scoped && !live {
+            &["merge_queue: read"]
+        } else {
+            &[]
+        };
+        let writes: &[_] = if scoped {
+            &["merge_queue_pause: write"]
+        } else {
+            &[]
+        };
+        CapabilityReport {
+            scope: scope.clone(),
+            entries: [
+                (ReadChanges, read_support, read_reason, reads),
+                (MergeQueue, read_support, read_reason, reads),
+                (
+                    Checks,
+                    Delegated,
+                    "merge queue check history comes from the GitHub connector",
+                    &[],
+                ),
+                (
+                    Reviews,
+                    Unsupported,
+                    "Mergify does not provide reviews",
+                    &[],
+                ),
+                (
+                    InlineComments,
+                    Unsupported,
+                    "Mergify does not provide inline comments",
+                    &[],
+                ),
+                (
+                    DiffAndEdit,
+                    Unsupported,
+                    "Mergify does not provide diff or edit access",
+                    &[],
+                ),
+                (
+                    Act(ActionKind::PauseQueue),
+                    Unsupported,
+                    "pausing requires a separate queue write transport",
+                    writes,
+                ),
+                (
+                    Act(ActionKind::ResumeQueue),
+                    Unsupported,
+                    "resuming requires a separate queue write transport",
+                    writes,
+                ),
+            ]
+            .into_iter()
+            .map(|(capability, support, reason, missing)| CapabilityEntry {
+                capability,
+                support: if scoped { support } else { Unsupported },
+                reason: if scoped { reason } else { read_reason }.to_owned(),
+                missing_permissions: missing
+                    .iter()
+                    .map(|permission| (*permission).to_owned())
+                    .collect(),
+            })
+            .collect(),
+        }
+    }
+
+    fn act(&mut self, scope: &ConnectorScope, action: &ConnectorAction) -> ActionResult {
+        unsupported_action(&self.capabilities(scope), action)
+    }
+}
+
+fn contract_batch(item: &Value, scope: &ConnectorScope) -> Option<ConnectorRecord> {
+    let id = &item["id"];
+    let number = id.as_u64().or_else(|| item["number"].as_u64());
+    let provider_id = match id.as_str() {
+        Some(id) if valid_identifier(id) => id.to_owned(),
+        Some(_) => return None,
+        None if id.is_number() || id.is_null() => number?.to_string(),
+        None => return None,
+    };
+    let state = item["status"]
+        .as_str()
+        .or_else(|| item["status"]["code"].as_str());
+    Some(ConnectorRecord {
+        provider_id,
+        kind: "queue_batch".to_owned(),
+        number,
+        title: item["title"].as_str().map(ToOwned::to_owned),
+        state: state.map(ToOwned::to_owned),
+        url: item["url"].as_str().map(ToOwned::to_owned),
+        updated_at: item["updated_at"].as_str().map(ToOwned::to_owned),
+        repository: scope.repository.clone(),
+        renamed_from: None,
+        transferred_from: None,
+        raw_provider: item.clone(),
+    })
 }
 
 /// Parse member PR numbers and stacked-on batch/PR numbers from a Mergify draft
