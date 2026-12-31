@@ -18,7 +18,8 @@ const USAGE: &str = "Usage: sup budget <command> [--store PATH] [--json]
   set [--day daily|YYYY-MM-DD] [--repository REPO] [--provider PROVIDER] [--agent AGENT]
       [--money USD_MICROS] [--minutes MINUTES]
   list [--day YYYY-MM-DD]
-  credit --provider PROVIDER --account ACCOUNT [--balance USD_MICROS --expires-at-ms UNIX_MS]
+  credit --provider PROVIDER --account ACCOUNT
+      [--balance USD_MICROS --expires-at-ms UNIX_MS [--billed-job JOB]...]
   reserve --id JOB --repository REPO --provider PROVIDER --account ACCOUNT --agent AGENT
       [--money USD_MICROS] [--minutes MINUTES] [--quota-minutes MINUTES]
   status|deny|cancel --id JOB
@@ -28,7 +29,7 @@ const USAGE: &str = "Usage: sup budget <command> [--store PATH] [--json]
 enum Request<'a> {
     Set(Scope<'a>, Limits),
     List(Option<i64>),
-    Credit(&'a str, &'a str, Option<Credit>),
+    Credit(&'a str, &'a str, Option<Credit>, Vec<&'a str>),
     Reserve(JobRequest<'a>),
     Status(&'a str),
     Approve(&'a str, Limits),
@@ -78,6 +79,7 @@ pub fn run(args: &[String]) -> ExitCode {
 
 fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str)> {
     let mut opts = BTreeMap::new();
+    let mut billed_jobs = Vec::new();
     let mut args = flags.iter().map(String::as_str);
     let mut json = false;
     while let Some(flag) = args.next() {
@@ -89,7 +91,9 @@ fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str
         let value = args
             .next()
             .filter(|value| !value.is_empty() && !value.starts_with("--"))?;
-        if opts.insert(key, value).is_some() {
+        if command == "credit" && key == "billed-job" {
+            billed_jobs.push(value);
+        } else if opts.insert(key, value).is_some() {
             return None;
         }
     }
@@ -116,14 +120,14 @@ fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str
             let provider = opts.remove("provider")?;
             let account = opts.remove("account")?;
             let credit = match (number(&mut opts, "balance")?, opts.remove("expires-at-ms")) {
-                (None, None) => None,
+                (None, None) if billed_jobs.is_empty() => None,
                 (Some(balance), Some(expiry)) => Some(Credit {
                     balance,
                     expires_at_ms: expiry.parse().ok()?,
                 }),
                 _ => return None,
             };
-            Request::Credit(provider, account, credit)
+            Request::Credit(provider, account, credit, billed_jobs)
         }
         "reserve" => Request::Reserve(JobRequest {
             id: opts.remove("id")?,
@@ -236,9 +240,9 @@ fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
             }).collect();
             json!({ "budgets": budgets })
         }
-        Request::Credit(provider, account, credit) => {
+        Request::Credit(provider, account, credit, billed_jobs) => {
             if let Some(credit) = credit {
-                store.set_credit(provider, account, credit)?;
+                store.set_credit(provider, account, credit, &billed_jobs)?;
             }
             let now = now_ms()?;
             json!({ "credit": store.credit(provider, account)?.map(|credit| json!({

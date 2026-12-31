@@ -127,6 +127,51 @@ fn reserve_waits_for_approval_then_compares_costs_and_records_spend() {
 }
 
 #[test]
+fn a_credit_refresh_can_identify_jobs_already_billed() {
+    let cli = BudgetCli::new("credit-refresh");
+    let account = ["credit", "--provider", "ci", "--account", "shared"];
+    let credit = |balance| {
+        let mut args = account.to_vec();
+        args.extend(["--balance", balance, "--expires-at-ms", "253402300799999"]);
+        args
+    };
+    cli.run(&["set", "--money", "100", "--minutes", "100"], 0);
+    cli.run(&credit("15"), 0);
+    for id in ["first", "second"] {
+        assert_eq!(
+            cli.reserve(
+                id,
+                &["--money", "5", "--minutes", "1", "--quota-minutes", "100"]
+            )["state"],
+            "reserved"
+        );
+    }
+    let mut invalid = account.to_vec();
+    invalid.extend(["--billed-job", "first"]);
+    cli.run(&invalid, 64);
+    let mut new_balance = credit("5");
+    new_balance.extend(["--billed-job", "first", "--billed-job", "second"]);
+    cli.run(&new_balance, 0);
+    for id in ["first", "second"] {
+        cli.run(
+            &[
+                "settle",
+                "--id",
+                id,
+                "--money",
+                "5",
+                "--minutes",
+                "1",
+                "--net-money",
+                "0",
+            ],
+            0,
+        );
+    }
+    assert_eq!(cli.run(&account, 0)["credit"]["balance_usd_micros"], 5);
+}
+
+#[test]
 fn unknown_input_and_invalid_transitions_are_reported_and_cancel_releases_reservations() {
     let cli = BudgetCli::new("errors");
     cli.run(&["set", "--day", "2100-02-29", "--money", "1"], 64);

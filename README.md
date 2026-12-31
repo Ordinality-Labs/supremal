@@ -71,11 +71,13 @@ Money is in integer USD microdollars. Limits use list price before credits, so
 expired or depleted credits cannot make an otherwise over-budget job look safe.
 The estimate shows list price, net price and credit expiry separately. Record a
 zero balance explicitly when there are no credits; an absent credit record is
-unknown. When refreshing a credit balance, use a provider snapshot that already
-reflects deductions for earlier jobs. Later settlements for those jobs do not
-debit the refreshed balance. Quota is the provider account's remaining minutes
-before subtracting active reservations in this store. `sup budget list` shows reserved and settled
-totals as exact decimal strings.
+unknown. Unbilled jobs retain first claim on available credits up to their
+authorized list prices, even after a balance refresh. If the refreshed balance
+already reflects a job that is still reserved locally, pass `--billed-job JOB`
+for each such job so settlement does not debit its credits again. Quota is the
+provider account's remaining minutes before subtracting active reservations in
+this store. `sup budget list` shows reserved and settled totals as exact decimal
+strings.
 
 Only start a job after its state is `reserved`. When a job is
 `pending_approval`, inspect its estimate and reason with `sup budget status`,

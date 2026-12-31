@@ -423,7 +423,6 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                     account TEXT NOT NULL,
                     balance INTEGER NOT NULL CHECK (balance >= 0),
                     expires_at_ms INTEGER NOT NULL,
-                    revision INTEGER NOT NULL DEFAULT 1 CHECK (revision > 0),
                     PRIMARY KEY (provider, account)
                 );
                 CREATE TABLE spending_jobs (
@@ -438,11 +437,10 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                     estimate_minutes INTEGER,
                     estimate_net INTEGER,
                     credit_expiry INTEGER,
-                    credit_revision INTEGER,
+                    credit_billed INTEGER NOT NULL DEFAULT 0 CHECK (credit_billed IN (0, 1)),
                     reason TEXT,
                     reserved_money INTEGER,
                     reserved_minutes INTEGER,
-                    reserved_credit INTEGER NOT NULL DEFAULT 0 CHECK (reserved_credit >= 0),
                     actual_money INTEGER,
                     actual_minutes INTEGER,
                     actual_net INTEGER
