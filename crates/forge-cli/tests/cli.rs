@@ -14,6 +14,37 @@ fn run(args: &[&str]) -> Output {
 }
 
 #[test]
+fn auth_reports_an_empty_store_and_requires_an_explicit_logout_reference() {
+    let root = std::env::temp_dir().join(format!("sup-empty-auth-cli-{}", std::process::id()));
+    let path = root.join("forge.db");
+    let path_str = path.to_str().unwrap();
+    let output = run(&["auth", "status", "--store", path_str]);
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("No direct sign-ins")
+    );
+    let output = run(&[
+        "auth",
+        "status",
+        "--id",
+        "sensitive-reference-input",
+        "--store",
+        path_str,
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("No such credential reference"));
+    assert!(!stderr.contains("sensitive-reference-input"));
+    assert_eq!(
+        run(&["auth", "logout", "--store", path_str]).status.code(),
+        Some(64)
+    );
+    assert!(!root.exists());
+}
+
+#[test]
 fn stop_reports_persisted_state_and_offers_only_owned_queue_pauses() {
     let root = std::env::temp_dir().join(format!("sup-stop-cli-{}", std::process::id()));
     let path = root.join("forge.db");
@@ -268,6 +299,21 @@ fn seeded_refresh_token_is_redacted_in_command_errors() {
         String::from_utf8(out.stderr).unwrap().trim(),
         "Unsupported --fail-on value: [REDACTED]"
     );
+}
+
+#[test]
+fn forgejo_token_and_bearer_headers_are_redacted_in_command_errors() {
+    for raw in [
+        "eyJMockHeader.eyJMockPayload.fakeSignature.",
+        "Bearer mock-token.",
+    ] {
+        let out = run(&["trunk", "--fail-on", raw]);
+        assert_eq!(out.status.code(), Some(64));
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains("[REDACTED]"));
+        assert!(!stderr.contains("fakeSignature"));
+        assert!(!stderr.contains("mock-token"));
+    }
 }
 
 #[test]

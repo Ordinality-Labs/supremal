@@ -1,6 +1,7 @@
 use std::env;
 use std::process::ExitCode;
 
+mod auth;
 mod claim;
 mod packet;
 mod refresh;
@@ -34,6 +35,7 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        "auth" => return auth::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
         _ => {}
@@ -382,23 +384,5 @@ fn json_escape(input: &str) -> String {
 
 /// Scrub common token/secret prefixes so seeded secrets never appear in output.
 fn redact_secrets(input: &str) -> String {
-    const PREFIXES: [&str; 7] = [
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-    ];
-    let mut out = input.to_owned();
-    for prefix in PREFIXES {
-        while let Some(start) = out.find(prefix) {
-            let end = out[start..]
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-                .map_or(out.len(), |offset| start + offset);
-            out.replace_range(start..end, "[REDACTED]");
-        }
-    }
-    out
+    forge_core::packet::redact_secrets(input)
 }

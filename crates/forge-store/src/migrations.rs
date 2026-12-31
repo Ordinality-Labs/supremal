@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 7;
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -247,6 +247,29 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        8 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE credential_refs (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    provider_user_id TEXT NOT NULL,
+                    login TEXT NOT NULL,
+                    scopes TEXT NOT NULL,
+                    store_backend TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    status_message TEXT,
+                    expires_at_ms INTEGER,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    UNIQUE (provider, instance, provider_user_id)
+                );
+                INSERT INTO schema_migrations (version) VALUES (8);
+                PRAGMA user_version = 8;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -306,7 +329,8 @@ mod tests {
             .unwrap();
         drop(connection);
         let store = crate::SqliteStore::open(&db).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, 7).exists());
         assert!(backup_path_for(&db, 6).exists());
         assert!(!store.is_automation_stopped().unwrap());
         assert_eq!(

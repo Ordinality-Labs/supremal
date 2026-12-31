@@ -5,6 +5,7 @@
 
 mod automation;
 pub mod claim;
+mod credentials;
 pub mod error;
 pub mod migrations;
 mod queue_pauses;
