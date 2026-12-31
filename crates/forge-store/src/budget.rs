@@ -176,8 +176,12 @@ impl BudgetStore {
         read_job(&self.0, id)
     }
 
-    pub fn reserve(&mut self, job: JobRequest<'_>, now_ms: i64) -> Result<Job, StoreError> {
-        let day = day_at(now_ms)?;
+    /// Read the clock only after acquiring the write transaction.
+    pub fn reserve(
+        &mut self,
+        job: JobRequest<'_>,
+        now: impl FnOnce() -> Result<i64, StoreError>,
+    ) -> Result<Job, StoreError> {
         for value in [job.id, job.repository, job.provider, job.agent, job.account] {
             validate_name(value)?;
         }
@@ -186,6 +190,8 @@ impl BudgetStore {
             minutes: job.minutes,
         })?;
         let tx = self.write()?;
+        let now_ms = now()?;
+        let day = day_at(now_ms)?;
         if read_job(&tx, job.id)?.is_some() {
             return Err(invalid("job ID already exists; check its status"));
         }
@@ -251,9 +257,14 @@ impl BudgetStore {
     }
 
     /// Approve this job only. Unknown estimates require explicit ceilings.
-    pub fn approve(&mut self, id: &str, ceilings: Limits, now_ms: i64) -> Result<Job, StoreError> {
-        let day = day_at(now_ms)?;
+    pub fn approve(
+        &mut self,
+        id: &str,
+        ceilings: Limits,
+        now: impl FnOnce() -> Result<i64, StoreError>,
+    ) -> Result<Job, StoreError> {
         let tx = self.write()?;
+        let day = day_at(now()?)?;
         let job = require_state(&tx, id, JobState::PendingApproval)?;
         let money = approved_limit(ceilings.money, job.estimate.list_money, "money")?;
         let minutes = approved_limit(ceilings.minutes, job.estimate.minutes, "minutes")?;
@@ -615,6 +626,67 @@ mod tests {
     }
 
     #[test]
+    fn admission_reads_the_new_day_while_holding_the_write_transaction() {
+        let db = temp_db("budget-midnight");
+        let mut store = BudgetStore::open(&db).unwrap();
+        let mut competing_writer = BudgetStore::open(&db).unwrap();
+        competing_writer
+            .0
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        store.set_budget(DAILY, LIMITS).unwrap();
+        store
+            .set_budget(
+                Scope {
+                    period: Period::Day(1),
+                    ..DAILY
+                },
+                Limits {
+                    money: Some(0),
+                    minutes: None,
+                },
+            )
+            .unwrap();
+        store.set_credit("ci", "account", credit(0, 0)).unwrap();
+        let before_midnight = || Ok(2 * DAY_MS - 1);
+        assert_eq!(
+            store.reserve(job("before"), before_midnight).unwrap().state,
+            JobState::PendingApproval
+        );
+
+        let after_waiting = || {
+            assert!(matches!(
+                competing_writer.write(),
+                Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
+                    if error.code == rusqlite::ErrorCode::DatabaseBusy
+            ));
+            Ok(2 * DAY_MS)
+        };
+        let admitted = store.reserve(job("waited"), after_waiting).unwrap();
+        assert_eq!((admitted.state, admitted.day), (JobState::Reserved, 2));
+        store
+            .settle(
+                "waited",
+                Cost {
+                    money: 10,
+                    minutes: 7,
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(store.list(1).unwrap()[0].spent, Usage::default());
+        assert_eq!(
+            store.list(2).unwrap()[0].spent,
+            Usage {
+                money: 10,
+                minutes: 7
+            }
+        );
+        drop((store, competing_writer));
+        cleanup(&db);
+    }
+
+    #[test]
     fn settlement_does_not_deduct_again_from_a_refreshed_balance_with_the_same_expiry() {
         let db = temp_db("credit-refresh");
         let mut store = BudgetStore::open(&db).unwrap();
@@ -623,13 +695,13 @@ mod tests {
         store
             .set_credit("ci", "account", credit(15, expiry))
             .unwrap();
-        let reserved = store.reserve(job("first"), NOW).unwrap();
+        let reserved = store.reserve(job("first"), || Ok(NOW)).unwrap();
         assert_eq!(reserved.state, JobState::Reserved);
         assert_eq!(reserved.estimate.net_money, Some(0));
         store
             .set_credit("ci", "account", credit(5, expiry))
             .unwrap();
-        let queued = store.reserve(job("after-refresh"), NOW).unwrap();
+        let queued = store.reserve(job("after-refresh"), || Ok(NOW)).unwrap();
         assert_eq!(queued.estimate.net_money, Some(5));
         store.cancel("after-refresh").unwrap();
         store
@@ -646,7 +718,7 @@ mod tests {
             store.credit("ci", "account").unwrap(),
             Some(credit(5, expiry))
         );
-        let next = store.reserve(job("next"), NOW).unwrap();
+        let next = store.reserve(job("next"), || Ok(NOW)).unwrap();
         assert_eq!(next.estimate.net_money, Some(5));
         store
             .settle(
@@ -681,7 +753,10 @@ mod tests {
                     scope.spawn(move || {
                         let store = BudgetStore::open(db);
                         barrier.wait();
-                        store.unwrap().reserve(job(&id.to_string()), NOW).unwrap()
+                        store
+                            .unwrap()
+                            .reserve(job(&id.to_string()), || Ok(NOW))
+                            .unwrap()
                     })
                 })
                 .collect();
@@ -731,7 +806,7 @@ mod tests {
             .set_credit("ci", "account", credit(6, NOW + 40))
             .unwrap();
         assert_eq!(
-            store.reserve(job("first"), NOW).unwrap().state,
+            store.reserve(job("first"), || Ok(NOW)).unwrap().state,
             JobState::Reserved
         );
         assert_eq!(
@@ -746,7 +821,7 @@ mod tests {
                 .unwrap(),
             id
         );
-        let pending = store.reserve(job("second"), NOW).unwrap();
+        let pending = store.reserve(job("second"), || Ok(NOW)).unwrap();
         assert_eq!(pending.state, JobState::PendingApproval);
         assert_eq!(
             pending.reason.as_deref(),
@@ -757,7 +832,7 @@ mod tests {
         assert_eq!(store.cancel("first").unwrap().state, JobState::Canceled);
         assert_eq!(
             store
-                .approve("second", Limits::default(), NOW)
+                .approve("second", Limits::default(), || Ok(NOW))
                 .unwrap()
                 .estimate,
             pending.estimate
@@ -776,7 +851,7 @@ mod tests {
             })
         );
         assert!(store.settle("second", actual, 9).is_err());
-        assert!(store.reserve(job("second"), NOW).is_err());
+        assert!(store.reserve(job("second"), || Ok(NOW)).is_err());
         assert_eq!(store.status("second").unwrap(), Some(settled));
         assert_eq!(
             store.credit("ci", "account").unwrap(),
@@ -792,11 +867,14 @@ mod tests {
         );
         assert_eq!(usage.reserved, Usage::default());
         assert_eq!(
-            store.reserve(job("another"), NOW).unwrap().state,
+            store.reserve(job("another"), || Ok(NOW)).unwrap().state,
             JobState::PendingApproval
         );
         assert_eq!(
-            store.reserve(job("tomorrow"), 2 * DAY_MS).unwrap().state,
+            store
+                .reserve(job("tomorrow"), || Ok(2 * DAY_MS))
+                .unwrap()
+                .state,
             JobState::Reserved
         );
         drop(store);
@@ -812,7 +890,7 @@ mod tests {
             quota_minutes: None,
             ..job("unknown")
         };
-        let pending = store.reserve(inputs, NOW).unwrap();
+        let pending = store.reserve(inputs, || Ok(NOW)).unwrap();
         assert_eq!(pending.state, JobState::PendingApproval);
         let reason = pending.reason.unwrap();
         for expected in [
@@ -824,7 +902,11 @@ mod tests {
         }
         assert_eq!(pending.estimate.minutes, Some(7));
         assert_eq!(pending.estimate.net_money, None);
-        assert!(store.approve("unknown", Limits::default(), NOW).is_err());
+        assert!(
+            store
+                .approve("unknown", Limits::default(), || Ok(NOW))
+                .is_err()
+        );
         assert_eq!(
             store.status("unknown").unwrap().unwrap().state,
             JobState::PendingApproval
@@ -837,7 +919,7 @@ mod tests {
                         money: Some(15),
                         minutes: None
                     },
-                    2 * DAY_MS
+                    || Ok(2 * DAY_MS)
                 )
                 .unwrap()
                 .authorization,
@@ -853,12 +935,12 @@ mod tests {
                     id: "deny",
                     ..inputs
                 },
-                NOW,
+                || Ok(NOW),
             )
             .unwrap();
         assert_eq!(rejected.state, JobState::PendingApproval);
         assert_eq!(store.deny("deny").unwrap().state, JobState::Denied);
-        assert!(store.approve("deny", LIMITS, NOW).is_err());
+        assert!(store.approve("deny", LIMITS, || Ok(NOW)).is_err());
         drop(store);
         cleanup(&db);
     }
@@ -877,13 +959,13 @@ mod tests {
         store
             .set_credit("ci", "account", credit(6, NOW + 5))
             .unwrap();
-        let first = store.reserve(job("discount"), NOW).unwrap();
+        let first = store.reserve(job("discount"), || Ok(NOW)).unwrap();
         assert_eq!(first.estimate.list_money, Some(10));
         assert_eq!(first.estimate.net_money, Some(4));
         assert_eq!(first.credit_expires_at_ms, Some(NOW + 5));
         assert_eq!(first.state, JobState::Reserved);
         store.cancel("discount").unwrap();
-        let expired = store.reserve(job("expired"), NOW + 5).unwrap();
+        let expired = store.reserve(job("expired"), || Ok(NOW + 5)).unwrap();
         assert_eq!(expired.estimate.net_money, Some(10));
         assert_eq!(expired.state, JobState::Reserved);
         assert_eq!(
@@ -893,7 +975,7 @@ mod tests {
                         agent: "other",
                         ..job("other-agent")
                     },
-                    NOW
+                    || Ok(NOW)
                 )
                 .unwrap()
                 .state,
@@ -906,7 +988,7 @@ mod tests {
                         account: "other",
                         ..job("other-account")
                     },
-                    NOW
+                    || Ok(NOW)
                 )
                 .unwrap()
                 .estimate
@@ -914,7 +996,10 @@ mod tests {
             None
         );
         assert_eq!(
-            store.reserve(job("next-day"), 2 * DAY_MS).unwrap().state,
+            store
+                .reserve(job("next-day"), || Ok(2 * DAY_MS))
+                .unwrap()
+                .state,
             JobState::PendingApproval
         );
         drop(store);

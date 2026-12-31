@@ -210,12 +210,14 @@ fn now_ms() -> Result<i64, StoreError> {
 }
 
 fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
-    let now = now_ms()?;
     let mut store = BudgetStore::open(path)?;
     Ok(match request {
         Request::Set(scope, limits) => json!({ "id": store.set_budget(scope, limits)? }),
         Request::List(day) => {
-            let day = day.unwrap_or(now / DAY_MS);
+            let day = match day {
+                Some(day) => day,
+                None => now_ms()? / DAY_MS,
+            };
             let budgets: Vec<_> = store.list(day)?.into_iter().map(|record| {
                 let budget = record.budget;
                 let (period, utc_day) = match budget.period {
@@ -238,19 +240,20 @@ fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
             if let Some(credit) = credit {
                 store.set_credit(provider, account, credit)?;
             }
+            let now = now_ms()?;
             json!({ "credit": store.credit(provider, account)?.map(|credit| json!({
                 "balance_usd_micros": credit.balance,
                 "expires_at_ms": credit.expires_at_ms,
                 "expired": credit.expires_at_ms <= now,
             })) })
         }
-        Request::Reserve(request) => job_json(store.reserve(request, now)?),
+        Request::Reserve(request) => job_json(store.reserve(request, now_ms)?),
         Request::Status(id) => job_json(
             store
                 .status(id)?
                 .ok_or_else(|| StoreError::InvalidInput("unknown job ID".into()))?,
         ),
-        Request::Approve(id, limits) => job_json(store.approve(id, limits, now)?),
+        Request::Approve(id, limits) => job_json(store.approve(id, limits, now_ms)?),
         Request::Deny(id) => job_json(store.deny(id)?),
         Request::Cancel(id) => job_json(store.cancel(id)?),
         Request::Settle(id, cost, net) => job_json(store.settle(id, cost, net)?),
