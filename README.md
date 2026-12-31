@@ -41,6 +41,53 @@ cargo run -p forge-cli -- --version --json
 
 See [merge gate setup](docs/merge-gate.md) for the required checks and repository settings.
 
+## Keep remote accounts in separate profiles
+
+Use a distinct name such as `work` or `personal` for each profile. Profiles
+live under `SUP_DATA_DIR` (default `.supremal`) and do not share account
+bindings or repository caches. The commands that work on a local clone still
+require no account.
+
+For a GitHub account, use its numeric GitHub user ID, not its login or email.
+`connect` uses GitHub CLI 2.103 or later to import the existing login
+without refreshing its credential, verifies its permanent user ID, and
+keeps a separate copy in the operating system credential store.
+Use `--gh-user <login>` to import a non-active login
+without switching accounts in `gh`. On Linux, an available Secret Service
+session and `secret-tool` (from libsecret) are required.
+`sup profile work gh-config github:github.com:123`
+prints the isolated `GH_CONFIG_DIR` that Supremal uses after connecting.
+
+```sh
+sup profile work connect github:github.com:123
+sup profile work bind owner/repo github:github.com:123
+sup profile work fetch github.com owner/repo
+sup profile work open github.com owner/repo
+sup profile work search repo
+sup profile work suggest repo
+sup profile work disconnect github:github.com:123
+```
+
+With more than one account for a host, bind that repository explicitly.
+Disconnecting invalidates the profile cache and deletes Supremal's copy of
+the credential. It does not log out of `gh`, change its active account,
+or remove a credential used outside the profile.
+
+## Explain a change
+
+`sup why <change> --events PATH` explains a pull request from a local JSONL
+or gzip-compressed JSONL replay. Add `--json` for the machine-readable timeline,
+or `--html PATH` to write a single change page to a new file (`--html -` prints it).
+
+```sh
+sup why 4791 --events fixtures/ordinality-2026-12-28/events.jsonl.gz --html 4791.html
+```
+
+The explanation is current as of the end of the replay, not a live GitHub
+read. Missing evidence and unavailable exact job URLs are not inferred.
+An operator can pass the same `--events PATH` at `sup mcp` launch to enable
+replay-backed answers from `forge_why`; clients cannot supply a file path.
+
 ## Stop automation
 
 `sup stop` and `sup resume` use `.supremal/supremal.db` in the current directory

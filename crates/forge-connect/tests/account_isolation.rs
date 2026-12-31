@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use forge_connect::{
     AccountIdentity, CredentialRef, CredentialStore, CredentialStoreError, CredentialToken,
-    DEFAULT_GITHUB_HOST, FetchOutcome, ForgeProvider, GhCliAccountConfig, GhCliTransport,
+    DEFAULT_GITHUB_HOST, FetchOutcome, ForgeProvider, GhCliAccountConfig, GhCliConfigTransport,
     GitHubConnector, GitHubViewerIdentity, GraphQlTransport, InMemoryCredentialStore, RateBudget,
     SCRUBBED_GH_ENV_VARS, TransportError,
 };
@@ -129,7 +129,7 @@ fn gh_cli_transport_sets_config_dir_hostname_and_scrubs_ambient_tokens() {
     assert_eq!(config.hostname(), "ghe.corp.example");
     assert_eq!(config.config_dir(), config_dir.as_path());
 
-    let transport = GhCliTransport::new(config);
+    let transport = GhCliConfigTransport::new(config);
     let cmd = transport.build_command();
 
     let args: Vec<&OsStr> = cmd.get_args().collect();
@@ -164,13 +164,13 @@ fn gh_cli_transport_sets_config_dir_hostname_and_scrubs_ambient_tokens() {
 
 #[test]
 fn gh_cli_transport_rejects_empty_hostname_or_config_dir() {
-    let mut empty_host = GhCliTransport::new(GhCliAccountConfig::new("   ", "/tmp/cfg"));
+    let mut empty_host = GhCliConfigTransport::new(GhCliAccountConfig::new("   ", "/tmp/cfg"));
     let err = empty_host
         .execute("query{viewer{databaseId id}}")
         .unwrap_err();
     assert!(matches!(err, TransportError::Failed(_)));
 
-    let mut empty_dir = GhCliTransport::new(GhCliAccountConfig::github_com(""));
+    let mut empty_dir = GhCliConfigTransport::new(GhCliAccountConfig::github_com(""));
     let err = empty_dir
         .execute("query{viewer{databaseId id}}")
         .unwrap_err();
@@ -355,7 +355,7 @@ fn concurrent_multi_account_connectors_isolate_state_and_rate_budgets() {
             .iter()
             .map(|(account, cli_cfg, db_id, node_id, sha, cost)| {
                 scope.spawn(move || {
-                    let transport = GhCliTransport::new(cli_cfg.clone());
+                    let transport = GhCliConfigTransport::new(cli_cfg.clone());
                     let cmd = transport.build_command();
                     let envs: BTreeMap<_, _> = cmd.get_envs().collect();
                     let actual_cfg_dir = envs
@@ -580,7 +580,7 @@ esac
                 let dir = root.join(name);
                 let gh_path = fake_gh.clone();
                 scope.spawn(move || {
-                    let transport = GhCliTransport::new(GhCliAccountConfig::new(*host, dir))
+                    let transport = GhCliConfigTransport::new(GhCliAccountConfig::new(*host, dir))
                         .with_gh_bin(gh_path);
                     let account = AccountIdentity::github(*host, db_id.to_string());
                     let mut connector =
