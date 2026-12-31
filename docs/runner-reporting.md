@@ -47,7 +47,10 @@ Every report explicitly targets the tested commit, never a moving ref.
 - **GitLab:** Use `host: "gitlab"`, the instance HTTPS origin, and a numeric
   project ID or full project path. Set `SUP_GITLAB_REPORT_TOKEN` to a token for
   the dedicated reporting identity with permission to read and set commit
-  statuses on that project.
+  statuses on that project. Set `source_ref` to the proposal's source branch
+  name (for example, `feature/build`) so GitLab selects its pipeline even
+  if another branch points at the same commit. This is the branch on GitLab,
+  not the mirror's `current_ref`.
 - **Forgejo/Gitea:** Use `host: "forgejo"` or `"gitea"`, the instance HTTPS
   origin and `owner/repo`. Set `SUP_FORGEJO_REPORT_TOKEN` to a token for the
   dedicated reporting identity with permission to read and set commit statuses

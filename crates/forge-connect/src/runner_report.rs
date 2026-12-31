@@ -19,6 +19,7 @@ pub struct Destination {
     host: Host,
     origin: String,
     repository: String,
+    source_ref: Option<String>,
 }
 
 /// A short-lived JWT supplied by the operator's GitHub App signer, not a PAT.
@@ -116,7 +117,21 @@ impl Destination {
             } else {
                 repository.into()
             },
+            source_ref: None,
         })
+    }
+
+    pub fn with_source_ref(mut self, source_ref: &str) -> Result<Self, TransportError> {
+        if self.host != Host::GitLab
+            || source_ref.is_empty()
+            || source_ref
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(failed("invalid GitLab reporting source ref"));
+        }
+        self.source_ref = Some(source_ref.into());
+        Ok(self)
     }
 
     pub fn stream_id(&self, report: &RunnerReport<'_>) -> String {
@@ -126,14 +141,18 @@ impl Destination {
             Host::GitLab => "gitlab",
             Host::Forgejo => "forgejo",
         };
-        fingerprint(&[
+        let fields = [
             host,
             &self.origin,
             &self.repository,
             tested.commit,
             tested.tree,
             report.name(),
-        ])
+        ];
+        match &self.source_ref {
+            Some(source_ref) => fingerprint(&[fields.as_slice(), &[source_ref]].concat()),
+            None => fingerprint(&fields),
+        }
     }
 }
 
@@ -292,7 +311,7 @@ fn send(
             let sha = result.tested.commit;
             let repo = dest.repository.replace('/', "%2F");
             let base = format!("{}/api/v4/projects/{repo}", dest.origin);
-            let wanted = json!({
+            let mut wanted = json!({
                 "name": report.name(),
                 "state": match result.conclusion {
                     Conclusion::Success => "success",
@@ -302,20 +321,20 @@ fn send(
                 "description": summary,
                 "target_url": result.log_url,
             });
-            let statuses = request(
-                transport,
-                "GET",
-                &format!(
-                    "{base}/repository/commits/{sha}/statuses?name={}&order_by=id&sort=desc",
-                    report.name().replace('/', "%2F")
-                ),
-                &auth,
-                None,
-            )?;
-            if let Some(status) = array(&statuses)?
-                .iter()
-                .find(|status| status["name"] == wanted["name"])
-                && status["status"] == wanted["state"]
+            let mut list = format!(
+                "{base}/repository/commits/{sha}/statuses?name={}&order_by=id&sort=desc",
+                report.name().replace('/', "%2F")
+            );
+            if let Some(source_ref) = &dest.source_ref {
+                wanted["ref"] = json!(source_ref);
+                list.push_str("&ref=");
+                list.push_str(&crate::gitlab::segment(source_ref));
+            }
+            let statuses = request(transport, "GET", &list, &auth, None)?;
+            if let Some(status) = array(&statuses)?.iter().find(|status| {
+                status["name"] == wanted["name"]
+                    && (dest.source_ref.is_none() || status["ref"] == wanted["ref"])
+            }) && status["status"] == wanted["state"]
                 && same_details(status, &wanted)
             {
                 return Ok(());

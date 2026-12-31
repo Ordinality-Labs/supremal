@@ -79,6 +79,11 @@ fn report(target: &Path, result: &Path) -> Result<Outcome, Box<dyn std::error::E
         field(&target, "origin")?,
         field(&target, "repository")?,
     )?;
+    let destination = if let Some(source_ref) = target.get("source_ref") {
+        destination.with_source_ref(source_ref.as_str().ok_or("invalid source_ref")?)?
+    } else {
+        destination
+    };
     let repository = Path::new(field(&target, "git_dir")?);
     let commit = resolve(repository, &format!("{reference}^{{commit}}"))?;
     let tree = resolve(repository, &format!("{commit}^{{tree}}"))?;

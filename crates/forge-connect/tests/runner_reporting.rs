@@ -308,6 +308,60 @@ fn status_hosts_use_the_correct_sha_namespace_and_reconcile_a_failed_response() 
 }
 
 #[test]
+fn gitlab_scopes_commit_status_and_retry_to_the_source_ref() {
+    let db = Db::new();
+    let mut store = db.open();
+    let report = report(1, Conclusion::Success, TrustClass::Trusted);
+    let origin = "https://gitlab.example";
+    let target = || Destination::new(Host::GitLab, origin, "123").unwrap();
+    let dest = target().with_source_ref("feature/build+test").unwrap();
+    assert_ne!(dest.stream_id(&report), target().stream_id(&report));
+    assert_ne!(
+        dest.stream_id(&report),
+        target().with_source_ref("main").unwrap().stream_id(&report)
+    );
+    assert!(target().with_source_ref("").is_err());
+    let base = format!("{origin}/api/v4/projects/123");
+    let description = format!("tree={TREE} trust=trusted attempt=1");
+    let mut transport = Script(VecDeque::from([
+        Exchange {
+            method: "GET",
+            url: format!(
+                "{base}/repository/commits/{SHA}/statuses?name=supremal%2Ftrusted%2Fbuild&order_by=id&sort=desc&ref=feature%2Fbuild%2Btest"
+            ),
+            auth: "Bearer fixture",
+            body: None,
+            status: 200,
+            response: json!([{"name": report.name(), "ref": "main", "status": "success",
+                "description": description, "target_url": LOGS}]),
+        },
+        Exchange {
+            method: "POST",
+            url: format!("{base}/statuses/{SHA}"),
+            auth: "Bearer fixture",
+            body: Some(
+                json!({"name": report.name(), "ref": "feature/build+test", "state": "success",
+                "description": description, "target_url": LOGS}),
+            ),
+            status: 201,
+            response: json!({}),
+        },
+    ]));
+    assert_eq!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            Authorization::GitLabToken("fixture"),
+            &report
+        )
+        .unwrap(),
+        Outcome::Delivered
+    );
+    assert!(transport.0.is_empty());
+}
+
+#[test]
 fn rejects_wrong_auth_and_invalid_destinations_without_a_host_call() {
     let db = Db::new();
     let mut store = db.open();
