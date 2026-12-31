@@ -168,6 +168,7 @@ impl WorkPacket {
         ]
         .into_iter()
         .all(|field| field.as_ref().is_some_and(|text| !text.trim().is_empty()))
+            && self.checks.iter().any(|check| !check.trim().is_empty())
             && (self.failure_kind != FailureKind::Conflict || self.conflict.is_some())
     }
 }
@@ -492,6 +493,29 @@ mod tests {
         assert_eq!(
             packet.untrusted_context[1].text,
             "locales/sk-SK.json: [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn requires_at_least_one_verification_check_for_a_complete_packet() {
+        let mut input = input(FailureKind::Test);
+        input.checks.clear();
+        assert!(
+            !build_packet(&input, DEFAULT_MAX_LOG_BYTES)
+                .unwrap()
+                .is_complete()
+        );
+        input.checks.push(" ".into());
+        assert!(
+            !build_packet(&input, DEFAULT_MAX_LOG_BYTES)
+                .unwrap()
+                .is_complete()
+        );
+        input.checks.push("cargo test".into());
+        assert!(
+            build_packet(&input, DEFAULT_MAX_LOG_BYTES)
+                .unwrap()
+                .is_complete()
         );
     }
 }
