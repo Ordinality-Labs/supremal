@@ -397,6 +397,7 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
             title: None,
             status: Some("COMPLETED".to_owned()),
             conclusion: Some("FAILURE".to_owned()),
+            created_at: None,
             started_at: None,
             completed_at: None,
         }],
@@ -414,6 +415,7 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
                 title: None,
                 status: Some("COMPLETED".to_owned()),
                 conclusion: Some("SUCCESS".to_owned()),
+                created_at: None,
                 started_at: None,
                 completed_at: None,
             }],
@@ -481,4 +483,287 @@ fn polling_200_open_changes_stays_under_1000_points_per_hour_and_backs_off() {
     assert_eq!(budget.slowdown_factor(), 2);
     assert_eq!(budget.next_trunk_poll_ms(), 60_000);
     assert_eq!(budget.next_open_changes_poll_ms(), 120_000);
+}
+
+#[test]
+fn queries_request_landing_timestamps_merge_commit_and_status_context_created_at() {
+    let empty_prs = serde_json::json!({
+        "data": {
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": []
+                }
+            }
+        }
+    })
+    .to_string();
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(empty_prs.clone()),
+            Ok(empty_prs),
+            Ok(trunk_page(Some("cursor-1"))),
+            Ok(check_page("second", None)),
+        ]),
+        RateBudget::default_at(0),
+    );
+
+    assert_eq!(connector.fetch_open_changes("o", "r", 0).kind(), "empty");
+    assert_eq!(
+        connector.fetch_closed_history("o", "r", 10, 0).kind(),
+        "empty"
+    );
+    assert_eq!(
+        connector.fetch_trunk_tip("o", "r", "main", 0).kind(),
+        "complete"
+    );
+
+    let queries = connector.into_inner().queries;
+    assert_eq!(queries.len(), 4);
+
+    for pr_query in [&queries[0], &queries[1]] {
+        assert!(pr_query.contains("createdAt"));
+        assert!(pr_query.contains("updatedAt"));
+        assert!(pr_query.contains("mergedAt"));
+        assert!(pr_query.contains("closedAt"));
+        assert!(pr_query.contains("mergeCommit{oid committedDate}"));
+        assert!(pr_query.contains("... on StatusContext{context state createdAt}"));
+    }
+
+    assert!(queries[2].contains("... on StatusContext{context state createdAt}"));
+    assert!(queries[3].contains("... on StatusContext{context state createdAt}"));
+}
+
+#[test]
+fn parses_pr_lifecycle_timestamps_merge_commit_and_status_context_created_at() {
+    let response = serde_json::json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4999, "limit": 5000, "resetAt": "2026-12-31T04:00:00Z"},
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [{
+                        "id": "PR_merged_101",
+                        "number": 101,
+                        "title": "Land feature",
+                        "state": "MERGED",
+                        "url": "https://example/101",
+                        "baseRefName": "main",
+                        "createdAt": "2026-12-30T01:00:00Z",
+                        "updatedAt": "2026-12-30T02:30:00Z",
+                        "mergedAt": "2026-12-30T02:25:00Z",
+                        "closedAt": "2026-12-30T02:25:00Z",
+                        "mergeCommit": {
+                            "oid": "merge-commit-oid",
+                            "committedDate": "2026-12-30T02:25:01Z"
+                        },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": "head-oid-101",
+                                    "committedDate": "2026-12-30T01:05:00Z",
+                                    "statusCheckRollup": {
+                                        "contexts": {
+                                            "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                            "nodes": [
+                                                {
+                                                    "__typename": "CheckRun",
+                                                    "name": "ci/build",
+                                                    "title": "Build passed",
+                                                    "status": "COMPLETED",
+                                                    "conclusion": "SUCCESS",
+                                                    "startedAt": "2026-12-30T01:06:00Z",
+                                                    "completedAt": "2026-12-30T01:12:00Z"
+                                                },
+                                                {
+                                                    "__typename": "StatusContext",
+                                                    "context": "deploy/preview",
+                                                    "state": "SUCCESS",
+                                                    "createdAt": "2026-12-30T01:15:00Z"
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(response)]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete { value, .. } =
+        connector.fetch_closed_history("Ordinality-Labs", "ordinality", 10, 1_000)
+    else {
+        panic!("expected Complete");
+    };
+
+    assert_eq!(value.len(), 1);
+    let pr = &value[0];
+    assert_eq!(pr.number, 101);
+    assert_eq!(pr.created_at.as_deref(), Some("2026-12-30T01:00:00Z"));
+    assert_eq!(pr.updated_at, "2026-12-30T02:30:00Z");
+    assert_eq!(pr.merged_at.as_deref(), Some("2026-12-30T02:25:00Z"));
+    assert_eq!(pr.closed_at.as_deref(), Some("2026-12-30T02:25:00Z"));
+    assert_eq!(pr.merge_commit_oid.as_deref(), Some("merge-commit-oid"));
+    assert_eq!(
+        pr.merge_commit_committed_at.as_deref(),
+        Some("2026-12-30T02:25:01Z")
+    );
+
+    assert_eq!(pr.checks.len(), 2);
+    assert_eq!(
+        pr.checks[0],
+        CheckEntry {
+            name: "ci/build".to_owned(),
+            title: Some("Build passed".to_owned()),
+            status: Some("COMPLETED".to_owned()),
+            conclusion: Some("SUCCESS".to_owned()),
+            created_at: None,
+            started_at: Some("2026-12-30T01:06:00Z".to_owned()),
+            completed_at: Some("2026-12-30T01:12:00Z".to_owned()),
+        }
+    );
+    assert_eq!(
+        pr.checks[1],
+        CheckEntry {
+            name: "deploy/preview".to_owned(),
+            title: None,
+            status: Some("SUCCESS".to_owned()),
+            conclusion: None,
+            created_at: Some("2026-12-30T01:15:00Z".to_owned()),
+            started_at: None,
+            completed_at: None,
+        }
+    );
+    assert_eq!(pr.revisions.len(), 1);
+    assert_eq!(pr.revisions[0].checks, pr.checks);
+}
+
+#[test]
+fn handles_null_and_missing_landing_timestamps_on_open_closed_and_partial_prs() {
+    let response = serde_json::json!({
+        "data": {
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [
+                        {
+                            "id": "PR_open_201",
+                            "number": 201,
+                            "title": "Still open",
+                            "state": "OPEN",
+                            "url": "https://example/201",
+                            "baseRefName": "main",
+                            "createdAt": "2026-12-30T03:00:00Z",
+                            "updatedAt": "2026-12-30T03:10:00Z",
+                            "mergedAt": null,
+                            "closedAt": null,
+                            "mergeCommit": null,
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "oid": "head-oid-201",
+                                        "committedDate": "2026-12-30T03:05:00Z",
+                                        "statusCheckRollup": {
+                                            "contexts": {
+                                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                                "nodes": [{
+                                                    "__typename": "StatusContext",
+                                                    "context": "lint/status",
+                                                    "state": "PENDING",
+                                                    "createdAt": null
+                                                }]
+                                            }
+                                        }
+                                    }
+                                }]
+                            }
+                        },
+                        {
+                            "id": "PR_closed_202",
+                            "number": 202,
+                            "title": "Abandoned",
+                            "state": "CLOSED",
+                            "url": "https://example/202",
+                            "baseRefName": "main",
+                            "createdAt": "2026-12-30T04:00:00Z",
+                            "updatedAt": "2026-12-30T04:30:00Z",
+                            "mergedAt": null,
+                            "closedAt": "2026-12-30T04:30:00Z",
+                            "mergeCommit": null,
+                            "commits": {"nodes": []}
+                        },
+                        {
+                            "number": 203,
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "oid": "head-oid-203",
+                                        "statusCheckRollup": {
+                                            "contexts": {
+                                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                                "nodes": [{
+                                                    "__typename": "StatusContext",
+                                                    "context": "legacy/status",
+                                                    "state": "SUCCESS"
+                                                }]
+                                            }
+                                        }
+                                    }
+                                }]
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(response)]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete { value, .. } = connector.fetch_open_changes("o", "r", 1_000) else {
+        panic!("expected Complete");
+    };
+    assert_eq!(value.len(), 3);
+
+    // Open PR with explicit nulls.
+    let open = &value[0];
+    assert_eq!(open.created_at.as_deref(), Some("2026-12-30T03:00:00Z"));
+    assert!(open.merged_at.is_none());
+    assert!(open.closed_at.is_none());
+    assert!(open.merge_commit_oid.is_none());
+    assert!(open.merge_commit_committed_at.is_none());
+    assert_eq!(open.checks.len(), 1);
+    assert!(open.checks[0].created_at.is_none());
+    assert!(open.checks[0].started_at.is_none());
+    assert!(open.checks[0].completed_at.is_none());
+
+    // Closed unmerged PR.
+    let closed = &value[1];
+    assert_eq!(closed.created_at.as_deref(), Some("2026-12-30T04:00:00Z"));
+    assert!(closed.merged_at.is_none());
+    assert_eq!(closed.closed_at.as_deref(), Some("2026-12-30T04:30:00Z"));
+    assert!(closed.merge_commit_oid.is_none());
+    assert!(closed.merge_commit_committed_at.is_none());
+
+    // Partial/legacy PR omitting all new fields.
+    let partial = &value[2];
+    assert_eq!(partial.number, 203);
+    assert!(partial.created_at.is_none());
+    assert!(partial.merged_at.is_none());
+    assert!(partial.closed_at.is_none());
+    assert!(partial.merge_commit_oid.is_none());
+    assert!(partial.merge_commit_committed_at.is_none());
+    assert_eq!(partial.checks.len(), 1);
+    assert!(partial.checks[0].created_at.is_none());
 }

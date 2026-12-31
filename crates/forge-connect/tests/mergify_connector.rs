@@ -145,6 +145,7 @@ fn breaking_batches_show_linux_static_and_automation_skipped() {
                 title: None,
                 status: Some("COMPLETED".to_owned()),
                 conclusion: c["conclusion"].as_str().map(ToOwned::to_owned),
+                created_at: None,
                 started_at: None,
                 completed_at: None,
             })
@@ -164,6 +165,7 @@ fn cancelled_jobs_count_as_run_but_not_as_batch_failures() {
         title: None,
         status: Some("COMPLETED".to_owned()),
         conclusion: Some(conclusion.to_owned()),
+        created_at: None,
         started_at: None,
         completed_at: None,
     };
@@ -194,6 +196,7 @@ fn parses_batch_members_and_stack_and_preserves_unknown_dequeue_reasons() {
             title: Some("Pull request manually updated".to_owned()),
             status: Some("COMPLETED".to_owned()),
             conclusion: Some("NEUTRAL".to_owned()),
+            created_at: None,
             started_at: Some("2026-12-30T01:00:00Z".to_owned()),
             completed_at: Some("2026-12-30T01:10:00Z".to_owned()),
         },

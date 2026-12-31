@@ -676,6 +676,10 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) {
                 .map(ToOwned::to_owned),
             status,
             conclusion,
+            created_at: node
+                .get("createdAt")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
             started_at: node
                 .get("startedAt")
                 .and_then(Value::as_str)
@@ -715,11 +719,32 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let created_at = node
+        .get("createdAt")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
     let updated_at = node
         .get("updatedAt")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let merged_at = node
+        .get("mergedAt")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let closed_at = node
+        .get("closedAt")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let merge_commit = node.get("mergeCommit");
+    let merge_commit_oid = merge_commit
+        .and_then(|mc| mc.get("oid"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let merge_commit_committed_at = merge_commit
+        .and_then(|mc| mc.get("committedDate"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
 
     let commit = &node["commits"]["nodes"][0]["commit"];
     let head_oid = commit
@@ -764,7 +789,12 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         url,
         head_oid,
         base_ref,
+        created_at,
         updated_at,
+        merged_at,
+        closed_at,
+        merge_commit_oid,
+        merge_commit_committed_at,
         checks,
         checks_complete,
         revisions,
@@ -782,7 +812,7 @@ fn escape_gql(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name title status conclusion startedAt completedAt} ... on StatusContext{context state}}";
+const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name title status conclusion startedAt completedAt} ... on StatusContext{context state createdAt}}";
 
 fn trunk_query(owner: &str, repo: &str, branch: &str) -> String {
     format!(
@@ -801,7 +831,7 @@ fn prs_query(
     cursor: Option<&str>,
 ) -> String {
     format!(
-        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName updatedAt commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
+        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName createdAt updatedAt mergedAt closedAt mergeCommit{{oid committedDate}} commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
         escape_gql(owner),
         escape_gql(repo),
         after_clause(cursor),
