@@ -258,7 +258,11 @@ fn reply(
 ) -> Result<(u16, Value)> {
     use contract::Route::*;
     if let Repos(route) = route {
-        return crate::hosted_repo::reply(route, &state.db, request, params, || {
+        let actor = state
+            .actions
+            .as_ref()
+            .map_or("local", actions::Actions::actor);
+        return crate::hosted_repo::reply(route, &state.db, actor, request, params, || {
             request.body(stream, buffered)
         });
     }

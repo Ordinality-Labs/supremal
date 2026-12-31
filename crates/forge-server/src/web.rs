@@ -328,9 +328,14 @@ impl WebServer {
                         && let Some(route) = hosted_repo::route(&request.method, path)
                     {
                         let result = route.and_then(|route| {
-                            hosted_repo::reply(route, db, &request, Query::parse(query)?, || {
-                                request.body(&mut stream, buffered)
-                            })
+                            hosted_repo::reply(
+                                route,
+                                db,
+                                "local",
+                                &request,
+                                Query::parse(query)?,
+                                || request.body(&mut stream, buffered),
+                            )
                         });
                         return match result {
                             Ok((status, value)) => http::json_reply(&mut stream, status, &value),

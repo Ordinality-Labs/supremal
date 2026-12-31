@@ -10,10 +10,8 @@
     "/v1/repos": {
       "get": {
         "operationId": "listHostedRepositories",
-        "description": "Lists accessible repositories. Deleted repositories are visible only to their owner.",
+        "description": "Lists repositories accessible to the server's authenticated session actor. Deleted repositories are visible only to their owner. The actor cannot be changed per request.",
         "parameters": [
-          { "in": "query", "name": "actor", "schema": { "type": "string", "default": "local" }, "description": "Local session actor; overrides X-Supremal-Actor." },
-          { "in": "header", "name": "X-Supremal-Actor", "schema": { "type": "string" } },
           { "in": "query", "name": "include_deleted", "schema": { "type": "boolean", "default": false } }
         ],
         "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }

@@ -75,6 +75,7 @@ pub(crate) fn route<'a>(method: &str, path: &'a str) -> Option<Result<Route<'a>>
 pub(crate) fn reply(
     route: Route<'_>,
     db: &Path,
+    actor: &str,
     request: &Request,
     query: Query,
     body: impl FnOnce() -> Result<Value>,
@@ -85,10 +86,6 @@ pub(crate) fn reply(
     } else {
         &["actor"]
     })?;
-    let actor = query
-        .get("actor")
-        .or_else(|| request.header("x-supremal-actor"))
-        .unwrap_or("local");
     validate_owner(actor).map_err(|_| Fault::bad_request("invalid actor name"))?;
     let data = match route {
         List => {

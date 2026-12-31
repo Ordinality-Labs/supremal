@@ -148,6 +148,27 @@ fn repository_routes_use_web_session_and_origin_checks() {
     assert!(web_request(&server, "POST", "/api/repos", &headers, body).starts_with("HTTP/1.1 201"));
     assert!(request(&server, "/api/repos/local/Test", &auth).starts_with("HTTP/1.1 200"));
     assert!(request(&server, "/api/repos/local/Test", "").starts_with("HTTP/1.1 401"));
+    forge_store::SqliteStore::open(&database)
+        .unwrap()
+        .create_hosted_repo(
+            "alice",
+            forge_store::hosted_repo::NewHostedRepo {
+                owner: "alice",
+                name: "Test",
+                visibility: Default::default(),
+                description: "",
+            },
+            Default::default(),
+            crate::claims::now_ms(),
+        )
+        .unwrap();
+    let spoof = format!("{auth}X-Supremal-Actor: alice\r\n");
+    let missing = request(&server, "/api/repos/alice/Missing", &auth);
+    assert!(missing.starts_with("HTTP/1.1 404"));
+    assert_eq!(
+        request(&server, "/api/repos/alice/Test?actor=alice", &spoof),
+        missing
+    );
     std::fs::remove_dir_all(directory).unwrap();
 }
 

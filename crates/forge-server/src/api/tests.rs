@@ -262,6 +262,9 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
 
 #[test]
 fn hosted_repository_lifecycle_and_private_lookup() {
+    use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
+    use forge_store::hosted_repo::NewHostedRepo;
+
     let db = Database::new();
     let server = db.bind();
     let call = |method: &str, path: &str, actor: &str, data: Option<Value>| {
@@ -282,20 +285,48 @@ fn hosted_repository_lifecycle_and_private_lookup() {
         (status, serde_json::from_str::<Value>(&body).unwrap())
     };
     assert_eq!(get(&server, "/v1/repos")["data"]["items"], json!([]));
-    let (status, created) = call("POST", "/v1/repos", "alice", Some(json!({"name":"Alpha"})));
-    assert_eq!(status, 201, "{created}");
-    assert_eq!(created["data"]["visibility"], "private");
-    let missing = call("GET", "/v1/repos/alice/missing", "bob", None);
+    SqliteStore::open(&db.0)
+        .unwrap()
+        .create_hosted_repo(
+            "alice",
+            NewHostedRepo {
+                owner: "alice",
+                name: "Alpha",
+                visibility: RepoVisibility::Private,
+                description: "",
+            },
+            RepoLimits::default(),
+            claims::now_ms(),
+        )
+        .unwrap();
+    let missing = call("GET", "/v1/repos/alice/missing", "alice", None);
     assert_eq!(missing.0, 404);
-    assert_eq!(call("GET", "/v1/repos/alice/Alpha", "bob", None), missing);
+    assert_eq!(call("GET", "/v1/repos/alice/Alpha", "alice", None), missing);
     assert_eq!(
-        call("POST", "/v1/repos/alice/Alpha/archive", "bob", None),
+        call("GET", "/v1/repos/alice/Alpha?actor=alice", "alice", None),
+        missing
+    );
+    assert_eq!(
+        call("POST", "/v1/repos/alice/Alpha/archive", "alice", None),
         missing
     );
     assert_eq!(
         call(
             "POST",
-            "/v1/repos/alice/Alpha/rename",
+            "/v1/repos",
+            "alice",
+            Some(json!({"owner":"alice", "name":"Other"}))
+        ),
+        missing
+    );
+    let (status, created) = call("POST", "/v1/repos", "alice", Some(json!({"name":"Alpha"})));
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["data"]["owner"], "local");
+    assert_eq!(created["data"]["visibility"], "private");
+    assert_eq!(
+        call(
+            "POST",
+            "/v1/repos/local/Alpha/rename",
             "alice",
             Some(json!({"new_name":"Beta"}))
         )
@@ -303,33 +334,33 @@ fn hosted_repository_lifecycle_and_private_lookup() {
         200
     );
     assert_eq!(call("GET", "/v1/repos/alice/Alpha", "bob", None), missing);
-    let (_, alias) = call("GET", "/v1/repos/alice/Alpha?actor=alice", "bob", None);
+    let (_, alias) = call("GET", "/v1/repos/local/Alpha?actor=alice", "bob", None);
     assert_eq!(alias["data"]["redirected_from"], "Alpha");
     for (action, state) in [("archive", "archived"), ("unarchive", "active")] {
         let (code, value) = call(
             "POST",
-            &format!("/api/v1/repos/alice/Beta/{action}"),
+            &format!("/api/v1/repos/local/Beta/{action}"),
             "alice",
             None,
         );
         assert_eq!(code, 200, "{value}");
         assert_eq!(value["data"]["state"], state);
     }
-    let (_, deleted) = call("DELETE", "/v1/repos/alice/Beta", "alice", None);
+    let (_, deleted) = call("DELETE", "/v1/repos/local/Beta", "alice", None);
     assert_eq!(deleted["data"]["state"], "deleted");
     assert_eq!(
         call("GET", "/v1/repos?include_deleted=true", "bob", None).1["data"]["items"],
-        json!([])
+        json!([deleted["data"]])
     );
     assert_eq!(
         call("GET", "/v1/repos?include_deleted=true", "alice", None).1["data"]["items"],
         json!([deleted["data"]])
     );
     assert_eq!(
-        call("POST", "/v1/repos/alice/Beta/restore", "alice", None).0,
+        call("POST", "/v1/repos/local/Beta/restore", "alice", None).0,
         200
     );
-    assert_eq!(call("DELETE", "/v1/repos/alice/Beta", "alice", None).0, 200);
+    assert_eq!(call("DELETE", "/v1/repos/local/Beta", "alice", None).0, 200);
     let path = format!(
         "/v1/repos/id/{}/restore",
         created["data"]["id"].as_str().unwrap()
@@ -358,7 +389,7 @@ fn hosted_repository_lifecycle_and_private_lookup() {
         .0,
         201
     );
-    assert_eq!(call("GET", "/v1/repos/alice/Public", "bob", None).0, 200);
+    assert_eq!(call("GET", "/v1/repos/local/Public", "bob", None).0, 200);
 }
 
 #[test]
