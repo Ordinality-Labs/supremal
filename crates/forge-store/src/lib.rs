@@ -3,8 +3,10 @@
 //! All APIs speak in Supremal's own record types so additional backends can be
 //! added in F5 without leaking SQLite details.
 
+pub mod claim;
 pub mod error;
 pub mod migrations;
+mod queue_pauses;
 pub mod records;
 mod rehearsal;
 
@@ -16,6 +18,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub use error::StoreError;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
+pub use queue_pauses::{PersistedQueuePause, queue_pause_warnings};
 pub use records::{
     ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
     Observation, ObservationInput, RecordKind, ViewMeta, sha256_hex,
