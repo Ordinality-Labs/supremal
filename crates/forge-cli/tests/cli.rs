@@ -441,6 +441,84 @@ fn doctor_reports_required_checks_and_no_telemetry() {
 }
 
 #[test]
+fn doctor_reports_storage_roles_and_rejects_invalid_configuration() {
+    let root = std::env::temp_dir().join(format!("sup-doctor-storage-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let doctor = |json, config: Option<&std::path::Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sup"));
+        cmd.arg("doctor")
+            .env("SUP_DATA_DIR", &root)
+            .env_remove("SUP_STORE_PATH");
+        if json {
+            cmd.arg("--json");
+        }
+        if let Some(config) = config {
+            cmd.env("SUPREMAL_STORAGE_CONFIG", config);
+        } else {
+            cmd.env_remove("SUPREMAL_STORAGE_CONFIG");
+        }
+        cmd.output().unwrap()
+    };
+    let human = doctor(false, None);
+    assert!(human.status.success());
+    let human = String::from_utf8(human.stdout).unwrap();
+    let json = doctor(true, None);
+    assert!(json.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let roles = json["data"]["storage"].as_array().unwrap();
+    assert_eq!(roles.len(), 6);
+    for (role, backend, authoritative) in [
+        ("records", "sqlite", true),
+        ("git_data", "bare-git", true),
+        ("files", "filesystem", true),
+        ("relationships", "sqlite-tables", false),
+        ("search", "sqlite-fts", false),
+        ("secrets", "system-credential-store", true),
+    ] {
+        let item = roles.iter().find(|item| item["role"] == role).unwrap();
+        assert_eq!(item["backend"], backend);
+        assert_eq!(item["authoritative"], authoritative);
+        assert!(!item["guarantees"].as_array().unwrap().is_empty());
+        let check = format!("storage_{role}");
+        let authority = if authoritative {
+            "authoritative"
+        } else {
+            "rebuildable"
+        };
+        let value = format!("{backend} ({authority})");
+        assert!(
+            json["data"]["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|finding| finding["check"] == check && finding["value"] == value)
+        );
+        assert!(human.contains(&format!("{check}: ok ({value})")));
+    }
+    std::fs::write(
+        root.join("storage.json"),
+        r#"{"files":{"backend":"not-local"}}"#,
+    )
+    .unwrap();
+    let invalid = doctor(true, None);
+    assert!(!invalid.status.success());
+    let invalid: serde_json::Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert_eq!(invalid["ok"], false);
+    assert!(
+        invalid["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["check"] == "storage_config"
+                && finding["value"].as_str().unwrap().contains("not-local"))
+    );
+    let override_file = root.join("override.json");
+    std::fs::write(&override_file, r#"{"files":{"backend":"filesystem"}}"#).unwrap();
+    assert!(doctor(true, Some(&override_file)).status.success());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn seeded_token_never_appears_in_output() {
     let seeded = "ghp_1234567890abcdefghijklmnopqrstuv";
     let out = run(&["why", seeded, "--json"]);

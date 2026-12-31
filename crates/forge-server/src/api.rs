@@ -16,8 +16,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ctutils::CtEq;
-use forge_store::SqliteStore;
 use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
+use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
 use crate::{claims, views};
@@ -42,6 +42,7 @@ struct State {
     origin: String,
     token: String,
     db: PathBuf,
+    storage: StorageConfig,
     stop: AtomicBool,
     actions: Option<actions::Actions>,
 }
@@ -68,6 +69,8 @@ impl Server {
                 "API bind address must be loopback",
             ));
         }
+        let storage =
+            StorageConfig::load(&StorageConfig::data_root(Some(db))).map_err(io::Error::other)?;
         let listener = TcpListener::bind(addr)?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -85,6 +88,7 @@ impl Server {
             origin: format!("http://{addr}"),
             token,
             db: db.to_owned(),
+            storage,
             stop: AtomicBool::new(false),
             actions,
         });
@@ -271,6 +275,7 @@ fn reply(
         Incidents => views::incidents(),
         Doctor => views::doctor(
             SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
+            Ok(&state.storage),
         ),
         Landing => views::landing_report(),
         OpenApi => openapi_document(),

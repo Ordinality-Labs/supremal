@@ -21,7 +21,7 @@ use crate::contract::{
     ListChangedRequest, RecordRef, denied_read, repository_parts, unsupported_action,
     valid_identifier,
 };
-use crate::credentials::{CredentialStore, SystemCredentials};
+use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
 use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
     RevisionRecord, TransportError, TrunkTip,
@@ -134,6 +134,22 @@ fn reported_check_run(
     }
 }
 
+struct UnavailableCredentials(String);
+
+impl CredentialStore for UnavailableCredentials {
+    fn get(&self, _key: &str) -> Result<String, TransportError> {
+        Err(TransportError::Failed(self.0.clone()))
+    }
+
+    fn set(&self, _key: &str, _token: &str) -> Result<(), TransportError> {
+        Err(TransportError::Failed(self.0.clone()))
+    }
+
+    fn delete(&self, _key: &str) -> Result<(), TransportError> {
+        Err(TransportError::Failed(self.0.clone()))
+    }
+}
+
 /// Executes GraphQL queries through the installed `gh` CLI bound to a single
 /// account's isolated `GH_CONFIG_DIR` and cooperative [`CancellationToken`].
 ///
@@ -169,7 +185,7 @@ impl GhCliTransport {
             handle: None,
             cancel: CancellationToken::new(),
             executable: "gh".into(),
-            credentials: Arc::new(SystemCredentials),
+            credentials: Arc::new(SystemSecretStore::new().map_err(transport_error)?),
         })
     }
 
@@ -190,13 +206,17 @@ impl GhCliTransport {
             .unwrap_or_else(|| {
                 AccountId::new("github", "github.com", "0").expect("valid fallback account id")
             });
+        let credentials: Arc<dyn CredentialStore> = match SystemSecretStore::new() {
+            Ok(store) => Arc::new(store),
+            Err(err) => Arc::new(UnavailableCredentials(transport_error(err).to_string())),
+        };
         Self {
             profile: None,
             account: account_id,
             handle: Some(account),
             cancel,
             executable: gh_bin.into(),
-            credentials: Arc::new(SystemCredentials),
+            credentials,
         }
     }
 
