@@ -8,97 +8,6 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
 use crate::{ActionRecord, NewActionLogEntry, SqliteStore, StoreError};
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{DerivedRecord, ObservationInput, RecordKind};
-
-    #[test]
-    fn locked_sqlite_defers_cleanup_but_never_reenables_automation() {
-        let db = crate::tests::temp_db("locked-stop");
-        let mut store = SqliteStore::open(&db).unwrap();
-        let tx = store
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .unwrap();
-        let start = Instant::now();
-        assert!(
-            SqliteStore::stop_at_path(&db, 42, "operator", "outage")
-                .unwrap()
-                .is_err()
-        );
-        assert!(start.elapsed() < Duration::from_secs(5));
-        drop(tx);
-        assert!(store.is_automation_stopped().unwrap());
-        drop(store);
-        let mut store = SqliteStore::open(&db).unwrap();
-        assert!(store.is_automation_stopped().unwrap());
-        let reason: String = store
-            .conn
-            .query_row("SELECT reason FROM automation_state", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(reason, "outage");
-        store.resume_automation(ActorRole::Human).unwrap();
-        assert!(!store.is_automation_stopped().unwrap());
-        drop(store);
-        let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
-        crate::tests::cleanup(&db);
-    }
-
-    #[test]
-    fn a_revoked_claim_cannot_reappear_after_view_rebuild_and_resume() {
-        let db = crate::tests::temp_db("revoked-claim");
-        let mut store = SqliteStore::open(&db).unwrap();
-        let add = |store: &mut SqliteStore, payload: &str| {
-            store
-                .append_observation(&ObservationInput {
-                    provider: "local".to_owned(),
-                    instance: "test".to_owned(),
-                    account: "test".to_owned(),
-                    native_id: payload.to_owned(),
-                    observed_at_ms: 1,
-                    occurred_at_ms: 1,
-                    payload_digest: crate::sha256_hex(payload.as_bytes()),
-                    payload: payload.to_owned(),
-                })
-                .unwrap();
-        };
-        let project = |obs: &crate::Observation| {
-            vec![DerivedRecord {
-                kind: RecordKind::Claim,
-                id: obs.native_id.clone(),
-                source_seq: obs.seq,
-                payload: obs.payload.clone(),
-            }]
-        };
-        add(&mut store, "old");
-        store.rebuild_views(1, project).unwrap();
-        assert_eq!(store.list_view_records(RecordKind::Claim).unwrap().len(), 1);
-        assert_eq!(
-            SqliteStore::stop_at_path(&db, 2, "operator", "test")
-                .unwrap()
-                .unwrap()
-                .revoked_claims,
-            1
-        );
-        assert!(
-            store
-                .list_view_records(RecordKind::Claim)
-                .unwrap()
-                .is_empty()
-        );
-        store.resume_automation(ActorRole::Human).unwrap();
-        add(&mut store, "new");
-        store.rebuild_views(1, project).unwrap();
-        let claims = store.list_view_records(RecordKind::Claim).unwrap();
-        assert_eq!(claims.len(), 1);
-        assert_eq!(claims[0].id, "new");
-        drop(store);
-        let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
-        crate::tests::cleanup(&db);
-    }
-}
-
 /// Held only through local dispatch, never while waiting for a host response.
 pub struct AutomationFence(File);
 
@@ -411,5 +320,96 @@ impl SqliteStore {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DerivedRecord, ObservationInput, RecordKind};
+
+    #[test]
+    fn locked_sqlite_defers_cleanup_but_never_reenables_automation() {
+        let db = crate::tests::temp_db("locked-stop");
+        let mut store = SqliteStore::open(&db).unwrap();
+        let tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let start = Instant::now();
+        assert!(
+            SqliteStore::stop_at_path(&db, 42, "operator", "outage")
+                .unwrap()
+                .is_err()
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(tx);
+        assert!(store.is_automation_stopped().unwrap());
+        drop(store);
+        let mut store = SqliteStore::open(&db).unwrap();
+        assert!(store.is_automation_stopped().unwrap());
+        let reason: String = store
+            .conn
+            .query_row("SELECT reason FROM automation_state", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(reason, "outage");
+        store.resume_automation(ActorRole::Human).unwrap();
+        assert!(!store.is_automation_stopped().unwrap());
+        drop(store);
+        let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn a_revoked_claim_cannot_reappear_after_view_rebuild_and_resume() {
+        let db = crate::tests::temp_db("revoked-claim");
+        let mut store = SqliteStore::open(&db).unwrap();
+        let add = |store: &mut SqliteStore, payload: &str| {
+            store
+                .append_observation(&ObservationInput {
+                    provider: "local".to_owned(),
+                    instance: "test".to_owned(),
+                    account: "test".to_owned(),
+                    native_id: payload.to_owned(),
+                    observed_at_ms: 1,
+                    occurred_at_ms: 1,
+                    payload_digest: crate::sha256_hex(payload.as_bytes()),
+                    payload: payload.to_owned(),
+                })
+                .unwrap();
+        };
+        let project = |obs: &crate::Observation| {
+            vec![DerivedRecord {
+                kind: RecordKind::Claim,
+                id: obs.native_id.clone(),
+                source_seq: obs.seq,
+                payload: obs.payload.clone(),
+            }]
+        };
+        add(&mut store, "old");
+        store.rebuild_views(1, project).unwrap();
+        assert_eq!(store.list_view_records(RecordKind::Claim).unwrap().len(), 1);
+        assert_eq!(
+            SqliteStore::stop_at_path(&db, 2, "operator", "test")
+                .unwrap()
+                .unwrap()
+                .revoked_claims,
+            1
+        );
+        assert!(
+            store
+                .list_view_records(RecordKind::Claim)
+                .unwrap()
+                .is_empty()
+        );
+        store.resume_automation(ActorRole::Human).unwrap();
+        add(&mut store, "new");
+        store.rebuild_views(1, project).unwrap();
+        let claims = store.list_view_records(RecordKind::Claim).unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].id, "new");
+        drop(store);
+        let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
+        crate::tests::cleanup(&db);
     }
 }
