@@ -1,0 +1,35 @@
+{
+  "source": {
+    "repository": "Ordinality-Labs/ordinality",
+    "head_sha": "628e9a62e3edff15302dc28a9d4418ae164aaa2c",
+    "run_id": "52805143944",
+    "run_attempt": 1
+  },
+  "attempts": [
+    {
+      "id": "163454867877",
+      "check": "check (windows shard 2)",
+      "exit_reason": "failed",
+      "diagnostics": [
+        "FAIL [   0.523s] (518/804) pqvcs-hosted-service::integration unit::appliance_keepalive::benchmark_50_request_burst_keepalive_reduces_handshakes_and_latency\nexpected lower p50 latency with keep-alive (before=2.5464ms, after=2.5716ms)"
+      ]
+    },
+    {
+      "id": "163454868004",
+      "check": "check (windows shard 6)",
+      "exit_reason": "failed",
+      "diagnostics": [
+        "FAIL [   3.674s] (509/804) pqvcs-hosted-service::integration unit::appliance_admin_scim::audit_query_format_jsonl_reduces_payload_and_limit_stops_early_on_large_log\nexpected limit=5 (900.6341ms) to be faster than full default scan (608.5044ms)"
+      ]
+    },
+    {
+      "id": "163454867894",
+      "check": "check (windows shard 7)",
+      "exit_reason": "failed",
+      "diagnostics": [
+        "FAIL [   0.047s] (473/807) pqvcs-hosted-client https_pool_tests::https_client_reuses_pooled_tls13_stream_handles_chunked_and_retries_stale_socket\nthird request must recover from stale pooled socket: Io(\"An established connection was aborted by the software in your host machine. (os error 10053)\")",
+        "FAIL [   0.642s] (509/807) pqvcs-hosted-service::integration unit::appliance_keepalive::admin_client_reuses_pooled_tls13_stream_and_recovers_after_server_idle_close\nadmin_client must transparently retry once on stale pooled socket: \"read remote admin HTTP response: An established connection was aborted by the software in your host machine. (os error 10053)\""
+      ]
+    }
+  ]
+}

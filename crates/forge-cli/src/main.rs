@@ -2,15 +2,20 @@ use std::env;
 use std::process::ExitCode;
 
 use forge_server::views::{self, redact_secrets};
+use forge_store::{SqliteStore, StorageConfig};
 
 mod auth;
 mod claim;
+mod classify;
+mod diff;
 mod fixture;
 mod packet;
 mod profile;
 mod refresh;
 mod rehearsal;
+mod result;
 mod review;
+mod routing;
 mod serve;
 mod stop;
 mod suggest;
@@ -44,11 +49,14 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "auth" => return auth::run(&args[1..]),
+        "classify" => return classify::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
+        "result" => return result::run(&args[1..]),
         "reviews" => return review::run(&args[1..]),
+        "route-sim" => return routing::run(&args[1..]),
         _ => {}
     }
 
@@ -94,6 +102,9 @@ fn main() -> ExitCode {
     }
     if command == "packet" {
         return packet::run(rest);
+    }
+    if command == "diff" {
+        return diff::run(rest);
     }
     if command == "refresh" {
         return refresh::run(rest);
@@ -319,7 +330,10 @@ fn cmd_incident(json: bool) -> ExitCode {
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {
-    let response = views::doctor(forge_store::queue_pause_warnings());
+    let config = StorageConfig::load(&StorageConfig::data_root(
+        SqliteStore::configured_path().as_deref(),
+    ));
+    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref());
     if json {
         println!("{response}");
     } else {
@@ -346,7 +360,11 @@ fn cmd_doctor(json: bool) -> ExitCode {
             }
         }
     }
-    ExitCode::from(EXIT_OK)
+    ExitCode::from(if response["ok"] == true {
+        EXIT_OK
+    } else {
+        EXIT_FAILED
+    })
 }
 
 fn cmd_report_landing(json: bool) -> ExitCode {

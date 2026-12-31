@@ -12,6 +12,7 @@ use forge_core::redact::redact_secrets;
 use serde_json::Value;
 
 use crate::action::Dispatch;
+use crate::ci_evidence::{CommitObject, TestedCandidate, is_oid};
 use crate::contract::{
     ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
     ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
@@ -26,6 +27,32 @@ pub const DEFAULT_MERGIFY_API_VERSION: &str = "2026-11-16";
 pub const MERGIFY_CHECK_NAME: &str = "Mergify Merge Queue";
 /// Conclusions treated as batch failures.
 const FAILURE_CONCLUSIONS: &[&str] = &["FAILURE", "TIMED_OUT", "ACTION_REQUIRED"];
+
+/// Resolve a job on Mergify's batch draft or GitHub's test merge of that draft.
+/// The draft SHA and base must come from the batch snapshot for this run.
+pub fn resolve_batch_candidate(
+    batch_draft_sha: Option<&str>,
+    batch_base_sha: Option<&str>,
+    checkout_sha: &str,
+    object: Option<&CommitObject>,
+) -> TestedCandidate {
+    let batch_draft_sha = batch_draft_sha.filter(|oid| is_oid(oid));
+    if batch_draft_sha == Some(checkout_sha) {
+        return TestedCandidate::resolve(batch_draft_sha, batch_base_sha, object);
+    }
+    let Some(object) = object.filter(|object| object.oid == checkout_sha) else {
+        return TestedCandidate::default();
+    };
+    match object.parents.as_slice() {
+        [base, draft]
+            if Some(draft.as_str()) == batch_draft_sha
+                && batch_base_sha.is_none_or(|expected| expected == base) =>
+        {
+            TestedCandidate::resolve(Some(checkout_sha), Some(base), Some(object))
+        }
+        _ => TestedCandidate::default(),
+    }
+}
 
 /// Outcome of a single merge-queue batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
