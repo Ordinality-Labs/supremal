@@ -34,6 +34,13 @@ impl BareGitDataStore {
         Self::descriptor().validate()?;
         let path = std::path::absolute(path)?;
         if !path.join("HEAD").try_exists()? {
+            let mut ancestor = path.parent();
+            while let Some(dir) = ancestor {
+                if dir.try_exists()? {
+                    break;
+                }
+                ancestor = dir.parent();
+            }
             if path.try_exists()? && std::fs::read_dir(&path)?.next().transpose()?.is_some() {
                 return Err(backend(
                     "refusing to initialize Git in a nonempty directory",
@@ -45,6 +52,24 @@ impl BareGitDataStore {
                 command.arg(format!("--ref-format={format}"));
             }
             checked(command.arg("--").arg(&path).output()?)?;
+            sync_file(&path.join("HEAD"))?;
+            sync_file(&path.join("config"))?;
+            for directory in ["objects/info", "objects/pack", "objects", "refs"] {
+                sync_dir(&path.join(directory))?;
+            }
+            let reftable = path.join("reftable");
+            if reftable.try_exists()? {
+                for entry in std::fs::read_dir(&reftable)? {
+                    sync_file(&entry?.path())?;
+                }
+                sync_dir(&reftable)?;
+            }
+            for directory in path.ancestors() {
+                sync_dir(directory)?;
+                if Some(directory) == ancestor {
+                    break;
+                }
+            }
         }
         let store = Self(path);
         if output_str(&store.run(&["rev-parse", "--is-bare-repository"])?)?.trim_end() != "true" {
