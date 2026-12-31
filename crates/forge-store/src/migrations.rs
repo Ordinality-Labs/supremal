@@ -442,6 +442,7 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                     reason TEXT,
                     reserved_money INTEGER,
                     reserved_minutes INTEGER,
+                    reserved_credit INTEGER NOT NULL DEFAULT 0 CHECK (reserved_credit >= 0),
                     actual_money INTEGER,
                     actual_minutes INTEGER,
                     actual_net INTEGER

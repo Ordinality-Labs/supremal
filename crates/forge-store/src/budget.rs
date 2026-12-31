@@ -231,27 +231,41 @@ impl BudgetStore {
             credit.is_some(),
             matching,
         );
-        let (state, reason, money, minutes) = if reasons.is_empty() {
-            (JobState::Reserved, None, estimate_money, estimate_minutes)
-        } else {
-            let reasons: Vec<_> = reasons.into_iter().map(reason_text).collect();
-            (
-                JobState::PendingApproval,
-                Some(reasons.join("; ")),
-                None,
-                None,
-            )
-        };
+        let (state, reason, money, minutes, credit_revision, reserved_credit) =
+            if reasons.is_empty() {
+                let reserved_credit = estimate
+                    .list_money
+                    .zip(estimate.net_money)
+                    .map_or(0, |(list, net)| list - net);
+                (
+                    JobState::Reserved,
+                    None,
+                    estimate_money,
+                    estimate_minutes,
+                    credit.map(|snapshot| snapshot.revision),
+                    sql_amount(reserved_credit)?,
+                )
+            } else {
+                let reasons: Vec<_> = reasons.into_iter().map(reason_text).collect();
+                (
+                    JobState::PendingApproval,
+                    Some(reasons.join("; ")),
+                    None,
+                    None,
+                    None,
+                    0,
+                )
+            };
         tx.execute(
             "INSERT INTO spending_jobs (
                 id, day, repository, provider, agent, account, state, estimate_money,
                 estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes,
-                credit_revision
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                credit_revision, reserved_credit
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![job.id, day, job.repository, job.provider, job.agent, job.account,
                     state.as_str(), estimate_money, estimate_minutes, estimate.net_money.map(sql_amount).transpose()?,
                     credit.map(|snapshot| snapshot.credit.expires_at_ms), reason, money, minutes,
-                    credit.map(|snapshot| snapshot.revision)],
+                    credit_revision, reserved_credit],
         )?;
         finish(tx, job.id)
     }
@@ -264,14 +278,28 @@ impl BudgetStore {
         now: impl FnOnce() -> Result<i64, StoreError>,
     ) -> Result<Job, StoreError> {
         let tx = self.write()?;
-        let day = day_at(now()?)?;
+        let now_ms = now()?;
+        let day = day_at(now_ms)?;
         let job = require_state(&tx, id, JobState::PendingApproval)?;
         let money = approved_limit(ceilings.money, job.estimate.list_money, "money")?;
         let minutes = approved_limit(ceilings.minutes, job.estimate.minutes, "minutes")?;
+        let credit = read_credit(&tx, &job.provider, &job.account)?;
+        let held = account_holds(&tx, &job.provider, &job.account, credit)?;
+        let reserved_credit = credit
+            .map_or(0, |snapshot| snapshot.credit.available(now_ms, held.money))
+            .min(money);
         tx.execute(
             "UPDATE spending_jobs SET state = 'reserved', day = ?2,
-                 reserved_money = ?3, reserved_minutes = ?4 WHERE id = ?1",
-            params![id, day, sql_amount(money)?, sql_amount(minutes)?],
+                 reserved_money = ?3, reserved_minutes = ?4, credit_revision = ?5,
+                 reserved_credit = ?6 WHERE id = ?1",
+            params![
+                id,
+                day,
+                sql_amount(money)?,
+                sql_amount(minutes)?,
+                credit.map(|snapshot| snapshot.revision),
+                sql_amount(reserved_credit)?
+            ],
         )?;
         finish(tx, id)
     }
@@ -423,7 +451,7 @@ fn account_holds(
 ) -> Result<Usage, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT reserved_minutes, CASE WHEN credit_revision = ?3
-             THEN COALESCE(estimate_money - estimate_net, 0) ELSE 0 END
+             THEN reserved_credit ELSE 0 END
          FROM spending_jobs WHERE provider = ?1 AND account = ?2 AND state = 'reserved'",
     )?;
     let mut rows = stmt.query((provider, account, credit.map(|snapshot| snapshot.revision)))?;
@@ -623,6 +651,50 @@ mod tests {
             balance,
             expires_at_ms,
         }
+    }
+
+    #[test]
+    fn approval_holds_newly_available_credit_without_changing_the_original_estimate() {
+        let db = temp_db("approval-credit");
+        let mut store = BudgetStore::open(&db).unwrap();
+        store
+            .set_budget(
+                DAILY,
+                Limits {
+                    money: Some(10),
+                    minutes: None,
+                },
+            )
+            .unwrap();
+        store
+            .set_credit("ci", "account", credit(6, NOW + 40))
+            .unwrap();
+        let now = || Ok(NOW);
+        let first = store.reserve(job("first"), now).unwrap();
+        assert_eq!(first.estimate.net_money, Some(4));
+        let pending = store.reserve(job("pending"), now).unwrap();
+        assert_eq!(pending.state, JobState::PendingApproval);
+        assert_eq!(pending.estimate.net_money, Some(10));
+
+        store.cancel("first").unwrap();
+        let approved = store.approve("pending", Limits::default(), now).unwrap();
+        assert_eq!(approved.state, JobState::Reserved);
+        assert_eq!(approved.estimate, pending.estimate);
+        store.set_budget(DAILY, LIMITS).unwrap();
+        let later = store.reserve(job("later"), now).unwrap();
+        assert_eq!(later.state, JobState::Reserved);
+        assert_eq!(later.estimate.net_money, Some(10));
+        store.cancel("pending").unwrap();
+        assert_eq!(
+            store
+                .reserve(job("released"), now)
+                .unwrap()
+                .estimate
+                .net_money,
+            Some(4)
+        );
+        drop(store);
+        cleanup(&db);
     }
 
     #[test]
