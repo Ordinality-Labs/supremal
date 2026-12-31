@@ -10,7 +10,8 @@ use crate::records::{RecordKind, sha256_hex};
 /// Current schema version understood by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
 
-pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 20;
+pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 21;
+pub(crate) const RATE_BUDGET_SCHEMA_VERSION: u32 = 20;
 pub(crate) const RUNNER_REPORT_SCHEMA_VERSION: u32 = 19;
 pub(crate) const RUNNER_SCHEMA_VERSION: u32 = 18;
 const BUDGET_SCHEMA_VERSION: u32 = 17;
@@ -48,7 +49,7 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
     let mut version = current;
     while version < CURRENT_SCHEMA_VERSION {
         let next = version + 1;
-        if version > 0 {
+        if current > 0 {
             let backup = backup_path_for(db_path, version);
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             std::fs::copy(db_path, &backup)?;
@@ -491,8 +492,8 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                     PRIMARY KEY (owner_canonical, canonical_name)
                 );
                 CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
-                INSERT OR IGNORE INTO schema_migrations (version) VALUES (20);
-                PRAGMA user_version = 20;",
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (21);
+                PRAGMA user_version = 21;",
             )?;
             tx.commit()
         }
@@ -599,6 +600,34 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 PRAGMA user_version = 19;",
             )?;
             tx.commit()
+        }
+        RATE_BUDGET_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS rate_budgets (
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    hourly_limit INTEGER NOT NULL,
+                    window_start_ms INTEGER NOT NULL,
+                    spent INTEGER NOT NULL,
+                    last_remaining INTEGER,
+                    remote_limit INTEGER,
+                    reset_at_ms INTEGER,
+                    reset_at_raw TEXT,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (provider, instance, account)
+                );
+                "#,
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?1)",
+                [version],
+            )?;
+            tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+            tx.commit()?;
+            Ok(())
         }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
@@ -979,7 +1008,8 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "DROP TABLE runner_report_deliveries;
+                "DROP TABLE IF EXISTS rate_budgets;
+             DROP TABLE runner_report_deliveries;
              DROP TABLE runner_job_logs;
              DROP TABLE runner_jobs;
              DROP TABLE runners;

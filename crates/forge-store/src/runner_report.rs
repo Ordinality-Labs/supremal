@@ -108,8 +108,9 @@ mod tests {
         let old = SqliteStore::open(&db).unwrap();
         old.conn
             .execute_batch(
-                "DROP TABLE hosted_repo_redirects;
-              DROP TABLE hosted_repos;
+                "DROP TABLE IF EXISTS hosted_repo_redirects;
+              DROP TABLE IF EXISTS hosted_repos;
+              DROP TABLE IF EXISTS rate_budgets;
               DROP TABLE runner_report_deliveries;
               DELETE FROM schema_migrations WHERE version > 18;
               PRAGMA user_version = 18;
