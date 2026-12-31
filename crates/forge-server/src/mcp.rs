@@ -74,6 +74,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
             r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"{MCP_PROTOCOL_VERSION}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"sup","version":"0.1.0"}}}}}}"#
         ),
         "notifications/initialized" => return None,
+        "ping" => format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#),
         "tools/list" => format!(
             r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}}]}}}}"#
         ),
@@ -353,6 +354,15 @@ mod tests {
     use forge_core::packet::redact_secrets as redact_log_secrets;
 
     use super::*;
+
+    #[test]
+    fn ping_returns_an_empty_success_result() {
+        let response = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":"probe","method":"ping"}"#);
+        assert_eq!(
+            response.as_deref(),
+            Some(r#"{"jsonrpc":"2.0","id":"probe","result":{}}"#)
+        );
+    }
 
     #[test]
     fn exposes_only_read_only_tools() {

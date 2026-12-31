@@ -142,6 +142,7 @@ fn sup_mcp_uses_session_identity_and_shares_cli_claims() {
         call(5, "forge_heartbeat", json!({"claim_id":1,"ttl_ms":300000})),
         call(6, "forge_claims", json!({})),
         call(7, "forge_release", json!({"claim_id":1})),
+        json!({"jsonrpc":"2.0","id":"probe","method":"ping"}),
     ] {
         writeln!(stdin, "{request}").unwrap();
     }
@@ -153,7 +154,8 @@ fn sup_mcp_uses_session_identity_and_shares_cli_claims() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(lines.len(), 7);
+    assert_eq!(lines.len(), 8);
+    assert_eq!(lines[7], json!({"jsonrpc":"2.0","id":"probe","result":{}}));
     assert!(
         lines[0]["result"]["tools"]
             .as_array()
