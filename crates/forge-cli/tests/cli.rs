@@ -1,5 +1,12 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+use forge_core::next_step::NEXT_STEP_TABLE;
+use forge_store::{DerivedRecord, ObservationInput, RecordKind, SqliteStore, sha256_hex};
+use serde_json::Value;
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
@@ -7,10 +14,10 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::windows::ffi::OsStringExt;
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ord-forge"))
+    Command::new(env!("CARGO_BIN_EXE_sup"))
         .args(args)
         .output()
-        .expect("run ord-forge")
+        .expect("run sup")
 }
 
 #[test]
@@ -104,7 +111,7 @@ fn non_unicode_argument_exits_with_usage_error() {
     #[cfg(windows)]
     let invalid = std::ffi::OsString::from_wide(&[0xd800]);
 
-    let out = Command::new(env!("CARGO_BIN_EXE_ord-forge"))
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
         .arg("why")
         .arg(invalid)
         .output()
@@ -161,4 +168,371 @@ fn next_json_completes_under_200ms() {
         "next --json took {}ms (budget 200ms)",
         elapsed.as_millis()
     );
+}
+
+static NEXT_TEST_DB_ID: AtomicU64 = AtomicU64::new(0);
+
+fn temp_store_path(label: &str) -> PathBuf {
+    let id = NEXT_TEST_DB_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "supremal-cli-next-{label}-{}-{id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("forge.db")
+}
+
+fn cleanup_store(db: &Path) {
+    if let Some(parent) = db.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+fn seed_store(path: &Path, entries: &[(RecordKind, &str, i64, &str)]) {
+    let mut store = SqliteStore::open(path).unwrap();
+    for (idx, (kind, id, observed_at_ms, payload)) in entries.iter().enumerate() {
+        let native_id = format!("{}|{id}|{idx}", kind.as_str());
+        store
+            .append_observation(&ObservationInput {
+                provider: "github".to_owned(),
+                instance: "github.com".to_owned(),
+                account: "acct-1".to_owned(),
+                native_id,
+                observed_at_ms: *observed_at_ms,
+                occurred_at_ms: *observed_at_ms,
+                payload_digest: sha256_hex(payload.as_bytes()),
+                payload: (*payload).to_owned(),
+            })
+            .unwrap();
+    }
+
+    store
+        .rebuild_views(1, |obs| {
+            let mut parts = obs.native_id.splitn(3, '|');
+            let kind_str = parts.next().unwrap();
+            let id = parts.next().unwrap();
+            let kind = RecordKind::parse(kind_str).unwrap();
+            vec![DerivedRecord {
+                kind,
+                id: id.to_owned(),
+                source_seq: obs.seq,
+                payload: obs.payload.clone(),
+            }]
+        })
+        .unwrap();
+}
+
+fn assert_matches_next_schema(doc: &Value) {
+    let schema_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/schemas/next.schema.json");
+    let schema: Value =
+        serde_json::from_str(&std::fs::read_to_string(schema_path).unwrap()).unwrap();
+
+    assert_eq!(schema["title"], "sup next");
+    assert_eq!(doc["schema"], schema["properties"]["schema"]["const"]);
+    assert_eq!(doc["command"], schema["properties"]["command"]["const"]);
+    assert!(doc["ok"].is_boolean());
+
+    let data = doc["data"].as_object().expect("data must be object");
+    for req in schema["properties"]["data"]["required"].as_array().unwrap() {
+        let key = req.as_str().unwrap();
+        assert!(data.contains_key(key), "missing required data field {key}");
+    }
+
+    let item_schema = &schema["properties"]["data"]["properties"]["items"]["items"];
+    let required_item_keys: HashSet<&str> = item_schema["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let allowed_steps: HashSet<&str> = item_schema["properties"]["step"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let allowed_actors: HashSet<&str> = item_schema["properties"]["actor"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+
+    let items = data["items"].as_array().expect("items must be array");
+    assert_eq!(data["shown"].as_u64().unwrap() as usize, items.len());
+    for item in items {
+        let obj = item.as_object().expect("item must be object");
+        let actual_keys: HashSet<&str> = obj.keys().map(String::as_str).collect();
+        assert_eq!(
+            actual_keys, required_item_keys,
+            "item keys must exactly match schema required keys"
+        );
+        assert!(obj["change"].is_string());
+        assert!(allowed_steps.contains(obj["step"].as_str().unwrap()));
+        assert!(obj["reason_code"].is_string());
+        assert!(obj["message"].is_string());
+        assert!(allowed_actors.contains(obj["actor"].as_str().unwrap()));
+        assert!(obj["evidence_age_ms"].as_u64().is_some());
+        assert!(obj["do_not_push"].is_boolean());
+    }
+}
+
+#[test]
+fn next_evaluates_all_eight_decision_rules_from_store_and_validates_schema() {
+    let db_incident = temp_store_path("all-rules-incident");
+    seed_store(
+        &db_incident,
+        &[
+            (
+                RecordKind::Verdict,
+                "trunk:unit",
+                100_000,
+                r#"{"scope":"trunk","check":"unit","verdict":"pass","observed_at_ms":100000}"#,
+            ),
+            (
+                RecordKind::Verdict,
+                "trunk:ratchet",
+                100_000,
+                r#"{"scope":"trunk","check":"ratchet","verdict":"fail","observed_at_ms":100000}"#,
+            ),
+            (
+                RecordKind::Incident,
+                "inc-ratchet",
+                100_000,
+                r#"{"state":"open","check":"ratchet","repair_changes":["pr-04-repair"]}"#,
+            ),
+            // Rule 1: data_missing_or_stale
+            (
+                RecordKind::Change,
+                "pr-01-stale",
+                90_000,
+                r#"{"state":"open","data_missing_or_stale":true,"evidence_age_ms":15000}"#,
+            ),
+            // Rule 2: own_check_failed (fails `unit` which passes on trunk)
+            (
+                RecordKind::Change,
+                "pr-02-own-fail",
+                95_000,
+                r#"{"state":"open","checks":[{"name":"unit","verdict":"fail"}],"queued":true,"evidence_age_ms":5000}"#,
+            ),
+            // Rule 3: conflicts_with_trunk
+            (
+                RecordKind::Change,
+                "pr-03-conflict",
+                96_000,
+                r#"{"state":"open","conflicts_with_trunk":true,"evidence_age_ms":4000}"#,
+            ),
+            // Rule 4: repairs_open_incident (referenced by incident's repair_changes)
+            (
+                RecordKind::Change,
+                "pr-04-repair",
+                97_000,
+                r#"{"state":"open","evidence_age_ms":3000}"#,
+            ),
+            // Rule 5: open_incident (queued change failing ratchet which is broken on trunk)
+            (
+                RecordKind::Change,
+                "pr-05-incident-wait",
+                98_000,
+                r#"{"state":"open","checks":[{"name":"ratchet","verdict":"fail"}],"queued":true,"evidence_age_ms":2000}"#,
+            ),
+            // Closed change must be excluded
+            (
+                RecordKind::Change,
+                "pr-99-merged",
+                99_000,
+                r#"{"state":"merged","evidence_age_ms":1000}"#,
+            ),
+        ],
+    );
+
+    let out = run(&["next", "--json", "--store", db_incident.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_matches_next_schema(&doc);
+    assert_eq!(doc["ok"], true);
+    assert_eq!(doc["data"]["total"], 5);
+    assert_eq!(doc["data"]["shown"], 5);
+    assert_eq!(doc["data"]["partial"], false);
+
+    let items = doc["data"]["items"].as_array().unwrap();
+    assert_eq!(items[0]["change"], "pr-01-stale");
+    assert_eq!(items[0]["step"], "unknown");
+    assert_eq!(items[0]["reason_code"], "data_missing_or_stale");
+    assert_eq!(items[0]["actor"], "none");
+    assert_eq!(items[0]["evidence_age_ms"], 15_000);
+    assert_eq!(items[0]["do_not_push"], false);
+
+    assert_eq!(items[1]["change"], "pr-02-own-fail");
+    assert_eq!(items[1]["step"], "repair");
+    assert_eq!(items[1]["reason_code"], "own_check_failed");
+    assert_eq!(items[1]["actor"], "agent");
+    assert_eq!(items[1]["do_not_push"], false);
+
+    assert_eq!(items[2]["change"], "pr-03-conflict");
+    assert_eq!(items[2]["step"], "repair");
+    assert_eq!(items[2]["reason_code"], "conflicts_with_trunk");
+    assert_eq!(items[2]["actor"], "agent");
+    assert_eq!(items[2]["do_not_push"], false);
+
+    assert_eq!(items[3]["change"], "pr-04-repair");
+    assert_eq!(items[3]["step"], "decide");
+    assert_eq!(items[3]["reason_code"], "repairs_open_incident");
+    assert_eq!(items[3]["actor"], "maintainer");
+    assert_eq!(items[3]["do_not_push"], true);
+
+    assert_eq!(items[4]["change"], "pr-05-incident-wait");
+    assert_eq!(items[4]["step"], "wait");
+    assert_eq!(items[4]["reason_code"], "open_incident");
+    assert_eq!(items[4]["actor"], "none");
+    assert_eq!(items[4]["do_not_push"], true);
+
+    // Also verify text output contains all required fields.
+    let text_out = run(&["next", "--store", db_incident.to_str().unwrap()]);
+    assert_eq!(text_out.status.code(), Some(0));
+    let text = String::from_utf8(text_out.stdout).unwrap();
+    assert!(text.contains("Next steps: 5 of 5 open changes (partial: false)."));
+    assert!(text.contains("pr-04-repair: decide (reason: repairs_open_incident, actor: maintainer, age: 3000ms, do_not_push: true)"));
+    assert!(text.contains("pr-05-incident-wait: wait (reason: open_incident, actor: none, age: 2000ms, do_not_push: true)"));
+    assert!(text.contains("Not caused by this change. Do not push"));
+
+    // Verify --limit truncates and returns exit code 2.
+    let limited = run(&[
+        "next",
+        "--json",
+        "--limit",
+        "2",
+        "--store",
+        db_incident.to_str().unwrap(),
+    ]);
+    assert_eq!(limited.status.code(), Some(2));
+    let limited_doc: Value = serde_json::from_slice(&limited.stdout).unwrap();
+    assert_matches_next_schema(&limited_doc);
+    assert_eq!(limited_doc["ok"], false);
+    assert_eq!(limited_doc["data"]["total"], 5);
+    assert_eq!(limited_doc["data"]["shown"], 2);
+    assert_eq!(limited_doc["data"]["partial"], true);
+
+    // Now test Rules 6, 7, 8 on a healthy trunk with no open incidents.
+    let db_healthy = temp_store_path("all-rules-healthy");
+    seed_store(
+        &db_healthy,
+        &[
+            (
+                RecordKind::Verdict,
+                "trunk:unit",
+                200_000,
+                r#"{"scope":"trunk","check":"unit","verdict":"pass","observed_at_ms":200000}"#,
+            ),
+            // Rule 6: needs_decision (age derived from observation timestamp vs --now-ms)
+            (
+                RecordKind::Change,
+                "pr-06-decision",
+                190_000,
+                r#"{"state":"open","needs_decision":true}"#,
+            ),
+            // Rule 7: queued_sibling_conflict
+            (
+                RecordKind::Change,
+                "pr-07-sibling",
+                195_000,
+                r#"{"state":"open","conflicts_with_change_ahead":true,"queued":true}"#,
+            ),
+            // Rule 8: queued_or_running
+            (
+                RecordKind::Change,
+                "pr-08-queued",
+                199_000,
+                r#"{"state":"open","queued":true}"#,
+            ),
+        ],
+    );
+
+    let healthy_out = run(&[
+        "next",
+        "--json",
+        "--store",
+        db_healthy.to_str().unwrap(),
+        "--now-ms",
+        "200000",
+    ]);
+    assert_eq!(healthy_out.status.code(), Some(0));
+    let healthy_doc: Value = serde_json::from_slice(&healthy_out.stdout).unwrap();
+    assert_matches_next_schema(&healthy_doc);
+    let healthy_items = healthy_doc["data"]["items"].as_array().unwrap();
+    assert_eq!(healthy_items.len(), 3);
+
+    assert_eq!(healthy_items[0]["reason_code"], "needs_decision");
+    assert_eq!(healthy_items[0]["step"], "decide");
+    assert_eq!(healthy_items[0]["actor"], "maintainer");
+    assert_eq!(healthy_items[0]["evidence_age_ms"], 10_000);
+    assert_eq!(healthy_items[0]["do_not_push"], false);
+
+    assert_eq!(healthy_items[1]["reason_code"], "queued_sibling_conflict");
+    assert_eq!(healthy_items[1]["step"], "wait");
+    assert_eq!(healthy_items[1]["actor"], "none");
+    assert_eq!(healthy_items[1]["evidence_age_ms"], 5_000);
+    assert_eq!(healthy_items[1]["do_not_push"], true);
+
+    assert_eq!(healthy_items[2]["reason_code"], "queued_or_running");
+    assert_eq!(healthy_items[2]["step"], "wait");
+    assert_eq!(healthy_items[2]["actor"], "none");
+    assert_eq!(healthy_items[2]["evidence_age_ms"], 1_000);
+    assert_eq!(healthy_items[2]["do_not_push"], true);
+
+    // Confirm all 8 reason codes from NEXT_STEP_TABLE were exercised.
+    let mut seen_reasons: HashSet<&str> = HashSet::new();
+    for item in items.iter().chain(healthy_items.iter()) {
+        seen_reasons.insert(item["reason_code"].as_str().unwrap());
+    }
+    for rule in NEXT_STEP_TABLE {
+        assert!(
+            seen_reasons.contains(rule.reason_code),
+            "rule {} was not exercised",
+            rule.reason_code
+        );
+    }
+
+    cleanup_store(&db_incident);
+    cleanup_store(&db_healthy);
+}
+
+#[test]
+fn next_never_treats_skipped_or_missing_checks_as_pass_and_redacts_secrets() {
+    let db = temp_store_path("skipped-and-secrets");
+    let secret_id = "pr-ghp_1234567890abcdefghijklmnopqrstuv";
+    seed_store(
+        &db,
+        &[
+            (
+                RecordKind::Verdict,
+                "trunk:ratchet",
+                50_000,
+                r#"{"scope":"trunk","check":"ratchet","verdict":"skipped","observed_at_ms":50000}"#,
+            ),
+            (
+                RecordKind::Change,
+                secret_id,
+                49_000,
+                r#"{"state":"open","queued":true,"evidence_age_ms":1000}"#,
+            ),
+        ],
+    );
+
+    let out = run(&["next", "--json", "--store", db.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stdout.contains("ghp_1234567890abcdefghijklmnopqrstuv"));
+    assert!(!stderr.contains("ghp_1234567890abcdefghijklmnopqrstuv"));
+
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_matches_next_schema(&doc);
+    let item = &doc["data"]["items"][0];
+    assert_eq!(item["change"], "pr-[REDACTED]");
+    assert_eq!(item["step"], "unknown");
+    assert_eq!(item["reason_code"], "data_missing_or_stale");
+
+    cleanup_store(&db);
 }

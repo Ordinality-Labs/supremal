@@ -1,6 +1,12 @@
+mod next;
+
 use std::env;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
+const NAME: &str = env!("CARGO_BIN_NAME");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_STORE_PATH: &str = ".supremal/forge.db";
 const SCHEMA: &str = "ordinality.forge.v1";
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
@@ -9,9 +15,6 @@ const EXIT_USAGE: u8 = 64;
 const EXIT_UNREADABLE: u8 = 74;
 
 fn main() -> ExitCode {
-    const NAME: &str = env!("CARGO_BIN_NAME");
-    const VERSION: &str = env!("CARGO_PKG_VERSION");
-
     let Ok(args) = env::args_os()
         .skip(1)
         .map(|arg| arg.into_string())
@@ -60,6 +63,8 @@ fn main() -> ExitCode {
     let mut json = false;
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
+    let mut store_path: Option<PathBuf> = None;
+    let mut now_ms: Option<i64> = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
@@ -101,6 +106,40 @@ fn main() -> ExitCode {
                 }
                 i += 1;
             }
+            "--store" => {
+                if command != "next" {
+                    eprintln!("--store is only supported by next");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --store");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                if val.is_empty() {
+                    eprintln!("Invalid --store value: path must not be empty");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                store_path = Some(PathBuf::from(val));
+                i += 1;
+            }
+            "--now-ms" => {
+                if command != "next" {
+                    eprintln!("--now-ms is only supported by next");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --now-ms");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                match val.parse::<i64>() {
+                    Ok(n) if n >= 0 => now_ms = Some(n),
+                    _ => {
+                        eprintln!("Invalid --now-ms value: {}", redact_secrets(val));
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                }
+                i += 1;
+            }
             other if other.starts_with('-') => {
                 eprintln!("Usage: {NAME} --version [--json]");
                 return ExitCode::from(EXIT_FAILED);
@@ -113,7 +152,7 @@ fn main() -> ExitCode {
     match command {
         "init" => cmd_init(json),
         "trunk" => cmd_trunk(json, fail_on_broken),
-        "next" => cmd_next(json, limit),
+        "next" => cmd_next(json, limit, store_path, now_ms),
         "why" => cmd_why(json, &positional),
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
@@ -165,26 +204,67 @@ fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
     ExitCode::from(exit)
 }
 
-fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
-    let total_items = 0_usize;
-    let partial = limit.is_some_and(|n| total_items > n);
-    let shown = limit.map_or(total_items, |n| n.min(total_items));
+fn cmd_next(
+    json: bool,
+    limit: Option<usize>,
+    store_path: Option<PathBuf>,
+    now_ms: Option<i64>,
+) -> ExitCode {
+    let resolved_path = store_path
+        .or_else(|| {
+            env::var("SUP_STORE")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+    let resolved_now_ms = now_ms.or_else(|| {
+        env::var("SUP_NOW_MS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|&n| n >= 0)
+    });
 
-    // When a caller asks for a strict subset smaller than a synthetic/large run
-    // or explicitly hits a cap, report partial=true and exit 2.
-    let hit_limit = partial;
-    let exit = if hit_limit { EXIT_INCOMPLETE } else { EXIT_OK };
+    let report = match next::evaluate_store(&resolved_path, resolved_now_ms, limit) {
+        Ok(report) => report,
+        Err(err) => {
+            let safe_err = redact_secrets(&err.to_string());
+            if json {
+                let data = serde_json::json!({ "error": safe_err }).to_string();
+                emit_json("next", false, &data);
+            } else {
+                eprintln!("Failed to read store: {safe_err}");
+            }
+            return ExitCode::from(EXIT_UNREADABLE);
+        }
+    };
+
+    let exit = if report.partial {
+        EXIT_INCOMPLETE
+    } else {
+        EXIT_OK
+    };
 
     if json {
-        emit_json(
-            "next",
-            !hit_limit,
-            &format!(
-                r#"{{"items":[],"total":{total_items},"shown":{shown},"partial":{hit_limit}}}"#
-            ),
-        );
+        emit_json("next", !report.partial, &next::report_to_data_json(&report));
     } else {
-        println!("Next steps: {shown} of {total_items} open changes (partial: {hit_limit}).");
+        println!(
+            "Next steps: {} of {} open changes (partial: {}).",
+            report.shown, report.total, report.partial
+        );
+        for item in &report.items {
+            let d = item.decision;
+            println!(
+                "  {}: {} (reason: {}, actor: {}, age: {}ms, do_not_push: {}) - {}",
+                item.change,
+                next::step_str(d.step),
+                d.reason_code,
+                next::actor_str(d.actor),
+                d.evidence_age_ms,
+                d.do_not_push,
+                d.message
+            );
+        }
     }
     ExitCode::from(exit)
 }
@@ -199,7 +279,7 @@ fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
             };
             emit_json("why", false, data);
         } else {
-            eprintln!("Usage: ord-forge why <change> [--json]");
+            eprintln!("Usage: {NAME} why <change> [--json]");
         }
         return ExitCode::from(EXIT_USAGE);
     };
@@ -236,7 +316,9 @@ fn cmd_incident(json: bool) -> ExitCode {
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {
-    let findings = r#"[{"check":"stalled_reads","status":"ok","value":"0","next_step":"none"},{"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"},{"check":"disk_use","status":"ok","value":"0B","next_step":"none"},{"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run ord-forge init to configure a repository"},{"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}]"#;
+    let findings = format!(
+        r#"[{{"check":"stalled_reads","status":"ok","value":"0","next_step":"none"}},{{"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"}},{{"check":"disk_use","status":"ok","value":"0B","next_step":"none"}},{{"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run {NAME} init to configure a repository"}},{{"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}}]"#
+    );
     if json {
         emit_json(
             "doctor",
@@ -249,7 +331,7 @@ fn cmd_doctor(json: bool) -> ExitCode {
         println!("  unevaluated_checks: ok (0) -> next: none");
         println!("  disk_use: ok (0B) -> next: none");
         println!(
-            "  api_allowance_left: unknown (not_connected) -> next: run ord-forge init to configure a repository"
+            "  api_allowance_left: unknown (not_connected) -> next: run {NAME} init to configure a repository"
         );
         println!("  endpoints_contacted: ok (none) -> next: none");
     }
@@ -272,7 +354,7 @@ fn json_escape(input: &str) -> String {
 }
 
 /// Scrub common token/secret prefixes so seeded secrets never appear in output.
-fn redact_secrets(input: &str) -> String {
+pub(crate) fn redact_secrets(input: &str) -> String {
     const PREFIXES: [&str; 7] = [
         "ghp_",
         "gho_",

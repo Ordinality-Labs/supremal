@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "ord-forge next",
+  "title": "sup next",
   "type": "object",
   "required": ["schema", "command", "ok", "data"],
   "properties": {
@@ -11,7 +11,31 @@
       "type": "object",
       "required": ["items", "total", "shown", "partial"],
       "properties": {
-        "items": { "type": "array" },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "change",
+              "step",
+              "reason_code",
+              "message",
+              "actor",
+              "evidence_age_ms",
+              "do_not_push"
+            ],
+            "properties": {
+              "change": { "type": "string" },
+              "step": { "enum": ["wait", "repair", "decide", "unknown"] },
+              "reason_code": { "type": "string" },
+              "message": { "type": "string" },
+              "actor": { "enum": ["agent", "maintainer", "none"] },
+              "evidence_age_ms": { "type": "integer", "minimum": 0 },
+              "do_not_push": { "type": "boolean" }
+            },
+            "additionalProperties": false
+          }
+        },
         "total": { "type": "integer", "minimum": 0 },
         "shown": { "type": "integer", "minimum": 0 },
         "partial": { "type": "boolean" }
