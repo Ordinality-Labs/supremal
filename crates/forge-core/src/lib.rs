@@ -2,6 +2,7 @@
 
 #![no_std]
 
+pub mod authority;
 pub mod culprit;
 pub mod incident;
 pub mod next_step;

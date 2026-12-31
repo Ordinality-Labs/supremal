@@ -15,8 +15,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 pub use error::StoreError;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use records::{
-    ActionRecord, DerivedRecord, NewAction, Observation, ObservationInput, RecordKind, ViewMeta,
-    sha256_hex,
+    ActionKind, ActionRecord, ActionState, ActorAttribution, AuthorityClass, DerivedRecord,
+    NewAction, Observation, ObservationInput, OwnedActorAttribution, RecordKind, RefusalReason,
+    ViewMeta, sha256_hex,
 };
 
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
@@ -324,18 +325,28 @@ impl SqliteStore {
                 "action id and idempotency_key must not be empty".to_owned(),
             ));
         }
+        let acting_actor = action.attribution.as_borrowed().acting_actor();
+        let account = action.attribution.account.as_deref().unwrap_or("");
         self.conn.execute(
             "INSERT INTO actions
-                (id, idempotency_key, action_class, state, actor, account, grant_id, payload, outcome, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                (id, idempotency_key, action_class, state, actor, account,
+                 initiator, agent, executor, author, reviewer,
+                 grant_id, refusal_reason, payload, outcome, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 action.id,
                 action.idempotency_key,
-                action.action_class,
-                action.state,
-                action.actor,
-                action.account,
+                action.action_class.as_str(),
+                action.state.as_str(),
+                acting_actor,
+                account,
+                action.attribution.initiator,
+                action.attribution.agent,
+                action.attribution.executor,
+                action.attribution.author,
+                action.attribution.reviewer,
                 action.grant_id,
+                action.refusal_reason.map(RefusalReason::as_str),
                 action.payload,
                 action.outcome,
                 action.created_at_ms,
@@ -348,28 +359,90 @@ impl SqliteStore {
     /// List all actions ordered by creation time and ID.
     pub fn list_actions(&self) -> Result<Vec<ActionRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, idempotency_key, action_class, state, actor, account,
-                    grant_id, payload, outcome, created_at_ms, updated_at_ms
+            "SELECT id, idempotency_key, action_class, state, account,
+                    initiator, agent, executor, author, reviewer,
+                    grant_id, refusal_reason, payload, outcome, created_at_ms, updated_at_ms
                FROM actions
               ORDER BY created_at_ms ASC, id ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ActionRecord {
-                id: row.get(0)?,
-                idempotency_key: row.get(1)?,
-                action_class: row.get(2)?,
-                state: row.get(3)?,
-                actor: row.get(4)?,
-                account: row.get(5)?,
-                grant_id: row.get(6)?,
-                payload: row.get(7)?,
-                outcome: row.get(8)?,
-                created_at_ms: row.get(9)?,
-                updated_at_ms: row.get(10)?,
-            })
+        let raw_rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, Option<String>>(13)?,
+                row.get::<_, i64>(14)?,
+                row.get::<_, i64>(15)?,
+            ))
         })?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StoreError::from)
+
+        let mut records = Vec::new();
+        for row in raw_rows {
+            let (
+                id,
+                idempotency_key,
+                action_class_str,
+                state_str,
+                account_str,
+                initiator,
+                agent,
+                executor,
+                author,
+                reviewer,
+                grant_id,
+                refusal_reason_str,
+                payload,
+                outcome,
+                created_at_ms,
+                updated_at_ms,
+            ) = row?;
+
+            let action_class = AuthorityClass::parse(&action_class_str).ok_or_else(|| {
+                StoreError::InvalidInput(format!("unknown action_class '{action_class_str}'"))
+            })?;
+            let state = ActionState::parse(&state_str).ok_or_else(|| {
+                StoreError::InvalidInput(format!("unknown action state '{state_str}'"))
+            })?;
+            let refusal_reason = match refusal_reason_str {
+                Some(raw) => Some(RefusalReason::parse(&raw).ok_or_else(|| {
+                    StoreError::InvalidInput(format!("unknown refusal_reason '{raw}'"))
+                })?),
+                None => None,
+            };
+            let account = (!account_str.is_empty()).then_some(account_str);
+
+            records.push(ActionRecord {
+                id,
+                idempotency_key,
+                action_class,
+                state,
+                attribution: OwnedActorAttribution {
+                    initiator,
+                    agent,
+                    executor,
+                    author,
+                    reviewer,
+                    account,
+                },
+                grant_id,
+                refusal_reason,
+                payload,
+                outcome,
+                created_at_ms,
+                updated_at_ms,
+            });
+        }
+        Ok(records)
     }
 
     /// Run SQLite's `PRAGMA integrity_check` and return `Ok(true)` if `"ok"`.
@@ -476,11 +549,18 @@ mod tests {
             .record_action(&NewAction {
                 id: "act-1".to_owned(),
                 idempotency_key: "idem-1".to_owned(),
-                action_class: "A1".to_owned(),
-                state: "confirmed".to_owned(),
-                actor: "daniel".to_owned(),
-                account: "acct-1".to_owned(),
+                action_class: AuthorityClass::A1,
+                state: ActionState::Confirmed,
+                attribution: OwnedActorAttribution {
+                    initiator: "daniel".to_owned(),
+                    agent: Some("agent-1".to_owned()),
+                    executor: "ord-forge".to_owned(),
+                    author: Some("daniel".to_owned()),
+                    reviewer: Some("alice".to_owned()),
+                    account: Some("acct-1".to_owned()),
+                },
                 grant_id: Some("grant-1".to_owned()),
+                refusal_reason: None,
                 payload: "{}".to_owned(),
                 outcome: Some("ok".to_owned()),
                 created_at_ms: 30,
@@ -617,6 +697,107 @@ mod tests {
         assert_eq!(reopened.observation_count().unwrap(), 1_000);
         assert!(reopened.integrity_check().unwrap());
         drop(reopened);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn persists_typed_actions_with_separate_actor_roles_and_refusal_reasons() {
+        let db = temp_db("typed-actions");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        let refused = NewAction {
+            id: "act-refused".to_owned(),
+            idempotency_key: "idem-refused".to_owned(),
+            action_class: AuthorityClass::A2,
+            state: ActionState::Refused,
+            attribution: OwnedActorAttribution {
+                initiator: "daniel".to_owned(),
+                agent: Some("repair-bot".to_owned()),
+                executor: "ord-forge-daemon".to_owned(),
+                author: Some("carol".to_owned()),
+                reviewer: Some("alice".to_owned()),
+                account: Some("acct-github".to_owned()),
+            },
+            grant_id: Some("grant-42".to_owned()),
+            refusal_reason: Some(RefusalReason::EmergencyStopActive),
+            payload: r#"{"branch":"fix/ratchet"}"#.to_owned(),
+            outcome: None,
+            created_at_ms: 100,
+            updated_at_ms: 101,
+        };
+        store.record_action(&refused).unwrap();
+
+        let actions = store.list_actions().unwrap();
+        assert_eq!(actions.len(), 1);
+        let stored = &actions[0];
+        assert_eq!(stored.action_class, AuthorityClass::A2);
+        assert_eq!(stored.state, ActionState::Refused);
+        assert_eq!(
+            stored.refusal_reason,
+            Some(RefusalReason::EmergencyStopActive)
+        );
+        assert_eq!(stored.attribution.initiator, "daniel");
+        assert_eq!(stored.attribution.agent.as_deref(), Some("repair-bot"));
+        assert_eq!(stored.attribution.executor, "ord-forge-daemon");
+        assert_eq!(stored.attribution.author.as_deref(), Some("carol"));
+        assert_eq!(stored.attribution.reviewer.as_deref(), Some("alice"));
+        assert_eq!(stored.attribution.account.as_deref(), Some("acct-github"));
+
+        let borrowed = stored.attribution.as_borrowed();
+        assert_eq!(borrowed.acting_actor(), "repair-bot");
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn migrates_v1_actions_table_to_v2_with_backup_and_backfill() {
+        let db = temp_db("migrate-v1-v2");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
+                INSERT INTO schema_migrations (version) VALUES (1);
+                CREATE TABLE actions (
+                    id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    action_class TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    grant_id TEXT,
+                    payload TEXT NOT NULL,
+                    outcome TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                INSERT INTO actions
+                    (id, idempotency_key, action_class, state, actor, account, grant_id, payload, outcome, created_at_ms, updated_at_ms)
+                VALUES
+                    ('legacy-1', 'idem-legacy', 'A1', 'confirmed', 'daniel', 'acct-1', 'grant-1', '{}', 'ok', 10, 11);
+                PRAGMA user_version = 1;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let store = SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, 1).exists());
+
+        let actions = store.list_actions().unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].id, "legacy-1");
+        assert_eq!(actions[0].action_class, AuthorityClass::A1);
+        assert_eq!(actions[0].state, ActionState::Confirmed);
+        assert_eq!(actions[0].attribution.initiator, "daniel");
+        assert_eq!(actions[0].attribution.executor, "daniel");
+        assert_eq!(actions[0].attribution.agent, None);
+        assert_eq!(actions[0].attribution.account.as_deref(), Some("acct-1"));
+        assert_eq!(actions[0].refusal_reason, None);
+
+        drop(store);
         cleanup(&db);
     }
 }

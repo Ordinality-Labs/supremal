@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -113,6 +113,30 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
                 tx.execute_batch(&sql)?;
             }
 
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?1)",
+                [version],
+            )?;
+            tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+            tx.commit()?;
+            Ok(())
+        }
+        2 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                r#"
+                ALTER TABLE actions ADD COLUMN initiator TEXT NOT NULL DEFAULT '';
+                ALTER TABLE actions ADD COLUMN agent TEXT;
+                ALTER TABLE actions ADD COLUMN executor TEXT NOT NULL DEFAULT '';
+                ALTER TABLE actions ADD COLUMN author TEXT;
+                ALTER TABLE actions ADD COLUMN reviewer TEXT;
+                ALTER TABLE actions ADD COLUMN refusal_reason TEXT;
+
+                UPDATE actions
+                   SET initiator = CASE WHEN initiator = '' THEN actor ELSE initiator END,
+                       executor = CASE WHEN executor = '' THEN actor ELSE executor END;
+                "#,
+            )?;
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?1)",
                 [version],

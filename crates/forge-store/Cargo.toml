@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+forge-core = { path = "../forge-core" }
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
 
 [lints]

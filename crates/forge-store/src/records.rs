@@ -131,16 +131,58 @@ pub struct ViewMeta {
     pub last_observation_seq: i64,
 }
 
+pub use forge_core::authority::{
+    ActionKind, ActionState, ActorAttribution, AuthorityClass, RefusalReason,
+};
+
+/// Owned counterpart to [`ActorAttribution`] persisted in action records (R5.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedActorAttribution {
+    pub initiator: String,
+    pub agent: Option<String>,
+    pub executor: String,
+    pub author: Option<String>,
+    pub reviewer: Option<String>,
+    pub account: Option<String>,
+}
+
+impl OwnedActorAttribution {
+    /// Borrow as a zero-allocation `forge_core::authority::ActorAttribution`.
+    pub fn as_borrowed(&self) -> ActorAttribution<'_> {
+        ActorAttribution {
+            initiator: &self.initiator,
+            agent: self.agent.as_deref(),
+            executor: &self.executor,
+            author: self.author.as_deref(),
+            reviewer: self.reviewer.as_deref(),
+            account: self.account.as_deref(),
+        }
+    }
+}
+
+impl<'a> From<ActorAttribution<'a>> for OwnedActorAttribution {
+    fn from(value: ActorAttribution<'a>) -> Self {
+        Self {
+            initiator: value.initiator.to_owned(),
+            agent: value.agent.map(str::to_owned),
+            executor: value.executor.to_owned(),
+            author: value.author.map(str::to_owned),
+            reviewer: value.reviewer.map(str::to_owned),
+            account: value.account.map(str::to_owned),
+        }
+    }
+}
+
 /// A new action record stored separately from the observation log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAction {
     pub id: String,
     pub idempotency_key: String,
-    pub action_class: String,
-    pub state: String,
-    pub actor: String,
-    pub account: String,
+    pub action_class: AuthorityClass,
+    pub state: ActionState,
+    pub attribution: OwnedActorAttribution,
     pub grant_id: Option<String>,
+    pub refusal_reason: Option<RefusalReason>,
     pub payload: String,
     pub outcome: Option<String>,
     pub created_at_ms: i64,
@@ -152,11 +194,11 @@ pub struct NewAction {
 pub struct ActionRecord {
     pub id: String,
     pub idempotency_key: String,
-    pub action_class: String,
-    pub state: String,
-    pub actor: String,
-    pub account: String,
+    pub action_class: AuthorityClass,
+    pub state: ActionState,
+    pub attribution: OwnedActorAttribution,
     pub grant_id: Option<String>,
+    pub refusal_reason: Option<RefusalReason>,
     pub payload: String,
     pub outcome: Option<String>,
     pub created_at_ms: i64,
