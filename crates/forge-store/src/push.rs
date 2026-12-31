@@ -345,6 +345,8 @@ impl PushRepository {
                     file.sync_all()?;
                     drop(file);
                     fs::hard_link(staged, &target)?;
+                    #[cfg(windows)]
+                    sync_file(&target)?;
                 } else {
                     sync_file(&target)?;
                 }
