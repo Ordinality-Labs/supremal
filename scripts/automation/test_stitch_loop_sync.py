@@ -65,8 +65,11 @@ class StitchLoopSyncTest(unittest.TestCase):
         response = subprocess.CompletedProcess([], 0, '{"success":true}', "")
         with patch.object(sync, "stitch_command", return_value=["stitch"]), \
              patch.object(sync.subprocess, "run", return_value=response) as run:
+            run.return_value = subprocess.CompletedProcess([], 0, '{"authenticated":false}', "")
             self.assertEqual(self.run_sync("--update")[0], 1)
-            run.assert_not_called()
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], ["stitch", "status", "--json"])
+            run.return_value = response
             for flags, command in (
                 ((), ["create", "context"]),
                 (("--context-id", "ctx-1"), ["edit", "context", "ctx-1"]),
@@ -77,6 +80,16 @@ class StitchLoopSyncTest(unittest.TestCase):
                     })[0], 0)
                     self.assertEqual(run.call_args.args[0][1:1 + len(command)], command)
                     self.assertNotIn("--dry-run", run.call_args.args[0])
+
+    def test_update_accepts_a_signed_in_cli_without_environment_credentials(self):
+        signed_in = subprocess.CompletedProcess([], 0, '{"authenticated":true}', "")
+        published = subprocess.CompletedProcess([], 0, '{"success":true}', "")
+        with patch.object(sync, "stitch_command", return_value=["custom-stitch"]) as resolve, \
+             patch.object(sync.subprocess, "run", side_effect=[signed_in, published]) as run:
+            self.assertEqual(self.run_sync("--update", "--stitch-bin", "custom-stitch")[0], 0)
+        resolve.assert_called_once_with("custom-stitch")
+        self.assertEqual(run.call_args_list[0].args[0], ["custom-stitch", "status", "--json"])
+        self.assertEqual(run.call_args_list[1].args[0][:3], ["custom-stitch", "create", "context"])
 
     def test_cli_errors_are_redacted_in_all_outputs(self):
         env = {key: f"test-secret-{n}" for n, key in enumerate(sync.SECRET_KEYS)}

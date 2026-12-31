@@ -62,6 +62,21 @@ def context_body(payload, source):
     }
 
 
+def has_stitch_session(command, root, env):
+    result = subprocess.run(
+        [*command, "status", "--json"], cwd=root,
+        env={key: value for key, value in env.items() if key not in SECRET_KEYS},
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if result.returncode:
+        return False
+    try:
+        status = json.loads(result.stdout)
+    except ValueError:
+        return False
+    return isinstance(status, dict) and status.get("authenticated") is True
+
+
 def invoke_stitch(command, args, body, env):
     child_env = {key: value for key, value in env.items() if key not in GRAPH_KEYS}
     if not args.update:
@@ -112,8 +127,14 @@ def parse_args(argv):
 
 
 def sync(args, env, telemetry):
-    if args.update and not any(env.get(key, "").strip() for key in AUTH_KEYS):
-        raise ValueError("--update requires STITCH_API_KEY or STITCH_ACCESS_TOKEN")
+    command = stitch_command(args.stitch_bin or "stitch")
+    if args.update:
+        if command is None:
+            raise ValueError("Stitch CLI executable not found (install @google/stitch)")
+        if not any(env.get(key, "").strip() for key in AUTH_KEYS) and not has_stitch_session(
+            command, args.repo_root, env
+        ):
+            raise ValueError("--update requires a signed-in Stitch CLI or STITCH_API_KEY or STITCH_ACCESS_TOKEN")
     if args.context_id is not None and (not args.context_id.strip() or args.context_id.startswith("-")):
         raise ValueError("--context-id must be a nonempty ID, not a flag")
     snapshot.check_binding(args.repo_root)
@@ -133,9 +154,8 @@ def sync(args, env, telemetry):
         raise ValueError("context data contains credentials and will not be sent")
     if args.snapshot_out is not None:
         args.snapshot_out.write_text(snapshot.render(payload, args.compact), encoding="utf-8")
-    command = stitch_command(args.stitch_bin or "stitch")
     if command is None:
-        if args.update or args.stitch_bin is not None:
+        if args.stitch_bin is not None:
             raise ValueError("Stitch CLI executable not found (install @google/stitch)")
         telemetry["validation"] = "offline"
         return "OK: Stitch context validated offline (CLI not installed; no data sent)"

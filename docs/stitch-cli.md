@@ -34,7 +34,8 @@ send data; without an installed CLI it validates locally instead. To include
 graph status, pass `--spannercg-json <path>` with the output of
 `spannercg status --json --repo Ordinality-Labs/supremal`.
 
-After approval, use `--update` to create a context, or add `--context-id <id>`
+After approval, use `--update` with a signed-in CLI or environment credentials
+to create a context, or add `--context-id <id>`
 to refresh an existing context via `stitch edit context <id> --json …`. Use
 `stitch find contexts` to find the ID of an existing context. The repository
 snapshot includes Git IDs and state, workspace package names and paths, core
