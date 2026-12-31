@@ -6,15 +6,25 @@ use std::process::ExitCode;
 use forge_server::mcp::serve_stdio_with_store;
 use forge_server::query::{QueryOptions, actor_str, next_step_str, query_next, query_why};
 use forge_server::views::{self, redact_secrets};
+use forge_store::{SqliteStore, StorageConfig};
 
 mod auth;
+mod budget;
 mod claim;
+mod classify;
+mod diff;
+mod export;
 mod fixture;
 mod packet;
 mod profile;
 mod refresh;
 mod rehearsal;
+mod rehearse;
+mod result;
 mod review;
+mod routing;
+mod runner;
+mod runner_report;
 mod serve;
 mod stop;
 mod suggest;
@@ -50,11 +60,16 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "auth" => return auth::run(&args[1..]),
+        "budget" => return budget::run(&args[1..]),
+        "classify" => return classify::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
+        "result" => return result::run(&args[1..]),
         "reviews" => return review::run(&args[1..]),
+        "route-sim" => return routing::run(&args[1..]),
+        "runner" => return runner::run(&args[1..]),
         _ => {}
     }
 
@@ -102,13 +117,21 @@ fn main() -> ExitCode {
     if command == "packet" {
         return packet::run(rest);
     }
+    if command == "diff" {
+        return diff::run(rest);
+    }
+    if matches!(command, "export" | "restore" | "backup") {
+        return export::run(command, rest);
+    }
     if command == "refresh" {
         return refresh::run(rest);
     }
     if command == "ui" {
         return web::run(rest);
     }
-    if command == "rehearse" || (command == "next" && rest.iter().any(|arg| arg == "--head")) {
+    if (command == "rehearse" && rest.iter().any(|arg| is_git_rehearsal_arg(arg)))
+        || (command == "next" && rest.iter().any(|arg| arg == "--head"))
+    {
         return rehearsal::run(command, rest);
     }
 
@@ -154,14 +177,19 @@ fn main() -> ExitCode {
                 }
                 i += 1;
             }
-            "--input" if command == "suggest" && input.is_none() => {
+            "--input" if matches!(command, "suggest" | "rehearse") && input.is_none() => {
                 let Some(path) = rest.get(i + 1).filter(|path| !path.starts_with('-')) else {
-                    return suggest::usage();
+                    return if command == "rehearse" {
+                        rehearse::usage()
+                    } else {
+                        suggest::usage()
+                    };
                 };
                 input = Some(path.as_str());
                 i += 1;
             }
             "--input" if command == "suggest" => return suggest::usage(),
+            "--input" if command == "rehearse" => return rehearse::usage(),
             "--fail-on" => {
                 if command != "trunk" {
                     eprintln!("--fail-on is only supported by trunk");
@@ -198,6 +226,7 @@ fn main() -> ExitCode {
                 i += 1;
             }
             other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
+            other if other.starts_with('-') && command == "rehearse" => return rehearse::usage(),
             other if other.starts_with('-') => {
                 eprintln!("Usage: {NAME} --version [--json]");
                 return ExitCode::from(EXIT_FAILED);
@@ -228,6 +257,8 @@ fn main() -> ExitCode {
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
         "mcp" => cmd_mcp(&store_path),
+        "rehearse" if positional.is_empty() => rehearse::run(json, input),
+        "rehearse" => rehearse::usage(),
         "suggest" if positional == ["order"] => suggest::run(json, input),
         "suggest" => suggest::usage(),
         "report" if positional == ["landing"] => cmd_report_landing(json),
@@ -254,6 +285,19 @@ fn resolve_store_path(cli_override: Option<PathBuf>) -> PathBuf {
         }
     }
     PathBuf::from(DEFAULT_STORE_PATH)
+}
+
+fn is_git_rehearsal_arg(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--repo"
+            | "--trunk"
+            | "--head"
+            | "--db"
+            | "--max-heads"
+            | "--timeout-secs"
+            | "--landing-order"
+    )
 }
 
 fn warn_on_startup_pause() {
@@ -417,7 +461,10 @@ fn cmd_incident(json: bool) -> ExitCode {
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {
-    let response = views::doctor(forge_store::queue_pause_warnings());
+    let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
+    let config = StorageConfig::load(&data_root);
+    let backup = forge_store::backup::BackupState::load_optional(&data_root);
+    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
     if json {
         println!("{response}");
     } else {
@@ -444,7 +491,11 @@ fn cmd_doctor(json: bool) -> ExitCode {
             }
         }
     }
-    ExitCode::from(EXIT_OK)
+    ExitCode::from(if response["ok"] == true {
+        EXIT_OK
+    } else {
+        EXIT_FAILED
+    })
 }
 
 fn cmd_report_landing(json: bool) -> ExitCode {

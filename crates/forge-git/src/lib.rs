@@ -4,6 +4,8 @@
 //! and submodule recursion, and strip credentials except when fetching.
 
 pub mod derived;
+pub mod diff;
+pub mod jujutsu;
 mod open_rehearsal;
 pub mod ordinality;
 pub use open_rehearsal::{
@@ -11,6 +13,7 @@ pub use open_rehearsal::{
     RehearsalError, RehearsalLimits, local_heads, rehearse, resolve_commits, share_history,
 };
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,6 +64,33 @@ impl From<std::io::Error> for GitError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err)
     }
+}
+
+/// Authentication mode for remote Git operations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RemoteAuth {
+    /// Strip credentials and disable all credential helpers.
+    #[default]
+    Anonymous,
+    /// Inherit ambient environment credentials (`GH_TOKEN`, `GITHUB_TOKEN`, askpass, SSH).
+    InheritEnv,
+    /// Authenticate HTTPS fetches via `gh auth git-credential`, optionally scoped
+    /// to a specific `GH_CONFIG_DIR` per account (Design §11).
+    GhCli { config_dir: Option<PathBuf> },
+}
+
+/// Result of fetching remote pull request heads into `refs/supremal/pull/<n>/head`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrHeadFetchResult {
+    /// Successfully fetched pull request numbers mapped to their resolved commit OIDs.
+    pub fetched: BTreeMap<u64, String>,
+    /// Sorted pull request numbers whose `refs/pull/<n>/head` ref was absent on the remote.
+    pub missing: Vec<u64>,
+}
+
+/// Return the isolated mirror ref name for a fetched pull request head.
+pub fn pr_head_ref(pr_number: u64) -> String {
+    format!("refs/supremal/pull/{pr_number}/head")
 }
 
 /// Result of a trial merge using `git merge-tree --write-tree` (never `--quiet`).
@@ -148,6 +178,7 @@ impl ManagedMirror {
                     "--",
                     &source_repo.to_string_lossy(),
                     "+refs/*:refs/*",
+                    "^refs/supremal/*",
                 ],
                 None,
                 false,
@@ -322,6 +353,122 @@ impl ManagedMirror {
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
+
+    /// Fetch remote pull request head refs (`refs/pull/<n>/head`) into the mirror's
+    /// isolated `refs/supremal/pull/<n>/head` namespace without touching the user's
+    /// local checkout.
+    ///
+    /// Returns the resolved commit OID for every fetched PR and explicitly lists
+    /// any PR numbers whose `refs/pull/<n>/head` ref was absent on the remote.
+    /// Authentication, network, or other non-missing-ref fetch errors are returned
+    /// directly as [`GitError::CommandFailed`].
+    pub fn fetch_remote_pr_heads(
+        &self,
+        remote: &str,
+        pr_numbers: &[u64],
+        auth: &RemoteAuth,
+    ) -> Result<PrHeadFetchResult, GitError> {
+        validate_safe_remote(remote)?;
+        if pr_numbers.is_empty() {
+            return Ok(PrHeadFetchResult::default());
+        }
+
+        let unique_prs: BTreeSet<u64> = pr_numbers.iter().copied().collect();
+        let setup_lock = open_lock_file(&self.mirror_dir.with_extension("setup.lock"))?;
+        setup_lock.lock()?;
+
+        let refspecs: Vec<String> = unique_prs
+            .iter()
+            .map(|pr| format!("+refs/pull/{pr}/head:{}", pr_head_ref(*pr)))
+            .collect();
+        let out = self.run_pr_fetch(remote, &refspecs, auth)?;
+
+        if out.status.success() {
+            let mut result = PrHeadFetchResult::default();
+            for &pr in &unique_prs {
+                let ref_name = pr_head_ref(pr);
+                match self.rev_parse(&ref_name) {
+                    Ok(oid) => {
+                        result.fetched.insert(pr, oid);
+                    }
+                    Err(_) => {
+                        result.missing.push(pr);
+                    }
+                }
+            }
+            return Ok(result);
+        }
+
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !is_missing_remote_ref_error(&stderr) {
+            return Err(GitError::CommandFailed {
+                args: vec!["fetch".to_owned()],
+                stderr,
+            });
+        }
+
+        if unique_prs.len() == 1 {
+            let pr = *unique_prs.iter().next().expect("checked non-empty");
+            self.delete_pr_head_ref(pr);
+            return Ok(PrHeadFetchResult {
+                fetched: BTreeMap::new(),
+                missing: vec![pr],
+            });
+        }
+
+        let mut result = PrHeadFetchResult::default();
+        for &pr in &unique_prs {
+            let ref_name = pr_head_ref(pr);
+            let refspec = format!("+refs/pull/{pr}/head:{ref_name}");
+            let single = self.run_pr_fetch(remote, std::slice::from_ref(&refspec), auth)?;
+            if single.status.success() {
+                match self.rev_parse(&ref_name) {
+                    Ok(oid) => {
+                        result.fetched.insert(pr, oid);
+                    }
+                    Err(_) => {
+                        result.missing.push(pr);
+                    }
+                }
+            } else {
+                let single_stderr = String::from_utf8_lossy(&single.stderr).into_owned();
+                if is_missing_remote_ref_error(&single_stderr) {
+                    self.delete_pr_head_ref(pr);
+                    result.missing.push(pr);
+                } else {
+                    return Err(GitError::CommandFailed {
+                        args: vec!["fetch".to_owned()],
+                        stderr: single_stderr,
+                    });
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn run_pr_fetch(
+        &self,
+        remote: &str,
+        refspecs: &[String],
+        auth: &RemoteAuth,
+    ) -> Result<Output, GitError> {
+        let mut args = Vec::with_capacity(5 + refspecs.len());
+        args.extend(["fetch", "--no-tags", "--no-auto-maintenance", "--", remote]);
+        args.extend(refspecs.iter().map(String::as_str));
+        let mut cmd = safe_git_command_with_auth(Some(&self.mirror_dir), &args, None, auth);
+        cmd.env("LC_ALL", "C");
+        cmd.output().map_err(GitError::from)
+    }
+
+    fn delete_pr_head_ref(&self, pr_number: u64) {
+        let ref_name = pr_head_ref(pr_number);
+        let _ = run_git(
+            Some(&self.mirror_dir),
+            &["update-ref", "-d", &ref_name],
+            None,
+            false,
+        );
+    }
 }
 
 /// RAII guard for a detached, disposable Git worktree.
@@ -423,6 +570,23 @@ pub fn safe_git_command(
     scratch_objects: Option<(&Path, &Path)>,
     allow_credentials: bool,
 ) -> Command {
+    let auth = if allow_credentials {
+        RemoteAuth::InheritEnv
+    } else {
+        RemoteAuth::Anonymous
+    };
+    safe_git_command_with_auth(cwd, args, scratch_objects, &auth)
+}
+
+/// Build a hardened `git` command with hooks, filters, external diff tools,
+/// fsmonitor, submodule recursion, and global/system Git config disabled, while
+/// applying scoped authentication according to `auth`.
+pub fn safe_git_command_with_auth(
+    cwd: Option<&Path>,
+    args: &[&str],
+    scratch_objects: Option<(&Path, &Path)>,
+    auth: &RemoteAuth,
+) -> Command {
     let mut cmd = Command::new("git");
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -455,6 +619,9 @@ pub fn safe_git_command(
         "-c",
         "credential.helper=",
     ]);
+    if matches!(auth, RemoteAuth::GhCli { .. }) {
+        cmd.args(["-c", "credential.helper=!gh auth git-credential"]);
+    }
     cmd.args(args);
 
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
@@ -463,11 +630,24 @@ pub fn safe_git_command(
     cmd.env_remove("GIT_DIR");
     cmd.env_remove("GIT_WORK_TREE");
 
-    if !allow_credentials {
-        cmd.env_remove("GH_TOKEN");
-        cmd.env_remove("GITHUB_TOKEN");
-        cmd.env_remove("GIT_ASKPASS");
-        cmd.env_remove("SSH_ASKPASS");
+    match auth {
+        RemoteAuth::Anonymous => {
+            cmd.env_remove("GH_TOKEN");
+            cmd.env_remove("GITHUB_TOKEN");
+            cmd.env_remove("GH_CONFIG_DIR");
+            cmd.env_remove("GIT_ASKPASS");
+            cmd.env_remove("SSH_ASKPASS");
+        }
+        RemoteAuth::InheritEnv => {}
+        RemoteAuth::GhCli { config_dir } => {
+            cmd.env_remove("GIT_ASKPASS");
+            cmd.env_remove("SSH_ASKPASS");
+            if let Some(dir) = config_dir {
+                cmd.env("GH_CONFIG_DIR", dir);
+                cmd.env_remove("GH_TOKEN");
+                cmd.env_remove("GITHUB_TOKEN");
+            }
+        }
     }
 
     if let Some((scratch, alternate)) = scratch_objects {
@@ -510,6 +690,25 @@ pub(crate) fn validate_safe_rev(field: &str, value: &str) -> Result<(), GitError
         )));
     }
     Ok(())
+}
+
+fn validate_safe_remote(remote: &str) -> Result<(), GitError> {
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || remote.contains('\0')
+        || remote.contains('\n')
+        || remote.contains('\r')
+    {
+        return Err(GitError::InvalidArg(
+            "remote must not be empty, start with '-', or contain control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_missing_remote_ref_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("couldn't find remote ref") || lower.contains("not our ref")
 }
 
 fn remove_children(dir: &Path) -> Result<(), GitError> {
