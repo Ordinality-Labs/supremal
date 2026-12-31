@@ -4,6 +4,7 @@
 //! added in F5 without leaking SQLite details.
 
 mod automation;
+pub mod ci_evidence;
 pub mod claim;
 mod credentials;
 pub mod error;
@@ -1112,8 +1113,8 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v1_database_to_v14_and_backfills_timestamps() {
-        let db = temp_db("migrate-v1-v14");
+    fn migrates_v1_database_to_current_and_backfills_timestamps() {
+        let db = temp_db("migrate-v1-current");
         {
             let conn = create_v1_database(&db);
             conn.execute(
@@ -1200,8 +1201,8 @@ mod tests {
     }
 
     #[test]
-    fn migrates_empty_v1_database_to_v14_with_null_last_observed_at_ms() {
-        let db = temp_db("migrate-empty-v1-v14");
+    fn migrates_empty_v1_database_to_current_with_null_last_observed_at_ms() {
+        let db = temp_db("migrate-empty-v1-current");
         {
             let conn = create_v1_database(&db);
             conn.execute(

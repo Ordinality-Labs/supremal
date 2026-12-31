@@ -5,6 +5,7 @@ use forge_server::views::{self, redact_secrets};
 
 mod auth;
 mod claim;
+mod diff;
 mod fixture;
 mod packet;
 mod profile;
@@ -94,6 +95,9 @@ fn main() -> ExitCode {
     }
     if command == "packet" {
         return packet::run(rest);
+    }
+    if command == "diff" {
+        return diff::run(rest);
     }
     if command == "refresh" {
         return refresh::run(rest);
