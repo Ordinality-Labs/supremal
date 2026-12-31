@@ -27,6 +27,7 @@ pub use actions::ActionIdentity;
 pub use contract::openapi_document;
 
 const POLL: Duration = Duration::from_millis(50);
+const BACKUP_POLL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 32;
 const MAX_PAGE: usize = 100;
@@ -140,10 +141,42 @@ impl Drop for Server {
 
 fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let backup_running = Arc::new(AtomicBool::new(false));
+    let mut last_backup_check: Option<Instant> = None;
     let result = loop {
         workers.retain(|worker| !worker.is_finished());
         if state.stop.load(Ordering::Relaxed) {
             break Ok(());
+        }
+        if !backup_running.load(Ordering::Relaxed)
+            && last_backup_check.is_none_or(|t| t.elapsed() >= BACKUP_POLL)
+        {
+            last_backup_check = Some(Instant::now());
+            let data_root = StorageConfig::data_root(Some(&state.db));
+            if let Ok(Some(backup_state)) =
+                forge_store::backup::BackupState::load_optional(&data_root)
+                && backup_state.is_due(claims::now_ms())
+                && backup_running
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let db = state.db.clone();
+                let flag = Arc::clone(&backup_running);
+                if let Ok(worker) = thread::Builder::new().spawn(move || {
+                    let source = forge_store::export::ExportSource::with_database(data_root, db);
+                    let _ = forge_store::backup::run_scheduled_backup(
+                        &source,
+                        claims::now_ms(),
+                        false,
+                        None,
+                    );
+                    flag.store(false, Ordering::Release);
+                }) {
+                    workers.push(worker);
+                } else {
+                    backup_running.store(false, Ordering::Release);
+                }
+            }
         }
         if workers.len() >= MAX_CONNECTIONS {
             thread::park_timeout(POLL);
@@ -285,6 +318,9 @@ fn reply(
         Doctor => views::doctor(
             SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
             Ok(&state.storage),
+            forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
+                &state.db,
+            ))),
         ),
         Landing => views::landing_report(),
         OpenApi => openapi_document(),
