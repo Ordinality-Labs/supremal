@@ -49,6 +49,61 @@ impl Profile {
             .join("gh")
             .join(sha256_hex(account.to_string().as_bytes()))
     }
+
+    #[cfg(unix)]
+    pub(crate) fn secure_directory(&self) -> Result<(), StoreError> {
+        use std::fs::{self, DirBuilder, Permissions};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.directory)?;
+        if !fs::symlink_metadata(&self.directory)?.is_dir() {
+            return Err(invalid("profile path must be a directory, not a symlink"));
+        }
+        fs::set_permissions(&self.directory, Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn secure_database_files(&self) -> Result<(), StoreError> {
+        use std::fs::{self, OpenOptions, Permissions};
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(self.database())
+        {
+            Ok(_) => (),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(err) => return Err(err.into()),
+        }
+        for entry in fs::read_dir(&self.directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if matches!(
+                name,
+                "supremal.db"
+                    | "supremal.db-wal"
+                    | "supremal.db-shm"
+                    | "supremal.db-journal"
+                    | "supremal.db.writer.lock"
+            ) || name.starts_with("supremal.db.bak-v")
+            {
+                if !entry.file_type()?.is_file() {
+                    return Err(invalid("profile database files must be regular files"));
+                }
+                fs::set_permissions(entry.path(), Permissions::from_mode(0o600))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -292,6 +347,42 @@ fn invalid(message: &str) -> StoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_profile_cache_and_sqlite_sidecars_are_owner_only() {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = crate::tests::temp_db("profile-permissions");
+        let profile = Profile::new(&root, "work").unwrap();
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let account = AccountId::new("github", "github.com", "1").unwrap();
+        store.activate_account(&account).unwrap();
+        store
+            .cache_repository(&CachedRepository {
+                account,
+                repository: "org/private".to_owned(),
+                payload: "private work data".to_owned(),
+            })
+            .unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&profile.directory), 0o700);
+        for name in [
+            "supremal.db",
+            "supremal.db-wal",
+            "supremal.db-shm",
+            "supremal.db.writer.lock",
+        ] {
+            assert_eq!(mode(&profile.directory.join(name)), 0o600, "{name}");
+        }
+        drop(store);
+        fs::set_permissions(&profile.directory, Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(profile.database(), Permissions::from_mode(0o644)).unwrap();
+        drop(SqliteStore::open(profile.database()).unwrap());
+        assert_eq!(mode(&profile.directory), 0o700);
+        assert_eq!(mode(&profile.database()), 0o600);
+    }
 
     #[test]
     fn profiles_isolate_bindings_search_and_cache_across_disconnect_and_reopen() {

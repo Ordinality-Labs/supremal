@@ -79,6 +79,12 @@ impl SqliteStore {
     /// [`CURRENT_SCHEMA_VERSION`] without modifying them.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
+        #[cfg(unix)]
+        let profile = profile::Profile::from_database(&path);
+        #[cfg(unix)]
+        if let Some(profile) = &profile {
+            profile.secure_directory()?;
+        }
         let writer_lock = WriterLock::acquire(&path)?;
 
         // Check version read-only first when the file already exists so a newer
@@ -94,6 +100,10 @@ impl SqliteStore {
             }
         }
 
+        #[cfg(unix)]
+        if let Some(profile) = &profile {
+            profile.secure_database_files()?;
+        }
         let mut conn = Connection::open(&path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
