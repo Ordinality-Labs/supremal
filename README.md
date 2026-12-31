@@ -85,6 +85,32 @@ off by default and resets when the declaration or its evidence changes.
 `explain` exits 0 for applies, 1 for stale, and 2 when it cannot tell.
 Applicability does not change the recorded verdict.
 
+## Classify check failures
+
+```sh
+sup classify --input attempts.json --json
+```
+
+The input is an object with an `attempts` array; use `--input -` to read from
+stdin. Each attempt needs a distinct execution `id` within its `check` and
+an `exit_reason`: `passed`, `failed`, `infrastructure`, `quota`, or
+`unknown`. Optional `diagnostics` are excerpts, one per failure diagnostic;
+an excerpt may include continuation lines. The report distinguishes a code
+or test failure from a provider failure, quota exhaustion, and an unknown
+failure. A report can list several failures from a single check.
+
+For comparable attempts, supply a `scope` with `tree`, `base`, `workflow`
+(check/workflow digest), `environment`, and `reporter` (trusted reporter
+identity). A flaky label requires the same test to fail and appear in another
+attempt's `passed_tests` under the same scope and check. Use the signature's
+`subject` as the test name. A repeated matching failure takes precedence
+over a pass. Keep missing scope unknown rather than filling in guessed values.
+
+For each test observed to be flaky, the report gives observed failed and
+passed executions (the denominator for frequency), and counts distinct
+`delayed_landings` IDs associated with its failures. An infrastructure
+failure can suggest a rerun; a repeatable failure never does.
+
 ## Sign in directly
 
 `sup auth login` uses a public OAuth client you register with the provider.

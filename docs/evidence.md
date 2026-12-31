@@ -38,6 +38,28 @@ Two PRs that each change the same large file both rewrite its recorded count. Se
 
 ## What else the replay shows
 
+### The three red Windows shards on `628e9a62e`
+
+`sup classify --input fixtures/ordinality-2026-12-28/windows-shard-failures.json`
+classifies all three as **code** (observed test failures, not proof of
+determinism). The fixture records nextest failures and assertion excerpts
+from the [first and only recorded check run on this commit](https://github.com/Ordinality-Labs/ordinality/actions/runs/52805143944).
+
+| Shard | Evidence |
+| -- | -- |
+| [2](https://github.com/Ordinality-Labs/ordinality/actions/runs/52805143944/job/163454867877) | The keep-alive benchmark expected lower p50 latency, but measured 2.5716 ms with keep-alive versus 2.5464 ms without. |
+| [6](https://github.com/Ordinality-Labs/ordinality/actions/runs/52805143944/job/163454868004) | The SCIM audit test expected a limit of five to be faster than a full scan; it measured 900.6341 ms versus 608.5044 ms. |
+| [7](https://github.com/Ordinality-Labs/ordinality/actions/runs/52805143944/job/163454867894) | Two tests failed assertions about reconnecting after a stale pooled socket; each got Windows error 10053. These are test failures, not reports of a lost runner. |
+
+The timing failures are not labelled flaky without a matching passing
+execution on the same tree. Nextest's end-of-run failure summaries repeat the
+same lines in the job logs; they are not reruns. The checked-in 60-batch
+sample labels batch *attribution* (28 trunk, 32 unknown) and contains no
+infrastructure-labelled batch. An unknown culprit can still have a known
+failure class, such as a ratchet violation.
+
+### Other findings
+
 | Question | Result |
 | -- | -- |
 | How fast does the queue report a conflict with `main`? | Median 0.3 minutes after it exists. All 96 reported conflicts reproduced. |
