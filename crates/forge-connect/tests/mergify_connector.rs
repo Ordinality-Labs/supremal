@@ -4,7 +4,7 @@ use forge_connect::{
     BatchOutcome, CheckEntry, DEFAULT_MERGIFY_API_VERSION, FetchOutcome, MERGIFY_CHECK_NAME,
     MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, TransportError,
     classify_batch_jobs, parse_attempt_from_check, parse_batch_members_and_stack,
-    summarize_dequeue_reasons,
+    parse_live_status_json, summarize_dequeue_reasons,
 };
 use serde_json::Value;
 
@@ -56,12 +56,32 @@ fn live_status_sends_pinned_version_and_preserves_unknown_batch_status() {
     };
     assert!(!value.paused);
     assert_eq!(value.batches.len(), 2);
-    assert_eq!(value.batches[0].number, 5011);
+    assert_eq!(value.batches[0].number, Some(5011));
     assert_eq!(value.batches[0].members, vec![4918, 4884]);
     assert_eq!(
         value.batches[1].outcome,
         BatchOutcome::Unknown("future_queue_state".to_owned())
     );
+}
+
+#[test]
+fn live_batches_keep_uuid_identities_and_parent_ids() {
+    let first_id = "550e8400-e29b-41d4-a716-446655440001";
+    let second_id = "550e8400-e29b-41d4-a716-446655440002";
+    let raw = serde_json::json!({"batches": [
+        {"id": first_id, "parent_ids": []},
+        {"id": second_id, "parent_ids": [first_id]},
+        {"number": 7, "parent_ids": [5]},
+    ]});
+    let status = parse_live_status_json(&raw.to_string(), DEFAULT_MERGIFY_API_VERSION).unwrap();
+    assert_eq!(status.batches[0].number, None);
+    assert_eq!(status.batches[0].id.as_deref(), Some(first_id));
+    assert!(status.batches[0].parent_ids.is_empty());
+    assert_eq!(status.batches[1].number, None);
+    assert_eq!(status.batches[1].id.as_deref(), Some(second_id));
+    assert_eq!(status.batches[1].parent_ids, vec![first_id]);
+    assert_eq!(status.batches[2].number, Some(7));
+    assert_eq!(status.batches[2].stacked_on, vec![5]);
 }
 
 #[test]

@@ -39,10 +39,12 @@ impl BatchOutcome {
 /// Summary of one Mergify merge-queue batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueBatchRecord {
-    pub number: u64,
+    pub number: Option<u64>,
+    pub id: Option<String>,
     pub members: Vec<u64>,
     pub base_commit: Option<String>,
     pub stacked_on: Vec<u64>,
+    pub parent_ids: Vec<String>,
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
     pub outcome: BatchOutcome,
@@ -302,9 +304,18 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
         for item in items {
             let number = item
                 .get("id")
-                .or_else(|| item.get("number"))
                 .and_then(Value::as_u64)
-                .unwrap_or(0);
+                .or_else(|| item.get("number").and_then(Value::as_u64));
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let parents = item["parent_ids"].as_array().into_iter().flatten();
+            let stacked_on = parents.clone().filter_map(Value::as_u64).collect();
+            let parent_ids = parents
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect();
             let members = item
                 .get("pull_requests")
                 .and_then(Value::as_array)
@@ -330,9 +341,11 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
             };
             batches.push(QueueBatchRecord {
                 number,
+                id,
                 members,
                 base_commit,
-                stacked_on: Vec::new(),
+                stacked_on,
+                parent_ids,
                 started_at: item
                     .get("started_at")
                     .and_then(Value::as_str)
