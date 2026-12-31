@@ -31,8 +31,15 @@ impl SqliteStore {
         declaration: &CheckInputDeclaration,
         history: &[HistoricalRun],
     ) -> Result<(), SaveDeclarationError> {
-        verify_declaration_against_history(declaration, history)
-            .map_err(SaveDeclarationError::Contradiction)?;
+        if let Err(contradiction) = verify_declaration_against_history(declaration, history) {
+            self.conn
+                .execute(
+                    "UPDATE check_input_declarations SET reuse_enabled = 0 WHERE check_name = ?1",
+                    [&declaration.check_name],
+                )
+                .map_err(|err| SaveDeclarationError::Store(err.into()))?;
+            return Err(SaveDeclarationError::Contradiction(contradiction));
+        }
         if declaration.check_name.trim().is_empty() {
             return Err(SaveDeclarationError::Store(invalid("check_name is empty")));
         }
@@ -460,17 +467,25 @@ mod tests {
             .save_check_input_declaration(&declaration, &new_history)
             .unwrap();
         assert!(!store.result_reuse_policy("lint").unwrap().enabled);
+        store
+            .set_result_reuse_policy("lint", ReusePolicy { enabled: true })
+            .unwrap();
         let contradictory_run = ResultBinding {
             verdict: CheckVerdict::Fail,
             ..pass("d")
         };
         let Err(SaveDeclarationError::Contradiction(example)) =
-            store.save_check_input_declaration(&declaration, &[result, contradictory_run])
+            store.save_check_input_declaration(&declaration, &[result.clone(), contradictory_run])
         else {
             panic!("contradiction was not rejected")
         };
         assert_eq!(example.first.id, "run-a");
         assert_eq!(example.second.id, "run-d");
+        assert!(!store.result_reuse_policy("lint").unwrap().enabled);
+        assert!(matches!(
+            store.explain_result(&result, &candidate).unwrap(),
+            Applicability::Stale { .. }
+        ));
         assert_eq!(store.result_reuse_log(None).unwrap(), entries);
         drop(store);
         crate::tests::cleanup(&db);
