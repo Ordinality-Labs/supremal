@@ -3,6 +3,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use forge_connect::TransportError;
+use forge_connect::action::Dispatch;
 use forge_connect::github::GitHubPrLabelTransport;
 use forge_connect::mergify::{MergifyHttpTransport, MergifyQueuePauseTransport};
 use forge_connect::queue_control::{QueueController, QueueObservation, QueueOutcome};
@@ -17,6 +18,7 @@ const REPO: &str = "example/test-repository";
 const URL: &str = "https://api.mergify.com/v1/repos/example/test-repository/merge-queue/pause";
 const VERSION: &str = "2026-11-20";
 const GRANT: QueueActionGrant<'static> = QueueActionGrant {
+    automation_generation: 0,
     repository: REPO,
     actor: "forge",
     kinds: &[
@@ -88,29 +90,39 @@ impl MergifyQueuePauseTransport for Transport {
         url: &str,
         version: &str,
         body: &Value,
+        dispatch: Dispatch<'_>,
     ) -> Result<String, TransportError> {
-        assert_eq!((url, version), (URL, VERSION));
-        let reason = body["reason"].as_str().unwrap();
-        assert!(reason.ends_with("trunk-check incident 321"));
-        let mut host = self.0.borrow_mut();
-        assert!(host.pause.is_none());
-        host.writes.push("PUT");
-        host.pause = Some((reason.to_owned(), "2026-12-30T00:00:01Z"));
-        if host.lose_pause_reply {
-            return Err(TransportError::Offline("reply lost".to_owned()));
-        }
-        Ok(host.pause_json())
+        dispatch.start(|| {
+            assert_eq!((url, version), (URL, VERSION));
+            let reason = body["reason"].as_str().unwrap();
+            assert!(reason.ends_with("trunk-check incident 321"));
+            let mut host = self.0.borrow_mut();
+            assert!(host.pause.is_none());
+            host.writes.push("PUT");
+            host.pause = Some((reason.to_owned(), "2026-12-30T00:00:01Z"));
+            if host.lose_pause_reply {
+                return Err(TransportError::Offline("reply lost".to_owned()));
+            }
+            Ok(host.pause_json())
+        })
     }
 
-    fn delete_pause(&mut self, url: &str, version: &str) -> Result<(), TransportError> {
-        assert_eq!((url, version), (URL, VERSION));
-        let mut host = self.0.borrow_mut();
-        host.writes.push("DELETE");
-        host.pause = None;
-        if host.lose_resume_reply {
-            return Err(TransportError::Offline("reply lost".to_owned()));
-        }
-        Ok(())
+    fn delete_pause(
+        &mut self,
+        url: &str,
+        version: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError> {
+        dispatch.start(|| {
+            assert_eq!((url, version), (URL, VERSION));
+            let mut host = self.0.borrow_mut();
+            host.writes.push("DELETE");
+            host.pause = None;
+            if host.lose_resume_reply {
+                return Err(TransportError::Offline("reply lost".to_owned()));
+            }
+            Ok(())
+        })
     }
 }
 
@@ -120,24 +132,27 @@ impl GitHubPrLabelTransport for Transport {
         repository: &str,
         pull_request: u64,
         label: &str,
+        dispatch: Dispatch<'_>,
     ) -> Result<(), TransportError> {
-        assert_eq!((repository, pull_request, label), (REPO, 6, "trunk-fix"));
-        let mut host = self.0.borrow_mut();
-        if host.fail_label {
-            return Err(TransportError::Failed("label rejected".to_owned()));
-        }
-        host.writes.push("label");
-        let index = host
-            .queue
-            .iter()
-            .position(|&pr| pr == pull_request)
-            .unwrap();
-        host.queue.remove(index);
-        host.queue.insert(0, pull_request);
-        if host.replace_pause_after_label {
-            host.pause = Some(("operator maintenance".to_owned(), "2026-12-30T00:00:02Z"));
-        }
-        Ok(())
+        dispatch.start(|| {
+            assert_eq!((repository, pull_request, label), (REPO, 6, "trunk-fix"));
+            let mut host = self.0.borrow_mut();
+            if host.fail_label {
+                return Err(TransportError::Failed("label rejected".to_owned()));
+            }
+            host.writes.push("label");
+            let index = host
+                .queue
+                .iter()
+                .position(|&pr| pr == pull_request)
+                .unwrap();
+            host.queue.remove(index);
+            host.queue.insert(0, pull_request);
+            if host.replace_pause_after_label {
+                host.pause = Some(("operator maintenance".to_owned(), "2026-12-30T00:00:02Z"));
+            }
+            Ok(())
+        })
     }
 }
 

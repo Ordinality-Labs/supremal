@@ -44,9 +44,7 @@ impl SqliteStore {
         incident_reason: &str,
         deadline_ms: i64,
     ) -> Result<String, StoreError> {
-        let id: String = self
-            .conn
-            .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
+        let id = self.new_action_id()?;
         let prefix = format!("Supremal {id}: ");
         let reason: String = incident_reason.chars().take(255 - prefix.len()).collect();
         let reason = prefix + &reason;
@@ -82,7 +80,28 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn queue_pause_warnings(&self) -> Result<Vec<String>, StoreError> {
+    pub fn reconcile_queue_pause_readback(
+        &mut self,
+        repository: &str,
+        reason: &str,
+        host_paused_at: Option<&str>,
+    ) -> Result<(), StoreError> {
+        if let Some(at) = host_paused_at {
+            self.conn.execute(
+                "UPDATE queue_pauses SET host_paused_at = ?3
+                 WHERE repository = ?1 AND reason = ?2 AND host_paused_at IS NULL",
+                params![repository, reason, at],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM queue_pauses WHERE repository = ?1 AND reason = ?2",
+                params![repository, reason],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_queue_pauses(&self) -> Result<Vec<PersistedQueuePause>, StoreError> {
         let has_queue_pauses: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'queue_pauses')",
             [],
@@ -95,16 +114,22 @@ impl SqliteStore {
             "SELECT repository, deadline_ms, reason, host_paused_at FROM queue_pauses ORDER BY repository",
         )?;
         let rows = stmt.query_map([], PersistedQueuePause::read)?;
-        rows.map(|row| {
-            let pause = row?;
-            let message = if pause.host_paused_at.is_some() {
-                "Supremal recorded a queue pause that has not been cleared"
-            } else {
-                "Supremal sent or prepared a queue pause whose outcome is unconfirmed"
-            };
-            Ok(format!("{}: {message}", pause.repository.escape_default()))
-        })
-        .collect()
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn queue_pause_warnings(&self) -> Result<Vec<String>, StoreError> {
+        Ok(self
+            .list_queue_pauses()?
+            .into_iter()
+            .map(|pause| {
+                let message = if pause.host_paused_at.is_some() {
+                    "Supremal recorded a queue pause that has not been cleared"
+                } else {
+                    "Supremal sent or prepared a queue pause whose outcome is unconfirmed"
+                };
+                format!("{}: {message}", pause.repository.escape_default())
+            })
+            .collect())
     }
 }
 

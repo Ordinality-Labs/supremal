@@ -1,12 +1,11 @@
-use std::io::Write;
 use std::process::{Command, Stdio};
 
 use forge_core::action::{ActionKind, ActionPreview, ActionTarget};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::TransportError;
 
-use super::ActionTransport;
+use super::{ActionTransport, Dispatch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitHubSubject {
@@ -60,7 +59,7 @@ impl GhCliActionTransport {
     }
 
     fn is_active_account(&self) -> Result<bool, TransportError> {
-        let user = gh_api("GET", "user", false, None)?;
+        let user = gh_api("user", false)?;
         let login = user["login"]
             .as_str()
             .ok_or_else(|| failed("missing GitHub login"))?;
@@ -87,6 +86,13 @@ impl GhCliActionTransport {
         let repo = repository(&preview.target.repository)?;
         Ok(format!("repos/{repo}/issues/{number}/labels"))
     }
+
+    pub(crate) fn read_effect_with_active_login(
+        preview: &ActionPreview,
+    ) -> Result<bool, TransportError> {
+        let endpoint = Self::new(&preview.account).label_endpoint(preview)?;
+        read_labels(&endpoint, &preview.effect)
+    }
 }
 
 impl ActionTransport for GhCliActionTransport {
@@ -95,12 +101,7 @@ impl ActionTransport for GhCliActionTransport {
         let (is_pull, number) = subject(target)?;
         let collection = if is_pull { "pulls" } else { "issues" };
         self.require_account()?;
-        let value = gh_api(
-            "GET",
-            &format!("repos/{repo}/{collection}/{number}"),
-            false,
-            None,
-        )?;
+        let value = gh_api(&format!("repos/{repo}/{collection}/{number}"), false)?;
         let revision = if is_pull {
             &value["head"]["sha"]
         } else if value.get("pull_request").is_some() {
@@ -123,12 +124,7 @@ impl ActionTransport for GhCliActionTransport {
         if !self.is_active_account()? {
             return Ok(false);
         }
-        let repo = gh_api(
-            "GET",
-            &format!("repos/{}", preview.target.repository),
-            false,
-            None,
-        )?;
+        let repo = gh_api(&format!("repos/{}", preview.target.repository), false)?;
         let permissions = &repo["permissions"];
         Ok(["push", "triage", "maintain", "admin"]
             .iter()
@@ -138,22 +134,21 @@ impl ActionTransport for GhCliActionTransport {
     fn read_effect_applied(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
         let endpoint = self.label_endpoint(preview)?;
         self.require_account()?;
-        let response = gh_api("GET", &endpoint, true, None)?;
-        let pages = response
-            .as_array()
-            .ok_or_else(|| failed("invalid GitHub labels response"))?;
-        labels_contain(pages, &preview.effect)
+        read_labels(&endpoint, &preview.effect)
     }
 
-    fn send(&self, preview: &ActionPreview) -> Result<String, TransportError> {
+    fn send(
+        &self,
+        preview: &ActionPreview,
+        dispatch: Dispatch<'_>,
+    ) -> Result<String, TransportError> {
         let endpoint = self.label_endpoint(preview)?;
         self.require_account()?;
-        let result = gh_api(
-            "POST",
-            &endpoint,
-            false,
-            Some(json!({"labels": [&preview.effect]})),
-        )?;
+        let mut command = gh_command("POST", &endpoint);
+        command.args(["--raw-field", &format!("labels[]={}", preview.effect)]);
+        let child = dispatch.start(|| spawn(&mut command))?;
+        let (status, stdout) = dispatch.wait_for_child(child)?;
+        let result = parse_response(status, &stdout)?;
         let labels = result
             .as_array()
             .ok_or_else(|| failed("invalid GitHub labels response"))?;
@@ -166,6 +161,14 @@ impl ActionTransport for GhCliActionTransport {
         }
         Ok(format!("label added: {}", preview.effect))
     }
+}
+
+fn read_labels(endpoint: &str, label: &str) -> Result<bool, TransportError> {
+    let response = gh_api(endpoint, true)?;
+    let pages = response
+        .as_array()
+        .ok_or_else(|| failed("invalid GitHub labels response"))?;
+    labels_contain(pages, label)
 }
 
 fn labels_contain(pages: &[Value], expected: &str) -> Result<bool, TransportError> {
@@ -222,12 +225,15 @@ fn subject(target: &str) -> Result<(bool, u64), TransportError> {
     }
 }
 
-fn gh_api(
-    method: &str,
-    endpoint: &str,
-    paginate: bool,
-    body: Option<Value>,
-) -> Result<Value, TransportError> {
+fn gh_api(endpoint: &str, paginate: bool) -> Result<Value, TransportError> {
+    let mut command = gh_command("GET", endpoint);
+    if paginate {
+        command.args(["--paginate", "--slurp"]);
+    }
+    gh_response(spawn(&mut command)?)
+}
+
+fn gh_command(method: &str, endpoint: &str) -> Command {
     let mut command = Command::new("gh");
     command
         .args([
@@ -239,31 +245,33 @@ fn gh_api(
             endpoint,
         ])
         .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if paginate {
-        command.args(["--paginate", "--slurp"]);
-    }
-    if body.is_some() {
-        command.args(["--input", "-"]).stdin(Stdio::piped());
-    } else {
-        command.stdin(Stdio::null());
-    }
-    let mut child = command
+    command
+}
+
+fn spawn(command: &mut Command) -> Result<std::process::Child, TransportError> {
+    command
         .spawn()
-        .map_err(|error| TransportError::Offline(format!("could not invoke gh: {error}")))?;
-    let written = match (child.stdin.take(), body) {
-        (Some(mut stdin), Some(body)) => stdin.write_all(body.to_string().as_bytes()),
-        _ => Ok(()),
-    };
+        .map_err(|error| TransportError::Offline(format!("could not invoke gh: {error}")))
+}
+
+fn gh_response(child: std::process::Child) -> Result<Value, TransportError> {
     let result = child
         .wait_with_output()
         .map_err(|_| failed("could not wait for gh"))?;
-    written.map_err(|_| failed("could not write request to gh"))?;
-    if !result.status.success() {
+    parse_response(result.status, &result.stdout)
+}
+
+fn parse_response(
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+) -> Result<Value, TransportError> {
+    if !status.success() {
         return Err(failed("gh api request failed"));
     }
-    serde_json::from_slice(&result.stdout).map_err(|_| failed("invalid JSON from gh api"))
+    serde_json::from_slice(stdout).map_err(|_| failed("invalid JSON from gh api"))
 }
 
 fn failed(reason: &str) -> TransportError {
@@ -273,6 +281,7 @@ fn failed(reason: &str) -> TransportError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn reads_all_pages_and_does_not_treat_malformed_results_as_absence() {

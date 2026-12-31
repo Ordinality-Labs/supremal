@@ -1,17 +1,21 @@
 //! Drive a repository's queue from fresh host state and a trusted incident observation.
 
+use forge_core::action::{ActionKind, ActionState};
 use forge_core::queue_control::{
     OperatorAttention, PauseOwner, QueueAction, QueueActionGrant, QueueDecision, QueueInput,
     QueuePolicy, RecognizedRepair, TRUNK_FIX_LABEL, TrunkIncident,
 };
-use forge_store::{PersistedQueuePause, SqliteStore, StoreError};
+use forge_store::{NewAction, NewActionLogEntry, PersistedQueuePause, SqliteStore, StoreError};
 
+use crate::action::Dispatch;
 use crate::github::GitHubPrLabelTransport;
 use crate::mergify::{
     HostPause, MergifyHttpTransport, MergifyQueuePauseTransport, QUEUE_PAUSE_API_VERSION,
     parse_queue_pause,
 };
 use crate::model::TransportError;
+
+pub(crate) const ACTIVE_GH_ACCOUNT: &str = "active gh login";
 
 pub struct QueueController<R, W, G> {
     pub read: R,
@@ -74,6 +78,11 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
         if !valid_repository(repository) || repair.is_some_and(|repair| repair.pull_request == 0) {
             return Err(QueueControlError::InvalidObservation);
         }
+        let generation = store.automation_generation()?;
+        if store.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped.into());
+        }
+        let grant = grant.filter(|grant| grant.automation_generation == generation);
         let url = format!("https://api.mergify.com/v1/repos/{repository}/merge-queue/pause");
         let persisted = store.queue_pause(repository)?;
         let remote = self.read_pause(&url)?;
@@ -122,27 +131,38 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                         } => {
                             let reason =
                                 store.record_queue_pause(repository, reason, deadline_ms)?;
-                            let reply = self.write.put_pause(
-                                &url,
-                                QUEUE_PAUSE_API_VERSION,
-                                &serde_json::json!({ "reason": reason }),
+                            let attempt = QueueAttempt::begin(
+                                store,
+                                observation,
+                                ActionKind::PauseQueue,
+                                "queue",
+                                &reason,
+                                generation,
                             )?;
-                            let HostPause::Paused {
-                                reason: Some(actual),
-                                paused_at: Some(at),
-                            } = parse_queue_pause(&reply)?
-                            else {
+                            let result = self
+                                .write
+                                .put_pause(
+                                    &url,
+                                    QUEUE_PAUSE_API_VERSION,
+                                    &serde_json::json!({ "reason": reason }),
+                                    Dispatch::new(store, generation),
+                                )
+                                .and_then(|reply| parse_queue_pause(&reply));
+                            let pause = match result {
+                                Ok(HostPause::Paused {
+                                    reason: Some(actual),
+                                    paused_at: Some(at),
+                                }) if actual == reason => Ok(Some(at)),
+                                Ok(_) => Ok(None),
+                                Err(error) => Err(error),
+                            };
+                            attempt.finish(store, matches!(pause, Ok(Some(_))))?;
+                            let Some(at) = pause? else {
                                 outcomes.push(QueueOutcome::AskOperator(
                                     OperatorAttention::PauseStateUnconfirmed,
                                 ));
                                 break;
                             };
-                            if actual != reason {
-                                outcomes.push(QueueOutcome::AskOperator(
-                                    OperatorAttention::PauseStateUnconfirmed,
-                                ));
-                                break;
-                            }
                             store.confirm_queue_pause(repository, &at)?;
                         }
                         QueueAction::Resume => {
@@ -155,8 +175,24 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                                 ));
                                 break;
                             }
-                            self.write.delete_pause(&url, QUEUE_PAUSE_API_VERSION)?;
-                            if self.read_pause(&url)? != HostPause::Open {
+                            let attempt = QueueAttempt::begin(
+                                store,
+                                observation,
+                                ActionKind::ResumeQueue,
+                                "queue",
+                                &local.expect("a Supremal pause has local ownership").reason,
+                                generation,
+                            )?;
+                            let result = self
+                                .write
+                                .delete_pause(
+                                    &url,
+                                    QUEUE_PAUSE_API_VERSION,
+                                    Dispatch::new(store, generation),
+                                )
+                                .and_then(|()| self.read_pause(&url));
+                            attempt.finish(store, matches!(result, Ok(HostPause::Open)))?;
+                            if result? != HostPause::Open {
                                 outcomes.push(QueueOutcome::AskOperator(
                                     OperatorAttention::PauseStateUnconfirmed,
                                 ));
@@ -165,8 +201,22 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                             store.clear_queue_pause(repository)?;
                         }
                         QueueAction::LabelTrunkFix { pull_request } => {
-                            self.github
-                                .add_label(repository, pull_request, TRUNK_FIX_LABEL)?;
+                            let attempt = QueueAttempt::begin(
+                                store,
+                                observation,
+                                ActionKind::AddLabel,
+                                &format!("pull/{pull_request}"),
+                                TRUNK_FIX_LABEL,
+                                generation,
+                            )?;
+                            let result = self.github.add_label(
+                                repository,
+                                pull_request,
+                                TRUNK_FIX_LABEL,
+                                Dispatch::new(store, generation),
+                            );
+                            attempt.finish(store, result.is_ok())?;
+                            result?;
                         }
                     }
                     outcomes.push(QueueOutcome::Applied(action));
@@ -178,6 +228,77 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
 
     fn read_pause(&mut self, url: &str) -> Result<HostPause, TransportError> {
         parse_queue_pause(&self.read.get(url, QUEUE_PAUSE_API_VERSION)?)
+    }
+}
+
+struct QueueAttempt(NewActionLogEntry);
+
+impl QueueAttempt {
+    fn begin(
+        store: &mut SqliteStore,
+        observation: QueueObservation<'_>,
+        kind: ActionKind,
+        subject: &str,
+        effect: &str,
+        generation: i64,
+    ) -> Result<Self, StoreError> {
+        if store.is_automation_stopped()? || store.automation_generation()? != generation {
+            return Err(StoreError::AutomationStopped);
+        }
+        let id = store.new_action_id()?;
+        let payload = serde_json::json!({
+            "kind": kind.as_str(), "repository": observation.repository, "subject": subject,
+            "expected_revision": "queue observation", "effect": effect, "cost": "one host write",
+        })
+        .to_string();
+        let state = ActionState::Sending.as_str().to_owned();
+        let log = NewActionLogEntry {
+            action_id: id.clone(),
+            idempotency_key: id.clone(),
+            event_kind: state.clone(),
+            state: state.clone(),
+            initiator: observation.actor.to_owned(),
+            agent: None,
+            executor: observation.actor.to_owned(),
+            account: if kind == ActionKind::AddLabel {
+                ACTIVE_GH_ACCOUNT
+            } else {
+                "Mergify queue application"
+            }
+            .to_owned(),
+            grant_id: None,
+            detail: "queue send started".to_owned(),
+            created_at_ms: observation.now_ms,
+        };
+        store.record_action_with_log(
+            &NewAction {
+                id: id.clone(),
+                idempotency_key: id,
+                action_class: kind.class().as_str().to_owned(),
+                state,
+                actor: observation.actor.to_owned(),
+                account: log.account.clone(),
+                grant_id: None,
+                payload,
+                outcome: None,
+                created_at_ms: observation.now_ms,
+                updated_at_ms: observation.now_ms,
+            },
+            &log,
+        )?;
+        Ok(Self(log))
+    }
+
+    fn finish(mut self, store: &mut SqliteStore, confirmed: bool) -> Result<(), StoreError> {
+        let (state, detail) = if confirmed {
+            (ActionState::Confirmed, "queue effect confirmed")
+        } else {
+            (ActionState::Unconfirmed, "queue effect unconfirmed")
+        };
+        self.0.state = state.as_str().to_owned();
+        self.0.event_kind = self.0.state.clone();
+        self.0.detail = detail.to_owned();
+        store.update_action_state(ActionState::Sending.as_str(), Some(detail), &self.0)
     }
 }
 
@@ -199,7 +320,7 @@ fn matching_pause(host: &HostPause, local: &PersistedQueuePause) -> Option<Pause
     })
 }
 
-fn valid_repository(repository: &str) -> bool {
+pub(crate) fn valid_repository(repository: &str) -> bool {
     let Some((owner, name)) = repository.split_once('/') else {
         return false;
     };

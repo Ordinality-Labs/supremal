@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
+use crate::action::Dispatch;
 use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
     RevisionRecord, TransportError, TrunkTip,
@@ -24,6 +25,7 @@ pub trait GitHubPrLabelTransport {
         repository: &str,
         pull_request: u64,
         label: &str,
+        dispatch: Dispatch<'_>,
     ) -> Result<(), TransportError>;
 }
 
@@ -33,8 +35,10 @@ impl GitHubPrLabelTransport for GhCliTransport {
         repository: &str,
         pull_request: u64,
         label: &str,
+        dispatch: Dispatch<'_>,
     ) -> Result<(), TransportError> {
-        let status = Command::new("gh")
+        let mut command = Command::new("gh");
+        command
             .args([
                 "api",
                 "--hostname",
@@ -47,11 +51,13 @@ impl GitHubPrLabelTransport for GhCliTransport {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|_| {
+            .stderr(Stdio::null());
+        let child = dispatch.start(|| {
+            command.spawn().map_err(|_| {
                 TransportError::Offline("could not invoke gh for the repair label".to_owned())
-            })?;
+            })
+        })?;
+        let (status, _) = dispatch.wait_for_child(child)?;
         if !status.success() {
             return Err(TransportError::Failed(
                 "GitHub did not confirm the repair label".to_owned(),

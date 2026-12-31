@@ -3,6 +3,7 @@
 //! All APIs speak in Supremal's own record types so additional backends can be
 //! added in F5 without leaking SQLite details.
 
+mod automation;
 pub mod error;
 pub mod migrations;
 mod queue_pauses;
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
+pub use automation::{AutomationFence, StopStoreSummary};
 pub use error::StoreError;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use queue_pauses::{PersistedQueuePause, queue_pause_warnings};
@@ -98,11 +100,13 @@ impl SqliteStore {
         )?;
         migrations::migrate(&mut conn, &path)?;
 
-        Ok(Self {
+        let mut store = Self {
             conn,
             path,
             _writer_lock: Some(writer_lock),
-        })
+        };
+        store.finish_pending_stop()?;
+        Ok(store)
     }
 
     /// Open the store read-only without acquiring the writer lock.
@@ -249,6 +253,11 @@ impl SqliteStore {
 
         for obs in &observations {
             for record in projector(obs) {
+                if record.kind == RecordKind::Claim
+                    && !automation::claim_is_current(&tx, &self.path, obs.seq)?
+                {
+                    continue;
+                }
                 let sql = format!(
                     "INSERT INTO {} (id, source_seq, payload)
                      VALUES (?1, ?2, ?3)
@@ -304,6 +313,9 @@ impl SqliteStore {
 
     /// List all derived view records of a given [`RecordKind`] ordered by ID.
     pub fn list_view_records(&self, kind: RecordKind) -> Result<Vec<DerivedRecord>, StoreError> {
+        if kind == RecordKind::Claim && self.is_automation_stopped()? {
+            return Ok(Vec::new());
+        }
         let sql = format!(
             "SELECT id, source_seq, payload FROM {} ORDER BY id ASC",
             kind.table_name()
@@ -400,11 +412,23 @@ impl SqliteStore {
     }
 
     pub fn save_grant(&mut self, grant: &GrantRecord) -> Result<(), StoreError> {
-        self.conn.execute(
+        self.save_grant_for_generation(grant, self.automation_generation()?)
+    }
+
+    pub fn save_grant_for_generation(
+        &mut self,
+        grant: &GrantRecord,
+        generation: i64,
+    ) -> Result<(), StoreError> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped);
+        }
+        let changed = self.conn.execute(
             "INSERT INTO action_grants
                 (id, actor, repository, max_class, kinds, expires_at_ms, rate_limit_count,
                  rate_limit_window_ms, issued_by, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+             FROM automation_state WHERE singleton = 1 AND NOT stopped AND generation = ?11
              ON CONFLICT(id) DO UPDATE SET
                 actor = excluded.actor, repository = excluded.repository,
                 max_class = excluded.max_class, kinds = excluded.kinds,
@@ -412,12 +436,18 @@ impl SqliteStore {
                 rate_limit_window_ms = excluded.rate_limit_window_ms, issued_by = excluded.issued_by",
             params![grant.id, grant.actor, grant.repository, grant.max_class, grant.kinds,
                 grant.expires_at_ms, grant.rate_limit_count, grant.rate_limit_window_ms,
-                grant.issued_by, grant.created_at_ms],
+                grant.issued_by, grant.created_at_ms, generation],
         )?;
+        if changed != 1 {
+            return Err(StoreError::AutomationStopped);
+        }
         Ok(())
     }
 
     pub fn get_grant(&self, id: &str) -> Result<Option<GrantRecord>, StoreError> {
+        if self.is_automation_stopped()? {
+            return Ok(None);
+        }
         Ok(self
             .conn
             .query_row(&format!("{GRANT_SELECT} WHERE id = ?1"), [id], grant_row)
@@ -425,6 +455,9 @@ impl SqliteStore {
     }
 
     pub fn list_grants(&self) -> Result<Vec<GrantRecord>, StoreError> {
+        if self.is_automation_stopped()? {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare(&format!("{GRANT_SELECT} ORDER BY id"))?;
         Ok(stmt.query_map([], grant_row)?.collect::<Result<_, _>>()?)
     }

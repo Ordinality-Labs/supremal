@@ -14,6 +14,60 @@ fn run(args: &[&str]) -> Output {
 }
 
 #[test]
+fn stop_reports_persisted_state_and_offers_only_owned_queue_pauses() {
+    let root = std::env::temp_dir().join(format!("sup-stop-cli-{}", std::process::id()));
+    let path = root.join("forge.db");
+    let mut store = forge_store::SqliteStore::open(&path).unwrap();
+    for repo in ["owner/confirmed", "owner/pending"] {
+        store.record_queue_pause(repo, "incident", 100).unwrap();
+    }
+    store
+        .confirm_queue_pause("owner/confirmed", "host time")
+        .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .env("SUP_STORE_PATH", &path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let text = run(&["stop", "--reason", "incident"]);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("Automation stopped."));
+    assert!(text.contains("Resume it on the host"));
+    assert!(text.contains("pause attempt is unconfirmed"));
+    let json = run(&["stop", "--json"]);
+    assert!(json.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(json["schema"], "ordinality.forge.v1");
+    assert_eq!(json["data"]["stopped"], true);
+    assert_eq!(json["data"]["revoked_grants"], 0);
+    assert_eq!(json["data"]["revoked_claims"], 0);
+    assert_eq!(json["data"]["paused_queues"][0]["offer_resume"], true);
+    assert_eq!(json["data"]["paused_queues"][1]["offer_resume"], false);
+    assert_eq!(run(&["resume"]).status.code(), Some(64));
+    assert_eq!(run(&["stop", "--reason", "--json"]).status.code(), Some(64));
+    assert!(store.is_automation_stopped().unwrap());
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unconfigured_stop_does_not_claim_an_installation_was_stopped() {
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env_remove("SUP_STORE_PATH")
+        .args(["stop", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["data"]["status"], "not_configured");
+    assert_eq!(json["data"]["stopped"], false);
+    assert_eq!(json["data"]["actions"], serde_json::json!([]));
+}
+
+#[test]
 fn startup_and_doctor_warn_about_an_uncleared_pause() {
     let root = std::env::temp_dir().join(format!("sup-doctor-pause-{}", std::process::id()));
     let path = root.join("forge.db");

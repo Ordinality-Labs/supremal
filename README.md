@@ -37,6 +37,18 @@ cargo run -p forge-cli -- --version --json
 
 See [merge gate setup](docs/merge-gate.md) for the required checks and repository settings.
 
+## Stop automation
+
+Point `SUP_STORE_PATH` at the database used by the automation service, then run
+`sup stop` (optionally `--reason <text>` or `--json`). The stop survives a
+restart and does not depend on reaching the service or the host. The report
+lists recorded sends, uncertain outcomes, and any pauses Supremal recorded.
+Mergify read-back uses the optional `SUP_MERGIFY_READ_KEY` with queue read
+access. With no key or no connection, unconfirmed Mergify outcomes stay unknown.
+Check that a pause still belongs to Supremal before resuming that queue on the
+host. Use interactive `sup resume` to reenable automation; revoked grants and
+claims are not restored.
+
 ## Suggest a landing order
 
 `sup suggest order [--input FILE] [--json]` gives read-only advice from a local

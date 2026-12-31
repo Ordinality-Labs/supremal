@@ -2,6 +2,7 @@ use std::env;
 use std::process::ExitCode;
 
 mod rehearsal;
+mod stop;
 mod suggest;
 
 const SCHEMA: &str = "ordinality.forge.v1";
@@ -26,6 +27,12 @@ fn main() -> ExitCode {
     if args.is_empty() {
         println!("Usage: {NAME} --version [--json]");
         return ExitCode::from(EXIT_OK);
+    }
+
+    match args[0].as_str() {
+        "stop" => return stop::run(&args[1..]),
+        "resume" => return stop::resume(&args[1..]),
+        _ => {}
     }
 
     // Preserve exact legacy --version [--json] behavior.
