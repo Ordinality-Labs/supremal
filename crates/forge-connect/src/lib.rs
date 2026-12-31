@@ -1,12 +1,19 @@
 //! External forge and service integrations.
 
 pub mod action;
+pub mod contract;
+pub mod fixture;
 pub mod github;
 pub mod mergify;
 pub mod model;
 pub mod queue_control;
 pub mod stop;
 
+pub use contract::{
+    ActionResult, CapabilityDenial, CapabilityEntry, CapabilityKind, CapabilityReport,
+    CapabilitySupport, ChangedPage, Connector, ConnectorAction, ConnectorError, ConnectorIdentity,
+    ConnectorRecord, ConnectorRegistry, ConnectorScope, ListChangedRequest, RecordRef,
+};
 pub use github::{GhCliTransport, GitHubConnector, stale_from_cache, with_offline_fallback};
 pub use mergify::{
     BatchOutcome, DEFAULT_MERGIFY_API_VERSION, LiveQueueStatus, MERGIFY_CHECK_NAME,

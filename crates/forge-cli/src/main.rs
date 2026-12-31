@@ -2,6 +2,7 @@ use std::env;
 use std::process::ExitCode;
 
 mod claim;
+mod fixture;
 mod packet;
 mod refresh;
 mod rehearsal;
@@ -36,6 +37,7 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        "fixture" => return fixture::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
         _ => {}

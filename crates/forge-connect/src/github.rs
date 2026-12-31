@@ -5,9 +5,16 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use forge_core::action::ActionKind;
 use serde_json::Value;
 
 use crate::action::Dispatch;
+use crate::contract::{
+    ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
+    ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
+    ListChangedRequest, RecordRef, denied_read, repository_parts, unsupported_action,
+    valid_identifier,
+};
 use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
     RevisionRecord, TransportError, TrunkTip,
@@ -69,36 +76,48 @@ impl GitHubPrLabelTransport for GhCliTransport {
 
 impl GraphQlTransport for GhCliTransport {
     fn execute(&mut self, query: &str) -> Result<String, TransportError> {
-        let body = serde_json::json!({ "query": query }).to_string();
-        let mut child = Command::new("gh")
-            .args(["api", "graphql", "--input", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| TransportError::Offline(format!("could not invoke gh: {err}")))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(body.as_bytes())
-                .map_err(|err| TransportError::Failed(format!("could not write query: {err}")))?;
-        }
-
-        let output = child
-            .wait_with_output()
-            .map_err(|err| TransportError::Failed(format!("could not wait for gh: {err}")))?;
-
-        if output.stdout.is_empty() && !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            if is_offline_message(&stderr) {
-                return Err(TransportError::Offline(stderr));
-            }
-            return Err(TransportError::Failed(stderr));
-        }
-
-        // `gh` prints GraphQL JSON (including `errors`) on stdout even when exiting non-zero.
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        execute_gh_graphql(None, query)
     }
+
+    fn execute_for_host(&mut self, host: &str, query: &str) -> Result<String, TransportError> {
+        execute_gh_graphql(Some(host), query)
+    }
+}
+
+fn execute_gh_graphql(host: Option<&str>, query: &str) -> Result<String, TransportError> {
+    let body = serde_json::json!({ "query": query }).to_string();
+    let mut command = Command::new("gh");
+    command.args(["api", "graphql", "--input", "-"]);
+    if let Some(host) = host {
+        command.args(["--hostname", host]);
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| TransportError::Offline(format!("could not invoke gh: {err}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(body.as_bytes())
+            .map_err(|err| TransportError::Failed(format!("could not write query: {err}")))?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|err| TransportError::Failed(format!("could not wait for gh: {err}")))?;
+
+    if output.stdout.is_empty() && !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if is_offline_message(&stderr) {
+            return Err(TransportError::Offline(stderr));
+        }
+        return Err(TransportError::Failed(stderr));
+    }
+
+    // `gh` prints GraphQL JSON (including `errors`) on stdout even when exiting non-zero.
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn is_offline_message(message: &str) -> bool {
@@ -570,7 +589,15 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
             fetched_at_ms: now_ms,
         });
     };
+    parse_envelope_root(&root, target, now_ms, false)
+}
 
+fn parse_envelope_root<T>(
+    root: &Value,
+    target: &str,
+    now_ms: i64,
+    contract: bool,
+) -> ParsedEnvelope<T> {
     let data = root.get("data").cloned().unwrap_or(Value::Null);
     if data.is_null()
         && let Some(message) = root["message"].as_str()
@@ -637,14 +664,17 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
                 fetched_at_ms: now_ms,
             });
         }
-        if first_type == "NOT_FOUND" && data["repository"].is_null() {
+        if first_type == "NOT_FOUND"
+            && data["repository"].is_null()
+            && (!contract || errors[0]["path"][0] == "repository")
+        {
             return ParsedEnvelope::Terminal(FetchOutcome::Deleted {
                 target: target.to_owned(),
                 message,
                 fetched_at_ms: now_ms,
             });
         }
-        if !data.is_null() && !data["repository"].is_null() {
+        if !data.is_null() && (contract || !data["repository"].is_null()) {
             return ParsedEnvelope::PartialWithError {
                 data,
                 rate,
@@ -673,6 +703,408 @@ fn parse_envelope<T>(raw: &str, target: &str, now_ms: i64) -> ParsedEnvelope<T> 
 }
 
 const OFFLINE_PREFIX: &str = "offline: ";
+
+const CONTRACT_RATE_FIELDS: &str = "rateLimit { cost remaining limit resetAt }";
+const CONTRACT_VIEWER_FIELDS: &str = "viewer { id login }";
+const CONTRACT_PR_FIELDS: &str =
+    "id number title state url baseRefName headRefOid updatedAt repository { id nameWithOwner }";
+
+impl<T: GraphQlTransport> Connector for GitHubConnector<T> {
+    fn id(&self) -> &str {
+        "github"
+    }
+
+    fn identify(&mut self, scope: &ConnectorScope, now_ms: i64) -> FetchOutcome<ConnectorIdentity> {
+        let query = format!("query {{ {CONTRACT_RATE_FIELDS} {CONTRACT_VIEWER_FIELDS} }}");
+        let data = match self.contract_query(scope, &query, now_ms) {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        let viewer = data.payload["viewer"].clone();
+        let Some(id) = provider_str(&viewer, "id").filter(|id| valid_identifier(id)) else {
+            return denied_read("GitHub did not return a valid viewer identity", now_ms);
+        };
+        observed(
+            ConnectorIdentity {
+                provider_id: id,
+                name: provider_str(&viewer, "login"),
+                raw_provider: viewer,
+            },
+            data.reason,
+            now_ms,
+        )
+    }
+
+    fn list_changed(
+        &mut self,
+        scope: &ConnectorScope,
+        request: &ListChangedRequest,
+        now_ms: i64,
+    ) -> FetchOutcome<ChangedPage> {
+        let query = match contract_list_query(scope, request) {
+            Ok(query) => query,
+            Err(error) => return denied_read(error, now_ms),
+        };
+        let mut data = match self.contract_query(scope, &query, now_ms) {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        if data.payload.get("repository") == Some(&Value::Null) && data.reason.is_none() {
+            return FetchOutcome::Deleted {
+                target: scope.repository.clone().unwrap_or_default(),
+                message: "GitHub repository not found".to_owned(),
+                fetched_at_ms: now_ms,
+            };
+        }
+        let parent = &data.payload["repository"];
+        let connection = &parent["pullRequests"];
+        let mut records = Vec::new();
+        if let Some(nodes) = connection["nodes"].as_array() {
+            for node in nodes {
+                if let Some(record) = contract_pr(node.clone(), parent, scope) {
+                    records.push(record);
+                } else {
+                    data.reason.get_or_insert_with(|| {
+                        "GitHub page contains an invalid pull request".to_owned()
+                    });
+                }
+            }
+        } else {
+            data.reason
+                .get_or_insert_with(|| "GitHub pull request page is missing".to_owned());
+        }
+
+        let page_info = &connection["pageInfo"];
+        let next_cursor = match page_info["hasNextPage"].as_bool() {
+            Some(false) => None,
+            Some(true) => {
+                let cursor = provider_str(page_info, "endCursor").filter(|cursor| {
+                    valid_identifier(cursor) && Some(cursor) != request.cursor.as_ref()
+                });
+                if cursor.is_none() {
+                    data.reason.get_or_insert_with(|| {
+                        "GitHub reported another page without an advancing cursor".to_owned()
+                    });
+                }
+                cursor
+            }
+            None => {
+                data.reason.get_or_insert_with(|| {
+                    "GitHub page has no valid pagination metadata".to_owned()
+                });
+                None
+            }
+        };
+        observed(
+            ChangedPage {
+                complete: data.reason.is_none() && next_cursor.is_none(),
+                records,
+                next_cursor,
+            },
+            data.reason,
+            now_ms,
+        )
+    }
+
+    fn read_one(
+        &mut self,
+        scope: &ConnectorScope,
+        target: &RecordRef,
+        now_ms: i64,
+    ) -> FetchOutcome<ConnectorRecord> {
+        let Some(repo) = contract_repository(scope) else {
+            return denied_read(
+                "GitHub record reads require an owner/repository scope",
+                now_ms,
+            );
+        };
+        if !valid_identifier(&target.provider_id) {
+            return denied_read("invalid GitHub provider ID", now_ms);
+        }
+        let id = escape_gql(&target.provider_id);
+        let query = format!(
+            "query {{ {CONTRACT_RATE_FIELDS} {CONTRACT_VIEWER_FIELDS} {repo} {{ id nameWithOwner }} node(id:\"{id}\") {{ __typename ... on PullRequest {{ {CONTRACT_PR_FIELDS} }} }} }}"
+        );
+        let data = match self.contract_query(scope, &query, now_ms) {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        let node = &data.payload["node"];
+        if data.payload.get("node") == Some(&Value::Null) {
+            if let Some(message) = data.node_not_found {
+                return FetchOutcome::Deleted {
+                    target: target.provider_id.clone(),
+                    message,
+                    fetched_at_ms: now_ms,
+                };
+            }
+            if data.reason.is_none() {
+                return FetchOutcome::Empty {
+                    fetched_at_ms: now_ms,
+                };
+            }
+        }
+        let parent = &data.payload["repository"];
+        let same_repo = match (parent["id"].as_str(), node["repository"]["id"].as_str()) {
+            (Some(expected), Some(actual)) => expected == actual,
+            _ => node["repository"]["nameWithOwner"]
+                .as_str()
+                .zip(scope.repository.as_deref())
+                .is_some_and(|(actual, expected)| actual.eq_ignore_ascii_case(expected)),
+        };
+        if !same_repo {
+            return denied_read(
+                data.reason.as_deref().unwrap_or(
+                    "GitHub did not confirm the pull request belongs to the scoped repository",
+                ),
+                now_ms,
+            );
+        }
+        match contract_pr(node.clone(), parent, scope) {
+            Some(record) if record.provider_id == target.provider_id => {
+                observed(record, data.reason, now_ms)
+            }
+            _ => denied_read(
+                data.reason
+                    .as_deref()
+                    .unwrap_or("GitHub did not return the requested pull request"),
+                now_ms,
+            ),
+        }
+    }
+
+    fn capabilities(&mut self, scope: &ConnectorScope) -> CapabilityReport {
+        use CapabilityKind::{
+            Act, Checks, DiffAndEdit, InlineComments, MergeQueue, ReadChanges, Reviews,
+        };
+        use CapabilitySupport::{LinkOnly, Native, Unsupported};
+        let available = valid_github_host(&scope.host) && repository_parts(scope).is_some();
+        CapabilityReport {
+            scope: scope.clone(),
+            entries: [
+                (
+                    ReadChanges,
+                    Native,
+                    "GitHub GraphQL pull request reads",
+                    &[][..],
+                ),
+                (Checks, Native, "GitHub commit status and checks", &[]),
+                (
+                    Reviews,
+                    LinkOnly,
+                    "open the pull request on GitHub to review",
+                    &[],
+                ),
+                (
+                    InlineComments,
+                    LinkOnly,
+                    "open the pull request on GitHub to comment",
+                    &[],
+                ),
+                (
+                    DiffAndEdit,
+                    LinkOnly,
+                    "open the pull request on GitHub to view or edit the diff",
+                    &[],
+                ),
+                (
+                    MergeQueue,
+                    Unsupported,
+                    "GitHub's native merge queue is not wired into this connector",
+                    &[],
+                ),
+                (
+                    Act(ActionKind::AddLabel),
+                    Unsupported,
+                    "the read connector does not hold the separate action transport",
+                    &["issues: write or pull requests: write"],
+                ),
+            ]
+            .into_iter()
+            .map(|(capability, support, reason, missing)| CapabilityEntry {
+                capability,
+                support: if available { support } else { Unsupported },
+                reason: if available {
+                    reason
+                } else {
+                    "a valid GitHub host and repository scope is required"
+                }
+                .to_owned(),
+                missing_permissions: if available {
+                    missing
+                        .iter()
+                        .map(|permission| (*permission).to_owned())
+                        .collect()
+                } else {
+                    vec![]
+                },
+            })
+            .collect(),
+        }
+    }
+
+    fn act(&mut self, scope: &ConnectorScope, action: &ConnectorAction) -> ActionResult {
+        unsupported_action(&self.capabilities(scope), action)
+    }
+}
+
+struct ContractData {
+    payload: Value,
+    reason: Option<String>,
+    node_not_found: Option<String>,
+}
+
+impl<T: GraphQlTransport> GitHubConnector<T> {
+    fn contract_query<R>(
+        &mut self,
+        scope: &ConnectorScope,
+        query: &str,
+        now_ms: i64,
+    ) -> Result<ContractData, FetchOutcome<R>> {
+        if !valid_github_host(&scope.host) {
+            return Err(denied_read("invalid GitHub host", now_ms));
+        }
+        if !self.budget.can_spend(1, now_ms) {
+            return Err(FetchOutcome::RateLimited {
+                remaining: self.budget.remaining_budget(),
+                reset_at: None,
+                message: "local hourly API budget exhausted".to_owned(),
+                fetched_at_ms: now_ms,
+            });
+        }
+        let raw = self
+            .transport
+            .execute_for_host(&scope.host, query)
+            .map_err(|error| outcome_from_transport(error, now_ms))?;
+        let root = serde_json::from_str::<Value>(&raw)
+            .map_err(|_| denied_read("invalid JSON response from GitHub GraphQL", now_ms))?;
+        let target = scope.repository.as_deref().unwrap_or(&scope.host);
+        let (payload, rate, reason) = match parse_envelope_root(&root, target, now_ms, true) {
+            ParsedEnvelope::Ok { data, rate } => (data, rate, None),
+            ParsedEnvelope::PartialWithError { data, rate, reason } => (data, rate, Some(reason)),
+            ParsedEnvelope::Terminal(outcome) => return Err(outcome),
+        };
+        if let Some(rate) = rate {
+            self.budget.record(&rate, now_ms);
+        }
+        if let Some(account) = &scope.account
+            && payload["viewer"]["id"].as_str() != Some(account.as_str())
+        {
+            return Err(denied_read(
+                "authenticated GitHub account does not match the selected account",
+                now_ms,
+            ));
+        }
+        let node_not_found = root["errors"].as_array().and_then(|errors| {
+            errors.iter().find_map(|error| {
+                if error["type"] == "NOT_FOUND" && error["path"][0] == "node" {
+                    provider_str(error, "message")
+                } else {
+                    None
+                }
+            })
+        });
+        Ok(ContractData {
+            payload,
+            reason,
+            node_not_found,
+        })
+    }
+}
+
+pub(crate) fn valid_github_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.split('.').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn contract_repository(scope: &ConnectorScope) -> Option<String> {
+    let (owner, name) = repository_parts(scope)?;
+    Some(format!(
+        "repository(owner:\"{owner}\",name:\"{name}\",followRenames:true)"
+    ))
+}
+
+pub(crate) fn contract_list_query(
+    scope: &ConnectorScope,
+    request: &ListChangedRequest,
+) -> Result<String, &'static str> {
+    let repo = contract_repository(scope)
+        .ok_or("GitHub change listing requires an owner/repository scope")?;
+    if request
+        .cursor
+        .as_deref()
+        .is_some_and(|cursor| !valid_identifier(cursor))
+    {
+        return Err("invalid GitHub page cursor");
+    }
+    let after = after_clause(request.cursor.as_deref());
+    Ok(format!(
+        "query {{ {CONTRACT_RATE_FIELDS} {CONTRACT_VIEWER_FIELDS} {repo} {{ id nameWithOwner pullRequests(first:50, orderBy:{{field:UPDATED_AT,direction:DESC}}{after}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {CONTRACT_PR_FIELDS} }} }} }} }}"
+    ))
+}
+
+fn provider_str(value: &Value, key: &str) -> Option<String> {
+    value[key].as_str().map(ToOwned::to_owned)
+}
+
+fn contract_pr(node: Value, parent: &Value, scope: &ConnectorScope) -> Option<ConnectorRecord> {
+    let provider_id = provider_str(&node, "id").filter(|id| valid_identifier(id))?;
+    let number = node["number"].as_u64().filter(|number| *number > 0)?;
+    let repository = provider_str(&node["repository"], "nameWithOwner")
+        .or_else(|| provider_str(parent, "nameWithOwner"));
+    let mut renamed_from = None;
+    let mut transferred_from = None;
+    if let (Some(_), Some(previous), Some(current)) = (
+        parent["id"].as_str(),
+        scope.repository.as_deref(),
+        repository.as_deref(),
+    ) && !current.eq_ignore_ascii_case(previous)
+    {
+        let moved_owner = previous
+            .split_once('/')
+            .zip(current.split_once('/'))
+            .is_some_and(|((old, _), (new, _))| !old.eq_ignore_ascii_case(new));
+        if moved_owner {
+            transferred_from = Some(previous.to_owned());
+        } else {
+            renamed_from = Some(previous.to_owned());
+        }
+    }
+    Some(ConnectorRecord {
+        provider_id,
+        kind: "pull_request".to_owned(),
+        number: Some(number),
+        title: provider_str(&node, "title"),
+        state: provider_str(&node, "state"),
+        url: provider_str(&node, "url"),
+        updated_at: provider_str(&node, "updatedAt"),
+        repository,
+        renamed_from,
+        transferred_from,
+        raw_provider: node,
+    })
+}
+
+fn observed<T>(value: T, reason: Option<String>, now_ms: i64) -> FetchOutcome<T> {
+    match reason {
+        Some(reason) => FetchOutcome::Partial {
+            value,
+            reason,
+            fetched_at_ms: now_ms,
+        },
+        None => FetchOutcome::Complete {
+            value,
+            fetched_at_ms: now_ms,
+        },
+    }
+}
 
 fn terminal_reason<T>(outcome: FetchOutcome<T>) -> String {
     match outcome {
