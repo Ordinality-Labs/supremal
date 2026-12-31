@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+pub mod account;
 pub mod action;
 pub mod auth;
 pub mod batch_rehearsal;

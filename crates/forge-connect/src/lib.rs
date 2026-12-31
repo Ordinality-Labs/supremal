@@ -2,6 +2,7 @@
 
 pub mod action;
 pub mod auth;
+mod credentials;
 pub mod github;
 pub mod mergify;
 pub mod model;
