@@ -3,28 +3,66 @@
 //! Supremal never reads, stores, or logs GitHub tokens.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use forge_core::account::ResolvedAccount;
 use serde_json::Value;
 
 use crate::model::{
-    CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
-    RevisionRecord, TransportError, TrunkTip,
+    ActingAccount, CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget,
+    RateLimitSnapshot, RevisionRecord, TransportError, TrunkTip,
 };
 
 /// Executes GraphQL queries through the installed `gh` CLI.
 ///
 /// The user's `gh` login owns authentication; Supremal never inspects tokens.
-pub struct GhCliTransport;
+/// When `gh_config_dir` is configured, `gh` runs with that per-account
+/// `GH_CONFIG_DIR` for account isolation (Design §11).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GhCliTransport {
+    gh_config_dir: Option<PathBuf>,
+}
+
+impl GhCliTransport {
+    /// Construct a transport using the ambient `gh` CLI configuration.
+    pub fn new() -> Self {
+        Self {
+            gh_config_dir: None,
+        }
+    }
+
+    /// Construct a transport isolated to an account-specific `GH_CONFIG_DIR`.
+    pub fn with_config_dir(config_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            gh_config_dir: Some(config_dir.into()),
+        }
+    }
+
+    /// Configured per-account `GH_CONFIG_DIR`, if any.
+    pub fn config_dir(&self) -> Option<&Path> {
+        self.gh_config_dir.as_deref()
+    }
+
+    /// Build the `gh` command with optional `GH_CONFIG_DIR` isolation.
+    pub fn command_for(&self, program: &str) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.args(["api", "graphql", "--input", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(ref config_dir) = self.gh_config_dir {
+            cmd.env("GH_CONFIG_DIR", config_dir);
+        }
+        cmd
+    }
+}
 
 impl GraphQlTransport for GhCliTransport {
     fn execute(&mut self, query: &str) -> Result<String, TransportError> {
         let body = serde_json::json!({ "query": query }).to_string();
-        let mut child = Command::new("gh")
-            .args(["api", "graphql", "--input", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+        let mut child = self
+            .command_for("gh")
             .spawn()
             .map_err(|err| TransportError::Offline(format!("could not invoke gh: {err}")))?;
 
@@ -62,15 +100,29 @@ fn is_offline_message(message: &str) -> bool {
 }
 
 /// Read-only GitHub GraphQL connector with pagination, outcome classification,
-/// raw status preservation, and rate-budget enforcement.
+/// raw status preservation, rate-budget enforcement, and acting-account attribution.
 pub struct GitHubConnector<T: GraphQlTransport> {
     transport: T,
     pub budget: RateBudget,
+    acting_account: ActingAccount,
 }
 
 impl<T: GraphQlTransport> GitHubConnector<T> {
-    pub fn new(transport: T, budget: RateBudget) -> Self {
-        Self { transport, budget }
+    pub fn new(transport: T, budget: RateBudget, acting_account: ActingAccount) -> Self {
+        Self {
+            transport,
+            budget,
+            acting_account,
+        }
+    }
+
+    /// Construct a connector from a `forge-core` [`ResolvedAccount`].
+    pub fn from_resolved(transport: T, budget: RateBudget, resolved: ResolvedAccount<'_>) -> Self {
+        Self::new(transport, budget, ActingAccount::from_resolved(resolved))
+    }
+
+    pub fn acting_account(&self) -> &ActingAccount {
+        &self.acting_account
     }
 
     pub fn into_inner(self) -> T {
@@ -97,6 +149,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 return if let Some(oid) = oid {
                     FetchOutcome::Partial {
                         value: TrunkTip {
+                            acting_account: self.acting_account.clone(),
                             branch: branch.to_owned(),
                             oid,
                             committed_at,
@@ -204,6 +257,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         };
 
         let tip = TrunkTip {
+            acting_account: self.acting_account.clone(),
             branch: branch.to_owned(),
             oid,
             committed_at,
@@ -318,7 +372,9 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
 
             if let Some(nodes) = pr_conn["nodes"].as_array() {
                 for node in nodes {
-                    if let Some(mut pr) = parse_proposal(node, page_has_errors) {
+                    if let Some(mut pr) =
+                        parse_proposal(node, page_has_errors, &self.acting_account)
+                    {
                         // Follow remaining check pages when a commit has >100 checks.
                         if !pr.checks_complete
                             && let Some(ref head_oid) = pr.head_oid.clone()
@@ -688,7 +744,11 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) {
     }
 }
 
-fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord> {
+fn parse_proposal(
+    node: &Value,
+    page_has_errors: bool,
+    acting_account: &ActingAccount,
+) -> Option<ProposalRecord> {
     let number = node.get("number")?.as_u64()?;
     let provider_id = node
         .get("id")
@@ -757,6 +817,7 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         .unwrap_or_default();
 
     Some(ProposalRecord {
+        acting_account: acting_account.clone(),
         provider_id,
         number,
         title,

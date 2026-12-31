@@ -163,6 +163,34 @@ pub struct ActionRecord {
     pub updated_at_ms: i64,
 }
 
+/// Registered forge account metadata stored in SQLite (Design §11).
+///
+/// Stores only permanent identity metadata and a credential reference or
+/// CLI config directory path, never raw OAuth tokens or API keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredAccount {
+    pub provider: String,
+    pub instance: String,
+    pub permanent_user_id: String,
+    pub profile: String,
+    pub display_label: Option<String>,
+    pub credential_ref: String,
+    pub config_dir: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Repository-to-account binding stored in SQLite (Design §11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryAccountBinding {
+    pub provider: String,
+    pub instance: String,
+    pub repository: String,
+    pub permanent_user_id: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 /// Compute a lowercase hex SHA-256 digest of `bytes` without external crates.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     const K: [u32; 64] = [

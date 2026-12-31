@@ -12,7 +12,7 @@ pub use mergify::{
     parse_live_status_json, summarize_dequeue_reasons,
 };
 pub use model::{
-    CheckEntry, DEFAULT_HOURLY_BUDGET, FetchOutcome, GraphQlTransport,
+    ActingAccount, CheckEntry, DEFAULT_HOURLY_BUDGET, FetchOutcome, GraphQlTransport,
     OPEN_CHANGES_POLL_INTERVAL_MS, ProposalRecord, RateBudget, RateLimitSnapshot, RevisionRecord,
     TRUNK_POLL_INTERVAL_MS, TransportError, TrunkTip, merge_revisions,
 };

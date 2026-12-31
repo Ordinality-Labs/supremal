@@ -10,14 +10,49 @@ pub mod records;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
+use forge_core::account::{AccountId, validate_permanent_user_id};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub use error::StoreError;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use records::{
-    ActionRecord, DerivedRecord, NewAction, Observation, ObservationInput, RecordKind, ViewMeta,
-    sha256_hex,
+    ActionRecord, DerivedRecord, NewAction, Observation, ObservationInput, RecordKind,
+    RegisteredAccount, RepositoryAccountBinding, ViewMeta, sha256_hex,
 };
+
+fn validate_action_account(account: &str) -> Result<(), StoreError> {
+    if account.contains('/') {
+        AccountId::parse(account).map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+    } else {
+        validate_permanent_user_id(account)
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+    }
+    Ok(())
+}
+
+fn validate_credential_ref(credential_ref: &str) -> Result<(), StoreError> {
+    let trimmed = credential_ref.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "account credential_ref must not be empty".to_owned(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_like_raw_token = lower.starts_with("ghp_")
+        || lower.starts_with("gho_")
+        || lower.starts_with("ghu_")
+        || lower.starts_with("ghs_")
+        || lower.starts_with("ghr_")
+        || lower.starts_with("github_pat_")
+        || lower.starts_with("glpat-")
+        || lower.starts_with("bearer ");
+    if looks_like_raw_token {
+        return Err(StoreError::InvalidInput(
+            "credential_ref must store a reference, never a raw token".to_owned(),
+        ));
+    }
+    Ok(())
+}
 
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
 struct WriterLock {
@@ -141,14 +176,11 @@ impl SqliteStore {
         &mut self,
         obs: &ObservationInput,
     ) -> Result<Option<i64>, StoreError> {
-        if obs.provider.is_empty()
-            || obs.instance.is_empty()
-            || obs.account.is_empty()
-            || obs.native_id.is_empty()
-            || obs.payload_digest.is_empty()
-        {
+        AccountId::new(&obs.provider, &obs.instance, &obs.account)
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        if obs.native_id.is_empty() || obs.payload_digest.is_empty() {
             return Err(StoreError::InvalidInput(
-                "observation identity fields and payload_digest must not be empty".to_owned(),
+                "observation native_id and payload_digest must not be empty".to_owned(),
             ));
         }
 
@@ -324,6 +356,7 @@ impl SqliteStore {
                 "action id and idempotency_key must not be empty".to_owned(),
             ));
         }
+        validate_action_account(&action.account)?;
         self.conn.execute(
             "INSERT INTO actions
                 (id, idempotency_key, action_class, state, actor, account, grant_id, payload, outcome, created_at_ms, updated_at_ms)
@@ -366,6 +399,163 @@ impl SqliteStore {
                 outcome: row.get(8)?,
                 created_at_ms: row.get(9)?,
                 updated_at_ms: row.get(10)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Insert or update a registered account (metadata and credential reference only).
+    pub fn upsert_account(&mut self, account: &RegisteredAccount) -> Result<(), StoreError> {
+        AccountId::new(
+            &account.provider,
+            &account.instance,
+            &account.permanent_user_id,
+        )
+        .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        if account.profile.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "account profile must not be empty".to_owned(),
+            ));
+        }
+        validate_credential_ref(&account.credential_ref)?;
+
+        self.conn.execute(
+            "INSERT INTO accounts
+                (provider, instance, permanent_user_id, profile, display_label, credential_ref, config_dir, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(provider, instance, permanent_user_id) DO UPDATE SET
+                profile = excluded.profile,
+                display_label = excluded.display_label,
+                credential_ref = excluded.credential_ref,
+                config_dir = excluded.config_dir,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                account.provider,
+                account.instance,
+                account.permanent_user_id,
+                account.profile,
+                account.display_label,
+                account.credential_ref,
+                account.config_dir,
+                account.created_at_ms,
+                account.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List all registered accounts in deterministic identity order.
+    pub fn list_accounts(&self) -> Result<Vec<RegisteredAccount>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT provider, instance, permanent_user_id, profile, display_label,
+                    credential_ref, config_dir, created_at_ms, updated_at_ms
+               FROM accounts
+              ORDER BY provider ASC, instance ASC, permanent_user_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RegisteredAccount {
+                provider: row.get(0)?,
+                instance: row.get(1)?,
+                permanent_user_id: row.get(2)?,
+                profile: row.get(3)?,
+                display_label: row.get(4)?,
+                credential_ref: row.get(5)?,
+                config_dir: row.get(6)?,
+                created_at_ms: row.get(7)?,
+                updated_at_ms: row.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// List registered accounts for a specific `(provider, instance)` host.
+    pub fn list_accounts_for_host(
+        &self,
+        provider: &str,
+        instance: &str,
+    ) -> Result<Vec<RegisteredAccount>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT provider, instance, permanent_user_id, profile, display_label,
+                    credential_ref, config_dir, created_at_ms, updated_at_ms
+               FROM accounts
+              WHERE provider = ?1 AND instance = ?2
+              ORDER BY permanent_user_id ASC",
+        )?;
+        let rows = stmt.query_map(params![provider, instance], |row| {
+            Ok(RegisteredAccount {
+                provider: row.get(0)?,
+                instance: row.get(1)?,
+                permanent_user_id: row.get(2)?,
+                profile: row.get(3)?,
+                display_label: row.get(4)?,
+                credential_ref: row.get(5)?,
+                config_dir: row.get(6)?,
+                created_at_ms: row.get(7)?,
+                updated_at_ms: row.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Bind a repository on a host to a registered account.
+    pub fn bind_repository_account(
+        &mut self,
+        binding: &RepositoryAccountBinding,
+    ) -> Result<(), StoreError> {
+        AccountId::new(
+            &binding.provider,
+            &binding.instance,
+            &binding.permanent_user_id,
+        )
+        .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        if binding.repository.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "repository binding target must not be empty".to_owned(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO repository_account_bindings
+                (provider, instance, repository, permanent_user_id, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(provider, instance, repository) DO UPDATE SET
+                permanent_user_id = excluded.permanent_user_id,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                binding.provider,
+                binding.instance,
+                binding.repository,
+                binding.permanent_user_id,
+                binding.created_at_ms,
+                binding.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List repository-to-account bindings for a specific repository.
+    pub fn list_repository_bindings(
+        &self,
+        provider: &str,
+        instance: &str,
+        repository: &str,
+    ) -> Result<Vec<RepositoryAccountBinding>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT provider, instance, repository, permanent_user_id, created_at_ms, updated_at_ms
+               FROM repository_account_bindings
+              WHERE provider = ?1 AND instance = ?2 AND repository = ?3
+              ORDER BY permanent_user_id ASC",
+        )?;
+        let rows = stmt.query_map(params![provider, instance, repository], |row| {
+            Ok(RepositoryAccountBinding {
+                provider: row.get(0)?,
+                instance: row.get(1)?,
+                repository: row.get(2)?,
+                permanent_user_id: row.get(3)?,
+                created_at_ms: row.get(4)?,
+                updated_at_ms: row.get(5)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -617,6 +807,198 @@ mod tests {
         assert_eq!(reopened.observation_count().unwrap(), 1_000);
         assert!(reopened.integrity_check().unwrap());
         drop(reopened);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn migrates_v1_database_to_v2_with_backup_and_preserves_existing_rows() {
+        let db = temp_db("migrate-v1-v2");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
+                CREATE TABLE observations (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    native_id TEXT NOT NULL,
+                    observed_at_ms INTEGER NOT NULL,
+                    occurred_at_ms INTEGER NOT NULL,
+                    payload_digest TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE view_meta (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    view_version INTEGER NOT NULL,
+                    last_observation_seq INTEGER NOT NULL
+                );
+                CREATE TABLE actions (
+                    id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    action_class TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    grant_id TEXT,
+                    payload TEXT NOT NULL,
+                    outcome TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                INSERT INTO schema_migrations (version) VALUES (1);
+                INSERT INTO observations
+                    (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+                VALUES ('github', 'github.com', 'U_v1_user', 'pr/10', 100, 100, 'digest-1', '{}');
+                INSERT INTO actions
+                    (id, idempotency_key, action_class, state, actor, account, grant_id, payload, outcome, created_at_ms, updated_at_ms)
+                VALUES ('act-v1', 'idem-v1', 'A1', 'confirmed', 'daniel', 'github/github.com/U_v1_user', NULL, '{}', 'ok', 100, 101);
+                PRAGMA user_version = 1;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let mut store = SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, 1).exists());
+
+        let observations = store.list_observations().unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].account, "U_v1_user");
+
+        let actions = store.list_actions().unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].id, "act-v1");
+
+        store
+            .upsert_account(&RegisteredAccount {
+                provider: "github".to_owned(),
+                instance: "github.com".to_owned(),
+                permanent_user_id: "U_v1_user".to_owned(),
+                profile: "work".to_owned(),
+                display_label: Some("Work GitHub".to_owned()),
+                credential_ref: "gh-cli:work".to_owned(),
+                config_dir: Some("/tmp/gh-work".to_owned()),
+                created_at_ms: 200,
+                updated_at_ms: 200,
+            })
+            .unwrap();
+        store
+            .bind_repository_account(&RepositoryAccountBinding {
+                provider: "github".to_owned(),
+                instance: "github.com".to_owned(),
+                repository: "Ordinality-Labs/supremal".to_owned(),
+                permanent_user_id: "U_v1_user".to_owned(),
+                created_at_ms: 201,
+                updated_at_ms: 201,
+            })
+            .unwrap();
+
+        let accounts = store
+            .list_accounts_for_host("github", "github.com")
+            .unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].config_dir.as_deref(), Some("/tmp/gh-work"));
+
+        let bindings = store
+            .list_repository_bindings("github", "github.com", "Ordinality-Labs/supremal")
+            .unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].permanent_user_id, "U_v1_user");
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn rejects_empty_and_malformed_accounts_in_observations_actions_and_registrations() {
+        let db = temp_db("invalid-accounts");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        for bad_account in [
+            "",
+            "   ",
+            "alice@example.com",
+            "Alice <alice@example.com>",
+            "Alice Smith",
+        ] {
+            let mut bad_obs = obs("pr/1", "{}", 10);
+            bad_obs.account = bad_account.to_owned();
+            let err = store.append_observation(&bad_obs).unwrap_err();
+            assert!(
+                matches!(err, StoreError::InvalidInput(_)),
+                "expected InvalidInput for observation account '{bad_account}', got {err:?}"
+            );
+        }
+
+        for bad_account in [
+            "",
+            "   ",
+            "alice@example.com",
+            "Alice <alice@example.com>",
+            "github//U_123",
+            "github/github.com/",
+            "github/github.com/alice@example.com",
+            "github/github.com",
+        ] {
+            let err = store
+                .record_action(&NewAction {
+                    id: format!("act-{bad_account}"),
+                    idempotency_key: format!("idem-{bad_account}"),
+                    action_class: "A1".to_owned(),
+                    state: "drafted".to_owned(),
+                    actor: "daniel".to_owned(),
+                    account: bad_account.to_owned(),
+                    grant_id: None,
+                    payload: "{}".to_owned(),
+                    outcome: None,
+                    created_at_ms: 10,
+                    updated_at_ms: 10,
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, StoreError::InvalidInput(_)),
+                "expected InvalidInput for action account '{bad_account}', got {err:?}"
+            );
+        }
+
+        // Canonical AccountId is accepted on record_action.
+        store
+            .record_action(&NewAction {
+                id: "act-canonical".to_owned(),
+                idempotency_key: "idem-canonical".to_owned(),
+                action_class: "A1".to_owned(),
+                state: "confirmed".to_owned(),
+                actor: "daniel".to_owned(),
+                account: "github/github.com/U_kgDOA123".to_owned(),
+                grant_id: Some("grant-1".to_owned()),
+                payload: "{}".to_owned(),
+                outcome: Some("ok".to_owned()),
+                created_at_ms: 20,
+                updated_at_ms: 21,
+            })
+            .unwrap();
+
+        // Raw token values are rejected in credential_ref.
+        let synthetic_pat = format!("{}_{}", "ghp", "0".repeat(36));
+        let err = store
+            .upsert_account(&RegisteredAccount {
+                provider: "github".to_owned(),
+                instance: "github.com".to_owned(),
+                permanent_user_id: "U_kgDOA123".to_owned(),
+                profile: "default".to_owned(),
+                display_label: None,
+                credential_ref: synthetic_pat,
+                config_dir: None,
+                created_at_ms: 20,
+                updated_at_ms: 20,
+            })
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidInput(_)));
+
+        drop(store);
         cleanup(&db);
     }
 }

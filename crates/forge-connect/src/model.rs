@@ -2,6 +2,79 @@
 
 use std::fmt;
 
+use forge_core::account::{AccountId, AccountIdError, ResolvedAccount};
+
+/// Validated owned acting account identity carried on connector requests and records.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ActingAccount {
+    provider: String,
+    instance: String,
+    permanent_user_id: String,
+}
+
+impl ActingAccount {
+    /// Construct a validated [`ActingAccount`] using `forge-core` rules.
+    pub fn new(
+        provider: impl Into<String>,
+        instance: impl Into<String>,
+        permanent_user_id: impl Into<String>,
+    ) -> Result<Self, AccountIdError> {
+        let provider = provider.into();
+        let instance = instance.into();
+        let permanent_user_id = permanent_user_id.into();
+        AccountId::new(&provider, &instance, &permanent_user_id)?;
+        Ok(Self {
+            provider,
+            instance,
+            permanent_user_id,
+        })
+    }
+
+    /// Parse a canonical `<provider>/<instance>/<permanent_user_id>` string.
+    pub fn parse(canonical: &str) -> Result<Self, AccountIdError> {
+        let id = AccountId::parse(canonical)?;
+        Ok(Self::from_account_id(id))
+    }
+
+    /// Convert a validated [`AccountId`] into an owned [`ActingAccount`].
+    pub fn from_account_id(id: AccountId<'_>) -> Self {
+        Self {
+            provider: id.provider().to_owned(),
+            instance: id.instance().to_owned(),
+            permanent_user_id: id.permanent_user_id().to_owned(),
+        }
+    }
+
+    /// Convert a [`ResolvedAccount`] into an owned [`ActingAccount`].
+    pub fn from_resolved(resolved: ResolvedAccount<'_>) -> Self {
+        Self::from_account_id(resolved.account)
+    }
+
+    /// Borrow this acting account as a `forge-core` [`AccountId`].
+    pub fn as_account_id(&self) -> AccountId<'_> {
+        AccountId::new(&self.provider, &self.instance, &self.permanent_user_id)
+            .expect("ActingAccount is validated at construction")
+    }
+
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    pub fn instance(&self) -> &str {
+        &self.instance
+    }
+
+    pub fn permanent_user_id(&self) -> &str {
+        &self.permanent_user_id
+    }
+}
+
+impl fmt::Display for ActingAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.as_account_id())
+    }
+}
+
 /// Default hourly GraphQL point budget (20% of GitHub's 5,000 pts/hr).
 pub const DEFAULT_HOURLY_BUDGET: u32 = 1_000;
 /// Trunk tip poll interval: 30 seconds.
@@ -202,6 +275,7 @@ pub fn merge_revisions(existing: &mut Vec<RevisionRecord>, incoming: RevisionRec
 /// Raw-preserving GitHub pull request / change proposal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposalRecord {
+    pub acting_account: ActingAccount,
     pub provider_id: String,
     pub number: u64,
     pub title: String,
@@ -218,6 +292,7 @@ pub struct ProposalRecord {
 /// Trunk tip snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrunkTip {
+    pub acting_account: ActingAccount,
     pub branch: String,
     pub oid: String,
     pub committed_at: Option<String>,

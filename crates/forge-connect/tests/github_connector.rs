@@ -2,11 +2,16 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use forge_connect::{
-    CheckEntry, DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector, GraphQlTransport,
-    OPEN_CHANGES_POLL_INTERVAL_MS, RateBudget, RateLimitSnapshot, RevisionRecord,
-    TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, stale_from_cache,
-    with_offline_fallback,
+    ActingAccount, CheckEntry, DEFAULT_HOURLY_BUDGET, FetchOutcome, GhCliTransport,
+    GitHubConnector, GraphQlTransport, OPEN_CHANGES_POLL_INTERVAL_MS, RateBudget,
+    RateLimitSnapshot, RevisionRecord, TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions,
+    stale_from_cache, with_offline_fallback,
 };
+use forge_core::account::{AccountId, AccountResolutionError, HostTarget, resolve_account};
+
+fn test_account() -> ActingAccount {
+    ActingAccount::new("github", "github.com", "U_test_1").unwrap()
+}
 
 struct MockTransport {
     responses: VecDeque<Result<String, TransportError>>,
@@ -49,6 +54,7 @@ fn http_error_messages_are_not_repository_deletion() {
         let mut connector = GitHubConnector::new(
             MockTransport::from_responses([Ok(body.clone()), Ok(body)]),
             RateBudget::default_at(0),
+            test_account(),
         );
         assert_eq!(
             connector.fetch_trunk_tip("o", "r", "main", 0).kind(),
@@ -67,6 +73,7 @@ fn offline_connector_read_uses_cache_only_when_available() {
             Err(TransportError::Failed("access denied".to_owned())),
         ]),
         RateBudget::default_at(0),
+        test_account(),
     );
     let outcome = connector.fetch_open_changes("o", "r", 1_000);
     assert_eq!(
@@ -129,12 +136,14 @@ fn a_failed_later_page_preserves_trunk_checks_and_pull_requests() {
         let mut trunk = GitHubConnector::new(
             MockTransport::from_responses([Ok(trunk_page(Some("next"))), failed_page.clone()]),
             RateBudget::default_at(0),
+            test_account(),
         );
         let FetchOutcome::Partial { value, reason, .. } =
             trunk.fetch_trunk_tip("o", "r", "main", 0)
         else {
             panic!("expected a partial trunk tip");
         };
+        assert_eq!(value.acting_account, test_account());
         assert!(!value.checks_complete);
         assert_eq!(value.checks[0].name, "first");
         assert!(!reason.is_empty());
@@ -143,11 +152,13 @@ fn a_failed_later_page_preserves_trunk_checks_and_pull_requests() {
         let mut changes = GitHubConnector::new(
             MockTransport::from_responses([Ok(page.to_string()), failed_page]),
             RateBudget::default_at(0),
+            test_account(),
         );
         let FetchOutcome::Partial { value, reason, .. } = changes.fetch_open_changes("o", "r", 0)
         else {
             panic!("expected partial pull requests");
         };
+        assert_eq!(value[0].acting_account, test_account());
         assert_eq!(value[0].number, 42);
         assert!(!reason.is_empty());
     }
@@ -163,6 +174,7 @@ fn a_failed_pr_check_page_preserves_checks_from_multiple_earlier_pages() {
             Err(TransportError::Failed("third page failed".to_owned())),
         ]),
         RateBudget::default_at(0),
+        test_account(),
     );
     let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 0)
     else {
@@ -190,6 +202,7 @@ fn a_null_pr_check_rollup_is_incomplete_when_the_page_has_graphql_errors() {
     let mut connector = GitHubConnector::new(
         MockTransport::from_responses([Ok(partial.to_string()), Ok(empty.to_string())]),
         RateBudget::default_at(0),
+        test_account(),
     );
     let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 0)
     else {
@@ -217,11 +230,13 @@ fn trunk_pagination_queries_the_original_commit_not_the_branch() {
             Ok(check_page("second", None)),
         ]),
         RateBudget::default_at(0),
+        test_account(),
     );
     let FetchOutcome::Complete { value, .. } = connector.fetch_trunk_tip("o", "r", "main", 0)
     else {
         panic!("expected a complete trunk tip");
     };
+    assert_eq!(value.acting_account, test_account());
     assert_eq!(value.oid, "old-sha");
     assert_eq!(value.checks[1].name, "second");
     let queries = connector.into_inner().queries;
@@ -237,6 +252,7 @@ fn recorded_fixtures_classify_all_six_outcomes() {
     let mut c = GitHubConnector::new(
         MockTransport::from_responses([Ok(fixture("empty.json"))]),
         RateBudget::default_at(0),
+        test_account(),
     );
     let out = c.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000);
     assert!(matches!(out, FetchOutcome::Empty { .. }));
@@ -245,11 +261,13 @@ fn recorded_fixtures_classify_all_six_outcomes() {
     let mut c = GitHubConnector::new(
         MockTransport::from_responses([Ok(fixture("partial.json"))]),
         RateBudget::default_at(0),
+        test_account(),
     );
     let out = c.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000);
     assert!(matches!(out, FetchOutcome::Partial { .. }));
     if let FetchOutcome::Partial { value, reason, .. } = out {
         assert_eq!(value.len(), 1);
+        assert_eq!(value[0].acting_account, test_account());
         assert!(reason.contains("Something went wrong"));
     }
 
@@ -257,6 +275,7 @@ fn recorded_fixtures_classify_all_six_outcomes() {
     let mut c = GitHubConnector::new(
         MockTransport::from_responses([Ok(fixture("denied.json"))]),
         RateBudget::default_at(0),
+        test_account(),
     );
     let out = c.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000);
     assert!(matches!(out, FetchOutcome::Denied { .. }));
@@ -265,6 +284,7 @@ fn recorded_fixtures_classify_all_six_outcomes() {
     let mut c = GitHubConnector::new(
         MockTransport::from_responses([Ok(fixture("deleted.json"))]),
         RateBudget::default_at(0),
+        test_account(),
     );
     let out = c.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000);
     assert!(matches!(out, FetchOutcome::Deleted { .. }));
@@ -273,6 +293,7 @@ fn recorded_fixtures_classify_all_six_outcomes() {
     let mut c = GitHubConnector::new(
         MockTransport::from_responses([Ok(fixture("rate_limited.json"))]),
         RateBudget::default_at(0),
+        test_account(),
     );
     let out = c.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000);
     assert!(matches!(
@@ -290,11 +311,13 @@ fn preserves_unknown_future_github_statuses_verbatim() {
     let mut c = GitHubConnector::new(
         MockTransport::from_responses([Ok(fixture("unknown_status.json"))]),
         RateBudget::default_at(0),
+        test_account(),
     );
     let out = c.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000);
     let FetchOutcome::Complete { value, .. } = out else {
         panic!("expected Complete, got {out:?}");
     };
+    assert_eq!(value[0].acting_account, test_account());
     assert_eq!(value[0].state, "AWAITING_AUTO_QUEUE");
     assert_eq!(value[0].checks[0].status.as_deref(), Some("WAITING_QUOTA"));
     assert_eq!(
@@ -374,6 +397,7 @@ fn follows_check_pagination_beyond_100_checks() {
     let mut c = GitHubConnector::new(
         MockTransport::from_responses([Ok(page1), Ok(page2)]),
         RateBudget::default_at(0),
+        test_account(),
     );
     let FetchOutcome::Complete { value, .. } =
         c.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000)
@@ -481,4 +505,61 @@ fn polling_200_open_changes_stays_under_1000_points_per_hour_and_backs_off() {
     assert_eq!(budget.slowdown_factor(), 2);
     assert_eq!(budget.next_trunk_poll_ms(), 60_000);
     assert_eq!(budget.next_open_changes_poll_ms(), 120_000);
+}
+
+#[test]
+fn gh_cli_transport_sets_per_account_gh_config_dir_when_configured() {
+    let default_transport = GhCliTransport::new();
+    assert!(default_transport.config_dir().is_none());
+    let default_cmd = default_transport.command_for("gh");
+    assert!(
+        !default_cmd
+            .get_envs()
+            .any(|(key, _)| key == "GH_CONFIG_DIR")
+    );
+
+    let isolated = GhCliTransport::with_config_dir("/tmp/supremal-gh-work");
+    assert_eq!(
+        isolated.config_dir(),
+        Some(std::path::Path::new("/tmp/supremal-gh-work"))
+    );
+    let isolated_cmd = isolated.command_for("gh");
+    let gh_dir = isolated_cmd
+        .get_envs()
+        .find(|(key, _)| *key == "GH_CONFIG_DIR")
+        .and_then(|(_, value)| value);
+    assert_eq!(gh_dir, Some(std::ffi::OsStr::new("/tmp/supremal-gh-work")));
+}
+
+#[test]
+fn resolves_acting_account_and_stops_on_ambiguity_before_connector_call() {
+    let work = AccountId::new("github", "github.com", "U_work_1").unwrap();
+    let personal = AccountId::new("github", "github.com", "U_personal_2").unwrap();
+    let target = HostTarget {
+        provider: "github",
+        instance: "github.com",
+        repository: "Ordinality-Labs/supremal",
+    };
+
+    // Two matching accounts without binding or explicit choice must stop before any request.
+    let err = resolve_account(target, None, &[], &[work, personal]).unwrap_err();
+    assert!(matches!(err, AccountResolutionError::Ambiguous { .. }));
+
+    // Explicit choice resolves deterministically and attributes every fetched record.
+    let resolved = resolve_account(target, Some(personal), &[], &[work, personal]).unwrap();
+    let mut connector = GitHubConnector::from_resolved(
+        MockTransport::from_responses([Ok(trunk_page(None))]),
+        RateBudget::default_at(0),
+        resolved,
+    );
+    assert_eq!(
+        connector.acting_account().to_string(),
+        "github/github.com/U_personal_2"
+    );
+    let FetchOutcome::Complete { value, .. } =
+        connector.fetch_trunk_tip("Ordinality-Labs", "supremal", "main", 1_000)
+    else {
+        panic!("expected Complete trunk tip");
+    };
+    assert_eq!(value.acting_account.as_account_id(), personal);
 }

@@ -5,9 +5,10 @@
 
 use std::collections::BTreeMap;
 
+use forge_core::account::ResolvedAccount;
 use serde_json::Value;
 
-use crate::model::{CheckEntry, FetchOutcome, TransportError};
+use crate::model::{ActingAccount, CheckEntry, FetchOutcome, TransportError};
 
 /// Pinned `Mergify-Version` header value sent on every live API request.
 pub const DEFAULT_MERGIFY_API_VERSION: &str = "2026-11-16";
@@ -75,6 +76,7 @@ pub struct LiveQueueStatus {
 /// Combined live + history queue snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueSnapshot {
+    pub acting_account: ActingAccount,
     pub live: Option<LiveQueueStatus>,
     pub live_missing_reason: Option<String>,
     pub history_batches: Vec<QueueBatchRecord>,
@@ -94,23 +96,35 @@ pub trait MergifyHttpTransport {
 pub struct MergifyConnector<T: MergifyHttpTransport> {
     transport: Option<T>,
     api_version: String,
+    acting_account: ActingAccount,
 }
 
 impl<T: MergifyHttpTransport> MergifyConnector<T> {
     /// Construct a connector with an HTTP transport (key scoped to `merge_queue: read`).
-    pub fn with_transport(transport: T) -> Self {
+    pub fn with_transport(transport: T, acting_account: ActingAccount) -> Self {
         Self {
             transport: Some(transport),
             api_version: DEFAULT_MERGIFY_API_VERSION.to_owned(),
+            acting_account,
         }
     }
 
+    /// Construct a connector with an HTTP transport from a `forge-core` [`ResolvedAccount`].
+    pub fn with_resolved_transport(transport: T, resolved: ResolvedAccount<'_>) -> Self {
+        Self::with_transport(transport, ActingAccount::from_resolved(resolved))
+    }
+
     /// Construct a history-only connector with no Mergify API key.
-    pub fn history_only() -> Self {
+    pub fn history_only(acting_account: ActingAccount) -> Self {
         Self {
             transport: None,
             api_version: DEFAULT_MERGIFY_API_VERSION.to_owned(),
+            acting_account,
         }
+    }
+
+    pub fn acting_account(&self) -> &ActingAccount {
+        &self.acting_account
     }
 
     pub fn api_version(&self) -> &str {
@@ -169,10 +183,29 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
         now_ms: i64,
     ) -> QueueSnapshot {
         QueueSnapshot {
+            acting_account: self.acting_account.clone(),
             live: None,
             live_missing_reason: Some(
                 "live state is missing: no Mergify API key configured".to_owned(),
             ),
+            history_batches,
+            attempts,
+            fetched_at_ms: now_ms,
+        }
+    }
+
+    /// Build a snapshot combining live queue status and history batches under the acting account.
+    pub fn snapshot_with_live(
+        &self,
+        live: LiveQueueStatus,
+        history_batches: Vec<QueueBatchRecord>,
+        attempts: Vec<QueueAttemptRecord>,
+        now_ms: i64,
+    ) -> QueueSnapshot {
+        QueueSnapshot {
+            acting_account: self.acting_account.clone(),
+            live: Some(live),
+            live_missing_reason: None,
             history_batches,
             attempts,
             fetched_at_ms: now_ms,

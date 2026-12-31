@@ -1,12 +1,16 @@
 use std::path::PathBuf;
 
 use forge_connect::{
-    BatchOutcome, CheckEntry, DEFAULT_MERGIFY_API_VERSION, FetchOutcome, MERGIFY_CHECK_NAME,
-    MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, TransportError,
+    ActingAccount, BatchOutcome, CheckEntry, DEFAULT_MERGIFY_API_VERSION, FetchOutcome,
+    MERGIFY_CHECK_NAME, MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, TransportError,
     classify_batch_jobs, parse_attempt_from_check, parse_batch_members_and_stack,
     parse_live_status_json, summarize_dequeue_reasons,
 };
 use serde_json::Value;
+
+fn test_account() -> ActingAccount {
+    ActingAccount::new("mergify", "api.mergify.com", "M_acct_1").unwrap()
+}
 
 struct MockMergify {
     expected_url: String,
@@ -40,14 +44,18 @@ fn fixture(dir: &str, name: &str) -> String {
 
 #[test]
 fn live_status_sends_pinned_version_and_preserves_unknown_batch_status() {
-    let mut connector = MergifyConnector::with_transport(MockMergify {
-        expected_url:
-            "https://api.mergify.com/v1/repos/Ordinality-Labs/ordinality/merge-queue/status"
-                .to_owned(),
-        response: fixture("mergify", "live_status.json"),
-        seen_version: None,
-    });
+    let mut connector = MergifyConnector::with_transport(
+        MockMergify {
+            expected_url:
+                "https://api.mergify.com/v1/repos/Ordinality-Labs/ordinality/merge-queue/status"
+                    .to_owned(),
+            response: fixture("mergify", "live_status.json"),
+            seen_version: None,
+        },
+        test_account(),
+    );
     assert_eq!(connector.api_version(), DEFAULT_MERGIFY_API_VERSION);
+    assert_eq!(connector.acting_account(), &test_account());
 
     let FetchOutcome::Complete { value, .. } =
         connector.fetch_live_status("Ordinality-Labs", "ordinality", 1_000)
@@ -62,6 +70,10 @@ fn live_status_sends_pinned_version_and_preserves_unknown_batch_status() {
         value.batches[1].outcome,
         BatchOutcome::Unknown("future_queue_state".to_owned())
     );
+
+    let snap = connector.snapshot_with_live(value, Vec::new(), Vec::new(), 1_000);
+    assert_eq!(snap.acting_account, test_account());
+    assert!(snap.live.is_some());
 }
 
 #[test]
@@ -113,7 +125,7 @@ fn live_batches_classify_status_codes_and_preserve_unknown_codes() {
 
 #[test]
 fn history_only_mode_reports_missing_live_state_explicitly() {
-    let mut connector = MergifyConnector::<NoTransport>::history_only();
+    let mut connector = MergifyConnector::<NoTransport>::history_only(test_account());
     let out = connector.fetch_live_status("Ordinality-Labs", "ordinality", 1_000);
     assert!(matches!(out, FetchOutcome::Denied { .. }));
     if let FetchOutcome::Denied { message, .. } = out {
@@ -121,6 +133,7 @@ fn history_only_mode_reports_missing_live_state_explicitly() {
     }
 
     let snap = connector.snapshot_from_history(Vec::new(), Vec::new(), 1_000);
+    assert_eq!(snap.acting_account, test_account());
     assert!(snap.live.is_none());
     assert!(
         snap.live_missing_reason
