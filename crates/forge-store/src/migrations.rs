@@ -8,7 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 12;
+pub const CURRENT_SCHEMA_VERSION: u32 = REVIEW_SCHEMA_VERSION;
+
+pub(crate) const REVIEW_SCHEMA_VERSION: u32 = 13;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -356,6 +358,26 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        REVIEW_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE review_items (
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (provider, instance, account, id)
+                );
+                CREATE TABLE review_drafts (
+                    id TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL
+                );
+                INSERT INTO schema_migrations (version) VALUES (13);
+                PRAGMA user_version = 13;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -419,6 +441,40 @@ fn create_action_ledger(conn: &Connection) -> Result<(), rusqlite::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pre_review_schema_reads_as_an_empty_inbox_without_migrating() {
+        let db = crate::tests::temp_db("readonly-before-reviews");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=8 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        drop(conn);
+
+        let assert_empty = |version| {
+            let store = crate::SqliteStore::open_readonly(&db).unwrap();
+            assert!(store.list_review_items().unwrap().is_empty());
+            assert!(store.list_review_drafts().unwrap().is_empty());
+            assert!(store.get_review_draft("missing").unwrap().is_none());
+            assert_eq!(store.schema_version().unwrap(), version);
+        };
+        assert_empty(8);
+
+        let mut conn = Connection::open(&db).unwrap();
+        apply_migration(&mut conn, 9).unwrap();
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        apply_migration(&mut conn, 11).unwrap();
+        apply_migration(&mut conn, 12).unwrap();
+        drop(conn);
+        assert_empty(12);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), REVIEW_SCHEMA_VERSION);
+        assert!(store.list_review_items().unwrap().is_empty());
+        assert!(store.list_review_drafts().unwrap().is_empty());
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
 
     #[test]
     fn migration_ten_retains_the_original_credential_key() {
@@ -510,7 +566,7 @@ mod tests {
         drop(conn);
 
         let store = crate::SqliteStore::open(&db).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 12);
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert!(backup_path_for(&db, 11).exists());
         assert!(store.credential_refs().unwrap().is_empty());
         assert_eq!(
