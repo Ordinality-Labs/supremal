@@ -1,9 +1,15 @@
 use std::env;
 use std::process::ExitCode;
 
+mod claim;
+mod packet;
+mod refresh;
+mod rehearsal;
+mod stop;
 mod suggest;
 
 const SCHEMA: &str = "ordinality.forge.v1";
+const DEFAULT_STORE_PATH: &str = ".supremal/supremal.db";
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
 const EXIT_INCOMPLETE: u8 = 2;
@@ -25,6 +31,12 @@ fn main() -> ExitCode {
     if args.is_empty() {
         println!("Usage: {NAME} --version [--json]");
         return ExitCode::from(EXIT_OK);
+    }
+
+    match args[0].as_str() {
+        "stop" => return stop::run(&args[1..]),
+        "resume" => return stop::resume(&args[1..]),
+        _ => {}
     }
 
     // Preserve exact legacy --version [--json] behavior.
@@ -58,6 +70,21 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_FAILED);
     }
     let rest = &args[1..];
+    if matches!(
+        command,
+        "claim" | "claims" | "delegate" | "heartbeat" | "release" | "takeover" | "mcp"
+    ) {
+        return claim::run(command, rest);
+    }
+    if command == "packet" {
+        return packet::run(rest);
+    }
+    if command == "refresh" {
+        return refresh::run(rest);
+    }
+    if command == "rehearse" || (command == "next" && rest.iter().any(|arg| arg == "--head")) {
+        return rehearsal::run(command, rest);
+    }
 
     let mut json = false;
     let mut fail_on_broken = false;
@@ -122,6 +149,14 @@ fn main() -> ExitCode {
         i += 1;
     }
 
+    if matches!(command, "init" | "trunk" | "next" | "incident")
+        || (command == "why" && !positional.is_empty())
+        || (command == "suggest" && positional == ["order"])
+        || (command == "report" && positional == ["landing"])
+    {
+        warn_on_startup_pause();
+    }
+
     match command {
         "init" => cmd_init(json),
         "trunk" => cmd_trunk(json, fail_on_broken),
@@ -140,6 +175,17 @@ fn main() -> ExitCode {
             eprintln!("Unknown command: {}", redact_secrets(command));
             ExitCode::from(EXIT_USAGE)
         }
+    }
+}
+
+fn warn_on_startup_pause() {
+    match forge_store::queue_pause_warnings() {
+        Ok(warnings) => {
+            for warning in warnings {
+                eprintln!("WARNING: {}. Run sup doctor.", redact_secrets(&warning));
+            }
+        }
+        Err(_) => eprintln!("WARNING: could not read queue pause state. Run sup doctor."),
     }
 }
 
@@ -256,7 +302,28 @@ fn cmd_incident(json: bool) -> ExitCode {
 
 fn cmd_doctor(json: bool) -> ExitCode {
     let findings = r#"[{"check":"stalled_reads","status":"ok","value":"0","next_step":"none"},{"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"},{"check":"disk_use","status":"ok","value":"0B","next_step":"none"},{"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run sup init to configure a repository"},{"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}]"#;
+    let (mut warnings, next_step) = match forge_store::queue_pause_warnings() {
+        Ok(warnings) => (warnings, "check the Mergify queue with the operator"),
+        Err(_) => (
+            vec!["could not read local queue pause state".to_owned()],
+            "check access to the Supremal store",
+        ),
+    };
+    for warning in &mut warnings {
+        *warning = redact_secrets(warning);
+    }
     if json {
+        let mut findings: Vec<serde_json::Value> =
+            serde_json::from_str(findings).expect("valid static doctor findings");
+        findings.extend(warnings.iter().map(|warning| {
+            serde_json::json!({
+                "check": "queue_pause",
+                "status": "warning",
+                "value": warning,
+                "next_step": next_step,
+            })
+        }));
+        let findings = serde_json::Value::Array(findings);
         emit_json(
             "doctor",
             true,
@@ -271,6 +338,9 @@ fn cmd_doctor(json: bool) -> ExitCode {
             "  api_allowance_left: unknown (not_connected) -> next: run sup init to configure a repository"
         );
         println!("  endpoints_contacted: ok (none) -> next: none");
+        for warning in warnings {
+            println!("  WARNING: {warning} -> next: {next_step}");
+        }
     }
     ExitCode::from(EXIT_OK)
 }
