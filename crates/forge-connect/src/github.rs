@@ -827,6 +827,14 @@ impl<T: GraphQlTransport> Connector for GitHubConnector<T> {
         );
         let data = match self.contract_query(scope, &query, now_ms) {
             Ok(value) => value,
+            Err(FetchOutcome::Deleted { message, .. }) => {
+                return denied_read(
+                    format!(
+                        "GitHub could not verify the pull request in the scoped repository: {message}"
+                    ),
+                    now_ms,
+                );
+            }
             Err(outcome) => return outcome,
         };
         let node = &data.payload["node"];
@@ -838,7 +846,7 @@ impl<T: GraphQlTransport> Connector for GitHubConnector<T> {
                     fetched_at_ms: now_ms,
                 };
             }
-            if data.reason.is_none() {
+            if data.reason.is_none() && data.payload["repository"].is_object() {
                 return FetchOutcome::Empty {
                     fetched_at_ms: now_ms,
                 };

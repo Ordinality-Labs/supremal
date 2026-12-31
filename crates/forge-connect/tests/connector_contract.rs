@@ -443,6 +443,40 @@ fn run_repository_lifecycle(provider: Provider) {
 }
 
 #[test]
+fn github_missing_repository_does_not_confirm_pull_request_deletion() {
+    let provider = Provider::GitHub;
+    let mut registry = ConnectorRegistry::default();
+    let data = json!({"viewer":{"id":"ACCOUNT"},"repository":null,"node":null});
+    let not_found = json!({
+        "data": data,
+        "errors":[{"type":"NOT_FOUND","message":"repository not found","path":["repository"]}],
+    });
+    let read = "node(id:\"123\")";
+    provider.script(
+        &mut registry,
+        vec![
+            (read, not_found.clone()),
+            (read, json!({"data":data})),
+            (provider.list_request(), not_found),
+        ],
+    );
+    let scope = provider.scope();
+    let target = RecordRef {
+        provider_id: "123".to_owned(),
+    };
+    for _ in 0..2 {
+        assert!(matches!(
+            registry.read_one(provider.id(), &scope, &target, NOW).unwrap(),
+            FetchOutcome::Denied { message, .. } if message.contains("scoped repository")
+        ));
+    }
+    assert!(matches!(
+        registry.list_changed(provider.id(), &scope, &ListChangedRequest::default(), NOW).unwrap(),
+        FetchOutcome::Deleted { target, .. } if target == REPO
+    ));
+}
+
+#[test]
 fn github_does_not_return_records_outside_the_selected_scope() {
     let provider = Provider::GitHub;
     let mut response = provider.list(vec![provider.record()], None);
