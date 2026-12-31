@@ -177,7 +177,7 @@ function renderTrunk(data, now = Date.now(), options) {
       return `<li class="history-mark state-${tone}" title="${escapeHtml(t("commitTitle", { commit: plainText(entry.commit), verdict: text }))}">
         <span class="history-visible" aria-hidden="true">${code(shortCommit)} ${glyph} ${text}</span>
         <span class="sr-only">${t("commitHistoryItem", { commit: safeText(entry.commit), verdict: text, age: formatAge(entry.age, now) })}</span>
-        ${options?.showUtc ? `<span class="history-time" aria-hidden="true">${formatAge(entry.age, now, options)}</span>` : ""}
+        <span class="history-time" aria-hidden="true">${formatAge(entry.age, now, options)}</span>
       </li>`;
     }).join("")}</ul>` : `<p class="meta">${t("noRecentCommits")}</p>`}`,
   "noChecks") +

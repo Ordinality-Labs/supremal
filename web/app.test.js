@@ -147,6 +147,20 @@ test("UTC remains available when hidden and is shown without double-reading when
   assert.equal(formatAge(null, 0, { showUtc: true }), "Time unknown");
 });
 
+test("recent commit history always displays local time and adds UTC only when enabled", () => {
+  const check = { ...trunk.checks[0], history: [{ commit: "abc", verdict: "pass", age: 0 }] };
+  const snapshot = { ...trunk, checks: [check] };
+  const local = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(0);
+  for (const showUtc of [false, true]) {
+    const html = renderTrunk(snapshot, 0, { showUtc });
+    const history = html.match(/<li class="history-mark[^]*?<\/li>/)[0];
+    const visibleAge = history.match(/class="history-time" aria-hidden="true">([^]*?)<\/time>/)[1];
+    assert.ok(visibleAge.includes(`Just now · ${escapeHtml(local)}`));
+    assert.equal(visibleAge.includes('class="utc"'), showUtc);
+    assert.match(history, /Commit <bdi dir="auto">abc<\/bdi>: Pass\. .*class="sr-only"> local time; 1970-01-01T00:00:00.000Z \(UTC\)/s);
+  }
+});
+
 test("message catalog works in Node and browser and covers the renderers", () => {
   const browser = {};
   vm.runInNewContext(read("./messages.js"), browser);
