@@ -14,10 +14,12 @@ For `GET /api/v1/events`, reconnect using the last received event ID as the
 `Last-Event-ID` header or `after` query argument. Use `once=1` to replay a
 finite snapshot of committed events and close the stream.
 
-The API is read-only unless you start it with `--actor NAME --account LOGIN`.
+The API is read-only unless you start it with `--actor NAME --account github:HOST:USER-ID`
+and point `--db` to that account's profile database.
 The supported action is `add_label`; it requires a matching, unexpired
-grant for that actor and repository, an active matching `gh` login with
-host permissions, and the expected revision. Retries use the same
+grant for that actor and repository, an active account selected by the
+profile's repository binding rules, Supremal's credential with host
+permissions, and the expected revision. Retries use the same
 `Idempotency-Key` and intent.
 
 The background service design also calls for:

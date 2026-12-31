@@ -68,6 +68,29 @@ fn get(server: &Server, path: &str) -> Value {
 }
 
 #[test]
+fn github_actions_require_a_profile_and_permanent_account_id() {
+    let db = Database::new();
+    let profile = forge_store::profile::Profile::new(db.0.parent().unwrap(), "work").unwrap();
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let identity = |account: &str| ActionIdentity {
+        actor: "operator".into(),
+        account: account.into(),
+    };
+    let wrong_store = Server::bind_with_actions(addr, &db.0, identity("github:github.com:42"));
+    assert_eq!(
+        wrong_store.err().unwrap().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let login = Server::bind_with_actions(addr, profile.database(), identity("octocat"));
+    assert_eq!(login.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    let server =
+        Server::bind_with_actions(addr, profile.database(), identity("GitHub:GitHub.com:42"))
+            .unwrap();
+    assert!(server.state.actions.is_some());
+    server.shutdown().unwrap();
+}
+
+#[test]
 fn nonblocking_accepted_socket_waits_for_the_rest_of_a_request() {
     let db = Database::new();
     let server = db.bind();
