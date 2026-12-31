@@ -18,8 +18,8 @@ pub use error::StoreError;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use queue_pauses::{PersistedQueuePause, queue_pause_warnings};
 pub use records::{
-    ActionRecord, DerivedRecord, NewAction, Observation, ObservationInput, RecordKind, ViewMeta,
-    sha256_hex,
+    ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
+    Observation, ObservationInput, RecordKind, ViewMeta, sha256_hex,
 };
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 
@@ -323,57 +323,152 @@ impl SqliteStore {
 
     /// Record an action in the separate `actions` ledger.
     pub fn record_action(&mut self, action: &NewAction) -> Result<(), StoreError> {
-        if action.id.is_empty() || action.idempotency_key.is_empty() {
-            return Err(StoreError::InvalidInput(
-                "action id and idempotency_key must not be empty".to_owned(),
-            ));
-        }
-        self.conn.execute(
-            "INSERT INTO actions
-                (id, idempotency_key, action_class, state, actor, account, grant_id, payload, outcome, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        insert_action(&self.conn, action)
+    }
+
+    pub fn record_action_with_log(
+        &mut self,
+        action: &NewAction,
+        entry: &NewActionLogEntry,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        insert_action(&tx, action)?;
+        insert_action_log(&tx, entry)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_action(&self, id: &str) -> Result<Option<ActionRecord>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(&format!("{ACTION_SELECT} WHERE id = ?1"), [id], action_row)
+            .optional()?)
+    }
+
+    pub fn get_action_by_idempotency_key(
+        &self,
+        key: &str,
+    ) -> Result<Option<ActionRecord>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("{ACTION_SELECT} WHERE idempotency_key = ?1"),
+                [key],
+                action_row,
+            )
+            .optional()?)
+    }
+
+    /// Update action state and append its audit event in the same transaction.
+    pub fn update_action_state(
+        &mut self,
+        previous_state: &str,
+        outcome: Option<&str>,
+        entry: &NewActionLogEntry,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE actions SET state = ?1, outcome = ?2, updated_at_ms = ?3
+              WHERE id = ?4 AND idempotency_key = ?5 AND state = ?6",
             params![
-                action.id,
-                action.idempotency_key,
-                action.action_class,
-                action.state,
-                action.actor,
-                action.account,
-                action.grant_id,
-                action.payload,
-                action.outcome,
-                action.created_at_ms,
-                action.updated_at_ms,
+                entry.state,
+                outcome,
+                entry.created_at_ms,
+                entry.action_id,
+                entry.idempotency_key,
+                previous_state
             ],
         )?;
+        if changed != 1 {
+            return Err(StoreError::InvalidInput(
+                "action state or identity does not match".to_owned(),
+            ));
+        }
+        insert_action_log(&tx, entry)?;
+        tx.commit()?;
         Ok(())
     }
 
     /// List all actions ordered by creation time and ID.
     pub fn list_actions(&self) -> Result<Vec<ActionRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, idempotency_key, action_class, state, actor, account,
-                    grant_id, payload, outcome, created_at_ms, updated_at_ms
-               FROM actions
-              ORDER BY created_at_ms ASC, id ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ActionRecord {
-                id: row.get(0)?,
-                idempotency_key: row.get(1)?,
-                action_class: row.get(2)?,
-                state: row.get(3)?,
-                actor: row.get(4)?,
-                account: row.get(5)?,
-                grant_id: row.get(6)?,
-                payload: row.get(7)?,
-                outcome: row.get(8)?,
-                created_at_ms: row.get(9)?,
-                updated_at_ms: row.get(10)?,
-            })
-        })?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{ACTION_SELECT} ORDER BY created_at_ms, id"))?;
+        let rows = stmt.query_map([], action_row)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    pub fn save_grant(&mut self, grant: &GrantRecord) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO action_grants
+                (id, actor, repository, max_class, kinds, expires_at_ms, rate_limit_count,
+                 rate_limit_window_ms, issued_by, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                actor = excluded.actor, repository = excluded.repository,
+                max_class = excluded.max_class, kinds = excluded.kinds,
+                expires_at_ms = excluded.expires_at_ms, rate_limit_count = excluded.rate_limit_count,
+                rate_limit_window_ms = excluded.rate_limit_window_ms, issued_by = excluded.issued_by",
+            params![grant.id, grant.actor, grant.repository, grant.max_class, grant.kinds,
+                grant.expires_at_ms, grant.rate_limit_count, grant.rate_limit_window_ms,
+                grant.issued_by, grant.created_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_grant(&self, id: &str) -> Result<Option<GrantRecord>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(&format!("{GRANT_SELECT} WHERE id = ?1"), [id], grant_row)
+            .optional()?)
+    }
+
+    pub fn list_grants(&self) -> Result<Vec<GrantRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!("{GRANT_SELECT} ORDER BY id"))?;
+        Ok(stmt.query_map([], grant_row)?.collect::<Result<_, _>>()?)
+    }
+
+    pub fn count_grant_actions_since(&self, id: &str, since_ms: i64) -> Result<u64, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM action_log
+              WHERE grant_id = ?1 AND state = 'sending' AND created_at_ms > ?2",
+            params![id, since_ms],
+            |row| row.get(0),
+        )?;
+        Ok(count.cast_unsigned())
+    }
+
+    pub fn append_action_log(&mut self, entry: &NewActionLogEntry) -> Result<(), StoreError> {
+        insert_action_log(&self.conn, entry)
+    }
+
+    pub fn list_action_log(&self, action_id: &str) -> Result<Vec<ActionLogEntry>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, action_id, idempotency_key, event_kind, state, initiator, agent,
+                    executor, account, grant_id, detail, created_at_ms
+               FROM action_log WHERE action_id = ?1 ORDER BY seq",
+        )?;
+        Ok(stmt
+            .query_map([action_id], |row| {
+                Ok(ActionLogEntry {
+                    seq: row.get(0)?,
+                    entry: NewActionLogEntry {
+                        action_id: row.get(1)?,
+                        idempotency_key: row.get(2)?,
+                        event_kind: row.get(3)?,
+                        state: row.get(4)?,
+                        initiator: row.get(5)?,
+                        agent: row.get(6)?,
+                        executor: row.get(7)?,
+                        account: row.get(8)?,
+                        grant_id: row.get(9)?,
+                        detail: row.get(10)?,
+                        created_at_ms: row.get(11)?,
+                    },
+                })
+            })?
+            .collect::<Result<_, _>>()?)
     }
 
     /// Run SQLite's `PRAGMA integrity_check` and return `Ok(true)` if `"ok"`.
@@ -392,6 +487,96 @@ impl SqliteStore {
             .execute_batch(&format!("PRAGMA max_page_count = {pages};"))?;
         Ok(())
     }
+}
+
+const ACTION_SELECT: &str =
+    "SELECT id, idempotency_key, action_class, state, actor, account, grant_id, payload,
+            outcome, created_at_ms, updated_at_ms FROM actions";
+
+const GRANT_SELECT: &str =
+    "SELECT id, actor, repository, max_class, kinds, expires_at_ms, rate_limit_count,
+            rate_limit_window_ms, issued_by, created_at_ms FROM action_grants";
+
+fn action_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActionRecord> {
+    Ok(ActionRecord {
+        id: row.get(0)?,
+        idempotency_key: row.get(1)?,
+        action_class: row.get(2)?,
+        state: row.get(3)?,
+        actor: row.get(4)?,
+        account: row.get(5)?,
+        grant_id: row.get(6)?,
+        payload: row.get(7)?,
+        outcome: row.get(8)?,
+        created_at_ms: row.get(9)?,
+        updated_at_ms: row.get(10)?,
+    })
+}
+
+fn grant_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GrantRecord> {
+    Ok(GrantRecord {
+        id: row.get(0)?,
+        actor: row.get(1)?,
+        repository: row.get(2)?,
+        max_class: row.get(3)?,
+        kinds: row.get(4)?,
+        expires_at_ms: row.get(5)?,
+        rate_limit_count: row.get(6)?,
+        rate_limit_window_ms: row.get(7)?,
+        issued_by: row.get(8)?,
+        created_at_ms: row.get(9)?,
+    })
+}
+
+fn insert_action(conn: &Connection, action: &NewAction) -> Result<(), StoreError> {
+    if action.id.is_empty() || action.idempotency_key.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "action id and idempotency_key must not be empty".to_owned(),
+        ));
+    }
+    conn.execute(
+        "INSERT INTO actions
+            (id, idempotency_key, action_class, state, actor, account, grant_id, payload,
+             outcome, created_at_ms, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            action.id,
+            action.idempotency_key,
+            action.action_class,
+            action.state,
+            action.actor,
+            action.account,
+            action.grant_id,
+            action.payload,
+            action.outcome,
+            action.created_at_ms,
+            action.updated_at_ms
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_action_log(conn: &Connection, entry: &NewActionLogEntry) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO action_log
+            (action_id, idempotency_key, event_kind, state, initiator, agent, executor,
+             account, grant_id, detail, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            entry.action_id,
+            entry.idempotency_key,
+            entry.event_kind,
+            entry.state,
+            entry.initiator,
+            entry.agent,
+            entry.executor,
+            entry.account,
+            entry.grant_id,
+            entry.detail,
+            entry.created_at_ms
+        ],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -542,6 +727,44 @@ mod tests {
 
         drop(reader);
         drop(writer);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn upgrades_a_v1_store_and_backs_up_its_original_schema_and_data() {
+        let db = temp_db("upgrade");
+        let mut v1 = Connection::open(&db).unwrap();
+        migrations::apply_migration(&mut v1, 1).unwrap();
+        v1.execute(
+            "INSERT INTO actions VALUES ('id', 'key', 'A1', 'confirmed',
+                       'actor', 'account', NULL, '{}', 'original outcome', 1, 2)",
+            [],
+        )
+        .unwrap();
+        drop(v1);
+
+        let store = SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            store.get_action("id").unwrap().unwrap().outcome.as_deref(),
+            Some("original outcome")
+        );
+        assert!(store.list_action_log("id").unwrap().is_empty());
+        assert!(store.list_grants().unwrap().is_empty());
+
+        let backup =
+            Connection::open_with_flags(backup_path_for(&db, 1), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        assert_eq!(migrations::read_user_version(&backup).unwrap(), 1);
+        assert_eq!(
+            backup
+                .query_row("SELECT outcome FROM actions WHERE id = 'id'", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "original outcome"
+        );
+        assert!(backup.prepare("SELECT * FROM action_log").is_err());
+        drop((backup, store));
         cleanup(&db);
     }
 

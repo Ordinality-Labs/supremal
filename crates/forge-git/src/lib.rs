@@ -17,6 +17,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod rehearsal;
+pub mod sandbox;
 pub use rehearsal::{QueuedHead, TrunkCheckCommand};
 
 pub(crate) static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
