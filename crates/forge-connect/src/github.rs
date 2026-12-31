@@ -284,6 +284,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 Err(err) => ParsedEnvelope::Terminal(outcome_from_transport(err, now_ms)),
             };
 
+            let page_has_errors = matches!(&envelope, ParsedEnvelope::PartialWithError { .. });
             let (data, rate) = match envelope {
                 ParsedEnvelope::Ok { data, rate } => (data, rate),
                 ParsedEnvelope::PartialWithError { data, rate, reason } => {
@@ -317,18 +318,24 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
 
             if let Some(nodes) = pr_conn["nodes"].as_array() {
                 for node in nodes {
-                    if let Some(mut pr) = parse_proposal(node) {
+                    if let Some(mut pr) = parse_proposal(node, page_has_errors) {
                         // Follow remaining check pages when a commit has >100 checks.
                         if !pr.checks_complete
                             && let Some(ref head_oid) = pr.head_oid.clone()
                         {
-                            let end_cursor = node["commits"]["nodes"][0]["commit"]
-                                ["statusCheckRollup"]["contexts"]["pageInfo"]["endCursor"]
-                                .as_str()
-                                .map(ToOwned::to_owned);
-                            let (more, reason) = match end_cursor {
-                                Some(cursor) => self
-                                    .fetch_remaining_checks(owner, repo, head_oid, cursor, now_ms),
+                            let contexts = &node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
+                                ["contexts"];
+                            let (more, reason) = match contexts["pageInfo"]["endCursor"].as_str() {
+                                Some(cursor) => self.fetch_remaining_checks(
+                                    owner,
+                                    repo,
+                                    head_oid,
+                                    cursor.to_owned(),
+                                    now_ms,
+                                ),
+                                None if contexts.is_null() => {
+                                    (Vec::new(), Some("check rollup unavailable".to_owned()))
+                                }
                                 None => (
                                     Vec::new(),
                                     Some("missing endCursor for next check page".to_owned()),
@@ -681,7 +688,7 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) {
     }
 }
 
-fn parse_proposal(node: &Value) -> Option<ProposalRecord> {
+fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord> {
     let number = node.get("number")?.as_u64()?;
     let provider_id = node
         .get("id")
@@ -725,7 +732,7 @@ fn parse_proposal(node: &Value) -> Option<ProposalRecord> {
         .map(ToOwned::to_owned);
     let contexts = &commit["statusCheckRollup"]["contexts"];
     let mut checks = Vec::new();
-    let mut checks_complete = true;
+    let mut checks_complete = !(page_has_errors && contexts.is_null());
     if !contexts.is_null() {
         extend_checks(contexts, &mut checks);
         if contexts["pageInfo"]["hasNextPage"]

@@ -178,6 +178,38 @@ fn a_failed_pr_check_page_preserves_checks_from_multiple_earlier_pages() {
 }
 
 #[test]
+fn a_null_pr_check_rollup_is_incomplete_when_the_page_has_graphql_errors() {
+    let empty = pr_page(serde_json::Value::Null, None);
+    let mut partial = empty.clone();
+    partial["errors"] = serde_json::json!([{
+        "type": "INTERNAL",
+        "message": "check rollup failed",
+        "path": ["repository", "pullRequests", "nodes", 0, "commits", "nodes", 0, "commit", "statusCheckRollup"]
+    }]);
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(partial.to_string()), Ok(empty.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 0)
+    else {
+        panic!("expected partial pull requests");
+    };
+    assert!(reason.contains("check rollup failed"));
+    assert!(value[0].checks.is_empty());
+    assert!(!value[0].checks_complete);
+    assert!(!value[0].revisions[0].checks_complete);
+
+    let FetchOutcome::Complete { value, .. } = connector.fetch_open_changes("o", "r", 0) else {
+        panic!("expected a complete PR with no checks");
+    };
+    assert!(value[0].checks.is_empty());
+    assert!(value[0].checks_complete);
+    assert!(value[0].revisions[0].checks_complete);
+    assert_eq!(connector.into_inner().queries.len(), 2);
+}
+
+#[test]
 fn trunk_pagination_queries_the_original_commit_not_the_branch() {
     let mut connector = GitHubConnector::new(
         MockTransport::from_responses([
