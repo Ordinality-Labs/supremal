@@ -128,8 +128,8 @@ pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
 }
 
 /// Run the MCP server loop over standard input/output lines.
-pub fn serve_stdio<R: BufRead, W: Write>(reader: R, mut writer: W) -> std::io::Result<()> {
-    serve_lines(reader, &mut writer, handle_jsonrpc_line)
+pub fn serve_stdio<R: BufRead, W: Write>(reader: R, writer: W) -> std::io::Result<()> {
+    serve_lines(reader, writer, handle_jsonrpc_line)
 }
 
 /// Stateful MCP session. The host binds the actor before accepting requests;
@@ -238,6 +238,14 @@ fn serve_lines<R: BufRead, W: Write>(
     mut writer: W,
     mut handle: impl FnMut(&str) -> Option<String>,
 ) -> std::io::Result<()> {
+    match forge_store::queue_pause_warnings() {
+        Ok(warnings) => {
+            for warning in warnings {
+                eprintln!("WARNING: {warning}. Run sup doctor.");
+            }
+        }
+        Err(_) => eprintln!("WARNING: could not read queue pause state. Run sup doctor."),
+    }
     for line in reader.lines() {
         let line = line?;
         if let Some(resp) = handle(&line) {
