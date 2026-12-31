@@ -5,12 +5,14 @@
 
 mod automation;
 pub mod claim;
+mod credentials;
 pub mod error;
 pub mod migrations;
 pub mod profile;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;
+pub mod review;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -1110,8 +1112,8 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v1_database_to_v12_and_backfills_timestamps() {
-        let db = temp_db("migrate-v1-v12");
+    fn migrates_v1_database_to_v14_and_backfills_timestamps() {
+        let db = temp_db("migrate-v1-v14");
         {
             let conn = create_v1_database(&db);
             conn.execute(
@@ -1198,8 +1200,8 @@ mod tests {
     }
 
     #[test]
-    fn migrates_empty_v1_database_to_v12_with_null_last_observed_at_ms() {
-        let db = temp_db("migrate-empty-v1-v12");
+    fn migrates_empty_v1_database_to_v14_with_null_last_observed_at_ms() {
+        let db = temp_db("migrate-empty-v1-v14");
         {
             let conn = create_v1_database(&db);
             conn.execute(
