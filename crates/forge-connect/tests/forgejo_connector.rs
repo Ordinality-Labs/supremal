@@ -434,6 +434,7 @@ fn revisions_keep_force_pushed_heads_and_distinguish_ancestors() {
             title: None,
             status: Some("success".to_owned()),
             conclusion: None,
+            created_at: None,
             started_at: None,
             completed_at: None,
         }],
