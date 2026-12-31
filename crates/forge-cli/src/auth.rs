@@ -51,7 +51,15 @@ pub fn run(args: &[String]) -> ExitCode {
             _ => return usage(),
         };
         let value = pair[1].as_str();
-        if value.is_empty() || value.starts_with("--") || dest.replace(value).is_some() {
+        let legacy_reference = pair[0] == "--id"
+            && value.len() == 43
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
+        if value.is_empty()
+            || (value.starts_with("--") && !legacy_reference)
+            || dest.replace(value).is_some()
+        {
             return usage();
         }
     }

@@ -45,6 +45,33 @@ fn auth_reports_an_empty_store_and_requires_an_explicit_logout_reference() {
 }
 
 #[test]
+fn auth_status_and_logout_accept_prefixed_and_legacy_dash_leading_references() {
+    let root = std::env::temp_dir().join(format!("sup-auth-dash-reference-{}", std::process::id()));
+    let path = root.join("forge.db");
+    let path = path.to_str().unwrap();
+    let legacy_id = format!("--{}", "a".repeat(41));
+    let id = format!("cred_{legacy_id}");
+    for command in ["status", "logout"] {
+        for reference in [&id, &legacy_id] {
+            let out = run(&["auth", command, "--id", reference, "--store", path]);
+            assert_eq!(out.status.code(), Some(1));
+            assert!(
+                String::from_utf8(out.stderr)
+                    .unwrap()
+                    .contains("No such credential reference")
+            );
+        }
+        assert_eq!(
+            run(&["auth", command, "--id", "--store", "--store", path])
+                .status
+                .code(),
+            Some(64)
+        );
+    }
+    assert!(!root.exists());
+}
+
+#[test]
 fn stop_reports_persisted_state_and_offers_only_owned_queue_pauses() {
     let root = std::env::temp_dir().join(format!("sup-stop-cli-{}", std::process::id()));
     let path = root.join("forge.db");
