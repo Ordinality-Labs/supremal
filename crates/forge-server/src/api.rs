@@ -16,7 +16,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ctutils::CtEq;
-use forge_store::SqliteStore;
+use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
+use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
 use crate::{claims, views};
@@ -26,6 +27,7 @@ pub use actions::ActionIdentity;
 pub use contract::openapi_document;
 
 const POLL: Duration = Duration::from_millis(50);
+const BACKUP_POLL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 32;
 const MAX_PAGE: usize = 100;
@@ -41,6 +43,7 @@ struct State {
     origin: String,
     token: String,
     db: PathBuf,
+    storage: StorageConfig,
     stop: AtomicBool,
     actions: Option<actions::Actions>,
 }
@@ -67,6 +70,8 @@ impl Server {
                 "API bind address must be loopback",
             ));
         }
+        let storage =
+            StorageConfig::load(&StorageConfig::data_root(Some(db))).map_err(io::Error::other)?;
         let listener = TcpListener::bind(addr)?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -84,6 +89,7 @@ impl Server {
             origin: format!("http://{addr}"),
             token,
             db: db.to_owned(),
+            storage,
             stop: AtomicBool::new(false),
             actions,
         });
@@ -135,10 +141,42 @@ impl Drop for Server {
 
 fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let backup_running = Arc::new(AtomicBool::new(false));
+    let mut last_backup_check: Option<Instant> = None;
     let result = loop {
         workers.retain(|worker| !worker.is_finished());
         if state.stop.load(Ordering::Relaxed) {
             break Ok(());
+        }
+        if !backup_running.load(Ordering::Relaxed)
+            && last_backup_check.is_none_or(|t| t.elapsed() >= BACKUP_POLL)
+        {
+            last_backup_check = Some(Instant::now());
+            let data_root = StorageConfig::data_root(Some(&state.db));
+            if let Ok(Some(backup_state)) =
+                forge_store::backup::BackupState::load_optional(&data_root)
+                && backup_state.is_due(claims::now_ms())
+                && backup_running
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let db = state.db.clone();
+                let flag = Arc::clone(&backup_running);
+                if let Ok(worker) = thread::Builder::new().spawn(move || {
+                    let source = forge_store::export::ExportSource::with_database(data_root, db);
+                    let _ = forge_store::backup::run_scheduled_backup(
+                        &source,
+                        claims::now_ms(),
+                        false,
+                        None,
+                    );
+                    flag.store(false, Ordering::Release);
+                }) {
+                    workers.push(worker);
+                } else {
+                    backup_running.store(false, Ordering::Release);
+                }
+            }
         }
         if workers.len() >= MAX_CONNECTIONS {
             thread::park_timeout(POLL);
@@ -253,7 +291,11 @@ fn reply(
 ) -> Result<(u16, Value)> {
     use contract::Route::*;
     let page = match route {
-        Next | Incidents | Claims | Actions => Some(Page::parse(&params)?),
+        Next | Incidents | Claims | Actions | Reviews | ReviewDrafts => Some(Page::parse(&params)?),
+        DeleteReviewDraft => {
+            params.only(&["id"])?;
+            None
+        }
         _ => {
             params.only(&[])?;
             None
@@ -266,6 +308,10 @@ fn reply(
         Incidents => views::incidents(),
         Doctor => views::doctor(
             SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
+            Ok(&state.storage),
+            forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
+                &state.db,
+            ))),
         ),
         Landing => views::landing_report(),
         OpenApi => openapi_document(),
@@ -276,6 +322,57 @@ fn reply(
                 .into_iter()
                 .map(|item| (format!("{:019}", item.id), claims::claim_json(item)));
             views::envelope("claims", true, page.expect("claims page").apply(items))
+        }
+        Reviews => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let items = store.list_review_items().map_err(Fault::store)?;
+            let items = items.into_iter().map(|item| {
+                let source = &item.target.source;
+                let key = json!([
+                    item.kind.next_action() as u8,
+                    source.provider,
+                    source.instance,
+                    source.account,
+                    item.id,
+                ])
+                .to_string();
+                (key, review_item_json(&item))
+            });
+            views::envelope("reviews", true, page.expect("reviews page").apply(items))
+        }
+        ReviewDrafts => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let drafts = store.list_review_drafts().map_err(Fault::store)?;
+            let items = drafts
+                .into_iter()
+                .map(|draft| (draft.id.clone(), review_draft_json(&draft)));
+            views::envelope(
+                "reviews draft list",
+                true,
+                page.expect("drafts page").apply(items),
+            )
+        }
+        SaveReviewDraft => {
+            let draft = parse_review_draft(&request.body(stream, buffered)?)
+                .map_err(|_| Fault::bad_request("invalid review draft"))?;
+            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
+            store.save_review_draft(&draft).map_err(Fault::store)?;
+            views::envelope("reviews draft save", true, review_draft_json(&draft))
+        }
+        DeleteReviewDraft => {
+            let id = params
+                .get("id")
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| Fault::bad_request("review draft id is required"))?;
+            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
+            if !store.delete_review_draft(id).map_err(Fault::store)? {
+                return Err(Fault::new(404, "not_found", "unknown review draft"));
+            }
+            views::envelope(
+                "reviews draft delete",
+                true,
+                json!({"id": id, "deleted": true}),
+            )
         }
         Actions => {
             let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;

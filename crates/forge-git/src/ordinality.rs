@@ -107,7 +107,12 @@ impl OrdinalityAdapter {
             .env_remove("GIT_ASKPASS")
             .env_remove("SSH_ASKPASS");
         let out = match self.budget {
-            Some((started, timeout)) => timed_output(&mut command, started, timeout),
+            Some((started, timeout)) => timed_output(
+                &mut command,
+                started,
+                timeout,
+                "Ordinality rehearsal time limit reached",
+            ),
             None => command.output(),
         }
         .map_err(VcsError::Io)?;
@@ -148,7 +153,7 @@ impl OrdinalityAdapter {
                     )));
                 }
                 Err(VcsError::CommandError {
-                    command,
+                    command: format!("ord {command}"),
                     kind: field(error, "kind")?,
                     message: field(error, "message")?,
                     hint: optional(error, "hint")?,
@@ -161,14 +166,14 @@ impl OrdinalityAdapter {
     }
 }
 
-fn timed_output(command: &mut Command, started: Instant, timeout: Duration) -> io::Result<Output> {
+pub(crate) fn timed_output(
+    command: &mut Command,
+    started: Instant,
+    timeout: Duration,
+    timeout_message: &'static str,
+) -> io::Result<Output> {
     let remaining = || timeout.saturating_sub(started.elapsed());
-    let timed_out = || {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            "Ordinality rehearsal time limit reached",
-        )
-    };
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, timeout_message);
     if remaining().is_zero() {
         return Err(timed_out());
     }
@@ -205,7 +210,7 @@ fn timed_output(command: &mut Command, started: Instant, timeout: Duration) -> i
         rx.recv_timeout(remaining()).map_err(|error| match error {
             mpsc::RecvTimeoutError::Timeout => timed_out(),
             mpsc::RecvTimeoutError::Disconnected => {
-                io::Error::other("Ordinality output reader stopped")
+                io::Error::other("command output reader stopped")
             }
         })?
     };
