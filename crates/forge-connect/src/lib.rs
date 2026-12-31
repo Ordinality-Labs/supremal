@@ -16,6 +16,7 @@ pub mod mergify;
 pub mod model;
 pub mod queue_control;
 pub mod review;
+pub mod runner_report;
 pub mod stop;
 
 pub use azure_devops::AzureDevOpsConnector;
