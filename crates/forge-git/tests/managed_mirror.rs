@@ -62,6 +62,38 @@ fn relative_storage_and_source_paths_work_from_git_subdirectories() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+#[test]
+fn mirrors_all_refs_and_refreshes_them_from_the_source_on_reopen() {
+    let root = temp_dir("refs");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    let head = init_repo(&source);
+    let tracked = "refs/remotes/origin/main";
+    let obsolete = "refs/remotes/origin/obsolete";
+    git_ok(&source, &["update-ref", tracked, &head]);
+    git_ok(&source, &["update-ref", obsolete, &head]);
+
+    let first = ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+    assert_eq!(first.rev_parse(tracked).unwrap(), head);
+    assert_eq!(first.rev_parse(obsolete).unwrap(), head);
+
+    git_ok(&source, &["commit", "--allow-empty", "-m", "advance"]);
+    let next = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["update-ref", tracked, &next]);
+    git_ok(&source, &["update-ref", "-d", obsolete]);
+
+    let reopened = ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+    assert_eq!(reopened.rev_parse(tracked).unwrap(), next);
+    assert!(reopened.rev_parse(obsolete).is_err());
+    assert!(matches!(
+        ManagedMirror::ensure_from_local(&data, "repo", root.join("missing")),
+        Err(GitError::CommandFailed { .. })
+    ));
+    assert_eq!(reopened.rev_parse(tracked).unwrap(), next);
+    fs::remove_dir_all(&root).unwrap();
+}
+
 fn snapshot_repo(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut entries = Vec::new();
     collect_files(dir, dir, &mut entries);

@@ -94,7 +94,7 @@ impl ManagedMirror {
                 None,
                 &[
                     "clone",
-                    "--bare",
+                    "--mirror",
                     "--no-hardlinks",
                     "--reference-if-able",
                     &source_repo.to_string_lossy(),
@@ -107,7 +107,7 @@ impl ManagedMirror {
             )?;
             if !out.status.success() {
                 return Err(GitError::CommandFailed {
-                    args: vec!["clone".to_owned(), "--bare".to_owned()],
+                    args: vec!["clone".to_owned(), "--mirror".to_owned()],
                     stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
                 });
             }
@@ -120,6 +120,26 @@ impl ManagedMirror {
                     &alternates,
                     format!("{}\n", source_objects.to_string_lossy()),
                 )?;
+            }
+        } else {
+            let out = run_git(
+                Some(&mirror_dir),
+                &[
+                    "fetch",
+                    "--prune",
+                    "--no-auto-maintenance",
+                    "--",
+                    &source_repo.to_string_lossy(),
+                    "+refs/*:refs/*",
+                ],
+                None,
+                false,
+            )?;
+            if !out.status.success() {
+                return Err(GitError::CommandFailed {
+                    args: vec!["fetch".to_owned()],
+                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                });
             }
         }
 
