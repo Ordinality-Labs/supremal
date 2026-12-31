@@ -98,19 +98,21 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::migrations::{DISPATCH_RUNS_SCHEMA_VERSION, read_user_version};
+    use crate::migrations::{BUDGET_SCHEMA_VERSION, read_user_version};
     use crate::tests::{cleanup, temp_db};
     use rusqlite::Connection;
 
     #[test]
-    fn upgrades_v16_without_losing_evidence_or_reuse_data_and_persists_retry_state() {
+    fn upgrades_v17_without_losing_budget_evidence_or_reuse_data_and_persists_retry_state() {
         let db = temp_db("runner-report");
         let old = SqliteStore::open(&db).unwrap();
         old.conn
             .execute_batch(
                 "DROP TABLE runner_report_deliveries;
-              DELETE FROM schema_migrations WHERE version = 17;
-              PRAGMA user_version = 16;
+              DELETE FROM schema_migrations WHERE version = 18;
+              PRAGMA user_version = 17;
+              INSERT INTO spending_credits (provider, account, balance, expires_at_ms)
+              VALUES ('github', 'account', 100, 12345);
               INSERT INTO ci_results (provider, instance, repository, reporter_trust)
               VALUES ('github', 'github.com', 'owner/repo', 'trusted');
               INSERT INTO result_reuse_log
@@ -120,6 +122,7 @@ mod tests {
             .unwrap();
         drop(old);
         let reader = SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(reader.schema_version().unwrap(), BUDGET_SCHEMA_VERSION);
         assert_eq!(reader.latest_runner_delivery("stream").unwrap(), None);
         drop(reader);
         let mut store = SqliteStore::open(&db).unwrap();
@@ -127,12 +130,17 @@ mod tests {
             store.schema_version().unwrap(),
             RUNNER_REPORT_SCHEMA_VERSION
         );
-        let backup =
-            Connection::open(crate::backup_path_for(&db, DISPATCH_RUNS_SCHEMA_VERSION)).unwrap();
-        assert_eq!(
-            read_user_version(&backup).unwrap(),
-            DISPATCH_RUNS_SCHEMA_VERSION
-        );
+        let backup = Connection::open(crate::backup_path_for(&db, BUDGET_SCHEMA_VERSION)).unwrap();
+        assert_eq!(read_user_version(&backup).unwrap(), BUDGET_SCHEMA_VERSION);
+        let balance: i64 = store
+            .conn
+            .query_row(
+                "SELECT balance FROM spending_credits WHERE provider = 'github' AND account = 'account'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(balance, 100);
         let results: i64 = store
             .conn
             .query_row("SELECT count(*) FROM ci_results", [], |row| row.get(0))

@@ -32,6 +32,9 @@ fn profile_fetch_upgrades_schema_nine_before_reading_the_credential() {
     let conn = rusqlite::Connection::open(profile.database()).unwrap();
     conn.execute_batch(
         "DROP TABLE runner_report_deliveries;
+         DROP TABLE spending_jobs;
+         DROP TABLE spending_credits;
+         DROP TABLE spending_budgets;
          DROP TABLE dispatched_runs;
          DROP TABLE result_reuse_log;
          DROP TABLE check_input_declarations;
