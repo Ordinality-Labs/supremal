@@ -19,4 +19,5 @@ pub mod refresh;
 pub mod report;
 pub mod sim;
 pub mod trunk;
+pub mod vcs;
 pub mod why;

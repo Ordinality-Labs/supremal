@@ -15,6 +15,10 @@ An incomplete run exits 2; its pair coverage counts only heads known to pass the
 trunk check. A complete run exits 0 and reports text merge results, not whether
 the combined changes pass tests.
 
+In a colocated Ordinality repository, Supremal also shows `ord rehearse`
+pair verdicts and highlights disagreements with Git. Plain Git reports are
+unchanged. Set `SUP_ORD_BIN` to use a different path to the `ord` executable.
+
 Pass `--landing-order` to compare direct conflicts against earlier heads with
 conflicts found by merging onto an accumulated tree in the supplied order.
 The measurement counts affected heads and skips conflicted merges. For local
@@ -51,6 +55,20 @@ The explanation is current as of the end of the replay, not a live GitHub
 read. Missing evidence and unavailable exact job URLs are not inferred.
 An operator can pass the same `--events PATH` at `sup mcp` launch to enable
 replay-backed answers from `forge_why`; clients cannot supply a file path.
+
+## Stop automation
+
+`sup stop` and `sup resume` use `.supremal/supremal.db` in the current directory
+by default, like `sup claim`. Set `SUP_STORE_PATH` to the database used by the
+automation service if it uses a different path. Both commands require an
+existing store. Run `sup stop` (optionally `--reason <text>` or `--json`). The stop
+survives a restart and does not depend on reaching the service or the host. The report
+lists recorded sends, uncertain outcomes, and any pauses Supremal recorded.
+Mergify read-back uses the optional `SUP_MERGIFY_READ_KEY` with queue read
+access. With no key or no connection, unconfirmed Mergify outcomes stay unknown.
+Check that a pause still belongs to Supremal before resuming that queue on the
+host. Use interactive `sup resume` to reenable automation; revoked grants and
+claims are not restored.
 
 ## Claim work
 
