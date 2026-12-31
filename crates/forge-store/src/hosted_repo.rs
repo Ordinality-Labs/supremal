@@ -319,7 +319,7 @@ impl SqliteStore {
         };
         if !ids.is_empty() {
             let root = self.hosted_root();
-            if root.try_exists().map_err(StoreError::from)? && !self.owns_hosted_root()? {
+            if root.try_exists()? && !self.owns_hosted_root()? {
                 return Err(root_conflict());
             }
             for id in &ids {
@@ -560,6 +560,10 @@ impl SqliteStore {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Wall clock adapter for real hosted repository expiry"
+)]
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
