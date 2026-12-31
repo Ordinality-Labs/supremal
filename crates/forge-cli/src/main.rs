@@ -2,6 +2,7 @@ use std::env;
 use std::process::ExitCode;
 
 mod derived;
+mod rehearsal;
 mod suggest;
 
 const SCHEMA: &str = "ordinality.forge.v1";
@@ -59,6 +60,9 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_FAILED);
     }
     let rest = &args[1..];
+    if command == "rehearse" || (command == "next" && rest.iter().any(|arg| arg == "--head")) {
+        return rehearsal::run(command, rest);
+    }
 
     let mut json = false;
     let mut fail_on_broken = false;
