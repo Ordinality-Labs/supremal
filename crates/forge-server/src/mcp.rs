@@ -110,7 +110,8 @@ pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
             let change = extract_json_string(request_json, "change").unwrap_or_default();
             let log_excerpt = extract_json_string(request_json, "log_excerpt").unwrap_or_default();
             let untrusted_change = untrusted_json("change_id", &change, MAX_TEXT_BYTES);
-            let untrusted_log = untrusted_json("job_log", &log_excerpt, MAX_TEXT_BYTES);
+            let untrusted_log =
+                untrusted_json("job_log", &redact_log_secrets(&log_excerpt), MAX_TEXT_BYTES);
             Ok(format!(
                 r#"{{"schema":"{SCHEMA}","command":"packet","ok":true,"data":{{"mode":"read_only","step":"unknown","reason_code":"data_missing_or_stale","do_not_push":false,"untrusted_context":[{untrusted_change},{untrusted_log}]}}}}"#
             ))
@@ -143,6 +144,54 @@ fn json_escape(input: &str) -> String {
             c => out.push(c),
         }
     }
+    out
+}
+
+fn redact_log_secrets(input: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+    ];
+    let lowercase = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    for (start, ch) in lowercase.char_indices() {
+        if start < copied {
+            continue;
+        }
+        let rest = &lowercase[start..];
+        let end = if ch == 'b'
+            && let Some(after_scheme) = rest.strip_prefix("bearer")
+            && after_scheme.starts_with([' ', '\t'])
+            && !lowercase[..start].ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+        {
+            let token = after_scheme.trim_start_matches([' ', '\t']);
+            let len = token
+                .find(|ch: char| !ch.is_ascii_alphanumeric() && !"-._~+/=".contains(ch))
+                .unwrap_or(token.len());
+            (len != 0).then_some(input.len() - token.len() + len)
+        } else if ch == 'g' && PREFIXES.iter().any(|prefix| rest.starts_with(prefix)) {
+            Some(
+                start
+                    + rest
+                        .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
+                        .unwrap_or(rest.len()),
+            )
+        } else {
+            None
+        };
+        if let Some(end) = end {
+            out.push_str(&input[copied..start]);
+            out.push_str("[REDACTED]");
+            copied = end;
+        }
+    }
+    out.push_str(&input[copied..]);
     out
 }
 
@@ -228,6 +277,35 @@ mod tests {
         assert!(out.contains(r#""source":"job_log""#));
         assert!(out.contains(r#""source":"change_id""#));
         assert!(out.contains(r#""step":"unknown""#));
+    }
+
+    #[test]
+    fn packet_redacts_log_credentials_before_bounding() {
+        let prefixes = [
+            "ghp_",
+            "gho_",
+            "ghs_",
+            "ghu_",
+            "ghr_",
+            "github_pat_",
+            "glpat-",
+        ];
+        for prefix in prefixes {
+            let request = format!(r#"{{"log_excerpt":"start {prefix}mockCredential end"}}"#);
+            let response = dispatch_tool("forge_packet", &request).unwrap();
+            assert!(response.contains(r#""text":"start [REDACTED] end""#));
+        }
+        let request = r#"{"log_excerpt":"Authorization: BeArEr\tabc.X-Y+Z/=; end"}"#;
+        let response = dispatch_tool("forge_packet", request).unwrap();
+        assert!(response.contains(r#""text":"Authorization: [REDACTED]; end""#));
+        assert_eq!(redact_log_secrets(""), "");
+        assert_eq!(redact_log_secrets("Unicode 🦀 Bearer"), "Unicode 🦀 Bearer");
+
+        let padding = "a".repeat(MAX_TEXT_BYTES - 7);
+        let request = format!(r#"{{"log_excerpt":"{padding}ghr_{{}}!"}}"#, "x".repeat(100));
+        let response = dispatch_tool("forge_packet", &request).unwrap();
+        assert!(response.contains(r#""truncated":true"#));
+        assert!(!response.contains("ghr_"));
     }
 
     #[test]
