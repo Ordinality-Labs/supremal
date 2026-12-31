@@ -4,7 +4,11 @@
 //! fires at most one notification per incident/blocker/decision, and enforces
 //! the 3-consecutive-run 20% performance regression rule.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+use forge_core::account::AccountId;
+use forge_store::profile::Profile;
+use forge_store::{SqliteStore, StoreError};
 
 /// Design §19 idle memory budget: 150 MB.
 pub const IDLE_MEMORY_BUDGET_BYTES: u64 = 150 * 1024 * 1024;
@@ -63,6 +67,48 @@ impl NotificationGate {
 
     pub fn sent_count(&self) -> usize {
         self.sent.len()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AccountNotification {
+    pub account: AccountId,
+    pub notification: Notification,
+}
+
+pub struct ProfileNotifications {
+    profile: Profile,
+    gates: BTreeMap<AccountId, NotificationGate>,
+}
+
+impl ProfileNotifications {
+    pub fn new(profile: Profile) -> Self {
+        Self {
+            profile,
+            gates: BTreeMap::new(),
+        }
+    }
+
+    pub fn consider(
+        &mut self,
+        account: &AccountId,
+        kind: NotifyKind,
+        key: &str,
+        summary: &str,
+    ) -> Result<Option<AccountNotification>, StoreError> {
+        if !SqliteStore::open_readonly(self.profile.database())?.is_account_active(account)? {
+            self.gates.remove(account);
+            return Ok(None);
+        }
+        let notification = self
+            .gates
+            .entry(account.clone())
+            .or_default()
+            .consider(kind, key, summary);
+        Ok(notification.map(|notification| AccountNotification {
+            account: account.clone(),
+            notification,
+        }))
     }
 }
 
@@ -137,6 +183,43 @@ pub fn check_perf_regression(baseline_ms: u64, recent_runs_ms: &[u64]) -> Regres
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notifications_are_isolated_and_disconnect_mutes_only_the_selected_profile() {
+        let root = std::env::temp_dir().join(format!("sup-profile-notify-{}", std::process::id()));
+        let work = Profile::new(&root, "work").unwrap();
+        let personal = Profile::new(&root, "personal").unwrap();
+        let account = AccountId::new("github", "github.com", "42").unwrap();
+        let mut work_store = SqliteStore::open(work.database()).unwrap();
+        work_store.activate_account(&account).unwrap();
+        let mut personal_store = SqliteStore::open(personal.database()).unwrap();
+        let mut work = ProfileNotifications::new(work);
+        let mut personal = ProfileNotifications::new(personal);
+        let notice = |gate: &mut ProfileNotifications, key, summary| {
+            gate.consider(&account, NotifyKind::NewIncident, key, summary)
+                .unwrap()
+        };
+        assert_eq!(
+            notice(&mut work, "key", "private work").unwrap().account,
+            account
+        );
+        assert!(notice(&mut personal, "key", "private work").is_none());
+        personal_store.activate_account(&account).unwrap();
+        assert_eq!(
+            notice(&mut personal, "key", "personal")
+                .unwrap()
+                .notification
+                .summary,
+            "personal"
+        );
+        assert!(notice(&mut work, "key", "private work").is_none());
+        work_store.disconnect_account(&account).unwrap();
+        assert!(notice(&mut work, "next", "private work").is_none());
+        assert!(notice(&mut personal, "next", "personal").is_some());
+        drop(work_store);
+        drop(personal_store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn one_incident_gives_one_notification_across_many_failed_batches() {

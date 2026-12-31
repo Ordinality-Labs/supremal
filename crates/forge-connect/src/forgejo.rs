@@ -286,6 +286,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
             let commit = &v["commit"];
             let oid = field(commit, "id").ok_or(ReadError::Invalid("branch commit"))?;
             Ok(TrunkTip {
+                account: None,
                 branch: branch.to_owned(),
                 oid,
                 committed_at: field(commit, "timestamp"),
@@ -938,6 +939,7 @@ fn proposal(v: &Value) -> Option<ProposalRecord> {
         state
     };
     Some(ProposalRecord {
+        account: None,
         provider_id: v["id"].as_u64()?.to_string(),
         number: v["number"].as_u64()?,
         title: field(v, "title")?,
