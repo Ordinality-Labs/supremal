@@ -74,7 +74,7 @@ impl ManagedMirror {
         source_repo: impl AsRef<Path>,
     ) -> Result<Self, GitError> {
         validate_safe_name("repo_id", repo_id)?;
-        let data_dir = data_dir.as_ref().to_path_buf();
+        let data_dir = std::path::absolute(data_dir)?;
         let mirror_dir = data_dir.join("mirrors").join(format!("{repo_id}.git"));
         let worktrees_dir = data_dir.join("worktrees").join(repo_id);
         let scratch_dir = data_dir.join("scratch").join(repo_id);
@@ -83,11 +83,11 @@ impl ManagedMirror {
         fs::create_dir_all(&worktrees_dir)?;
         fs::create_dir_all(&scratch_dir)?;
 
-        let source_repo = source_repo.as_ref();
+        let source_repo = std::path::absolute(source_repo)?;
         if !mirror_dir.exists() {
             // Read the source's object directory read-only so we can borrow objects
             // via alternates without touching the source clone.
-            let common_dir = resolve_common_dir(source_repo)?;
+            let common_dir = resolve_common_dir(&source_repo)?;
             let source_objects = common_dir.join("objects");
 
             let out = run_git(

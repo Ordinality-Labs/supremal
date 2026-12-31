@@ -41,6 +41,27 @@ fn init_repo(dir: &Path) -> String {
     git_ok(dir, &["rev-parse", "HEAD"])
 }
 
+#[test]
+fn relative_storage_and_source_paths_work_from_git_subdirectories() {
+    let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    let root =
+        PathBuf::from("target").join(format!("supremal-git-relative-{}-{id}", std::process::id()));
+    let source = root.join("source");
+    fs::create_dir_all(&source).unwrap();
+    let head = init_repo(&source);
+
+    let mirror = ManagedMirror::ensure_from_local(root.join("data"), "relative", &source).unwrap();
+    assert!(mirror.data_dir().is_absolute());
+    assert!(mirror.mirror_dir().is_absolute());
+    let worktree = mirror.create_worktree(&head).unwrap();
+    assert!(worktree.path().is_absolute());
+    assert_eq!(git_ok(worktree.path(), &["rev-parse", "HEAD"]), head);
+    assert!(mirror.trial_merge(&head, &head).unwrap().clean);
+    drop(worktree);
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
 fn snapshot_repo(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut entries = Vec::new();
     collect_files(dir, dir, &mut entries);
