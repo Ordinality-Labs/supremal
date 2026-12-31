@@ -456,6 +456,7 @@ function start() {
       event.preventDefault();
       closePalette();
     } else if (event.target === search && results.length) {
+      if (event.shiftKey && (event.key === "Home" || event.key === "End")) return;
       const count = results.length;
       const next = { ArrowDown: (selected + 1) % count, ArrowUp: (selected + count - 1) % count, Home: 0, End: count - 1 };
       if (Object.hasOwn(next, event.key)) {

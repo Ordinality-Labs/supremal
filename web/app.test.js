@@ -344,6 +344,13 @@ test("keyboard palette filters commands, tracks selection, traps focus and runs 
   assert.equal(matches.textContent, "7 matching commands");
   assert.equal(list.children[0].getAttribute("role"), "option");
   assert.equal(search.getAttribute("aria-activedescendant"), list.children[0].id);
+  key(search, "ArrowDown");
+  for (const keyName of ["Home", "End"]) {
+    for (const modifier of ["shiftKey", "ctrlKey", "metaKey", "altKey"]) {
+      assert.equal(key(search, keyName, { [modifier]: true }).defaultPrevented, false);
+      assert.equal(search.getAttribute("aria-activedescendant"), list.children[1].id);
+    }
+  }
   key(search, "End");
   assert.equal(list.children.at(-1).getAttribute("aria-selected"), "true");
   key(search, "ArrowDown");
