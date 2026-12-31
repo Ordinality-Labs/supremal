@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 
 use crate::error::StoreError;
-use crate::records::RecordKind;
+use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 9;
+pub const CURRENT_SCHEMA_VERSION: u32 = 10;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -44,7 +44,13 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             std::fs::copy(db_path, &backup)?;
         }
-        apply_migration(conn, next).map_err(|err| StoreError::Migration {
+        let result = if next == 10 {
+            let canonical = std::fs::canonicalize(db_path)?;
+            migrate_credential_keys(conn, &canonical)
+        } else {
+            apply_migration(conn, next)
+        };
+        result.map_err(|err| StoreError::Migration {
             version: next,
             message: err.to_string(),
         })?;
@@ -52,6 +58,31 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
     }
 
     Ok(())
+}
+
+fn migrate_credential_keys(conn: &mut Connection, canonical: &Path) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch("ALTER TABLE profile_accounts ADD COLUMN credential_key TEXT;")?;
+    let accounts = {
+        let mut stmt = tx.prepare("SELECT id FROM profile_accounts WHERE credential_owned = 1")?;
+        stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for account in accounts {
+        let mut input = canonical.as_os_str().as_encoded_bytes().to_vec();
+        input.push(0);
+        input.extend_from_slice(account.as_bytes());
+        tx.execute(
+            "UPDATE profile_accounts SET credential_key = ?1 WHERE id = ?2",
+            (sha256_hex(&input), account),
+        )?;
+    }
+    tx.execute_batch(
+        "ALTER TABLE profile_accounts DROP COLUMN credential_owned;
+         INSERT INTO schema_migrations (version) VALUES (10);
+         PRAGMA user_version = 10;",
+    )?;
+    tx.commit()
 }
 
 pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::Error> {
@@ -328,6 +359,35 @@ fn create_action_ledger(conn: &Connection) -> Result<(), rusqlite::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_ten_retains_the_original_credential_key() {
+        let db = crate::tests::temp_db("migration-ten");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        let account = forge_core::account::AccountId::new("github", "github.com", "42").unwrap();
+        conn.execute(
+            "INSERT INTO profile_accounts VALUES (?1, 'github', 'github.com', 1, 1)",
+            [account.to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let mut legacy = std::fs::canonicalize(&db)
+            .unwrap()
+            .into_os_string()
+            .into_encoded_bytes();
+        legacy.push(0);
+        legacy.extend(account.to_string().bytes());
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(
+            store.account_credential_key(&account).unwrap(),
+            Some(sha256_hex(&legacy))
+        );
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
 
     #[test]
     fn migration_seven_preserves_v6_queue_metadata_and_starts_enabled() {

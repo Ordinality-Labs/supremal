@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use forge_core::account::AccountId;
 use forge_store::profile::Profile;
-use forge_store::{SqliteStore, StoreError, sha256_hex};
+use forge_store::{SqliteStore, StoreError};
 use serde_json::Value;
 
 use crate::action::Dispatch;
@@ -93,12 +93,14 @@ impl GhCliTransport {
     }
 
     fn credential_key(&self) -> Result<String, TransportError> {
-        let db = std::fs::canonicalize(self.profile.database())
-            .map_err(|_| TransportError::Failed("could not identify the account profile".into()))?;
-        let mut key = db.as_os_str().as_encoded_bytes().to_vec();
-        key.push(0);
-        key.extend_from_slice(self.account.to_string().as_bytes());
-        Ok(sha256_hex(&key))
+        self.store()?
+            .account_credential_key(&self.account)
+            .map_err(account_store_error)?
+            .ok_or_else(|| {
+                TransportError::Failed(
+                    "no Supremal credential for this account; connect it first".into(),
+                )
+            })
     }
 
     fn token(&self) -> Result<String, TransportError> {
@@ -159,10 +161,10 @@ impl GhCliTransport {
         self.require_store(store)?;
         let token = self.import_token(login)?;
         self.verify_token(&token)?;
-        store
+        let key = store
             .prepare_account_credential(&self.account)
             .map_err(account_store_error)?;
-        self.credentials.set(&self.credential_key()?, &token)?;
+        self.credentials.set(&key, &token)?;
         store
             .activate_account(&self.account)
             .map_err(account_store_error)
@@ -173,11 +175,11 @@ impl GhCliTransport {
         store
             .disconnect_account(&self.account)
             .map_err(account_store_error)?;
-        if store
-            .owns_account_credential(&self.account)
+        if let Some(key) = store
+            .account_credential_key(&self.account)
             .map_err(account_store_error)?
         {
-            self.credentials.delete(&self.credential_key()?)?;
+            self.credentials.delete(&key)?;
             store
                 .clear_account_credential(&self.account)
                 .map_err(account_store_error)?;
@@ -1307,16 +1309,15 @@ mod profile_tests {
         let credentials = Arc::new(MemoryCredentials::default());
         let make = |profile: &Profile, token| {
             let mut store = SqliteStore::open(profile.database()).unwrap();
-            store.prepare_account_credential(&account).unwrap();
+            let key = store.prepare_account_credential(&account).unwrap();
             store.activate_account(&account).unwrap();
             let mut transport = GhCliTransport::new(profile.clone(), account.clone()).unwrap();
             transport.credentials = credentials.clone();
-            credentials
-                .set(&transport.credential_key().unwrap(), token)
-                .unwrap();
+            credentials.set(&key, token).unwrap();
             (store, transport)
         };
-        let (mut store, transport) = make(&work, "fixture-work");
+        let (store, transport) = make(&work, "fixture-work");
+        let work_key = transport.credential_key().unwrap();
         let (other_store, other) = make(&home, "fixture-home");
         let import = transport.import_command(Some("user"));
         assert!(import.get_envs().all(|(name, _)| name != "GH_CONFIG_DIR"));
@@ -1340,19 +1341,35 @@ mod profile_tests {
         );
         assert_eq!(environment[OsStr::new("GITHUB_TOKEN")], None);
         assert_eq!(environment[OsStr::new("GH_ENTERPRISE_TOKEN")], None);
+        drop(store);
+        let moved = Profile::new(&root, "moved").unwrap();
+        fs::rename(
+            work.database().parent().unwrap(),
+            moved.database().parent().unwrap(),
+        )
+        .unwrap();
+        let (replacement_store, replacement) = make(&work, "fixture-replacement");
+        assert_ne!(replacement.credential_key().unwrap(), work_key);
+        let mut store = SqliteStore::open(moved.database()).unwrap();
+        let mut transport = GhCliTransport::new(moved, account.clone()).unwrap();
+        transport.credentials = credentials.clone();
+        assert_eq!(transport.credential_key().unwrap(), work_key);
+        assert!(transport.token().is_ok_and(|value| value == "fixture-work"));
         transport.disconnect_account(&mut store).unwrap();
         transport.disconnect_account(&mut store).unwrap();
         assert!(!store.is_account_active(&account).unwrap());
-        assert!(!store.owns_account_credential(&account).unwrap());
-        assert!(
-            credentials
-                .get(&transport.credential_key().unwrap())
-                .is_err()
-        );
+        assert_eq!(store.account_credential_key(&account).unwrap(), None);
+        assert!(credentials.get(&work_key).is_err());
         assert!(transport.command(&["api", "user"]).is_err());
         assert!(other.token().is_ok_and(|value| value == "fixture-home"));
+        assert!(
+            replacement
+                .token()
+                .is_ok_and(|value| value == "fixture-replacement")
+        );
         drop(store);
         drop(other_store);
+        drop(replacement_store);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1436,8 +1453,9 @@ esac
             second.read_repository("org/two").unwrap()["from_account"],
             2
         );
+        let first_key = first.credential_key().unwrap();
         first.disconnect_account(&mut store).unwrap();
-        assert!(credentials.get(&first.credential_key().unwrap()).is_err());
+        assert!(credentials.get(&first_key).is_err());
         assert!(first.read_repository("org/one").is_err());
         assert_eq!(
             second.read_repository("org/two").unwrap()["from_account"],

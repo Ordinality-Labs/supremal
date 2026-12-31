@@ -296,7 +296,10 @@ Supremal imports an existing GitHub CLI credential at the operator's request,
 verifies the permanent user ID, and stores its own copy in Windows Credential
 Manager, the macOS Keychain or Secret Service on Linux. It passes the
 credential to the isolated `gh` child and deletes its own copy on
-disconnect without changing the original login. The database holds no token.
+disconnect without changing the original login. The profile database holds a
+stable keyring reference per account, not the token. A profile move preserves
+that reference. Profiles created with schema 9 must upgrade at their original
+location before moving so the migration can retain their original keyring keys.
 
 Every request resolves one account from the repository binding or an explicit choice. If two would fit, it stops and asks.
 
