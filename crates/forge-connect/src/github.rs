@@ -622,7 +622,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             return denied_read("invalid CI checkout commit OID", now_ms);
         }
         let query = format!(
-            "query{{{CONTRACT_RATE_FIELDS} viewer{{{CONTRACT_VIEWER_FIELDS}}} repository(owner:\"{}\",name:\"{}\"){{object(expression:\"{oid}\"){{... on Commit{{oid tree{{oid}} parents(first:3){{nodes{{oid}}}}}}}}}}}}",
+            "query{{{CONTRACT_RATE_FIELDS} {CONTRACT_VIEWER_FIELDS} repository(owner:\"{}\",name:\"{}\"){{object(expression:\"{oid}\"){{... on Commit{{oid tree{{oid}} parents(first:3){{nodes{{oid}}}}}}}}}}}}",
             escape_gql(owner),
             escape_gql(repo),
         );

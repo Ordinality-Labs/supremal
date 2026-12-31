@@ -177,6 +177,8 @@ struct CommitReply(Value);
 
 impl GraphQlTransport for CommitReply {
     fn execute(&mut self, query: &str) -> Result<String, TransportError> {
+        assert!(query.contains("viewer { id databaseId login }"));
+        assert_eq!(query.matches("viewer").count(), 1, "{query}");
         assert!(query.contains(&format!("object(expression:\"{MERGE}\")")));
         Ok(self.0.to_string())
     }
