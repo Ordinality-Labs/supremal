@@ -164,6 +164,28 @@ fn completion_only_pr_checks_do_not_measure_ci_time() {
 }
 
 #[test]
+fn partial_batch_results_do_not_clear_the_queue_wait() {
+    let events = r#"
+{"kind":"revision","number":42,"timestamp_ms":1000,"sequence":0,"oid":"head","index":0}
+{"kind":"batch_opened","number":51,"members":[42],"timestamp_ms":2000,"sequence":1}
+{"kind":"batch_check","number":51,"timestamp_ms":4000,"sequence":2,"name":"check","conclusion":"SUCCESS","completed_at":4}
+"#;
+    let open = WhyReplay::read(Cursor::new(events)).unwrap().explain("42");
+    assert_eq!(open.step, NextStep::Wait);
+    assert!(open.do_not_push);
+    for terminal in [
+        r#"{"kind":"batch_closed","number":51,"timestamp_ms":5000,"sequence":3}"#,
+        r#"{"kind":"batch_check","number":51,"timestamp_ms":5000,"sequence":3,"checks_complete":true}"#,
+    ] {
+        let closed = WhyReplay::read(Cursor::new(format!("{events}{terminal}")))
+            .unwrap()
+            .explain("42");
+        assert_eq!(closed.step, NextStep::Unknown);
+        assert!(!closed.do_not_push);
+    }
+}
+
+#[test]
 fn a_45_revision_change_opens_within_budget() {
     let mut events = String::new();
     for index in 0..45_u64 {

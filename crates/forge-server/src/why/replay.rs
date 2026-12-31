@@ -36,6 +36,7 @@ struct Event {
     conclusion: Option<String>,
     started_at: Option<u64>,
     completed_at: Option<u64>,
+    checks_complete: Option<bool>,
     #[serde(default)]
     paths: Vec<String>,
     #[serde(default)]
@@ -128,7 +129,7 @@ impl WhyReplay {
                         replay.changes.entry(*member).or_default().push(index);
                     }
                 }
-                "batch_check" => {
+                "batch_check" | "batch_completed" | "batch_closed" | "batch_landed" => {
                     if let Some(number) = event.number {
                         replay.batches.entry(number).or_default().push(index);
                     }
@@ -346,7 +347,7 @@ impl WhyReplay {
         let mut failed = 0;
         let mut count = 0;
         let mut completed = opened.timestamp_ms;
-        let mut pending = false;
+        let mut terminal = None;
         for check in self
             .batches
             .get(&number)
@@ -357,10 +358,24 @@ impl WhyReplay {
             if check.order() < opened.order() {
                 continue;
             }
+            if check.kind != "batch_check" {
+                terminal.get_or_insert(check);
+                let mut result = check.entry(
+                    TimelineKind::QueueAttempt,
+                    format!("Batch #{number} ended"),
+                    check.conclusion.clone().unwrap_or_default(),
+                );
+                result.url = entry.url.clone();
+                result.revision_oid = oid.map(str::to_owned);
+                evidence.timeline.push(result);
+                continue;
+            }
             count += 1;
             failed += usize::from(check.failed());
             completed = completed.max(check.timestamp_ms);
-            pending |= check.completed_at.is_none() && check.conclusion.is_none();
+            if check.checks_complete == Some(true) {
+                terminal.get_or_insert(check);
+            }
             if let (Some(from), Some(to)) = (check.started_at, check.completed_at)
                 && check.conclusion.as_deref() != Some("SKIPPED")
             {
@@ -376,11 +391,11 @@ impl WhyReplay {
             check_entry.revision_oid = oid.map(str::to_owned);
             evidence.timeline.push(check_entry);
         }
-        let active = count == 0 || pending;
+        let active = terminal.is_none();
         entry.detail = if failed > 0 {
             format!("{failed} failed batch checks; attribution unknown.")
         } else if active {
-            "No final batch verdict recorded.".into()
+            format!("{count} check results; no final batch verdict recorded.")
         } else {
             format!("{count} check results; no failed batch checks observed.")
         };
@@ -395,11 +410,11 @@ impl WhyReplay {
                 },
                 evidence,
             );
-            if !active {
+            if let Some(terminal) = terminal {
                 evidence.observations.push(RevisionObservation {
                     oid,
-                    timestamp_ms: completed,
-                    sequence: opened.sequence,
+                    timestamp_ms: terminal.timestamp_ms,
+                    sequence: terminal.sequence,
                     fact: RevisionFact::QueueAttempt {
                         batch: number,
                         active: false,
@@ -411,7 +426,16 @@ impl WhyReplay {
             evidence,
             TimedState::Queue,
             opened.timestamp_ms,
-            if active { end } else { completed },
+            terminal.map_or_else(
+                || {
+                    if evidence.landed_ms.is_some() {
+                        completed
+                    } else {
+                        end
+                    }
+                },
+                |event| event.timestamp_ms,
+            ),
         );
     }
 
