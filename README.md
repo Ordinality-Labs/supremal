@@ -53,6 +53,32 @@ cargo run -p forge-cli -- --version --json
 
 See [merge gate setup](docs/merge-gate.md) for the required checks and repository settings.
 
+## Sign in directly
+
+`sup auth login` uses a public OAuth client you register with the provider.
+For GitHub, use a dedicated OAuth App with device flow enabled. For GitLab
+17.9 or later, use a non-confidential app with the device grant enabled and
+allow `read_user`. For Forgejo 15 or later, register a public client with
+`http://127.0.0.1/` as its redirect URI. The browser and `sup` must run on the
+same machine for Forgejo's loopback callback.
+
+```sh
+sup auth login --provider github --client-id YOUR_APP_ID
+sup auth login --provider gitlab --client-id YOUR_APP_ID
+sup auth login --provider forgejo --instance https://forge.example.com --client-id YOUR_APP_ID
+sup auth status
+sup auth logout --id CREDENTIAL_REFERENCE
+```
+
+These sign-ins identify your account and request no write permissions. Existing
+commands that reuse a provider CLI continue to use their existing login. Direct
+sign-in needs `curl` and an available Windows Credential Manager, macOS
+Keychain, or Linux Secret Service with `secret-tool`. The SQLite store keeps
+only account metadata and a credential reference. `sup auth status` checks
+the host, refreshes expired credentials when possible, and indicates when to
+sign in again. Logout removes local credentials; remove the app's authorization
+on the host to revoke its tokens there.
+
 ## Keep remote accounts in separate profiles
 
 Use a distinct name such as `work` or `personal` for each profile. Profiles
