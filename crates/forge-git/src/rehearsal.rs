@@ -423,16 +423,55 @@ fn run_trusted_check(
     tool_dir: &Path,
     tree_dir: &Path,
 ) -> CandidateCheckOutcome {
+    if cfg.program.contains("{tree}") {
+        return CandidateCheckOutcome {
+            check: cfg.spec.name.clone(),
+            class: cfg.spec.class,
+            verdict: CheckVerdict::NotEvaluated,
+            reason: Some(NotEvaluatedReason::UntrustedReporter),
+            used_trusted_trunk_tool: false,
+            diagnostic: Some(String::from(
+                "check program must come from trusted trunk ({tool}), not candidate tree ({tree})",
+            )),
+        };
+    }
+
     let tool_str = tool_dir.to_string_lossy();
     let tree_str = tree_dir.to_string_lossy();
-    let substitute = |s: &str| s.replace("{tool}", &tool_str).replace("{tree}", &tree_str);
+    let program = cfg.program.replace("{tool}", &tool_str);
 
-    let program = substitute(&cfg.program);
-    let args: Vec<String> = cfg.args.iter().map(|a| substitute(a)).collect();
+    // Reject any program path that points inside the candidate tree.
+    let program_path = Path::new(&program);
+    let resolved_program = if program_path.is_absolute() {
+        program_path.to_path_buf()
+    } else if program.contains('/') || program.contains('\\') {
+        tool_dir.join(program_path)
+    } else {
+        program_path.to_path_buf()
+    };
+    if let (Ok(canon_prog), Ok(canon_tree)) = (
+        fs::canonicalize(&resolved_program),
+        fs::canonicalize(tree_dir),
+    ) && canon_prog.starts_with(&canon_tree)
+    {
+        return CandidateCheckOutcome {
+            check: cfg.spec.name.clone(),
+            class: cfg.spec.class,
+            verdict: CheckVerdict::NotEvaluated,
+            reason: Some(NotEvaluatedReason::UntrustedReporter),
+            used_trusted_trunk_tool: false,
+            diagnostic: Some(String::from(
+                "check program resolves inside candidate tree ({tree})",
+            )),
+        };
+    }
+
+    let substitute_arg = |s: &str| s.replace("{tool}", &tool_str).replace("{tree}", &tree_str);
+    let args: Vec<String> = cfg.args.iter().map(|a| substitute_arg(a)).collect();
 
     let mut cmd = Command::new(&program);
     cmd.args(&args)
-        .current_dir(tree_dir)
+        .current_dir(tool_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

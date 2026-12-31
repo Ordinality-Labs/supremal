@@ -363,3 +363,56 @@ fn timed_out_check_is_not_evaluated_and_marks_report_incomplete() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn rejects_program_executed_from_candidate_tree() {
+    let root = temp_dir("reject-tree-program");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let trunk = init_ratchet_repo(&source);
+    git_ok(&source, &["checkout", "-b", "pr-1", &trunk]);
+    fs::write(source.join("a.txt"), "a1\na2\n").unwrap();
+    git_ok(&source, &["add", "a.txt"]);
+    git_ok(&source, &["commit", "-m", "small change"]);
+    let pr_1 = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "reject-tree", &source).unwrap();
+    let untrusted_cmd = TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("candidate-exec"),
+            class: CheckClass::WholeTree,
+            fast: true,
+        },
+        program: String::from("{tree}/scripts/check_ratchet.py"),
+        args: vec![String::from("{tree}")],
+        checker_paths: Vec::new(),
+        timeout: Duration::from_secs(5),
+    };
+
+    let report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[QueuedHead {
+                change_id: 1,
+                revision: pr_1,
+            }],
+            &[untrusted_cmd],
+        )
+        .unwrap();
+
+    assert!(!report.complete);
+    assert_eq!(
+        report.steps[0].checks[0].verdict,
+        CheckVerdict::NotEvaluated
+    );
+    assert_eq!(
+        report.steps[0].checks[0].reason,
+        Some(NotEvaluatedReason::UntrustedReporter)
+    );
+    assert!(!report.steps[0].checks[0].used_trusted_trunk_tool);
+
+    let _ = fs::remove_dir_all(&root);
+}
