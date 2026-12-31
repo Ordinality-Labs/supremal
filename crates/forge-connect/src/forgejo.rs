@@ -117,8 +117,15 @@ pub struct CommentRecord {
     pub updated_at: Option<String>,
     pub path: Option<String>,
     pub line: Option<u64>,
+    pub side: Option<CommentSide>,
     pub commit_id: Option<String>,
     pub is_inline: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentSide {
+    Old,
+    New,
 }
 
 pub struct ForgejoConnector<T> {
@@ -376,7 +383,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
     ) -> FetchOutcome<Vec<RevisionRecord>> {
         let pull = pull_path(owner, repo, number);
         let path = format!("{pull}/commits");
-        let (commits, mut reason) = match self.read_pages(&path, revision) {
+        let (commits, mut reason) = match self.read_pages(&path, revision, PageCount::Exact) {
             Ok(result) => result,
             Err(err) => return err.outcome(&path, now_ms),
         };
@@ -417,11 +424,16 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
 
             let mut heads = Vec::new();
             if commits_complete
-                && revisions
-                    .last()
-                    .is_some_and(|old| !commits.iter().any(|commit| commit.oid == old.oid))
+                && let Some(old) = revisions.last()
+                && !commits.iter().any(|commit| commit.oid == old.oid)
             {
-                heads.extend(revisions.pop());
+                // The PR list excludes commits already in its base. Compare the old head
+                // against the new one directly before treating its absence as a rewrite.
+                match self.has_commits_beyond(owner, repo, &incoming.oid, &old.oid) {
+                    Ok(true) => heads.extend(revisions.pop()),
+                    Ok(false) => {}
+                    Err(err) => add_reason(&mut reason, &err.message()),
+                }
             }
             revisions.retain(|commit| commit.oid != incoming.oid);
             extend_revisions(
@@ -443,6 +455,26 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         finish_list(revisions, reason, now_ms)
     }
 
+    fn has_commits_beyond(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<bool, ReadError> {
+        let path = format!(
+            "{}/compare/{}...{}?verification=false&files=false",
+            repository_path(owner, repo),
+            segment(base),
+            segment(head)
+        );
+        let (result, _) = self.read(&path)?;
+        result["total_commits"]
+            .as_u64()
+            .map(|total| total > 0)
+            .ok_or(ReadError::Invalid("commit comparison"))
+    }
+
     pub fn get_commit_statuses(
         &mut self,
         owner: &str,
@@ -455,7 +487,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
             repository_path(owner, repo),
             segment(sha)
         );
-        self.list(&path, check, now_ms)
+        self.list(&path, check, PageCount::Exact, now_ms)
     }
 
     pub fn list_reviews(
@@ -468,6 +500,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         self.list(
             &format!("{}/reviews", pull_path(owner, repo, number)),
             review,
+            PageCount::IncludesHiddenReviews,
             now_ms,
         )
     }
@@ -480,12 +513,13 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         now_ms: i64,
     ) -> FetchOutcome<Vec<CommentRecord>> {
         let path = issue_comments_path(owner, repo, number);
-        let (mut comments, mut reason) = match self.read_pages(&path, |v| comment(v, false)) {
-            Ok(result) => result,
-            Err(err) => return err.outcome(&path, now_ms),
-        };
+        let (mut comments, mut reason) =
+            match self.read_pages(&path, |v| comment(v, false), PageCount::Exact) {
+                Ok(result) => result,
+                Err(err) => return err.outcome(&path, now_ms),
+            };
         let reviews_path = format!("{}/reviews", pull_path(owner, repo, number));
-        match self.read_pages(&reviews_path, review) {
+        match self.read_pages(&reviews_path, review, PageCount::IncludesHiddenReviews) {
             Ok((reviews, review_reason)) => {
                 if let Some(review_reason) = review_reason {
                     add_reason(&mut reason, &review_reason);
@@ -549,10 +583,15 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         number: u64,
         event: &str,
         body: &str,
+        expected_head_sha: Option<&str>,
     ) -> Result<ReviewRecord, TransportError> {
+        let mut payload = json!({"event": event, "body": body});
+        if let Some(sha) = expected_head_sha {
+            payload["commit_id"] = json!(sha);
+        }
         self.write_record(
             &format!("{}/reviews", pull_path(owner, repo, number)),
-            &json!({"event": event, "body": body}),
+            &payload,
             review,
         )
     }
@@ -563,12 +602,17 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         repo: &str,
         number: u64,
         method: &str,
+        expected_head_sha: Option<&str>,
     ) -> Result<(), TransportError> {
         self.check_action_supported("merge_pull_request")
             .map_err(|err| TransportError::Failed(err.to_string()))?;
+        let mut payload = json!({"Do": method});
+        if let Some(sha) = expected_head_sha {
+            payload["head_commit_id"] = json!(sha);
+        }
         self.post(
             &format!("{}/merge", pull_path(owner, repo, number)),
-            &json!({"Do": method}),
+            &payload,
         )
         .map(|_| ())
     }
@@ -640,6 +684,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         &mut self,
         path: &str,
         parse: impl Fn(&Value) -> Option<V>,
+        page_count: PageCount,
     ) -> Result<(Vec<V>, Option<String>), ReadError> {
         let mut items = Vec::new();
         let mut reason = None;
@@ -674,8 +719,17 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
                 return Ok((items, reason));
             }
             if batch.read == 0 {
-                if total.is_some_and(|total| read < total) {
-                    add_reason(&mut reason, "provider returned fewer records than reported");
+                match page_count {
+                    PageCount::Exact if total.is_some_and(|total| read < total) => {
+                        add_reason(&mut reason, "provider returned fewer records than reported");
+                    }
+                    PageCount::IncludesHiddenReviews
+                        if total.is_some_and(|total| u64::from(page * PAGE_LIMIT) < total) =>
+                    {
+                        // Visibility is applied after pagination, so an entire page can be hidden.
+                        continue;
+                    }
+                    _ => {}
                 }
                 return Ok((items, reason));
             }
@@ -688,9 +742,10 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         &mut self,
         path: &str,
         parse: impl Fn(&Value) -> Option<V>,
+        page_count: PageCount,
         now_ms: i64,
     ) -> FetchOutcome<Vec<V>> {
-        match self.read_pages(path, parse) {
+        match self.read_pages(path, parse, page_count) {
             Ok((items, reason)) => finish_list(items, reason, now_ms),
             Err(err) => err.outcome(path, now_ms),
         }
@@ -722,6 +777,12 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
                 TransportError::Failed("invalid Forgejo/Gitea response record".to_owned())
             })
     }
+}
+
+#[derive(Clone, Copy)]
+enum PageCount {
+    Exact,
+    IncludesHiddenReviews,
 }
 
 struct Page<T> {
@@ -941,6 +1002,20 @@ fn review(v: &Value) -> Option<ReviewRecord> {
 }
 
 fn comment(v: &Value, is_inline: bool) -> Option<CommentRecord> {
+    let location = is_inline
+        .then(|| {
+            v["position"]
+                .as_u64()
+                .filter(|line| *line > 0)
+                .map(|line| (line, CommentSide::New))
+                .or_else(|| {
+                    v["original_position"]
+                        .as_u64()
+                        .filter(|line| *line > 0)
+                        .map(|line| (line, CommentSide::Old))
+                })
+        })
+        .flatten();
     Some(CommentRecord {
         id: v["id"].as_u64()?,
         author: field(&v["user"], "login"),
@@ -948,14 +1023,8 @@ fn comment(v: &Value, is_inline: bool) -> Option<CommentRecord> {
         created_at: field(v, "created_at"),
         updated_at: field(v, "updated_at"),
         path: is_inline.then(|| field(v, "path")).flatten(),
-        line: is_inline
-            .then(|| {
-                v["position"]
-                    .as_u64()
-                    .filter(|line| *line > 0)
-                    .or_else(|| v["original_position"].as_u64().filter(|line| *line > 0))
-            })
-            .flatten(),
+        line: location.map(|(line, _)| line),
+        side: location.map(|(_, side)| side),
         commit_id: is_inline.then(|| field(v, "commit_id")).flatten(),
         is_inline,
     })

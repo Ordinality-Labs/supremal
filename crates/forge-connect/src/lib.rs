@@ -9,9 +9,9 @@ pub mod queue_control;
 pub mod stop;
 
 pub use forgejo::{
-    CapabilityEntry, CapabilitySupport, CommentRecord, CurlForgejoTransport, ForgeFlavor,
-    ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, HostCapabilities, HostIdentity,
-    RepositoryRecord, ReviewRecord, UnsupportedActionError, detect_flavor,
+    CapabilityEntry, CapabilitySupport, CommentRecord, CommentSide, CurlForgejoTransport,
+    ForgeFlavor, ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, HostCapabilities,
+    HostIdentity, RepositoryRecord, ReviewRecord, UnsupportedActionError, detect_flavor,
 };
 pub use github::{GhCliTransport, GitHubConnector, stale_from_cache, with_offline_fallback};
 pub use mergify::{

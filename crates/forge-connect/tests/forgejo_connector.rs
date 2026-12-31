@@ -2,9 +2,9 @@ use std::collections::VecDeque;
 use std::fmt::Debug;
 
 use forge_connect::{
-    CapabilitySupport, CurlForgejoTransport, FetchOutcome, ForgeFlavor, ForgejoConnector,
-    ForgejoHttpResponse, ForgejoHttpTransport, RevisionRecord, TransportError, detect_flavor,
-    with_offline_fallback,
+    CapabilitySupport, CommentSide, CurlForgejoTransport, FetchOutcome, ForgeFlavor,
+    ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, RevisionRecord, TransportError,
+    detect_flavor, with_offline_fallback,
 };
 use serde_json::{Value, json};
 
@@ -373,6 +373,11 @@ fn revisions_keep_force_pushed_heads_and_distinguish_ancestors() {
         json!({"statuses": [status_json("pending")]}),
         1,
     );
+    http.get(
+        format!("{REPO}/compare/new...old?verification=false&files=false"),
+        json!({"total_commits": 1}),
+        None,
+    );
     http.page(&path, 1, json!([{"sha": "new"}, {"sha": "unknown"}]), 2);
     http.reply("GET", PULL, None, 403, String::new(), None);
     http.page(
@@ -387,6 +392,36 @@ fn revisions_keep_force_pushed_heads_and_distinguish_ancestors() {
         1,
         json!({"statuses": []}),
         0,
+    );
+    http.page(&path, 1, json!([{"sha": "on-top-of-next"}]), 1);
+    http.get(PULL, pull_json("on-top-of-next", "open", false), None);
+    http.page(
+        &format!("{REPO}/commits/on-top-of-next/status"),
+        1,
+        json!({"statuses": []}),
+        0,
+    );
+    let compare_path = "compare/on-top-of-next...next?verification=false&files=false";
+    http.get(
+        format!("{REPO}/{compare_path}"),
+        json!({"total_commits": 0}),
+        None,
+    );
+    http.page(&path, 1, json!([{"sha": "on-top-of-next"}]), 1);
+    http.get(PULL, pull_json("on-top-of-next", "open", false), None);
+    http.page(
+        &format!("{REPO}/commits/on-top-of-next/status"),
+        1,
+        json!({"statuses": []}),
+        0,
+    );
+    http.reply(
+        "GET",
+        format!("{REPO}/{compare_path}"),
+        None,
+        404,
+        String::new(),
+        None,
     );
     http.page(&path, 1, json!([]), 0);
     let mut connector = connect(http, true);
@@ -436,6 +471,17 @@ fn revisions_keep_force_pushed_heads_and_distinguish_ancestors() {
         .unwrap();
     assert!(ancestor.replaced_by.is_none());
     assert!(ancestor.checks_complete);
+    let fast_forward =
+        complete(connector.list_pull_request_revisions(OWNER, NAME, 7, &revisions, NOW));
+    assert_eq!(fast_forward.last().unwrap().oid, "on-top-of-next");
+    let incomplete = partial(
+        connector.list_pull_request_revisions(OWNER, NAME, 7, &revisions, NOW),
+        "404",
+    );
+    for observed in [fast_forward, incomplete] {
+        let old_head = observed.iter().find(|commit| commit.oid == "next").unwrap();
+        assert!(old_head.replaced_by.is_none());
+    }
     assert_eq!(
         connector
             .list_pull_request_revisions(OWNER, NAME, 7, &[], NOW)
@@ -449,12 +495,13 @@ fn comments_include_inline_locations_and_flag_failed_secondary_reads() {
     let issue = json!({"id": 14, "body": "issue comment", "user": {"login": OWNER}});
     let inline = json!({"id": 15, "body": "inline", "user": {"login": OWNER}, "path": "README.md",
         "position": 0, "original_position": 12, "commit_id": "new"});
+    let added = json!({"id": 16, "body": "new line", "path": "README.md", "position": 12, "original_position": 0});
     let mut http = MockTransport::default();
     let reviews = reviews_path();
     let inline_path = format!("{reviews}/5/comments");
     http.page(ISSUES, 1, json!([issue]), 1);
     http.page(&reviews, 1, json!([review_json()]), 1);
-    http.get(&inline_path, json!([inline]), None);
+    http.get(&inline_path, json!([inline, added]), None);
     http.page(ISSUES, 1, json!([issue]), 1);
     http.page(&reviews, 1, json!([review_json()]), 1);
     http.reply("GET", inline_path, None, 404, String::new(), None);
@@ -463,18 +510,51 @@ fn comments_include_inline_locations_and_flag_failed_secondary_reads() {
     let mut connector = connect(http, false);
 
     let comments = complete(connector.list_comments(OWNER, NAME, 7, NOW));
-    assert_eq!(comments.len(), 2);
+    assert_eq!(comments.len(), 3);
     assert!(!comments[0].is_inline);
     assert!(comments[0].line.is_none());
+    assert!(comments[0].side.is_none());
     assert!(comments[1].is_inline);
     assert_eq!(comments[1].path.as_deref(), Some("README.md"));
     assert_eq!(comments[1].line, Some(12));
+    assert_eq!(comments[1].side, Some(CommentSide::Old));
     assert_eq!(comments[1].commit_id.as_deref(), Some("new"));
+    assert_eq!(comments[2].line, Some(12));
+    assert_eq!(comments[2].side, Some(CommentSide::New));
     assert_eq!(
         partial(connector.list_comments(OWNER, NAME, 7, NOW), "404").len(),
         1
     );
     assert_eq!(connector.list_comments(OWNER, NAME, 7, NOW).kind(), "empty");
+}
+
+#[test]
+fn reviews_complete_after_hidden_pages_without_hiding_real_failures() {
+    let mut http = MockTransport::default();
+    let path = reviews_path();
+    http.page(&path, 1, json!([]), 52);
+    http.page(&path, 2, json!([review_json()]), 52);
+    http.page(&path, 3, json!([]), 52);
+    http.page(&path, 1, json!([]), 1);
+    http.page(&path, 1, json!([review_json()]), 2);
+    http.reply(
+        "GET",
+        format!("{path}?page=2&limit=50"),
+        None,
+        503,
+        String::new(),
+        None,
+    );
+    let mut connector = connect(http, true);
+    assert_eq!(
+        complete(connector.list_reviews(OWNER, NAME, 7, NOW)).len(),
+        1
+    );
+    assert_eq!(connector.list_reviews(OWNER, NAME, 7, NOW).kind(), "empty");
+    assert_eq!(
+        partial(connector.list_reviews(OWNER, NAME, 7, NOW), "503").len(),
+        1
+    );
 }
 
 #[test]
@@ -523,8 +603,18 @@ fn mock_open_to_merged_lifecycle() {
         1,
     );
     http.page(&reviews_path(), 1, json!([review_json()]), 1);
-    http.post(format!("{PULL}/merge"), json!({"Do": "merge"}), 409, None);
-    http.post(format!("{PULL}/merge"), json!({"Do": "merge"}), 204, None);
+    http.post(
+        format!("{PULL}/merge"),
+        json!({"Do": "merge", "head_commit_id": "stale"}),
+        409,
+        None,
+    );
+    http.post(
+        format!("{PULL}/merge"),
+        json!({"Do": "merge", "head_commit_id": "new"}),
+        204,
+        None,
+    );
     http.get(PULL, pull_json("new", "closed", true), None);
     http.page(
         &format!("{REPO}/commits/new/status"),
@@ -564,7 +654,7 @@ fn mock_open_to_merged_lifecycle() {
     );
     assert_eq!(
         connector
-            .submit_review(OWNER, NAME, 7, "COMMENT", "review comment")
+            .submit_review(OWNER, NAME, 7, "COMMENT", "review comment", None)
             .unwrap()
             .id,
         5
@@ -579,10 +669,10 @@ fn mock_open_to_merged_lifecycle() {
     assert_eq!(reviews[0].stale, Some(true));
     assert_eq!(reviews[0].dismissed, Some(false));
     assert!(
-        matches!(connector.merge_pull_request(OWNER, NAME, 7, "merge"), Err(TransportError::Failed(message)) if message.contains("409"))
+        matches!(connector.merge_pull_request(OWNER, NAME, 7, "merge", Some("stale")), Err(TransportError::Failed(message)) if message.contains("409"))
     );
     connector
-        .merge_pull_request(OWNER, NAME, 7, "merge")
+        .merge_pull_request(OWNER, NAME, 7, "merge", Some("new"))
         .unwrap();
     assert_eq!(
         complete(connector.get_pull_request(OWNER, NAME, 7, NOW)).state,
@@ -663,6 +753,7 @@ fn live_lifecycle(prefix: &str, flavor: ForgeFlavor) {
             number,
             "COMMENT",
             "Review from integration test",
+            Some(sha),
         )
         .unwrap();
     let inline = fixture_post(
@@ -684,6 +775,21 @@ fn live_lifecycle(prefix: &str, flavor: ForgeFlavor) {
         complete(connector.list_pull_request_revisions(OWNER, NAME, number, &open.revisions, NOW));
     assert_eq!(revisions.last().unwrap().oid, sha);
     assert_eq!(revisions.last().unwrap().checks, open.checks);
+    let old_head = RevisionRecord {
+        oid: trunk.oid.clone(),
+        committed_at: trunk.committed_at,
+        replaced_by: None,
+        checks: trunk.checks,
+        checks_complete: trunk.checks_complete,
+    };
+    let with_ancestor = complete(connector.list_pull_request_revisions(
+        OWNER,
+        NAME,
+        number,
+        std::slice::from_ref(&old_head),
+        NOW,
+    ));
+    assert!(with_ancestor.contains(&old_head));
     assert_eq!(
         complete(connector.get_commit_statuses(OWNER, NAME, sha, NOW)),
         open.checks
@@ -701,14 +807,14 @@ fn live_lifecycle(prefix: &str, flavor: ForgeFlavor) {
             .iter()
             .any(|item| item.body == text && !item.is_inline)
     );
-    assert!(
-        comments.iter().any(|item| item.is_inline
-            && item.path.as_deref() == Some(&path)
-            && item.line == Some(1))
-    );
+    assert!(comments.iter().any(|item| item.is_inline
+        && item.path.as_deref() == Some(&path)
+        && item.line == Some(1)
+        && item.side == Some(CommentSide::New)));
 
+    wait_for_fixture_mergeable(&mut raw, url, number, sha);
     connector
-        .merge_pull_request(OWNER, NAME, number, "merge")
+        .merge_pull_request(OWNER, NAME, number, "merge", Some(sha))
         .unwrap();
     assert_eq!(
         complete(connector.get_pull_request(OWNER, NAME, number, NOW)).state,
@@ -716,6 +822,37 @@ fn live_lifecycle(prefix: &str, flavor: ForgeFlavor) {
     );
     let trunk_after = complete(connector.get_trunk_tip(OWNER, NAME, &repo.default_branch, NOW));
     assert_ne!(trunk_after.oid, trunk.oid);
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "wait for the disposable forge's background PR check"
+)]
+fn wait_for_fixture_mergeable(
+    transport: &mut CurlForgejoTransport,
+    url: &str,
+    number: u64,
+    sha: &str,
+) {
+    let path = format!("{url}/api/v1{REPO}/pulls/{number}");
+    for _ in 0..40 {
+        let response = transport
+            .request("GET", &path, None)
+            .expect("fixture merge readiness");
+        assert_eq!(response.status, 200, "could not read fixture PR");
+        let pull: Value = serde_json::from_str(&response.body).expect("fixture PR JSON");
+        assert_eq!(
+            pull["head"]["sha"].as_str(),
+            Some(sha),
+            "fixture head changed"
+        );
+        match pull["mergeable"].as_bool() {
+            Some(true) => return,
+            Some(false) => std::thread::sleep(std::time::Duration::from_millis(250)),
+            None => panic!("fixture PR has no mergeable flag"),
+        }
+    }
+    panic!("PR {number} did not become mergeable");
 }
 
 fn fixture_post(
