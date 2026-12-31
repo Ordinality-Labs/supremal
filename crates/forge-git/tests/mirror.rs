@@ -281,6 +281,22 @@ fn incoming_protection_preserves_existing_hidden_refs() {
 }
 
 #[test]
+fn incoming_protection_rejects_localhost_alias_of_source() {
+    let sandbox = Sandbox::new();
+    let (work, source, _) = sandbox.repos();
+    let path = source.to_str().unwrap().replace('\\', "/");
+    let url = if path.starts_with('/') {
+        format!("file://localhost{path}")
+    } else {
+        format!("file://localhost/{path}")
+    };
+    let error = protect_incoming(&source, &url).unwrap_err();
+    assert!(error.reason.contains("cannot be the same path"), "{error}");
+    git(&work, &["commit", "--allow-empty", "-m", "source"]);
+    git(&work, &["push", source.to_str().unwrap(), "main"]);
+}
+
+#[test]
 fn incoming_syncs_branch_names_that_replace_a_ref_directory() {
     let sandbox = Sandbox::new();
     let (work, source, mirror) = sandbox.repos();

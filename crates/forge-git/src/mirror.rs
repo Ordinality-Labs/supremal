@@ -242,7 +242,13 @@ pub fn resolve_remote(remote: &str) -> Result<String, MirrorError> {
 
 fn reject_same_repository(path: &Path, remote: &str) -> Result<(), MirrorError> {
     let local = path.canonicalize()?;
-    let comparison = remote.strip_prefix("file://").unwrap_or(remote);
+    let comparison = remote
+        .strip_prefix("file://")
+        .map(|path| {
+            path.strip_prefix("localhost/")
+                .map_or(path, |_| &path["localhost".len()..])
+        })
+        .unwrap_or(remote);
     #[cfg(windows)]
     let comparison = if comparison.as_bytes().get(2) == Some(&b':') {
         comparison.strip_prefix('/').unwrap_or(comparison)
