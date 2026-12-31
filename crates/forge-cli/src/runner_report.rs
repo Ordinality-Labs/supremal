@@ -10,39 +10,64 @@ use forge_connect::runner_report::{
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
 use forge_store::SqliteStore;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
+use crate::runner::Options;
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json};
 
-pub fn run(args: &[String]) -> ExitCode {
-    let [target, result] = args else {
-        return usage();
+const USAGE: &str = "Usage: sup runner report <target.json> <result.json> [--store PATH] [--json]";
+
+pub(crate) fn run(options: Option<Options<'_>>, json: bool) -> ExitCode {
+    let Some(Options { store, positional }) = options else {
+        return usage(json);
     };
-    match report(Path::new(target), Path::new(result)) {
+    let [target, result] = positional.as_slice() else {
+        return usage(json);
+    };
+    match report(Path::new(target), Path::new(result), store) {
         Ok(outcome) => {
-            println!(
-                "{}",
-                match outcome {
-                    Outcome::Delivered => "runner result delivered",
-                    Outcome::AlreadyDelivered => "runner result already delivered",
-                    Outcome::Superseded => "runner result superseded by a later attempt",
+            let (status, message) = match outcome {
+                Outcome::Delivered => ("delivered", "runner result delivered"),
+                Outcome::AlreadyDelivered => {
+                    ("already_delivered", "runner result already delivered")
                 }
-            );
+                Outcome::Superseded => {
+                    ("superseded", "runner result superseded by a later attempt")
+                }
+            };
+            if json {
+                emit_json("runner", true, &json!({"outcome": status}).to_string());
+            } else {
+                println!("{message}");
+            }
             ExitCode::from(EXIT_OK)
         }
         Err(error) => {
-            eprintln!("sup runner report: {error}");
+            if json {
+                let error = forge_server::views::redact_secrets(&error.to_string());
+                emit_json("runner", false, &json!({"error": error}).to_string());
+            } else {
+                eprintln!("sup runner report: {error}");
+            }
             ExitCode::from(EXIT_FAILED)
         }
     }
 }
 
-fn usage() -> ExitCode {
-    eprintln!("Usage: sup runner report <target.json> <result.json>");
+fn usage(json: bool) -> ExitCode {
+    if json {
+        emit_json("runner", false, &json!({"error": USAGE}).to_string());
+    } else {
+        eprintln!("{USAGE}");
+    }
     ExitCode::from(EXIT_USAGE)
 }
 
-fn report(target: &Path, result: &Path) -> Result<Outcome, Box<dyn std::error::Error>> {
+fn report(
+    target: &Path,
+    result: &Path,
+    store_override: Option<&str>,
+) -> Result<Outcome, Box<dyn std::error::Error>> {
     let target = read(target, "reporting target")?;
     let result = read(result, "runner result")?;
     let host = match field(&target, "host")? {
@@ -115,7 +140,11 @@ fn report(target: &Path, result: &Path) -> Result<Outcome, Box<dyn std::error::E
         Host::GitLab => Authorization::GitLabToken(&token),
         Host::Forgejo => Authorization::ForgejoToken(&token),
     };
-    let mut store = SqliteStore::open(field(&target, "store")?)?;
+    let store = match store_override {
+        Some(path) => path,
+        None => field(&target, "store")?,
+    };
+    let mut store = SqliteStore::open(store)?;
     Ok(publish(
         &mut store,
         &mut CurlTransport,

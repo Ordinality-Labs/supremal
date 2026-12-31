@@ -5,7 +5,7 @@ use forge_connect::runner_report::{Destination, Host};
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
 use forge_store::SqliteStore;
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[test]
 fn report_requires_the_live_commit_and_tree_and_uses_controller_supplied_class() {
@@ -119,6 +119,38 @@ fn report_requires_the_live_commit_and_tree_and_uses_controller_supplied_class()
     assert_eq!(state.tries, 1);
     assert!(!state.delivered);
     drop(store);
+
+    let alternate = dir.join("alternate store.db");
+    let mut alternate_store = SqliteStore::open(&alternate).unwrap();
+    let stream = dest.stream_id(&report);
+    alternate_store
+        .start_runner_delivery(&stream, 2, "newer")
+        .unwrap();
+    alternate_store
+        .finish_runner_delivery(&stream, 2, None)
+        .unwrap();
+    drop(alternate_store);
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["runner", "report", "--json"])
+        .arg(&target)
+        .arg(&result)
+        .arg("--store")
+        .arg(&alternate)
+        .env_remove("SUP_FORGEJO_REPORT_TOKEN")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["command"], "runner");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["outcome"], "superseded");
+    let store = SqliteStore::open_readonly(&db).unwrap();
+    assert_eq!(
+        store.latest_runner_delivery(&stream).unwrap().unwrap(),
+        state
+    );
+    drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -131,6 +163,32 @@ fn report_without_a_target_and_result_prints_usage() {
     assert_eq!(output.status.code(), Some(64));
     assert!(
         String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("Usage: sup runner report")
+    );
+}
+
+#[test]
+fn report_rejects_missing_store_path_in_json_mode() {
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args([
+            "runner",
+            "report",
+            "target.json",
+            "result.json",
+            "--json",
+            "--store",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(64));
+    assert!(output.stderr.is_empty());
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["command"], "runner");
+    assert_eq!(body["ok"], false);
+    assert!(
+        body["data"]["error"]
+            .as_str()
             .unwrap()
             .contains("Usage: sup runner report")
     );

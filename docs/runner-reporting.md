@@ -12,6 +12,9 @@ check, trust class, host, repository, or current revision.
 sup runner report target.json result.json
 ```
 
+Use `--store PATH` to override the target's store path and `--json` for a
+machine-readable response.
+
 Example target:
 
 ```json
