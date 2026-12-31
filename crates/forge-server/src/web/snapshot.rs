@@ -12,8 +12,19 @@ impl Views {
         Ok(Self {
             landing: parse_landing(&value["landing"])?,
             trunk: parse_trunk(&value["trunk"])?,
+            diff: optional(&value["diff"], parse_diff)?,
         })
     }
+}
+
+fn parse_diff(value: &Value) -> Parsed<Value> {
+    if !value["base_rev"].is_string()
+        || !value["head_rev"].is_string()
+        || !value["files"].is_array()
+    {
+        return Err("expected a review diff with revisions and files");
+    }
+    Ok(value.clone())
 }
 
 fn array<T>(value: &Value, parse: impl Fn(&Value) -> Parsed<T>) -> Parsed<Vec<T>> {

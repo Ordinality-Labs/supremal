@@ -7,6 +7,7 @@ mod credentials;
 pub mod fixture;
 pub mod forgejo;
 pub mod github;
+pub mod gitlab;
 pub mod mergify;
 pub mod model;
 pub mod queue_control;
@@ -27,6 +28,10 @@ pub use forgejo::{
 pub use github::{
     DEFAULT_CHECK_CACHE_CAPACITY, DEFAULT_CHECK_CACHE_TTL_MS, GhCliTransport, GitHubConnector,
     stale_from_cache, with_offline_fallback,
+};
+pub use gitlab::{
+    CurlGitLabTransport, GitLabConnector, GitLabHttpResponse, GitLabHttpTransport,
+    GitLabMergeRequest, GitLabPipeline, GitLabTrainAttempt,
 };
 pub use mergify::{
     BatchOutcome, DEFAULT_MERGIFY_API_VERSION, LiveQueueStatus, MERGIFY_CHECK_NAME,
