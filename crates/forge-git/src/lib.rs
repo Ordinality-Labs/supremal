@@ -874,6 +874,16 @@ fn set_readonly_recursive(path: &Path) -> Result<(), GitError> {
     Ok(())
 }
 
+#[cfg(not(unix))]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_non_unix(path: &Path, meta: &fs::Metadata) {
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
+}
+
 fn make_writable_recursive(path: &Path) -> Result<(), GitError> {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return Ok(());
@@ -891,13 +901,7 @@ fn make_writable_recursive(path: &Path) -> Result<(), GitError> {
             }
         }
         #[cfg(not(unix))]
-        {
-            let mut perms = meta.permissions();
-            if perms.readonly() {
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(path, perms);
-            }
-        }
+        clear_readonly_non_unix(path, &meta);
         if let Ok(entries) = fs::read_dir(path) {
             for entry in entries.flatten() {
                 let _ = make_writable_recursive(&entry.path());
@@ -913,13 +917,7 @@ fn make_writable_recursive(path: &Path) -> Result<(), GitError> {
             }
         }
         #[cfg(not(unix))]
-        {
-            let mut perms = meta.permissions();
-            if perms.readonly() {
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(path, perms);
-            }
-        }
+        clear_readonly_non_unix(path, &meta);
     }
     Ok(())
 }
