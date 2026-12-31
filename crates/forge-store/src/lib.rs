@@ -197,6 +197,18 @@ impl SqliteStore {
         Ok(count)
     }
 
+    /// Return `(seq, observed_at_ms)` for the most recent observation, if any.
+    pub fn latest_observation_meta(&self) -> Result<Option<(i64, i64)>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT seq, observed_at_ms FROM observations ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
     /// Read observations strictly in append order (`seq ASC`).
     pub fn list_observations(&self) -> Result<Vec<Observation>, StoreError> {
         let mut stmt = self.conn.prepare(

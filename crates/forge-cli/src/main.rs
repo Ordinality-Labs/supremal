@@ -1,7 +1,16 @@
 use std::env;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use forge_server::mcp::serve_stdio_with_store;
+use forge_server::query::{
+    ChangeDecision, QueryOptions, actor_str, next_step_str, query_next, query_why,
+};
+
 const SCHEMA: &str = "ordinality.forge.v1";
+const DEFAULT_STORE_PATH: &str = ".supremal/supremal.db";
+const STORE_ENV_VAR: &str = "ORD_FORGE_STORE";
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
 const EXIT_INCOMPLETE: u8 = 2;
@@ -60,12 +69,25 @@ fn main() -> ExitCode {
     let mut json = false;
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
+    let mut store_override: Option<PathBuf> = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--json" => json = true,
+            "--store" => {
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --store");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                if val.is_empty() {
+                    eprintln!("Invalid --store value: path must not be empty");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                store_override = Some(PathBuf::from(val));
+                i += 1;
+            }
             "--fail-on" => {
                 if command != "trunk" {
                     eprintln!("--fail-on is only supported by trunk");
@@ -110,18 +132,33 @@ fn main() -> ExitCode {
         i += 1;
     }
 
+    let store_path = resolve_store_path(store_override);
+
     match command {
         "init" => cmd_init(json),
         "trunk" => cmd_trunk(json, fail_on_broken),
-        "next" => cmd_next(json, limit),
-        "why" => cmd_why(json, &positional),
+        "next" => cmd_next(json, limit, &store_path),
+        "why" => cmd_why(json, &positional, &store_path),
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
+        "mcp" => cmd_mcp(&store_path),
         _ => {
             eprintln!("Unknown command: {}", redact_secrets(command));
             ExitCode::from(EXIT_USAGE)
         }
     }
+}
+
+fn resolve_store_path(cli_override: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = cli_override {
+        return path;
+    }
+    if let Ok(env_path) = env::var(STORE_ENV_VAR)
+        && !env_path.is_empty()
+    {
+        return PathBuf::from(env_path);
+    }
+    PathBuf::from(DEFAULT_STORE_PATH)
 }
 
 fn emit_json(command: &str, ok: bool, data_json: &str) {
@@ -165,31 +202,76 @@ fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
     ExitCode::from(exit)
 }
 
-fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
-    let total_items = 0_usize;
-    let partial = limit.is_some_and(|n| total_items > n);
-    let shown = limit.map_or(total_items, |n| n.min(total_items));
+fn cmd_next(json: bool, limit: Option<usize>, store_path: &Path) -> ExitCode {
+    let result = match query_next(store_path, limit, &QueryOptions::default()) {
+        Ok(res) => res,
+        Err(err) => {
+            let safe_err = redact_secrets(&err.to_string());
+            if json {
+                emit_json(
+                    "next",
+                    false,
+                    &format!(r#"{{"error":"{}"}}"#, json_escape(&safe_err)),
+                );
+            } else {
+                eprintln!("Failed to read store: {safe_err}");
+            }
+            return ExitCode::from(EXIT_UNREADABLE);
+        }
+    };
 
-    // When a caller asks for a strict subset smaller than a synthetic/large run
-    // or explicitly hits a cap, report partial=true and exit 2.
-    let hit_limit = partial;
+    let hit_limit = result.partial;
     let exit = if hit_limit { EXIT_INCOMPLETE } else { EXIT_OK };
 
     if json {
+        let items_json = result
+            .items
+            .iter()
+            .map(format_cli_next_item)
+            .collect::<Vec<_>>()
+            .join(",");
         emit_json(
             "next",
             !hit_limit,
             &format!(
-                r#"{{"items":[],"total":{total_items},"shown":{shown},"partial":{hit_limit}}}"#
+                r#"{{"items":[{items_json}],"total":{},"shown":{},"partial":{hit_limit}}}"#,
+                result.total, result.shown,
             ),
         );
     } else {
-        println!("Next steps: {shown} of {total_items} open changes (partial: {hit_limit}).");
+        println!(
+            "Next steps: {} of {} open changes (partial: {hit_limit}).",
+            result.shown, result.total
+        );
+        for item in &result.items {
+            println!(
+                "  {}: {} ({}, actor: {}, do_not_push: {})",
+                redact_secrets(&item.change_id),
+                next_step_str(item.decision.step),
+                item.decision.reason_code,
+                actor_str(item.decision.actor),
+                item.decision.do_not_push,
+            );
+        }
     }
     ExitCode::from(exit)
 }
 
-fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
+fn format_cli_next_item(item: &ChangeDecision) -> String {
+    let safe_change = json_escape(&redact_secrets(&item.change_id));
+    format!(
+        r#"{{"change":"{safe_change}","rule_order":{},"step":"{}","reason_code":"{}","actor":"{}","evidence_age_ms":{},"do_not_push":{},"message":"{}"}}"#,
+        item.decision.rule_order,
+        next_step_str(item.decision.step),
+        item.decision.reason_code,
+        actor_str(item.decision.actor),
+        item.decision.evidence_age_ms,
+        item.decision.do_not_push,
+        json_escape(item.decision.message),
+    )
+}
+
+fn cmd_why(json: bool, changes: &[&str], store_path: &Path) -> ExitCode {
     let [raw_change] = changes else {
         if json {
             let data = if changes.is_empty() {
@@ -209,21 +291,63 @@ fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
         return ExitCode::from(EXIT_UNREADABLE);
     }
 
+    let result = match query_why(store_path, raw_change, &QueryOptions::default()) {
+        Ok(res) => res,
+        Err(err) => {
+            let safe_err = redact_secrets(&err.to_string());
+            if json {
+                emit_json(
+                    "why",
+                    false,
+                    &format!(r#"{{"error":"{}"}}"#, json_escape(&safe_err)),
+                );
+            } else {
+                eprintln!("Failed to read store: {safe_err}");
+            }
+            return ExitCode::from(EXIT_UNREADABLE);
+        }
+    };
+
+    let d = result.decision;
     if json {
         emit_json(
             "why",
             true,
             &format!(
-                r#"{{"change":"{safe_change}","step":"unknown","reason_code":"data_missing_or_stale","do_not_push":false}}"#
+                r#"{{"change":"{safe_change}","rule_order":{},"step":"{}","reason_code":"{}","actor":"{}","evidence_age_ms":{},"do_not_push":{},"message":"{}"}}"#,
+                d.rule_order,
+                next_step_str(d.step),
+                d.reason_code,
+                actor_str(d.actor),
+                d.evidence_age_ms,
+                d.do_not_push,
+                json_escape(d.message),
             ),
         );
     } else {
         println!(
-            "Change {}: unknown (data_missing_or_stale — no observations recorded yet).",
-            redact_secrets(raw_change)
+            "Change {}: {} ({}, actor: {}, do_not_push: {}) — {}",
+            redact_secrets(raw_change),
+            next_step_str(d.step),
+            d.reason_code,
+            actor_str(d.actor),
+            d.do_not_push,
+            d.message,
         );
     }
     ExitCode::from(EXIT_OK)
+}
+
+fn cmd_mcp(store_path: &Path) -> ExitCode {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    match serve_stdio_with_store(stdin.lock(), stdout.lock(), Some(store_path)) {
+        Ok(()) => ExitCode::from(EXIT_OK),
+        Err(err) => {
+            eprintln!("MCP server error: {}", redact_secrets(&err.to_string()));
+            ExitCode::from(EXIT_FAILED)
+        }
+    }
 }
 
 fn cmd_incident(json: bool) -> ExitCode {
