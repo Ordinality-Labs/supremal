@@ -68,6 +68,29 @@ fn get(server: &Server, path: &str) -> Value {
 }
 
 #[test]
+fn nonblocking_accepted_socket_waits_for_the_rest_of_a_request() {
+    let db = Database::new();
+    let server = db.bind();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (accepted, _) = listener.accept().unwrap();
+    accepted.set_nonblocking(true).unwrap();
+    client
+        .write_all(head(&server, "GET", "/api/v1/trunk").as_bytes())
+        .unwrap();
+
+    let started = Instant::now();
+    serve(accepted, &server.state).unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 408 "));
+    assert!(started.elapsed() >= IO_TIMEOUT / 2);
+}
+
+#[test]
 fn rejects_non_loopback_and_rotates_tokens() {
     let db = Database::new();
     for addr in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0"] {

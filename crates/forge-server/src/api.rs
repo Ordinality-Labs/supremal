@@ -168,6 +168,7 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
 }
 
 fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let handled: Result<io::Result<()>> = (|| {
