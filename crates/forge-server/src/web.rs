@@ -1,4 +1,4 @@
-//! Embedded, read-only Landing and Trunk views.
+//! Embedded, read-only Landing, Trunk and Reviews views.
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -159,6 +159,7 @@ pub struct TrunkView {
 pub struct Views {
     pub landing: LandingView,
     pub trunk: TrunkView,
+    pub diff: Option<Value>,
 }
 
 impl LandingView {
@@ -237,7 +238,11 @@ impl TrunkView {
 
 impl Views {
     pub fn to_json(&self) -> Value {
-        json!({ "landing": self.landing.to_json(), "trunk": self.trunk.to_json() })
+        let mut value = json!({ "landing": self.landing.to_json(), "trunk": self.trunk.to_json() });
+        if let Some(diff) = &self.diff {
+            value["diff"] = diff.clone();
+        }
+        value
     }
 }
 
@@ -250,6 +255,8 @@ pub struct WebServer {
     session_cookie_name: String,
     landing: String,
     trunk: String,
+    diff: String,
+    views: String,
 }
 
 impl WebServer {
@@ -269,6 +276,11 @@ impl WebServer {
             session_cookie_name,
             landing: views.landing.to_json().to_string(),
             trunk: views.trunk.to_json().to_string(),
+            diff: views
+                .diff
+                .as_ref()
+                .map_or_else(|| "null".into(), Value::to_string),
+            views: views.to_json().to_string(),
         })
     }
 
@@ -407,6 +419,8 @@ impl WebServer {
             "/app.js" => ("text/javascript; charset=utf-8", SCRIPT),
             "/api/v1/views/landing" => ("application/json", self.landing.as_str()),
             "/api/v1/views/trunk" => ("application/json", self.trunk.as_str()),
+            "/api/v1/views/reviews" | "/api/diff" => ("application/json", self.diff.as_str()),
+            "/api/views" => ("application/json", self.views.as_str()),
             _ => return ("404 Not Found", TEXT, "Not found.", false),
         };
         ("200 OK", content_type, body, false)
