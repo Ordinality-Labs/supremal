@@ -122,22 +122,23 @@ def _build_trunk_spans(
 
 
 def _first_verified_after(
+    pr_number: int,
     landed_at: int,
     main_events: list[tuple[int, dict[str, Any]]],
     linux_gate: dict[str, str],
     *,
     require_linux_gate_success: bool,
 ) -> int | None:
-    """Return timestamp of the first main commit at or after landed_at that passes."""
+    """Return when the PR's merge commit or a later main commit passes."""
     for at, event in main_events:
-        if at < landed_at:
+        if at < landed_at and event.get("landing_pr") != pr_number:
             continue
         if event["ratchet_broken"]:
             continue
         if require_linux_gate_success:
             if linux_gate.get(event["oid"]) != "SUCCESS":
                 continue
-        return at
+        return max(at, landed_at)
     return None
 
 
@@ -276,10 +277,10 @@ def compute_baseline_report(
             opened_at = pr["opened"]
             first_green = _first_green(pr, landed_at)
             ratchet_verified = _first_verified_after(
-                landed_at, main_events, linux_gate, require_linux_gate_success=False
+                pr["number"], landed_at, main_events, linux_gate, require_linux_gate_success=False
             )
             strict_verified = _first_verified_after(
-                landed_at, main_events, linux_gate, require_linux_gate_success=True
+                pr["number"], landed_at, main_events, linux_gate, require_linux_gate_success=True
             )
 
             pub_to_merge.append(max(0, landed_at - opened_at))

@@ -117,6 +117,25 @@ class BaselineReportTests(unittest.TestCase):
         self.assertIn("D2 Target Check", text)
         self.assertIn("Limits", text)
 
+    def test_verification_accepts_the_matching_merge_commit_before_landing(self):
+        t0 = parse_iso_utc("2026-12-29")
+        events = [
+            _ev(0, t0, "pr_opened", number=1),
+            _ev(1, t0, "pr_opened", number=2),
+            _ev(2, t0 + 60, "main", oid="m1", landing_pr=1, ratchet_broken=False),
+            _ev(3, t0 + 120, "pr_landed", number=1),
+            _ev(4, t0 + 120, "pr_landed", number=2),
+            _ev(5, t0 + 120, "linux_gate_snapshot", verdicts={"m1": "SUCCESS"}),
+        ]
+
+        ttvl = compute_baseline_report(events)["data"]["time_to_verified_landing"]
+        for mode in ("ratchet", "strict"):
+            with self.subTest(mode=mode):
+                verified = ttvl[f"publication_to_{mode}_verified"]
+                self.assertEqual(verified["count"], 1)
+                self.assertEqual(verified["median_minutes"], 2.0)
+                self.assertEqual(ttvl[f"unverified_at_end_{mode}"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
