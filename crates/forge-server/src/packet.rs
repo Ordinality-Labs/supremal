@@ -82,11 +82,15 @@ fn packet_input(
     };
     let mut input = PacketInput::new(target);
     let revision = string(args, "revision")?;
-    input.requested_revision = string(args, "requested_revision")?.or_else(|| revision.clone());
+    let requested = string(args, "requested_revision")?;
     input.current_revision = if args.contains_key("current_revision") {
         string(args, "current_revision")?
     } else {
-        revision
+        revision.clone()
+    };
+    input.requested_revision = match revision {
+        Some(revision) if Some(&revision) != input.current_revision.as_ref() => Some(revision),
+        revision => requested.or(revision),
     };
     input.replaced_by = string(args, "replaced_by")?;
     input.base = string(args, "base")?;
@@ -466,5 +470,26 @@ impl<'a> Parser<'a> {
     fn digits(&mut self) -> Option<()> {
         let rest = self.0.trim_start_matches(|ch: char| ch.is_ascii_digit());
         (rest.len() != self.0.len()).then(|| self.0 = rest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_stale_snapshot_even_when_the_requested_revision_is_current() {
+        let stale = r#"{"change":"pr-42","revision":"old","requested_revision":"new","current_revision":"new"}"#;
+        let error = packet_json(stale, None, None).unwrap_err();
+        assert!(matches!(
+            error,
+            InputError::Packet(PacketError::RevisionReplaced {
+                requested: Some(old),
+                current: Some(new),
+            }) if old == "old" && new == "new"
+        ));
+
+        let current = r#"{"change":"pr-42","revision":"new","requested_revision":"new","current_revision":"new"}"#;
+        assert!(packet_json(current, None, None).is_ok());
     }
 }
