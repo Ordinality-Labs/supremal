@@ -78,7 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           "${RUNNER_TEMP}/gitleaks" dir --redact --exit-code 1 .
-          "${RUNNER_TEMP}/gitleaks" git --log-opts="HEAD" --redact --exit-code 1 .
+          "${RUNNER_TEMP}/gitleaks" git --redact --exit-code 1 --log-opts="HEAD" .
 
   merge-gate:
     name: merge-gate
