@@ -530,11 +530,36 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         let existing_action = self.store.get_action(&request.action_id)?;
         let existing_record = self.store.get_dispatched_run(&request.action_id)?;
 
-        // Fast-path replay of an already-confirmed dispatch: return the saved outcome
-        // directly without re-checking runner availability or re-entering the pipeline.
-        if let (Some(act), Some(rec)) = (&existing_action, &existing_record)
+        // Fast-path replay of an already-confirmed dispatch: verify intent matches,
+        // backfill a delayed github_run_id if still missing, and return the saved outcome
+        // without re-checking runner availability or re-entering the pipeline.
+        if let (Some(act), Some(mut rec)) = (&existing_action, existing_record.clone())
             && ActionState::parse(&act.state) == Some(ActionState::Confirmed)
         {
+            if rec.repository != request.repository
+                || rec.workflow != request.workflow
+                || rec.target_ref != request.target_ref
+                || rec.head_sha != request.expected_revision
+            {
+                return Err(DispatchError::Action(ActionError::Invalid(
+                    "action id belongs to a different intent",
+                )));
+            }
+            if rec.github_run_id.is_none() {
+                let empty = HashSet::new();
+                if let Ok(Some(run)) = find_dispatched_run(
+                    self.transport,
+                    &rec.repository,
+                    &rec.workflow,
+                    &rec.head_sha,
+                    rec.created_at_ms,
+                    &empty,
+                ) {
+                    rec.github_run_id = Some(run.id);
+                    rec.updated_at_ms = request.now_ms;
+                    self.store.upsert_dispatched_run(&rec)?;
+                }
+            }
             let chosen = plan
                 .eligible
                 .iter()
@@ -554,7 +579,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 chosen,
                 rejected: plan.rejected,
                 skipped_unavailable: Vec::new(),
-                record: rec.clone(),
+                record: rec,
             });
         }
 
