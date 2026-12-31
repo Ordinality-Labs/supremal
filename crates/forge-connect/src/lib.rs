@@ -4,7 +4,10 @@ pub mod github;
 pub mod mergify;
 pub mod model;
 
-pub use github::{GhCliTransport, GitHubConnector, stale_from_cache, with_offline_fallback};
+pub use github::{
+    DEFAULT_CHECK_CACHE_CAPACITY, DEFAULT_CHECK_CACHE_TTL_MS, GhCliTransport, GitHubConnector,
+    stale_from_cache, with_offline_fallback,
+};
 pub use mergify::{
     BatchOutcome, DEFAULT_MERGIFY_API_VERSION, LiveQueueStatus, MERGIFY_CHECK_NAME,
     MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, QueueBatchRecord, QueueSnapshot,
