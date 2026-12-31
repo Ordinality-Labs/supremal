@@ -158,6 +158,29 @@ fn breaking_batches_show_linux_static_and_automation_skipped() {
 }
 
 #[test]
+fn cancelled_jobs_count_as_run_but_not_as_batch_failures() {
+    let check = |name: &str, conclusion: &str| CheckEntry {
+        name: name.to_owned(),
+        title: None,
+        status: Some("COMPLETED".to_owned()),
+        conclusion: Some(conclusion.to_owned()),
+        started_at: None,
+        completed_at: None,
+    };
+    let cancelled = check("cancelled", "CANCELLED");
+    let (ran, failed, _, outcome) =
+        classify_batch_jobs(&[cancelled.clone(), check("passed", "SUCCESS")]);
+    assert_eq!(ran, vec!["cancelled", "passed"]);
+    assert!(failed.is_empty());
+    assert_eq!(outcome, BatchOutcome::Passed);
+
+    let (_, failed, _, outcome) =
+        classify_batch_jobs(&[cancelled, check("timed out", "TIMED_OUT")]);
+    assert_eq!(failed, vec!["timed out"]);
+    assert_eq!(outcome, BatchOutcome::Failed);
+}
+
+#[test]
 fn parses_batch_members_and_stack_and_preserves_unknown_dequeue_reasons() {
     let (members, stacked) =
         parse_batch_members_and_stack("merge queue: embarking #4568, #4493 stacked on #4600");

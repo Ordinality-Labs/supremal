@@ -14,7 +14,7 @@ pub const DEFAULT_MERGIFY_API_VERSION: &str = "2026-11-16";
 /// Required check name used by Mergify to record queue attempts on a PR head.
 pub const MERGIFY_CHECK_NAME: &str = "Mergify Merge Queue";
 /// Conclusions treated as batch failures.
-const FAILURE_CONCLUSIONS: &[&str] = &["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"];
+const FAILURE_CONCLUSIONS: &[&str] = &["FAILURE", "TIMED_OUT", "ACTION_REQUIRED"];
 
 /// Outcome of a single merge-queue batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
