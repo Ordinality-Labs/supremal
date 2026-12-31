@@ -117,7 +117,10 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 };
             }
 
-            let query = trunk_query(owner, repo, branch, cursor.as_deref());
+            let query = match (oid.as_deref(), cursor.as_deref()) {
+                (Some(oid), Some(cursor)) => checks_page_query(owner, repo, oid, cursor),
+                _ => trunk_query(owner, repo, branch),
+            };
             let raw = match self.transport.execute(&query) {
                 Ok(raw) => raw,
                 Err(err) => return outcome_from_transport(err, now_ms),
@@ -150,7 +153,11 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 };
             }
 
-            let target = &repo_val["ref"]["target"];
+            let target = if cursor.is_some() {
+                &repo_val["object"]
+            } else {
+                &repo_val["ref"]["target"]
+            };
             if target.is_null() {
                 return FetchOutcome::Empty {
                     fetched_at_ms: now_ms,
@@ -738,13 +745,12 @@ fn escape_gql(value: &str) -> String {
 
 const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name title status conclusion startedAt completedAt} ... on StatusContext{context state}}";
 
-fn trunk_query(owner: &str, repo: &str, branch: &str, cursor: Option<&str>) -> String {
+fn trunk_query(owner: &str, repo: &str, branch: &str) -> String {
     format!(
-        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{ref(qualifiedName:\"refs/heads/{}\"){{target{{... on Commit{{oid committedDate statusCheckRollup{{contexts(first:100{}){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}",
+        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{ref(qualifiedName:\"refs/heads/{}\"){{target{{... on Commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}",
         escape_gql(owner),
         escape_gql(repo),
         escape_gql(branch),
-        after_clause(cursor),
     )
 }
 

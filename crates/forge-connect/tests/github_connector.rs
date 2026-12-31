@@ -10,18 +10,21 @@ use forge_connect::{
 
 struct MockTransport {
     responses: VecDeque<Result<String, TransportError>>,
+    queries: Vec<String>,
 }
 
 impl MockTransport {
     fn from_responses(responses: impl IntoIterator<Item = Result<String, TransportError>>) -> Self {
         Self {
             responses: responses.into_iter().collect(),
+            queries: Vec::new(),
         }
     }
 }
 
 impl GraphQlTransport for MockTransport {
-    fn execute(&mut self, _query: &str) -> Result<String, TransportError> {
+    fn execute(&mut self, query: &str) -> Result<String, TransportError> {
+        self.queries.push(query.to_owned());
         self.responses
             .pop_front()
             .unwrap_or_else(|| Err(TransportError::Failed("no mock response left".to_owned())))
@@ -81,6 +84,52 @@ fn offline_connector_read_uses_cache_only_when_available() {
         with_offline_fallback(outcome, Some((Vec::new(), 400)), 1_000).kind(),
         "denied"
     );
+}
+
+fn check_rollup(name: &str, next_cursor: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "contexts": {
+            "pageInfo": {"hasNextPage": next_cursor.is_some(), "endCursor": next_cursor},
+            "nodes": [{"name": name, "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+    })
+}
+
+fn trunk_page(next_cursor: Option<&str>) -> String {
+    serde_json::json!({"data": {"repository": {"ref": {"target": {
+        "oid": "old-sha",
+        "statusCheckRollup": check_rollup("first", next_cursor),
+    }}}}})
+    .to_string()
+}
+
+fn check_page(name: &str, next_cursor: Option<&str>) -> String {
+    serde_json::json!({"data": {"repository": {"object": {
+        "statusCheckRollup": check_rollup(name, next_cursor),
+    }}}})
+    .to_string()
+}
+
+#[test]
+fn trunk_pagination_queries_the_original_commit_not_the_branch() {
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(trunk_page(Some("next"))),
+            Ok(check_page("second", None)),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete { value, .. } = connector.fetch_trunk_tip("o", "r", "main", 0)
+    else {
+        panic!("expected a complete trunk tip");
+    };
+    assert_eq!(value.oid, "old-sha");
+    assert_eq!(value.checks[1].name, "second");
+    let queries = connector.into_inner().queries;
+    assert!(queries[0].contains("refs/heads/main"));
+    assert!(queries[1].contains("object(expression:\"old-sha\")"));
+    assert!(queries[1].contains("after:\"next\""));
+    assert!(!queries[1].contains("refs/heads/main"));
 }
 
 #[test]
