@@ -344,6 +344,13 @@ Each role has its own small interface with operations in Supremal's terms, such 
 | Search (rebuildable) | Same | SQLite full-text | SpannerCG for code |
 | Secrets | Protected by the operating system | System credential store | None |
 
+Local backend names are `sqlite`, `bare-git`, `filesystem`, `sqlite-tables`,
+`sqlite-fts`, and `system-credential-store`, respectively. To explicitly select a
+backend, put a section such as `"records": { "backend": "sqlite" }` in
+`storage.json` in the Supremal data directory, or set `SUPREMAL_STORAGE_CONFIG` to
+the path of another configuration file. Omitted roles use their local defaults.
+`sup doctor` reports the selected backends and whether each role is authoritative.
+
 What the alternatives need:
 
 * **MongoDB:** a replica set (Atlas has one), transactions with majority write concern, and unique indexes. Documents stop at 16 MiB and GridFS cannot replace a file atomically, so large content is written once under its hash and then pointed to.
