@@ -6,7 +6,7 @@ use std::io::{self, BufReader, Read, Seek, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use self::http::{Fault, RESPONSE_OVERHEAD, RESPONSE_PAYLOAD, RESPONSE_PREFIX, Request, Stream};
 
 const MAX_CONNECTIONS: usize = 64;
+const MAX_PRE_AUTH_CONNECTIONS: usize = 16;
 const POLL: Duration = Duration::from_millis(5);
 
 pub struct TlsConfig(TlsAcceptor);
@@ -280,19 +281,24 @@ fn invalid(message: &'static str) -> io::Error {
 
 fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let pre_auth_connections = Arc::new(AtomicUsize::new(0));
     let result = loop {
         workers.retain(|worker| !worker.is_finished());
         if state.stop.load(Ordering::Relaxed) {
             break Ok(());
         }
-        if workers.len() >= MAX_CONNECTIONS {
+        if workers.len() >= MAX_CONNECTIONS
+            || pre_auth_connections.load(Ordering::Relaxed) >= MAX_PRE_AUTH_CONNECTIONS
+        {
             thread::park_timeout(POLL);
             continue;
         }
         match listener.accept() {
             Ok((stream, peer)) => {
                 let state = Arc::clone(state);
-                match thread::Builder::new().spawn(move || serve(stream, peer, &state)) {
+                pre_auth_connections.fetch_add(1, Ordering::Relaxed);
+                let permit = PreAuthPermit(Arc::clone(&pre_auth_connections));
+                match thread::Builder::new().spawn(move || serve(stream, peer, &state, permit)) {
                     Ok(worker) => workers.push(worker),
                     Err(error) => break Err(error),
                 }
@@ -307,6 +313,14 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
         let _ = worker.join();
     }
     result
+}
+
+struct PreAuthPermit(Arc<AtomicUsize>);
+
+impl Drop for PreAuthPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct UserTransfer<'a> {
@@ -394,7 +408,7 @@ impl Transfer {
     }
 }
 
-fn serve(socket: TcpStream, peer: SocketAddr, state: &State) {
+fn serve(socket: TcpStream, peer: SocketAddr, state: &State, permit: PreAuthPermit) {
     let start = Instant::now();
     let peer = peer.to_string();
     let mut entry = GitAccessLogEntry {
@@ -436,7 +450,7 @@ fn serve(socket: TcpStream, peer: SocketAddr, state: &State) {
             if let Ok(mut stream) =
                 Stream::open(socket, state.config.tls.as_ref(), start, duration, timeout)
             {
-                let result = handle(&mut stream, state, transfer, &mut entry);
+                let result = handle(&mut stream, state, transfer, &mut entry, permit);
                 if let Err(Fault(status)) = result {
                     if entry.status == 0 {
                         entry.status = status;
@@ -475,6 +489,7 @@ fn handle<'a>(
     state: &'a State,
     transfer: &Transfer,
     entry: &mut GitAccessLogEntry<'a>,
+    permit: PreAuthPermit,
 ) -> http::Result<()> {
     let mut buffered = BufReader::new(&mut *stream);
     let request = Request::read(&mut buffered)?;
@@ -505,6 +520,8 @@ fn handle<'a>(
         entry.repo = Some(scope.repo);
     }
     authorize_git_request(Some(&scope), repo, action, now_ms()).map_err(|_| Fault(403))?;
+    buffered.get_mut().authenticated().map_err(Fault::io)?;
+    drop(permit);
     let _permit = UserTransfer::acquire(state, scope.user)?;
     let path = repository(&state.config.repos_root, repo)?;
     let limits = &state.config.limits;

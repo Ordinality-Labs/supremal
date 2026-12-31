@@ -12,6 +12,7 @@ use super::TlsConfig;
 pub(super) type Result<T> = std::result::Result<T, Fault>;
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_CHUNK_LINE: usize = 1024;
+const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const RESPONSE_PAYLOAD: usize = 64 * 1024;
 pub(super) const RESPONSE_OVERHEAD: usize = 9;
 pub(super) const RESPONSE_PREFIX: usize = 7;
@@ -48,6 +49,7 @@ impl Stream {
             start,
             duration,
             io_timeout,
+            authenticated: false,
         };
         socket.socket.set_read_timeout(Some(io_timeout))?;
         socket.socket.set_write_timeout(Some(io_timeout))?;
@@ -60,6 +62,18 @@ impl Stream {
                 .map_err(|_| io::Error::other("Git TLS handshake failed")),
             None => Ok(Self::Plain(socket)),
         }
+    }
+
+    pub fn authenticated(&mut self) -> io::Result<()> {
+        let socket = match self {
+            Self::Plain(socket) => socket,
+            Self::Tls(tls) => tls.get_mut(),
+        };
+        socket.remaining()?;
+        socket.socket.set_read_timeout(Some(socket.io_timeout))?;
+        socket.socket.set_write_timeout(Some(socket.io_timeout))?;
+        socket.authenticated = true;
+        Ok(())
     }
 
     pub fn close(&mut self) {
@@ -134,11 +148,17 @@ pub(super) struct DeadlineSocket {
     start: Instant,
     duration: Duration,
     io_timeout: Duration,
+    authenticated: bool,
 }
 
 impl DeadlineSocket {
     fn remaining(&self) -> io::Result<Option<Duration>> {
-        let remaining = self.duration.saturating_sub(self.start.elapsed());
+        let duration = if self.authenticated {
+            self.duration
+        } else {
+            self.duration.min(PRE_AUTH_TIMEOUT)
+        };
+        let remaining = duration.saturating_sub(self.start.elapsed());
         if remaining.is_zero() {
             Err(io::ErrorKind::TimedOut.into())
         } else {

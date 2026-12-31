@@ -403,6 +403,42 @@ fn deadline_releases_user_slot_without_blocking_other_git_clients() {
 }
 
 #[test]
+fn incomplete_headers_release_the_pre_authentication_slots() {
+    let temp = Temp::new();
+    init(&temp.0, "sha1");
+    let server = GitHttpServer::bind(config(
+        &temp.0,
+        json!([token(
+            "reader",
+            "reader",
+            "repo",
+            "test-admit",
+            "read",
+            u64::MAX
+        )]),
+    ))
+    .unwrap();
+    let _stalled: Vec<_> = (0..16)
+        .map(|_| {
+            let mut conn = connect(&server);
+            conn.write_all(
+                b"GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: test\r\n",
+            )
+            .unwrap();
+            conn
+        })
+        .collect();
+    let mut admitted = connect(&server);
+    admitted
+        .set_read_timeout(Some(Duration::from_secs(7)))
+        .unwrap();
+    admitted.write_all(b"GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer test-admit\r\n\r\n").unwrap();
+    let mut response = String::new();
+    admitted.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "));
+}
+
+#[test]
 fn stock_git_accepts_fetch_negotiation_larger_than_a_pipe_buffer() {
     let temp = Temp::new();
     init(&temp.0, "sha1");
