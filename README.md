@@ -61,3 +61,40 @@ object with `state: "rehearsed"` or `state: "not_rehearsed"` and a `reason`.
 Each conflict has `change_a`, `change_b`, `paths`, an optional `check` and
 `derived_rule`, and a `collision_count`. See the
 [example snapshot](crates/forge-cli/tests/rehearsal.json).
+
+## Prepare a branch refresh
+
+`sup refresh REPO DATA_DIR TRUNK HEAD <near|waiting> <no-incident|incident-open>`
+outputs a JSON decision using the supplied queue and incident state. It never
+pushes. A clean branch is left alone, source conflicts produce a bounded agent
+packet, and derived conflicts use the rules from the pinned trunk before a
+second rehearsal. The CLI runs text and derived-rule checks; callers with
+configured whole-tree checks pass them to `ManagedMirror::prepare_refresh`.
+
+The GitHub adapter (`GitHubRefresh`) binds an A2 preview to a rehearsed
+candidate. Execution uses the action store and a repository-scoped grant,
+rechecks policy through the caller's live conditions, and uses an exact-head
+lease to prevent replacing a branch that moved.
+
+See [the recorded refresh replay](fixtures/README.md) for the offline report.
+
+## Get a repair packet
+
+`sup packet <change or incident> [--input FILE] [--max-log-bytes N] [--json]`
+returns read-only repair guidance. Use `incident:<id>` to identify an incident
+without a snapshot. With no snapshot, the packet reports `data_missing_or_stale`.
+
+The JSON snapshot uses the same fields as the MCP tool `forge_packet`. Supply
+the exact `revision` and `base`, `failure_kind`, `signature`, `log_excerpt`,
+`reproduction_command` (from a clean checkout of the packet revision), `paths`,
+and `checks`. If the snapshot also specifies a different `current_revision`
+or a `replaced_by` revision, the command refuses the packet.
+
+For conflicts, supply `other_change`, optionally separate `conflict_paths`, and
+an `ord_repair_package` when available (the JSON from `ord rehearse package`
+or its inner `pqvcs/repair-package/v1` data).
+The response's conflict fields reference the matching sources in
+`untrusted_context`; an untruncated repair-package entry contains JSON text.
+Targets, logs, and other untrusted context are redacted before being cut to
+the byte limit (4,096 by default). Supremal does not run the reproduction
+command or change any branch. See the [output schema](docs/schemas/packet.schema.json).

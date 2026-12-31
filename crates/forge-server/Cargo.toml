@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+forge-core = { path = "../forge-core" }
 forge-store = { path = "../forge-store" }
 
 [lints]
