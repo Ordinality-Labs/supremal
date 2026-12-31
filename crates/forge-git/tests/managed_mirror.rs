@@ -223,6 +223,37 @@ fn cleans_up_stale_worktrees_and_scratch_after_crash() {
 }
 
 #[test]
+fn reopening_preserves_live_worktrees_until_their_guards_drop() {
+    let root = temp_dir("live");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    let head = init_repo(&source);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+    let first = mirror.create_worktree(&head).unwrap();
+    let reopened = ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+    let second = reopened.create_worktree(&head).unwrap();
+    drop(first);
+
+    let stale = mirror.worktrees_dir().join("wt-crashed-999");
+    fs::create_dir_all(&stale).unwrap();
+    reopened.cleanup_stale().unwrap();
+    assert_eq!(git_ok(second.path(), &["rev-parse", "HEAD"]), head);
+    assert!(stale.exists());
+
+    drop(second);
+    reopened.cleanup_stale().unwrap();
+    assert!(
+        fs::read_dir(mirror.worktrees_dir())
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn rejects_option_injection_arguments() {
     let root = temp_dir("inject");
     let source = root.join("source");

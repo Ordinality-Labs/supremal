@@ -152,16 +152,33 @@ impl ManagedMirror {
     /// Remove any leftover disposable worktrees or scratch object directories
     /// left behind by a previous crash, and prune Git's worktree metadata.
     pub fn cleanup_stale(&self) -> Result<(), GitError> {
+        let lease = self.open_disposable_lease()?;
+        match lease.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
         remove_children(&self.worktrees_dir)?;
         remove_children(&self.scratch_dir)?;
         let _ = run_git(Some(&self.mirror_dir), &["worktree", "prune"], None, false);
         Ok(())
     }
 
+    fn open_disposable_lease(&self) -> Result<fs::File, GitError> {
+        Ok(fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.mirror_dir.with_extension("disposable.lock"))?)
+    }
+
     /// Create a detached, disposable worktree checked out at `commit`.
     /// The directory is automatically removed when the returned guard drops.
     pub fn create_worktree(&self, commit: &str) -> Result<WorktreeGuard, GitError> {
         validate_safe_rev("commit", commit)?;
+        let lease = self.open_disposable_lease()?;
+        lease.lock_shared()?;
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let path = self
             .worktrees_dir
@@ -191,6 +208,7 @@ impl ManagedMirror {
         Ok(WorktreeGuard {
             mirror_dir: self.mirror_dir.clone(),
             path,
+            _lease: lease,
         })
     }
 
@@ -203,6 +221,8 @@ impl ManagedMirror {
         validate_safe_rev("base", base)?;
         validate_safe_rev("head", head)?;
 
+        let lease = self.open_disposable_lease()?;
+        lease.lock_shared()?;
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let scratch = self
             .scratch_dir
@@ -210,6 +230,7 @@ impl ManagedMirror {
         fs::create_dir_all(&scratch)?;
         let _guard = ScratchGuard {
             path: scratch.clone(),
+            _lease: lease,
         };
 
         let objects_dir = self.mirror_dir.join("objects");
@@ -282,6 +303,7 @@ impl ManagedMirror {
 pub struct WorktreeGuard {
     mirror_dir: PathBuf,
     path: PathBuf,
+    _lease: fs::File,
 }
 
 impl WorktreeGuard {
@@ -311,6 +333,7 @@ impl Drop for WorktreeGuard {
 
 struct ScratchGuard {
     path: PathBuf,
+    _lease: fs::File,
 }
 
 impl Drop for ScratchGuard {
