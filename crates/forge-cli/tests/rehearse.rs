@@ -83,6 +83,71 @@ fn json(out: &Output, command: &str, ok: bool) -> Value {
 }
 
 #[test]
+fn diff_renders_both_modes_and_since_review_summary() {
+    let repo = Repo::new();
+    fs::write(repo.0.join("counts"), "old\n").unwrap();
+    fs::write(repo.0.join(".supremal.json"), r#"{"derived_files":[{"path":"counts","rule":"add_differences","check":["{tool}/check"]}]}"#).unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "Configure rules"]);
+    fs::write(repo.0.join("counts"), "new\n").unwrap();
+    repo.git(&["commit", "-am", "Update counts"]);
+    let normal = ["--base", "HEAD~", "--head", "HEAD"];
+    let output = repo.run("diff", &[&normal[..], &["--json"]].concat(), 0);
+    let data = json(&output, "diff", true);
+    assert_eq!(data["mode"], "unified");
+    assert_eq!(data["files"][0]["hunks"][0]["lines"][1]["text"], "new");
+    assert_eq!(data["files"][0]["derived_rule"], "add_differences");
+    let output = repo.run(
+        "diff",
+        &[&normal[..], &["--mode", "split", "--json"]].concat(),
+        0,
+    );
+    let data = json(&output, "diff", true);
+    assert_eq!(data["mode"], "split");
+    assert_eq!(
+        data["files"][0]["hunks"][0]["rows"][0]["left"]["text"],
+        "old"
+    );
+    assert_eq!(
+        data["files"][0]["hunks"][0]["rows"][0]["right"]["text"],
+        "new"
+    );
+    let output = repo.run("diff", &normal, 0);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("[collapsed: add_differences]"));
+    let output = repo.run(
+        "diff",
+        &[
+            &normal[..],
+            &["--since-base", "HEAD~", "--since-head", "HEAD"],
+        ]
+        .concat(),
+        0,
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "Nothing changed since last review"
+    );
+
+    let output = repo.run(
+        "diff",
+        &[&normal[..], &["--since-head", "HEAD", "--json"]].concat(),
+        64,
+    );
+    assert!(
+        json(&output, "diff", false)["error"]
+            .as_str()
+            .unwrap()
+            .contains("Usage: sup diff")
+    );
+    let output = repo.run(
+        "diff",
+        &["--base", "missing", "--head", "HEAD", "--json"],
+        1,
+    );
+    assert!(json(&output, "diff", false)["error"].is_string());
+}
+
+#[test]
 fn refresh_resolves_head_from_current_checkout_when_reopening_mirror() {
     let repo = Repo::new();
     repo.branch("conflicting", "branch\n");
