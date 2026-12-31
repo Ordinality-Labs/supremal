@@ -136,14 +136,35 @@ pub struct ApiEvent {
     pub state: Option<String>,
 }
 
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Busy handler with a 10ms sleep cap (instead of SQLite's default 100ms cap)
+/// so high-contention transactional writers resume promptly once the active
+/// writer commits without starving past the busy timeout.
+fn transactional_busy_handler(attempts: i32) -> bool {
+    const MAX_ATTEMPTS: i32 = 3_000;
+    if attempts >= MAX_ATTEMPTS {
+        return false;
+    }
+    let sleep_ms = match attempts {
+        0 => 1,
+        1 => 2,
+        2 => 5,
+        _ => 10,
+    };
+    std::thread::park_timeout(Duration::from_millis(sleep_ms));
+    true
+}
+
 impl SqliteStore {
     fn open_transactional(path: &Path) -> Result<Connection, StoreError> {
-        let timeout = Duration::from_secs(5);
+        let timeout = SQLITE_BUSY_TIMEOUT;
         let started = Instant::now();
         loop {
             if path.exists() {
-                let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-                conn.busy_timeout(timeout)?;
+                let mut conn =
+                    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                conn.busy_handler(Some(transactional_busy_handler))?;
                 let found = migrations::read_user_version(&conn)?;
                 if found == CURRENT_SCHEMA_VERSION {
                     conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
@@ -157,8 +178,8 @@ impl SqliteStore {
                 }
             }
             match Self::open(path) {
-                Ok(store) => {
-                    store.conn.busy_timeout(timeout)?;
+                Ok(mut store) => {
+                    store.conn.busy_handler(Some(transactional_busy_handler))?;
                     return Ok(store.conn);
                 }
                 Err(StoreError::WriterLocked { .. }) if started.elapsed() < timeout => {
@@ -188,6 +209,7 @@ impl SqliteStore {
         // database is never touched (not even WAL headers or backups).
         if path.exists() && std::fs::metadata(&path)?.len() > 0 {
             let probe = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            probe.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
             let found = migrations::read_user_version(&probe)?;
             if found > CURRENT_SCHEMA_VERSION {
                 return Err(StoreError::SchemaTooNew {
@@ -202,6 +224,7 @@ impl SqliteStore {
             profile.secure_database_files()?;
         }
         let mut conn = Connection::open(&path)?;
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
