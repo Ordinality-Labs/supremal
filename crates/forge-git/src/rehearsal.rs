@@ -109,7 +109,7 @@ impl ManagedMirror {
         fs::create_dir_all(&trees_dir)?;
         let _guard = ScratchGuard {
             path: scratch_root.clone(),
-            _lease: lease,
+            _lease: Some(lease),
         };
 
         let mirror_objects = self.mirror_dir.join("objects");
