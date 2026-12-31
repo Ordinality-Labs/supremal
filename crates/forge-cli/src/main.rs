@@ -1,14 +1,15 @@
 use std::env;
 use std::process::ExitCode;
 
+mod eval_cmd;
 mod suggest;
 
 const SCHEMA: &str = "ordinality.forge.v1";
-const EXIT_OK: u8 = 0;
-const EXIT_FAILED: u8 = 1;
+pub(crate) const EXIT_OK: u8 = 0;
+pub(crate) const EXIT_FAILED: u8 = 1;
 const EXIT_INCOMPLETE: u8 = 2;
-const EXIT_USAGE: u8 = 64;
-const EXIT_UNREADABLE: u8 = 74;
+pub(crate) const EXIT_USAGE: u8 = 64;
+pub(crate) const EXIT_UNREADABLE: u8 = 74;
 
 fn main() -> ExitCode {
     const NAME: &str = env!("CARGO_BIN_NAME");
@@ -63,12 +64,67 @@ fn main() -> ExitCode {
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
     let mut input = None;
+    let mut eval_opts = eval_cmd::EvalOptions::default();
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--json" => json = true,
+            "--repo" if matches!(command, "trunk" | "incident") => {
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --repo");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                eval_opts.repo = Some(val.clone());
+                i += 1;
+            }
+            "--data-dir" if matches!(command, "trunk" | "incident") => {
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --data-dir");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                eval_opts.data_dir = Some(val.clone());
+                i += 1;
+            }
+            "--trusted-trunk" if matches!(command, "trunk" | "incident") => {
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --trusted-trunk");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                eval_opts.trusted_trunk = Some(val.clone());
+                i += 1;
+            }
+            "--trunk" if matches!(command, "trunk" | "incident") => {
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --trunk");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                eval_opts.trunk = Some(val.clone());
+                i += 1;
+            }
+            "--failing-file" if matches!(command, "trunk" | "incident") => {
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --failing-file");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                eval_opts.failing_files.push(val.clone());
+                i += 1;
+            }
+            "--candidate" if matches!(command, "trunk" | "incident") => {
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --candidate");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                match eval_cmd::parse_candidate_spec(val) {
+                    Ok(cand) => eval_opts.candidates.push(cand),
+                    Err(msg) => {
+                        eprintln!("{}", redact_secrets(&msg));
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                }
+                i += 1;
+            }
             "--input" if command == "suggest" && input.is_none() => {
                 let Some(path) = rest.get(i + 1).filter(|path| !path.starts_with('-')) else {
                     return suggest::usage();
@@ -124,9 +180,13 @@ fn main() -> ExitCode {
 
     match command {
         "init" => cmd_init(json),
+        "trunk" if eval_opts.repo.is_some() => {
+            eval_cmd::run_trunk(json, fail_on_broken, &eval_opts)
+        }
         "trunk" => cmd_trunk(json, fail_on_broken),
         "next" => cmd_next(json, limit),
         "why" => cmd_why(json, &positional),
+        "incident" if eval_opts.repo.is_some() => eval_cmd::run_incident(json, &eval_opts),
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
         "suggest" if positional == ["order"] => suggest::run(json, input),
@@ -143,7 +203,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn emit_json(command: &str, ok: bool, data_json: &str) {
+pub(crate) fn emit_json(command: &str, ok: bool, data_json: &str) {
     println!(r#"{{"schema":"{SCHEMA}","command":"{command}","ok":{ok},"data":{data_json}}}"#);
 }
 

@@ -3,6 +3,7 @@ members = [
     "crates/forge-core",
     "crates/forge-store",
     "crates/forge-git",
+    "crates/forge-eval",
     "crates/forge-connect",
     "crates/forge-server",
     "crates/forge-cli",

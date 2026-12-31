@@ -62,6 +62,42 @@ pub struct TrialMergeResult {
     pub conflict_paths: Vec<String>,
 }
 
+/// Outcome of a trial merge that exports a clean merged tree as a plain
+/// read-only data directory while retaining its scratch object directory
+/// and disposable lease.
+pub enum MaterializedMerge {
+    /// Merge succeeded cleanly and the merged tree was exported read-only.
+    Clean(ExportedTreeGuard),
+    /// Merge had conflicts; scratch objects were already cleaned up.
+    Conflict {
+        tree_oid: Option<String>,
+        conflict_paths: Vec<String>,
+    },
+}
+
+/// RAII guard for a plain, read-only exported tree directory backed by a
+/// scratch object directory and disposable mirror lease.
+///
+/// Dropping this guard removes both the exported files and the scratch object
+/// directory and releases the disposable lease.
+pub struct ExportedTreeGuard {
+    path: PathBuf,
+    tree_oid: String,
+    _scratch: ScratchGuard,
+}
+
+impl ExportedTreeGuard {
+    /// Path to the plain, read-only exported `{tree}` directory (no `.git` or hooks).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The Git tree OID that was exported.
+    pub fn tree_oid(&self) -> &str {
+        &self.tree_oid
+    }
+}
+
 /// A managed bare mirror plus its isolated worktree and scratch directories.
 pub struct ManagedMirror {
     data_dir: PathBuf,
@@ -303,6 +339,221 @@ impl ManagedMirror {
         }
     }
 
+    /// Run a trial merge in a temporary scratch object directory and, if clean,
+    /// export the resulting tree OID as plain read-only files (no `.git`
+    /// directory or Git hooks) while retaining the [`ScratchGuard`] and
+    /// disposable mirror lease until the returned [`ExportedTreeGuard`] drops.
+    pub fn trial_merge_export(
+        &self,
+        base: &str,
+        head: &str,
+    ) -> Result<MaterializedMerge, GitError> {
+        validate_safe_rev("base", base)?;
+        validate_safe_rev("head", head)?;
+
+        let lease = self.open_disposable_lease()?;
+        lease.lock_shared()?;
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let scratch_root = self
+            .scratch_dir
+            .join(format!("export-{}-{id}", std::process::id()));
+        let scratch_objects = scratch_root.join("objects");
+        let tree_dir = scratch_root.join("tree");
+        fs::create_dir_all(&scratch_objects)?;
+        let guard = ScratchGuard {
+            path: scratch_root.clone(),
+            _lease: lease,
+        };
+
+        let objects_dir = self.mirror_dir.join("objects");
+        let out = run_git(
+            Some(&self.mirror_dir),
+            &[
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                base,
+                head,
+            ],
+            Some((&scratch_objects, &objects_dir)),
+            false,
+        )?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let code = out.status.code().unwrap_or(-1);
+        match code {
+            0 => {
+                let Some(tree_oid) = stdout
+                    .lines()
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                else {
+                    return Err(GitError::CommandFailed {
+                        args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],
+                        stderr: String::from("merge-tree returned exit 0 with no tree OID"),
+                    });
+                };
+                export_tree_plain_readonly(
+                    &self.mirror_dir,
+                    &scratch_objects,
+                    &objects_dir,
+                    &tree_oid,
+                    &tree_dir,
+                )?;
+                Ok(MaterializedMerge::Clean(ExportedTreeGuard {
+                    path: tree_dir,
+                    tree_oid,
+                    _scratch: guard,
+                }))
+            }
+            1 => {
+                let mut lines = stdout.lines();
+                let tree_oid = lines.next().map(str::trim).map(ToOwned::to_owned);
+                let mut conflict_paths = Vec::new();
+                for line in lines {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    conflict_paths.push(trimmed.to_owned());
+                }
+                Ok(MaterializedMerge::Conflict {
+                    tree_oid,
+                    conflict_paths,
+                })
+            }
+            _ => Err(GitError::CommandFailed {
+                args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            }),
+        }
+    }
+
+    /// Export a single commit or tree OID from the mirror as plain read-only
+    /// files (no `.git` directory or Git hooks).
+    pub fn export_tree(&self, rev: &str) -> Result<ExportedTreeGuard, GitError> {
+        validate_safe_rev("rev", rev)?;
+        let tree_oid = self.rev_parse(&format!("{rev}^{{tree}}"))?;
+
+        let lease = self.open_disposable_lease()?;
+        lease.lock_shared()?;
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let scratch_root = self
+            .scratch_dir
+            .join(format!("tree-{}-{id}", std::process::id()));
+        let scratch_objects = scratch_root.join("objects");
+        let tree_dir = scratch_root.join("tree");
+        fs::create_dir_all(&scratch_objects)?;
+        let guard = ScratchGuard {
+            path: scratch_root,
+            _lease: lease,
+        };
+
+        let objects_dir = self.mirror_dir.join("objects");
+        export_tree_plain_readonly(
+            &self.mirror_dir,
+            &scratch_objects,
+            &objects_dir,
+            &tree_oid,
+            &tree_dir,
+        )?;
+        Ok(ExportedTreeGuard {
+            path: tree_dir,
+            tree_oid,
+            _scratch: guard,
+        })
+    }
+
+    /// Read a blob at `repo_path` from `rev` inside the mirror.
+    /// Returns `Ok(None)` if the path does not exist in `rev`.
+    pub fn read_blob(&self, rev: &str, repo_path: &str) -> Result<Option<Vec<u8>>, GitError> {
+        validate_safe_rev("rev", rev)?;
+        let normalized = validate_safe_repo_path(repo_path)?;
+        let spec = format!("{rev}:{normalized}");
+        let out = run_git(
+            Some(&self.mirror_dir),
+            &["cat-file", "-e", &spec],
+            None,
+            false,
+        )?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let cat = run_git(
+            Some(&self.mirror_dir),
+            &["cat-file", "blob", &spec],
+            None,
+            false,
+        )?;
+        if !cat.status.success() {
+            return Err(GitError::CommandFailed {
+                args: vec!["cat-file".to_owned(), "blob".to_owned(), spec],
+                stderr: String::from_utf8_lossy(&cat.stderr).into_owned(),
+            });
+        }
+        Ok(Some(cat.stdout))
+    }
+
+    /// List repository-relative paths changed by `head` relative to `base`
+    /// using three-dot diff (`base...head`), falling back to two-dot diff-tree
+    /// if histories are unrelated.
+    pub fn changed_paths(&self, base: &str, head: &str) -> Result<Vec<String>, GitError> {
+        validate_safe_rev("base", base)?;
+        validate_safe_rev("head", head)?;
+        let range = format!("{base}...{head}");
+        let out = run_git(
+            Some(&self.mirror_dir),
+            &["diff", "--name-only", &range, "--"],
+            None,
+            false,
+        )?;
+        let out = if out.status.success() {
+            out
+        } else {
+            let fallback = run_git(
+                Some(&self.mirror_dir),
+                &[
+                    "diff-tree",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-r",
+                    base,
+                    head,
+                ],
+                None,
+                false,
+            )?;
+            if !fallback.status.success() {
+                return Err(GitError::CommandFailed {
+                    args: vec![
+                        "diff".to_owned(),
+                        "--name-only".to_owned(),
+                        base.to_owned(),
+                        head.to_owned(),
+                    ],
+                    stderr: String::from_utf8_lossy(&fallback.stderr).into_owned(),
+                });
+            }
+            fallback
+        };
+
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|p| {
+                let normalized = p.replace('\\', "/");
+                normalized
+                    .strip_prefix("./")
+                    .unwrap_or(&normalized)
+                    .to_owned()
+            })
+            .collect())
+    }
+
     /// Resolve a ref or commit OID inside the mirror without modifying any repo.
     pub fn rev_parse(&self, rev: &str) -> Result<String, GitError> {
         validate_safe_rev("rev", rev)?;
@@ -510,6 +761,163 @@ pub(crate) fn validate_safe_rev(field: &str, value: &str) -> Result<(), GitError
     Ok(())
 }
 
+fn validate_safe_repo_path(path: &str) -> Result<String, GitError> {
+    let trimmed = path.trim().replace('\\', "/");
+    let stripped = trimmed.strip_prefix("./").unwrap_or(&trimmed);
+    if stripped.is_empty()
+        || stripped.starts_with('/')
+        || stripped.starts_with('-')
+        || stripped.contains('\0')
+        || stripped.split('/').any(|seg| seg == "..")
+    {
+        return Err(GitError::InvalidArg(format!(
+            "repo path must be a safe relative path: {path}"
+        )));
+    }
+    Ok(stripped.to_owned())
+}
+
+fn export_tree_plain_readonly(
+    mirror_dir: &Path,
+    scratch_objects: &Path,
+    mirror_objects: &Path,
+    tree_oid: &str,
+    dest_dir: &Path,
+) -> Result<(), GitError> {
+    if dest_dir.exists() {
+        remove_dir_force(dest_dir)?;
+    }
+    fs::create_dir_all(dest_dir)?;
+
+    let index_file = dest_dir.with_extension("idx");
+    let _ = fs::remove_file(&index_file);
+
+    let mut read_tree = safe_git_command(
+        Some(mirror_dir),
+        &["read-tree", tree_oid],
+        Some((scratch_objects, mirror_objects)),
+        false,
+    );
+    read_tree.env("GIT_INDEX_FILE", &index_file);
+    let read_out = read_tree.output()?;
+    if !read_out.status.success() {
+        let _ = fs::remove_file(&index_file);
+        return Err(GitError::CommandFailed {
+            args: vec!["read-tree".to_owned(), tree_oid.to_owned()],
+            stderr: String::from_utf8_lossy(&read_out.stderr).into_owned(),
+        });
+    }
+
+    let mut checkout = safe_git_command(
+        None,
+        &["checkout-index", "-a", "-f"],
+        Some((scratch_objects, mirror_objects)),
+        false,
+    );
+    checkout
+        .env("GIT_DIR", mirror_dir)
+        .env("GIT_WORK_TREE", dest_dir)
+        .env("GIT_INDEX_FILE", &index_file);
+    let checkout_out = checkout.output()?;
+    let _ = fs::remove_file(&index_file);
+
+    if !checkout_out.status.success() {
+        return Err(GitError::CommandFailed {
+            args: vec![
+                "checkout-index".to_owned(),
+                "-a".to_owned(),
+                "-f".to_owned(),
+            ],
+            stderr: String::from_utf8_lossy(&checkout_out.stderr).into_owned(),
+        });
+    }
+
+    // Strip any accidental `.git` directory or file if a tree contained one.
+    let dot_git = dest_dir.join(".git");
+    if dot_git.is_dir() {
+        remove_dir_force(&dot_git)?;
+    } else if dot_git.exists() {
+        let _ = fs::remove_file(&dot_git);
+    }
+
+    set_readonly_recursive(dest_dir)?;
+    Ok(())
+}
+
+fn set_readonly_recursive(path: &Path) -> Result<(), GitError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            set_readonly_recursive(&entry.path())?;
+        }
+        #[cfg(unix)]
+        {
+            let mut perms = meta.permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(path, perms)?;
+        }
+    } else {
+        let mut perms = meta.permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(path, perms)?;
+    }
+    Ok(())
+}
+
+fn make_writable_recursive(path: &Path) -> Result<(), GitError> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            if mode & 0o700 != 0o700 {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let _ = make_writable_recursive(&entry.path());
+            }
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            if mode & 0o600 != 0o600 {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o600));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn remove_children(dir: &Path) -> Result<(), GitError> {
     if !dir.exists() {
         return Ok(());
@@ -520,6 +928,7 @@ fn remove_children(dir: &Path) -> Result<(), GitError> {
         if path.is_dir() {
             remove_dir_force(&path)?;
         } else {
+            let _ = make_writable_recursive(&path);
             let _ = fs::remove_file(&path);
         }
     }
@@ -530,6 +939,7 @@ pub(crate) fn remove_dir_force(path: &Path) -> Result<(), GitError> {
     if !path.exists() {
         return Ok(());
     }
+    make_writable_recursive(path)?;
     fs::remove_dir_all(path)?;
     Ok(())
 }

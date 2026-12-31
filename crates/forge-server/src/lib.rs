@@ -10,5 +10,5 @@ pub use mcp::{
 pub use service::{
     CatchUpPlan, HOST_SYNC_BUDGET_MS, IDLE_MEMORY_BUDGET_BYTES, MAX_CONSECUTIVE_SLOW_RUNS,
     Notification, NotificationGate, NotifyKind, RegressionVerdict, ServiceCheckpoint,
-    check_perf_regression,
+    TrunkRepairSnapshot, check_perf_regression, evaluate_trunk_and_repairs,
 };

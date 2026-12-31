@@ -41,6 +41,9 @@ name = "forge-cli"
 version = "0.1.0"
 dependencies = [
  "forge-core",
+ "forge-eval",
+ "forge-git",
+ "forge-server",
  "serde_json",
 ]
 
@@ -56,6 +59,14 @@ name = "forge-core"
 version = "0.1.0"
 
 [[package]]
+name = "forge-eval"
+version = "0.1.0"
+dependencies = [
+ "forge-core",
+ "forge-git",
+]
+
+[[package]]
 name = "forge-git"
 version = "0.1.0"
 dependencies = [
@@ -67,6 +78,11 @@ dependencies = [
 [[package]]
 name = "forge-server"
 version = "0.1.0"
+dependencies = [
+ "forge-core",
+ "forge-eval",
+ "forge-git",
+]
 
 [[package]]
 name = "forge-store"

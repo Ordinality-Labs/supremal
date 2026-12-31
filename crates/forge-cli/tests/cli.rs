@@ -287,3 +287,145 @@ fn next_json_completes_under_200ms() {
         elapsed.as_millis()
     );
 }
+
+#[test]
+fn trunk_and_incident_evaluate_local_repo_and_report_repair_candidate() {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let root =
+        std::env::temp_dir().join(format!("supremal-cli-repair-{}-{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let source = root.join("source");
+    fs::create_dir_all(&source).unwrap();
+
+    let py = ["python3", "python"]
+        .into_iter()
+        .find(|exe| {
+            Command::new(exe)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+        .expect("python3 or python required");
+
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(&source)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    fs::create_dir_all(source.join("scripts")).unwrap();
+    fs::write(
+        source.join("supremal.toml"),
+        format!(
+            "[[trunk_check]]\nname = \"file-size-ratchet\"\nrun = [\"{py}\", \"{{tool}}/scripts/check.py\"]\nsubject = \"{{tree}}\"\nclass = \"whole-tree\"\ntimeout = \"30s\"\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        source.join("scripts/check.py"),
+        "import pathlib, sys\np = pathlib.Path(sys.argv[1]) / 'app.txt'\nif len(p.read_text().splitlines()) > 2:\n    sys.exit(1)\n",
+    )
+    .unwrap();
+    fs::write(source.join("app.txt"), "ok\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "trusted trunk"]);
+    let trusted = git(&["rev-parse", "HEAD"]);
+
+    fs::write(source.join("app.txt"), "1\n2\n3\n4\n").unwrap();
+    git(&["add", "app.txt"]);
+    git(&["commit", "-m", "break trunk"]);
+    let broken = git(&["rev-parse", "HEAD"]);
+
+    git(&["checkout", "-b", "pr-5092", &broken]);
+    fs::write(source.join("app.txt"), "1\n").unwrap();
+    git(&["add", "app.txt"]);
+    git(&["commit", "-m", "fix app"]);
+    let fix_rev = git(&["rev-parse", "HEAD"]);
+
+    let repo_arg = source.to_string_lossy().into_owned();
+    let cand_arg = format!("5092:{fix_rev}:200");
+
+    // sup trunk --repo ... --json reports broken trunk and Found repair PR #5092, exiting 0.
+    let trunk_out = run(&[
+        "trunk",
+        "--repo",
+        &repo_arg,
+        "--trusted-trunk",
+        &trusted,
+        "--trunk",
+        &broken,
+        "--failing-file",
+        "app.txt",
+        "--candidate",
+        &cand_arg,
+        "--json",
+    ]);
+    assert_eq!(trunk_out.status.code(), Some(0));
+    let trunk_json: serde_json::Value = serde_json::from_slice(&trunk_out.stdout).unwrap();
+    assert_eq!(trunk_json["schema"], "ordinality.forge.v1");
+    assert_eq!(trunk_json["command"], "trunk");
+    assert_eq!(trunk_json["ok"], true);
+    assert_eq!(trunk_json["data"]["health"], "broken");
+    assert_eq!(trunk_json["data"]["repairs"][0]["status"], "found");
+    assert_eq!(trunk_json["data"]["repairs"][0]["pr_number"], 5092);
+    assert_eq!(trunk_json["data"]["repairs"][0]["revision"], fix_rev);
+
+    // sup trunk --fail-on broken exits 1 when trunk is broken.
+    let fail_out = run(&[
+        "trunk",
+        "--repo",
+        &repo_arg,
+        "--trusted-trunk",
+        &trusted,
+        "--trunk",
+        &broken,
+        "--fail-on",
+        "broken",
+    ]);
+    assert_eq!(fail_out.status.code(), Some(1));
+
+    // sup incident --repo ... --json reports the open incident and repair candidate.
+    let inc_out = run(&[
+        "incident",
+        "--repo",
+        &repo_arg,
+        "--trusted-trunk",
+        &trusted,
+        "--trunk",
+        &broken,
+        "--failing-file",
+        "app.txt",
+        "--candidate",
+        &cand_arg,
+        "--json",
+    ]);
+    assert_eq!(inc_out.status.code(), Some(0));
+    let inc_json: serde_json::Value = serde_json::from_slice(&inc_out.stdout).unwrap();
+    assert_eq!(inc_json["command"], "incident");
+    assert_eq!(inc_json["ok"], true);
+    assert_eq!(
+        inc_json["data"]["open_incidents"][0]["check"],
+        "file-size-ratchet"
+    );
+    assert_eq!(
+        inc_json["data"]["open_incidents"][0]["repair"]["status"],
+        "found"
+    );
+    assert_eq!(
+        inc_json["data"]["open_incidents"][0]["repair"]["pr_number"],
+        5092
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

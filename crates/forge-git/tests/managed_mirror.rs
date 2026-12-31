@@ -327,6 +327,127 @@ fn rejects_option_injection_arguments() {
         mirror.trial_merge("--help", "HEAD"),
         Err(GitError::InvalidArg(_))
     ));
+    assert!(matches!(
+        mirror.trial_merge_export("--help", "HEAD"),
+        Err(GitError::InvalidArg(_))
+    ));
+    assert!(matches!(
+        mirror.read_blob("HEAD", "../escape"),
+        Err(GitError::InvalidArg(_))
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn trial_merge_export_materializes_readonly_plain_tree_and_cleans_up_on_drop() {
+    use forge_git::MaterializedMerge;
+
+    let root = temp_dir("merge-export");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    let base = init_repo(&source);
+
+    // Branch a: updates hello.txt and adds dir/a.txt
+    git_ok(&source, &["checkout", "-b", "branch-a"]);
+    fs::write(source.join("hello.txt"), "from-a\n").unwrap();
+    fs::create_dir_all(source.join("dir")).unwrap();
+    fs::write(source.join("dir/a.txt"), "alpha\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "a"]);
+    let commit_a = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Branch b: adds dir/b.txt (merges cleanly with branch-a)
+    git_ok(&source, &["checkout", "-b", "branch-b", &base]);
+    fs::create_dir_all(source.join("dir")).unwrap();
+    fs::write(source.join("dir/b.txt"), "beta\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "b"]);
+    let commit_b = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Branch c: conflicts with branch-a on hello.txt
+    git_ok(&source, &["checkout", "-b", "branch-c", &base]);
+    fs::write(source.join("hello.txt"), "from-c\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "c"]);
+    let commit_c = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "export-repo", &source).unwrap();
+
+    // Clean merge exports plain read-only files with no .git directory.
+    let exported = match mirror.trial_merge_export(&commit_a, &commit_b).unwrap() {
+        MaterializedMerge::Clean(guard) => guard,
+        MaterializedMerge::Conflict { conflict_paths, .. } => {
+            panic!("expected clean merge, got conflicts: {conflict_paths:?}")
+        }
+    };
+
+    let exported_path = exported.path().to_path_buf();
+    assert!(!exported.tree_oid().is_empty());
+    assert!(!exported_path.join(".git").exists());
+    assert_eq!(
+        fs::read_to_string(exported_path.join("hello.txt")).unwrap(),
+        "from-a\n"
+    );
+    assert_eq!(
+        fs::read_to_string(exported_path.join("dir/a.txt")).unwrap(),
+        "alpha\n"
+    );
+    assert_eq!(
+        fs::read_to_string(exported_path.join("dir/b.txt")).unwrap(),
+        "beta\n"
+    );
+    assert!(
+        fs::metadata(exported_path.join("hello.txt"))
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+
+    // While the guard is live, cleanup_stale must respect the disposable lease.
+    mirror.cleanup_stale().unwrap();
+    assert!(exported_path.join("hello.txt").exists());
+
+    // Dropping the guard removes both the exported files and the scratch object dir.
+    drop(exported);
+    assert!(!exported_path.exists());
+    assert!(fs::read_dir(mirror.scratch_dir()).unwrap().next().is_none());
+
+    // Conflict cleans up scratch immediately and returns conflict paths.
+    match mirror.trial_merge_export(&commit_a, &commit_c).unwrap() {
+        MaterializedMerge::Conflict { conflict_paths, .. } => {
+            assert!(conflict_paths.contains(&"hello.txt".to_owned()));
+        }
+        MaterializedMerge::Clean(_) => panic!("expected merge conflict"),
+    }
+    assert!(fs::read_dir(mirror.scratch_dir()).unwrap().next().is_none());
+
+    // read_blob and changed_paths work against the mirror.
+    assert_eq!(
+        mirror.read_blob(&commit_a, "dir/a.txt").unwrap(),
+        Some(b"alpha\n".to_vec())
+    );
+    assert_eq!(mirror.read_blob(&commit_a, "missing.txt").unwrap(), None);
+    let changed = mirror.changed_paths(&commit_a, &commit_b).unwrap();
+    assert_eq!(changed, vec!["dir/b.txt".to_owned()]);
+
+    // Stale read-only scratch directory from a simulated crash is cleaned up.
+    let stale_ro = mirror.scratch_dir().join("export-crashed-1").join("tree");
+    fs::create_dir_all(&stale_ro).unwrap();
+    let stale_file = stale_ro.join("locked.txt");
+    fs::write(&stale_file, "stale").unwrap();
+    let mut perms = fs::metadata(&stale_file).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&stale_file, perms).unwrap();
+    #[cfg(unix)]
+    {
+        let mut dir_perms = fs::metadata(&stale_ro).unwrap().permissions();
+        dir_perms.set_readonly(true);
+        fs::set_permissions(&stale_ro, dir_perms).unwrap();
+    }
+    mirror.cleanup_stale().unwrap();
+    assert!(fs::read_dir(mirror.scratch_dir()).unwrap().next().is_none());
 
     let _ = fs::remove_dir_all(&root);
 }

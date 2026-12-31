@@ -5,5 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+forge-core = { path = "../forge-core" }
+forge-eval = { path = "../forge-eval" }
+forge-git = { path = "../forge-git" }
+
 [lints]
 workspace = true
