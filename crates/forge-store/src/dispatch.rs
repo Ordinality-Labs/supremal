@@ -235,7 +235,10 @@ mod tests {
         let old = SqliteStore::open(&db).unwrap();
         old.conn
             .execute_batch(
-                "DROP TABLE dispatched_runs;
+                "DROP TABLE spending_jobs;
+                 DROP TABLE spending_credits;
+                 DROP TABLE spending_budgets;
+                 DROP TABLE dispatched_runs;
                  DELETE FROM schema_migrations WHERE version >= 16;
                  PRAGMA user_version = 15;",
             )
