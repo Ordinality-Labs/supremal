@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
-    RevisionRecord, TransportError, TrunkTip,
+    RequestPriority, RevisionRecord, TransportError, TrunkTip,
 };
 
 /// Executes GraphQL queries through the installed `gh` CLI.
@@ -77,12 +77,24 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         self.transport
     }
 
-    /// Read the trunk branch tip commit and all its check runs.
+    /// Read the trunk branch tip commit and all its check runs at foreground priority.
     pub fn fetch_trunk_tip(
         &mut self,
         owner: &str,
         repo: &str,
         branch: &str,
+        now_ms: i64,
+    ) -> FetchOutcome<TrunkTip> {
+        self.fetch_trunk_tip_with_priority(owner, repo, branch, RequestPriority::Foreground, now_ms)
+    }
+
+    /// Read the trunk branch tip commit and all its check runs using an explicit request priority.
+    pub fn fetch_trunk_tip_with_priority(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        priority: RequestPriority,
         now_ms: i64,
     ) -> FetchOutcome<TrunkTip> {
         let mut cursor: Option<String> = None;
@@ -93,7 +105,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         let mut partial_reason: Option<String> = None;
 
         loop {
-            if !self.budget.can_spend(1, now_ms) {
+            if !self.budget.can_spend_for(1, priority, now_ms) {
                 return if let Some(oid) = oid {
                     FetchOutcome::Partial {
                         value: TrunkTip {
@@ -103,15 +115,14 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                             checks,
                             checks_complete: false,
                         },
-                        reason: "hourly API budget exhausted before finishing trunk check pages"
-                            .to_owned(),
+                        reason: self.budget_denied_message(priority, Some("trunk check pages")),
                         fetched_at_ms: now_ms,
                     }
                 } else {
                     FetchOutcome::RateLimited {
                         remaining: self.budget.remaining_budget(),
                         reset_at: None,
-                        message: "local hourly API budget exhausted".to_owned(),
+                        message: self.budget_denied_message(priority, None),
                         fetched_at_ms: now_ms,
                     }
                 };
@@ -224,17 +235,29 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         }
     }
 
-    /// Read open pull requests with all check pages (including >100 checks).
+    /// Read open pull requests with all check pages (including >100 checks) at foreground priority.
     pub fn fetch_open_changes(
         &mut self,
         owner: &str,
         repo: &str,
         now_ms: i64,
     ) -> FetchOutcome<Vec<ProposalRecord>> {
-        self.fetch_changes_by_state(owner, repo, "OPEN", None, now_ms)
+        self.fetch_open_changes_with_priority(owner, repo, RequestPriority::Foreground, now_ms)
     }
 
-    /// Read closed or merged pull requests on demand.
+    /// Read open pull requests with all check pages (including >100 checks) using an explicit
+    /// request priority.
+    pub fn fetch_open_changes_with_priority(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        priority: RequestPriority,
+        now_ms: i64,
+    ) -> FetchOutcome<Vec<ProposalRecord>> {
+        self.fetch_changes_by_state(owner, repo, "OPEN", None, priority, now_ms)
+    }
+
+    /// Read closed or merged pull requests on demand at `RequestPriority::History`.
     pub fn fetch_closed_history(
         &mut self,
         owner: &str,
@@ -242,7 +265,14 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         max_items: usize,
         now_ms: i64,
     ) -> FetchOutcome<Vec<ProposalRecord>> {
-        self.fetch_changes_by_state(owner, repo, "CLOSED, MERGED", Some(max_items), now_ms)
+        self.fetch_changes_by_state(
+            owner,
+            repo,
+            "CLOSED, MERGED",
+            Some(max_items),
+            RequestPriority::History,
+            now_ms,
+        )
     }
 
     fn fetch_changes_by_state(
@@ -251,6 +281,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         repo: &str,
         states: &str,
         max_items: Option<usize>,
+        priority: RequestPriority,
         now_ms: i64,
     ) -> FetchOutcome<Vec<ProposalRecord>> {
         let mut cursor: Option<String> = None;
@@ -258,18 +289,18 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         let mut partial_reasons = Vec::new();
 
         loop {
-            if !self.budget.can_spend(1, now_ms) {
+            if !self.budget.can_spend_for(1, priority, now_ms) {
                 return if proposals.is_empty() {
                     FetchOutcome::RateLimited {
                         remaining: self.budget.remaining_budget(),
                         reset_at: None,
-                        message: "local hourly API budget exhausted".to_owned(),
+                        message: self.budget_denied_message(priority, None),
                         fetched_at_ms: now_ms,
                     }
                 } else {
                     FetchOutcome::Partial {
                         value: proposals,
-                        reason: "hourly API budget exhausted before finishing PR pages".to_owned(),
+                        reason: self.budget_denied_message(priority, Some("PR pages")),
                         fetched_at_ms: now_ms,
                     }
                 };
@@ -331,6 +362,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                                     repo,
                                     head_oid,
                                     cursor.to_owned(),
+                                    priority,
                                     now_ms,
                                 ),
                                 None if contexts.is_null() => {
@@ -403,15 +435,16 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         repo: &str,
         oid: &str,
         cursor: String,
+        priority: RequestPriority,
         now_ms: i64,
     ) -> (Vec<CheckEntry>, Option<String>) {
         let mut collected = Vec::new();
         let mut cursor = Some(cursor);
         while let Some(cur) = cursor.take() {
-            if !self.budget.can_spend(1, now_ms) {
+            if !self.budget.can_spend_for(1, priority, now_ms) {
                 return (
                     collected,
-                    Some("hourly API budget exhausted before finishing check pages".to_owned()),
+                    Some(self.budget_denied_message(priority, Some("check pages"))),
                 );
             }
             let query = checks_page_query(owner, repo, oid, &cur);
@@ -461,6 +494,29 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             }
         }
         (collected, None)
+    }
+
+    fn budget_denied_message(&self, priority: RequestPriority, stage: Option<&str>) -> String {
+        if priority != RequestPriority::Foreground && self.budget.is_remote_low() {
+            return match stage {
+                Some(stage) => format!(
+                    "GitHub remaining API allowance is low; budget reserved for higher-priority requests before finishing {stage}"
+                ),
+                None => "GitHub remaining API allowance is low; budget reserved for higher-priority requests".to_owned(),
+            };
+        }
+        if priority != RequestPriority::Foreground && self.budget.remaining_budget() >= 1 {
+            return match stage {
+                Some(stage) => format!(
+                    "local hourly API budget reserved for higher-priority requests before finishing {stage}"
+                ),
+                None => "local hourly API budget reserved for higher-priority requests".to_owned(),
+            };
+        }
+        match stage {
+            Some(stage) => format!("hourly API budget exhausted before finishing {stage}"),
+            None => "local hourly API budget exhausted".to_owned(),
+        }
     }
 }
 

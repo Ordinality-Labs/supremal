@@ -12,7 +12,8 @@ pub use mergify::{
     parse_live_status_json, summarize_dequeue_reasons,
 };
 pub use model::{
-    CheckEntry, DEFAULT_HOURLY_BUDGET, FetchOutcome, GraphQlTransport,
-    OPEN_CHANGES_POLL_INTERVAL_MS, ProposalRecord, RateBudget, RateLimitSnapshot, RevisionRecord,
+    CheckEntry, DEFAULT_FOREGROUND_RESERVE_PCT, DEFAULT_HISTORY_FLOOR_PCT, DEFAULT_HOURLY_BUDGET,
+    FetchOutcome, GraphQlTransport, OPEN_CHANGES_POLL_INTERVAL_MS, ProposalRecord,
+    REMOTE_LOW_THRESHOLD, RateBudget, RateLimitSnapshot, RequestPriority, RevisionRecord,
     TRUNK_POLL_INTERVAL_MS, TransportError, TrunkTip, merge_revisions,
 };

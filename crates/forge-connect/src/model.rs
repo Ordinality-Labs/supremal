@@ -4,10 +4,28 @@ use std::fmt;
 
 /// Default hourly GraphQL point budget (20% of GitHub's 5,000 pts/hr).
 pub const DEFAULT_HOURLY_BUDGET: u32 = 1_000;
+/// Default percentage of `hourly_limit` reserved for `Foreground` requests (200 pts of 1,000).
+pub const DEFAULT_FOREGROUND_RESERVE_PCT: u32 = 20;
+/// Default percentage of `hourly_limit` below which `History` requests stop (350 pts of 1,000).
+pub const DEFAULT_HISTORY_FLOOR_PCT: u32 = 35;
+/// GitHub remote remaining quota threshold below which non-foreground requests are blocked
+/// and polling slows down.
+pub const REMOTE_LOW_THRESHOLD: u32 = 500;
 /// Trunk tip poll interval: 30 seconds.
 pub const TRUNK_POLL_INTERVAL_MS: u64 = 30_000;
 /// Open changes and latest checks poll interval: 60 seconds.
 pub const OPEN_CHANGES_POLL_INTERVAL_MS: u64 = 60_000;
+
+/// Priority tier for connector API requests, ordered from highest to lowest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestPriority {
+    /// Interactive developer commands that retain dedicated API headroom.
+    Foreground,
+    /// Steady-state background polling (trunk tip and open changes).
+    Background,
+    /// On-demand closed/merged history backfills.
+    History,
+}
 
 /// Outcome returned by every connector read. Never conflates missing, denied,
 /// deleted, partial, rate-limited, or stale data with an empty or clean result.
@@ -75,19 +93,59 @@ pub struct RateLimitSnapshot {
     pub reset_at: Option<String>,
 }
 
-/// Enforces Supremal's default 1,000 points/hour polling budget.
+/// Enforces Supremal's default 1,000 points/hour polling budget with priority reserve floors.
 #[derive(Debug, Clone)]
 pub struct RateBudget {
     hourly_limit: u32,
+    foreground_reserve: u32,
+    history_floor: u32,
     window_start_ms: i64,
     spent: u32,
     last_remaining: Option<u32>,
 }
 
+const fn pct_of(limit: u32, pct: u32) -> u32 {
+    ((limit as u64 * pct as u64) / 100) as u32
+}
+
 impl RateBudget {
     pub const fn new(hourly_limit: u32, window_start_ms: i64) -> Self {
+        Self::with_reserves(
+            hourly_limit,
+            window_start_ms,
+            pct_of(hourly_limit, DEFAULT_FOREGROUND_RESERVE_PCT),
+            pct_of(hourly_limit, DEFAULT_HISTORY_FLOOR_PCT),
+        )
+    }
+
+    /// Construct a `RateBudget` with explicit reserve floors for `Background` (`foreground_reserve`)
+    /// and `History` (`history_floor`). Invalid thresholds are clamped safely into
+    /// `0 <= foreground_reserve <= history_floor <= hourly_limit`.
+    pub const fn with_reserves(
+        hourly_limit: u32,
+        window_start_ms: i64,
+        foreground_reserve: u32,
+        history_floor: u32,
+    ) -> Self {
+        let clamped_fg = if foreground_reserve > hourly_limit {
+            hourly_limit
+        } else {
+            foreground_reserve
+        };
+        let clamped_history = if history_floor > hourly_limit {
+            hourly_limit
+        } else {
+            history_floor
+        };
+        let history_floor = if clamped_history < clamped_fg {
+            clamped_fg
+        } else {
+            clamped_history
+        };
         Self {
             hourly_limit,
+            foreground_reserve: clamped_fg,
+            history_floor,
             window_start_ms,
             spent: 0,
             last_remaining: None,
@@ -106,12 +164,34 @@ impl RateBudget {
         self.hourly_limit
     }
 
+    pub const fn foreground_reserve(&self) -> u32 {
+        self.foreground_reserve
+    }
+
+    pub const fn history_floor(&self) -> u32 {
+        self.history_floor
+    }
+
+    pub const fn reserve_floor(&self, priority: RequestPriority) -> u32 {
+        match priority {
+            RequestPriority::Foreground => 0,
+            RequestPriority::Background => self.foreground_reserve,
+            RequestPriority::History => self.history_floor,
+        }
+    }
+
     pub fn remaining_budget(&self) -> u32 {
         self.hourly_limit.saturating_sub(self.spent)
     }
 
     pub fn last_remaining(&self) -> Option<u32> {
         self.last_remaining
+    }
+
+    /// Returns true when GitHub's last reported remaining quota is below `REMOTE_LOW_THRESHOLD`.
+    pub fn is_remote_low(&self) -> bool {
+        self.last_remaining
+            .is_some_and(|rem| rem < REMOTE_LOW_THRESHOLD)
     }
 
     fn maybe_reset_window(&mut self, now_ms: i64) {
@@ -122,8 +202,20 @@ impl RateBudget {
     }
 
     pub fn can_spend(&mut self, cost: u32, now_ms: i64) -> bool {
+        self.can_spend_for(cost, RequestPriority::Foreground, now_ms)
+    }
+
+    pub fn can_spend_for(&mut self, cost: u32, priority: RequestPriority, now_ms: i64) -> bool {
         self.maybe_reset_window(now_ms);
-        self.spent.saturating_add(cost) <= self.hourly_limit
+        if priority != RequestPriority::Foreground && self.is_remote_low() {
+            return false;
+        }
+        let max_spend = self
+            .hourly_limit
+            .saturating_sub(self.reserve_floor(priority));
+        self.spent
+            .checked_add(cost)
+            .is_some_and(|next| next <= max_spend)
     }
 
     pub fn record(&mut self, snapshot: &RateLimitSnapshot, now_ms: i64) {
@@ -139,7 +231,7 @@ impl RateBudget {
             .saturating_mul(100)
             .checked_div(self.hourly_limit)
             .unwrap_or(0);
-        let remote_low = self.last_remaining.is_some_and(|rem| rem < 500);
+        let remote_low = self.is_remote_low();
         if budget_pct <= 10 || remote_low {
             4
         } else if budget_pct <= 25 {
