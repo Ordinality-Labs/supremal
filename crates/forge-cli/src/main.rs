@@ -8,6 +8,7 @@ use forge_server::views::{self, redact_secrets};
 
 mod auth;
 mod claim;
+mod classify;
 mod diff;
 mod fixture;
 mod packet;
@@ -47,6 +48,7 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "auth" => return auth::run(&args[1..]),
+        "classify" => return classify::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),

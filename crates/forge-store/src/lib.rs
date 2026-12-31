@@ -4,6 +4,7 @@
 //! added in F5 without leaking SQLite details.
 
 mod automation;
+pub mod ci_evidence;
 pub mod claim;
 mod credentials;
 pub mod error;
