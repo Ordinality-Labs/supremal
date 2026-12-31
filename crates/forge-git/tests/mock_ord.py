@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import sys
+import time
 
 scenario, *args = sys.argv[1:]
 assert args.pop() == "--json", args
@@ -14,6 +15,8 @@ exit_code = 0
 if command == "status":
     assert args == ["status", "--no-snapshot"]
     assert not Path(".ord").is_dir()
+    if scenario == "slow-status":
+        time.sleep(30)
     data = {}
     if scenario == "unknown":
         envelope["schema"] = "ordinality.cli.v2"

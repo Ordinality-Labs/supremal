@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use forge_core::vcs::{
     DisagreementKind, PairVerdict, RehearsalOutcome, VcsKind, compare_rehearsal_outcomes,
@@ -12,6 +13,18 @@ use forge_git::vcs::{VcsAdapter, VcsError, detect_adapter};
 use forge_git::{RehearsalLimits, rehearse};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn a_hung_ordinality_command_returns_within_the_budget() {
+    let repo = Repo::new();
+    let adapter = ord("slow-status").with_timeout(Duration::from_secs(1));
+    let started = Instant::now();
+    assert!(matches!(
+        adapter.probe(&repo.0),
+        Err(VcsError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut
+    ));
+    assert!(started.elapsed() < Duration::from_secs(8));
+}
 
 struct Repo(PathBuf);
 

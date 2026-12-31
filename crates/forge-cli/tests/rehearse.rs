@@ -167,6 +167,21 @@ fn run_with_mock_ord(repo: &Repo, scenario: &str, args: &[&str], exit_code: i32)
 }
 
 #[test]
+fn exhausted_rehearsal_budget_skips_ordinality() {
+    let repo = Repo::new();
+    let report = json(
+        &run_with_mock_ord(&repo, "unknown", &["--json", "--timeout-secs", "0"], 2),
+        "rehearse",
+        false,
+    );
+    assert_eq!(report["status"], "incomplete");
+    assert_eq!(
+        report["ord_rehearsal_incomplete_reason"],
+        "Ordinality rehearsal time limit reached"
+    );
+}
+
+#[test]
 fn shows_ordinality_alongside_git_only_for_colocated_repositories() {
     let repo = Repo::new();
     repo.branch("first", "first\n");

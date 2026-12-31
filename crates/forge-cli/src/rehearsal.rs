@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use forge_core::next_step::{Actor, ChangeState, NextStep, decide_next_step};
 use forge_core::vcs::{
@@ -108,6 +108,7 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
         Ok(store) => store.map(PersistentCache::new),
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
+    let started = Instant::now();
     let result = forge_git::rehearse(
         options.repo,
         &trunk,
@@ -128,7 +129,11 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
     if command == "next" {
         return output_next(&options, &heads, &labels, &report);
     }
-    let ord = match ord_rehearsal(options.repo, &trunk, &report.pairs) {
+    let remaining = options
+        .limits
+        .max_duration
+        .saturating_sub(started.elapsed());
+    let ord = match ord_rehearsal(options.repo, &trunk, &report, remaining) {
         Ok(ord) => ord,
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
@@ -138,17 +143,50 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
 struct OrdRehearsal {
     pairs: Vec<PairVerdict>,
     disagreements: Vec<RehearsalDisagreement>,
+    complete: bool,
+    incomplete_reason: Option<&'static str>,
+}
+
+impl OrdRehearsal {
+    fn timed_out() -> Self {
+        Self {
+            pairs: Vec::new(),
+            disagreements: Vec::new(),
+            complete: false,
+            incomplete_reason: Some("Ordinality rehearsal time limit reached"),
+        }
+    }
 }
 
 fn ord_rehearsal(
     repo: &Path,
     trunk: &str,
-    pairs: &[Comparison],
+    report: &Rehearsal,
+    remaining: Duration,
 ) -> Result<Option<OrdRehearsal>, VcsError> {
-    let ord = std::env::var_os("SUP_ORD_BIN").map_or_else(OrdinalityAdapter::new, |bin| {
-        OrdinalityAdapter::with_command(bin, [] as [&str; 0])
-    });
-    let adapter = detect_adapter(repo, &ord)?;
+    if report.coverage.hit_time_limit || remaining.is_zero() {
+        return Ok(Some(OrdRehearsal::timed_out()));
+    }
+    let ord = std::env::var_os("SUP_ORD_BIN")
+        .map_or_else(OrdinalityAdapter::new, |bin| {
+            OrdinalityAdapter::with_command(bin, [] as [&str; 0])
+        })
+        .with_timeout(remaining);
+    match compare_ordinality_rehearsal(repo, trunk, &report.pairs, &ord) {
+        Err(VcsError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut => {
+            Ok(Some(OrdRehearsal::timed_out()))
+        }
+        result => result,
+    }
+}
+
+fn compare_ordinality_rehearsal(
+    repo: &Path,
+    trunk: &str,
+    pairs: &[Comparison],
+    ord: &OrdinalityAdapter,
+) -> Result<Option<OrdRehearsal>, VcsError> {
+    let adapter = detect_adapter(repo, ord)?;
     let mut seen = HashSet::new();
     let heads = pairs
         .iter()
@@ -176,9 +214,14 @@ fn ord_rehearsal(
     let disagreements = compare_rehearsal_outcomes(&git, "ord", &ord_pairs);
     let git_pairs: HashSet<_> = git.iter().map(PairVerdict::unordered_key).collect();
     ord_pairs.retain(|pair| git_pairs.contains(&pair.unordered_key()));
+    let complete = ord_pairs
+        .iter()
+        .all(|pair| !matches!(pair.outcome, RehearsalOutcome::Error { .. }));
     Ok(Some(OrdRehearsal {
         pairs: ord_pairs,
         disagreements,
+        complete,
+        incomplete_reason: None,
     }))
 }
 
@@ -251,12 +294,7 @@ fn output_rehearsal(
     ord: Option<&OrdRehearsal>,
 ) -> ExitCode {
     let coverage = &report.coverage;
-    let complete = coverage.complete()
-        && ord.is_none_or(|ord| {
-            ord.pairs
-                .iter()
-                .all(|pair| !matches!(pair.outcome, RehearsalOutcome::Error { .. }))
-        });
+    let complete = coverage.complete() && ord.is_none_or(|ord| ord.complete);
     let conflicts = report
         .trunk
         .iter()
@@ -292,6 +330,9 @@ fn output_rehearsal(
             });
         }
         if let Some(ord) = ord {
+            if let Some(reason) = ord.incomplete_reason {
+                data["ord_rehearsal_incomplete_reason"] = json!(reason);
+            }
             data["ord_rehearsal"] = json!(
                 ord.pairs
                     .iter()
@@ -356,6 +397,9 @@ fn output_rehearsal(
             );
         }
         if let Some(ord) = ord {
+            if let Some(reason) = ord.incomplete_reason {
+                println!("{reason}.");
+            }
             println!("Ordinality rehearsal: {} pair(s).", ord.pairs.len());
             for pair in &ord.pairs {
                 println!(

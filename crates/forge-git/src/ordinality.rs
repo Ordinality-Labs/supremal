@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use forge_core::vcs::{
     AgentRunLink, PairVerdict, RehearsalOutcome, RevisionRecord, UndoExplanation, UndoLocalAction,
@@ -22,6 +25,7 @@ const UNDO_SCHEMA: &str = "pqvcs/undo/v1";
 pub struct OrdinalityAdapter {
     program: Result<Option<OsString>, io::ErrorKind>,
     prefix_args: Vec<OsString>,
+    budget: Option<(Instant, Duration)>,
 }
 
 impl Default for OrdinalityAdapter {
@@ -35,6 +39,7 @@ impl OrdinalityAdapter {
         Self {
             program: Ok(None),
             prefix_args: Vec::new(),
+            budget: None,
         }
     }
 
@@ -54,7 +59,14 @@ impl OrdinalityAdapter {
                 .into_iter()
                 .map(|arg| arg.as_ref().to_owned())
                 .collect(),
+            budget: None,
         }
+    }
+
+    /// Shares one time budget across all calls through this adapter.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.budget = Some((Instant::now(), timeout));
+        self
     }
 
     pub fn probe(&self, repo: &Path) -> Result<bool, VcsError> {
@@ -84,7 +96,8 @@ impl OrdinalityAdapter {
                     "ord was not found on PATH",
                 ))
             })?;
-        let out = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .current_dir(repo)
             .args(&self.prefix_args)
             .args(args)
@@ -92,9 +105,12 @@ impl OrdinalityAdapter {
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .env_remove("GIT_ASKPASS")
-            .env_remove("SSH_ASKPASS")
-            .output()
-            .map_err(VcsError::Io)?;
+            .env_remove("SSH_ASKPASS");
+        let out = match self.budget {
+            Some((started, timeout)) => timed_output(&mut command, started, timeout),
+            None => command.output(),
+        }
+        .map_err(VcsError::Io)?;
         let bytes = if out.stdout.is_empty() {
             &out.stderr
         } else {
@@ -143,6 +159,61 @@ impl OrdinalityAdapter {
             ))),
         }
     }
+}
+
+fn timed_output(command: &mut Command, started: Instant, timeout: Duration) -> io::Result<Output> {
+    let remaining = || timeout.saturating_sub(started.elapsed());
+    let timed_out = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Ordinality rehearsal time limit reached",
+        )
+    };
+    if remaining().is_zero() {
+        return Err(timed_out());
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = tx.send(result);
+        });
+        rx
+    }
+    let stdout = drain(child.stdout.take().expect("piped stdout"));
+    let stderr = drain(child.stderr.take().expect("piped stderr"));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if !remaining().is_zero() => {
+                thread::park_timeout(remaining().min(Duration::from_millis(10)));
+            }
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(result.err().unwrap_or_else(timed_out));
+            }
+        }
+    };
+    let receive = |rx: mpsc::Receiver<io::Result<Vec<u8>>>| {
+        rx.recv_timeout(remaining()).map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => timed_out(),
+            mpsc::RecvTimeoutError::Disconnected => {
+                io::Error::other("Ordinality output reader stopped")
+            }
+        })?
+    };
+    Ok(Output {
+        status,
+        stdout: receive(stdout)?,
+        stderr: receive(stderr)?,
+    })
 }
 
 impl VcsAdapter for OrdinalityAdapter {
