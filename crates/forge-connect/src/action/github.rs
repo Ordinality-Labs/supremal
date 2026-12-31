@@ -2,11 +2,200 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use forge_core::action::{ActionKind, ActionPreview, ActionTarget};
+use forge_git::refresh::RehearsedRefresh;
+use forge_git::safe_git_command;
+use forge_store::{ActionRecord, SqliteStore};
 use serde_json::{Value, json};
 
 use crate::TransportError;
 
-use super::ActionTransport;
+use super::{ActionConditions, ActionError, ActionPipeline, ActionRequest, ActionTransport};
+
+pub struct GitHubRefresh<'a> {
+    github: GhCliActionTransport,
+    rehearsal: &'a RehearsedRefresh,
+    target: ActionTarget,
+    branch: String,
+}
+
+impl<'a> GitHubRefresh<'a> {
+    pub fn new(
+        account: &str,
+        repo: &str,
+        pull: u64,
+        branch: &str,
+        rehearsal: &'a RehearsedRefresh,
+    ) -> Result<Self, TransportError> {
+        repository(repo)?;
+        if pull == 0 || !branch.starts_with("refs/heads/") {
+            return Err(failed("expected a pull request and full branch ref"));
+        }
+        let output = safe_git_command(None, &["check-ref-format", branch], None, false)
+            .output()
+            .map_err(|_| failed("could not validate branch ref"))?;
+        if !output.status.success() {
+            return Err(failed("invalid branch ref"));
+        }
+        Ok(Self {
+            github: GhCliActionTransport::new(account),
+            rehearsal,
+            target: ActionTarget {
+                repository: repo.to_owned(),
+                subject: format!("pull/{pull}"),
+            },
+            branch: branch.to_owned(),
+        })
+    }
+
+    pub fn preview(&self, idempotency_key: &str) -> ActionPreview {
+        ActionPreview {
+            account: self.github.account.clone(),
+            target: self.target.clone(),
+            expected_revision: self.rehearsal.head().to_owned(),
+            effect: format!(
+                "{} <- {} (resolve rehearsal conflict against {})",
+                self.branch,
+                self.rehearsal.candidate(),
+                self.rehearsal.trunk()
+            ),
+            cost: "restarts branch checks and may lose its queue position".to_owned(),
+            action_class: ActionKind::PushBranch.class(),
+            action_kind: ActionKind::PushBranch,
+            idempotency_key: idempotency_key.to_owned(),
+        }
+    }
+
+    pub fn execute(
+        &self,
+        store: &mut SqliteStore,
+        request: &ActionRequest,
+        conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
+    ) -> Result<ActionRecord, ActionError> {
+        self.validate_preview(&request.preview)?;
+        ActionPipeline::new(store, &RefreshTransport(self)).execute(request, conditions)
+    }
+
+    fn validate_preview(&self, preview: &ActionPreview) -> Result<(), TransportError> {
+        if preview.is_complete() && preview == &self.preview(&preview.idempotency_key) {
+            Ok(())
+        } else {
+            Err(failed("preview does not match the rehearsed refresh"))
+        }
+    }
+
+    fn pull(&self) -> Result<Value, TransportError> {
+        let (_, number) = subject(&self.target.subject)?;
+        self.github.require_account()?;
+        gh_api(
+            "GET",
+            &format!("repos/{}/pulls/{number}", self.target.repository),
+            false,
+            None,
+        )
+    }
+
+    fn eligible_target(&self, pull: &Value) -> bool {
+        let repo_matches = |actual: &Value| {
+            actual
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&self.target.repository))
+        };
+        repo_matches(&pull["head"]["repo"]["full_name"])
+            && repo_matches(&pull["base"]["repo"]["full_name"])
+            && pull["state"].as_str() == Some("open")
+            && pull["head"]["ref"].as_str() == self.branch.strip_prefix("refs/heads/")
+            && pull["head"]["ref"] != pull["base"]["ref"]
+            && pull["head"]["ref"] != pull["base"]["repo"]["default_branch"]
+            && pull["base"]["sha"].as_str() == Some(self.rehearsal.trunk())
+    }
+}
+
+struct RefreshTransport<'a>(&'a GitHubRefresh<'a>);
+
+impl<'a> std::ops::Deref for RefreshTransport<'a> {
+    type Target = GitHubRefresh<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl ActionTransport for RefreshTransport<'_> {
+    fn read_revision(&self, repository: &str, target: &str) -> Result<String, TransportError> {
+        if repository != self.target.repository || target != self.target.subject {
+            return Err(failed("unexpected refresh target"));
+        }
+        self.github.read_revision(repository, target)
+    }
+
+    fn permission_allowed(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
+        self.validate_preview(preview)?;
+        if !self.github.is_active_account()? || !self.eligible_target(&self.pull()?) {
+            return Ok(false);
+        }
+        let repo = gh_api(
+            "GET",
+            &format!("repos/{}", self.target.repository),
+            false,
+            None,
+        )?;
+        Ok(repo["permissions"]["push"].as_bool() == Some(true))
+    }
+
+    fn read_effect_applied(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
+        self.validate_preview(preview)?;
+        let pull = self.pull()?;
+        if pull["head"]["ref"].as_str() != self.branch.strip_prefix("refs/heads/")
+            || !pull["head"]["repo"]["full_name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&self.target.repository))
+        {
+            return Err(failed("unable to verify the rehearsed branch"));
+        }
+        Ok(pull["head"]["sha"]
+            .as_str()
+            .ok_or_else(|| failed("missing pull head"))?
+            == self.rehearsal.candidate())
+    }
+
+    fn send(&self, preview: &ActionPreview) -> Result<String, TransportError> {
+        self.validate_preview(preview)?;
+        let pull = self.pull()?;
+        if !self.eligible_target(&pull)
+            || pull["head"]["sha"].as_str() != Some(self.rehearsal.head())
+        {
+            return Err(failed("pull request changed since rehearsal"));
+        }
+        let url = format!("https://github.com/{}.git", self.target.repository);
+        let lease = format!(
+            "--force-with-lease={}:{}",
+            self.branch,
+            self.rehearsal.head()
+        );
+        let refspec = format!("{}:{}", self.rehearsal.candidate(), self.branch);
+        let args = [
+            "-c",
+            "credential.https://github.com.helper=!gh auth git-credential",
+            "push",
+            "--porcelain",
+            &lease,
+            "--",
+            &url,
+            &refspec,
+        ];
+        let out = safe_git_command(Some(self.rehearsal.mirror()), &args, None, true)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env_remove("GIT_ASKPASS")
+            .env_remove("SSH_ASKPASS")
+            .output()
+            .map_err(|_| failed("could not run refresh push"))?;
+        if !out.status.success() {
+            return Err(failed("refresh push was not confirmed"));
+        }
+        Ok("branch refreshed to resolve rehearsal conflict".to_owned())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitHubSubject {

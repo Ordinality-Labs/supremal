@@ -101,6 +101,13 @@ fn rehearsal_commands_warn_on_startup_but_usage_and_version_stay_quiet() {
 }
 
 #[test]
+fn refresh_requires_explicit_landing_and_incident_context() {
+    let output = run(&["refresh", ".", "unused", "main", "HEAD", "near"]);
+    assert_eq!(output.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Usage: sup refresh"));
+}
+
+#[test]
 fn all_six_commands_emit_valid_envelope_json_and_text() {
     let cases = [
         (&["init"][..], "init"),

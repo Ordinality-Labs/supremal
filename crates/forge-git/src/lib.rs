@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub mod refresh;
 pub mod rehearsal;
 pub mod sandbox;
 pub use rehearsal::{QueuedHead, TrunkCheckCommand};

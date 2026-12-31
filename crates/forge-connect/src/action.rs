@@ -15,7 +15,7 @@ use forge_store::{
 
 use crate::TransportError;
 
-pub use github::{AddLabelAction, GhCliActionTransport, GitHubSubject};
+pub use github::{AddLabelAction, GhCliActionTransport, GitHubRefresh, GitHubSubject};
 
 pub trait ActionTransport {
     fn read_revision(&self, repository: &str, target: &str) -> Result<String, TransportError>;

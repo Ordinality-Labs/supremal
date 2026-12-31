@@ -525,3 +525,26 @@ fn incomplete_a2_preview_is_refused_even_with_a_grant() {
     assert_eq!(execute(&mut store, &host, &req), ActionState::Refused);
     assert_eq!(host.sends.get(), 0);
 }
+
+#[test]
+fn branch_push_requires_a_grant_and_supersedes_when_the_head_moves() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    let req = request("ungranted-push", ActionKind::PushBranch);
+    assert_eq!(execute(&mut store, &host, &req), ActionState::Refused);
+    assert_eq!(host.sends.get(), 0);
+
+    ActionPipeline::new(&mut store, &host)
+        .create_grant(&grant(vec![ActionKind::PushBranch]), NOW)
+        .unwrap();
+    host.revision_changed.set(true);
+    let req = request("moved-push", ActionKind::PushBranch);
+    assert_eq!(execute(&mut store, &host, &req), ActionState::Superseded);
+    assert_eq!(host.sends.get(), 0);
+
+    host.revision_changed.set(false);
+    let req = request("rehearsed-push", ActionKind::PushBranch);
+    assert_eq!(execute(&mut store, &host, &req), ActionState::Confirmed);
+    assert_eq!(host.sends.get(), 1);
+}

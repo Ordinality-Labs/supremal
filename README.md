@@ -49,3 +49,19 @@ object with `state: "rehearsed"` or `state: "not_rehearsed"` and a `reason`.
 Each conflict has `change_a`, `change_b`, `paths`, an optional `check` and
 `derived_rule`, and a `collision_count`. See the
 [example snapshot](crates/forge-cli/tests/rehearsal.json).
+
+## Prepare a branch refresh
+
+`sup refresh REPO DATA_DIR TRUNK HEAD <near|waiting> <no-incident|incident-open>`
+outputs a JSON decision using the supplied queue and incident state. It never
+pushes. A clean branch is left alone, source conflicts produce a bounded agent
+packet, and derived conflicts use the rules from the pinned trunk before a
+second rehearsal. The CLI runs text and derived-rule checks; callers with
+configured whole-tree checks pass them to `ManagedMirror::prepare_refresh`.
+
+The GitHub adapter (`GitHubRefresh`) binds an A2 preview to a rehearsed
+candidate. Execution uses the action store and a repository-scoped grant,
+rechecks policy through the caller's live conditions, and uses an exact-head
+lease to prevent replacing a branch that moved.
+
+See [the recorded refresh replay](fixtures/README.md) for the offline report.
