@@ -1,0 +1,640 @@
+mod http;
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use ctutils::CtEq;
+use forge_core::git_http::{
+    GitAccessLogEntry, GitAccessToken, GitAction, GitHttpRoute, GitTransferLimits,
+    authorize_git_request, parse_git_http_route, validate_repo_path,
+};
+use native_tls::{Identity, Protocol, TlsAcceptor};
+use serde_json::{Value, json};
+
+use self::http::{Fault, RESPONSE_OVERHEAD, RESPONSE_PAYLOAD, RESPONSE_PREFIX, Request, Stream};
+
+const MAX_CONNECTIONS: usize = 64;
+const POLL: Duration = Duration::from_millis(5);
+
+pub struct TlsConfig(TlsAcceptor);
+
+impl TlsConfig {
+    pub fn from_pem(cert: impl AsRef<Path>, key: impl AsRef<Path>) -> io::Result<Self> {
+        let identity = Identity::from_pkcs8(&fs::read(cert)?, &fs::read(key)?)
+            .map_err(|_| invalid("invalid Git TLS certificate chain or PKCS#8 key"))?;
+        TlsAcceptor::builder(identity)
+            .min_protocol_version(Some(Protocol::Tlsv12))
+            .build()
+            .map(Self)
+            .map_err(|_| invalid("could not configure Git TLS listener"))
+    }
+}
+
+struct Token {
+    id: String,
+    user: String,
+    repo: String,
+    secret: String,
+    allowed_action: GitAction,
+    expires_at_ms: u64,
+}
+
+impl Token {
+    fn parse(mut fields: serde_json::Map<String, Value>) -> io::Result<Self> {
+        fn text(fields: &mut serde_json::Map<String, Value>, field: &str) -> io::Result<String> {
+            match fields.remove(field) {
+                Some(Value::String(value)) if !value.is_empty() => Ok(value),
+                _ => Err(invalid(
+                    "Git token record is missing a required string field",
+                )),
+            }
+        }
+        let id = text(&mut fields, "id")?;
+        let user = text(&mut fields, "user")?;
+        let repo = text(&mut fields, "repo")?;
+        let secret = text(&mut fields, "secret")?;
+        let allowed_action = match text(&mut fields, "allowed_action")?.as_str() {
+            "read" => GitAction::Read,
+            "write" => GitAction::Write,
+            _ => return Err(invalid("Git token action must be read or write")),
+        };
+        let expires_at_ms = fields
+            .remove("expires_at_ms")
+            .and_then(|value| value.as_u64())
+            .ok_or_else(|| invalid("Git token expiration must be Unix milliseconds"))?;
+        if !fields.is_empty()
+            || user.contains(':')
+            || user.chars().any(char::is_control)
+            || !secret
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() && byte != b':')
+        {
+            return Err(invalid("invalid Git token record"));
+        }
+        let repo = validate_repo_path(&repo)
+            .ok_or_else(|| invalid("invalid Git token repository scope"))?
+            .to_owned();
+        Ok(Self {
+            id,
+            user,
+            repo,
+            secret,
+            allowed_action,
+            expires_at_ms,
+        })
+    }
+
+    fn scope(&self) -> GitAccessToken<'_> {
+        GitAccessToken {
+            id: &self.id,
+            user: &self.user,
+            repo: &self.repo,
+            allowed_action: self.allowed_action,
+            expires_at_ms: self.expires_at_ms,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct GitTokenStore(Vec<Token>);
+
+impl GitTokenStore {
+    pub fn from_file(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::from_reader(BufReader::new(File::open(path)?))
+    }
+
+    pub fn from_reader(reader: impl io::Read) -> io::Result<Self> {
+        let records: Vec<serde_json::Map<String, Value>> = serde_json::from_reader(reader)
+            .map_err(|_| invalid("expected a JSON array of Git token records"))?;
+        let tokens = records
+            .into_iter()
+            .map(Token::parse)
+            .collect::<io::Result<Vec<_>>>()?;
+        for (index, token) in tokens.iter().enumerate() {
+            if tokens[..index]
+                .iter()
+                .any(|prior| prior.id == token.id || prior.secret == token.secret)
+            {
+                return Err(invalid("duplicate Git token ID or secret"));
+            }
+        }
+        Ok(Self(tokens))
+    }
+
+    fn authenticate(&self, authorization: Option<&str>) -> Option<&Token> {
+        let (scheme, credential) = authorization?.split_once(' ')?;
+        let decoded;
+        let (user, secret) = if scheme.eq_ignore_ascii_case("basic") {
+            decoded = STANDARD.decode(credential).ok()?;
+            let (user, secret) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
+            (Some(user), secret)
+        } else if scheme.eq_ignore_ascii_case("bearer") {
+            (None, credential)
+        } else {
+            return None;
+        };
+        let mut found = None;
+        for token in &self.0 {
+            let matches = bool::from(secret.as_bytes().ct_eq(token.secret.as_bytes()));
+            if matches && user.is_none_or(|user| token.user == user) {
+                found = Some(token);
+            }
+        }
+        found
+    }
+}
+
+pub type AccessLogger = Arc<dyn Fn(&GitAccessLogEntry<'_>) + Send + Sync>;
+
+pub fn jsonl_access_log(path: impl AsRef<Path>) -> io::Result<AccessLogger> {
+    Ok(jsonl_access_writer(
+        OpenOptions::new().create(true).append(true).open(path)?,
+    ))
+}
+
+pub fn jsonl_access_writer(writer: impl Write + Send + 'static) -> AccessLogger {
+    let writer = Mutex::new(writer);
+    Arc::new(move |entry| {
+        let line = json!({
+            "timestamp_ms": entry.timestamp_ms,
+            "remote_addr": entry.remote_addr,
+            "user": entry.user,
+            "repo": entry.repo,
+            "service": entry.service,
+            "method": entry.method,
+            "path": entry.path,
+            "status": entry.status,
+            "bytes_in": entry.bytes_in,
+            "bytes_out": entry.bytes_out,
+            "duration_ms": entry.duration_ms,
+            "outcome": entry.outcome,
+        });
+        if writeln!(writer.lock().unwrap(), "{line}").is_err() {
+            eprintln!("sup serve: could not write Git access log");
+        }
+    })
+}
+
+pub struct GitHttpConfig {
+    pub bind: SocketAddr,
+    pub repos_root: PathBuf,
+    pub tls: Option<TlsConfig>,
+    pub limits: GitTransferLimits,
+    pub tokens: Arc<GitTokenStore>,
+    pub access_log: Option<AccessLogger>,
+}
+
+pub struct GitHttpServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<io::Result<()>>>,
+}
+
+struct State {
+    config: GitHttpConfig,
+    users: Mutex<HashMap<String, usize>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl GitHttpServer {
+    pub fn bind(mut config: GitHttpConfig) -> io::Result<Self> {
+        if config.tls.is_none() && !config.bind.ip().is_loopback() {
+            return Err(invalid("Git HTTP requires TLS on non-loopback addresses"));
+        }
+        let limits = config.limits;
+        if limits.io_timeout_ms == 0
+            || limits.max_transfer_duration_ms == 0
+            || limits.max_memory_bytes < 1024 * 1024
+            || limits.max_concurrent_per_user == 0
+            || limits.max_request_body_bytes == 0
+        {
+            return Err(invalid(
+                "Git transfer limits must be positive; memory must be at least 1 MiB",
+            ));
+        }
+        config.repos_root = config.repos_root.canonicalize()?;
+        if !config.repos_root.is_dir() {
+            return Err(invalid("Git repository root must be a directory"));
+        }
+        let listener = TcpListener::bind(config.bind)?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(State {
+            config,
+            users: Mutex::default(),
+            stop: Arc::clone(&stop),
+        });
+        let thread = thread::Builder::new()
+            .name("sup-git-http".into())
+            .spawn(move || accept(listener, &state))?;
+        Ok(Self {
+            addr,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn wait(mut self) -> io::Result<()> {
+        self.join()
+    }
+
+    pub fn shutdown(mut self) -> io::Result<()> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.join()
+    }
+
+    fn join(&mut self) -> io::Result<()> {
+        self.thread.take().map_or(Ok(()), |thread| {
+            thread
+                .join()
+                .map_err(|_| io::Error::other("Git HTTP server thread panicked"))?
+        })
+    }
+}
+
+impl Drop for GitHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.join();
+    }
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let result = loop {
+        workers.retain(|worker| !worker.is_finished());
+        if state.stop.load(Ordering::Relaxed) {
+            break Ok(());
+        }
+        if workers.len() >= MAX_CONNECTIONS {
+            thread::park_timeout(POLL);
+            continue;
+        }
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                let state = Arc::clone(state);
+                match thread::Builder::new().spawn(move || serve(stream, peer, &state)) {
+                    Ok(worker) => workers.push(worker),
+                    Err(error) => break Err(error),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::park_timeout(POLL),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => break Err(error),
+        }
+    };
+    state.stop.store(true, Ordering::Relaxed);
+    for worker in workers {
+        let _ = worker.join();
+    }
+    result
+}
+
+struct UserTransfer<'a> {
+    users: &'a Mutex<HashMap<String, usize>>,
+    user: &'a str,
+}
+
+impl<'a> UserTransfer<'a> {
+    fn acquire(state: &'a State, user: &'a str) -> http::Result<Self> {
+        let mut users = state.users.lock().unwrap();
+        let count = users.entry(user.to_owned()).or_default();
+        if *count >= state.config.limits.max_concurrent_per_user {
+            return Err(Fault(429));
+        }
+        *count += 1;
+        Ok(Self {
+            users: &state.users,
+            user,
+        })
+    }
+}
+
+impl Drop for UserTransfer<'_> {
+    fn drop(&mut self) {
+        let mut users = self.users.lock().unwrap();
+        let count = users.get_mut(self.user).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            users.remove(self.user);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Transfer {
+    child: Mutex<Option<Child>>,
+    cancelled: AtomicBool,
+}
+
+impl Transfer {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Some(child) = self.child.lock().unwrap().as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    fn start(
+        &self,
+        mut command: Command,
+    ) -> http::Result<(Option<std::process::ChildStdin>, std::process::ChildStdout)> {
+        let mut slot = self.child.lock().unwrap();
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(Fault(408));
+        }
+        let mut child = command.spawn().map_err(|_| Fault(500))?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("Git stdout is piped");
+        *slot = Some(child);
+        Ok((stdin, stdout))
+    }
+
+    fn finish(&self) -> http::Result<()> {
+        loop {
+            let status = self
+                .child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .map_err(|_| Fault(500))?;
+            if let Some(status) = status {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(Fault(500))
+                };
+            }
+            thread::park_timeout(POLL);
+        }
+    }
+
+    fn reap(&self) {
+        self.cancel();
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            let _ = child.wait();
+        }
+    }
+}
+
+fn serve(socket: TcpStream, peer: SocketAddr, state: &State) {
+    let start = Instant::now();
+    let peer = peer.to_string();
+    let mut entry = GitAccessLogEntry {
+        timestamp_ms: now_ms(),
+        remote_addr: &peer,
+        user: None,
+        repo: None,
+        service: None,
+        method: None,
+        path: None,
+        status: 0,
+        bytes_in: 0,
+        bytes_out: 0,
+        duration_ms: 0,
+        outcome: "connection_closed",
+    };
+    let timeout = Duration::from_millis(state.config.limits.io_timeout_ms);
+    let transfer = Transfer::default();
+    if let Ok(interrupt) = socket.try_clone() {
+        let duration = Duration::from_millis(state.config.limits.max_transfer_duration_ms);
+        let (done, wait) = mpsc::channel::<()>();
+        thread::scope(|scope| {
+            let transfer = &transfer;
+            scope.spawn(move || {
+                loop {
+                    let remaining = duration.saturating_sub(start.elapsed());
+                    if remaining.is_zero() || state.stop.load(Ordering::Relaxed) {
+                        let _ = interrupt.shutdown(Shutdown::Both);
+                        transfer.cancel();
+                        break;
+                    }
+                    if wait.recv_timeout(remaining.min(Duration::from_millis(100)))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        break;
+                    }
+                }
+            });
+            if let Ok(mut stream) =
+                Stream::open(socket, state.config.tls.as_ref(), start, duration, timeout)
+            {
+                let result = handle(&mut stream, state, transfer, &mut entry);
+                if let Err(Fault(status)) = result {
+                    if entry.status == 0 {
+                        entry.status = status;
+                        let _ = stream.error(status);
+                    }
+                    entry.outcome = if entry.status == 200 {
+                        "interrupted"
+                    } else {
+                        "rejected"
+                    };
+                } else {
+                    entry.outcome = "served";
+                }
+                stream.close();
+            } else {
+                entry.outcome = "tls_failed";
+            }
+            drop(done);
+        });
+        if transfer.cancelled.load(Ordering::Relaxed) {
+            if entry.status == 0 {
+                entry.status = 408;
+            }
+            entry.outcome = "cancelled";
+        }
+        transfer.reap();
+    }
+    entry.duration_ms = millis(start.elapsed());
+    if let Some(log) = &state.config.access_log {
+        log(&entry);
+    }
+}
+
+fn handle<'a>(
+    stream: &mut Stream,
+    state: &'a State,
+    transfer: &Transfer,
+    entry: &mut GitAccessLogEntry<'a>,
+) -> http::Result<()> {
+    let mut buffered = BufReader::new(&mut *stream);
+    let request = Request::read(&mut buffered)?;
+    let route = parse_git_http_route(&request.method, &request.target).ok_or(Fault(404))?;
+    let (repo, action) = route.scope();
+    let advertise = matches!(route, GitHttpRoute::InfoRefs { .. });
+    entry.service = Some(action.service());
+    entry.method = Some(if advertise { "GET" } else { "POST" });
+    entry.path = Some(match route {
+        GitHttpRoute::InfoRefs { .. } => "/:repo/info/refs",
+        GitHttpRoute::ServiceRpc {
+            action: GitAction::Read,
+            ..
+        } => "/:repo/git-upload-pack",
+        GitHttpRoute::ServiceRpc {
+            action: GitAction::Write,
+            ..
+        } => "/:repo/git-receive-pack",
+    });
+    let token = state
+        .config
+        .tokens
+        .authenticate(request.header("authorization"))
+        .ok_or(Fault(401))?;
+    let scope = token.scope();
+    entry.user = Some(scope.user);
+    if scope.repo == repo {
+        entry.repo = Some(scope.repo);
+    }
+    authorize_git_request(Some(&scope), repo, action, now_ms()).map_err(|_| Fault(403))?;
+    let _permit = UserTransfer::acquire(state, scope.user)?;
+    let path = repository(&state.config.repos_root, repo)?;
+    let limits = &state.config.limits;
+    let body = request.body(advertise, action, limits.max_request_body_bytes)?;
+    let protocol = request.protocol()?;
+    let (stdin, mut stdout) =
+        transfer.start(git_command(&path, action, advertise, protocol, limits))?;
+    if let Some(mut stdin) = stdin {
+        if body.expect_continue {
+            buffered
+                .get_mut()
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .map_err(Fault::io)?;
+        }
+        body.copy(
+            &mut buffered,
+            &mut stdin,
+            limits.max_request_body_bytes,
+            &mut entry.bytes_in,
+        )?;
+    }
+    let mut frame = [0; RESPONSE_PAYLOAD + RESPONSE_OVERHEAD];
+    let payload = RESPONSE_PREFIX..RESPONSE_PREFIX + RESPONSE_PAYLOAD;
+    let first = stdout
+        .read(&mut frame[payload.clone()])
+        .map_err(|_| Fault(500))?;
+    if first == 0 {
+        transfer.finish()?;
+        if advertise {
+            return Err(Fault(500));
+        }
+    }
+    stream.success(action, advertise)?;
+    entry.status = 200;
+    if advertise && (action == GitAction::Write || protocol != Some("version=2")) {
+        let announcement = format!("# service={}\n", action.service());
+        let prelude = format!("{:04x}{announcement}0000", 4 + announcement.len());
+        stream.chunk(prelude.as_bytes(), &mut entry.bytes_out)?;
+    }
+    let mut count = first;
+    while count != 0 {
+        stream.response_chunk(&mut frame, count, &mut entry.bytes_out)?;
+        count = stdout
+            .read(&mut frame[payload.clone()])
+            .map_err(|_| Fault(500))?;
+    }
+    transfer.finish()?;
+    stream.end_chunks()
+}
+
+fn repository(root: &Path, repo: &str) -> http::Result<PathBuf> {
+    let path = root.join(format!("{repo}.git"));
+    if path.canonicalize().ok().as_deref() != Some(&path)
+        || !path.join("HEAD").is_file()
+        || !path.join("objects").is_dir()
+        || !path.join("refs").is_dir()
+    {
+        return Err(Fault(404));
+    }
+    Ok(path)
+}
+
+fn git_command(
+    path: &Path,
+    action: GitAction,
+    advertise: bool,
+    protocol: Option<&str>,
+    limits: &GitTransferLimits,
+) -> Command {
+    let mut git = Command::new("git");
+    let pack_memory = limits.max_memory_bytes / 2;
+    git.args([
+        "-c",
+        &format!("pack.windowMemory={pack_memory}"),
+        "-c",
+        &format!("core.packedGitLimit={pack_memory}"),
+        "-c",
+        "pack.threads=1",
+    ]);
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            git.env_remove(name);
+        }
+    }
+    git.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .arg(action.service().trim_start_matches("git-"))
+        .arg("--stateless-rpc");
+    if advertise {
+        git.arg("--advertise-refs");
+    }
+    if let Some(protocol) = protocol {
+        git.env("GIT_PROTOCOL", protocol);
+    }
+    git.current_dir(path)
+        .arg(".")
+        .stdin(if advertise {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    git
+}
+
+fn millis(duration: Duration) -> u64 {
+    duration.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Wall clock adapter for Git token expiry and access log timestamps"
+)]
+fn now_ms() -> u64 {
+    millis(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default(),
+    )
+}
