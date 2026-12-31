@@ -6,13 +6,88 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use forge_connect::TransportError;
 use forge_connect::action::{
     ActionConditions, ActionError, ActionPipeline, ActionRequest, ActionTransport, AddLabelAction,
-    GitHubSubject,
+    Dispatch, GitHubSubject,
 };
 use forge_core::action::{
     ActionActors, ActionKind, ActionPreview, ActionState, ActorRole, Grant, GrantError,
     HumanApproval,
 };
 use forge_store::SqliteStore;
+
+#[test]
+fn stop_reads_back_uncertain_sends_and_stays_stopped_after_restart() {
+    use forge_connect::stop::{StopActionOutcome, stop_with_read_back};
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    install(&mut store, &host);
+    let confirmed = request("already-confirmed", ActionKind::AddLabel);
+    assert_eq!(
+        execute(&mut store, &host, &confirmed),
+        ActionState::Confirmed
+    );
+    for id in ["confirmed-by-read", "not-sent-by-read", "unknown"] {
+        let action = request(id, ActionKind::AddLabel);
+        host.fail_send.set(Some(true));
+        host.fail_read_back.set(true);
+        assert_eq!(
+            execute(&mut store, &host, &action),
+            ActionState::Unconfirmed
+        );
+    }
+    let path = store.path().to_owned();
+    drop(store);
+    let report = stop_with_read_back(&path, NOW + 1, "test stop", |preview| {
+        match preview.idempotency_key.as_str() {
+            key if key.contains("confirmed-by-read") => Ok(true),
+            key if key.contains("not-sent-by-read") => Ok(false),
+            key if key.contains("unknown") => {
+                Err(TransportError::Offline("network down".to_owned()))
+            }
+            key => panic!("unexpected read-back: {key}"),
+        }
+    })
+    .unwrap();
+    assert_eq!(report.revocations.unwrap().revoked_grants, 1);
+    assert_eq!(
+        report
+            .actions
+            .iter()
+            .map(|action| (action.id.as_str(), action.outcome))
+            .collect::<Vec<_>>(),
+        [
+            ("already-confirmed", StopActionOutcome::Confirmed),
+            ("confirmed-by-read", StopActionOutcome::Confirmed),
+            ("not-sent-by-read", StopActionOutcome::NotSent),
+            ("unknown", StopActionOutcome::Unknown),
+        ]
+    );
+    let mut store = db.open();
+    assert_eq!(
+        store
+            .get_action("confirmed-by-read")
+            .unwrap()
+            .unwrap()
+            .state,
+        "confirmed"
+    );
+    assert_eq!(
+        store.get_action("not-sent-by-read").unwrap().unwrap().state,
+        "not_sent"
+    );
+    assert_eq!(
+        store.get_action("unknown").unwrap().unwrap().state,
+        "unconfirmed"
+    );
+    assert!(store.resume_automation(ActorRole::Agent).is_err());
+    let blocked = request("blocked", ActionKind::AddLabel);
+    let mut pipeline = ActionPipeline::new(&mut store, &host);
+    assert!(pipeline.execute(&blocked, conditions).is_err());
+    assert!(store.list_grants().unwrap().is_empty());
+    store.resume_automation(ActorRole::Human).unwrap();
+    assert!(!store.is_automation_stopped().unwrap());
+    assert!(store.list_grants().unwrap().is_empty());
+}
 
 const NOW: i64 = 100;
 
@@ -72,17 +147,23 @@ impl ActionTransport for Host {
         Ok(self.labels.borrow().contains(&preview.effect))
     }
 
-    fn send(&self, preview: &ActionPreview) -> Result<String, TransportError> {
-        self.sends.set(self.sends.get() + 1);
-        let failure = self.fail_send.get();
-        if failure != Some(false) {
-            // Push every effect, including duplicates, so the mock cannot mask a resend.
-            self.labels.borrow_mut().push(preview.effect.clone());
-        }
-        if failure.is_some() {
-            return Err(TransportError::Offline("reply lost".to_owned()));
-        }
-        Ok("effect applied".to_owned())
+    fn send(
+        &self,
+        preview: &ActionPreview,
+        dispatch: Dispatch<'_>,
+    ) -> Result<String, TransportError> {
+        dispatch.start(|| {
+            self.sends.set(self.sends.get() + 1);
+            let failure = self.fail_send.get();
+            if failure != Some(false) {
+                // Push every effect, including duplicates, so the mock cannot mask a resend.
+                self.labels.borrow_mut().push(preview.effect.clone());
+            }
+            if failure.is_some() {
+                return Err(TransportError::Offline("reply lost".to_owned()));
+            }
+            Ok("effect applied".to_owned())
+        })
     }
 
     fn permission_allowed(&self, _: &ActionPreview) -> Result<bool, TransportError> {
@@ -252,6 +333,44 @@ fn process_exit_at_each_send_boundary_recovers_without_duplicate_effects() {
 }
 
 #[test]
+fn stop_reads_back_a_send_interrupted_before_its_reply() {
+    use forge_connect::stop::{StopActionOutcome, stop_with_read_back};
+
+    for (point, applied, expected) in [
+        ("applied", true, StopActionOutcome::Confirmed),
+        ("unapplied", false, StopActionOutcome::NotSent),
+    ] {
+        let db = Database::new();
+        install(&mut db.open(), &Host::default());
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "interrupted_action_worker"])
+            .env("SUP_ACTION_TEST_DB", &db.0)
+            .env("SUP_ACTION_TEST_POINT", point)
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(73));
+        let path = db.0.join("store.db");
+        let store = SqliteStore::open_readonly(&path).unwrap();
+        assert_eq!(
+            store.get_action("interrupted").unwrap().unwrap().state,
+            "sending"
+        );
+        drop(store);
+        let report = stop_with_read_back(&path, NOW + 1, "test stop", move |preview| {
+            assert_eq!(preview.idempotency_key, "interrupted");
+            Ok(applied)
+        })
+        .unwrap();
+        assert_eq!(report.actions.len(), 1);
+        assert_eq!(report.actions[0].outcome, expected);
+        assert_eq!(
+            db.open().get_action("interrupted").unwrap().unwrap().state,
+            expected.as_str()
+        );
+    }
+}
+
+#[test]
 fn interrupted_action_worker() {
     let Some(dir) = std::env::var_os("SUP_ACTION_TEST_DB").map(PathBuf::from) else {
         return;
@@ -273,11 +392,17 @@ fn interrupted_action_worker() {
             panic!("worker must exit before read-back");
         }
 
-        fn send(&self, preview: &ActionPreview) -> Result<String, TransportError> {
-            if self.point == "applied" {
-                std::fs::write(self.dir.join("host-label"), &preview.effect).unwrap();
-            }
-            process::exit(73)
+        fn send(
+            &self,
+            preview: &ActionPreview,
+            dispatch: Dispatch<'_>,
+        ) -> Result<String, TransportError> {
+            dispatch.start(|| {
+                if self.point == "applied" {
+                    std::fs::write(self.dir.join("host-label"), &preview.effect).unwrap();
+                }
+                process::exit(73)
+            })
         }
     }
     let mut store = SqliteStore::open(dir.join("store.db")).unwrap();
@@ -524,4 +649,27 @@ fn incomplete_a2_preview_is_refused_even_with_a_grant() {
     req.preview.expected_revision.clear();
     assert_eq!(execute(&mut store, &host, &req), ActionState::Refused);
     assert_eq!(host.sends.get(), 0);
+}
+
+#[test]
+fn branch_push_requires_a_grant_and_supersedes_when_the_head_moves() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    let req = request("ungranted-push", ActionKind::PushBranch);
+    assert_eq!(execute(&mut store, &host, &req), ActionState::Refused);
+    assert_eq!(host.sends.get(), 0);
+
+    ActionPipeline::new(&mut store, &host)
+        .create_grant(&grant(vec![ActionKind::PushBranch]), NOW)
+        .unwrap();
+    host.revision_changed.set(true);
+    let req = request("moved-push", ActionKind::PushBranch);
+    assert_eq!(execute(&mut store, &host, &req), ActionState::Superseded);
+    assert_eq!(host.sends.get(), 0);
+
+    host.revision_changed.set(false);
+    let req = request("rehearsed-push", ActionKind::PushBranch);
+    assert_eq!(execute(&mut store, &host, &req), ActionState::Confirmed);
+    assert_eq!(host.sends.get(), 1);
 }

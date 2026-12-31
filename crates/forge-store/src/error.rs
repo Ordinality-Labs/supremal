@@ -6,16 +6,30 @@ use std::path::PathBuf;
 /// Errors returned by [`crate::SqliteStore`].
 #[derive(Debug)]
 pub enum StoreError {
+    AutomationStopped,
+    DispatchBusy,
     /// Another process or handle currently holds the single-writer lock.
-    WriterLocked { path: PathBuf },
+    WriterLocked {
+        path: PathBuf,
+    },
     /// The database file was created by a newer version of Supremal.
-    SchemaTooNew { found: u32, supported: u32 },
+    SchemaTooNew {
+        found: u32,
+        supported: u32,
+    },
     /// The disk or configured database page limit is full.
-    DiskFull { message: String },
+    DiskFull {
+        message: String,
+    },
     /// A numbered schema migration failed.
-    Migration { version: u32, message: String },
+    Migration {
+        version: u32,
+        message: String,
+    },
     /// The requested profile does not exist in the data directory.
-    ProfileNotFound { profile: String },
+    ProfileNotFound {
+        profile: String,
+    },
     /// Invalid input supplied by the caller.
     InvalidInput(String),
     /// Filesystem error (lock file, backup, or directory access).
@@ -27,6 +41,12 @@ pub enum StoreError {
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AutomationStopped => {
+                f.write_str("automation is stopped or its authorization was revoked")
+            }
+            Self::DispatchBusy => {
+                f.write_str("a dispatch or automation control operation did not release its fence")
+            }
             Self::WriterLocked { path } => write!(
                 f,
                 "store is locked by another writer ({}): only one writer is allowed at a time",
