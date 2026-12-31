@@ -7,6 +7,7 @@ mod automation;
 pub mod ci_evidence;
 pub mod claim;
 mod credentials;
+pub mod dispatch;
 pub mod error;
 pub mod migrations;
 pub mod profile;
