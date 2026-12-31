@@ -729,7 +729,7 @@ impl CandidateGit<'_> {
     }
 }
 
-fn host_program(program: &str) -> Option<PathBuf> {
+pub(crate) fn host_program(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let program = if cfg!(windows) && !program.to_ascii_lowercase().ends_with(".exe") {
         format!("{program}.exe")

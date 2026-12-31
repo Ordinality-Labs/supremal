@@ -4,6 +4,12 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use forge_core::next_step::{Actor, ChangeState, NextStep, decide_next_step};
+use forge_core::vcs::{
+    DisagreementKind, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
+    compare_rehearsal_outcomes,
+};
+use forge_git::ordinality::OrdinalityAdapter;
+use forge_git::vcs::{VcsError, detect_adapter};
 use forge_git::{
     CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
 };
@@ -122,7 +128,58 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
     if command == "next" {
         return output_next(&options, &heads, &labels, &report);
     }
-    output_rehearsal(options.json, &trunk, &labels, &report)
+    let ord = match ord_rehearsal(options.repo, &trunk, &report.pairs) {
+        Ok(ord) => ord,
+        Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
+    };
+    output_rehearsal(options.json, &trunk, &labels, &report, ord.as_ref())
+}
+
+struct OrdRehearsal {
+    pairs: Vec<PairVerdict>,
+    disagreements: Vec<RehearsalDisagreement>,
+}
+
+fn ord_rehearsal(
+    repo: &Path,
+    trunk: &str,
+    pairs: &[Comparison],
+) -> Result<Option<OrdRehearsal>, VcsError> {
+    let ord = std::env::var_os("SUP_ORD_BIN").map_or_else(OrdinalityAdapter::new, |bin| {
+        OrdinalityAdapter::with_command(bin, [] as [&str; 0])
+    });
+    let adapter = detect_adapter(repo, &ord)?;
+    let mut seen = HashSet::new();
+    let heads = pairs
+        .iter()
+        .flat_map(|pair| [&pair.left_commit, &pair.right_commit])
+        .filter(|&head| seen.insert(head))
+        .cloned()
+        .collect::<Vec<_>>();
+    let Some(mut ord_pairs) = adapter.rehearse_pairs(repo, trunk, &heads)? else {
+        return Ok(None);
+    };
+    let git = pairs
+        .iter()
+        .map(|row| PairVerdict {
+            left: row.left_commit.clone(),
+            right: row.right_commit.clone(),
+            outcome: if row.result.clean {
+                RehearsalOutcome::Clean
+            } else {
+                RehearsalOutcome::Conflict {
+                    paths: row.result.conflict_paths.clone(),
+                }
+            },
+        })
+        .collect::<Vec<_>>();
+    let disagreements = compare_rehearsal_outcomes(&git, "ord", &ord_pairs);
+    let git_pairs: HashSet<_> = git.iter().map(PairVerdict::unordered_key).collect();
+    ord_pairs.retain(|pair| git_pairs.contains(&pair.unordered_key()));
+    Ok(Some(OrdRehearsal {
+        pairs: ord_pairs,
+        disagreements,
+    }))
 }
 
 type Labels = HashMap<String, String>;
@@ -186,9 +243,20 @@ fn failure(command: &str, json: bool, code: u8, error: &str) -> ExitCode {
     ExitCode::from(code)
 }
 
-fn output_rehearsal(json: bool, trunk: &str, labels: &Labels, report: &Rehearsal) -> ExitCode {
+fn output_rehearsal(
+    json: bool,
+    trunk: &str,
+    labels: &Labels,
+    report: &Rehearsal,
+    ord: Option<&OrdRehearsal>,
+) -> ExitCode {
     let coverage = &report.coverage;
-    let complete = coverage.complete();
+    let complete = coverage.complete()
+        && ord.is_none_or(|ord| {
+            ord.pairs
+                .iter()
+                .all(|pair| !matches!(pair.outcome, RehearsalOutcome::Error { .. }))
+        });
     let conflicts = report
         .trunk
         .iter()
@@ -210,7 +278,7 @@ fn output_rehearsal(json: bool, trunk: &str, labels: &Labels, report: &Rehearsal
                 "heads_total": coverage.heads_total, "heads_checked": coverage.heads_checked,
                 "pairs_total": coverage.pairs_total, "pairs_checked": coverage.pairs_checked,
                 "hit_head_limit": coverage.hit_head_limit, "hit_time_limit": coverage.hit_time_limit,
-                "complete": complete,
+                "complete": coverage.complete(),
             },
             "trunk": report.trunk.iter().map(|row| comparison(row, None, Some(&labels[&row.right_commit]))).collect::<Vec<_>>(),
             "pairs": report.pairs.iter().map(|row| comparison(row, Some(&labels[&row.left_commit]), Some(&labels[&row.right_commit]))).collect::<Vec<_>>(),
@@ -222,6 +290,35 @@ fn output_rehearsal(json: bool, trunk: &str, labels: &Labels, report: &Rehearsal
                 "only_in_landing_order": landing.only_in_landing_order,
                 "only_in_direct": landing.only_in_direct,
             });
+        }
+        if let Some(ord) = ord {
+            data["ord_rehearsal"] = json!(
+                ord.pairs
+                    .iter()
+                    .map(|pair| json!({
+                        "left_commit": pair.left,
+                        "right_commit": pair.right,
+                        "left": labels[&pair.left],
+                        "right": labels[&pair.right],
+                        "outcome": outcome_json(&pair.outcome),
+                    }))
+                    .collect::<Vec<_>>()
+            );
+            data["disagreements"] = json!(
+                ord.disagreements
+                    .iter()
+                    .map(|row| json!({
+                        "left_commit": row.left,
+                        "right_commit": row.right,
+                        "left": labels[&row.left],
+                        "right": labels[&row.right],
+                        "engine": row.vcs_engine,
+                        "kind": disagreement_code(row.kind),
+                        "git": outcome_json(&row.git),
+                        "ord": outcome_json(&row.vcs),
+                    }))
+                    .collect::<Vec<_>>()
+            );
         }
         emit_json("rehearse", complete, &data.to_string());
     } else {
@@ -258,8 +355,62 @@ fn output_rehearsal(json: bool, trunk: &str, labels: &Labels, report: &Rehearsal
                 landing.only_in_direct
             );
         }
+        if let Some(ord) = ord {
+            println!("Ordinality rehearsal: {} pair(s).", ord.pairs.len());
+            for pair in &ord.pairs {
+                println!(
+                    "  {} vs {}: {}",
+                    labels[&pair.left],
+                    labels[&pair.right],
+                    outcome_text(&pair.outcome),
+                );
+            }
+            for row in &ord.disagreements {
+                println!(
+                    "Disagreement, {} vs {}: Git {}; ord {}.",
+                    labels[&row.left],
+                    labels[&row.right],
+                    outcome_text(&row.git),
+                    outcome_text(&row.vcs),
+                );
+            }
+        }
     }
     ExitCode::from(if complete { EXIT_OK } else { EXIT_INCOMPLETE })
+}
+
+fn disagreement_code(kind: DisagreementKind) -> &'static str {
+    match kind {
+        DisagreementKind::GitCleanVcsConflict => "git_clean_vcs_conflict",
+        DisagreementKind::GitConflictVcsClean => "git_conflict_vcs_clean",
+        DisagreementKind::ConflictPathsDiffer => "conflict_paths_differ",
+        DisagreementKind::EngineError => "engine_error",
+    }
+}
+
+fn outcome_json(outcome: &RehearsalOutcome) -> Value {
+    match outcome {
+        RehearsalOutcome::Clean => json!({ "status": "clean" }),
+        RehearsalOutcome::Conflict { paths } => json!({
+            "status": "conflict",
+            "paths": paths.iter().map(|path| redact_secrets(path)).collect::<Vec<_>>(),
+        }),
+        RehearsalOutcome::Error { message } => json!({
+            "status": "error",
+            "message": redact_secrets(message),
+        }),
+    }
+}
+
+fn outcome_text(outcome: &RehearsalOutcome) -> String {
+    match outcome {
+        RehearsalOutcome::Clean => "clean".into(),
+        RehearsalOutcome::Conflict { paths } if paths.is_empty() => "conflict".into(),
+        RehearsalOutcome::Conflict { paths } => {
+            format!("conflict ({})", redact_secrets(&paths.join(", ")))
+        }
+        RehearsalOutcome::Error { message } => format!("error ({})", redact_secrets(message)),
+    }
 }
 
 fn paths(row: &Comparison) -> String {

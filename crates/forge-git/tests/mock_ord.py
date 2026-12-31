@@ -1,0 +1,91 @@
+import json
+from pathlib import Path
+import sys
+
+scenario, *args = sys.argv[1:]
+assert args.pop() == "--json", args
+command = " ".join(args[:2]) if args[0] in ("agent", "rehearse") else args[0]
+envelope = {"schema": "ordinality.cli.v1", "command": command, "ok": True}
+run_id = "run-001"
+revision = "ord-revision:4"
+change = "ord-change:1"
+exit_code = 0
+
+if command == "status":
+    assert args == ["status", "--no-snapshot"]
+    assert not Path(".ord").is_dir()
+    data = {}
+    if scenario == "unknown":
+        envelope["schema"] = "ordinality.cli.v2"
+    elif scenario == "malformed":
+        envelope["command"] = "log"
+    elif scenario in ("plain", "denied"):
+        envelope["ok"] = False
+        envelope["error"] = {
+            "kind": "no_repository" if scenario == "plain" else "permission_denied",
+            "message": "status was refused",
+            "hint": "check repository access",
+        }
+        print(json.dumps(envelope), file=sys.stderr)
+        sys.exit(1)
+elif command == "log":
+    assert args == ["log", "--all"]
+    data = {"revisions": [] if scenario == "empty" else [
+        {"change_id": change, "revision": revision, "parents": ["ord-revision:base"],
+         "agent_run": run_id, "remotes": ["origin/main"], "description": "Published change"},
+        {"change_id": "unrelated", "revision": "local", "parents": [], "agent_run": None,
+         "remotes": [], "description": "Local change"},
+    ]}
+elif command == "evolog":
+    assert args == ["evolog", "-r", revision]
+    data = {"entries": [
+        {"change_id": change, "revision": f"ord-revision:{i}",
+         "predecessors": [f"ord-revision:{i-1}"] if i > 1 else [],
+         "description": operation}
+        for i, operation in [(4, "rebase"), (3, "amend"), (2, "amend"), (1, "original")]
+    ]}
+elif command == "agent list":
+    assert args == ["agent", "list"]
+    data = {"runs": [] if scenario == "empty" else [{"run_id": run_id}]}
+elif command == "agent show":
+    assert args == ["agent", "show", run_id]
+    data = {"run_id": run_id, "status": "completed", "workload": "tests",
+            "started_at": "start", "ended_at": "end", "undone": False,
+            "changed_paths": ["a.txt"], "timeline": [{"revision": None}, {"revision": revision}]}
+elif command == "undo":
+    assert args in (["undo", "--run", run_id, "--dry-run"], ["undo", "--dry-run"])
+    data = {"schema": "pqvcs/undo/v1", "dry_run": scenario != "unsafe-undo"}
+    if "--run" in args:
+        data.update(run_id=run_id, plans=[{"path": "a.txt", "action": "restore"}])
+    else:
+        data["working_copy_changes"] = []
+elif command == "rehearse pairs":
+    assert args[2] == "--base" and args[4:6] == ["--limit", "256"]
+    assert args[6::2] == ["--candidate", "--candidate"]
+    left, right = args[7::2]
+    # M9's rename-vs-edit: Ordinality sees the old path as modify/delete.
+    data = {"schema": "pqvcs/rehearsal/v1", "stage": "pairs", "complete": True,
+            "candidates": [
+                {"index": 0, "name": right, "source": "explicit", "head": "git-sha1:" + right},
+                {"index": 1, "name": left, "source": "explicit", "head": "git-sha1:" + left},
+                {"index": 2, "name": "unrelated", "source": "git-ref"},
+            ],
+            "pairs": [
+                {"a": 0, "b": 1, "class": "conflict",
+                 "conflicts": [{"path": "a.txt", "kind": "modify-delete"}]},
+                {"a": 0, "b": 2, "class": "clean-disjoint"},
+            ]}
+    if scenario == "pair-error":
+        data["pairs"][0].update({"class": "error", "error": "missing blob"})
+        exit_code = 1
+    if scenario == "pair-incomplete":
+        data.update(complete=False, incomplete_reason="overlay cap", pairs=[])
+        exit_code = 2
+    if scenario == "invalid-pair":
+        data["pairs"][0]["b"] = 10
+else:
+    raise AssertionError(args)
+
+envelope["data"] = data
+print(json.dumps(envelope))
+sys.exit(exit_code)

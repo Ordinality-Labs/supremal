@@ -120,6 +120,112 @@ fn rehearsal_discovers_heads_caches_pairs_and_surfaces_queue_guidance() {
     assert_eq!(data["shown"], 1);
 }
 
+fn run_with_mock_ord(repo: &Repo, scenario: &str, args: &[&str], exit_code: i32) -> Output {
+    let python = ["python3", "python"]
+        .into_iter()
+        .find(|program| {
+            Command::new(program)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        })
+        .expect("python3 or python is required for Ordinality rehearsal tests");
+    fs::write(
+        repo.0.join("mock_ord.py"),
+        include_str!("../../forge-git/tests/mock_ord.py"),
+    )
+    .unwrap();
+    #[cfg(windows)]
+    let shim = repo.0.join("ord.cmd");
+    #[cfg(unix)]
+    let shim = repo.0.join("ord");
+    #[cfg(windows)]
+    let body = format!("@echo off\r\n{python} mock_ord.py {scenario} %*\r\n");
+    #[cfg(unix)]
+    let body = format!("#!/bin/sh\nexec {python} mock_ord.py {scenario} \"$@\"\n");
+    fs::write(&shim, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_ORD_BIN", &shim)
+        .args(["rehearse", "--repo"])
+        .arg(&repo.0)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(exit_code),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+#[test]
+fn shows_ordinality_alongside_git_only_for_colocated_repositories() {
+    let repo = Repo::new();
+    repo.branch("first", "first\n");
+    repo.git(&["checkout", "-b", "second", "main"]);
+    fs::write(repo.0.join("other.txt"), "other\n").unwrap();
+    repo.git(&["add", "other.txt"]);
+    repo.git(&["commit", "-m", "second"]);
+
+    let plain = json(
+        &run_with_mock_ord(&repo, "plain", &["--json"], 0),
+        "rehearse",
+        true,
+    );
+    assert!(plain.get("ord_rehearsal").is_none());
+    assert!(plain.get("disagreements").is_none());
+
+    let data = json(
+        &run_with_mock_ord(&repo, "colocated", &["--json"], 0),
+        "rehearse",
+        true,
+    );
+    assert_eq!(plain["pairs"], data["pairs"]);
+    assert_eq!(data["ord_rehearsal"][0]["outcome"]["status"], "conflict");
+    assert_eq!(data["disagreements"][0]["kind"], "git_clean_vcs_conflict");
+    assert_eq!(data["disagreements"][0]["ord"]["paths"][0], "a.txt");
+    let text = String::from_utf8(run_with_mock_ord(&repo, "colocated", &[], 0).stdout).unwrap();
+    assert!(text.contains("Ordinality rehearsal: 1 pair(s)."));
+    assert!(text.contains("Git clean; ord conflict (a.txt)."));
+
+    let empty = json(
+        &run_with_mock_ord(&repo, "colocated", &["--json", "--head", "first"], 0),
+        "rehearse",
+        true,
+    );
+    assert_eq!(empty["ord_rehearsal"], serde_json::json!([]));
+    assert_eq!(empty["disagreements"], serde_json::json!([]));
+
+    let incomplete = json(
+        &run_with_mock_ord(&repo, "pair-incomplete", &["--json"], 2),
+        "rehearse",
+        false,
+    );
+    assert_eq!(incomplete["status"], "incomplete");
+    assert_eq!(incomplete["coverage"]["complete"], true);
+    assert_eq!(incomplete["disagreements"][0]["kind"], "engine_error");
+
+    let unknown = json(
+        &run_with_mock_ord(&repo, "unknown", &["--json"], 1),
+        "rehearse",
+        false,
+    );
+    assert!(
+        unknown["error"]
+            .as_str()
+            .unwrap()
+            .contains("ordinality.cli.v2")
+    );
+}
+
 #[test]
 fn discovery_skips_unrelated_local_branches() {
     let repo = Repo::new();

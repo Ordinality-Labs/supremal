@@ -15,6 +15,10 @@ An incomplete run exits 2; its pair coverage counts only heads known to pass the
 trunk check. A complete run exits 0 and reports text merge results, not whether
 the combined changes pass tests.
 
+In a colocated Ordinality repository, Supremal also shows `ord rehearse`
+pair verdicts and highlights disagreements with Git. Plain Git reports are
+unchanged. Set `SUP_ORD_BIN` to use a different path to the `ord` executable.
+
 Pass `--landing-order` to compare direct conflicts against earlier heads with
 conflicts found by merging onto an accumulated tree in the supplied order.
 The measurement counts affected heads and skips conflicted merges. For local
