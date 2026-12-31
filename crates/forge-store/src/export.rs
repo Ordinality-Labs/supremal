@@ -508,6 +508,7 @@ pub struct GitRepositoryEntry {
     pub name: String,
     pub bundle: Option<String>,
     pub empty: bool,
+    pub head: Option<String>,
     pub ref_count: usize,
     pub refs: Vec<(String, String)>,
 }
@@ -523,6 +524,7 @@ impl GitRepositoryEntry {
             "name": self.name,
             "bundle": self.bundle,
             "empty": self.empty,
+            "head": self.head,
             "ref_count": self.ref_count,
             "refs": refs,
         })
@@ -553,6 +555,16 @@ impl GitRepositoryEntry {
                 "git_repositories[].empty must be a boolean",
             )
         })?;
+        let head = match obj.get("head") {
+            Some(Value::Null) | None => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => {
+                return Err(damaged(
+                    "manifest.json",
+                    "git_repositories[].head must be a string or null",
+                ));
+            }
+        };
         let ref_count = usize::try_from(obj.get("ref_count").and_then(Value::as_u64).ok_or_else(
             || {
                 damaged(
@@ -587,6 +599,7 @@ impl GitRepositoryEntry {
             name,
             bundle,
             empty,
+            head,
             ref_count,
             refs,
         })
@@ -955,18 +968,23 @@ pub fn export_bundle(
         let repos = discover_bare_git_repos(git_dir)?;
         for (repo_name, repo_path) in repos {
             let refs = list_bare_repo_refs(&repo_path)?;
+            let sym_head = read_symbolic_head(&repo_path)?;
             if refs.is_empty() {
                 git_repositories.push(GitRepositoryEntry {
                     name: repo_name,
                     bundle: None,
                     empty: true,
+                    head: sym_head,
                     ref_count: 0,
                     refs: Vec::new(),
                 });
                 continue;
             }
-            let bundle_rel = format!("git/{}.bundle", sanitize_bundle_slug(&repo_name));
+            let bundle_rel = format!("git/{repo_name}.bundle");
             let bundle_abs = output_dir.join(&bundle_rel);
+            if let Some(parent) = bundle_abs.parent() {
+                create_private_dir_all(parent)?;
+            }
             checked_git(
                 git_cmd()
                     .arg("--git-dir")
@@ -978,12 +996,26 @@ pub fn export_bundle(
             )?;
             restrict_file_permissions(&bundle_abs)?;
             let bundle_refs = list_bundle_heads(&bundle_abs)?;
+            let head = sym_head
+                .filter(|h| bundle_refs.iter().any(|(r, _)| r == h))
+                .or_else(|| {
+                    bundle_refs
+                        .iter()
+                        .find(|(r, _)| r == "refs/heads/main")
+                        .or_else(|| {
+                            bundle_refs
+                                .iter()
+                                .find(|(r, _)| r.starts_with("refs/heads/"))
+                        })
+                        .map(|(r, _)| r.clone())
+                });
             total_git_refs += bundle_refs.len();
             parts.push(part_for_file(output_dir, &bundle_rel, "git_bundle")?);
             git_repositories.push(GitRepositoryEntry {
                 name: repo_name,
                 bundle: Some(bundle_rel),
                 empty: false,
+                head,
                 ref_count: bundle_refs.len(),
                 refs: bundle_refs,
             });
@@ -1041,6 +1073,7 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<ExportManifest, Sto
     let mut seen_paths = BTreeSet::new();
     let mut file_parts = 0usize;
     let mut record_parts = BTreeMap::new();
+    let mut bundle_heads: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
 
     for part in &manifest.parts {
         validate_relative_bundle_path(&part.path)?;
@@ -1106,6 +1139,7 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<ExportManifest, Sto
                 if heads.is_empty() {
                     return Err(damaged(&part.path, "git bundle contains no refs"));
                 }
+                bundle_heads.insert(part.path.clone(), heads);
             }
             "config" => {
                 if part.path == "config/storage.json" {
@@ -1191,16 +1225,22 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<ExportManifest, Sto
                     ),
                 )
             })?;
-            if !seen_paths.contains(bundle_rel) {
+            let Some(actual_heads) = bundle_heads.get(bundle_rel) else {
                 return Err(damaged(
                     bundle_rel,
                     "git bundle is missing from manifest.parts",
                 ));
-            }
+            };
             if repo.refs.len() != repo.ref_count {
                 return Err(damaged(
                     bundle_rel,
                     "git repository ref_count does not match refs list",
+                ));
+            }
+            if actual_heads != &repo.refs {
+                return Err(damaged(
+                    bundle_rel,
+                    "git bundle refs do not match manifest git_repositories[].refs",
                 ));
             }
             counted_refs += repo.ref_count;
@@ -1367,6 +1407,17 @@ pub fn restore_bundle(
             }
             restored_git_refs += restored_refs.len();
         }
+        if let Some(head_ref) = &repo.head
+            && head_ref.starts_with("refs/")
+        {
+            let _ = checked_git(
+                git_cmd()
+                    .arg("--git-dir")
+                    .arg(&repo_target)
+                    .args(["symbolic-ref", "HEAD", head_ref])
+                    .output()?,
+            );
+        }
     }
 
     // 5. Restore optional storage.json configuration.
@@ -1386,7 +1437,17 @@ pub fn restore_bundle(
         manifest.git_repositories.len(),
         restored_git_refs,
     )?;
-    let inventory_matched = inventory == manifest.counts;
+    let mut expected_counts = manifest.counts.clone();
+    // Pre-v7 databases did not have `automation_state`, whereas the restored v15 schema
+    // seeds the default singleton row (`stopped = 0`).
+    if manifest.schema_version < 7
+        && expected_counts.tables.get("automation_state").copied() == Some(0)
+    {
+        expected_counts
+            .tables
+            .insert("automation_state".to_owned(), 1);
+    }
+    let inventory_matched = inventory == expected_counts;
     if !inventory_matched {
         return Err(StoreError::Backend {
             backend: "restore".into(),
@@ -1871,8 +1932,26 @@ fn validate_repo_name(name: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn sanitize_bundle_slug(name: &str) -> String {
-    name.replace('/', "__")
+fn read_symbolic_head(repo: &Path) -> Result<Option<String>, StoreError> {
+    let output = git_cmd()
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(&output.stdout)
+        .map_err(|_| StoreError::Backend {
+            backend: "bare-git".into(),
+            message: "Git symbolic-ref returned invalid UTF-8".into(),
+        })?
+        .trim();
+    if text.starts_with("refs/") {
+        Ok(Some(text.to_owned()))
+    } else {
+        Ok(None)
+    }
 }
 
 fn discover_bare_git_repos(git_dir: &Path) -> Result<Vec<(String, PathBuf)>, StoreError> {
