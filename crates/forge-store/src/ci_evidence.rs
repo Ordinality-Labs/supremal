@@ -118,7 +118,11 @@ mod tests {
         let old = SqliteStore::open(&db).unwrap();
         old.conn
             .execute_batch(
-                "DROP TABLE ci_results;
+                "DROP TABLE spending_jobs;
+             DROP TABLE spending_credits;
+             DROP TABLE spending_budgets;
+             DROP TABLE ci_results;
+             DELETE FROM schema_migrations WHERE version = 15;
              DELETE FROM schema_migrations WHERE version = 14;
              PRAGMA user_version = 13;
              INSERT INTO review_drafts VALUES ('existing-draft', '{}');",

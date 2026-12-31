@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CI_EVIDENCE_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = 15;
 
 pub(crate) const CI_EVIDENCE_SCHEMA_VERSION: u32 = 14;
 pub(crate) const REVIEW_SCHEMA_VERSION: u32 = 13;
@@ -401,6 +401,55 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE INDEX ci_results_scope ON ci_results (provider, instance, repository, seq);
                 INSERT INTO schema_migrations (version) VALUES (14);
                 PRAGMA user_version = 14;",
+            )?;
+            tx.commit()
+        }
+        15 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE spending_budgets (
+                    id INTEGER PRIMARY KEY,
+                    period INTEGER NOT NULL,
+                    repository TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    money INTEGER CHECK (money >= 0),
+                    minutes INTEGER CHECK (minutes >= 0),
+                    CHECK (money IS NOT NULL OR minutes IS NOT NULL),
+                    UNIQUE (period, repository, provider, agent)
+                );
+                CREATE TABLE spending_credits (
+                    provider TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    balance INTEGER NOT NULL CHECK (balance >= 0),
+                    expires_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (provider, account)
+                );
+                CREATE TABLE spending_jobs (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    day INTEGER NOT NULL,
+                    repository TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('pending_approval', 'reserved', 'denied', 'canceled', 'settled')),
+                    estimate_money INTEGER,
+                    estimate_minutes INTEGER,
+                    estimate_net INTEGER,
+                    credit_expiry INTEGER,
+                    reason TEXT,
+                    reserved_money INTEGER,
+                    reserved_minutes INTEGER,
+                    actual_money INTEGER,
+                    actual_minutes INTEGER,
+                    actual_net INTEGER
+                );
+                CREATE INDEX spending_jobs_day ON spending_jobs (day)
+                    WHERE state IN ('reserved', 'settled');
+                CREATE INDEX spending_jobs_holds ON spending_jobs (provider, account)
+                    WHERE state = 'reserved';
+                INSERT INTO schema_migrations (version) VALUES (15);
+                PRAGMA user_version = 15;",
             )?;
             tx.commit()
         }

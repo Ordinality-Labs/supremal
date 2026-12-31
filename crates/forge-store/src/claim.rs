@@ -1,16 +1,13 @@
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use forge_core::action::ActorRole;
 use forge_core::claim::{
     Actor, Claim, Delegation, Refusal, Scope, Work, authorize_agent, check_claim_limits,
     lease_expiry,
 };
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
-};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::{CURRENT_SCHEMA_VERSION, SqliteStore, StoreError, automation::is_stopped, migrations};
+use crate::{SqliteStore, StoreError, automation::is_stopped};
 
 pub struct ClaimStore(Connection, PathBuf);
 
@@ -45,32 +42,7 @@ impl SqliteStore {
     /// writer lock. Only schema creation and upgrades require that lock.
     pub fn open_claims(path: impl AsRef<Path>) -> Result<ClaimStore, StoreError> {
         let path = path.as_ref();
-        let timeout = Duration::from_secs(5);
-        let started = Instant::now();
-        loop {
-            if path.exists() {
-                let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-                conn.busy_timeout(timeout)?;
-                let found = migrations::read_user_version(&conn)?;
-                if found == CURRENT_SCHEMA_VERSION {
-                    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
-                    return Ok(ClaimStore(conn, path.to_owned()));
-                }
-                if found > CURRENT_SCHEMA_VERSION {
-                    return Err(StoreError::SchemaTooNew {
-                        found,
-                        supported: CURRENT_SCHEMA_VERSION,
-                    });
-                }
-            }
-            match Self::open(path) {
-                Ok(store) => return Ok(ClaimStore(store.conn, store.path)),
-                Err(StoreError::WriterLocked { .. }) if started.elapsed() < timeout => {
-                    std::thread::park_timeout(Duration::from_millis(10));
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        Ok(ClaimStore(Self::open_transactional(path)?, path.to_owned()))
     }
 }
 
