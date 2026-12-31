@@ -331,7 +331,8 @@ mod tests {
         assert_eq!(redact_log_secrets("Unicode 🦀 Bearer"), "Unicode 🦀 Bearer");
 
         let padding = "a".repeat(MAX_TEXT_BYTES - 7);
-        let request = format!(r#"{{"log_excerpt":"{padding}ghr_{{}}!"}}"#, "x".repeat(100));
+        let token_body = "x".repeat(100);
+        let request = format!(r#"{{"log_excerpt":"{padding}ghr_{token_body}!"}}"#);
         let response = dispatch_tool("forge_packet", &request).unwrap();
         assert!(response.contains(r#""truncated":true"#));
         assert!(!response.contains("ghr_"));
