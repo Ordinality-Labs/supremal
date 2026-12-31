@@ -92,31 +92,32 @@ pub const fn should_close_incident(later_trunk_verdict: CheckVerdict) -> bool {
     matches!(later_trunk_verdict, CheckVerdict::Pass)
 }
 
-/// Reduce a failure diagnostic line to a stable `(check, kind, subject)` signature.
+/// Reduce a failure diagnostic to a stable `(check, kind, subject)` signature.
 ///
 /// Supports file-size ratchet, Clippy, Rust compiler errors, cargo-nextest,
 /// Python unittest, and a general fallback.
-pub fn parse_failure_signature<'a>(check: &'a str, line: &'a str) -> FailureSignature<'a> {
-    let trimmed = line.trim();
-    if let Some(sig) = parse_ratchet_signature(trimmed) {
+pub fn parse_failure_signature<'a>(check: &'a str, diagnostic: &'a str) -> FailureSignature<'a> {
+    let diagnostic = diagnostic.trim();
+    let first_line = diagnostic.lines().next().unwrap_or_default().trim_end();
+    if let Some(sig) = parse_ratchet_signature(first_line) {
         return sig;
     }
-    if let Some(sig) = parse_rustc_signature(check, trimmed) {
+    if let Some(sig) = parse_rustc_signature(check, first_line) {
         return sig;
     }
-    if let Some(sig) = parse_clippy_signature(check, trimmed) {
+    if let Some(sig) = parse_clippy_signature(check, diagnostic) {
         return sig;
     }
-    if let Some(sig) = parse_nextest_signature(check, trimmed) {
+    if let Some(sig) = parse_nextest_signature(check, first_line) {
         return sig;
     }
-    if let Some(sig) = parse_python_unittest_signature(check, trimmed) {
+    if let Some(sig) = parse_python_unittest_signature(check, first_line) {
         return sig;
     }
     FailureSignature {
         check,
         kind: "error",
-        subject: normalize_counts(trimmed.lines().next().unwrap_or_default()),
+        subject: normalize_counts(first_line),
     }
 }
 
@@ -180,19 +181,42 @@ pub fn parse_rustc_signature<'a>(check: &'a str, line: &'a str) -> Option<Failur
     })
 }
 
-/// Parse Clippy lint lines containing `clippy::`.
-pub fn parse_clippy_signature<'a>(check: &'a str, line: &'a str) -> Option<FailureSignature<'a>> {
-    let idx = line.find("clippy::")?;
-    let rest = &line[idx..];
-    let subject = rest
-        .split(|c: char| c.is_whitespace() || c == ')' || c == ']' || c == '`')
-        .next()
-        .unwrap_or(rest);
+/// Parse a Clippy lint ID in a diagnostic header or its continuation notes.
+pub fn parse_clippy_signature<'a>(
+    check: &'a str,
+    diagnostic: &'a str,
+) -> Option<FailureSignature<'a>> {
+    let mut lines = diagnostic.trim().lines();
+    let header = lines.next()?;
+    let subject = clippy_lint_id(header).or_else(|| {
+        header.strip_prefix("error:")?;
+        lines
+            .map(str::trim)
+            .take_while(|line| {
+                !line.is_empty()
+                    && !line.starts_with("error:")
+                    && !line.starts_with("error[")
+                    && !line.starts_with("warning:")
+            })
+            .map(|line| line.strip_prefix('=').unwrap_or(line).trim_start())
+            .filter(|line| line.starts_with("note:") || line.starts_with("-D "))
+            .find_map(clippy_lint_id)
+    })?;
     Some(FailureSignature {
         check,
         kind: "clippy",
         subject: subject.into(),
     })
+}
+
+fn clippy_lint_id(line: &str) -> Option<&str> {
+    let prefix = "clippy::";
+    let rest = &line[line.find(prefix)?..];
+    let lint = &rest[prefix.len()..];
+    let end = lint
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
+        .unwrap_or(lint.len());
+    (end != 0).then(|| &rest[..prefix.len() + end])
 }
 
 /// Parse cargo-nextest lines like `"FAIL [ 0.123s] ( 1/10) crate::mod test_name"`.
@@ -304,6 +328,28 @@ mod tests {
                 subject: "unexpected boom".into(),
             }
         );
+    }
+
+    #[test]
+    fn multiline_clippy_diagnostics_use_the_lint_id_from_their_notes() {
+        let header = "error: manual checked division";
+        let diagnostic = "error: manual checked division\n  --> src/lib.rs:12:9\n   |\n   = note: `-D clippy::manual_checked_ops` implied by `-D warnings`";
+        let sig = parse_failure_signature("clippy", diagnostic);
+        assert_eq!(sig.kind, "clippy");
+        assert_eq!(sig.subject, "clippy::manual_checked_ops");
+        assert_eq!(
+            sig,
+            parse_failure_signature(
+                "clippy",
+                "error: different text\n  -D clippy::manual_checked_ops"
+            )
+        );
+        let unrelated = "error: manual checked division\nerror: another error\n  = note: `-D clippy::other_lint`";
+        assert_eq!(
+            parse_failure_signature("clippy", unrelated),
+            parse_failure_signature("clippy", header)
+        );
+        assert!(parse_clippy_signature("clippy", "note: -D clippy::").is_none());
     }
 
     #[test]
