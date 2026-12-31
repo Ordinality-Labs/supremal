@@ -113,7 +113,8 @@ type Result<T> = std::result::Result<T, DerivedMergeError>;
 
 impl ManagedMirror {
     /// Trial-merge heads in order, then build and check the affected derived files.
-    /// Each head's delta is measured from its own unique merge base with trunk.
+    /// Each independent head's delta is measured from its unique merge base
+    /// with trunk. Heads already contained by another head are counted once.
     /// The caller must supply a trusted trunk ref or commit. Configuration and
     /// tools come exclusively from that pinned commit. Configured tools must
     /// treat the candidate directory as data and leave it unchanged.
@@ -150,21 +151,27 @@ impl ManagedMirror {
             }
             None => Config::default(),
         };
-        let mut changes = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut tips = Vec::new();
         for &head in heads {
             let head = git.commit_oid(head)?;
             if seen.insert(head.clone()) {
-                let bases = git.text(&["merge-base", "--all", &trunk, &head])?;
-                let mut bases = bases.lines();
-                match (bases.next(), bases.next()) {
-                    (Some(base), None) if base != head => changes.push((base.to_owned(), head)),
-                    (Some(_), None) => {}
-                    _ => {
-                        return Err(unsupported(
-                            "expected a unique merge base with trusted trunk",
-                        ));
-                    }
+                tips.push(head);
+            }
+        }
+        let mut changes = Vec::new();
+        for head in git.independent_heads(&tips)? {
+            let bases = git.text(&["merge-base", "--all", &trunk, head])?;
+            let mut bases = bases.lines();
+            match (bases.next(), bases.next()) {
+                (Some(base), None) if base != head => {
+                    changes.push((base.to_owned(), head.to_owned()))
+                }
+                (Some(_), None) => {}
+                _ => {
+                    return Err(unsupported(
+                        "expected a unique merge base with trusted trunk",
+                    ));
                 }
             }
         }
@@ -388,6 +395,21 @@ impl CandidateGit<'_> {
 
     fn text(&self, args: &[&str]) -> Result<String> {
         Ok(text(&self.checked(None, args)?)?.trim().to_owned())
+    }
+
+    fn independent_heads<'a>(&self, heads: &'a [String]) -> Result<Vec<&'a str>> {
+        if heads.len() < 2 {
+            return Ok(heads.iter().map(String::as_str).collect());
+        }
+        let mut args = vec!["merge-base", "--independent"];
+        args.extend(heads.iter().map(String::as_str));
+        let independent = self.text(&args)?;
+        let independent: BTreeSet<_> = independent.lines().collect();
+        Ok(heads
+            .iter()
+            .map(String::as_str)
+            .filter(|head| independent.contains(head))
+            .collect())
     }
 
     fn commit_oid(&self, rev: &str) -> Result<String> {

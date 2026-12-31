@@ -110,6 +110,37 @@ fn a_clean_merge_cannot_drop_identical_count_edits() {
 }
 
 #[test]
+fn stacked_heads_count_the_shared_edits_once() {
+    let repo = Repo::new();
+    let text = large_file();
+    repo.write("large.txt", &text);
+    repo.write("check.py", CHECK);
+    repo.config(BASELINE, "add_differences", Some("file_size_ratchet"), None);
+    repo.baseline(1000);
+    repo.commit("trunk");
+    repo.git(&["switch", "-c", "parent"]);
+    repo.write("large.txt", format!("{text}parent\n"));
+    repo.baseline(1001);
+    repo.commit("parent");
+    repo.git(&["switch", "-c", "child"]);
+    repo.write("large.txt", format!("{text}parent\nchild\n"));
+    repo.baseline(1002);
+    repo.commit("child");
+
+    let patch = repo
+        .mirror()
+        .resolve_derived_files("main", &["child", "parent"])
+        .unwrap()
+        .unwrap();
+    repo.apply(&patch);
+    assert_eq!(
+        fs::read_to_string(repo.source.join("large.txt")).unwrap(),
+        format!("{text}parent\nchild\n")
+    );
+    repo.run_python(&["check.py", ".", BASELINE]);
+}
+
+#[test]
 fn ratchet_rendering_omits_zero_allowances() {
     let repo = Repo::new();
     repo.write("large.txt", large_file());
