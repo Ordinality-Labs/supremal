@@ -6,6 +6,7 @@
 pub mod error;
 pub mod migrations;
 pub mod records;
+mod rehearsal;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ pub use records::{
     EmergencyStopRequest, GrantRecord, NewAction, NewClaim, NewGrant, Observation,
     ObservationInput, RecordKind, ViewMeta, sha256_hex,
 };
+pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 
 /// Return the sidecar single-writer lock path associated with `db_path`.
 pub fn writer_lock_path(db_path: &Path) -> PathBuf {
@@ -715,7 +717,7 @@ mod tests {
 
     static NEXT_DB_ID: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_db(label: &str) -> PathBuf {
+    pub(super) fn temp_db(label: &str) -> PathBuf {
         let id = NEXT_DB_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "supremal-store-{label}-{}-{id}",
@@ -725,7 +727,7 @@ mod tests {
         dir.join("forge.db")
     }
 
-    fn cleanup(db: &Path) {
+    pub(super) fn cleanup(db: &Path) {
         if let Some(parent) = db.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
