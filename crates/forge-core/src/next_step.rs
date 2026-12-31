@@ -96,10 +96,52 @@ pub const NEXT_STEP_TABLE: [DecisionRule; 8] = [
     },
 ];
 
+/// Which required data source could not be read or is too old (Design §6 row 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataSource {
+    TrunkVerdict,
+    ChangeChecks,
+    HostState,
+    MergeQueue,
+    Mirror,
+}
+
+impl DataSource {
+    /// Stable machine-readable identifier for this data source.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TrunkVerdict => "trunk_verdict",
+            Self::ChangeChecks => "change_checks",
+            Self::HostState => "host_state",
+            Self::MergeQueue => "merge_queue",
+            Self::Mirror => "mirror",
+        }
+    }
+}
+
+/// Structured staleness metadata for Design §6 row 1: what could not be read
+/// and since when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaleData {
+    pub source: DataSource,
+    pub since_ms: u64,
+}
+
+/// Non-blocking fallback rule when no Design §6 table row applies (for example,
+/// an unqueued change with no checks running and no blockers).
+pub const IDLE_FALLBACK_RULE: DecisionRule = DecisionRule {
+    order: 0,
+    step: NextStep::Unknown,
+    reason_code: "idle_or_unqueued",
+    message: "No checks are running and the change is not queued.",
+    actor: Actor::None,
+    do_not_push: false,
+};
+
 /// Current state of an open change evaluated against [`NEXT_STEP_TABLE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChangeState {
-    pub data_missing_or_stale: bool,
+    pub stale_data: Option<StaleData>,
     pub own_check_failed_while_trunk_passes: bool,
     pub conflicts_with_trunk: bool,
     pub incident_open: bool,
@@ -107,10 +149,12 @@ pub struct ChangeState {
     pub needs_decision: bool,
     pub conflicts_with_change_ahead: bool,
     pub queued: bool,
+    pub checks_running: bool,
     pub evidence_age_ms: u64,
 }
 
-/// Complete next-step answer with reason code, evidence age, actor, and push warning.
+/// Complete next-step answer with reason code, evidence age, actor, staleness
+/// metadata, and push warning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NextStepDecision {
     pub rule_order: u8,
@@ -119,10 +163,16 @@ pub struct NextStepDecision {
     pub message: &'static str,
     pub actor: Actor,
     pub evidence_age_ms: u64,
+    pub stale_data: Option<StaleData>,
     pub do_not_push: bool,
 }
 
-const fn from_rule(rule: DecisionRule, evidence_age_ms: u64, queued: bool) -> NextStepDecision {
+const fn from_rule(
+    rule: DecisionRule,
+    evidence_age_ms: u64,
+    queued: bool,
+    stale_data: Option<StaleData>,
+) -> NextStepDecision {
     NextStepDecision {
         rule_order: rule.order,
         step: rule.step,
@@ -130,39 +180,51 @@ const fn from_rule(rule: DecisionRule, evidence_age_ms: u64, queued: bool) -> Ne
         message: rule.message,
         actor: rule.actor,
         evidence_age_ms,
+        stale_data,
         do_not_push: rule.do_not_push || (queued && !matches!(rule.step, NextStep::Repair)),
     }
 }
 
-/// Return the single first-matching rule from [`NEXT_STEP_TABLE`] for `state`.
+/// Return the single first-matching rule from [`NEXT_STEP_TABLE`] for `state`,
+/// or [`IDLE_FALLBACK_RULE`] when no row applies.
 pub const fn decide_next_step(state: &ChangeState) -> NextStepDecision {
-    let idx = if state.data_missing_or_stale {
-        0
-    } else if state.own_check_failed_while_trunk_passes {
-        1
+    if state.stale_data.is_some() {
+        return from_rule(
+            NEXT_STEP_TABLE[0],
+            state.evidence_age_ms,
+            state.queued,
+            state.stale_data,
+        );
+    }
+
+    let rule = if state.own_check_failed_while_trunk_passes {
+        NEXT_STEP_TABLE[1]
     } else if state.conflicts_with_trunk {
-        2
+        NEXT_STEP_TABLE[2]
     } else if state.incident_open && state.repairs_open_incident {
-        3
+        NEXT_STEP_TABLE[3]
     } else if state.incident_open {
-        4
+        NEXT_STEP_TABLE[4]
     } else if state.needs_decision {
-        5
+        NEXT_STEP_TABLE[5]
     } else if state.conflicts_with_change_ahead {
-        6
+        NEXT_STEP_TABLE[6]
+    } else if state.queued || state.checks_running {
+        NEXT_STEP_TABLE[7]
     } else {
-        7
+        IDLE_FALLBACK_RULE
     };
-    from_rule(NEXT_STEP_TABLE[idx], state.evidence_age_ms, state.queued)
+
+    from_rule(rule, state.evidence_age_ms, state.queued, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn base_state() -> ChangeState {
+    const fn base_state() -> ChangeState {
         ChangeState {
-            data_missing_or_stale: false,
+            stale_data: None,
             own_check_failed_while_trunk_passes: false,
             conflicts_with_trunk: false,
             incident_open: false,
@@ -170,6 +232,7 @@ mod tests {
             needs_decision: false,
             conflicts_with_change_ahead: false,
             queued: false,
+            checks_running: false,
             evidence_age_ms: 1_000,
         }
     }
@@ -181,10 +244,12 @@ mod tests {
             queued: true,
             ..base_state()
         });
+        assert_eq!(d.rule_order, 5);
         assert_eq!(d.step, NextStep::Wait);
         assert_eq!(d.reason_code, "open_incident");
         assert!(d.do_not_push);
         assert!(d.message.contains("Do not push"));
+        assert_eq!(d.stale_data, None);
     }
 
     #[test]
@@ -195,28 +260,121 @@ mod tests {
             queued: true,
             ..base_state()
         });
+        assert_eq!(d.rule_order, 2);
         assert_eq!(d.step, NextStep::Repair);
         assert_eq!(d.reason_code, "own_check_failed");
         assert_eq!(d.actor, Actor::Agent);
         assert!(!d.do_not_push);
+        assert_eq!(d.stale_data, None);
     }
 
     #[test]
-    fn stale_or_missing_data_always_returns_unknown() {
+    fn stale_or_missing_data_always_returns_unknown_with_metadata() {
+        let stale = StaleData {
+            source: DataSource::TrunkVerdict,
+            since_ms: 1_700_000_000_000,
+        };
         let d = decide_next_step(&ChangeState {
-            data_missing_or_stale: true,
+            stale_data: Some(stale),
             own_check_failed_while_trunk_passes: true,
+            conflicts_with_trunk: true,
             incident_open: true,
+            checks_running: true,
             evidence_age_ms: 900_000,
             ..base_state()
         });
+        assert_eq!(d.rule_order, 1);
         assert_eq!(d.step, NextStep::Unknown);
         assert_eq!(d.reason_code, "data_missing_or_stale");
         assert_eq!(d.evidence_age_ms, 900_000);
+        assert_eq!(d.stale_data, Some(stale));
+        assert!(!d.do_not_push);
+
+        let queued_stale = decide_next_step(&ChangeState {
+            stale_data: Some(StaleData {
+                source: DataSource::MergeQueue,
+                since_ms: 42_000,
+            }),
+            queued: true,
+            ..base_state()
+        });
+        assert_eq!(queued_stale.rule_order, 1);
+        assert_eq!(queued_stale.step, NextStep::Unknown);
+        assert!(queued_stale.do_not_push);
+        assert_eq!(
+            queued_stale.stale_data,
+            Some(StaleData {
+                source: DataSource::MergeQueue,
+                since_ms: 42_000,
+            })
+        );
+    }
+
+    #[test]
+    fn idle_unqueued_change_returns_non_blocking_fallback() {
+        let d = decide_next_step(&base_state());
+        assert_eq!(d.rule_order, 0);
+        assert_eq!(d.step, NextStep::Unknown);
+        assert_eq!(d.reason_code, "idle_or_unqueued");
+        assert_eq!(d.actor, Actor::None);
+        assert!(!d.do_not_push);
+        assert_eq!(d.stale_data, None);
+        assert_eq!(d.evidence_age_ms, 1_000);
+    }
+
+    #[test]
+    fn checks_running_without_queued_matches_row_8() {
+        let d = decide_next_step(&ChangeState {
+            checks_running: true,
+            queued: false,
+            ..base_state()
+        });
+        assert_eq!(d.rule_order, 8);
+        assert_eq!(d.step, NextStep::Wait);
+        assert_eq!(d.reason_code, "queued_or_running");
+        assert_eq!(d.actor, Actor::None);
+        assert!(d.do_not_push);
+        assert_eq!(d.stale_data, None);
+    }
+
+    #[test]
+    fn queued_without_checks_running_matches_row_8() {
+        let d = decide_next_step(&ChangeState {
+            queued: true,
+            checks_running: false,
+            ..base_state()
+        });
+        assert_eq!(d.rule_order, 8);
+        assert_eq!(d.step, NextStep::Wait);
+        assert_eq!(d.reason_code, "queued_or_running");
+        assert!(d.do_not_push);
+        assert!(d.message.contains("loses its place"));
+        assert_eq!(d.stale_data, None);
     }
 
     #[test]
     fn matches_every_row_in_priority_order() {
+        assert_eq!(
+            decide_next_step(&ChangeState {
+                stale_data: Some(StaleData {
+                    source: DataSource::HostState,
+                    since_ms: 100,
+                }),
+                own_check_failed_while_trunk_passes: true,
+                ..base_state()
+            })
+            .reason_code,
+            "data_missing_or_stale"
+        );
+        assert_eq!(
+            decide_next_step(&ChangeState {
+                own_check_failed_while_trunk_passes: true,
+                conflicts_with_trunk: true,
+                ..base_state()
+            })
+            .reason_code,
+            "own_check_failed"
+        );
         assert_eq!(
             decide_next_step(&ChangeState {
                 conflicts_with_trunk: true,
@@ -237,6 +395,15 @@ mod tests {
         );
         assert_eq!(
             decide_next_step(&ChangeState {
+                incident_open: true,
+                needs_decision: true,
+                ..base_state()
+            })
+            .reason_code,
+            "open_incident"
+        );
+        assert_eq!(
+            decide_next_step(&ChangeState {
                 needs_decision: true,
                 conflicts_with_change_ahead: true,
                 ..base_state()
@@ -247,6 +414,7 @@ mod tests {
         assert_eq!(
             decide_next_step(&ChangeState {
                 conflicts_with_change_ahead: true,
+                queued: true,
                 ..base_state()
             })
             .reason_code,
@@ -260,5 +428,36 @@ mod tests {
         assert_eq!(q.reason_code, "queued_or_running");
         assert!(q.do_not_push);
         assert!(q.message.contains("loses its place"));
+    }
+
+    #[test]
+    fn decide_next_step_is_const_evaluable() {
+        const IDLE: NextStepDecision = decide_next_step(&base_state());
+        const {
+            assert!(!IDLE.do_not_push);
+        }
+        assert_eq!(IDLE.reason_code, "idle_or_unqueued");
+
+        const STALE_STATE: ChangeState = ChangeState {
+            stale_data: Some(StaleData {
+                source: DataSource::ChangeChecks,
+                since_ms: 5_000,
+            }),
+            ..base_state()
+        };
+        const STALE: NextStepDecision = decide_next_step(&STALE_STATE);
+        assert_eq!(STALE.rule_order, 1);
+        assert_eq!(
+            STALE.stale_data,
+            Some(StaleData {
+                source: DataSource::ChangeChecks,
+                since_ms: 5_000,
+            })
+        );
+        assert_eq!(DataSource::TrunkVerdict.as_str(), "trunk_verdict");
+        assert_eq!(DataSource::ChangeChecks.as_str(), "change_checks");
+        assert_eq!(DataSource::HostState.as_str(), "host_state");
+        assert_eq!(DataSource::MergeQueue.as_str(), "merge_queue");
+        assert_eq!(DataSource::Mirror.as_str(), "mirror");
     }
 }
