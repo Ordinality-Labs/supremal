@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 7;
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -232,6 +232,24 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
         7 => {
             let tx = conn.transaction()?;
             tx.execute_batch(
+                "CREATE TABLE automation_state (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    stopped INTEGER NOT NULL CHECK (stopped IN (0, 1)),
+                    stopped_at_ms INTEGER,
+                    stopped_by TEXT,
+                    reason TEXT,
+                    generation INTEGER NOT NULL DEFAULT 0,
+                    claim_seq INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO automation_state (singleton, stopped) VALUES (1, 0);
+                INSERT INTO schema_migrations (version) VALUES (7);
+                PRAGMA user_version = 7;",
+            )?;
+            tx.commit()
+        }
+        8 => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
                 r#"
                 CREATE TABLE IF NOT EXISTS rate_budgets (
                     provider TEXT NOT NULL,
@@ -300,6 +318,34 @@ fn create_action_ledger(conn: &Connection) -> Result<(), rusqlite::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_seven_preserves_v6_queue_metadata_and_starts_enabled() {
+        let db = crate::tests::temp_db("migration-seven");
+        let mut connection = Connection::open(&db).unwrap();
+        for version in 1..=6 {
+            apply_migration(&mut connection, version).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO queue_pauses VALUES ('owner/repo', 123, 'incident', 'host time')",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, 6).exists());
+        assert!(!store.is_automation_stopped().unwrap());
+        assert_eq!(
+            store.list_queue_pauses().unwrap()[0]
+                .host_paused_at
+                .as_deref(),
+            Some("host time")
+        );
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
 
     #[test]
     fn migration_six_preserves_action_grants_and_queue_pauses() {

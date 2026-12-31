@@ -5,9 +5,12 @@ mod claim;
 mod packet;
 mod refresh;
 mod rehearsal;
+mod stop;
 mod suggest;
+mod web;
 
 const SCHEMA: &str = "ordinality.forge.v1";
+const DEFAULT_STORE_PATH: &str = ".supremal/supremal.db";
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
 const EXIT_INCOMPLETE: u8 = 2;
@@ -29,6 +32,12 @@ fn main() -> ExitCode {
     if args.is_empty() {
         println!("Usage: {NAME} --version [--json]");
         return ExitCode::from(EXIT_OK);
+    }
+
+    match args[0].as_str() {
+        "stop" => return stop::run(&args[1..]),
+        "resume" => return stop::resume(&args[1..]),
+        _ => {}
     }
 
     // Preserve exact legacy --version [--json] behavior.
@@ -73,6 +82,9 @@ fn main() -> ExitCode {
     }
     if command == "refresh" {
         return refresh::run(rest);
+    }
+    if command == "ui" {
+        return web::run(rest);
     }
     if command == "rehearse" || (command == "next" && rest.iter().any(|arg| arg == "--head")) {
         return rehearsal::run(command, rest);
