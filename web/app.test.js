@@ -313,7 +313,7 @@ function keyboardFixture(t, views = { landing, trunk }) {
   document.createElement = () => new Element();
   const fetch = async url => {
     calls.push(url);
-    return { ok: !fail, json: async () => views[url.split("/").at(-1)] ?? null };
+    return { ok: !fail, json: async () => structuredClone(views[url.split("/").at(-1)] ?? null) };
   };
   for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine: true }, fetch })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -458,6 +458,45 @@ test("Reviews is reachable with a keyboard shortcut and announces a missing diff
   await settle();
   assert.equal(calls.at(-1), "/api/v1/views/reviews");
   assert.equal(get("live-announcer").textContent, "Reviews observations loaded. No review diff available.");
+});
+
+test("refresh preserves the Reviews workspace when the comparison has not changed", async t => {
+  const views = { landing, trunk, reviews: comparison([
+    textFile("first.rs", movedLines),
+    textFile("derived.rs", movedLines, { collapsed_by_default: true }),
+  ]) };
+  const { get, key, settle, calls, rejectNext } = keyboardFixture(t, views);
+  const tab = get("reviews-tab");
+  const content = get("reviews-panel").querySelector(".content");
+  const root = { get children() { return content.children; }, className: "" };
+  key(get("landing-tab"), "3");
+  await settle();
+  const select = nodes(root, el => el.tagName === "select")[0];
+  select.value = "1";
+  select.onchange();
+  button(root, "Split").onclick();
+  button(root, "Expand").onclick();
+  const scroller = withClass(root, "diff-scroll")[0];
+  scroller.scrollTop = 28;
+  key(tab, "r");
+  await settle();
+  assert.equal(calls.at(-1), "/api/v1/views/reviews");
+  assert.equal(get("live-announcer").textContent, "Reviews observations refreshed.");
+  assert.equal(nodes(root, el => el.tagName === "select")[0], select);
+  assert.equal(select.value, "1");
+  assert.equal(button(root, "Split").attributes.get("aria-pressed"), "true");
+  assert.equal(button(root, "Collapse").attributes.get("aria-expanded"), "true");
+  assert.equal(withClass(root, "diff-scroll")[0], scroller);
+  assert.equal(scroller.scrollTop, 28);
+  views.reviews = comparison([textFile("changed.rs", movedLines)]);
+  key(tab, "r");
+  await settle();
+  assert.equal(withClass(root, "review-path")[0].textContent, "changed.rs");
+  rejectNext();
+  key(tab, "r");
+  await settle();
+  assert.match(get("live-announcer").textContent, /Could not refresh Reviews observations/);
+  assert.equal(withClass(root, "review-path")[0].textContent, "changed.rs");
 });
 
 class Element {

@@ -546,6 +546,7 @@ function start() {
   const failures = new Set();
   const renderers = [renderLanding, renderTrunk];
   let renderedReview = Symbol();
+  let cachedReviewSnapshot;
   let active = 0;
   let showUtc = false;
   let returnFocus;
@@ -601,7 +602,13 @@ function start() {
         return;
       }
       const data = await response.json();
-      cache.set(index, data);
+      if (tabs[index].dataset.view === "reviews") {
+        const snapshot = JSON.stringify(data);
+        if (snapshot !== cachedReviewSnapshot) {
+          cache.set(index, data);
+          cachedReviewSnapshot = snapshot;
+        }
+      } else cache.set(index, data);
       failures.delete(index);
     } catch {
       failures.add(index);
