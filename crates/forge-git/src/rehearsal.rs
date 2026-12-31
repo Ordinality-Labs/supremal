@@ -224,7 +224,7 @@ impl ManagedMirror {
         let range = format!("{trunk_oid}...{head_oid}");
         let out = run_git(
             Some(&self.mirror_dir),
-            &["diff", "--name-only", "--", &range],
+            &["diff", "--name-only", &range, "--"],
             None,
             false,
         )?;

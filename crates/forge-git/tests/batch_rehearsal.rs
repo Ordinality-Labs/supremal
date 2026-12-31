@@ -416,3 +416,52 @@ fn rejects_program_executed_from_candidate_tree() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn trunk_checker_update_after_branch_fork_does_not_suppress_rehearsal() {
+    let root = temp_dir("trunk-checker-update");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let base_trunk = init_ratchet_repo(&source);
+
+    // Branch pr-1 forks from base_trunk and only touches a.txt.
+    git_ok(&source, &["checkout", "-b", "pr-1", &base_trunk]);
+    fs::write(source.join("a.txt"), "a1\na2\n").unwrap();
+    git_ok(&source, &["add", "a.txt"]);
+    git_ok(&source, &["commit", "-m", "pr 1 touches a.txt only"]);
+    let pr_1 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Trunk advances with an update to scripts/check_ratchet.py after pr-1 forked.
+    git_ok(&source, &["checkout", "main"]);
+    let mut script = fs::read_to_string(source.join("scripts").join("check_ratchet.py")).unwrap();
+    script.push_str("# trunk comment update\n");
+    fs::write(source.join("scripts").join("check_ratchet.py"), script).unwrap();
+    git_ok(&source, &["add", "scripts/check_ratchet.py"]);
+    git_ok(&source, &["commit", "-m", "trunk updates checker"]);
+    let new_trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "trunk-update", &source).unwrap();
+    let checks = vec![ratchet_check_cmd(
+        vec![String::from("scripts/check_ratchet.py")],
+        Duration::from_secs(15),
+    )];
+
+    let report = mirror
+        .rehearse_next_batch(
+            &new_trunk,
+            &[QueuedHead {
+                change_id: 1,
+                revision: pr_1,
+            }],
+            &checks,
+        )
+        .unwrap();
+
+    assert!(report.complete);
+    assert!(!report.is_flagged());
+    assert_eq!(report.steps[0].checks[0].verdict, CheckVerdict::Pass);
+
+    let _ = fs::remove_dir_all(&root);
+}
