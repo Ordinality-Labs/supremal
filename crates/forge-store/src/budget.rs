@@ -13,6 +13,12 @@ pub use forge_core::budget::Period;
 
 pub struct BudgetStore(Connection);
 
+#[derive(Clone, Copy)]
+struct CreditSnapshot {
+    credit: Credit,
+    revision: i64,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Budget {
     pub id: i64,
@@ -141,6 +147,7 @@ impl BudgetStore {
         Ok(results)
     }
 
+    /// Replace the authoritative balance. Settlement never debits a newer snapshot.
     pub fn set_credit(
         &mut self,
         provider: &str,
@@ -154,14 +161,15 @@ impl BudgetStore {
         self.0.execute(
             "INSERT INTO spending_credits (provider, account, balance, expires_at_ms)
              VALUES (?1, ?2, ?3, ?4) ON CONFLICT(provider, account) DO UPDATE
-             SET balance = excluded.balance, expires_at_ms = excluded.expires_at_ms",
+             SET balance = excluded.balance, expires_at_ms = excluded.expires_at_ms,
+                 revision = revision + 1",
             params![provider, account, balance, credit.expires_at_ms],
         )?;
         Ok(())
     }
 
     pub fn credit(&self, provider: &str, account: &str) -> Result<Option<Credit>, StoreError> {
-        read_credit(&self.0, provider, account)
+        Ok(read_credit(&self.0, provider, account)?.map(|snapshot| snapshot.credit))
     }
 
     pub fn status(&self, id: &str) -> Result<Option<Job>, StoreError> {
@@ -186,7 +194,7 @@ impl BudgetStore {
         let estimate = Estimate::new(
             job.list_money,
             job.minutes,
-            credit.map(|credit| credit.available(now_ms, held.money)),
+            credit.map(|snapshot| snapshot.credit.available(now_ms, held.money)),
         );
         let matching = budgets(&tx)?
             .into_iter()
@@ -231,11 +239,13 @@ impl BudgetStore {
         tx.execute(
             "INSERT INTO spending_jobs (
                 id, day, repository, provider, agent, account, state, estimate_money,
-                estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes,
+                credit_revision
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![job.id, day, job.repository, job.provider, job.agent, job.account,
                     state.as_str(), estimate_money, estimate_minutes, estimate.net_money.map(sql_amount).transpose()?,
-                    credit.map(|credit| credit.expires_at_ms), reason, money, minutes],
+                    credit.map(|snapshot| snapshot.credit.expires_at_ms), reason, money, minutes,
+                    credit.map(|snapshot| snapshot.revision)],
         )?;
         finish(tx, job.id)
     }
@@ -288,12 +298,13 @@ impl BudgetStore {
         )?;
         tx.execute(
             "UPDATE spending_credits SET balance = MAX(0, balance - ?3)
-             WHERE provider = ?1 AND account = ?2 AND expires_at_ms = ?4",
+             WHERE provider = ?1 AND account = ?2
+               AND revision = (SELECT credit_revision FROM spending_jobs WHERE id = ?4)",
             params![
                 job.provider,
                 job.account,
                 sql_amount(actual.money - net_money)?,
-                job.credit_expires_at_ms
+                id
             ],
         )?;
         finish(tx, id)
@@ -382,11 +393,14 @@ fn read_credit(
     conn: &Connection,
     provider: &str,
     account: &str,
-) -> Result<Option<Credit>, StoreError> {
+) -> Result<Option<CreditSnapshot>, StoreError> {
     Ok(conn.query_row(
-        "SELECT balance, expires_at_ms FROM spending_credits WHERE provider = ?1 AND account = ?2",
+        "SELECT balance, expires_at_ms, revision FROM spending_credits WHERE provider = ?1 AND account = ?2",
         (provider, account),
-        |row| Ok(Credit { balance: required_amount(row, 0)?, expires_at_ms: row.get(1)? }),
+        |row| Ok(CreditSnapshot {
+            credit: Credit { balance: required_amount(row, 0)?, expires_at_ms: row.get(1)? },
+            revision: row.get(2)?,
+        }),
     ).optional()?)
 }
 
@@ -394,14 +408,14 @@ fn account_holds(
     conn: &Connection,
     provider: &str,
     account: &str,
-    credit: Option<Credit>,
+    credit: Option<CreditSnapshot>,
 ) -> Result<Usage, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT reserved_minutes, CASE WHEN credit_expiry = ?3
+        "SELECT reserved_minutes, CASE WHEN credit_revision = ?3
              THEN COALESCE(estimate_money - estimate_net, 0) ELSE 0 END
          FROM spending_jobs WHERE provider = ?1 AND account = ?2 AND state = 'reserved'",
     )?;
-    let mut rows = stmt.query((provider, account, credit.map(|credit| credit.expires_at_ms)))?;
+    let mut rows = stmt.query((provider, account, credit.map(|snapshot| snapshot.revision)))?;
     let mut held = Usage::default();
     while let Some(row) = rows.next()? {
         held.add(Cost {
@@ -598,6 +612,58 @@ mod tests {
             balance,
             expires_at_ms,
         }
+    }
+
+    #[test]
+    fn settlement_does_not_deduct_again_from_a_refreshed_balance_with_the_same_expiry() {
+        let db = temp_db("credit-refresh");
+        let mut store = BudgetStore::open(&db).unwrap();
+        store.set_budget(DAILY, LIMITS).unwrap();
+        let expiry = NOW + 40;
+        store
+            .set_credit("ci", "account", credit(15, expiry))
+            .unwrap();
+        let reserved = store.reserve(job("first"), NOW).unwrap();
+        assert_eq!(reserved.state, JobState::Reserved);
+        assert_eq!(reserved.estimate.net_money, Some(0));
+        store
+            .set_credit("ci", "account", credit(5, expiry))
+            .unwrap();
+        let queued = store.reserve(job("after-refresh"), NOW).unwrap();
+        assert_eq!(queued.estimate.net_money, Some(5));
+        store.cancel("after-refresh").unwrap();
+        store
+            .settle(
+                "first",
+                Cost {
+                    money: 10,
+                    minutes: 7,
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            store.credit("ci", "account").unwrap(),
+            Some(credit(5, expiry))
+        );
+        let next = store.reserve(job("next"), NOW).unwrap();
+        assert_eq!(next.estimate.net_money, Some(5));
+        store
+            .settle(
+                "next",
+                Cost {
+                    money: 10,
+                    minutes: 7,
+                },
+                5,
+            )
+            .unwrap();
+        assert_eq!(
+            store.credit("ci", "account").unwrap(),
+            Some(credit(0, expiry))
+        );
+        drop(store);
+        cleanup(&db);
     }
 
     #[test]
