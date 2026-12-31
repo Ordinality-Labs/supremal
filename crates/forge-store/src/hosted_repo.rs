@@ -461,11 +461,24 @@ impl SqliteStore {
     }
 
     fn hosted_root(&self) -> PathBuf {
-        self.path().with_file_name("hosted-repos")
+        let name = self.path().file_name().unwrap_or_default();
+        self.path()
+            .with_file_name("hosted-repos")
+            .join(crate::sha256_hex(name.as_encoded_bytes()))
     }
 
     fn owns_hosted_root(&self) -> std::result::Result<bool, StoreError> {
         let root = self.hosted_root();
+        match self
+            .path()
+            .with_file_name("hosted-repos")
+            .symlink_metadata()
+        {
+            Ok(meta) if !meta.is_dir() => return Err(root_conflict()),
+            Ok(_) => (),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
+        }
         match root.symlink_metadata() {
             Ok(meta) if !meta.is_dir() => return Err(root_conflict()),
             Ok(_) => (),
@@ -490,6 +503,7 @@ impl SqliteStore {
         if self.owns_hosted_root()? {
             return Ok(root);
         }
+        fs::create_dir_all(self.path().with_file_name("hosted-repos"))?;
         match fs::create_dir(&root) {
             Ok(()) => (),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
@@ -888,6 +902,42 @@ mod tests {
         assert!(store.list_hosted_repos("Alice", true).unwrap().is_empty());
         assert!(path.join("HEAD").is_file());
         drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn sibling_databases_can_host_repositories_independently() {
+        let db = temp_db("hosted-siblings");
+        let sibling = db.with_extension("sqlite");
+        let mut first = SqliteStore::open(&db).unwrap();
+        let mut second = SqliteStore::open(&sibling).unwrap();
+        let limits = RepoLimits::default();
+        let first_repo = create(&mut first, "Alpha", limits).unwrap();
+        let second_repo = create(&mut second, "Alpha", limits).unwrap();
+        let first_root = first.hosted_root();
+        let second_root = second.hosted_root();
+        assert_ne!(first_root, second_root);
+        assert!(
+            repo_path(&first_root, &first_repo.id)
+                .unwrap()
+                .join("HEAD")
+                .is_file()
+        );
+        assert!(
+            repo_path(&second_root, &second_repo.id)
+                .unwrap()
+                .join("HEAD")
+                .is_file()
+        );
+        assert_eq!(
+            first.list_hosted_repos("Alice", false).unwrap(),
+            [first_repo]
+        );
+        assert_eq!(
+            second.list_hosted_repos("Alice", false).unwrap(),
+            [second_repo]
+        );
+        drop((first, second));
         cleanup(&db);
     }
 
