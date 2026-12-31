@@ -570,7 +570,6 @@ mod tests {
             assert!(out.contains(r#""text":"start [REDACTED] end""#));
             assert!(!out.contains(prefix));
         }
-
         let bearer_out = dispatch_tool(
             &engine,
             "forge_packet",
@@ -581,6 +580,22 @@ mod tests {
         )
         .unwrap();
         assert!(bearer_out.contains(r#""text":"Authorization: [REDACTED]; end""#));
+
+        let forgejo_out = dispatch_tool(
+            &engine,
+            "forge_packet",
+            &json!({
+                "change": "pr-1",
+                "log_excerpt": "untrusted Forgejo token eyJMockHeader.eyJMockPayload.fakeSignature; end"
+            }),
+        )
+        .unwrap();
+        assert!(forgejo_out.contains(r#""text":"untrusted Forgejo token [REDACTED]; end""#));
+        assert_eq!(forge_query::sanitize::redact_secrets(""), "");
+        assert_eq!(
+            forge_query::sanitize::redact_secrets("Unicode 🦀 Bearer"),
+            "Unicode 🦀 Bearer"
+        );
 
         let padding = "a".repeat(MAX_TEXT_BYTES - 7);
         let token_body = "x".repeat(100);

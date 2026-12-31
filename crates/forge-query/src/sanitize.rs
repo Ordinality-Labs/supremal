@@ -30,52 +30,26 @@ impl UntrustedText {
 
 /// Scrub common token/secret prefixes so seeded or accidental secrets never leak.
 pub fn redact_secrets(input: &str) -> String {
-    const PREFIXES: &[&str] = &[
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-        "sup_tok_",
-    ];
-    let lowercase = input.to_ascii_lowercase();
-    let mut out = String::with_capacity(input.len());
+    let base = forge_core::packet::redact_secrets(input);
+    let lowercase = base.to_ascii_lowercase();
+    let mut out = String::with_capacity(base.len());
     let mut copied = 0;
     for (start, ch) in lowercase.char_indices() {
         if start < copied {
             continue;
         }
         let rest = &lowercase[start..];
-        let end = if ch == 'b'
-            && let Some(after_scheme) = rest.strip_prefix("bearer")
-            && after_scheme.starts_with([' ', '\t'])
-            && !lowercase[..start].ends_with(|c: char| c.is_alphanumeric() || c == '_')
-        {
-            let token = after_scheme.trim_start_matches([' ', '\t']);
-            let len = token
-                .find(|c: char| !c.is_ascii_alphanumeric() && !"-._~+/=".contains(c))
-                .unwrap_or(token.len());
-            (len != 0).then_some(input.len() - token.len() + len)
-        } else if (ch == 'g' || ch == 's') && PREFIXES.iter().any(|prefix| rest.starts_with(prefix))
-        {
-            Some(
-                start
-                    + rest
-                        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-                        .unwrap_or(rest.len()),
-            )
-        } else {
-            None
-        };
-        if let Some(end) = end {
-            out.push_str(&input[copied..start]);
+        if ch == 's' && rest.starts_with("sup_tok_") {
+            let end = start
+                + rest
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                    .unwrap_or(rest.len());
+            out.push_str(&base[copied..start]);
             out.push_str("[REDACTED]");
             copied = end;
         }
     }
-    out.push_str(&input[copied..]);
+    out.push_str(&base[copied..]);
     out
 }
 
