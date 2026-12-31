@@ -2,6 +2,7 @@ use std::env;
 use std::process::ExitCode;
 
 mod rehearsal;
+mod suggest;
 
 const SCHEMA: &str = "ordinality.forge.v1";
 const EXIT_OK: u8 = 0;
@@ -65,12 +66,21 @@ fn main() -> ExitCode {
     let mut json = false;
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
+    let mut input = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--json" => json = true,
+            "--input" if command == "suggest" && input.is_none() => {
+                let Some(path) = rest.get(i + 1).filter(|path| !path.starts_with('-')) else {
+                    return suggest::usage();
+                };
+                input = Some(path.as_str());
+                i += 1;
+            }
+            "--input" if command == "suggest" => return suggest::usage(),
             "--fail-on" => {
                 if command != "trunk" {
                     eprintln!("--fail-on is only supported by trunk");
@@ -106,6 +116,7 @@ fn main() -> ExitCode {
                 }
                 i += 1;
             }
+            other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
             other if other.starts_with('-') => {
                 eprintln!("Usage: {NAME} --version [--json]");
                 return ExitCode::from(EXIT_FAILED);
@@ -122,6 +133,8 @@ fn main() -> ExitCode {
         "why" => cmd_why(json, &positional),
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
+        "suggest" if positional == ["order"] => suggest::run(json, input),
+        "suggest" => suggest::usage(),
         "report" if positional == ["landing"] => cmd_report_landing(json),
         "report" => {
             eprintln!("Usage: {NAME} report landing [--json]");

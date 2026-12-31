@@ -36,3 +36,16 @@ cargo run -p forge-cli -- --version --json
 ```
 
 See [merge gate setup](docs/merge-gate.md) for the required checks and repository settings.
+
+## Suggest a landing order
+
+`sup suggest order [--input FILE] [--json]` gives read-only advice from a local
+rehearsal snapshot. Without a snapshot it reports that no observations are
+available. It does not run rehearsals or change the queue.
+
+The JSON input has `changes` and `conflicts` arrays. Each change has a unique
+`id`, optional `agent`, `changed_lines`, `queue_position`, and a `rehearsal`
+object with `state: "rehearsed"` or `state: "not_rehearsed"` and a `reason`.
+Each conflict has `change_a`, `change_b`, `paths`, an optional `check` and
+`derived_rule`, and a `collision_count`. See the
+[example snapshot](crates/forge-cli/tests/rehearsal.json).
