@@ -24,6 +24,13 @@ python scripts/replay_check.py --scan
 python -m unittest scripts/test_replay.py -v
 ```
 
+To also compare landing-order advice against the recorded order, build
+`sup`, set `SUP_REPLAY_BIN` to the built executable, and rerun the unittest
+command. The comparison models one repair per distinct conflict pair; it
+includes only pairs that the replay reproduced and identified unambiguously
+with both changes in the recorded order. This is a retrospective comparison
+of that subset, not a prediction of production savings.
+
 The offline clock reveals checks at completion and precomputed merge facts only
 after their inputs are available. The main-history snapshot has verdicts without
 completion times; they are exposed only at the end and associated with their

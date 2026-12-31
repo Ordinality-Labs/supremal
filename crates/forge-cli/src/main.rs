@@ -1,6 +1,9 @@
 use std::env;
 use std::process::ExitCode;
 
+mod rehearsal;
+mod suggest;
+
 const SCHEMA: &str = "ordinality.forge.v1";
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
@@ -56,16 +59,28 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_FAILED);
     }
     let rest = &args[1..];
+    if command == "rehearse" || (command == "next" && rest.iter().any(|arg| arg == "--head")) {
+        return rehearsal::run(command, rest);
+    }
 
     let mut json = false;
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
+    let mut input = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--json" => json = true,
+            "--input" if command == "suggest" && input.is_none() => {
+                let Some(path) = rest.get(i + 1).filter(|path| !path.starts_with('-')) else {
+                    return suggest::usage();
+                };
+                input = Some(path.as_str());
+                i += 1;
+            }
+            "--input" if command == "suggest" => return suggest::usage(),
             "--fail-on" => {
                 if command != "trunk" {
                     eprintln!("--fail-on is only supported by trunk");
@@ -101,6 +116,7 @@ fn main() -> ExitCode {
                 }
                 i += 1;
             }
+            other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
             other if other.starts_with('-') => {
                 eprintln!("Usage: {NAME} --version [--json]");
                 return ExitCode::from(EXIT_FAILED);
@@ -117,6 +133,13 @@ fn main() -> ExitCode {
         "why" => cmd_why(json, &positional),
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
+        "suggest" if positional == ["order"] => suggest::run(json, input),
+        "suggest" => suggest::usage(),
+        "report" if positional == ["landing"] => cmd_report_landing(json),
+        "report" => {
+            eprintln!("Usage: {NAME} report landing [--json]");
+            ExitCode::from(EXIT_USAGE)
+        }
         _ => {
             eprintln!("Unknown command: {}", redact_secrets(command));
             ExitCode::from(EXIT_USAGE)
@@ -199,7 +222,7 @@ fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
             };
             emit_json("why", false, data);
         } else {
-            eprintln!("Usage: ord-forge why <change> [--json]");
+            eprintln!("Usage: sup why <change> [--json]");
         }
         return ExitCode::from(EXIT_USAGE);
     };
@@ -236,7 +259,7 @@ fn cmd_incident(json: bool) -> ExitCode {
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {
-    let findings = r#"[{"check":"stalled_reads","status":"ok","value":"0","next_step":"none"},{"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"},{"check":"disk_use","status":"ok","value":"0B","next_step":"none"},{"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run ord-forge init to configure a repository"},{"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}]"#;
+    let findings = r#"[{"check":"stalled_reads","status":"ok","value":"0","next_step":"none"},{"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"},{"check":"disk_use","status":"ok","value":"0B","next_step":"none"},{"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run sup init to configure a repository"},{"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}]"#;
     if json {
         emit_json(
             "doctor",
@@ -249,9 +272,29 @@ fn cmd_doctor(json: bool) -> ExitCode {
         println!("  unevaluated_checks: ok (0) -> next: none");
         println!("  disk_use: ok (0B) -> next: none");
         println!(
-            "  api_allowance_left: unknown (not_connected) -> next: run ord-forge init to configure a repository"
+            "  api_allowance_left: unknown (not_connected) -> next: run sup init to configure a repository"
         );
         println!("  endpoints_contacted: ok (none) -> next: none");
+    }
+    ExitCode::from(EXIT_OK)
+}
+
+fn cmd_report_landing(json: bool) -> ExitCode {
+    if json {
+        emit_json(
+            "report landing",
+            true,
+            r#"{"merged":{"count":0,"median_minutes":null,"p90_minutes":null},"open":{"count":0,"median_minutes":null,"p90_minutes":null},"abandoned":{"count":0,"median_minutes":null,"p90_minutes":null},"breakdown":{"broken_trunk_secs":0,"queue_secs":0,"ci_secs":0,"repair_secs":0,"review_secs":0},"largest_cause":"none","caveat":"Concurrent waiting overlaps across changes and must not be read as working hours or proven savings.","data_limits":["Does not show when an agent started working before first publication.","Commit timestamps stand in for push times when push events are absent.","Review timing is unmeasured when review events are absent."]}"#,
+        );
+    } else {
+        println!("Landing report: no observations recorded yet.");
+        println!("  largest_cause: none");
+        println!(
+            "  caveat: Concurrent waiting overlaps across changes and must not be read as working hours or proven savings."
+        );
+        println!(
+            "  limits: agent start time unknown; commit times stand in for push times; review timing unmeasured when absent."
+        );
     }
     ExitCode::from(EXIT_OK)
 }
