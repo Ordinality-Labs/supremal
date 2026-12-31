@@ -119,9 +119,10 @@ mod tests {
         old.conn
             .execute_batch(
                 "DROP TABLE runner_report_deliveries;
-             DELETE FROM schema_migrations WHERE version = 15;
+             DROP TABLE result_reuse_log;
+             DROP TABLE check_input_declarations;
              DROP TABLE ci_results;
-             DELETE FROM schema_migrations WHERE version = 14;
+             DELETE FROM schema_migrations WHERE version > 13;
              PRAGMA user_version = 13;
              INSERT INTO review_drafts VALUES ('existing-draft', '{}');",
             )

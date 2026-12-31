@@ -2,7 +2,7 @@
 
 use rusqlite::OptionalExtension;
 
-use crate::migrations::CURRENT_SCHEMA_VERSION;
+use crate::migrations::RUNNER_REPORT_SCHEMA_VERSION;
 use crate::{SqliteStore, StoreError};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub enum StartDelivery {
 
 impl SqliteStore {
     pub fn latest_runner_delivery(&self, stream_id: &str) -> Result<Option<Delivery>, StoreError> {
-        if self.schema_version()? < CURRENT_SCHEMA_VERSION {
+        if self.schema_version()? < RUNNER_REPORT_SCHEMA_VERSION {
             return Ok(None);
         }
         Ok(self
@@ -98,36 +98,56 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::migrations::{CI_EVIDENCE_SCHEMA_VERSION, read_user_version};
+    use crate::migrations::{RESULT_APPLICABILITY_SCHEMA_VERSION, read_user_version};
     use crate::tests::{cleanup, temp_db};
     use rusqlite::Connection;
 
     #[test]
-    fn upgrades_v14_without_losing_evidence_and_persists_retry_state() {
+    fn upgrades_v15_without_losing_evidence_or_reuse_data_and_persists_retry_state() {
         let db = temp_db("runner-report");
         let old = SqliteStore::open(&db).unwrap();
         old.conn
             .execute_batch(
                 "DROP TABLE runner_report_deliveries;
-              DELETE FROM schema_migrations WHERE version = 15;
-              PRAGMA user_version = 14;
+              DELETE FROM schema_migrations WHERE version = 16;
+              PRAGMA user_version = 15;
               INSERT INTO ci_results (provider, instance, repository, reporter_trust)
-              VALUES ('github', 'github.com', 'owner/repo', 'trusted');",
+              VALUES ('github', 'github.com', 'owner/repo', 'trusted');
+              INSERT INTO result_reuse_log
+                (check_name, source_result_id, source_tree, target_tree, matched_inputs)
+              VALUES ('lint', 'result', 'old-tree', 'new-tree', '[]');",
             )
             .unwrap();
         drop(old);
+        let reader = SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(reader.latest_runner_delivery("stream").unwrap(), None);
+        drop(reader);
         let mut store = SqliteStore::open(&db).unwrap();
-        let backup =
-            Connection::open(crate::backup_path_for(&db, CI_EVIDENCE_SCHEMA_VERSION)).unwrap();
+        assert_eq!(
+            store.schema_version().unwrap(),
+            RUNNER_REPORT_SCHEMA_VERSION
+        );
+        let backup = Connection::open(crate::backup_path_for(
+            &db,
+            RESULT_APPLICABILITY_SCHEMA_VERSION,
+        ))
+        .unwrap();
         assert_eq!(
             read_user_version(&backup).unwrap(),
-            CI_EVIDENCE_SCHEMA_VERSION
+            RESULT_APPLICABILITY_SCHEMA_VERSION
         );
         let results: i64 = store
             .conn
             .query_row("SELECT count(*) FROM ci_results", [], |row| row.get(0))
             .unwrap();
         assert_eq!(results, 1);
+        let source: String = store
+            .conn
+            .query_row("SELECT source_result_id FROM result_reuse_log", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(source, "result");
         assert_eq!(store.latest_runner_delivery("stream").unwrap(), None);
         assert_eq!(
             store.start_runner_delivery("stream", 1, "result").unwrap(),

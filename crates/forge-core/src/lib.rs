@@ -22,6 +22,7 @@ pub mod packet;
 pub mod queue_control;
 pub mod refresh;
 pub mod report;
+pub mod result_applicability;
 pub mod review;
 pub mod routing;
 pub mod runner_report;
