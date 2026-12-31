@@ -317,7 +317,10 @@ fn verify_account_on_host(
         Provider::Forgejo => cfg.url("/api/v1/user"),
     };
     let response = http.request(OAuthRequest::get(&url, Some(&tokens.access)))?;
-    if response.status == 401 || (response.status == 403 && cfg.provider != Provider::GitHub) {
+    if response.status == 401 {
+        return Err(AuthError::Denied);
+    }
+    if response.status == 403 && cfg.provider != Provider::GitHub {
         return Ok(None);
     }
     let value = response.success()?;
@@ -435,40 +438,47 @@ pub fn ensure_valid_token(
         now,
         tokens.refresh.is_some(),
     );
-    match health {
+    let refresh = match health {
         TokenHealth::SignIn(status) => {
             row.status = status;
+            false
         }
-        TokenHealth::Refresh => {
-            let previous = tokens.refresh.take().ok_or(AuthError::StoreFailure)?;
-            let response = http.request(OAuthRequest::post(
-                &cfg.token_url(),
-                &[
-                    ("grant_type", "refresh_token"),
-                    ("client_id", &cfg.client_id),
-                    ("refresh_token", previous.expose_secret()),
-                ],
-            ))?;
-            if response.oauth_error().as_deref() == Some("invalid_grant")
-                || matches!(response.status, 401 | 403)
-            {
+        TokenHealth::Refresh => true,
+        TokenHealth::VerifyOnHost => match verify_account_on_host(&cfg, http, &tokens) {
+            Ok(Some(account)) if account.id == row.provider_user_id => false,
+            Err(AuthError::Denied) if tokens.refresh.is_some() => true,
+            Ok(_) | Err(AuthError::Denied) => {
                 row.status = CredentialStatus::Revoked;
-            } else {
-                tokens = Tokens::from_response(
-                    &response.success()?,
-                    &row.scopes,
-                    clock.now_ms(),
-                    Some(previous),
-                )?;
-                secrets.put(&row.id, &tokens.encode(&cfg))?;
+                false
             }
-        }
-        TokenHealth::VerifyOnHost => {}
-    }
-    if row.status == CredentialStatus::Active {
-        match verify_account_on_host(&cfg, http, &tokens)? {
-            Some(account) if account.id == row.provider_user_id => {}
-            _ => row.status = CredentialStatus::Revoked,
+            Err(error) => return Err(error),
+        },
+    };
+    if refresh {
+        let previous = tokens.refresh.take().ok_or(AuthError::StoreFailure)?;
+        let response = http.request(OAuthRequest::post(
+            &cfg.token_url(),
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", &cfg.client_id),
+                ("refresh_token", previous.expose_secret()),
+            ],
+        ))?;
+        if response.oauth_error().as_deref() == Some("invalid_grant") || response.status == 401 {
+            row.status = CredentialStatus::Revoked;
+        } else {
+            tokens = Tokens::from_response(
+                &response.success()?,
+                &row.scopes,
+                clock.now_ms(),
+                Some(previous),
+            )?;
+            secrets.put(&row.id, &tokens.encode(&cfg))?;
+            match verify_account_on_host(&cfg, http, &tokens) {
+                Ok(Some(account)) if account.id == row.provider_user_id => {}
+                Ok(_) | Err(AuthError::Denied) => row.status = CredentialStatus::Revoked,
+                Err(error) => return Err(error),
+            }
         }
     }
     row.expires_at_ms = tokens.expires_at_ms;

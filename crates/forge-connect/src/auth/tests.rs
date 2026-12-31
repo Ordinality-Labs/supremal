@@ -172,6 +172,40 @@ fn github_forbidden_does_not_revoke_credentials() {
 }
 
 #[test]
+fn early_host_unauthorized_refreshes_once_and_only_revokes_on_terminal_failure() {
+    for result in [200, 401, 503] {
+        let (mut row, mut secrets) = stored_account(Provider::Forgejo, Some(REFRESH));
+        let mut http = Script::default();
+        http.reply(401, json!({}));
+        http.reply(result, token(ROTATED, None));
+        if result == 200 {
+            http.reply(200, json!({"id":42, "login":"test-user"}));
+        }
+        let checked = ensure_valid_token(&mut row, &mut http, &mut secrets, &Clock::default());
+        match result {
+            200 => {
+                assert!(
+                    checked
+                        .unwrap()
+                        .is_some_and(|value| value.expose_secret() == ROTATED)
+                );
+                assert_eq!(row.status, CredentialStatus::Active);
+            }
+            401 => {
+                assert!(checked.unwrap().is_none());
+                assert_eq!(row.status, CredentialStatus::Revoked);
+            }
+            _ => {
+                assert!(matches!(checked, Err(AuthError::RequestFailed)));
+                assert_eq!(row.status, CredentialStatus::Active);
+            }
+        }
+        assert_eq!(http.requests[1].url, config(Provider::Forgejo).token_url());
+        assert_eq!(http.requests.len(), if result == 200 { 3 } else { 2 });
+    }
+}
+
+#[test]
 fn both_device_grants_honor_pending_and_slow_down_and_reject_denials() {
     for provider in [Provider::GitHub, Provider::GitLab] {
         let cfg = config(provider);
