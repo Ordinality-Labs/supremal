@@ -796,6 +796,8 @@ fn integrated_repair_discovery_orders_by_commit_time_fetches_missing_caps_at_20_
             &source.to_string_lossy(),
         ],
     );
+    git_ok(&source, &["config", "user.name", "Test"]);
+    git_ok(&source, &["config", "user.email", "test@example.invalid"]);
 
     // PR 5091: older commit touching broken.rs, but has a newer updated_at (e.g. comment).
     git_ok(&source, &["checkout", "-b", "pr-5091", &broken_trunk]);
