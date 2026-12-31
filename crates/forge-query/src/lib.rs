@@ -744,6 +744,7 @@ impl OfflineQueryEngine {
             endpoints_contacted: Vec::new(),
             findings,
             storage: Vec::new(),
+            backup: serde_json::Value::Null,
             data_age,
         }
     }

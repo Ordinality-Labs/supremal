@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use forge_query::clock::{Clock, FixedClock};
-use forge_query::model::{DoctorFindingView, DoctorStorageRoleView, Envelope};
+use forge_query::model::Envelope;
 use forge_query::sanitize::redact_secrets;
 use forge_query::{OfflineQueryEngine, QueryConfig};
 use forge_server::http::LoopbackServer;
@@ -16,9 +16,11 @@ use forge_store::{SqliteStore, StorageConfig};
 use serde_json::json;
 
 mod auth;
+mod budget;
 mod claim;
 mod classify;
 mod diff;
+mod export;
 mod fixture;
 mod packet;
 mod profile;
@@ -27,6 +29,7 @@ mod rehearsal;
 mod result;
 mod review;
 mod routing;
+mod runner;
 mod serve;
 mod stop;
 mod suggest;
@@ -72,6 +75,7 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "auth" => return auth::run(&args[1..]),
+        "budget" => return budget::run(&args[1..]),
         "classify" => return classify::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
@@ -80,6 +84,7 @@ fn main() -> ExitCode {
         "result" => return result::run(&args[1..]),
         "reviews" => return review::run(&args[1..]),
         "route-sim" => return routing::run(&args[1..]),
+        "runner" => return runner::run(&args[1..]),
         _ => {}
     }
 
@@ -135,6 +140,9 @@ fn main() -> ExitCode {
     }
     if command == "diff" {
         return diff::run(rest);
+    }
+    if matches!(command, "export" | "restore" | "backup") {
+        return export::run(command, rest);
     }
     if command == "refresh" {
         return refresh::run(rest);
@@ -610,60 +618,15 @@ fn cmd_rehearse(
 }
 
 fn cmd_doctor(engine: &OfflineQueryEngine, json_flag: bool) -> ExitCode {
-    let mut data = engine.query_doctor();
-    let (mut warnings, next_step) = match forge_store::queue_pause_warnings() {
-        Ok(warnings) => (warnings, "check the Mergify queue with the operator"),
-        Err(_) => (
-            vec!["could not read local queue pause state".to_owned()],
-            "check access to the Supremal store",
-        ),
-    };
-    for warning in &mut warnings {
-        *warning = redact_secrets(warning);
-    }
-    for warning in &warnings {
-        data.findings.push(DoctorFindingView {
-            check: "queue_pause".to_owned(),
-            status: "warning".to_owned(),
-            value: warning.clone(),
-            next_step: next_step.to_owned(),
-        });
-    }
-    let config = StorageConfig::load(&StorageConfig::data_root(
-        SqliteStore::configured_path().as_deref(),
-    ));
-    let ok = config.is_ok();
-    match &config {
-        Ok(config) => {
-            for status in config.role_statuses() {
-                let authority = if status.authoritative {
-                    "authoritative"
-                } else {
-                    "rebuildable"
-                };
-                data.findings.push(DoctorFindingView {
-                    check: format!("storage_{}", status.role),
-                    status: "ok".to_owned(),
-                    value: format!("{} ({authority})", status.backend),
-                    next_step: "none".to_owned(),
-                });
-                data.storage.push(DoctorStorageRoleView {
-                    role: status.role.as_str().to_owned(),
-                    backend: status.backend,
-                    authoritative: status.authoritative,
-                    guarantees: status.guarantees.iter().map(ToString::to_string).collect(),
-                });
-            }
-        }
-        Err(err) => {
-            data.findings.push(DoctorFindingView {
-                check: "storage_config".to_owned(),
-                status: "error".to_owned(),
-                value: redact_secrets(&err.to_string()),
-                next_step: "check the Supremal storage configuration".to_owned(),
-            });
-        }
-    }
+    let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
+    let config = StorageConfig::load(&data_root);
+    let backup = forge_store::backup::BackupState::load_optional(&data_root);
+    let (ok, data) = views::doctor_data(
+        engine,
+        forge_store::queue_pause_warnings(),
+        config.as_ref(),
+        backup,
+    );
     if json_flag {
         let env = if ok {
             Envelope::ok("doctor", data)

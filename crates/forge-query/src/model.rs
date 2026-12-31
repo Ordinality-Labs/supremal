@@ -284,6 +284,8 @@ pub struct DoctorData {
     pub findings: Vec<DoctorFindingView>,
     #[serde(default)]
     pub storage: Vec<DoctorStorageRoleView>,
+    #[serde(default)]
+    pub backup: serde_json::Value,
     pub data_age: DataAge,
 }
 
