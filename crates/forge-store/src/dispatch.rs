@@ -238,6 +238,9 @@ mod tests {
                 "DROP TABLE runner_job_logs;
                  DROP TABLE runner_jobs;
                  DROP TABLE runners;
+                 DROP TABLE spending_jobs;
+                 DROP TABLE spending_credits;
+                 DROP TABLE spending_budgets;
                  DROP TABLE dispatched_runs;
                  DELETE FROM schema_migrations WHERE version >= 16;
                  PRAGMA user_version = 15;",

@@ -10,7 +10,8 @@ use crate::records::{RecordKind, sha256_hex};
 /// Current schema version understood by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = RUNNER_SCHEMA_VERSION;
 
-pub(crate) const RUNNER_SCHEMA_VERSION: u32 = 17;
+pub(crate) const RUNNER_SCHEMA_VERSION: u32 = 18;
+const BUDGET_SCHEMA_VERSION: u32 = 17;
 pub(crate) const DISPATCH_RUNS_SCHEMA_VERSION: u32 = 16;
 pub(crate) const RESULT_APPLICABILITY_SCHEMA_VERSION: u32 = 15;
 pub(crate) const CI_EVIDENCE_SCHEMA_VERSION: u32 = 14;
@@ -458,6 +459,56 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        BUDGET_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE spending_budgets (
+                    id INTEGER PRIMARY KEY,
+                    period INTEGER NOT NULL,
+                    repository TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    money INTEGER CHECK (money >= 0),
+                    minutes INTEGER CHECK (minutes >= 0),
+                    CHECK (money IS NOT NULL OR minutes IS NOT NULL),
+                    UNIQUE (period, repository, provider, agent)
+                );
+                CREATE TABLE spending_credits (
+                    provider TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    balance INTEGER NOT NULL CHECK (balance >= 0),
+                    expires_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (provider, account)
+                );
+                CREATE TABLE spending_jobs (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    day INTEGER NOT NULL,
+                    repository TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('pending_approval', 'reserved', 'denied', 'canceled', 'settled')),
+                    estimate_money INTEGER,
+                    estimate_minutes INTEGER,
+                    estimate_net INTEGER,
+                    credit_expiry INTEGER,
+                    credit_billed INTEGER NOT NULL DEFAULT 0 CHECK (credit_billed IN (0, 1)),
+                    reason TEXT,
+                    reserved_money INTEGER,
+                    reserved_minutes INTEGER,
+                    actual_money INTEGER,
+                    actual_minutes INTEGER,
+                    actual_net INTEGER
+                );
+                CREATE INDEX spending_jobs_day ON spending_jobs (day)
+                    WHERE state IN ('reserved', 'settled');
+                CREATE INDEX spending_jobs_holds ON spending_jobs (provider, account)
+                    WHERE state = 'reserved';
+                INSERT INTO schema_migrations (version) VALUES (17);
+                PRAGMA user_version = 17;",
+            )?;
+            tx.commit()
+        }
         RUNNER_SCHEMA_VERSION => {
             let tx = conn.transaction()?;
             tx.execute_batch(
@@ -490,8 +541,8 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                     text TEXT NOT NULL
                 );
                 CREATE INDEX runner_job_logs_attempt ON runner_job_logs (job_id, fence, seq);
-                INSERT INTO schema_migrations (version) VALUES (17);
-                PRAGMA user_version = 17;",
+                INSERT INTO schema_migrations (version) VALUES (18);
+                PRAGMA user_version = 18;",
             )?;
             tx.commit()
         }
@@ -868,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_seventeen_preserves_prior_evidence_and_backs_up_v16() {
+    fn migration_eighteen_preserves_prior_evidence_and_backs_up_v17() {
         let db = crate::tests::temp_db("migration-runner");
         let store = crate::SqliteStore::open(&db).unwrap();
         store
@@ -877,8 +928,8 @@ mod tests {
                 "DROP TABLE runner_job_logs;
              DROP TABLE runner_jobs;
              DROP TABLE runners;
-             DELETE FROM schema_migrations WHERE version > 16;
-             PRAGMA user_version = 16;
+             DELETE FROM schema_migrations WHERE version > 17;
+             PRAGMA user_version = 17;
              INSERT INTO ci_results (provider, instance, repository, reporter_trust)
              VALUES ('github', 'github.com', 'owner/repo', 'trusted');
              INSERT INTO result_reuse_log (check_name, source_result_id, source_tree, target_tree, matched_inputs)
@@ -886,17 +937,16 @@ mod tests {
              INSERT INTO dispatched_runs (id, idempotency_key, repository, workflow, target_ref, head_sha,
                  runner_label, destination_id, status, created_at_ms, updated_at_ms)
              VALUES ('dispatch-1', 'key', 'owner/repo', 'check.yml', 'refs/heads/main', 'head',
-                 'linux', 'destination', 'queued', 1, 1);",
+                 'linux', 'destination', 'queued', 1, 1);
+             INSERT INTO spending_credits (provider, account, balance, expires_at_ms)
+             VALUES ('github', 'owner', 10, 100);",
             )
             .unwrap();
         drop(store);
 
         let store = crate::SqliteStore::open(&db).unwrap();
-        let backup = Connection::open(backup_path_for(&db, DISPATCH_RUNS_SCHEMA_VERSION)).unwrap();
-        assert_eq!(
-            read_user_version(&backup).unwrap(),
-            DISPATCH_RUNS_SCHEMA_VERSION
-        );
+        let backup = Connection::open(backup_path_for(&db, BUDGET_SCHEMA_VERSION)).unwrap();
+        assert_eq!(read_user_version(&backup).unwrap(), BUDGET_SCHEMA_VERSION);
         assert_eq!(store.schema_version().unwrap(), RUNNER_SCHEMA_VERSION);
         assert_eq!(
             store
@@ -924,6 +974,14 @@ mod tests {
                     .get::<_, String>(0))
                 .unwrap(),
             "dispatch-1"
+        );
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT balance FROM spending_credits", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            10
         );
         drop((store, backup));
         crate::tests::cleanup(&db);

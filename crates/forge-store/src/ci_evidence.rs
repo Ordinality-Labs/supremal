@@ -121,6 +121,9 @@ mod tests {
                 "DROP TABLE runner_job_logs;
              DROP TABLE runner_jobs;
              DROP TABLE runners;
+             DROP TABLE spending_jobs;
+             DROP TABLE spending_credits;
+             DROP TABLE spending_budgets;
              DROP TABLE dispatched_runs;
              DROP TABLE result_reuse_log;
              DROP TABLE check_input_declarations;
