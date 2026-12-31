@@ -290,7 +290,7 @@ An **account** is a provider, an instance and that provider's permanent user ID.
 | GitHub | `gh`, with one `GH_CONFIG_DIR` per account | Device flow |
 | GitLab | `glab` | Device flow |
 | Forgejo | None | Authorization code with PKCE on a loopback address; it has no device flow |
-| Azure DevOps | `az` | Decided when the connector is built |
+| Azure DevOps | `az` | No separate flow; see [Azure DevOps authentication](azure-devops.md#authentication) |
 
 Supremal imports an existing GitHub CLI credential at the operator's request,
 verifies the permanent user ID, and stores its own copy in Windows Credential
@@ -343,6 +343,13 @@ Each role has its own small interface with operations in Supremal's terms, such 
 | Relationships (rebuildable) | Repeatable upsert, tagged with source revision | SQLite tables | CognoDB |
 | Search (rebuildable) | Same | SQLite full-text | SpannerCG for code |
 | Secrets | Protected by the operating system | System credential store | None |
+
+Local backend names are `sqlite`, `bare-git`, `filesystem`, `sqlite-tables`,
+`sqlite-fts`, and `system-credential-store`, respectively. To explicitly select a
+backend, put a section such as `"records": { "backend": "sqlite" }` in
+`storage.json` in the Supremal data directory, or set `SUPREMAL_STORAGE_CONFIG` to
+the path of another configuration file. Omitted roles use their local defaults.
+`sup doctor` reports the selected backends and whether each role is authoritative.
 
 What the alternatives need:
 

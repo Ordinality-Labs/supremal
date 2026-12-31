@@ -2,17 +2,23 @@
 
 pub mod action;
 pub mod auth;
+pub mod azure_devops;
+pub mod ci_evidence;
 pub mod contract;
 mod credentials;
+pub use credentials::SystemSecretStore;
 pub mod fixture;
 pub mod forgejo;
 pub mod github;
+pub mod github_actions;
+pub mod gitlab;
 pub mod mergify;
 pub mod model;
 pub mod queue_control;
 pub mod review;
 pub mod stop;
 
+pub use azure_devops::AzureDevOpsConnector;
 pub use contract::{
     ActionResult, CapabilityDenial, CapabilityEntry as ConnectorCapabilityEntry, CapabilityKind,
     CapabilityReport, CapabilitySupport as ConnectorCapabilitySupport, ChangedPage, Connector,
@@ -25,6 +31,10 @@ pub use forgejo::{
     HostIdentity, RepositoryRecord, ReviewRecord, UnsupportedActionError, detect_flavor,
 };
 pub use github::{GhCliTransport, GitHubConnector, stale_from_cache, with_offline_fallback};
+pub use gitlab::{
+    CurlGitLabTransport, GitLabConnector, GitLabHttpResponse, GitLabHttpTransport,
+    GitLabMergeRequest, GitLabPipeline, GitLabTrainAttempt,
+};
 pub use mergify::{
     BatchOutcome, DEFAULT_MERGIFY_API_VERSION, LiveQueueStatus, MERGIFY_CHECK_NAME,
     MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, QueueBatchRecord, QueueSnapshot,
