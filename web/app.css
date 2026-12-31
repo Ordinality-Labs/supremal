@@ -72,12 +72,11 @@ dd { margin: 0; }
 .change .meta, .change strong { display: block; }
 .history { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-block-start: var(--space-2); }
 .history-mark {
-  display: inline-flex;
-  place-content: center;
-  min-width: 1.75rem;
+  padding: var(--space-1) var(--space-2);
   border: 1px solid currentColor;
   border-radius: var(--corner);
   color: var(--state, var(--neutral));
+  font-size: var(--text-small);
 }
 .history-mark.state-neutral { border-style: dashed; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

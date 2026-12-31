@@ -23,6 +23,8 @@ test("Trunk shows verdict glyphs with words, accessible history, breakages, and 
   const html = renderTrunk(trunk, now);
   assert.match(html, /Check verdicts.*Integration tests.*×<\/span> Fail/s);
   assert.match(html, /aria-label="Recent commit history".*Commit 6d3be48: Fail.*Commit 2871ffd: Pass.*Commit ec4b281: Not evaluated/s);
+  assert.match(html, /class="history-visible" aria-hidden="true"><code><bdi>6d3be48<\/bdi><\/code> × Fail<\/span>/);
+  assert.match(html, /class="history-visible" aria-hidden="true"><code><bdi>2871ffd<\/bdi><\/code> ✓ Pass<\/span>/);
   assert.match(html, /Past breakages.*INC-31.*PR #201.*batch-68.*Batch ran check<\/dt><dd>Yes.*PR #206.*Resolved/s);
   assert.match(html, /Exposure report.*Skipped path patterns.*docs\/\*\*.*Documentation-only landing batches/s);
   for (const field of ["Account", "Repository", "Reason", "Age"]) {

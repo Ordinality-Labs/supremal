@@ -130,8 +130,9 @@ function renderTrunk(data, now = Date.now()) {
     ${label(verdict(check.verdict))}${fields(sourceFields(check))}
     ${check.history.length ? `<ul class="history" role="list" aria-label="Recent commit history">${check.history.map(entry => {
       const [text, glyph, tone] = verdict(entry.verdict);
+      const shortCommit = Array.from(entry.commit).slice(0, 12).join("");
       return `<li class="history-mark state-${tone}" title="${escapeHtml(entry.commit)}: ${text}">
-        <span aria-hidden="true">${glyph}</span>
+        <span class="history-visible" aria-hidden="true">${code(shortCommit)} ${glyph} ${text}</span>
         <span class="sr-only">Commit ${escapeHtml(entry.commit)}: ${text}. ${formatAge(entry.age, now)}</span>
       </li>`;
     }).join("")}</ul>` : '<p class="meta">No recent commits recorded.</p>'}`,
