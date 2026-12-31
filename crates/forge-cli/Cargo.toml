@@ -9,5 +9,5 @@ repository.workspace = true
 workspace = true
 
 [[bin]]
-name = "ord-forge"
+name = "sup"
 path = "src/main.rs"

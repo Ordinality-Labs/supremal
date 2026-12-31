@@ -7,10 +7,10 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::windows::ffi::OsStringExt;
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ord-forge"))
+    Command::new(env!("CARGO_BIN_EXE_sup"))
         .args(args)
         .output()
-        .expect("run ord-forge")
+        .expect("run sup")
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn non_unicode_argument_exits_with_usage_error() {
     #[cfg(windows)]
     let invalid = std::ffi::OsString::from_wide(&[0xd800]);
 
-    let out = Command::new(env!("CARGO_BIN_EXE_ord-forge"))
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
         .arg("why")
         .arg(invalid)
         .output()
