@@ -3,6 +3,8 @@
 //! All Git invocations disable hooks, filters, external diff tools, fsmonitor,
 //! and submodule recursion, and strip credentials except when fetching.
 
+pub mod derived;
+
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
