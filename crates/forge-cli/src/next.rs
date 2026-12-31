@@ -309,6 +309,8 @@ pub fn report_to_data_json(report: &NextReport) -> String {
         "total": report.total,
         "shown": report.shown,
         "partial": report.partial,
+        "next_cursor": Value::Null,
+        "has_more": report.partial,
     })
     .to_string()
 }
