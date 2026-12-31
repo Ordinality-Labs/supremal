@@ -14,6 +14,8 @@ pub enum StoreError {
     DiskFull { message: String },
     /// A numbered schema migration failed.
     Migration { version: u32, message: String },
+    /// The requested profile does not exist in the data directory.
+    ProfileNotFound { profile: String },
     /// Invalid input supplied by the caller.
     InvalidInput(String),
     /// Filesystem error (lock file, backup, or directory access).
@@ -39,6 +41,9 @@ impl fmt::Display for StoreError {
             }
             Self::Migration { version, message } => {
                 write!(f, "failed to apply migration v{version}: {message}")
+            }
+            Self::ProfileNotFound { profile } => {
+                write!(f, "profile {profile:?} does not exist")
             }
             Self::InvalidInput(message) => write!(f, "invalid store input: {message}"),
             Self::Io(err) => write!(f, "store I/O error: {err}"),

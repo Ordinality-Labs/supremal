@@ -8,7 +8,7 @@ use crate::error::StoreError;
 use crate::records::RecordKind;
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Read `PRAGMA user_version` without modifying the database.
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -39,7 +39,7 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
     let mut version = current;
     while version < CURRENT_SCHEMA_VERSION {
         let next = version + 1;
-        if version > 0 {
+        if current > 0 {
             let backup = backup_path_for(db_path, version);
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             std::fs::copy(db_path, &backup)?;
@@ -109,6 +109,36 @@ fn apply_migration(conn: &mut Connection, version: u32) -> Result<(), rusqlite::
                         source_seq INTEGER NOT NULL,
                         payload TEXT NOT NULL
                     );"
+                );
+                tx.execute_batch(&sql)?;
+            }
+
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?1)",
+                [version],
+            )?;
+            tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+            tx.commit()?;
+            Ok(())
+        }
+        2 => {
+            let tx = conn.transaction()?;
+            for kind in RecordKind::ALL {
+                let table = kind.table_name();
+                let sql = format!(
+                    "CREATE TABLE {table}_v2 (
+                        account TEXT NOT NULL,
+                        id TEXT NOT NULL,
+                        source_seq INTEGER NOT NULL,
+                        payload TEXT NOT NULL,
+                        PRIMARY KEY (account, id)
+                    );
+                    INSERT INTO {table}_v2 (account, id, source_seq, payload)
+                    SELECT COALESCE(o.account, ''), v.id, v.source_seq, v.payload
+                      FROM {table} AS v
+                      LEFT JOIN observations AS o ON o.seq = v.source_seq;
+                    DROP TABLE {table};
+                    ALTER TABLE {table}_v2 RENAME TO {table};"
                 );
                 tx.execute_batch(&sql)?;
             }

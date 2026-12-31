@@ -119,6 +119,7 @@ pub struct Observation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DerivedRecord {
     pub kind: RecordKind,
+    pub account: String,
     pub id: String,
     pub source_seq: i64,
     pub payload: String,

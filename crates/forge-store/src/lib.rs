@@ -5,6 +5,7 @@
 
 pub mod error;
 pub mod migrations;
+pub mod profile;
 pub mod records;
 
 use std::fs::{File, OpenOptions};
@@ -14,19 +15,20 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub use error::StoreError;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
+pub use profile::{ExportedProfile, ProfileId, ProfileStoreManager};
 pub use records::{
     ActionRecord, DerivedRecord, NewAction, Observation, ObservationInput, RecordKind, ViewMeta,
     sha256_hex,
 };
 
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
-struct WriterLock {
+pub(crate) struct WriterLock {
     _file: File,
     _path: PathBuf,
 }
 
 impl WriterLock {
-    fn acquire(db_path: &Path) -> Result<Self, StoreError> {
+    pub(crate) fn acquire(db_path: &Path) -> Result<Self, StoreError> {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -245,15 +247,23 @@ impl SqliteStore {
 
         for obs in &observations {
             for record in projector(obs) {
+                if record.account.is_empty() || record.id.is_empty() {
+                    return Err(StoreError::InvalidInput(
+                        "derived record account and id must not be empty".to_owned(),
+                    ));
+                }
                 let sql = format!(
-                    "INSERT INTO {} (id, source_seq, payload)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT(id) DO UPDATE SET
+                    "INSERT INTO {} (account, id, source_seq, payload)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(account, id) DO UPDATE SET
                         source_seq = excluded.source_seq,
                         payload = excluded.payload",
                     record.kind.table_name()
                 );
-                tx.execute(&sql, params![record.id, record.source_seq, record.payload])?;
+                tx.execute(
+                    &sql,
+                    params![record.account, record.id, record.source_seq, record.payload],
+                )?;
             }
         }
 
@@ -298,19 +308,21 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
-    /// List all derived view records of a given [`RecordKind`] ordered by ID.
+    /// List all derived view records of a given [`RecordKind`] ordered by
+    /// `(account, id)`.
     pub fn list_view_records(&self, kind: RecordKind) -> Result<Vec<DerivedRecord>, StoreError> {
         let sql = format!(
-            "SELECT id, source_seq, payload FROM {} ORDER BY id ASC",
+            "SELECT account, id, source_seq, payload FROM {} ORDER BY account ASC, id ASC",
             kind.table_name()
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], |row| {
             Ok(DerivedRecord {
                 kind,
-                id: row.get(0)?,
-                source_seq: row.get(1)?,
-                payload: row.get(2)?,
+                account: row.get(0)?,
+                id: row.get(1)?,
+                source_seq: row.get(2)?,
+                payload: row.get(3)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -378,6 +390,19 @@ impl SqliteStore {
             .conn
             .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
         Ok(result == "ok")
+    }
+
+    /// Write a consistent, standalone copy of this database to `destination`
+    /// using SQLite's `VACUUM INTO`.
+    pub(crate) fn vacuum_into(&self, destination: &Path) -> Result<(), StoreError> {
+        let dest_str = destination.to_str().ok_or_else(|| {
+            StoreError::InvalidInput(format!(
+                "export destination path is not valid UTF-8: {}",
+                destination.display()
+            ))
+        })?;
+        self.conn.execute("VACUUM INTO ?1", params![dest_str])?;
+        Ok(())
     }
 
     /// Restrict the SQLite database file to at most `pages` pages (used to
@@ -491,6 +516,7 @@ mod tests {
         let projector = |o: &Observation| {
             vec![DerivedRecord {
                 kind: RecordKind::Proposal,
+                account: o.account.clone(),
                 id: o.native_id.clone(),
                 source_seq: o.seq,
                 payload: o.payload.clone(),
@@ -618,5 +644,554 @@ mod tests {
         assert!(reopened.integrity_check().unwrap());
         drop(reopened);
         cleanup(&db);
+    }
+
+    fn temp_data_dir(label: &str) -> PathBuf {
+        let id = NEXT_DB_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "supremal-profiles-{label}-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn obs_for_account(
+        account: &str,
+        native_id: &str,
+        payload: &str,
+        at_ms: i64,
+    ) -> ObservationInput {
+        ObservationInput {
+            provider: "github".to_owned(),
+            instance: "github.com".to_owned(),
+            account: account.to_owned(),
+            native_id: native_id.to_owned(),
+            observed_at_ms: at_ms,
+            occurred_at_ms: at_ms,
+            payload_digest: sha256_hex(payload.as_bytes()),
+            payload: payload.to_owned(),
+        }
+    }
+
+    #[test]
+    fn profile_id_validation_rejects_empty_traversal_separators_and_reserved_names() {
+        for valid in ["personal", "work-2026", "client_acme.v1", "p0"] {
+            let parsed = ProfileId::new(valid).unwrap();
+            assert_eq!(parsed.as_str(), valid);
+            assert_eq!(parsed.to_string(), valid);
+            assert_eq!(valid.parse::<ProfileId>().unwrap(), parsed);
+        }
+
+        let too_long = "a".repeat(129);
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "work/nested",
+            "work\\nested",
+            "/abs",
+            "-flag",
+            ".hidden",
+            "trailing.",
+            "has space",
+            "has:colon",
+            "CON",
+            "nul.db",
+            too_long.as_str(),
+        ] {
+            let err = ProfileId::new(invalid).unwrap_err();
+            assert!(
+                matches!(err, StoreError::InvalidInput(_)),
+                "expected InvalidInput for {invalid:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn profiles_have_separate_databases_locks_and_hard_data_isolation() {
+        let data_dir = temp_data_dir("isolation");
+        let manager = ProfileStoreManager::new(&data_dir);
+        let personal = ProfileId::new("personal").unwrap();
+        let work = ProfileId::new("work").unwrap();
+
+        let mut personal_store = manager.open(&personal).unwrap();
+        let mut work_store = manager.open(&work).unwrap();
+
+        assert_eq!(
+            personal_store.path(),
+            data_dir.join("profiles").join("personal").join("forge.db")
+        );
+        assert_eq!(
+            work_store.path(),
+            data_dir.join("profiles").join("work").join("forge.db")
+        );
+        assert_ne!(personal_store.path(), work_store.path());
+        assert!(
+            data_dir
+                .join("profiles")
+                .join("personal")
+                .join("forge.db.writer.lock")
+                .exists()
+        );
+        assert!(
+            data_dir
+                .join("profiles")
+                .join("work")
+                .join("forge.db.writer.lock")
+                .exists()
+        );
+
+        // Second writer on personal fails while work writer stays open.
+        let lock_err = match manager.open(&personal) {
+            Ok(_) => panic!("second writer on same profile should be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(lock_err, StoreError::WriterLocked { .. }));
+
+        // Write observations, derived views, and actions into personal only.
+        personal_store
+            .append_observation(&obs_for_account(
+                "acct-personal",
+                "pr/42",
+                r#"{"title":"personal-only"}"#,
+                100,
+            ))
+            .unwrap();
+        personal_store
+            .rebuild_views(1, |o| {
+                vec![DerivedRecord {
+                    kind: RecordKind::Proposal,
+                    account: o.account.clone(),
+                    id: o.native_id.clone(),
+                    source_seq: o.seq,
+                    payload: o.payload.clone(),
+                }]
+            })
+            .unwrap();
+        personal_store
+            .record_action(&NewAction {
+                id: "act-personal-1".to_owned(),
+                idempotency_key: "idem-personal-1".to_owned(),
+                action_class: "A1".to_owned(),
+                state: "confirmed".to_owned(),
+                actor: "alice".to_owned(),
+                account: "acct-personal".to_owned(),
+                grant_id: None,
+                payload: "{}".to_owned(),
+                outcome: Some("ok".to_owned()),
+                created_at_ms: 101,
+                updated_at_ms: 102,
+            })
+            .unwrap();
+
+        // Work profile remains completely empty across every read API.
+        assert_eq!(work_store.observation_count().unwrap(), 0);
+        assert!(work_store.list_observations().unwrap().is_empty());
+        assert!(work_store.view_meta().unwrap().is_none());
+        for kind in RecordKind::ALL {
+            assert!(work_store.list_view_records(kind).unwrap().is_empty());
+        }
+        assert!(work_store.list_actions().unwrap().is_empty());
+
+        // Read-only access works while writers hold both locks and work writes concurrently.
+        work_store
+            .append_observation(&obs_for_account(
+                "acct-work",
+                "pr/99",
+                r#"{"title":"work-item"}"#,
+                200,
+            ))
+            .unwrap();
+        let personal_ro = manager.open_readonly(&personal).unwrap();
+        let work_ro = manager.open_readonly(&work).unwrap();
+
+        assert_eq!(personal_ro.observation_count().unwrap(), 1);
+        assert_eq!(
+            personal_ro.list_observations().unwrap()[0].native_id,
+            "pr/42"
+        );
+        assert_eq!(
+            personal_ro
+                .list_view_records(RecordKind::Proposal)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(personal_ro.list_actions().unwrap().len(), 1);
+
+        assert_eq!(work_ro.observation_count().unwrap(), 1);
+        assert_eq!(work_ro.list_observations().unwrap()[0].native_id, "pr/99");
+        assert!(
+            work_ro
+                .list_view_records(RecordKind::Proposal)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(work_ro.list_actions().unwrap().is_empty());
+
+        drop(personal_ro);
+        drop(work_ro);
+        drop(personal_store);
+        drop(work_store);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn multiple_accounts_in_same_profile_preserve_identical_record_ids() {
+        let data_dir = temp_data_dir("multi-account");
+        let manager = ProfileStoreManager::new(&data_dir);
+        let work = ProfileId::new("work").unwrap();
+        let mut store = manager.open(&work).unwrap();
+
+        store
+            .append_observation(&obs_for_account(
+                "acct-1",
+                "pr/1",
+                r#"{"title":"acct-1-v1"}"#,
+                10,
+            ))
+            .unwrap();
+        store
+            .append_observation(&obs_for_account(
+                "acct-2",
+                "pr/1",
+                r#"{"title":"acct-2-v1"}"#,
+                20,
+            ))
+            .unwrap();
+        store
+            .append_observation(&obs_for_account(
+                "acct-1",
+                "pr/1",
+                r#"{"title":"acct-1-v2"}"#,
+                30,
+            ))
+            .unwrap();
+
+        let meta = store
+            .rebuild_views(1, |o| {
+                vec![DerivedRecord {
+                    kind: RecordKind::Proposal,
+                    account: o.account.clone(),
+                    id: o.native_id.clone(),
+                    source_seq: o.seq,
+                    payload: o.payload.clone(),
+                }]
+            })
+            .unwrap();
+        assert_eq!(meta.last_observation_seq, 3);
+
+        let records = store.list_view_records(RecordKind::Proposal).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].account, "acct-1");
+        assert_eq!(records[0].id, "pr/1");
+        assert_eq!(records[0].source_seq, 3);
+        assert_eq!(records[0].payload, r#"{"title":"acct-1-v2"}"#);
+        assert_eq!(records[1].account, "acct-2");
+        assert_eq!(records[1].id, "pr/1");
+        assert_eq!(records[1].source_seq, 2);
+        assert_eq!(records[1].payload, r#"{"title":"acct-2-v1"}"#);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn migrates_v1_database_to_v2_with_backup_and_preserves_views() {
+        let data_dir = temp_data_dir("migrate-v1-v2");
+        let manager = ProfileStoreManager::new(&data_dir);
+        let profile = ProfileId::new("legacy-dev").unwrap();
+        let db_path = manager.db_path(&profile);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+        // Build an authentic v1 schema database before opening with v2.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
+                CREATE TABLE observations (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    native_id TEXT NOT NULL,
+                    observed_at_ms INTEGER NOT NULL,
+                    occurred_at_ms INTEGER NOT NULL,
+                    payload_digest TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE view_meta (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    view_version INTEGER NOT NULL,
+                    last_observation_seq INTEGER NOT NULL
+                );
+                CREATE TABLE actions (
+                    id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    action_class TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    grant_id TEXT,
+                    payload TEXT NOT NULL,
+                    outcome TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                "#,
+            )
+            .unwrap();
+            for kind in RecordKind::ALL {
+                let table = kind.table_name();
+                conn.execute_batch(&format!(
+                    "CREATE TABLE {table} (
+                        id TEXT PRIMARY KEY,
+                        source_seq INTEGER NOT NULL,
+                        payload TEXT NOT NULL
+                    );"
+                ))
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO observations
+                    (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+                 VALUES ('github', 'github.com', 'acct-1', 'pr/1', 10, 10, 'digest-1', '{\"title\":\"v1\"}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO view_proposals (id, source_seq, payload)
+                 VALUES ('pr/1', 1, '{\"title\":\"v1\"}')",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
+                .unwrap();
+            conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        }
+
+        let mut store = manager.open(&profile).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 2);
+
+        // Backup of v1 database was created before altering tables.
+        let backup = backup_path_for(&db_path, 1);
+        assert!(backup.is_file());
+        let backup_conn =
+            Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(migrations::read_user_version(&backup_conn).unwrap(), 1);
+        drop(backup_conn);
+
+        // Existing v1 view row was preserved with its account recovered from observations.
+        let migrated = store.list_view_records(RecordKind::Proposal).unwrap();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].account, "acct-1");
+        assert_eq!(migrated[0].id, "pr/1");
+        assert_eq!(migrated[0].source_seq, 1);
+
+        // A second account can now store the same id in the migrated database.
+        store
+            .append_observation(&obs_for_account(
+                "acct-2",
+                "pr/1",
+                r#"{"title":"v2-acct-2"}"#,
+                20,
+            ))
+            .unwrap();
+        store
+            .rebuild_views(2, |o| {
+                vec![DerivedRecord {
+                    kind: RecordKind::Proposal,
+                    account: o.account.clone(),
+                    id: o.native_id.clone(),
+                    source_seq: o.seq,
+                    payload: o.payload.clone(),
+                }]
+            })
+            .unwrap();
+        assert_eq!(
+            store.list_view_records(RecordKind::Proposal).unwrap().len(),
+            2
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn profile_open_refuses_newer_schema_version_without_modifying_file() {
+        let data_dir = temp_data_dir("profile-newer");
+        let manager = ProfileStoreManager::new(&data_dir);
+        let future = ProfileId::new("future").unwrap();
+        let db_path = manager.db_path(&future);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE sentinel (x INTEGER); PRAGMA user_version = 99;")
+            .unwrap();
+        drop(conn);
+
+        let before = std::fs::read(&db_path).unwrap();
+        let open_err = match manager.open(&future) {
+            Ok(_) => panic!("newer schema should be refused"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            open_err,
+            StoreError::SchemaTooNew {
+                found: 99,
+                supported: CURRENT_SCHEMA_VERSION
+            }
+        ));
+        let ro_err = match manager.open_readonly(&future) {
+            Ok(_) => panic!("newer schema readonly should be refused"),
+            Err(err) => err,
+        };
+        assert!(matches!(ro_err, StoreError::SchemaTooNew { found: 99, .. }));
+        let export_dir = data_dir.join("export-future");
+        let export_err = manager.export_profile(&future, &export_dir).unwrap_err();
+        assert!(matches!(
+            export_err,
+            StoreError::SchemaTooNew { found: 99, .. }
+        ));
+
+        let after = std::fs::read(&db_path).unwrap();
+        assert_eq!(before, after);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn profile_lifecycle_list_export_and_delete() {
+        let data_dir = temp_data_dir("lifecycle");
+        let manager = ProfileStoreManager::new(&data_dir);
+        assert!(manager.list_profiles().unwrap().is_empty());
+
+        let client = ProfileId::new("client-a").unwrap();
+        let personal = ProfileId::new("personal").unwrap();
+        let work = ProfileId::new("work").unwrap();
+        let missing = ProfileId::new("missing").unwrap();
+
+        let mut client_store = manager.open(&client).unwrap();
+        let mut personal_store = manager.open(&personal).unwrap();
+        let mut work_store = manager.open(&work).unwrap();
+
+        client_store
+            .append_observation(&obs_for_account(
+                "acct-client",
+                "pr/7",
+                r#"{"client":true}"#,
+                10,
+            ))
+            .unwrap();
+        client_store
+            .rebuild_views(1, |o| {
+                vec![DerivedRecord {
+                    kind: RecordKind::Proposal,
+                    account: o.account.clone(),
+                    id: o.native_id.clone(),
+                    source_seq: o.seq,
+                    payload: o.payload.clone(),
+                }]
+            })
+            .unwrap();
+        personal_store
+            .append_observation(&obs_for_account(
+                "acct-personal",
+                "pr/1",
+                r#"{"personal":true}"#,
+                20,
+            ))
+            .unwrap();
+        work_store
+            .append_observation(&obs_for_account(
+                "acct-work",
+                "pr/2",
+                r#"{"work":true}"#,
+                30,
+            ))
+            .unwrap();
+
+        assert_eq!(
+            manager.list_profiles().unwrap(),
+            vec![client.clone(), personal.clone(), work.clone()]
+        );
+
+        // Export client-a while its writer lock is still held.
+        let export_dir = data_dir.join("exports").join("client-a");
+        let exported = manager.export_profile(&client, &export_dir).unwrap();
+        assert_eq!(exported.profile_id, client);
+        assert_eq!(exported.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(exported.observation_count, 1);
+        assert_eq!(exported.action_count, 0);
+        assert_eq!(
+            exported.db_sha256,
+            sha256_hex(&std::fs::read(&exported.db_path).unwrap())
+        );
+        let manifest_text = std::fs::read_to_string(&exported.manifest_path).unwrap();
+        assert!(manifest_text.contains("\"profile_id\": \"client-a\""));
+        assert!(manifest_text.contains(&exported.db_sha256));
+
+        let exported_store = SqliteStore::open_readonly(&exported.db_path).unwrap();
+        assert!(exported_store.integrity_check().unwrap());
+        assert_eq!(exported_store.observation_count().unwrap(), 1);
+        assert_eq!(
+            exported_store.list_observations().unwrap()[0].account,
+            "acct-client"
+        );
+        assert_eq!(
+            exported_store
+                .list_view_records(RecordKind::Proposal)
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(exported_store);
+
+        // Exporting into an already-populated destination or inside the profile dir is rejected.
+        assert!(matches!(
+            manager.export_profile(&client, &export_dir),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            manager.export_profile(&client, manager.profile_dir(&client).join("sub")),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            manager.export_profile(&missing, data_dir.join("exports").join("missing")),
+            Err(StoreError::ProfileNotFound { .. })
+        ));
+
+        // Deleting an actively locked profile is refused without removing files.
+        assert!(matches!(
+            manager.delete_profile(&client),
+            Err(StoreError::WriterLocked { .. })
+        ));
+        assert!(manager.db_path(&client).is_file());
+
+        // Once closed, deleting client-a removes only client-a and leaves personal & work intact.
+        drop(client_store);
+        manager.delete_profile(&client).unwrap();
+        assert!(!manager.profile_dir(&client).exists());
+        assert_eq!(
+            manager.list_profiles().unwrap(),
+            vec![personal.clone(), work.clone()]
+        );
+        assert!(matches!(
+            manager.delete_profile(&missing),
+            Err(StoreError::ProfileNotFound { .. })
+        ));
+
+        assert!(personal_store.integrity_check().unwrap());
+        assert_eq!(personal_store.observation_count().unwrap(), 1);
+        assert!(work_store.integrity_check().unwrap());
+        assert_eq!(work_store.observation_count().unwrap(), 1);
+
+        drop(personal_store);
+        drop(work_store);
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
