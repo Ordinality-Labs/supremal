@@ -24,7 +24,7 @@ use crate::contract::{
 use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
 use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
-    RevisionRecord, TransportError, TrunkTip,
+    RequestPriority, RevisionRecord, TransportError, TrunkTip,
 };
 
 /// Resolve a GitHub `pull_request` test merge from the run's checkout
@@ -787,6 +787,56 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         self.transport
     }
 
+    fn budget_rate_limited<U>(&self, priority: RequestPriority, now_ms: i64) -> FetchOutcome<U> {
+        let local_exhausted = self.budget.remaining_budget() == 0;
+        let (remaining, message) = if local_exhausted {
+            (
+                self.budget.remaining_budget(),
+                "local hourly API budget exhausted".to_owned(),
+            )
+        } else {
+            let floor = self.budget.remote_floor_for(priority);
+            (
+                self.budget.last_remaining().unwrap_or(0),
+                format!(
+                    "shared GitHub API remaining quota at or below safety floor ({floor} points)"
+                ),
+            )
+        };
+        FetchOutcome::RateLimited {
+            remaining,
+            reset_at: self.budget.reset_at_raw().map(ToOwned::to_owned),
+            message,
+            fetched_at_ms: now_ms,
+        }
+    }
+
+    fn handle_terminal_outcome<U>(
+        &mut self,
+        outcome: FetchOutcome<U>,
+        now_ms: i64,
+    ) -> FetchOutcome<U> {
+        match outcome {
+            FetchOutcome::RateLimited {
+                remaining,
+                reset_at,
+                message,
+                fetched_at_ms,
+            } => {
+                self.budget
+                    .record_remote_exhausted(remaining, reset_at.as_deref(), now_ms);
+                FetchOutcome::RateLimited {
+                    remaining,
+                    reset_at: reset_at
+                        .or_else(|| self.budget.reset_at_raw().map(ToOwned::to_owned)),
+                    message,
+                    fetched_at_ms,
+                }
+            }
+            other => other,
+        }
+    }
+
     /// Look up a pinned checkout SHA, never a symbolic or moving ref.
     pub fn fetch_ci_commit(
         &mut self,
@@ -858,7 +908,8 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         }
     }
 
-    /// Read the trunk branch tip commit and all its check runs.
+    /// Read the trunk branch tip commit and all its check runs using background
+    /// polling priority.
     pub fn fetch_trunk_tip(
         &mut self,
         owner: &str,
@@ -866,10 +917,23 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         branch: &str,
         now_ms: i64,
     ) -> FetchOutcome<TrunkTip> {
+        self.fetch_trunk_tip_with_priority(owner, repo, branch, RequestPriority::Background, now_ms)
+    }
+
+    /// Read the trunk branch tip commit and all its check runs with an explicit
+    /// [`RequestPriority`].
+    pub fn fetch_trunk_tip_with_priority(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        priority: RequestPriority,
+        now_ms: i64,
+    ) -> FetchOutcome<TrunkTip> {
         if let Err(err) = self.transport.authorize_repository(owner, repo) {
             return outcome_from_transport(err, now_ms);
         }
-        let outcome = self.fetch_trunk_tip_inner(owner, repo, branch, now_ms);
+        let outcome = self.fetch_trunk_tip_inner(owner, repo, branch, priority, now_ms);
         match self.transport.authorize_repository(owner, repo) {
             Ok(()) => outcome,
             Err(err) => outcome_from_transport(err, now_ms),
@@ -881,6 +945,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         owner: &str,
         repo: &str,
         branch: &str,
+        priority: RequestPriority,
         now_ms: i64,
     ) -> FetchOutcome<TrunkTip> {
         let mut cursor: Option<String> = None;
@@ -894,7 +959,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             if let Some(stopped) = self.check_active(now_ms) {
                 return stopped;
             }
-            if !self.budget.can_spend(1, now_ms) {
+            if !self.budget.can_spend_for(1, priority, now_ms) {
                 return if let Some(oid) = oid {
                     FetchOutcome::Partial {
                         value: TrunkTip {
@@ -910,12 +975,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                         fetched_at_ms: now_ms,
                     }
                 } else {
-                    FetchOutcome::RateLimited {
-                        remaining: self.budget.remaining_budget(),
-                        reset_at: None,
-                        message: "local hourly API budget exhausted".to_owned(),
-                        fetched_at_ms: now_ms,
-                    }
+                    self.budget_rate_limited(priority, now_ms)
                 };
             }
 
@@ -936,11 +996,14 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     (data, rate)
                 }
                 ParsedEnvelope::Terminal(outcome) if oid.is_some() => {
+                    let outcome = self.handle_terminal_outcome(outcome, now_ms);
                     complete = false;
                     partial_reason = Some(terminal_reason(outcome));
                     break;
                 }
-                ParsedEnvelope::Terminal(outcome) => return outcome,
+                ParsedEnvelope::Terminal(outcome) => {
+                    return self.handle_terminal_outcome(outcome, now_ms);
+                }
             };
 
             if let Some(ref snapshot) = rate {
@@ -1034,7 +1097,18 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         repo: &str,
         now_ms: i64,
     ) -> FetchOutcome<Vec<ProposalRecord>> {
-        self.fetch_changes_by_state(owner, repo, "OPEN", None, now_ms)
+        self.fetch_open_changes_with_priority(owner, repo, RequestPriority::Background, now_ms)
+    }
+
+    /// Read open pull requests with an explicit [`RequestPriority`].
+    pub fn fetch_open_changes_with_priority(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        priority: RequestPriority,
+        now_ms: i64,
+    ) -> FetchOutcome<Vec<ProposalRecord>> {
+        self.fetch_changes_by_state(owner, repo, "OPEN", None, priority, now_ms)
     }
 
     /// Read closed or merged pull requests on demand.
@@ -1045,7 +1119,33 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         max_items: usize,
         now_ms: i64,
     ) -> FetchOutcome<Vec<ProposalRecord>> {
-        self.fetch_changes_by_state(owner, repo, "CLOSED, MERGED", Some(max_items), now_ms)
+        self.fetch_closed_history_with_priority(
+            owner,
+            repo,
+            max_items,
+            RequestPriority::Background,
+            now_ms,
+        )
+    }
+
+    /// Read closed or merged pull requests on demand with an explicit
+    /// [`RequestPriority`].
+    pub fn fetch_closed_history_with_priority(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        max_items: usize,
+        priority: RequestPriority,
+        now_ms: i64,
+    ) -> FetchOutcome<Vec<ProposalRecord>> {
+        self.fetch_changes_by_state(
+            owner,
+            repo,
+            "CLOSED, MERGED",
+            Some(max_items),
+            priority,
+            now_ms,
+        )
     }
 
     fn fetch_changes_by_state(
@@ -1054,12 +1154,14 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         repo: &str,
         states: &str,
         max_items: Option<usize>,
+        priority: RequestPriority,
         now_ms: i64,
     ) -> FetchOutcome<Vec<ProposalRecord>> {
         if let Err(err) = self.transport.authorize_repository(owner, repo) {
             return outcome_from_transport(err, now_ms);
         }
-        let outcome = self.fetch_changes_by_state_inner(owner, repo, states, max_items, now_ms);
+        let outcome =
+            self.fetch_changes_by_state_inner(owner, repo, states, max_items, priority, now_ms);
         match self.transport.authorize_repository(owner, repo) {
             Ok(()) => outcome,
             Err(err) => outcome_from_transport(err, now_ms),
@@ -1072,6 +1174,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         repo: &str,
         states: &str,
         max_items: Option<usize>,
+        priority: RequestPriority,
         now_ms: i64,
     ) -> FetchOutcome<Vec<ProposalRecord>> {
         let mut cursor: Option<String> = None;
@@ -1082,14 +1185,9 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             if let Some(stopped) = self.check_active(now_ms) {
                 return stopped;
             }
-            if !self.budget.can_spend(1, now_ms) {
+            if !self.budget.can_spend_for(1, priority, now_ms) {
                 return if proposals.is_empty() {
-                    FetchOutcome::RateLimited {
-                        remaining: self.budget.remaining_budget(),
-                        reset_at: None,
-                        message: "local hourly API budget exhausted".to_owned(),
-                        fetched_at_ms: now_ms,
-                    }
+                    self.budget_rate_limited(priority, now_ms)
                 } else {
                     FetchOutcome::Partial {
                         value: proposals,
@@ -1116,10 +1214,13 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     (data, rate)
                 }
                 ParsedEnvelope::Terminal(outcome) if !proposals.is_empty() => {
+                    let outcome = self.handle_terminal_outcome(outcome, now_ms);
                     partial_reasons.push(terminal_reason(outcome));
                     break;
                 }
-                ParsedEnvelope::Terminal(outcome) => return outcome,
+                ParsedEnvelope::Terminal(outcome) => {
+                    return self.handle_terminal_outcome(outcome, now_ms);
+                }
             };
 
             if let Some(ref snapshot) = rate {
@@ -1156,6 +1257,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                                     repo,
                                     head_oid,
                                     cursor.to_owned(),
+                                    priority,
                                     now_ms,
                                 ),
                                 None if contexts.is_null() => {
@@ -1228,6 +1330,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         repo: &str,
         oid: &str,
         cursor: String,
+        priority: RequestPriority,
         now_ms: i64,
     ) -> (Vec<CheckEntry>, Option<String>) {
         let mut collected = Vec::new();
@@ -1250,7 +1353,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     )),
                 );
             }
-            if !self.budget.can_spend(1, now_ms) {
+            if !self.budget.can_spend_for(1, priority, now_ms) {
                 return (
                     collected,
                     Some("hourly API budget exhausted before finishing check pages".to_owned()),
