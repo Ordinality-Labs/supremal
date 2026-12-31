@@ -274,9 +274,13 @@ fn falls_back_only_when_jj_or_the_workspace_is_missing() {
 fn rejects_malformed_output_and_unsafe_revisions_but_accepts_empty_output() {
     let repo = Repo::new();
     repo.fixture(false);
-    for scenario in ["empty", "virtual"] {
+    for scenario in ["empty", "virtual", "missing-trunk"] {
         assert!(jj(scenario).trunk_commit(&repo.0).unwrap().is_none());
     }
+    assert!(matches!(
+        jj("trunk-error").trunk_commit(&repo.0),
+        Err(VcsError::CommandError { .. })
+    ));
     assert!(matches!(
         jj("malformed").trunk_commit(&repo.0),
         Err(VcsError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
@@ -308,4 +312,15 @@ fn a_hung_jj_command_returns_within_the_budget() {
         Err(VcsError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut
     ));
     assert!(started.elapsed() < Duration::from_secs(8));
+}
+
+#[test]
+fn a_hung_trunk_lookup_is_not_treated_as_a_missing_trunk() {
+    let repo = Repo::new();
+    repo.fixture(false);
+    let adapter = jj("slow-trunk").with_timeout(Duration::from_secs(1));
+    assert!(matches!(
+        adapter.trunk_commit(&repo.0),
+        Err(VcsError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut
+    ));
 }

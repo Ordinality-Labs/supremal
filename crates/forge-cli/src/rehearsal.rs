@@ -962,6 +962,24 @@ mod tests {
     }
 
     #[test]
+    fn missing_jujutsu_trunk_falls_back_to_git_head() {
+        let repo = Repo::new();
+        repo.pair();
+        Repo::git(&repo.0, &["branch", "-m", "main", "base"]);
+        for command in ["rehearse", "next"] {
+            assert_eq!(
+                run_local(
+                    command,
+                    options(&repo.0, Duration::from_secs(20)),
+                    jj("missing-trunk"),
+                    ord("plain"),
+                ),
+                ExitCode::from(EXIT_OK)
+            );
+        }
+    }
+
+    #[test]
     fn colocated_jujutsu_still_reports_ordinality_verdicts() {
         let repo = Repo::new();
         repo.pair();

@@ -35,6 +35,14 @@ assert args[:3] == [args[0], "--no-graph", "-r"]
 assert args[4] == "-T" and len(args) == 6
 if args[0] == "log" and args[3] == "trunk()":
     assert args[5] == "commit_id"
+    if scenario == "missing-trunk":
+        sys.exit("Warning: Failed to resolve `revset-aliases.trunk()`: Revision `missing@origin` doesn't exist\n"
+                 "Hint: Use `jj config edit --repo` to adjust the `trunk()` alias.\n"
+                 "Error: Revision `missing@origin` doesn't exist")
+    if scenario == "trunk-error":
+        sys.exit("Internal error: Failed to read the operation store")
+    if scenario == "slow-trunk":
+        time.sleep(30)
     text = {"malformed": "invalid", "empty": "", "virtual": "0" * 40}.get(scenario, base)
     sys.stdout.write(text)
     sys.exit()

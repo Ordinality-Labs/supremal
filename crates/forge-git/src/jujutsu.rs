@@ -78,10 +78,19 @@ impl JujutsuAdapter {
     }
 
     pub fn trunk_commit(&self, repo: &Path) -> Result<Option<String>, VcsError> {
-        let output = self.run(
+        let output = match self.run(
             repo,
             &["log", "--no-graph", "-r", "trunk()", "-T", "commit_id"],
-        )?;
+        ) {
+            Err(VcsError::CommandError { message, .. })
+                if message.lines().any(|line| {
+                    line.starts_with("Error: Revision `") && line.ends_with("` doesn't exist")
+                }) =>
+            {
+                return Ok(None);
+            }
+            result => result?,
+        };
         if output.is_empty() {
             return Ok(None);
         }
