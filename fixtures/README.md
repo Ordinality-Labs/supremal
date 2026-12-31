@@ -39,3 +39,11 @@ python scripts/replay_fetch.py build RAW_DIR --repo ORDINALITY_DIR --output fixt
 `replay_fetch.py fetch` (requires authenticated `gh`) and `compute` produce
 the other raw inputs in `RAW_DIR`; keep those unredacted inputs outside this
 repository. `expected.json` is the independent reference, not generator output.
+
+`open-changes-2026-12-30/` contains a redacted synthetic open-PR replay fixture
+(`events.jsonl`) covering review-required, changes-requested, approved, draft,
+hold-label, trunk-conflict, `mergeable: "UNKNOWN"` (with and without local
+merge rehearsal), unfamiliar provider enums, and partial-label states. The
+offline Rust replay harness (`crates/forge-connect/tests/replay_harness.rs`)
+replays both `ordinality-2026-12-28/` and `open-changes-2026-12-30/` with
+`forge_core::sim::ReplayClock` via `cargo test`.

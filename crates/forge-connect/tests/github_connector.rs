@@ -482,3 +482,376 @@ fn polling_200_open_changes_stays_under_1000_points_per_hour_and_backs_off() {
     assert_eq!(budget.next_trunk_poll_ms(), 60_000);
     assert_eq!(budget.next_open_changes_poll_ms(), 120_000);
 }
+
+#[test]
+fn prs_query_and_parser_capture_review_draft_mergeable_and_labels() {
+    let response = serde_json::json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4999, "limit": 5000, "resetAt": "2026-12-31T04:00:00Z"},
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [
+                        {
+                            "id": "PR_10",
+                            "number": 10,
+                            "title": "Needs review",
+                            "state": "OPEN",
+                            "url": "https://github.com/Ordinality-Labs/ordinality/pull/10",
+                            "baseRefName": "main",
+                            "updatedAt": "2026-12-30T22:00:00Z",
+                            "isDraft": false,
+                            "reviewDecision": "REVIEW_REQUIRED",
+                            "mergeable": "MERGEABLE",
+                            "mergeStateStatus": "BLOCKED",
+                            "labels": {
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": [{"name": "hold"}, {"name": "area/core"}]
+                            },
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "oid": "aaa111",
+                                        "committedDate": "2026-12-30T21:55:00Z",
+                                        "statusCheckRollup": {
+                                            "contexts": {
+                                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                                "nodes": []
+                                            }
+                                        }
+                                    }
+                                }]
+                            }
+                        },
+                        {
+                            "id": "PR_11",
+                            "number": 11,
+                            "title": "Draft with conflict",
+                            "state": "OPEN",
+                            "url": "https://github.com/Ordinality-Labs/ordinality/pull/11",
+                            "baseRefName": "main",
+                            "updatedAt": "2026-12-30T22:01:00Z",
+                            "isDraft": true,
+                            "reviewDecision": null,
+                            "mergeable": "CONFLICTING",
+                            "mergeStateStatus": "DIRTY",
+                            "labels": {
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": []
+                            },
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "oid": "bbb222",
+                                        "committedDate": "2026-12-30T21:56:00Z",
+                                        "statusCheckRollup": null
+                                    }
+                                }]
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(response)]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete { value, .. } =
+        connector.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000)
+    else {
+        panic!("expected Complete");
+    };
+
+    assert_eq!(value.len(), 2);
+    assert!(!value[0].is_draft);
+    assert_eq!(value[0].review_decision.as_deref(), Some("REVIEW_REQUIRED"));
+    assert_eq!(value[0].mergeable.as_deref(), Some("MERGEABLE"));
+    assert_eq!(value[0].merge_state_status.as_deref(), Some("BLOCKED"));
+    assert_eq!(value[0].labels, vec!["hold", "area/core"]);
+    assert!(value[0].labels_complete);
+
+    assert!(value[1].is_draft);
+    assert_eq!(value[1].review_decision, None);
+    assert_eq!(value[1].mergeable.as_deref(), Some("CONFLICTING"));
+    assert_eq!(value[1].merge_state_status.as_deref(), Some("DIRTY"));
+    assert!(value[1].labels.is_empty());
+    assert!(value[1].labels_complete);
+
+    let queries = connector.into_inner().queries;
+    assert_eq!(queries.len(), 1);
+    for field in [
+        "isDraft",
+        "reviewDecision",
+        "mergeable",
+        "mergeStateStatus",
+        "labels(first:50)",
+    ] {
+        assert!(
+            queries[0].contains(field),
+            "prs_query missing expected field {field}: {}",
+            queries[0]
+        );
+    }
+}
+
+#[test]
+fn preserves_unfamiliar_review_mergeable_and_merge_state_strings_verbatim() {
+    let response = serde_json::json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4998, "limit": 5000, "resetAt": "2026-12-31T04:00:00Z"},
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [
+                        {
+                            "id": "PR_20",
+                            "number": 20,
+                            "title": "Unfamiliar provider enums",
+                            "state": "OPEN",
+                            "url": "https://github.com/Ordinality-Labs/ordinality/pull/20",
+                            "baseRefName": "main",
+                            "updatedAt": "2026-12-30T22:02:00Z",
+                            "isDraft": false,
+                            "reviewDecision": "AWAITING_CODEOWNERS_QUORUM",
+                            "mergeable": "COMPUTING_MERGEABILITY",
+                            "mergeStateStatus": "AWAITING_DEPLOY_WINDOW",
+                            "labels": {
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": [{"name": "custom-policy"}]
+                            },
+                            "commits": {"nodes": []}
+                        },
+                        {
+                            "id": "PR_21",
+                            "number": 21,
+                            "title": "Pending mergeable computation",
+                            "state": "OPEN",
+                            "url": "https://github.com/Ordinality-Labs/ordinality/pull/21",
+                            "baseRefName": "main",
+                            "updatedAt": "2026-12-30T22:03:00Z",
+                            "isDraft": false,
+                            "reviewDecision": "APPROVED",
+                            "mergeable": "UNKNOWN",
+                            "mergeStateStatus": "UNKNOWN",
+                            "labels": {
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": []
+                            },
+                            "commits": {"nodes": []}
+                        }
+                    ]
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(response)]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete { value, .. } =
+        connector.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000)
+    else {
+        panic!("expected Complete");
+    };
+
+    assert_eq!(
+        value[0].review_decision.as_deref(),
+        Some("AWAITING_CODEOWNERS_QUORUM")
+    );
+    assert_eq!(
+        value[0].mergeable.as_deref(),
+        Some("COMPUTING_MERGEABILITY")
+    );
+    assert_eq!(
+        value[0].merge_state_status.as_deref(),
+        Some("AWAITING_DEPLOY_WINDOW")
+    );
+    assert_eq!(value[1].mergeable.as_deref(), Some("UNKNOWN"));
+    assert_eq!(value[1].merge_state_status.as_deref(), Some("UNKNOWN"));
+}
+
+#[test]
+fn partial_labels_on_pagination_or_graphql_error_return_partial_outcome() {
+    let paginated_labels = serde_json::json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4997, "limit": 5000, "resetAt": "2026-12-31T04:00:00Z"},
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [{
+                        "id": "PR_30",
+                        "number": 30,
+                        "title": "Over 50 labels",
+                        "state": "OPEN",
+                        "url": "https://github.com/Ordinality-Labs/ordinality/pull/30",
+                        "baseRefName": "main",
+                        "updatedAt": "2026-12-30T22:04:00Z",
+                        "isDraft": false,
+                        "reviewDecision": "APPROVED",
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "labels": {
+                            "pageInfo": {"hasNextPage": true, "endCursor": "LBL_50"},
+                            "nodes": [{"name": "label-1"}, {"name": "label-2"}]
+                        },
+                        "commits": {"nodes": []}
+                    }]
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(paginated_labels)]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } =
+        connector.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000)
+    else {
+        panic!("expected Partial when labels span more than one page");
+    };
+    assert_eq!(value.len(), 1);
+    assert_eq!(value[0].labels, vec!["label-1", "label-2"]);
+    assert!(!value[0].labels_complete);
+    assert!(reason.contains("PR #30"));
+    assert!(reason.contains("labels"));
+
+    let errored_labels = serde_json::json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4996, "limit": 5000, "resetAt": "2026-12-31T04:00:00Z"},
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [{
+                        "id": "PR_31",
+                        "number": 31,
+                        "title": "GraphQL error on labels",
+                        "state": "OPEN",
+                        "url": "https://github.com/Ordinality-Labs/ordinality/pull/31",
+                        "baseRefName": "main",
+                        "updatedAt": "2026-12-30T22:05:00Z",
+                        "isDraft": false,
+                        "reviewDecision": "APPROVED",
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "labels": null,
+                        "commits": {"nodes": []}
+                    }]
+                }
+            }
+        },
+        "errors": [{
+            "type": "INTERNAL",
+            "message": "failed to load labels",
+            "path": ["repository", "pullRequests", "nodes", 0, "labels"]
+        }]
+    })
+    .to_string();
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(errored_labels)]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } =
+        connector.fetch_open_changes("Ordinality-Labs", "ordinality", 2_000)
+    else {
+        panic!("expected Partial when labels field has a GraphQL error");
+    };
+    assert_eq!(value.len(), 1);
+    assert!(value[0].labels.is_empty());
+    assert!(!value[0].labels_complete);
+    assert!(reason.contains("failed to load labels"));
+    assert!(reason.contains("PR #31"));
+}
+
+#[test]
+fn fetch_open_changes_issues_one_query_per_50_item_page_for_200_prs() {
+    let make_page = |page_idx: usize, next_cursor: Option<&str>| -> String {
+        let start = page_idx * 50 + 1;
+        let nodes: Vec<serde_json::Value> = (start..start + 50)
+            .map(|n| {
+                serde_json::json!({
+                    "id": format!("PR_{n}"),
+                    "number": n,
+                    "title": format!("Open change #{n}"),
+                    "state": "OPEN",
+                    "url": format!("https://github.com/Ordinality-Labs/ordinality/pull/{n}"),
+                    "baseRefName": "main",
+                    "updatedAt": "2026-12-30T22:00:00Z",
+                    "isDraft": false,
+                    "reviewDecision": "APPROVED",
+                    "mergeable": "MERGEABLE",
+                    "mergeStateStatus": "CLEAN",
+                    "labels": {
+                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                        "nodes": [{"name": "ready"}]
+                    },
+                    "commits": {
+                        "nodes": [{
+                            "commit": {
+                                "oid": format!("oid-{n}"),
+                                "committedDate": "2026-12-30T21:50:00Z",
+                                "statusCheckRollup": {
+                                    "contexts": {
+                                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                        "nodes": [{
+                                            "__typename": "CheckRun",
+                                            "name": "check (linux)",
+                                            "status": "COMPLETED",
+                                            "conclusion": "SUCCESS"
+                                        }]
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "data": {
+                "rateLimit": {"cost": 1, "remaining": 4999 - page_idx, "limit": 5000, "resetAt": "2026-12-31T04:00:00Z"},
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": {"hasNextPage": next_cursor.is_some(), "endCursor": next_cursor},
+                        "nodes": nodes
+                    }
+                }
+            }
+        })
+        .to_string()
+    };
+
+    let responses = [
+        Ok(make_page(0, Some("CUR_50"))),
+        Ok(make_page(1, Some("CUR_100"))),
+        Ok(make_page(2, Some("CUR_150"))),
+        Ok(make_page(3, None)),
+    ];
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses(responses),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete { value, .. } =
+        connector.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000)
+    else {
+        panic!("expected Complete");
+    };
+    assert_eq!(value.len(), 200);
+    assert_eq!(connector.budget.spent(), 4);
+    assert!(connector.budget.spent() * 60 < DEFAULT_HOURLY_BUDGET);
+
+    let queries = connector.into_inner().queries;
+    assert_eq!(queries.len(), 4);
+    assert!(queries.iter().all(|q| q.contains("pullRequests(first:50,")));
+    assert!(queries[1].contains("after:\"CUR_50\""));
+    assert!(queries[2].contains("after:\"CUR_100\""));
+    assert!(queries[3].contains("after:\"CUR_150\""));
+}

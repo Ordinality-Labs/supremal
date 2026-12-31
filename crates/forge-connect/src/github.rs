@@ -352,6 +352,15 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                                 partial_reasons.push(format!("PR #{}: {reason}", pr.number));
                             }
                         }
+                        if !pr.labels_complete {
+                            let labels = &node["labels"];
+                            let reason = if labels.is_null() || labels["nodes"].is_null() {
+                                "labels unavailable"
+                            } else {
+                                "more than one page of labels"
+                            };
+                            partial_reasons.push(format!("PR #{}: {reason}", pr.number));
+                        }
                         proposals.push(pr);
                         if max_items.is_some_and(|limit| proposals.len() >= limit) {
                             break;
@@ -720,6 +729,48 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let is_draft = node
+        .get("isDraft")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let review_decision = node
+        .get("reviewDecision")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let mergeable = node
+        .get("mergeable")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let merge_state_status = node
+        .get("mergeStateStatus")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    let labels_conn = &node["labels"];
+    let mut labels = Vec::new();
+    let mut labels_complete =
+        !(page_has_errors && (labels_conn.is_null() || labels_conn["nodes"].is_null()));
+    if !labels_conn.is_null() {
+        if let Some(label_nodes) = labels_conn.get("nodes").and_then(Value::as_array) {
+            for label in label_nodes {
+                if label.is_null() {
+                    if page_has_errors {
+                        labels_complete = false;
+                    }
+                    continue;
+                }
+                if let Some(name) = label.get("name").and_then(Value::as_str) {
+                    labels.push(name.to_owned());
+                }
+            }
+        }
+        if labels_conn["pageInfo"]["hasNextPage"]
+            .as_bool()
+            .unwrap_or(false)
+        {
+            labels_complete = false;
+        }
+    }
 
     let commit = &node["commits"]["nodes"][0]["commit"];
     let head_oid = commit
@@ -765,6 +816,12 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         head_oid,
         base_ref,
         updated_at,
+        is_draft,
+        review_decision,
+        mergeable,
+        merge_state_status,
+        labels,
+        labels_complete,
         checks,
         checks_complete,
         revisions,
@@ -801,7 +858,7 @@ fn prs_query(
     cursor: Option<&str>,
 ) -> String {
     format!(
-        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName updatedAt commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
+        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName updatedAt isDraft reviewDecision mergeable mergeStateStatus labels(first:50){{pageInfo{{hasNextPage endCursor}} nodes{{name}}}} commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
         escape_gql(owner),
         escape_gql(repo),
         after_clause(cursor),
