@@ -10,6 +10,7 @@ pub use credentials::SystemSecretStore;
 pub mod fixture;
 pub mod forgejo;
 pub mod github;
+pub mod github_actions;
 pub mod gitlab;
 pub mod mergify;
 pub mod model;

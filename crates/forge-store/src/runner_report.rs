@@ -98,19 +98,19 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::migrations::{RESULT_APPLICABILITY_SCHEMA_VERSION, read_user_version};
+    use crate::migrations::{DISPATCH_RUNS_SCHEMA_VERSION, read_user_version};
     use crate::tests::{cleanup, temp_db};
     use rusqlite::Connection;
 
     #[test]
-    fn upgrades_v15_without_losing_evidence_or_reuse_data_and_persists_retry_state() {
+    fn upgrades_v16_without_losing_evidence_or_reuse_data_and_persists_retry_state() {
         let db = temp_db("runner-report");
         let old = SqliteStore::open(&db).unwrap();
         old.conn
             .execute_batch(
                 "DROP TABLE runner_report_deliveries;
-              DELETE FROM schema_migrations WHERE version = 16;
-              PRAGMA user_version = 15;
+              DELETE FROM schema_migrations WHERE version = 17;
+              PRAGMA user_version = 16;
               INSERT INTO ci_results (provider, instance, repository, reporter_trust)
               VALUES ('github', 'github.com', 'owner/repo', 'trusted');
               INSERT INTO result_reuse_log
@@ -127,14 +127,11 @@ mod tests {
             store.schema_version().unwrap(),
             RUNNER_REPORT_SCHEMA_VERSION
         );
-        let backup = Connection::open(crate::backup_path_for(
-            &db,
-            RESULT_APPLICABILITY_SCHEMA_VERSION,
-        ))
-        .unwrap();
+        let backup =
+            Connection::open(crate::backup_path_for(&db, DISPATCH_RUNS_SCHEMA_VERSION)).unwrap();
         assert_eq!(
             read_user_version(&backup).unwrap(),
-            RESULT_APPLICABILITY_SCHEMA_VERSION
+            DISPATCH_RUNS_SCHEMA_VERSION
         );
         let results: i64 = store
             .conn
