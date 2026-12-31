@@ -113,17 +113,30 @@ pub fn protect_incoming(path: &Path, remote: &str) -> Result<(), MirrorError> {
         ],
         false,
     )?;
-    checked(
+    let hidden = git(
         Some(path),
-        &[
-            "config",
-            "--local",
-            "--replace-all",
-            "uploadpack.hideRefs",
-            "refs/supremal/",
-        ],
+        &["config", "--local", "--get-all", "uploadpack.hideRefs"],
         false,
     )?;
+    if !matches!(hidden.status.code(), Some(0 | 1)) {
+        return Err(command_error("config", &hidden));
+    }
+    if !stdout(&hidden)?
+        .lines()
+        .any(|line| line == "refs/supremal/")
+    {
+        checked(
+            Some(path),
+            &[
+                "config",
+                "--local",
+                "--add",
+                "uploadpack.hideRefs",
+                "refs/supremal/",
+            ],
+            false,
+        )?;
+    }
     install_push_refusal(path, remote)?;
     Ok(())
 }

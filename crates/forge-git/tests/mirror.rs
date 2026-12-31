@@ -232,6 +232,55 @@ fn lost_access_does_not_change_refs_or_objects() {
 }
 
 #[test]
+fn incoming_protection_preserves_existing_hidden_refs() {
+    let sandbox = Sandbox::new();
+    let (work, source, mirror) = sandbox.repos();
+    git(&work, &["commit", "--allow-empty", "-m", "source"]);
+    git(
+        &work,
+        &[
+            "push",
+            source.to_str().unwrap(),
+            "main",
+            "HEAD:refs/heads/private",
+        ],
+    );
+    git(
+        &mirror,
+        &[
+            "config",
+            "--add",
+            "uploadpack.hideRefs",
+            "refs/heads/private",
+        ],
+    );
+    git(
+        &mirror,
+        &[
+            "config",
+            "--add",
+            "transfer.hideRefs",
+            "refs/heads/also-private",
+        ],
+    );
+    for _ in 0..2 {
+        protect_incoming(&mirror, source.to_str().unwrap()).unwrap();
+    }
+    sync_incoming(&mirror, source.to_str().unwrap(), DEFAULT_RETENTION_SECS, 1).unwrap();
+    assert_eq!(
+        git(&mirror, &["config", "--get-all", "uploadpack.hideRefs"]),
+        "refs/heads/private\nrefs/supremal/"
+    );
+    assert_eq!(
+        git(&mirror, &["config", "--get-all", "transfer.hideRefs"]),
+        "refs/heads/also-private"
+    );
+    let advertised = git(&work, &["ls-remote", mirror.to_str().unwrap()]);
+    assert!(advertised.contains("refs/heads/main"));
+    assert!(!advertised.contains("refs/heads/private"));
+}
+
+#[test]
 fn incoming_syncs_branch_names_that_replace_a_ref_directory() {
     let sandbox = Sandbox::new();
     let (work, source, mirror) = sandbox.repos();
