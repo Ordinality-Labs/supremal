@@ -703,21 +703,69 @@ pub fn diff_since_last_review(
 
 type HunkKey<'a> = (&'a str, Vec<(Option<bool>, &'a str, bool)>);
 
-fn normalized_hunk(hunk: &DiffHunk) -> HunkKey<'_> {
-    let scope = hunk.header.splitn(3, "@@").nth(2).unwrap_or("").trim();
+fn hunk_key(hunk: &DiffHunk, include_context: bool) -> HunkKey<'_> {
     (
-        scope,
+        hunk.header.splitn(3, "@@").nth(2).unwrap_or("").trim(),
         hunk.lines
             .iter()
-            .map(|line| {
-                (
-                    line.kind.direction(),
+            .filter_map(|line| {
+                let direction = line.kind.direction();
+                (include_context || direction.is_some()).then_some((
+                    direction,
                     line.text.as_str(),
                     line.no_newline_at_eof,
-                )
+                ))
             })
             .collect(),
     )
+}
+
+fn unique_edits(hunks: &[DiffHunk]) -> BTreeMap<HunkKey<'_>, Option<usize>> {
+    let mut edits = BTreeMap::new();
+    for (index, hunk) in hunks.iter().enumerate() {
+        let key = hunk_key(hunk, false);
+        if !key.1.is_empty() {
+            edits
+                .entry(key)
+                .and_modify(|index| *index = None)
+                .or_insert(Some(index));
+        }
+    }
+    edits
+}
+
+fn same_unscoped_location(old: &DiffHunk, new: &DiffHunk) -> bool {
+    let location = |hunk: &DiffHunk| {
+        hunk.lines
+            .iter()
+            .find(|line| line.kind.direction().is_some())
+            .map(|line| (line.old_line, line.new_line))
+    };
+    if location(old) == location(new) {
+        return true;
+    }
+    let context_edge = |hunk: &DiffHunk, before: bool| {
+        if before {
+            hunk.lines
+                .iter()
+                .position(|line| line.kind.direction().is_some())?
+                .checked_sub(1)
+        } else {
+            hunk.lines
+                .iter()
+                .rposition(|line| line.kind.direction().is_some())?
+                .checked_add(1)
+        }
+    };
+    [true, false].into_iter().any(|before| {
+        match (
+            context_edge(old, before).and_then(|i| old.lines.get(i)),
+            context_edge(new, before).and_then(|i| new.lines.get(i)),
+        ) {
+            (Some(a), Some(b)) => !a.text.trim().is_empty() && a.text == b.text,
+            _ => false,
+        }
+    })
 }
 
 fn same_change_kind(old: &FileDiff, new: &FileDiff) -> bool {
@@ -752,29 +800,55 @@ fn review_file(old: &FileDiff, new: &FileDiff) -> Option<FileDiff> {
         return (renamed || matches!(new.change_kind, FileChangeKind::Modified)).then_some(diff);
     }
     let mut prior = BTreeMap::new();
-    for hunk in &old.hunks {
+    let mut old_matched = alloc::vec![false; old.hunks.len()];
+    let mut new_matched = alloc::vec![false; new.hunks.len()];
+    for (index, hunk) in old.hunks.iter().enumerate() {
         prior
-            .entry(normalized_hunk(hunk))
+            .entry(hunk_key(hunk, true))
             .or_insert_with(alloc::collections::VecDeque::new)
-            .push_back(hunk);
+            .push_back(index);
     }
-    let remaining: Vec<_> = new
+    for (hunk, matched) in new.hunks.iter().zip(&mut new_matched) {
+        if let Some(index) = prior
+            .get_mut(&hunk_key(hunk, true))
+            .and_then(alloc::collections::VecDeque::pop_front)
+        {
+            old_matched[index] = true;
+            *matched = true;
+        }
+    }
+    let old_edits = unique_edits(&old.hunks);
+    for (key, index) in unique_edits(&new.hunks) {
+        let (Some(new_index), Some(&Some(old_index))) = (index, old_edits.get(&key)) else {
+            continue;
+        };
+        if !old_matched[old_index]
+            && !new_matched[new_index]
+            && (!key.0.is_empty()
+                || same_unscoped_location(&old.hunks[old_index], &new.hunks[new_index]))
+        {
+            old_matched[old_index] = true;
+            new_matched[new_index] = true;
+        }
+    }
+    let mut hunks: Vec<_> = old
         .hunks
         .iter()
-        .filter(|hunk| {
-            prior
-                .get_mut(&normalized_hunk(hunk))
-                .and_then(alloc::collections::VecDeque::pop_front)
-                .is_none()
-        })
+        .zip(old_matched)
+        .filter(|(_, matched)| !matched)
+        .map(|(hunk, _)| invert_hunk(hunk))
         .collect();
-    let mut reverted: Vec<_> = prior.into_values().flatten().map(invert_hunk).collect();
-    reverted.sort_by_key(|hunk| (hunk.old_start, hunk.new_start));
-    if remaining.is_empty() && reverted.is_empty() && !renamed {
+    hunks.extend(
+        new.hunks
+            .iter()
+            .zip(new_matched)
+            .filter(|(_, matched)| !matched)
+            .map(|(hunk, _)| hunk.clone()),
+    );
+    if hunks.is_empty() && !renamed {
         return None;
     }
-    reverted.extend(remaining.into_iter().cloned());
-    diff.hunks = reverted;
+    diff.hunks = hunks;
     diff.additions = diff
         .hunks
         .iter()
@@ -1249,6 +1323,45 @@ mod tests {
         assert_eq!(hunks[0].lines[1].text, "old reverted");
         assert_eq!(hunks[0].lines[1].kind, DiffLineKind::Added);
         assert_eq!((review.total_additions, review.total_deletions), (1, 1));
+    }
+
+    #[test]
+    fn nearby_trunk_changes_do_not_reopen_the_kept_edit_in_a_partial_revert() {
+        const HEADER: &str = "diff --git a/f b/f\n";
+        let old = parse(&format!(
+            "{HEADER}@@ -2,3 +2,3 @@\n old trunk context\n-before\n+after\n stable context\n@@ -20 +20 @@\n-original\n+reverted\n"
+        ));
+        let new = parse(&format!(
+            "{HEADER}@@ -5,3 +5,3 @@\n new trunk context\n-before\n+after\n stable context\n"
+        ));
+        let review = diff_since_last_review(&old, &new, "old", "new");
+        assert_eq!(review.files[0].hunks, [invert_hunk(&old[0].hunks[1])]);
+        assert!(diff_since_last_review(&parse(&format!(
+            "{HEADER}@@ -2,3 +2,3 @@\n old trunk context\n-before\n+after\n stable context\n"
+        )), &new, "old", "new").files.is_empty());
+    }
+
+    #[test]
+    fn does_not_pair_ambiguous_edits_or_edits_moved_between_unscoped_locations() {
+        let old = parse("diff --git a/f b/f\n@@ -1,2 +1,2 @@\n alpha\n-before\n+after\n");
+        let moved = parse("diff --git a/f b/f\n@@ -20,2 +20,2 @@\n beta\n-before\n+after\n");
+        assert_eq!(
+            diff_since_last_review(&old, &moved, "old", "new").files[0]
+                .hunks
+                .len(),
+            2
+        );
+        let old = parse(
+            "diff --git a/f b/f\n@@ -1,2 +1,2 @@ same scope\n alpha\n-before\n+after\n@@ -20,2 +20,2 @@ same scope\n beta\n-before\n+after\n",
+        );
+        let new = parse(
+            "diff --git a/f b/f\n@@ -1,2 +1,2 @@ same scope\n alpha\n-before\n+after\n@@ -20,2 +20,2 @@ same scope\n gamma\n-before\n+after\n",
+        );
+        let review = diff_since_last_review(&old, &new, "old", "new");
+        assert_eq!(
+            review.files[0].hunks,
+            [invert_hunk(&old[0].hunks[1]), new[0].hunks[1].clone()]
+        );
     }
 
     #[test]

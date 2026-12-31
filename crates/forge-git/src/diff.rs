@@ -65,13 +65,15 @@ pub fn compare_since_last_review(
         if let Some(current) = new_by_path.get(file.path.as_str()) {
             if current.file_kind != FileKind::Text
                 && file.change_kind == current.change_kind
-                && same_entry(
-                    repo,
-                    &old_base_id,
-                    &new_base_id,
-                    file.old_path.as_deref().unwrap_or(&file.path),
-                )?
-                && same_entry(repo, &old_head_id, &new_head_id, &file.path)?
+                && (matches!(file.change_kind, FileChangeKind::Added)
+                    || same_entry(
+                        repo,
+                        &old_base_id,
+                        &new_base_id,
+                        file.old_path.as_deref().unwrap_or(&file.path),
+                    )?)
+                && (matches!(file.change_kind, FileChangeKind::Deleted)
+                    || same_entry(repo, &old_head_id, &new_head_id, &file.path)?)
             {
                 unchanged.insert(file.path.clone());
             }
@@ -127,7 +129,8 @@ fn same_entry(repo: &Path, left: &str, right: &str, path: &str) -> Result<bool, 
         ];
         checked(&args, git(repo, &args).output()?)
     }
-    Ok(entry(repo, left, path)? == entry(repo, right, path)?)
+    let left = entry(repo, left, path)?;
+    Ok(!left.is_empty() && left == entry(repo, right, path)?)
 }
 
 pub fn read_derived_config(repo: &Path, revision: &str) -> Result<DerivedFileConfig, DiffError> {
@@ -568,6 +571,30 @@ mod tests {
         assert_eq!(result.total_files, 1);
         assert_eq!(result.files[0].path, "reverted");
         assert_eq!(result.files[0].change_kind, FileChangeKind::Deleted);
+        assert!(!same_entry(&repo.0.path, &reviewed, &trunk, "missing").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_reverted_non_utf8_path_when_both_tree_lookups_miss() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let repo = Repo::new();
+        repo.put("base", "base\n");
+        let base = repo.commit();
+        repo.git(&["checkout", "-b", "review"]);
+        fs::write(
+            repo.0.path.join(OsStr::from_bytes(b"reverted-\xff")),
+            b"reviewed\n",
+        )
+        .unwrap();
+        let reviewed = repo.commit();
+        repo.git(&["checkout", "main"]);
+        let result = repo.since(&base, &reviewed, &base, &[]);
+        assert_eq!(result.total_files, 1);
+        assert_eq!(result.files[0].path, "reverted-\u{fffd}");
+        assert_eq!(result.files[0].change_kind, FileChangeKind::Deleted);
     }
 
     #[test]
@@ -575,10 +602,13 @@ mod tests {
         let repo = Repo::new();
         repo.put("pic.png", [0, 1, 2]);
         repo.put("data.bin", [0, 5, 6]);
+        repo.put("deleted.bin", [0, 8, 9]);
         let base = repo.commit();
         repo.git(&["checkout", "-b", "review"]);
         repo.put("pic.png", [0, 2, 3]);
         repo.put("data.bin", [0, 6, 7]);
+        repo.put("added.bin", [0, 9, 8]);
+        fs::remove_file(repo.0.path.join("deleted.bin")).unwrap();
         let reviewed = repo.commit();
         repo.git(&["checkout", "main"]);
         repo.put("trunk", "unrelated\n");
