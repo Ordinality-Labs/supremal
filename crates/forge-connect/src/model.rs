@@ -6,6 +6,19 @@ use forge_core::account::AccountId;
 
 /// Default hourly GraphQL point budget (20% of GitHub's 5,000 pts/hr).
 pub const DEFAULT_HOURLY_BUDGET: u32 = 1_000;
+/// Default remote remaining safety floor for background polling (points).
+///
+/// Blocks background polling before a shared GitHub login runs low, leaving
+/// headroom for foreground requests and other agents on the same account.
+pub const DEFAULT_BACKGROUND_REMOTE_FLOOR: u32 = 500;
+/// Default remote remaining safety floor for foreground requests (points).
+///
+/// Lower than [`DEFAULT_BACKGROUND_REMOTE_FLOOR`] so interactive foreground
+/// requests keep priority when remote quota is low, while still preventing
+/// the shared login from hitting zero.
+pub const DEFAULT_FOREGROUND_REMOTE_FLOOR: u32 = 100;
+/// Fallback local budget window length (1 hour in milliseconds).
+const LOCAL_WINDOW_MS: i64 = 3_600_000;
 /// Trunk tip poll interval: 30 seconds.
 pub const TRUNK_POLL_INTERVAL_MS: u64 = 30_000;
 /// Open changes and latest checks poll interval: 60 seconds.
@@ -117,13 +130,207 @@ pub struct RateLimitSnapshot {
     pub reset_at: Option<String>,
 }
 
-/// Enforces Supremal's default 1,000 points/hour polling budget.
+/// Priority class for an outbound API request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestPriority {
+    /// Periodic background polling (trunk tip, open changes, queue batches).
+    Background,
+    /// User-initiated or interactive foreground requests.
+    Foreground,
+}
+
+/// Account identity key for persisting per-account rate-budget state.
+///
+/// Keyed only by permanent `(provider, instance, account)` identity; never
+/// contains tokens or secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RateBudgetKey {
+    pub provider: String,
+    pub instance: String,
+    pub account: String,
+}
+
+impl RateBudgetKey {
+    pub fn new(
+        provider: impl Into<String>,
+        instance: impl Into<String>,
+        account: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            instance: instance.into(),
+            account: account.into(),
+        }
+    }
+}
+
+/// Portable snapshot of [`RateBudget`] state for persistence across restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateBudgetState {
+    pub hourly_limit: u32,
+    pub window_start_ms: i64,
+    pub spent: u32,
+    pub last_remaining: Option<u32>,
+    pub remote_limit: Option<u32>,
+    pub reset_at_ms: Option<i64>,
+    pub reset_at_raw: Option<String>,
+}
+
+/// Storage contract for persisting [`RateBudgetState`] without coupling
+/// `forge-connect` to SQLite or any specific backend.
+pub trait RateBudgetStore {
+    type Error;
+
+    fn load_budget(&self, key: &RateBudgetKey) -> Result<Option<RateBudgetState>, Self::Error>;
+
+    fn save_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        state: &RateBudgetState,
+        updated_at_ms: i64,
+    ) -> Result<(), Self::Error>;
+}
+
+/// Parse an RFC 3339 timestamp (e.g. `"2026-12-31T04:00:00Z"` or with fractional
+/// seconds / numeric UTC offset) into Unix epoch milliseconds.
+pub fn parse_rfc3339_ms(input: &str) -> Option<i64> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+
+    let year = parse_u32_digits(&bytes[0..4])? as i64;
+    let month = parse_u32_digits(&bytes[5..7])?;
+    let day = parse_u32_digits(&bytes[8..10])?;
+    let hour = parse_u32_digits(&bytes[11..13])?;
+    let minute = parse_u32_digits(&bytes[14..16])?;
+    let second = parse_u32_digits(&bytes[17..19])?;
+
+    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+
+    let mut idx = 19;
+    let mut millis: i64 = 0;
+    if idx < bytes.len() && bytes[idx] == b'.' {
+        idx += 1;
+        let frac_start = idx;
+        let mut scale: i64 = 100;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            if scale > 0 {
+                millis += i64::from(bytes[idx] - b'0') * scale;
+                scale /= 10;
+            }
+            idx += 1;
+        }
+        if idx == frac_start {
+            return None;
+        }
+    }
+
+    let offset_ms: i64 = match *bytes.get(idx)? {
+        b'Z' | b'z' => {
+            idx += 1;
+            0
+        }
+        sign @ (b'+' | b'-') => {
+            if bytes.len() < idx + 6 || bytes[idx + 3] != b':' {
+                return None;
+            }
+            let off_hour = parse_u32_digits(&bytes[idx + 1..idx + 3])?;
+            let off_min = parse_u32_digits(&bytes[idx + 4..idx + 6])?;
+            if off_hour > 23 || off_min > 59 {
+                return None;
+            }
+            idx += 6;
+            let total_ms = (i64::from(off_hour) * 3_600 + i64::from(off_min) * 60) * 1_000;
+            if sign == b'+' { total_ms } else { -total_ms }
+        }
+        _ => return None,
+    };
+
+    if idx != bytes.len() {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    let secs_in_day = i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second.min(59));
+    let total_secs = days.checked_mul(86_400)?.checked_add(secs_in_day)?;
+    let utc_ms = total_secs
+        .checked_mul(1_000)?
+        .checked_add(millis)?
+        .checked_sub(offset_ms)?;
+    Some(utc_ms)
+}
+
+fn parse_u32_digits(slice: &[u8]) -> Option<u32> {
+    if slice.is_empty() {
+        return None;
+    }
+    let mut val: u32 = 0;
+    for &b in slice {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Enforces Supremal's default 1,000 points/hour polling budget and protects
+/// shared GitHub accounts from rate-limit exhaustion.
 #[derive(Debug, Clone)]
 pub struct RateBudget {
     hourly_limit: u32,
     window_start_ms: i64,
     spent: u32,
     last_remaining: Option<u32>,
+    remote_limit: Option<u32>,
+    reset_at_ms: Option<i64>,
+    reset_at_raw: Option<String>,
+    background_remote_floor: u32,
+    foreground_remote_floor: u32,
 }
 
 impl RateBudget {
@@ -133,11 +340,94 @@ impl RateBudget {
             window_start_ms,
             spent: 0,
             last_remaining: None,
+            remote_limit: None,
+            reset_at_ms: None,
+            reset_at_raw: None,
+            background_remote_floor: DEFAULT_BACKGROUND_REMOTE_FLOOR,
+            foreground_remote_floor: DEFAULT_FOREGROUND_REMOTE_FLOOR,
         }
     }
 
     pub const fn default_at(now_ms: i64) -> Self {
         Self::new(DEFAULT_HOURLY_BUDGET, now_ms)
+    }
+
+    /// Configure separate remote remaining safety floors for background polling
+    /// and foreground requests.
+    pub const fn with_remote_floors(
+        mut self,
+        background_floor: u32,
+        foreground_floor: u32,
+    ) -> Self {
+        self.background_remote_floor = background_floor;
+        self.foreground_remote_floor = foreground_floor;
+        self
+    }
+
+    /// Configure the remote remaining safety floor for background polling,
+    /// clamping the foreground floor so it never exceeds the background floor.
+    pub const fn with_remote_safety_floor(mut self, floor: u32) -> Self {
+        self.background_remote_floor = floor;
+        if self.foreground_remote_floor > floor {
+            self.foreground_remote_floor = floor;
+        }
+        self
+    }
+
+    /// Restore a [`RateBudget`] from persisted [`RateBudgetState`].
+    pub fn from_state(state: RateBudgetState) -> Self {
+        let reset_at_ms = state
+            .reset_at_ms
+            .or_else(|| state.reset_at_raw.as_deref().and_then(parse_rfc3339_ms));
+        Self {
+            hourly_limit: state.hourly_limit,
+            window_start_ms: state.window_start_ms,
+            spent: state.spent,
+            last_remaining: state.last_remaining,
+            remote_limit: state.remote_limit,
+            reset_at_ms,
+            reset_at_raw: state.reset_at_raw,
+            background_remote_floor: DEFAULT_BACKGROUND_REMOTE_FLOOR,
+            foreground_remote_floor: DEFAULT_FOREGROUND_REMOTE_FLOOR,
+        }
+    }
+
+    /// Snapshot the persistable budget state for storage.
+    pub fn to_state(&self) -> RateBudgetState {
+        RateBudgetState {
+            hourly_limit: self.hourly_limit,
+            window_start_ms: self.window_start_ms,
+            spent: self.spent,
+            last_remaining: self.last_remaining,
+            remote_limit: self.remote_limit,
+            reset_at_ms: self.reset_at_ms,
+            reset_at_raw: self.reset_at_raw.clone(),
+        }
+    }
+
+    /// Load persisted budget state for `key`, or initialize a fresh default
+    /// budget at `now_ms` if no record exists yet.
+    pub fn load_or_default<S: RateBudgetStore>(
+        store: &S,
+        key: &RateBudgetKey,
+        now_ms: i64,
+    ) -> Result<Self, S::Error> {
+        let mut budget = match store.load_budget(key)? {
+            Some(state) => Self::from_state(state),
+            None => Self::default_at(now_ms),
+        };
+        budget.maybe_reset_window(now_ms);
+        Ok(budget)
+    }
+
+    /// Persist the current budget state for `key` into `store`.
+    pub fn persist<S: RateBudgetStore>(
+        &self,
+        store: &mut S,
+        key: &RateBudgetKey,
+        updated_at_ms: i64,
+    ) -> Result<(), S::Error> {
+        store.save_budget(key, &self.to_state(), updated_at_ms)
     }
 
     pub fn spent(&self) -> u32 {
@@ -148,6 +438,10 @@ impl RateBudget {
         self.hourly_limit
     }
 
+    pub fn window_start_ms(&self) -> i64 {
+        self.window_start_ms
+    }
+
     pub fn remaining_budget(&self) -> u32 {
         self.hourly_limit.saturating_sub(self.spent)
     }
@@ -156,22 +450,101 @@ impl RateBudget {
         self.last_remaining
     }
 
-    fn maybe_reset_window(&mut self, now_ms: i64) {
-        if now_ms.saturating_sub(self.window_start_ms) >= 3_600_000 {
-            self.window_start_ms = now_ms;
-            self.spent = 0;
+    pub fn remote_limit(&self) -> Option<u32> {
+        self.remote_limit
+    }
+
+    pub fn reset_at_ms(&self) -> Option<i64> {
+        self.reset_at_ms
+    }
+
+    pub fn reset_at_raw(&self) -> Option<&str> {
+        self.reset_at_raw.as_deref()
+    }
+
+    pub fn background_remote_floor(&self) -> u32 {
+        self.background_remote_floor
+    }
+
+    pub fn foreground_remote_floor(&self) -> u32 {
+        self.foreground_remote_floor
+    }
+
+    pub fn remote_floor_for(&self, priority: RequestPriority) -> u32 {
+        match priority {
+            RequestPriority::Background => self.background_remote_floor,
+            RequestPriority::Foreground => self.foreground_remote_floor,
         }
     }
 
+    fn maybe_reset_window(&mut self, now_ms: i64) {
+        let expired = match self.reset_at_ms {
+            Some(reset_at_ms) => now_ms >= reset_at_ms,
+            None => now_ms.saturating_sub(self.window_start_ms) >= LOCAL_WINDOW_MS,
+        };
+        if expired {
+            self.window_start_ms = now_ms;
+            self.spent = 0;
+            self.last_remaining = None;
+            self.reset_at_ms = None;
+            self.reset_at_raw = None;
+        }
+    }
+
+    /// Check whether a background polling request of `cost` points is allowed.
     pub fn can_spend(&mut self, cost: u32, now_ms: i64) -> bool {
+        self.can_spend_for(cost, RequestPriority::Background, now_ms)
+    }
+
+    /// Check whether a request of `cost` points at `priority` is allowed under
+    /// both the local hourly cap and the priority's remote safety floor.
+    pub fn can_spend_for(&mut self, cost: u32, priority: RequestPriority, now_ms: i64) -> bool {
         self.maybe_reset_window(now_ms);
-        self.spent.saturating_add(cost) <= self.hourly_limit
+        if self.spent.saturating_add(cost) > self.hourly_limit {
+            return false;
+        }
+        if let Some(remaining) = self.last_remaining {
+            let floor = self.remote_floor_for(priority);
+            if remaining <= floor || remaining.saturating_sub(cost) < floor {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn record(&mut self, snapshot: &RateLimitSnapshot, now_ms: i64) {
         self.maybe_reset_window(now_ms);
+
+        let parsed_reset_ms = snapshot.reset_at.as_deref().and_then(parse_rfc3339_ms);
+        if let Some(reset_ms) = parsed_reset_ms {
+            if self.reset_at_ms.is_some_and(|prev| reset_ms > prev) {
+                self.spent = 0;
+            }
+            self.reset_at_ms = Some(reset_ms);
+            self.window_start_ms = reset_ms.saturating_sub(LOCAL_WINDOW_MS);
+        }
+        if let Some(ref raw) = snapshot.reset_at {
+            self.reset_at_raw = Some(raw.clone());
+        }
+
         self.spent = self.spent.saturating_add(snapshot.cost);
         self.last_remaining = Some(snapshot.remaining);
+        self.remote_limit = Some(snapshot.limit);
+    }
+
+    /// Record a terminal remote rate-limit response (when no full `rateLimit`
+    /// cost payload was returned) so subsequent requests stay gated until
+    /// `reset_at` passes.
+    pub fn record_remote_exhausted(&mut self, remaining: u32, reset_at: Option<&str>, now_ms: i64) {
+        self.maybe_reset_window(now_ms);
+        if let Some(raw) = reset_at {
+            self.reset_at_raw = Some(raw.to_owned());
+            if let Some(reset_ms) = parse_rfc3339_ms(raw) {
+                self.reset_at_ms = Some(reset_ms);
+                self.window_start_ms = reset_ms.saturating_sub(LOCAL_WINDOW_MS);
+            }
+        }
+        self.last_remaining = Some(remaining);
     }
 
     /// Backoff multiplier applied as budget or GitHub remaining points drop.
@@ -181,7 +554,9 @@ impl RateBudget {
             .saturating_mul(100)
             .checked_div(self.hourly_limit)
             .unwrap_or(0);
-        let remote_low = self.last_remaining.is_some_and(|rem| rem < 500);
+        let remote_low = self
+            .last_remaining
+            .is_some_and(|rem| rem <= self.background_remote_floor);
         if budget_pct <= 10 || remote_low {
             4
         } else if budget_pct <= 25 {
