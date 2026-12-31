@@ -314,3 +314,25 @@ fn outgoing_leases_allow_known_changes_but_stop_on_unexpected_remote_writes() {
     assert_eq!(refs(&mirror), diverged);
     assert!(sync_outgoing(&source, destination, &Refs::new()).is_err());
 }
+
+#[test]
+fn outgoing_local_push_honors_destination_hook() {
+    let sandbox = Sandbox::new();
+    let (work, source, mirror) = sandbox.repos();
+    git(&work, &["commit", "--allow-empty", "-m", "source"]);
+    git(&work, &["push", source.to_str().unwrap(), "main"]);
+    let hook = mirror.join("hooks/pre-receive");
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho 'destination hook refused' >&2\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let error = sync_outgoing(&source, mirror.to_str().unwrap(), &Refs::new()).unwrap_err();
+    assert!(error.reason.contains("destination hook refused"), "{error}");
+    assert!(refs(&mirror).is_empty());
+}

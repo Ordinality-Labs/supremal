@@ -428,6 +428,9 @@ pub fn sync_outgoing(
             "--no-follow-tags",
             "--recurse-submodules=no",
         ];
+        if Path::new(&remote).is_absolute() || remote.starts_with("file://") {
+            args.push("--receive-pack=unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM; exec git-receive-pack");
+        }
         args.extend(leases.iter().map(String::as_str));
         args.extend(["--", &remote]);
         args.extend(refspecs.iter().map(String::as_str));
