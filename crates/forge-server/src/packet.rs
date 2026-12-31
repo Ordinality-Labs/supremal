@@ -320,6 +320,12 @@ fn count(args: &Object<'_>, key: &str) -> Result<Option<usize>, InputError> {
     }
 }
 
+pub(crate) fn mcp_tool_name(request: &str) -> Option<String> {
+    let value = parse(request)?;
+    let params = value.object().ok()?.get("params")?.object().ok()?;
+    string(params, "name").ok().flatten()
+}
+
 pub(crate) fn mcp_packet_json(request: &str) -> Result<String, InputError> {
     let value = parse(request).ok_or(InputError::Invalid)?;
     let root = value.object()?;

@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 
-use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json};
+use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -73,7 +73,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
             r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}}]}}}}"#
         ),
         "tools/call" => {
-            let name = extract_json_string(trimmed, "name").unwrap_or_default();
+            let name = mcp_tool_name(trimmed).unwrap_or_default();
             match dispatch_tool(&name, trimmed) {
                 Ok(envelope_json) => format!(
                     r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"{}"}}],"isError":false}}}}"#,
@@ -385,6 +385,21 @@ mod tests {
         }}"#).unwrap();
         assert!(response.contains(r#""isError":true"#));
         assert!(response.contains("revision_replaced"));
+    }
+
+    #[test]
+    fn nested_repair_metadata_cannot_select_an_mcp_tool() {
+        let response = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+            "arguments":{"change":"pr-42","other_change":"pr-43","ord_repair_package":{
+                "schema":"pqvcs/repair-package/v1","candidate":{"name":"not_a_tool"}
+            }},
+            "name":"forge_packet"
+        }}"#,
+        )
+        .unwrap();
+        assert!(response.contains(r#""isError":false"#));
+        assert!(response.contains(r#"\"command\":\"packet\""#));
     }
 
     #[test]
