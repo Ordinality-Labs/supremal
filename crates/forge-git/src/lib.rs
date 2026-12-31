@@ -8,14 +8,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+const LAST_REFRESHED_FILE: &str = "supremal-last-refreshed-at-ms";
 
 /// Errors returned by [`ManagedMirror`] operations.
 #[derive(Debug)]
 pub enum GitError {
     /// A caller-supplied repository ID, ref, or OID failed safety validation.
     InvalidArg(String),
+    /// No valid bare mirror exists at the expected path.
+    MirrorNotFound(PathBuf),
     /// A `git` invocation exited with a non-zero status.
     CommandFailed { args: Vec<String>, stderr: String },
     /// Filesystem I/O failed while managing mirrors, worktrees, or scratch dirs.
@@ -26,6 +30,9 @@ impl fmt::Display for GitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidArg(msg) => write!(f, "invalid Git argument: {msg}"),
+            Self::MirrorNotFound(path) => {
+                write!(f, "managed mirror not found at {}", path.display())
+            }
             Self::CommandFailed { args, stderr } => {
                 write!(f, "git {:?} failed: {}", args, stderr.trim())
             }
@@ -146,6 +153,8 @@ impl ManagedMirror {
             }
         }
 
+        write_last_refreshed_at_ms(&mirror_dir, current_unix_ms())?;
+
         let mirror = Self {
             data_dir,
             mirror_dir,
@@ -154,6 +163,27 @@ impl ManagedMirror {
         };
         mirror.cleanup_stale()?;
         Ok(mirror)
+    }
+
+    /// Open an existing managed bare mirror under `data_dir` for `repo_id`
+    /// without acquiring write locks, running `git fetch`, or creating directories.
+    pub fn open_existing(data_dir: impl AsRef<Path>, repo_id: &str) -> Result<Self, GitError> {
+        validate_safe_name("repo_id", repo_id)?;
+        let data_dir = std::path::absolute(data_dir)?;
+        let mirror_dir = data_dir.join("mirrors").join(format!("{repo_id}.git"));
+        let worktrees_dir = data_dir.join("worktrees").join(repo_id);
+        let scratch_dir = data_dir.join("scratch").join(repo_id);
+
+        if !is_bare_mirror(&mirror_dir)? {
+            return Err(GitError::MirrorNotFound(mirror_dir));
+        }
+
+        Ok(Self {
+            data_dir,
+            mirror_dir,
+            worktrees_dir,
+            scratch_dir,
+        })
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -170,6 +200,27 @@ impl ManagedMirror {
 
     pub fn scratch_dir(&self) -> &Path {
         &self.scratch_dir
+    }
+
+    /// Return the Unix epoch timestamp in milliseconds of the last successful sync,
+    /// or `None` if no timestamp has been recorded yet.
+    pub fn last_refreshed_at_ms(&self) -> Option<u64> {
+        read_last_refreshed_at_ms(&self.mirror_dir)
+    }
+
+    /// Return the elapsed time since the last successful sync using the system clock,
+    /// or `None` if no timestamp has been recorded yet.
+    pub fn refresh_age(&self) -> Option<Duration> {
+        self.refresh_age_at(current_unix_ms())
+    }
+
+    /// Return the elapsed time since the last successful sync relative to `now_ms`,
+    /// saturating at [`Duration::ZERO`] if `now_ms` precedes the recorded timestamp.
+    pub fn refresh_age_at(&self, now_ms: u64) -> Option<Duration> {
+        let refreshed_at_ms = self.last_refreshed_at_ms()?;
+        Some(Duration::from_millis(
+            now_ms.saturating_sub(refreshed_at_ms),
+        ))
     }
 
     /// Remove any leftover disposable worktrees or scratch object directories
@@ -367,6 +418,37 @@ fn open_lock_file(path: &Path) -> Result<fs::File, GitError> {
         .read(true)
         .write(true)
         .open(path)?)
+}
+
+#[allow(clippy::disallowed_methods)] // Real wall-clock time is persisted for mirror cache age; refresh_age_at supports deterministic tests.
+fn current_unix_ms() -> u64 {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO);
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn write_last_refreshed_at_ms(mirror_dir: &Path, timestamp_ms: u64) -> Result<(), GitError> {
+    let target = mirror_dir.join(LAST_REFRESHED_FILE);
+    let temp_id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let temp = mirror_dir.join(format!(
+        ".{LAST_REFRESHED_FILE}.{}.{temp_id}.tmp",
+        std::process::id()
+    ));
+    if let Err(err) = fs::write(&temp, format!("{timestamp_ms}\n")) {
+        let _ = fs::remove_file(&temp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&temp, &target) {
+        let _ = fs::remove_file(&temp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn read_last_refreshed_at_ms(mirror_dir: &Path) -> Option<u64> {
+    let raw = fs::read_to_string(mirror_dir.join(LAST_REFRESHED_FILE)).ok()?;
+    raw.trim().parse::<u64>().ok()
 }
 
 fn is_bare_mirror(path: &Path) -> Result<bool, GitError> {

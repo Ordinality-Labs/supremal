@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use forge_git::{GitError, ManagedMirror};
 
@@ -329,4 +330,157 @@ fn rejects_option_injection_arguments() {
     ));
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn open_existing_reads_mirror_without_locking_or_writing_directories() {
+    let root = temp_dir("open-existing");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    let head = init_repo(&source);
+
+    let synced = ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+    let recorded_ts = synced
+        .last_refreshed_at_ms()
+        .expect("sync records timestamp");
+    assert!(recorded_ts > 0);
+
+    // Remove lock file and auxiliary directories to verify open_existing does not recreate them.
+    let setup_lock = synced.mirror_dir().with_extension("setup.lock");
+    let _ = fs::remove_file(&setup_lock);
+    fs::remove_dir_all(synced.worktrees_dir()).unwrap();
+    fs::remove_dir_all(synced.scratch_dir()).unwrap();
+
+    let opened = ManagedMirror::open_existing(&data, "repo").unwrap();
+    assert_eq!(opened.mirror_dir(), synced.mirror_dir());
+    assert_eq!(opened.rev_parse("HEAD").unwrap(), head);
+    assert_eq!(opened.last_refreshed_at_ms(), Some(recorded_ts));
+    assert!(
+        !setup_lock.exists(),
+        "open_existing must not create setup.lock"
+    );
+    assert!(
+        !opened.worktrees_dir().exists(),
+        "open_existing must not create worktrees dir"
+    );
+    assert!(
+        !opened.scratch_dir().exists(),
+        "open_existing must not create scratch dir"
+    );
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn open_existing_rejects_missing_non_bare_and_invalid_repo_ids() {
+    let root = temp_dir("open-existing-errors");
+    let data = root.join("data");
+
+    // Missing data_dir / mirror_dir returns MirrorNotFound without creating directories.
+    let missing_err = ManagedMirror::open_existing(&data, "missing")
+        .err()
+        .unwrap();
+    let expected_path = std::path::absolute(&data)
+        .unwrap()
+        .join("mirrors")
+        .join("missing.git");
+    assert!(matches!(missing_err, GitError::MirrorNotFound(ref p) if p == &expected_path));
+    assert!(missing_err.to_string().contains("missing.git"));
+    assert!(
+        !data.exists(),
+        "open_existing must not create missing data_dir"
+    );
+
+    // Incomplete / non-bare directory returns MirrorNotFound.
+    let incomplete = data.join("mirrors").join("broken.git");
+    fs::create_dir_all(&incomplete).unwrap();
+    fs::write(incomplete.join("not-a-repo"), "x").unwrap();
+    assert!(matches!(
+        ManagedMirror::open_existing(&data, "broken"),
+        Err(GitError::MirrorNotFound(p)) if p == std::path::absolute(&incomplete).unwrap()
+    ));
+
+    // Invalid repo_id values return InvalidArg.
+    for invalid in ["", "-flag", "../escape", "a/b", "a\\b"] {
+        assert!(
+            matches!(
+                ManagedMirror::open_existing(&data, invalid),
+                Err(GitError::InvalidArg(_))
+            ),
+            "expected InvalidArg for {invalid:?}"
+        );
+    }
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn open_existing_handles_legacy_mirror_without_refresh_timestamp() {
+    let root = temp_dir("legacy-mirror");
+    let data = root.join("data");
+    let mirror_dir = data.join("mirrors").join("legacy.git");
+    fs::create_dir_all(&mirror_dir).unwrap();
+    git_ok(&mirror_dir, &["init", "--bare"]);
+
+    let opened = ManagedMirror::open_existing(&data, "legacy").unwrap();
+    assert_eq!(opened.last_refreshed_at_ms(), None);
+    assert_eq!(opened.refresh_age(), None);
+    assert_eq!(opened.refresh_age_at(10_000), None);
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn refresh_timestamp_updates_on_sync_survives_failed_fetch_and_saturates_age() {
+    let root = temp_dir("refresh-ts");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    init_repo(&source);
+
+    let first = ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+    let initial_ts = first
+        .last_refreshed_at_ms()
+        .expect("initial clone writes refresh timestamp");
+    assert!(initial_ts > 0);
+    assert!(first.refresh_age().is_some());
+
+    // Backdate the persisted timestamp to prove a subsequent sync rewrites it.
+    let ts_file = first.mirror_dir().join("supremal-last-refreshed-at-ms");
+    fs::write(&ts_file, "1000\n").unwrap();
+    assert_eq!(first.last_refreshed_at_ms(), Some(1000));
+    assert_eq!(
+        first.refresh_age_at(3_500),
+        Some(Duration::from_millis(2_500))
+    );
+    assert_eq!(first.refresh_age_at(1_000), Some(Duration::ZERO));
+    assert_eq!(first.refresh_age_at(500), Some(Duration::ZERO));
+
+    // Successful fetch updates the persisted timestamp.
+    git_ok(&source, &["commit", "--allow-empty", "-m", "advance"]);
+    let synced = ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+    let updated_ts = synced
+        .last_refreshed_at_ms()
+        .expect("successful fetch updates refresh timestamp");
+    assert!(updated_ts >= initial_ts);
+    assert!(updated_ts > 1000);
+
+    // Failed fetch leaves the previous timestamp intact.
+    assert!(matches!(
+        ManagedMirror::ensure_from_local(&data, "repo", root.join("missing-source")),
+        Err(GitError::CommandFailed { .. })
+    ));
+    let reopened = ManagedMirror::open_existing(&data, "repo").unwrap();
+    assert_eq!(reopened.last_refreshed_at_ms(), Some(updated_ts));
+    assert_eq!(
+        reopened.refresh_age_at(updated_ts.saturating_add(4_200)),
+        Some(Duration::from_millis(4_200))
+    );
+    assert_eq!(
+        reopened.refresh_age_at(updated_ts.saturating_sub(1_000)),
+        Some(Duration::ZERO)
+    );
+
+    fs::remove_dir_all(&root).unwrap();
 }
