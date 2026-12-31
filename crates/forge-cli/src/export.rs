@@ -498,7 +498,13 @@ fn resolve_data_root(explicit: Option<&Path>) -> PathBuf {
 }
 
 fn resolve_source(data_dir: Option<&Path>, db: Option<&Path>) -> ExportSource {
-    let root = resolve_data_root(data_dir);
+    let root = if let Some(dir) = data_dir {
+        dir.to_path_buf()
+    } else if let Some(db_path) = db {
+        StorageConfig::data_root(Some(db_path))
+    } else {
+        StorageConfig::data_root(SqliteStore::configured_path().as_deref())
+    };
     let database = db
         .map(Path::to_path_buf)
         .or_else(|| {
