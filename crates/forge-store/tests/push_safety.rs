@@ -104,20 +104,24 @@ impl Fixture {
     }
 
     fn assert_unpublished(&self) {
-        assert_eq!(
-            self.git.list_refs().unwrap(),
-            [(MAIN.into(), self.commit.clone())]
-        );
+        self.assert_refs_unpublished();
         assert!(self.git.read_object(&self.next).is_err());
-        assert_eq!(
-            self.git.read_object(&self.commit).unwrap().kind,
-            GitObjectKind::Commit
-        );
         assert_eq!(
             fs::read_dir(self.root.join("repo.git/objects/pack"))
                 .unwrap()
                 .count(),
             0
+        );
+    }
+
+    fn assert_refs_unpublished(&self) {
+        assert_eq!(
+            self.git.list_refs().unwrap(),
+            [(MAIN.into(), self.commit.clone())]
+        );
+        assert_eq!(
+            self.git.read_object(&self.commit).unwrap().kind,
+            GitObjectKind::Commit
         );
         self.assert_consistent(1, 0);
     }
@@ -587,6 +591,47 @@ fn recovery_keeps_objects_used_after_refs_are_edited() {
 }
 
 #[test]
+fn recovery_leaves_unreferenced_promoted_objects_for_git_maintenance() {
+    let fixture = Fixture::new();
+    let receipt = fixture
+        .repo
+        .push_with_checkpoints(
+            &Access,
+            &policy(),
+            PushRequest::new("allowed", &fixture.updates(), &fixture.pack),
+            |at| {
+                if at == PushCheckpoint::Record {
+                    Err(io::ErrorKind::StorageFull.into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+    assert!(receipt.record_pending);
+    fixture
+        .git
+        .update_ref_if_expected(MAIN, Some(&fixture.next), &fixture.commit)
+        .unwrap();
+    assert!(
+        command(
+            &fixture.root.join("repo.git"),
+            &["update-ref", "-d", OTHER, &fixture.next],
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+
+    fixture.repo.repair_from_git().unwrap();
+    fixture.assert_refs_unpublished();
+    assert_eq!(
+        fixture.git.read_object(&fixture.next).unwrap().kind,
+        GitObjectKind::Commit
+    );
+}
+
+#[test]
 fn recovery_reconciles_divergent_refs_and_allows_another_push() {
     let fixture = Fixture::new();
     let receipt = fixture
@@ -689,6 +734,8 @@ fn crash_fixture(fixture: &Fixture, checkpoint: &str, accepted: bool, recorded: 
             Some(fixture.next.clone())
         );
         fixture.assert_consistent(2, if recorded { 2 } else { 1 });
+    } else if matches!(checkpoint, "SecondObject" | "ObjectsDurable" | "CommitRefs") {
+        fixture.assert_refs_unpublished();
     } else {
         fixture.assert_unpublished();
     }
@@ -711,7 +758,6 @@ fn process_stops_before_publication() {
 
 #[test]
 fn process_stops_during_publication() {
-    let fixture = Fixture::new();
     for checkpoint in [
         "PrepareRefs",
         "RefsPrepared",
@@ -719,7 +765,7 @@ fn process_stops_during_publication() {
         "ObjectsDurable",
         "CommitRefs",
     ] {
-        crash_fixture(&fixture, checkpoint, false, false);
+        crash_fixture(&Fixture::new(), checkpoint, false, false);
     }
 }
 

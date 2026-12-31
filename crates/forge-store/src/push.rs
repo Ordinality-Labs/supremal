@@ -340,9 +340,10 @@ impl PushRepository {
             &self.name,
             &access.actor,
             &updates,
-            &pack.created,
             transaction.child.id(),
         )?;
+        let mut installed = Vec::new();
+        let mut commit_attempted = false;
         let publish = (|| {
             point(PrepareRefs)?;
             transaction.prepare(&updates)?;
@@ -361,6 +362,7 @@ impl PushRepository {
                     file.sync_all()?;
                     drop(file);
                     fs::hard_link(staged, &target)?;
+                    installed.push(target.clone());
                     #[cfg(windows)]
                     sync_file(&target)?;
                 } else {
@@ -371,6 +373,7 @@ impl PushRepository {
             sync_dir(&objects)?;
             point(ObjectsDurable)?;
             point(CommitRefs)?;
+            commit_attempted = true;
             if let Err(error) = transaction.commit(|| {
                 let _ = point(CommitSent);
             }) {
@@ -394,6 +397,12 @@ impl PushRepository {
         match publish {
             Err(error @ PushError::PublicationUncertain(_)) => return Err(error),
             Err(error) => {
+                if !commit_attempted && !installed.is_empty() {
+                    for path in installed.iter().rev() {
+                        remove_if_exists(path)?;
+                    }
+                    sync_dir(&destination)?;
+                }
                 self.repair_locked(&mut db)?;
                 return Err(error);
             }
@@ -438,13 +447,13 @@ impl PushRepository {
     fn repair_locked(&self, db: &mut Connection) -> Result<Refs, StoreError> {
         let pending = db
             .query_row(
-                "SELECT id, pack_files, git_pid FROM push_records WHERE repository = ?1 AND accepted = 0",
+                "SELECT id, git_pid FROM push_records WHERE repository = ?1 AND accepted = 0",
                 [&self.name],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, u32>(2)?)),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u32>(1)?)),
             )
             .optional()?;
-        if let Some((_, _, pid)) = pending.as_ref() {
-            wait_for_git(*pid)?;
+        if let Some((_, pid)) = pending {
+            wait_for_git(pid)?;
             remove_if_exists(&self.root.join("reftable/tables.list.lock"))?;
         }
         let objects = self.root.join("objects");
@@ -457,26 +466,14 @@ impl PushRepository {
             }
         }
         let git_refs = self.git.list_refs()?.into_iter().collect::<Refs>();
-        if let Some((id, files, _)) = pending {
+        if let Some((id, _)) = pending {
             let updates = record_updates(db, id)?;
             match publication(&updates, &git_refs) {
                 Publication::Published => {
                     self.sync_refs()?;
                     finish_push(db, &self.name, id, &updates, false)?;
                 }
-                Publication::Unpublished => {
-                    let files = serde_json::from_str::<Vec<String>>(&files)
-                        .map_err(|error| backend(error.to_string()))?;
-                    let pack = objects.join("pack");
-                    if !self.pack_is_reachable(&pack, &files)? {
-                        for name in files.iter().rev() {
-                            remove_if_exists(&pack.join(name))?;
-                        }
-                        sync_dir(&pack)?;
-                    }
-                    db.execute("DELETE FROM push_records WHERE id = ?1", [id])?;
-                }
-                Publication::Diverged => {
+                Publication::Unpublished | Publication::Diverged => {
                     db.execute("DELETE FROM push_records WHERE id = ?1", [id])?;
                 }
             }
@@ -494,30 +491,6 @@ impl PushRepository {
             tx.commit()?;
         }
         Ok(git_refs)
-    }
-
-    fn pack_is_reachable(&self, directory: &Path, files: &[String]) -> Result<bool, StoreError> {
-        let Some(name) = files.first() else {
-            return Ok(false);
-        };
-        let pack = directory.join(name).with_extension("pack");
-        let index = pack.with_extension("idx");
-        if !pack.try_exists()? || !index.try_exists()? {
-            return Ok(false);
-        }
-        let mut command = self.git.command(&["verify-pack", "-v", "--"]);
-        let objects = checked(command.arg(index).output()?)?;
-        let packed = output_str(&objects)?
-            .lines()
-            .filter_map(|line| line.split_ascii_whitespace().next())
-            .filter(|oid| check_id(oid).is_ok())
-            .collect::<BTreeSet<_>>();
-        let reachable = self
-            .git
-            .run(&["rev-list", "--all", "--objects", "--no-object-names"])?;
-        Ok(output_str(&reachable)?
-            .lines()
-            .any(|oid| packed.contains(oid)))
     }
 }
 
@@ -799,14 +772,12 @@ fn insert_intent(
     repository: &str,
     actor: &str,
     updates: &[RefUpdate],
-    files: &[String],
     git_pid: u32,
 ) -> Result<i64, StoreError> {
-    let files = serde_json::to_string(files).map_err(|error| backend(error.to_string()))?;
     let tx = db.transaction()?;
     tx.execute(
-        "INSERT INTO push_records (repository, actor, accepted, pack_files, git_pid) VALUES (?1, ?2, 0, ?3, ?4)",
-        (repository, actor, files, git_pid),
+        "INSERT INTO push_records (repository, actor, accepted, git_pid) VALUES (?1, ?2, 0, ?3)",
+        (repository, actor, git_pid),
     )?;
     let id = tx.last_insert_rowid();
     write_updates(&tx, id, updates)?;
@@ -845,7 +816,7 @@ fn finish_push(
 ) -> Result<(), StoreError> {
     let tx = db.transaction()?;
     tx.execute(
-        "UPDATE push_records SET accepted = 1, pack_files = '[]', git_pid = NULL WHERE id = ?1",
+        "UPDATE push_records SET accepted = 1, git_pid = NULL WHERE id = ?1",
         [id],
     )?;
     apply_refs(&tx, repository, updates)?;

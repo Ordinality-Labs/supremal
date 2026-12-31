@@ -561,7 +561,6 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                     repository TEXT NOT NULL,
                     actor TEXT,
                     accepted INTEGER NOT NULL CHECK (accepted IN (0, 1)),
-                    pack_files TEXT NOT NULL DEFAULT '[]',
                     git_pid INTEGER
                 );
                 CREATE UNIQUE INDEX pending_push ON push_records (repository) WHERE accepted = 0;
