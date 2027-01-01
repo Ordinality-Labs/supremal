@@ -3,11 +3,13 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use forge_connect::TransportError;
-use forge_connect::action::Dispatch;
-use forge_connect::github::GitHubPrLabelTransport;
+use forge_connect::action::{ActionPipeline, ActionTransport, Dispatch};
 use forge_connect::mergify::{MergifyHttpTransport, MergifyQueuePauseTransport};
-use forge_connect::queue_control::{QueueController, QueueObservation, QueueOutcome};
+use forge_connect::queue_control::{
+    QueueControlError, QueueController, QueueObservation, QueueOutcome,
+};
 use forge_connect::stop::{StopActionOutcome, stop_with_read_back};
+use forge_core::action::{ActionClass, ActionKind, ActionPreview, ActorRole, Grant};
 use forge_core::queue_control::{
     OperatorAttention, QueueAction, QueueActionGrant, QueueActionKind, QueuePolicy,
     QueueRepairStrategy, RecognizedRepair, TrunkIncident,
@@ -16,9 +18,15 @@ use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
 const REPO: &str = "example/test-repository";
+const ACCOUNT: &str = "github:github.com:1";
 const URL: &str = "https://api.mergify.com/v1/repos/example/test-repository/merge-queue/pause";
 const VERSION: &str = "2026-11-20";
+const GRANT_ID: &str = "queue-label-grant";
+const HEAD_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const DRIFTED_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
 const GRANT: QueueActionGrant<'static> = QueueActionGrant {
+    id: GRANT_ID,
     automation_generation: 0,
     repository: REPO,
     actor: "forge",
@@ -41,6 +49,7 @@ const INCIDENT: QueueObservation<'static> = QueueObservation {
 const READY: QueueObservation<'static> = QueueObservation {
     repair: Some(RecognizedRepair {
         pull_request: 6,
+        head_sha: HEAD_SHA,
         has_priority_label: false,
     }),
     ..INCIDENT
@@ -50,16 +59,48 @@ const PASSING: QueueObservation<'static> = QueueObservation {
     ..INCIDENT
 };
 
-#[derive(Default)]
 struct Host {
     pause: Option<(String, &'static str)>,
+    head_sha: String,
+    labels: Vec<String>,
     writes: Vec<&'static str>,
+    reads: usize,
+    read_back_calls: usize,
     queue: Vec<u64>,
+    permission_allowed: bool,
+    fail_permission_check: bool,
+    fail_read_revision: bool,
     fail_label: bool,
+    lose_label_reply: bool,
+    fail_read_back: bool,
     reject_pause: bool,
     lose_pause_reply: bool,
     lose_resume_reply: bool,
     replace_pause_after_label: bool,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            pause: None,
+            head_sha: HEAD_SHA.to_owned(),
+            labels: Vec::new(),
+            writes: Vec::new(),
+            reads: 0,
+            read_back_calls: 0,
+            queue: Vec::new(),
+            permission_allowed: true,
+            fail_permission_check: false,
+            fail_read_revision: false,
+            fail_label: false,
+            lose_label_reply: false,
+            fail_read_back: false,
+            reject_pause: false,
+            lose_pause_reply: false,
+            lose_resume_reply: false,
+            replace_pause_after_label: false,
+        }
+    }
 }
 
 impl Host {
@@ -82,7 +123,9 @@ struct Transport(Rc<RefCell<Host>>);
 impl MergifyHttpTransport for Transport {
     fn get(&mut self, url: &str, version: &str) -> Result<String, TransportError> {
         assert_eq!((url, version), (URL, VERSION));
-        Ok(self.0.borrow().pause_json())
+        let mut host = self.0.borrow_mut();
+        host.reads += 1;
+        Ok(host.pause_json())
     }
 }
 
@@ -131,36 +174,73 @@ impl MergifyQueuePauseTransport for Transport {
     }
 }
 
-impl GitHubPrLabelTransport for Transport {
-    fn account(&self) -> String {
-        "github:github.com:1".to_owned()
+impl ActionTransport for Transport {
+    fn read_revision(&self, repository: &str, target: &str) -> Result<String, TransportError> {
+        assert_eq!((repository, target), (REPO, "pull/6"));
+        let mut host = self.0.borrow_mut();
+        host.reads += 1;
+        if host.fail_read_revision {
+            return Err(TransportError::Offline("revision read failed".to_owned()));
+        }
+        Ok(host.head_sha.clone())
     }
 
-    fn add_label(
-        &mut self,
-        repository: &str,
-        pull_request: u64,
-        label: &str,
+    fn permission_allowed(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
+        assert_eq!(preview.account, ACCOUNT);
+        assert_eq!(preview.target.repository, REPO);
+        assert_eq!(preview.target.subject, "pull/6");
+        let mut host = self.0.borrow_mut();
+        host.reads += 1;
+        if host.fail_permission_check {
+            return Err(TransportError::Offline(
+                "permission check failed".to_owned(),
+            ));
+        }
+        Ok(host.permission_allowed)
+    }
+
+    fn read_effect_applied(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
+        assert_eq!(preview.target.repository, REPO);
+        assert_eq!(preview.target.subject, "pull/6");
+        let mut host = self.0.borrow_mut();
+        host.reads += 1;
+        host.read_back_calls += 1;
+        if host.fail_read_back {
+            return Err(TransportError::Offline("read-back failed".to_owned()));
+        }
+        Ok(host
+            .labels
+            .iter()
+            .any(|label| label.eq_ignore_ascii_case(&preview.effect)))
+    }
+
+    fn send(
+        &self,
+        preview: &ActionPreview,
         dispatch: Dispatch<'_>,
-    ) -> Result<(), TransportError> {
+    ) -> Result<String, TransportError> {
         dispatch.start(|| {
-            assert_eq!((repository, pull_request, label), (REPO, 6, "trunk-fix"));
+            assert_eq!(preview.account, ACCOUNT);
+            assert_eq!(preview.target.repository, REPO);
+            assert_eq!(preview.target.subject, "pull/6");
+            assert_eq!(preview.effect, "trunk-fix");
+            assert_eq!(preview.action_kind, ActionKind::AddLabel);
             let mut host = self.0.borrow_mut();
             if host.fail_label {
                 return Err(TransportError::Failed("label rejected".to_owned()));
             }
             host.writes.push("label");
-            let index = host
-                .queue
-                .iter()
-                .position(|&pr| pr == pull_request)
-                .unwrap();
+            host.labels.push(preview.effect.clone());
+            let index = host.queue.iter().position(|&pr| pr == 6).unwrap();
             host.queue.remove(index);
-            host.queue.insert(0, pull_request);
+            host.queue.insert(0, 6);
             if host.replace_pause_after_label {
                 host.pause = Some(("operator maintenance".to_owned(), "2026-12-30T00:00:02Z"));
             }
-            Ok(())
+            if host.lose_label_reply {
+                return Err(TransportError::Offline("label reply lost".to_owned()));
+            }
+            Ok(format!("label added: {}", preview.effect))
         })
     }
 }
@@ -185,11 +265,31 @@ impl Fixture {
             "sup-queue-repair-{}-{id}/forge.db",
             std::process::id()
         ));
+        let mut store = SqliteStore::open(&db).unwrap();
+        ActionPipeline::new(&mut store, &transport)
+            .create_grant(
+                &Grant {
+                    id: GRANT_ID.to_owned(),
+                    actor: "forge".to_owned(),
+                    repository: REPO.to_owned(),
+                    max_class: ActionClass::A1,
+                    kinds: vec![ActionKind::AddLabel],
+                    expires_at_ms: 100,
+                    rate_limit_count: 5,
+                    rate_limit_window_ms: 60_000,
+                    issued_by: "operator".to_owned(),
+                    issued_by_role: ActorRole::Human,
+                },
+                0,
+            )
+            .unwrap();
+        drop(store);
         Self {
             controller: QueueController {
                 read: transport.clone(),
                 write: transport.clone(),
                 github: transport,
+                account: ACCOUNT.to_owned(),
                 policy: QueuePolicy {
                     strategy: QueueRepairStrategy::PauseThenPriority,
                     max_pause_duration_ms: 20,
@@ -204,7 +304,7 @@ impl Fixture {
         &mut self,
         observation: QueueObservation<'static>,
         grant: Option<QueueActionGrant<'_>>,
-    ) -> Result<Vec<QueueOutcome<'static>>, forge_connect::queue_control::QueueControlError> {
+    ) -> Result<Vec<QueueOutcome<'static>>, QueueControlError> {
         self.controller.reconcile(
             &mut SqliteStore::open(&self.db).unwrap(),
             observation,
@@ -241,9 +341,20 @@ fn a_ready_repair_lands_ahead_of_five_queued_changes() {
         .into_iter()
         .find(|action| action.account.starts_with("github:"))
         .unwrap();
-    assert_eq!(action.account, "github:github.com:1");
+    assert_eq!(action.account, ACCOUNT);
+    assert_eq!(action.state, "confirmed");
+    assert_eq!(action.grant_id.as_deref(), Some(GRANT_ID));
+    let payload: Value = serde_json::from_str(&action.payload).unwrap();
+    assert_eq!(payload["expected_revision"], HEAD_SHA);
+    assert!(!action.payload.contains("queue observation"));
     let events = store.list_action_log(&action.id).unwrap();
-    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.entry.state.as_str())
+            .collect::<Vec<_>>(),
+        ["drafted", "previewed", "approved", "sending", "confirmed"]
+    );
     assert!(
         events
             .iter()
@@ -289,7 +400,8 @@ fn no_grant_recommends_actions_without_writing() {
     assert_eq!(
         fixture.reconcile(READY, None).unwrap(),
         [QueueOutcome::Recommended(QueueAction::LabelTrunkFix {
-            pull_request: 6
+            pull_request: 6,
+            head_sha: HEAD_SHA,
         })]
     );
     assert!(fixture.host.borrow().writes.is_empty());
@@ -364,7 +476,12 @@ fn label_failure_does_not_unpause_the_queue() {
     let mut fixture = Fixture::new();
     fixture.reconcile(INCIDENT, Some(GRANT)).unwrap();
     fixture.host.borrow_mut().fail_label = true;
-    assert!(fixture.reconcile(READY, Some(GRANT)).is_err());
+    assert_eq!(
+        fixture.reconcile(READY, Some(GRANT)).unwrap(),
+        [QueueOutcome::AskOperator(
+            OperatorAttention::RepairLabelNotConfirmed
+        )]
+    );
     assert_eq!(fixture.host.borrow().writes, ["PUT"]);
     assert!(fixture.host.borrow().pause.is_some());
 }
@@ -384,4 +501,210 @@ fn an_open_queue_read_back_settles_a_lost_resume_without_replay() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn blank_or_invalid_head_sha_is_rejected_before_any_host_call() {
+    let mut fixture = Fixture::new();
+    for bad_sha in [
+        "",
+        "   ",
+        "not-a-sha",
+        "0000000000000000000000000000000000000000",
+    ] {
+        let observation = QueueObservation {
+            repair: Some(RecognizedRepair {
+                pull_request: 6,
+                head_sha: bad_sha,
+                has_priority_label: false,
+            }),
+            ..INCIDENT
+        };
+        assert!(matches!(
+            fixture.reconcile(observation, Some(GRANT)),
+            Err(QueueControlError::InvalidObservation)
+        ));
+    }
+    assert_eq!(fixture.host.borrow().reads, 0);
+    assert!(fixture.host.borrow().writes.is_empty());
+}
+
+#[test]
+fn head_sha_drift_before_label_supersedes_action_and_keeps_queue_paused() {
+    let mut fixture = Fixture::new();
+    fixture.reconcile(INCIDENT, Some(GRANT)).unwrap();
+    fixture.host.borrow_mut().head_sha = DRIFTED_SHA.to_owned();
+
+    assert_eq!(
+        fixture.reconcile(READY, Some(GRANT)).unwrap(),
+        [QueueOutcome::AskOperator(
+            OperatorAttention::RepairRevisionChanged
+        )]
+    );
+    assert_eq!(fixture.host.borrow().writes, ["PUT"]);
+    assert!(fixture.host.borrow().pause.is_some());
+
+    let store = SqliteStore::open_readonly(&fixture.db).unwrap();
+    let action = store
+        .list_actions()
+        .unwrap()
+        .into_iter()
+        .find(|action| action.account == ACCOUNT)
+        .unwrap();
+    assert_eq!(action.state, "superseded");
+    assert_eq!(action.outcome.as_deref(), Some("target revision changed"));
+    let payload: Value = serde_json::from_str(&action.payload).unwrap();
+    assert_eq!(payload["expected_revision"], HEAD_SHA);
+    assert!(!action.payload.contains("queue observation"));
+}
+
+#[test]
+fn permission_denial_blocks_label_and_keeps_queue_paused() {
+    let mut fixture = Fixture::new();
+    fixture.reconcile(INCIDENT, Some(GRANT)).unwrap();
+    fixture.host.borrow_mut().permission_allowed = false;
+
+    assert_eq!(
+        fixture.reconcile(READY, Some(GRANT)).unwrap(),
+        [QueueOutcome::AskOperator(
+            OperatorAttention::RepairLabelNotConfirmed
+        )]
+    );
+    assert_eq!(fixture.host.borrow().writes, ["PUT"]);
+    assert!(fixture.host.borrow().pause.is_some());
+
+    let store = SqliteStore::open_readonly(&fixture.db).unwrap();
+    let action = store
+        .list_actions()
+        .unwrap()
+        .into_iter()
+        .find(|action| action.account == ACCOUNT)
+        .unwrap();
+    assert_eq!(action.state, "superseded");
+    assert_eq!(action.outcome.as_deref(), Some("live permission denied"));
+}
+
+#[test]
+fn transport_errors_on_revision_or_permission_check_fail_closed() {
+    let mut fixture = Fixture::new();
+    fixture.reconcile(INCIDENT, Some(GRANT)).unwrap();
+
+    fixture.host.borrow_mut().fail_permission_check = true;
+    assert!(matches!(
+        fixture.reconcile(READY, Some(GRANT)),
+        Err(QueueControlError::Host(_))
+    ));
+    assert_eq!(fixture.host.borrow().writes, ["PUT"]);
+    assert!(fixture.host.borrow().pause.is_some());
+
+    fixture.host.borrow_mut().fail_permission_check = false;
+    fixture.host.borrow_mut().fail_read_revision = true;
+    assert!(matches!(
+        fixture.reconcile(READY, Some(GRANT)),
+        Err(QueueControlError::Host(_))
+    ));
+    assert_eq!(fixture.host.borrow().writes, ["PUT"]);
+    assert!(fixture.host.borrow().pause.is_some());
+}
+
+#[test]
+fn already_labeled_repair_checks_live_revision_before_resuming() {
+    let mut fixture = Fixture::new();
+    fixture.reconcile(INCIDENT, Some(GRANT)).unwrap();
+    let labeled = QueueObservation {
+        repair: Some(RecognizedRepair {
+            pull_request: 6,
+            head_sha: HEAD_SHA,
+            has_priority_label: true,
+        }),
+        ..INCIDENT
+    };
+
+    fixture.host.borrow_mut().head_sha = DRIFTED_SHA.to_owned();
+    assert_eq!(
+        fixture.reconcile(labeled, Some(GRANT)).unwrap(),
+        [QueueOutcome::AskOperator(
+            OperatorAttention::RepairRevisionChanged
+        )]
+    );
+    assert_eq!(fixture.host.borrow().writes, ["PUT"]);
+    assert!(fixture.host.borrow().pause.is_some());
+
+    fixture.host.borrow_mut().head_sha = HEAD_SHA.to_owned();
+    assert_eq!(
+        fixture.reconcile(labeled, Some(GRANT)).unwrap(),
+        [QueueOutcome::Applied(QueueAction::Resume)]
+    );
+    assert_eq!(fixture.host.borrow().writes, ["PUT", "DELETE"]);
+    assert!(fixture.host.borrow().pause.is_none());
+}
+
+#[test]
+fn lost_label_reply_recovers_via_read_back_without_duplicate_send() {
+    let mut fixture = Fixture::new();
+    fixture.reconcile(INCIDENT, Some(GRANT)).unwrap();
+    fixture.host.borrow_mut().lose_label_reply = true;
+    fixture.host.borrow_mut().fail_read_back = true;
+
+    assert_eq!(
+        fixture.reconcile(READY, Some(GRANT)).unwrap(),
+        [QueueOutcome::AskOperator(
+            OperatorAttention::RepairLabelNotConfirmed
+        )]
+    );
+    assert_eq!(fixture.host.borrow().writes, ["PUT", "label"]);
+    assert!(fixture.host.borrow().pause.is_some());
+    assert_eq!(fixture.host.borrow().read_back_calls, 1);
+
+    fixture.host.borrow_mut().fail_read_back = false;
+    assert_eq!(
+        fixture.reconcile(READY, Some(GRANT)).unwrap(),
+        [
+            QueueOutcome::Applied(QueueAction::LabelTrunkFix {
+                pull_request: 6,
+                head_sha: HEAD_SHA,
+            }),
+            QueueOutcome::Applied(QueueAction::Resume),
+        ]
+    );
+    assert_eq!(fixture.host.borrow().writes, ["PUT", "label", "DELETE"]);
+    assert!(fixture.host.borrow().pause.is_none());
+    assert_eq!(fixture.host.borrow().read_back_calls, 2);
+
+    let store = SqliteStore::open_readonly(&fixture.db).unwrap();
+    let action = store
+        .list_actions()
+        .unwrap()
+        .into_iter()
+        .find(|action| action.account == ACCOUNT)
+        .unwrap();
+    assert_eq!(action.state, "confirmed");
+}
+
+#[test]
+fn missing_persisted_grant_is_refused_without_resuming() {
+    let mut fixture = Fixture::new();
+    fixture.reconcile(INCIDENT, Some(GRANT)).unwrap();
+    let unknown_grant = QueueActionGrant {
+        id: "unknown-grant",
+        ..GRANT
+    };
+
+    assert_eq!(
+        fixture.reconcile(READY, Some(unknown_grant)).unwrap(),
+        [QueueOutcome::AskOperator(
+            OperatorAttention::RepairLabelNotConfirmed
+        )]
+    );
+    assert_eq!(fixture.host.borrow().writes, ["PUT"]);
+    assert!(fixture.host.borrow().pause.is_some());
+
+    let store = SqliteStore::open_readonly(&fixture.db).unwrap();
+    let action = store
+        .list_actions()
+        .unwrap()
+        .into_iter()
+        .find(|action| action.account == ACCOUNT)
+        .unwrap();
+    assert_eq!(action.state, "refused");
 }

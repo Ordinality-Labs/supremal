@@ -13,7 +13,6 @@ use forge_store::{SqliteStore, StoreError};
 use serde_json::Value;
 
 use crate::account::{AccountIdentity, ForgeProvider};
-use crate::action::Dispatch;
 use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate, is_oid};
 use crate::contract::{
     ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
@@ -612,80 +611,6 @@ fn read_pipe(pipe: Option<impl Read>) -> impl FnOnce() -> Result<Vec<u8>, Transp
                 .map_err(|_| TransportError::Failed("could not read gh response".into()))?;
         }
         Ok(bytes)
-    }
-}
-
-/// Write access for the repair label is separate from the read connector.
-pub trait GitHubPrLabelTransport {
-    fn account(&self) -> String;
-
-    fn authorize_for_store(
-        &self,
-        _store: &SqliteStore,
-        _repository: &str,
-    ) -> Result<(), TransportError> {
-        Ok(())
-    }
-
-    fn add_label(
-        &mut self,
-        repository: &str,
-        pull_request: u64,
-        label: &str,
-        dispatch: Dispatch<'_>,
-    ) -> Result<(), TransportError>;
-}
-
-impl GitHubPrLabelTransport for GhCliTransport {
-    fn account(&self) -> String {
-        self.account.to_string()
-    }
-
-    fn authorize_for_store(
-        &self,
-        store: &SqliteStore,
-        repository: &str,
-    ) -> Result<(), TransportError> {
-        self.require_store(store)?;
-        self.require_repository(repository)
-    }
-
-    fn add_label(
-        &mut self,
-        repository: &str,
-        pull_request: u64,
-        label: &str,
-        dispatch: Dispatch<'_>,
-    ) -> Result<(), TransportError> {
-        self.require_repository(repository)?;
-        self.verify_login()?;
-        let mut command = self.command(&[])?;
-        command
-            .args([
-                "api",
-                "--hostname",
-                self.account.instance(),
-                "--method",
-                "POST",
-                &format!("repos/{repository}/issues/{pull_request}/labels"),
-                "--raw-field",
-                &format!("labels[]={label}"),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let child = dispatch.start(|| {
-            command.spawn().map_err(|_| {
-                TransportError::Offline("could not invoke gh for the repair label".to_owned())
-            })
-        })?;
-        let (status, _) = dispatch.wait_for_child(child)?;
-        if !status.success() {
-            return Err(TransportError::Failed(
-                "GitHub did not confirm the repair label".to_owned(),
-            ));
-        }
-        Ok(())
     }
 }
 

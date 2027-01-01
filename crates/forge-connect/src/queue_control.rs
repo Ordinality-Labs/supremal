@@ -1,16 +1,20 @@
 //! Drive a repository's queue from fresh host state and a trusted incident observation.
 
-use forge_core::action::{ActionKind, ActionState};
+use forge_core::action::{ActionActors, ActionDenial, ActionKind, ActionState};
 use forge_core::queue_control::{
     OperatorAttention, PauseOwner, QueueAction, QueueActionGrant, QueueDecision, QueueInput,
     QueuePolicy, RecognizedRepair, TRUNK_FIX_LABEL, TrunkIncident,
 };
 use forge_store::{
     NewAction, NewActionLogEntry, PersistedQueuePause, QueuePauseUpdate, SqliteStore, StoreError,
+    sha256_hex,
 };
 
-use crate::action::Dispatch;
-use crate::github::GitHubPrLabelTransport;
+use crate::action::{
+    ActionConditions, ActionError, ActionPipeline, ActionRequest, ActionTransport, AddLabelAction,
+    Dispatch, GitHubSubject,
+};
+use crate::ci_evidence::is_oid;
 use crate::mergify::{
     HostPause, MergifyHttpTransport, MergifyQueuePauseTransport, QUEUE_PAUSE_API_VERSION,
     parse_queue_pause,
@@ -21,6 +25,7 @@ pub struct QueueController<R, W, G> {
     pub read: R,
     pub write: W,
     pub github: G,
+    pub account: String,
     pub policy: QueuePolicy,
 }
 
@@ -30,7 +35,7 @@ pub struct QueueObservation<'a> {
     pub actor: &'a str,
     pub now_ms: i64,
     pub incident: TrunkIncident<'a>,
-    pub repair: Option<RecognizedRepair>,
+    pub repair: Option<RecognizedRepair<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +50,7 @@ pub enum QueueControlError {
     InvalidObservation,
     Store(StoreError),
     Host(TransportError),
+    Action(ActionError),
 }
 
 impl From<StoreError> for QueueControlError {
@@ -59,7 +65,17 @@ impl From<TransportError> for QueueControlError {
     }
 }
 
-impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTransport>
+impl From<ActionError> for QueueControlError {
+    fn from(err: ActionError) -> Self {
+        match err {
+            ActionError::Store(err) => Self::Store(err),
+            ActionError::Transport(err) => Self::Host(err),
+            other => Self::Action(other),
+        }
+    }
+}
+
+impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: ActionTransport>
     QueueController<R, W, G>
 {
     pub fn reconcile<'a>(
@@ -75,7 +91,9 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
             incident,
             repair,
         } = observation;
-        if !valid_repository(repository) || repair.is_some_and(|repair| repair.pull_request == 0) {
+        if !valid_repository(repository)
+            || repair.is_some_and(|repair| repair.pull_request == 0 || !is_oid(repair.head_sha))
+        {
             return Err(QueueControlError::InvalidObservation);
         }
         let generation = store.automation_generation()?;
@@ -184,6 +202,19 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                                 ));
                                 break;
                             }
+                            if matches!(incident, TrunkIncident::Confirmed { .. })
+                                && let Some(repair) = repair
+                            {
+                                let target = format!("pull/{}", repair.pull_request);
+                                let live_revision =
+                                    self.github.read_revision(repository, &target)?;
+                                if live_revision != repair.head_sha {
+                                    outcomes.push(QueueOutcome::AskOperator(
+                                        OperatorAttention::RepairRevisionChanged,
+                                    ));
+                                    break;
+                                }
+                            }
                             let reason =
                                 &local.expect("a Supremal pause has local ownership").reason;
                             let attempt = QueueAttempt::begin(
@@ -216,25 +247,68 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                                 break;
                             }
                         }
-                        QueueAction::LabelTrunkFix { pull_request } => {
-                            self.github.authorize_for_store(store, repository)?;
-                            let attempt = QueueAttempt::begin(
-                                store,
-                                observation,
-                                ActionKind::AddLabel,
-                                &format!("pull/{pull_request}"),
-                                TRUNK_FIX_LABEL,
-                                &self.github.account(),
-                                generation,
-                            )?;
-                            let result = self.github.add_label(
-                                repository,
-                                pull_request,
-                                TRUNK_FIX_LABEL,
-                                Dispatch::new(store, generation),
+                        QueueAction::LabelTrunkFix {
+                            pull_request,
+                            head_sha,
+                        } => {
+                            let idempotency_key = format!(
+                                "queue-label:{repository}:pull/{pull_request}:{head_sha}:{TRUNK_FIX_LABEL}"
                             );
-                            attempt.finish(store, result.is_ok(), None)?;
-                            result?;
+                            let preview = AddLabelAction {
+                                repository: repository.to_owned(),
+                                subject: GitHubSubject::PullRequest(pull_request),
+                                label: TRUNK_FIX_LABEL.to_owned(),
+                            }
+                            .preview(
+                                &self.account,
+                                head_sha,
+                                &idempotency_key,
+                            );
+                            let request = ActionRequest {
+                                id: format!(
+                                    "queue-label-{}",
+                                    sha256_hex(idempotency_key.as_bytes())
+                                ),
+                                preview,
+                                actors: ActionActors {
+                                    initiator: actor.to_owned(),
+                                    agent: None,
+                                    executor: actor.to_owned(),
+                                    account: self.account.clone(),
+                                },
+                                grant_id: grant
+                                    .map(|g| g.id.to_owned())
+                                    .filter(|id| !id.trim().is_empty()),
+                                approval: None,
+                            };
+                            let record = ActionPipeline::new(store, &self.github).execute(
+                                &request,
+                                |_| {
+                                    Ok(ActionConditions {
+                                        now_ms,
+                                        permission_allowed: true,
+                                        policy_allowed: true,
+                                    })
+                                },
+                            )?;
+                            match ActionState::parse(&record.state) {
+                                Some(ActionState::Confirmed) => {}
+                                Some(ActionState::Superseded)
+                                    if record.outcome.as_deref()
+                                        == Some(ActionDenial::Revision.reason()) =>
+                                {
+                                    outcomes.push(QueueOutcome::AskOperator(
+                                        OperatorAttention::RepairRevisionChanged,
+                                    ));
+                                    break;
+                                }
+                                _ => {
+                                    outcomes.push(QueueOutcome::AskOperator(
+                                        OperatorAttention::RepairLabelNotConfirmed,
+                                    ));
+                                    break;
+                                }
+                            }
                         }
                     }
                     outcomes.push(QueueOutcome::Applied(action));

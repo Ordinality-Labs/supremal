@@ -262,6 +262,10 @@ impl GhCliActionTransport {
         }
     }
 
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
     fn require_account(&self, repository: &str) -> Result<(), TransportError> {
         self.transport.require_repository(repository)?;
         self.transport.verify_login()

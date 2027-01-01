@@ -24,8 +24,9 @@ pub enum TrunkIncident<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecognizedRepair {
+pub struct RecognizedRepair<'a> {
     pub pull_request: u64,
+    pub head_sha: &'a str,
     pub has_priority_label: bool,
 }
 
@@ -45,6 +46,7 @@ pub enum QueueActionKind {
 /// Issued by the operator; one actor can only use it on one repository.
 #[derive(Debug, Clone, Copy)]
 pub struct QueueActionGrant<'a> {
+    pub id: &'a str,
     pub automation_generation: i64,
     pub repository: &'a str,
     pub actor: &'a str,
@@ -54,9 +56,15 @@ pub struct QueueActionGrant<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueAction<'a> {
-    Pause { reason: &'a str, deadline_ms: i64 },
+    Pause {
+        reason: &'a str,
+        deadline_ms: i64,
+    },
     Resume,
-    LabelTrunkFix { pull_request: u64 },
+    LabelTrunkFix {
+        pull_request: u64,
+        head_sha: &'a str,
+    },
 }
 
 impl QueueAction<'_> {
@@ -73,6 +81,8 @@ impl QueueAction<'_> {
 pub enum OperatorAttention {
     PauseTimeLimitExceeded,
     PauseStateUnconfirmed,
+    RepairRevisionChanged,
+    RepairLabelNotConfirmed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +113,7 @@ pub struct QueueInput<'a> {
     pub actor: &'a str,
     pub now_ms: i64,
     pub incident: TrunkIncident<'a>,
-    pub repair: Option<RecognizedRepair>,
+    pub repair: Option<RecognizedRepair<'a>>,
     pub pause: Option<PauseOwner>,
 }
 
@@ -128,7 +138,8 @@ impl QueuePolicy {
         };
         let allowed = |action: QueueAction<'_>| {
             grant.is_some_and(|g| {
-                !input.actor.is_empty()
+                !g.id.trim().is_empty()
+                    && !input.actor.is_empty()
                     && g.actor == input.actor
                     && !input.repository.is_empty()
                     && g.repository.eq_ignore_ascii_case(input.repository)
@@ -154,15 +165,18 @@ impl QueuePolicy {
             }
             TrunkIncident::Confirmed { reason } => {
                 if let Some(repair) = input.repair {
-                    let prioritized = repair.has_priority_label
-                        || add(
-                            QueueAction::LabelTrunkFix {
-                                pull_request: repair.pull_request,
-                            },
-                            true,
-                        );
-                    if owned_pause {
-                        add(QueueAction::Resume, prioritized);
+                    if !repair.head_sha.trim().is_empty() {
+                        let prioritized = repair.has_priority_label
+                            || add(
+                                QueueAction::LabelTrunkFix {
+                                    pull_request: repair.pull_request,
+                                    head_sha: repair.head_sha,
+                                },
+                                true,
+                            );
+                        if owned_pause {
+                            add(QueueAction::Resume, prioritized);
+                        }
                     }
                 } else if self.strategy == QueueRepairStrategy::PauseThenPriority
                     && input.pause.is_none()
@@ -202,6 +216,7 @@ mod tests {
         pause: None,
     };
     const GRANT: QueueActionGrant<'static> = QueueActionGrant {
+        id: "queue-grant",
         automation_generation: 0,
         repository: "Owner/Repo",
         actor: "forge",
@@ -216,11 +231,16 @@ mod tests {
         reason: "incident",
         deadline_ms: 40,
     };
-    const REPAIR: RecognizedRepair = RecognizedRepair {
+    const HEAD_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const REPAIR: RecognizedRepair<'static> = RecognizedRepair {
         pull_request: 7,
+        head_sha: HEAD_SHA,
         has_priority_label: false,
     };
-    const LABEL: QueueAction<'static> = QueueAction::LabelTrunkFix { pull_request: 7 };
+    const LABEL: QueueAction<'static> = QueueAction::LabelTrunkFix {
+        pull_request: 7,
+        head_sha: HEAD_SHA,
+    };
 
     #[test]
     fn soft_strategies_never_hard_pause_and_use_the_priority_label() {
@@ -262,6 +282,7 @@ mod tests {
     fn absent_wrong_expired_or_incomplete_grants_can_only_recommend() {
         for grant in [
             None,
+            Some(QueueActionGrant { id: "   ", ..GRANT }),
             Some(QueueActionGrant {
                 repository: "owner/other",
                 ..GRANT
@@ -358,5 +379,17 @@ mod tests {
                 QueueDecision::Granted(QueueAction::Resume)
             ]
         );
+    }
+
+    #[test]
+    fn a_repair_with_a_blank_head_sha_is_never_prioritized_or_resumed() {
+        for head_sha in ["", "   "] {
+            let input = QueueInput {
+                pause: Some(PauseOwner::Supremal { deadline_ms: 15 }),
+                repair: Some(RecognizedRepair { head_sha, ..REPAIR }),
+                ..INPUT
+            };
+            assert!(POLICY.decide(input, Some(GRANT)).is_empty());
+        }
     }
 }
