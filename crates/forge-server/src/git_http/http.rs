@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use flate2::bufread::MultiGzDecoder;
 use forge_core::git_http::GitAction;
+use forge_core::refusal::RefusalContext;
 use native_tls::TlsStream;
 
 use super::TlsConfig;
@@ -18,11 +19,28 @@ pub(super) const RESPONSE_OVERHEAD: usize = 9;
 pub(super) const RESPONSE_PREFIX: usize = 7;
 
 #[derive(Debug)]
-pub(super) struct Fault(pub u16);
+pub(super) struct Fault {
+    pub status: u16,
+    pub refusal: Option<Box<RefusalContext<'static>>>,
+}
 
 impl Fault {
+    pub fn status(status: u16) -> Self {
+        Self {
+            status,
+            refusal: None,
+        }
+    }
+
+    pub fn refusal(status: u16, refusal: RefusalContext<'static>) -> Self {
+        Self {
+            status,
+            refusal: Some(Box::new(refusal)),
+        }
+    }
+
     pub fn io(error: io::Error) -> Self {
-        Self(match error.kind() {
+        Self::status(match error.kind() {
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => 408,
             _ => 400,
         })
@@ -96,7 +114,7 @@ impl Stream {
         self.write_all(head.as_bytes()).map_err(Fault::io)
     }
 
-    pub fn error(&mut self, status: u16) -> io::Result<()> {
+    pub fn error(&mut self, status: u16, refusal: Option<&RefusalContext<'_>>) -> io::Result<()> {
         let (reason, auth) = match status {
             400 => ("Bad Request", ""),
             401 => (
@@ -115,10 +133,19 @@ impl Stream {
             503 => ("Service Unavailable", ""),
             _ => ("Internal Server Error", ""),
         };
-        write!(
-            self,
-            "HTTP/1.1 {status} {reason}\r\nConnection: close\r\nCache-Control: no-store\r\n{auth}Content-Length: 0\r\n\r\n"
-        )
+        if let Some(refusal) = refusal {
+            let body = refusal.to_string();
+            write!(
+                self,
+                "HTTP/1.1 {status} {reason}\r\nConnection: close\r\nCache-Control: no-store\r\n{auth}Content-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            write!(
+                self,
+                "HTTP/1.1 {status} {reason}\r\nConnection: close\r\nCache-Control: no-store\r\n{auth}Content-Length: 0\r\n\r\n"
+            )
+        }
     }
 
     pub fn chunk(&mut self, data: &[u8], sent: &mut u64) -> Result<()> {
@@ -231,7 +258,7 @@ impl Request {
                 .read_until(b'\n', &mut head)
                 .map_err(Fault::io)?;
             if count == 0 {
-                return Err(Fault(if remaining == 0 { 431 } else { 400 }));
+                return Err(Fault::status(if remaining == 0 { 431 } else { 400 }));
             }
             if head.ends_with(b"\r\n\r\n") {
                 break;
@@ -241,17 +268,17 @@ impl Request {
         let mut request = httparse::Request::new(&mut headers);
         match request.parse(&head) {
             Ok(httparse::Status::Complete(end)) if end == head.len() => {}
-            Err(httparse::Error::TooManyHeaders) => return Err(Fault(431)),
-            _ => return Err(Fault(400)),
+            Err(httparse::Error::TooManyHeaders) => return Err(Fault::status(431)),
+            _ => return Err(Fault::status(400)),
         }
         let mut fields = BTreeMap::new();
         for header in request.headers {
-            let value = std::str::from_utf8(header.value).map_err(|_| Fault(400))?;
+            let value = std::str::from_utf8(header.value).map_err(|_| Fault::status(400))?;
             if fields
                 .insert(header.name.to_ascii_lowercase(), value.to_owned())
                 .is_some()
             {
-                return Err(Fault(400));
+                return Err(Fault::status(400));
             }
         }
         Ok(Self {
@@ -268,7 +295,7 @@ impl Request {
     pub fn protocol(&self) -> Result<Option<&str>> {
         match self.header("git-protocol") {
             protocol @ (None | Some("version=0" | "version=1" | "version=2")) => Ok(protocol),
-            _ => Err(Fault(400)),
+            _ => Err(Fault::status(400)),
         }
     }
 
@@ -277,37 +304,37 @@ impl Request {
             .header("content-length")
             .map(|value| {
                 if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return Err(Fault(400));
+                    return Err(Fault::status(400));
                 }
-                value.parse::<u64>().map_err(|_| Fault(413))
+                value.parse::<u64>().map_err(|_| Fault::status(413))
             })
             .transpose()?;
         let framing = match (length, self.header("transfer-encoding")) {
-            (Some(_), Some(_)) => return Err(Fault(400)),
+            (Some(_), Some(_)) => return Err(Fault::status(400)),
             (None, Some(encoding)) if !advertise && encoding.eq_ignore_ascii_case("chunked") => {
                 Framing::Chunked
             }
             (Some(0) | None, None) if advertise => Framing::Length(0),
-            (Some(length), None) if length > max_bytes => return Err(Fault(413)),
+            (Some(length), None) if length > max_bytes => return Err(Fault::status(413)),
             (Some(length), None) if !advertise => Framing::Length(length),
-            (None, None) => return Err(Fault(411)),
-            _ => return Err(Fault(400)),
+            (None, None) => return Err(Fault::status(411)),
+            _ => return Err(Fault::status(400)),
         };
         if !advertise
             && self.header("content-type")
                 != Some(&format!("application/x-{}-request", action.service()))
         {
-            return Err(Fault(415));
+            return Err(Fault::status(415));
         }
         let gzip = match self.header("content-encoding") {
             None => false,
             Some(value) if !advertise && value.eq_ignore_ascii_case("gzip") => true,
-            _ => return Err(Fault(415)),
+            _ => return Err(Fault::status(415)),
         };
         let expect_continue = match self.header("expect") {
             None => false,
             Some(value) if !advertise && value.eq_ignore_ascii_case("100-continue") => true,
-            _ => return Err(Fault(417)),
+            _ => return Err(Fault::status(417)),
         };
         Ok(Body {
             framing,
@@ -359,14 +386,14 @@ impl Body {
                     .get_ref()
                     .is_some_and(|cause| cause.is::<BodyTooLarge>())
                 {
-                    Fault(413)
+                    Fault::status(413)
                 } else {
                     Fault::io(error)
                 }
             })?;
             *received += count as u64;
             if *received > max_bytes {
-                return Err(Fault(413));
+                return Err(Fault::status(413));
             }
             if count == 0 {
                 return Ok(());

@@ -312,12 +312,45 @@ fn auth_errors_are_distinct_and_non_loopback_requires_tls() {
     let server = GitHttpServer::bind(configuration).unwrap();
     let target = "/repo.git/info/refs?service=git-upload-pack";
     let encoded = STANDARD.encode("person:test-good");
-    for (auth, status) in [
-        (String::new(), 401),
-        ("Authorization: Bearer test-bad\r\n".into(), 401),
-        ("Authorization: Bearer test-expired\r\n".into(), 403),
-        ("Authorization: Bearer test-other\r\n".into(), 403),
-        (format!("Authorization: Basic {encoded}\r\n"), 200),
+    for (auth, status, expected_snippets) in [
+        (
+            String::new(),
+            401,
+            &[
+                "git_http_unauthorized",
+                "source=git_http_auth",
+                "next step:",
+            ][..],
+        ),
+        (
+            "Authorization: Bearer test-bad\r\n".into(),
+            401,
+            &[
+                "git_http_unauthorized",
+                "source=git_http_auth",
+                "next step:",
+            ][..],
+        ),
+        (
+            "Authorization: Bearer test-expired\r\n".into(),
+            403,
+            &[
+                "git_http_token_expired",
+                "source=git_http_auth",
+                "age_ms=",
+                "next step:",
+            ][..],
+        ),
+        (
+            "Authorization: Bearer test-other\r\n".into(),
+            403,
+            &[
+                "git_http_forbidden_repository",
+                "source=git_http_auth",
+                "next step:",
+            ][..],
+        ),
+        (format!("Authorization: Basic {encoded}\r\n"), 200, &[][..]),
     ] {
         let response = get(&server, target, &auth);
         assert!(
@@ -325,6 +358,12 @@ fn auth_errors_are_distinct_and_non_loopback_requires_tls() {
             "{response}"
         );
         assert_eq!(response.contains("WWW-Authenticate: Basic"), status == 401);
+        for snippet in expected_snippets {
+            assert!(
+                response.contains(snippet),
+                "expected {snippet:?} in response: {response}"
+            );
+        }
     }
     assert!(
         get(&server, "/test-bad/info/refs?service=git-upload-pack", "")

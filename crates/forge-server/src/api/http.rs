@@ -1,8 +1,10 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
+use forge_core::refusal::RefusalContext;
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
@@ -16,8 +18,9 @@ pub(crate) type Result<T> = std::result::Result<T, Fault>;
 pub(crate) struct Fault {
     pub status: u16,
     code: &'static str,
-    message: &'static str,
+    message: Cow<'static, str>,
     retryable: bool,
+    refusal: Option<Box<RefusalContext<'static>>>,
 }
 
 impl Fault {
@@ -25,8 +28,20 @@ impl Fault {
         Self {
             status,
             code,
+            message: Cow::Borrowed(message),
+            retryable: matches!(status, 408 | 503),
+            refusal: None,
+        }
+    }
+
+    pub fn from_refusal(status: u16, code: &'static str, refusal: RefusalContext<'static>) -> Self {
+        let message = Cow::Owned(refusal.to_string());
+        Self {
+            status,
+            code,
             message,
             retryable: matches!(status, 408 | 503),
+            refusal: Some(Box::new(refusal)),
         }
     }
 
@@ -44,10 +59,21 @@ impl Fault {
     }
 
     pub fn json(&self) -> Value {
-        json!({"schema": SCHEMA, "ok": false, "error": {
-            "code": self.code, "message": self.message, "status": self.status,
-            "retryable": self.retryable
-        }})
+        let mut error = serde_json::Map::new();
+        error.insert("code".into(), json!(self.code));
+        error.insert("message".into(), json!(self.message));
+        error.insert("status".into(), json!(self.status));
+        error.insert("retryable".into(), json!(self.retryable));
+        if let Some(refusal) = &self.refusal {
+            error.insert("cause".into(), json!(refusal.cause));
+            error.insert("rule".into(), json!(refusal.code));
+            error.insert("source".into(), json!(refusal.source));
+            if let Some(age_ms) = refusal.age_ms {
+                error.insert("age_ms".into(), json!(age_ms));
+            }
+            error.insert("next_step".into(), json!(refusal.next_step));
+        }
+        json!({"schema": SCHEMA, "ok": false, "error": error})
     }
 }
 

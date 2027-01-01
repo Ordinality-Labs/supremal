@@ -11,6 +11,7 @@ use forge_core::hosted_repo::{
     RepoVisibility, can_access, canonical_key, check_repo_count_limit, check_repo_size_limit,
     validate_owner, validate_repo_name,
 };
+use forge_core::refusal::RefusalContext;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::{BareGitDataStore, SqliteStore, StoreError};
@@ -20,27 +21,67 @@ pub enum HostedRepoError {
     NotFound,
     NameTaken,
     InvalidState,
-    RecoveryExpired,
+    RecoveryExpired { expired_age_ms: u64 },
     AmbiguousDeletedName,
     Rule(RepoRuleError),
     Store(StoreError),
 }
 
+impl HostedRepoError {
+    pub fn refusal(&self) -> RefusalContext<'_> {
+        match self {
+            Self::NotFound => RefusalContext::borrowed(
+                "not_found",
+                "repository not found",
+                "hosted_repo_store",
+                None,
+                "verify the repository owner, name, or ID and ensure you have access",
+            ),
+            Self::NameTaken => RefusalContext::borrowed(
+                "name_taken",
+                "repository name is already in use",
+                "hosted_repo_store",
+                None,
+                "choose a different repository name or delete the existing repository first",
+            ),
+            Self::InvalidState => RefusalContext::borrowed(
+                "invalid_state",
+                "repository is not in the required state",
+                "hosted_repo_store",
+                None,
+                "check the repository state before retrying archive or unarchive",
+            ),
+            Self::RecoveryExpired { expired_age_ms } => RefusalContext::borrowed(
+                "recovery_expired",
+                "repository recovery period has expired",
+                "hosted_repo_store",
+                Some(*expired_age_ms),
+                "create a new repository or restore from an external backup",
+            ),
+            Self::AmbiguousDeletedName => RefusalContext::borrowed(
+                "ambiguous_name",
+                "multiple deleted repositories have this name; use the repository ID",
+                "hosted_repo_store",
+                None,
+                "list deleted repositories and retry restore using the specific repository ID",
+            ),
+            Self::Rule(err) => err.refusal(),
+            Self::Store(err) => RefusalContext::new(
+                "store_error",
+                err.to_string(),
+                "hosted_repo_store",
+                None,
+                "check local store health and retry the operation",
+            ),
+        }
+    }
+}
+
 impl fmt::Display for HostedRepoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Rule(err) => err.fmt(f),
             Self::Store(err) => err.fmt(f),
-            error => f.write_str(match error {
-                Self::NotFound => "repository not found",
-                Self::NameTaken => "repository name is already in use",
-                Self::InvalidState => "repository is not in the required state",
-                Self::RecoveryExpired => "repository recovery period has expired",
-                Self::AmbiguousDeletedName => {
-                    "multiple deleted repositories have this name; use the repository ID"
-                }
-                Self::Rule(_) | Self::Store(_) => unreachable!(),
-            }),
+            _ => self.refusal().fmt(f),
         }
     }
 }
@@ -292,8 +333,16 @@ impl SqliteStore {
                 repo
             }
         };
-        if repo.purge_after_ms.is_none_or(|deadline| now > deadline) {
-            return Err(HostedRepoError::RecoveryExpired);
+        match repo.purge_after_ms {
+            Some(deadline) if now > deadline => {
+                return Err(HostedRepoError::RecoveryExpired {
+                    expired_age_ms: u64::try_from(now.saturating_sub(deadline)).unwrap_or(u64::MAX),
+                });
+            }
+            None => {
+                return Err(HostedRepoError::RecoveryExpired { expired_age_ms: 0 });
+            }
+            Some(_) => {}
         }
         let name = new_name.unwrap_or(&repo.name);
         validate_repo_name(name)?;
@@ -880,7 +929,10 @@ mod tests {
                 },
                 deadline
             ),
-            Err(HostedRepoError::Rule(RepoRuleError::CountLimit))
+            Err(HostedRepoError::Rule(RepoRuleError::CountLimit {
+                current: 1,
+                limit: 1
+            }))
         ));
         assert_eq!(store.purge_expired_hosted_repos(deadline).unwrap(), 0);
         let restored = store
@@ -903,10 +955,17 @@ mod tests {
             .delete_hosted_repo("Alice", "Alice", "Recovered", deadline)
             .unwrap();
         let expired = deadline + RECOVERY_WINDOW_MS + 1;
+        let expired_err = store
+            .restore_hosted_repo("Alice", target(), None, limits, expired)
+            .unwrap_err();
         assert!(matches!(
-            store.restore_hosted_repo("Alice", target(), None, limits, expired),
-            Err(HostedRepoError::RecoveryExpired)
+            expired_err,
+            HostedRepoError::RecoveryExpired { expired_age_ms: 1 }
         ));
+        let formatted = expired_err.to_string();
+        assert!(formatted.contains("age_ms=1"));
+        assert!(formatted.contains("source=hosted_repo_store"));
+        assert!(formatted.contains("next step:"));
         assert_eq!(store.purge_expired_hosted_repos(expired).unwrap(), 1);
         assert!(!path.exists());
         drop(store);
@@ -1096,10 +1155,16 @@ mod tests {
             ..RepoLimits::default()
         };
         let repo = create(&mut store, "Alpha", limits).unwrap();
+        let count_err = create(&mut store, "Beta", limits).unwrap_err();
         assert!(matches!(
-            create(&mut store, "Beta", limits),
-            Err(HostedRepoError::Rule(RepoRuleError::CountLimit))
+            count_err,
+            HostedRepoError::Rule(RepoRuleError::CountLimit {
+                current: 1,
+                limit: 1
+            })
         ));
+        assert!(count_err.to_string().contains("1 of 1"));
+        assert!(count_err.to_string().contains("next step:"));
         let root = store.hosted_root();
         let path = repo_path(&root, &repo.id).unwrap();
         fs::write(path.join("growth"), b"extra").unwrap();
@@ -1107,10 +1172,18 @@ mod tests {
             max_repo_bytes: repo.size_bytes,
             ..limits
         };
+        let size_err = store
+            .measure_hosted_repo_size("Alice", &repo.id, limits)
+            .unwrap_err();
         assert!(matches!(
-            store.measure_hosted_repo_size("Alice", &repo.id, limits),
-            Err(HostedRepoError::Rule(RepoRuleError::SizeLimit))
+            size_err,
+            HostedRepoError::Rule(RepoRuleError::SizeLimit {
+                size_bytes,
+                limit_bytes
+            }) if size_bytes == repo.size_bytes + 5 && limit_bytes == repo.size_bytes
         ));
+        assert!(size_err.to_string().contains("byte limit"));
+        assert!(size_err.to_string().contains("next step:"));
         assert_eq!(
             store
                 .get_hosted_repo_by_id("Alice", &repo.id)

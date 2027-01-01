@@ -3,7 +3,10 @@
 //! Only `git-upload-pack` and `git-receive-pack` are accepted. Interactive shells,
 //! forwarding, subsystems, and arbitrary commands are refused and produce audit events.
 
+use core::fmt;
+
 use crate::git_http::{GitAction, validate_repo_path};
+use crate::refusal::RefusalContext;
 
 /// Owner category for an SSH public key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,8 +45,8 @@ pub enum SshRefusal {
     CommandDisallowed,
     InvalidRepositoryPath,
     KeyUnknown,
-    KeyRevoked,
-    KeyExpired,
+    KeyRevoked { revoked_age_ms: u64 },
+    KeyExpired { expired_age_ms: u64 },
     ForbiddenRepository,
     ForbiddenAction,
 }
@@ -57,11 +60,73 @@ impl SshRefusal {
             Self::CommandDisallowed => "only git-upload-pack and git-receive-pack are allowed",
             Self::InvalidRepositoryPath => "invalid repository path",
             Self::KeyUnknown => "unknown SSH key",
-            Self::KeyRevoked => "SSH key has been revoked",
-            Self::KeyExpired => "SSH key has expired",
+            Self::KeyRevoked { .. } => "SSH key has been revoked",
+            Self::KeyExpired { .. } => "SSH key has expired",
             Self::ForbiddenRepository => "SSH key does not grant access to this repository",
             Self::ForbiddenAction => "SSH key does not permit this action",
         }
+    }
+
+    pub const fn refusal(self) -> RefusalContext<'static> {
+        let (code, age_ms, next_step) = match self {
+            Self::ShellDisallowed => (
+                "ssh_shell_disallowed",
+                None,
+                "run a Git clone, fetch, or push command instead of an interactive shell",
+            ),
+            Self::ForwardingDisallowed => (
+                "ssh_forwarding_disallowed",
+                None,
+                "disable SSH port and agent forwarding and retry",
+            ),
+            Self::SubsystemDisallowed => (
+                "ssh_subsystem_disallowed",
+                None,
+                "use git-upload-pack or git-receive-pack over SSH instead of subsystems",
+            ),
+            Self::CommandDisallowed => (
+                "ssh_command_disallowed",
+                None,
+                "invoke only git-upload-pack or git-receive-pack with a single repository path",
+            ),
+            Self::InvalidRepositoryPath => (
+                "ssh_invalid_repository_path",
+                None,
+                "pass a valid owner/repo.git path without traversal or control characters",
+            ),
+            Self::KeyUnknown => (
+                "ssh_key_unknown",
+                None,
+                "register your SSH public key with your account and retry",
+            ),
+            Self::KeyRevoked { revoked_age_ms } => (
+                "ssh_key_revoked",
+                Some(revoked_age_ms),
+                "generate and register a new SSH key to replace the revoked key",
+            ),
+            Self::KeyExpired { expired_age_ms } => (
+                "ssh_key_expired",
+                Some(expired_age_ms),
+                "rotate or renew the expired SSH key and retry",
+            ),
+            Self::ForbiddenRepository => (
+                "ssh_forbidden_repository",
+                None,
+                "use an SSH key scoped to this repository or request repository access",
+            ),
+            Self::ForbiddenAction => (
+                "ssh_forbidden_action",
+                None,
+                "use an SSH key granted write permission for this repository",
+            ),
+        };
+        RefusalContext::borrowed(code, self.as_str(), "git_ssh", age_ms, next_step)
+    }
+}
+
+impl fmt::Display for SshRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.refusal().fmt(f)
     }
 }
 
@@ -204,13 +269,17 @@ pub fn check_key_active(
     action: GitAction,
     now_ms: u64,
 ) -> Result<(), SshRefusal> {
-    if key.revoked_at_ms.is_some() {
-        return Err(SshRefusal::KeyRevoked);
+    if let Some(revoked_at_ms) = key.revoked_at_ms {
+        return Err(SshRefusal::KeyRevoked {
+            revoked_age_ms: now_ms.saturating_sub(revoked_at_ms),
+        });
     }
     if let Some(expires_at_ms) = key.expires_at_ms
         && expires_at_ms <= now_ms
     {
-        return Err(SshRefusal::KeyExpired);
+        return Err(SshRefusal::KeyExpired {
+            expired_age_ms: now_ms.saturating_sub(expires_at_ms),
+        });
     }
     if !key.allowed_repos.contains(&repo) {
         return Err(SshRefusal::ForbiddenRepository);
@@ -359,16 +428,56 @@ mod tests {
         let (res, _) = authorize_ssh_request(
             Some(&read_key),
             SshChannelRequest::Exec("git-upload-pack 'ordinality/supremal.git'"),
-            10_000,
+            10_250,
         );
-        assert_eq!(res, Err(SshRefusal::KeyExpired));
+        assert_eq!(
+            res,
+            Err(SshRefusal::KeyExpired {
+                expired_age_ms: 250
+            })
+        );
 
         let mut revoked = read_key;
         revoked.revoked_at_ms = Some(500);
         assert_eq!(
             check_key_active(&revoked, "ordinality/supremal", GitAction::Read, 501),
-            Err(SshRefusal::KeyRevoked)
+            Err(SshRefusal::KeyRevoked { revoked_age_ms: 1 })
         );
+    }
+
+    #[test]
+    fn every_ssh_refusal_formats_cause_source_age_and_next_step() {
+        use alloc::string::ToString;
+
+        for refusal in [
+            SshRefusal::ShellDisallowed,
+            SshRefusal::ForwardingDisallowed,
+            SshRefusal::SubsystemDisallowed,
+            SshRefusal::CommandDisallowed,
+            SshRefusal::InvalidRepositoryPath,
+            SshRefusal::KeyUnknown,
+            SshRefusal::KeyRevoked {
+                revoked_age_ms: 120,
+            },
+            SshRefusal::KeyExpired {
+                expired_age_ms: 450,
+            },
+            SshRefusal::ForbiddenRepository,
+            SshRefusal::ForbiddenAction,
+        ] {
+            let ctx = refusal.refusal();
+            assert_eq!(ctx.source, "git_ssh");
+            assert!(!ctx.code.is_empty());
+            assert!(!ctx.cause.is_empty());
+            assert!(!ctx.next_step.is_empty());
+            let formatted = refusal.to_string();
+            assert!(formatted.contains(refusal.as_str()));
+            assert!(formatted.contains("source=git_ssh"));
+            assert!(formatted.contains("next step:"));
+            if let Some(age) = ctx.age_ms {
+                assert!(formatted.contains(&alloc::format!("age_ms={age}")));
+            }
+        }
     }
 
     #[test]

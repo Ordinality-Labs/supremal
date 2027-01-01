@@ -4,6 +4,11 @@
 //! reconciles source vs. imported counts per record kind, preserves unmapped authors
 //! without granting access, and treats imported approvals as historical only.
 
+use alloc::format;
+use core::fmt;
+
+use crate::refusal::RefusalContext;
+
 /// Source forge supported for read-only imports.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImportSource {
@@ -104,6 +109,48 @@ pub enum ImportValidationError {
     SourceNotReadOnly,
     ExceedsApiBudget { required: u64, remaining: u64 },
     UnreconciledRecordKind { kind: ImportRecordKind },
+}
+
+impl ImportValidationError {
+    pub fn refusal(self) -> RefusalContext<'static> {
+        match self {
+            Self::SourceNotReadOnly => RefusalContext::borrowed(
+                "import_source_not_read_only",
+                "import source is not configured as read-only",
+                "repo_import",
+                None,
+                "use a read-only source token and retry the pre-flight import check",
+            ),
+            Self::ExceedsApiBudget {
+                required,
+                remaining,
+            } => RefusalContext::new(
+                "import_exceeds_api_budget",
+                format!(
+                    "estimated import requires {required} API requests, exceeding remaining budget of {remaining}"
+                ),
+                "repo_import",
+                None,
+                "wait for the source API rate-limit budget to replenish or increase the allowed budget",
+            ),
+            Self::UnreconciledRecordKind { kind } => RefusalContext::new(
+                "import_unreconciled_record_kind",
+                format!(
+                    "import loss report for '{}' records has unreconciled counts or missing explanation",
+                    kind.as_str()
+                ),
+                "repo_import",
+                None,
+                "reconcile exact, changed, and dropped counts and document any changed or dropped records",
+            ),
+        }
+    }
+}
+
+impl fmt::Display for ImportValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.refusal().fmt(f)
+    }
 }
 
 /// Validate that an import is read-only, fits the API allowance, and reconciles all counts.
@@ -248,5 +295,30 @@ mod tests {
             source_verdict_approved: true,
         };
         assert!(!approval.counts_as_current_approval());
+    }
+
+    #[test]
+    fn every_import_validation_error_formats_refusal_metadata() {
+        use alloc::string::ToString;
+
+        for err in [
+            ImportValidationError::SourceNotReadOnly,
+            ImportValidationError::ExceedsApiBudget {
+                required: 5_000,
+                remaining: 4_500,
+            },
+            ImportValidationError::UnreconciledRecordKind {
+                kind: ImportRecordKind::Setting,
+            },
+        ] {
+            let ctx = err.refusal();
+            assert_eq!(ctx.source, "repo_import");
+            assert!(!ctx.code.is_empty());
+            assert!(!ctx.cause.is_empty());
+            assert!(!ctx.next_step.is_empty());
+            let formatted = err.to_string();
+            assert!(formatted.contains("source=repo_import"));
+            assert!(formatted.contains("next step:"));
+        }
     }
 }

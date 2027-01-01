@@ -6,6 +6,8 @@
 
 use core::fmt;
 
+use crate::refusal::RefusalContext;
+
 /// Every supported route that can mutate repository refs or objects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WritePath {
@@ -58,6 +60,7 @@ pub struct RefUpdate<'a> {
     pub signatures_valid: Option<bool>,
     pub secret_scan: SecretScanResult<'a>,
     pub evaluation_error: Option<&'a str>,
+    pub measurement_age_ms: Option<u64>,
 }
 
 impl<'a> RefUpdate<'a> {
@@ -105,22 +108,32 @@ pub struct OverrideRequest<'a> {
     pub reason: &'a str,
 }
 
-/// Structured refusal naming the rule, why it blocked the write, and the next step.
+/// Structured refusal naming the rule, why it blocked the write, its source, age, and the next step.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PolicyRefusal<'a> {
     pub rule: &'a str,
     pub reason: &'a str,
+    pub source: &'a str,
+    pub age_ms: Option<u64>,
     pub next_step: &'a str,
     pub overridable: bool,
 }
 
+impl<'a> PolicyRefusal<'a> {
+    pub const fn refusal(&self) -> RefusalContext<'a> {
+        RefusalContext::borrowed(
+            self.rule,
+            self.reason,
+            self.source,
+            self.age_ms,
+            self.next_step,
+        )
+    }
+}
+
 impl fmt::Display for PolicyRefusal<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "refused by rule '{}': {} (next step: {})",
-            self.rule, self.reason, self.next_step
-        )
+        self.refusal().fmt(f)
     }
 }
 
@@ -202,6 +215,8 @@ pub fn evaluate_write<'a>(
         let missing_reason = PolicyRefusal {
             rule: "override-reason-required",
             reason: "owner override requires a non-empty reason",
+            source: "write_policy",
+            age_ms: update.measurement_age_ms,
             next_step: "provide a written reason explaining why the rule is overridden",
             overridable: false,
         };
@@ -320,6 +335,8 @@ fn check_write<'a>(
         return Err(PolicyRefusal {
             rule: "write-permission",
             reason: "actor has read-only access to this repository",
+            source: "write_policy",
+            age_ms: update.measurement_age_ms,
             next_step: "request contributor, maintainer, or owner access",
             overridable: false,
         });
@@ -329,6 +346,8 @@ fn check_write<'a>(
         return Err(PolicyRefusal {
             rule: "policy-evaluation",
             reason: error,
+            source: "write_policy",
+            age_ms: update.measurement_age_ms,
             next_step: "fix policy evaluation and retry the write",
             overridable: false,
         });
@@ -349,6 +368,8 @@ fn check_write<'a>(
                 return Err(PolicyRefusal {
                     rule,
                     reason: "secret detected in proposed change before publication",
+                    source: "write_policy",
+                    age_ms: update.measurement_age_ms,
                     next_step: "remove and rotate the secret, then push again",
                     overridable: true,
                 });
@@ -357,6 +378,8 @@ fn check_write<'a>(
                 return Err(PolicyRefusal {
                     rule: "secret-scan",
                     reason: "secret scanner could not evaluate the proposed change",
+                    source: "write_policy",
+                    age_ms: update.measurement_age_ms,
                     next_step: "restore the secret scanner and retry the write",
                     overridable: false,
                 });
@@ -372,6 +395,8 @@ fn check_write<'a>(
             return Err(PolicyRefusal {
                 rule: "max-push-bytes",
                 reason: "push size could not be evaluated",
+                source: "write_policy",
+                age_ms: update.measurement_age_ms,
                 next_step: "measure push size before retrying",
                 overridable: false,
             });
@@ -380,6 +405,8 @@ fn check_write<'a>(
             return Err(PolicyRefusal {
                 rule: "max-push-bytes",
                 reason: "push exceeds configured size limit",
+                source: "write_policy",
+                age_ms: update.measurement_age_ms,
                 next_step: "reduce the push size or use LFS for large files",
                 overridable: true,
             });
@@ -394,6 +421,8 @@ fn check_write<'a>(
             return Err(PolicyRefusal {
                 rule: "max-blob-bytes",
                 reason: "largest blob size could not be evaluated",
+                source: "write_policy",
+                age_ms: update.measurement_age_ms,
                 next_step: "measure blob sizes before retrying",
                 overridable: false,
             });
@@ -402,6 +431,8 @@ fn check_write<'a>(
             return Err(PolicyRefusal {
                 rule: "max-blob-bytes",
                 reason: "blob exceeds configured file size limit",
+                source: "write_policy",
+                age_ms: update.measurement_age_ms,
                 next_step: "shrink the file or store it in LFS",
                 overridable: true,
             });
@@ -413,6 +444,8 @@ fn check_write<'a>(
             return Err(PolicyRefusal {
                 rule: effective_rule_name,
                 reason: "deleting this protected ref is not allowed",
+                source: "write_policy",
+                age_ms: update.measurement_age_ms,
                 next_step: "keep the ref or ask an owner for a reasoned override",
                 overridable: true,
             });
@@ -422,6 +455,8 @@ fn check_write<'a>(
             return Err(PolicyRefusal {
                 rule: effective_rule_name,
                 reason: "force-pushing this protected ref is not allowed",
+                source: "write_policy",
+                age_ms: update.measurement_age_ms,
                 next_step: "push a fast-forward commit or open a change in the landing queue",
                 overridable: true,
             });
@@ -431,6 +466,8 @@ fn check_write<'a>(
             return Err(PolicyRefusal {
                 rule: effective_rule_name,
                 reason: "direct updates to this protected ref are not allowed",
+                source: "write_policy",
+                age_ms: update.measurement_age_ms,
                 next_step: "submit the change through the landing queue",
                 overridable: true,
             });
@@ -443,6 +480,8 @@ fn check_write<'a>(
                     return Err(PolicyRefusal {
                         rule: "required-signature",
                         reason: "commits on this protected ref must be validly signed",
+                        source: "write_policy",
+                        age_ms: update.measurement_age_ms,
                         next_step: "sign the commits and push again",
                         overridable: true,
                     });
@@ -451,6 +490,8 @@ fn check_write<'a>(
                     return Err(PolicyRefusal {
                         rule: "required-signature",
                         reason: "commit signature verification could not be evaluated",
+                        source: "write_policy",
+                        age_ms: update.measurement_age_ms,
                         next_step: "ensure signature verification is available and retry",
                         overridable: false,
                     });
@@ -498,6 +539,7 @@ mod tests {
             signatures_valid: Some(true),
             secret_scan: SecretScanResult::Clean,
             evaluation_error: None,
+            measurement_age_ms: Some(15),
         }
     }
 
@@ -528,8 +570,13 @@ mod tests {
                     panic!("expected refusal on {}", path.as_str());
                 };
                 assert_eq!(refusal.rule, expected_rule);
-                assert!(refusal.to_string().contains(expected_rule));
-                assert!(refusal.to_string().contains("next step:"));
+                assert_eq!(refusal.source, "write_policy");
+                assert_eq!(refusal.age_ms, Some(15));
+                let formatted = refusal.to_string();
+                assert!(formatted.contains(expected_rule));
+                assert!(formatted.contains("source=write_policy"));
+                assert!(formatted.contains("age_ms=15"));
+                assert!(formatted.contains("next step:"));
                 assert_eq!(audit.write_path, path);
                 assert_eq!(audit.outcome, AuditOutcome::Refused);
                 assert_eq!(audit.rule, expected_rule);

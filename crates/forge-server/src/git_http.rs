@@ -15,9 +15,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ctutils::CtEq;
 use forge_core::git_http::{
-    GitAccessLogEntry, GitAccessToken, GitAction, GitHttpRoute, GitTransferLimits,
+    GitAccessLogEntry, GitAccessToken, GitAction, GitAuthError, GitHttpRoute, GitTransferLimits,
     authorize_git_request, parse_git_http_route, validate_repo_path,
 };
+use forge_core::refusal::RefusalContext;
 use native_tls::{Identity, Protocol, TlsAcceptor};
 use serde_json::{Value, json};
 
@@ -363,7 +364,7 @@ impl<'a> UserTransfer<'a> {
         let mut users = state.users.lock().unwrap();
         let count = users.entry(user.to_owned()).or_default();
         if *count >= state.config.limits.max_concurrent_per_user {
-            return Err(Fault(429));
+            return Err(Fault::status(429));
         }
         *count += 1;
         Ok(Self {
@@ -401,9 +402,9 @@ impl Transfer {
     fn start(&self, mut command: Command) -> http::Result<std::process::ChildStdout> {
         let mut slot = self.child.lock().unwrap();
         if self.cancelled.load(Ordering::Relaxed) {
-            return Err(Fault(408));
+            return Err(Fault::status(408));
         }
-        let mut child = command.spawn().map_err(|_| Fault(500))?;
+        let mut child = command.spawn().map_err(|_| Fault::status(500))?;
         let stdout = child.stdout.take().expect("Git stdout is piped");
         *slot = Some(child);
         Ok(stdout)
@@ -413,7 +414,7 @@ impl Transfer {
         if self.wait()?.success() {
             Ok(())
         } else {
-            Err(Fault(500))
+            Err(Fault::status(500))
         }
     }
 
@@ -421,7 +422,12 @@ impl Transfer {
         loop {
             {
                 let mut child = self.child.lock().unwrap();
-                if let Some(status) = child.as_mut().unwrap().try_wait().map_err(|_| Fault(500))? {
+                if let Some(status) = child
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .map_err(|_| Fault::status(500))?
+                {
                     child.take();
                     return Ok(status);
                 }
@@ -451,7 +457,7 @@ impl StagingReservation<'_> {
             let next = used
                 .checked_add(bytes)
                 .filter(|&next| next <= self.limit)
-                .ok_or(Fault(503))?;
+                .ok_or_else(|| Fault::status(503))?;
             match self
                 .total
                 .compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed)
@@ -485,9 +491,9 @@ fn staging_reservations_share_a_limit_and_release_on_drop() {
     let mut second = reservation();
     first.reserve(80).unwrap();
     second.reserve(48).unwrap();
-    assert!(matches!(second.reserve(1), Err(Fault(503))));
+    assert!(matches!(second.reserve(1), Err(Fault { status: 503, .. })));
     drop(reservation());
-    assert!(matches!(second.reserve(1), Err(Fault(503))));
+    assert!(matches!(second.reserve(1), Err(Fault { status: 503, .. })));
     drop(first);
     second.reserve(80).unwrap();
     drop(second);
@@ -549,10 +555,10 @@ fn serve(socket: TcpStream, peer: SocketAddr, state: &State, permit: PreAuthPerm
                     permit,
                     &mut staging,
                 );
-                if let Err(Fault(status)) = result {
+                if let Err(fault) = result {
                     if entry.status == 0 {
-                        entry.status = status;
-                        let _ = stream.error(status);
+                        entry.status = fault.status;
+                        let _ = stream.error(fault.status, fault.refusal.as_deref());
                     }
                     entry.outcome = if entry.status == 200 {
                         "interrupted"
@@ -593,7 +599,8 @@ fn handle<'a>(
 ) -> http::Result<()> {
     let mut buffered = BufReader::new(&mut *stream);
     let request = Request::read(&mut buffered)?;
-    let route = parse_git_http_route(&request.method, &request.target).ok_or(Fault(404))?;
+    let route =
+        parse_git_http_route(&request.method, &request.target).ok_or_else(|| Fault::status(404))?;
     let (repo, action) = route.scope();
     let advertise = matches!(route, GitHttpRoute::InfoRefs { .. });
     entry.service = Some(action.service());
@@ -613,13 +620,14 @@ fn handle<'a>(
         .config
         .tokens
         .authenticate(request.header("authorization"))
-        .ok_or(Fault(401))?;
+        .ok_or_else(|| Fault::refusal(401, GitAuthError::Unauthorized.refusal()))?;
     let scope = token.scope();
     entry.user = Some(scope.user);
     if scope.repo == repo {
         entry.repo = Some(scope.repo);
     }
-    authorize_git_request(Some(&scope), repo, action, now_ms()).map_err(|_| Fault(403))?;
+    authorize_git_request(Some(&scope), repo, action, now_ms())
+        .map_err(|err| Fault::refusal(403, err.refusal()))?;
     buffered.get_mut().authenticated().map_err(Fault::io)?;
     drop(permit);
     let _permit = UserTransfer::acquire(state, scope.user)?;
@@ -638,17 +646,17 @@ fn handle<'a>(
                 .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
                 .map_err(Fault::io)?;
         }
-        let mut input = tempfile::tempfile().map_err(|_| Fault(500))?;
+        let mut input = tempfile::tempfile().map_err(|_| Fault::status(500))?;
         body.copy(
             &mut buffered,
             limits.max_request_body_bytes,
             &mut entry.bytes_in,
             |bytes| {
                 staging.reserve(bytes.len() as u64)?;
-                input.write_all(bytes).map_err(|_| Fault(500))
+                input.write_all(bytes).map_err(|_| Fault::status(500))
             },
         )?;
-        input.rewind().map_err(|_| Fault(500))?;
+        input.rewind().map_err(|_| Fault::status(500))?;
         command.stdin(Stdio::from(input));
         if action == GitAction::Write {
             check_receive_pack(&path, transfer)?;
@@ -659,9 +667,9 @@ fn handle<'a>(
     let payload = RESPONSE_PREFIX..RESPONSE_PREFIX + RESPONSE_PAYLOAD;
     let first = stdout
         .read(&mut frame[payload.clone()])
-        .map_err(|_| Fault(500))?;
+        .map_err(|_| Fault::status(500))?;
     if first == 0 && advertise {
-        return Err(Fault(500));
+        return Err(Fault::status(500));
     }
     if first == 0 {
         transfer.finish()?;
@@ -681,7 +689,7 @@ fn handle<'a>(
         stream.response_chunk(&mut frame, count, &mut entry.bytes_out)?;
         count = stdout
             .read(&mut frame[payload.clone()])
-            .map_err(|_| Fault(500))?;
+            .map_err(|_| Fault::status(500))?;
     }
     transfer.finish()?;
     stream.end_chunks()
@@ -694,7 +702,7 @@ fn repository(root: &Path, repo: &str) -> http::Result<PathBuf> {
         || !path.join("objects").is_dir()
         || !path.join("refs").is_dir()
     {
-        return Err(Fault(404));
+        return Err(Fault::status(404));
     }
     Ok(path)
 }
@@ -738,11 +746,20 @@ fn check_receive_pack(path: &Path, transfer: &Transfer) -> http::Result<()> {
     stdout
         .take(8)
         .read_to_string(&mut value)
-        .map_err(|_| Fault(500))?;
+        .map_err(|_| Fault::status(500))?;
     match (transfer.wait()?.code(), value.trim()) {
         (Some(0), "true") | (Some(1), "") => Ok(()),
-        (Some(0), "false") => Err(Fault(403)),
-        _ => Err(Fault(500)),
+        (Some(0), "false") => Err(Fault::refusal(
+            403,
+            RefusalContext::borrowed(
+                "receive_pack_disabled",
+                "repository has http.receivepack disabled",
+                "git_http",
+                None,
+                "enable http.receivepack in repository configuration to allow pushes",
+            ),
+        )),
+        _ => Err(Fault::status(500)),
     }
 }
 

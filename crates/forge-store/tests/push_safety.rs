@@ -240,10 +240,14 @@ fn rejects_bad_auth_bad_packs_policy_and_stale_updates_without_leaks() {
     let fixture = Fixture::new();
     let updates = fixture.updates();
     let request = |credential| PushRequest::new(credential, &updates, &fixture.pack);
-    assert!(matches!(
-        fixture.repo.push(&Access, &policy(), request("denied")),
-        Err(PushError::Unauthorized)
-    ));
+    let unauthorized = fixture
+        .repo
+        .push(&Access, &policy(), request("denied"))
+        .unwrap_err();
+    assert!(matches!(unauthorized, PushError::Unauthorized(_)));
+    let unauthorized_msg = unauthorized.to_string();
+    assert!(unauthorized_msg.contains("source=push_authorizer"));
+    assert!(unauthorized_msg.contains("next step:"));
     fixture.assert_unpublished();
     assert!(matches!(
         fixture
@@ -263,13 +267,14 @@ fn rejects_bad_auth_bad_packs_policy_and_stale_updates_without_leaks() {
             .is_err()
     );
     fixture.assert_unpublished();
-    for (p, denial) in [
+    for (p, denial, expected_rule) in [
         (
             PushPolicy {
                 protected_refs: vec![MAIN.into()],
                 ..policy()
             },
             PolicyDenial::ProtectedRef,
+            "protected-ref",
         ),
         (
             PushPolicy {
@@ -277,6 +282,7 @@ fn rejects_bad_auth_bad_packs_policy_and_stale_updates_without_leaks() {
                 ..policy()
             },
             PolicyDenial::PackTooLarge,
+            "max-push-bytes",
         ),
         (
             PushPolicy {
@@ -284,6 +290,7 @@ fn rejects_bad_auth_bad_packs_policy_and_stale_updates_without_leaks() {
                 ..policy()
             },
             PolicyDenial::ObjectTooLarge,
+            "max-blob-bytes",
         ),
         (
             PushPolicy {
@@ -291,6 +298,7 @@ fn rejects_bad_auth_bad_packs_policy_and_stale_updates_without_leaks() {
                 ..policy()
             },
             PolicyDenial::Secret,
+            "secret-custom-pattern",
         ),
         (
             PushPolicy {
@@ -298,17 +306,51 @@ fn rejects_bad_auth_bad_packs_policy_and_stale_updates_without_leaks() {
                 ..policy()
             },
             PolicyDenial::SignatureRequired,
+            "required-signature",
         ),
     ] {
+        let err = fixture
+            .repo
+            .push(&Access, &p, request("allowed"))
+            .unwrap_err();
+        let PushError::Policy(policy_refusal) = &err else {
+            panic!("expected policy refusal for {denial:?}, got {err:?}");
+        };
+        assert_eq!(policy_refusal.denial, denial);
+        assert_eq!(policy_refusal.refusal.code, expected_rule);
+        assert_eq!(policy_refusal.refusal.source, "write_policy");
+        assert!(policy_refusal.refusal.age_ms.is_some());
+        assert!(!policy_refusal.refusal.next_step.is_empty());
+        assert_eq!(policy_refusal.audit.rule, expected_rule);
+        let formatted = err.to_string();
+        assert!(formatted.contains(expected_rule), "{formatted}");
+        assert!(formatted.contains("source=write_policy"), "{formatted}");
+        assert!(formatted.contains("age_ms="), "{formatted}");
+        assert!(formatted.contains("next step:"), "{formatted}");
         assert!(
-            matches!(fixture.repo.push(&Access, &p, request("allowed")), Err(PushError::Policy(actual)) if actual == denial)
+            !formatted.contains(&format!("{denial:?}")),
+            "PushError::Display must not emit raw debug enum name: {formatted}"
+        );
+        assert!(
+            !formatted.contains("example-pattern"),
+            "secret refusal must never echo matched secret bytes: {formatted}"
         );
         fixture.assert_unpublished();
     }
     let stale = [change(MAIN, None, Some(&fixture.next)), updates[1].clone()];
-    assert!(
-        matches!(fixture.repo.push(&Access, &policy(), PushRequest::new("allowed", &stale, &fixture.pack)), Err(PushError::RefConflict(names)) if names == [MAIN])
-    );
+    let conflict = fixture
+        .repo
+        .push(
+            &Access,
+            &policy(),
+            PushRequest::new("allowed", &stale, &fixture.pack),
+        )
+        .unwrap_err();
+    assert!(matches!(&conflict, PushError::RefConflict { refs, .. } if refs == &[MAIN]));
+    let conflict_msg = conflict.to_string();
+    assert!(conflict_msg.contains("source=push_repository"));
+    assert!(conflict_msg.contains("age_ms="));
+    assert!(conflict_msg.contains("next step:"));
     fixture.assert_unpublished();
 
     let mut non_atomic = PushRequest::new("allowed", &stale, &fixture.pack);
@@ -358,7 +400,7 @@ fn exactly_one_of_fifty_clients_wins_each_round() {
                         assert_eq!(receipt.updated, [MAIN]);
                         1
                     }
-                    Err(PushError::RefConflict(names)) => {
+                    Err(PushError::RefConflict { refs: names, .. }) => {
                         assert_eq!(names, [MAIN]);
                         0
                     }
@@ -464,7 +506,7 @@ fn signed_push_rejects_stored_unsigned_commits_even_if_they_are_in_the_pack() {
                 &policy,
                 PushRequest::new("allowed", &updates, pack)
             ),
-            Err(PushError::Policy(PolicyDenial::SignatureRequired))
+            Err(PushError::Policy(refusal)) if refusal.denial == PolicyDenial::SignatureRequired
         ));
         assert!(fixture.git.read_ref(OTHER).unwrap().is_none());
     }

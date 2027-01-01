@@ -241,33 +241,22 @@ fn required_text<'a>(data: &'a Value, key: &str) -> Result<&'a str> {
 
 fn fault(error: HostedRepoError) -> Fault {
     use HostedRepoError::*;
-    match error {
-        NotFound => Fault::new(404, "not_found", "repository not found"),
-        NameTaken => Fault::new(409, "name_taken", "repository name is already in use"),
-        InvalidState => Fault::new(
-            409,
-            "invalid_state",
-            "repository is not in the required state",
-        ),
-        RecoveryExpired => Fault::new(
-            409,
-            "recovery_expired",
-            "repository recovery period has expired",
-        ),
-        AmbiguousDeletedName => Fault::new(
-            409,
-            "ambiguous_name",
-            "multiple deleted repositories have this name; use the repository ID",
-        ),
-        Rule(RepoRuleError::InvalidName) => Fault::bad_request("invalid repository or owner name"),
-        Rule(RepoRuleError::CountLimit) => {
-            Fault::new(409, "count_limit", "hosted repository count limit reached")
-        }
-        Rule(RepoRuleError::SizeLimit) => {
-            Fault::new(409, "size_limit", "hosted repository size limit exceeded")
-        }
-        Store(error) => Fault::store(error),
+    if let Store(error) = error {
+        return Fault::store(error);
     }
+    let refusal = error.refusal().into_owned();
+    let (status, code) = match error {
+        NotFound => (404, "not_found"),
+        NameTaken => (409, "name_taken"),
+        InvalidState => (409, "invalid_state"),
+        RecoveryExpired { .. } => (409, "recovery_expired"),
+        AmbiguousDeletedName => (409, "ambiguous_name"),
+        Rule(RepoRuleError::InvalidName) => (400, "invalid_request"),
+        Rule(RepoRuleError::CountLimit { .. }) => (409, "count_limit"),
+        Rule(RepoRuleError::SizeLimit { .. }) => (409, "size_limit"),
+        Store(_) => unreachable!(),
+    };
+    Fault::from_refusal(status, code, refusal)
 }
 
 pub fn repo_json(repo: &HostedRepo) -> Value {
@@ -281,4 +270,101 @@ pub fn repo_json(repo: &HostedRepo) -> Value {
 
 pub fn lookup_json(lookup: &forge_core::hosted_repo::RepoLookup) -> Value {
     json!({"repo": repo_json(&lookup.repo), "redirected_from": lookup.redirected_from})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fault_preserves_cause_source_age_and_next_step_for_every_hosted_repo_refusal() {
+        for (error, expected_status, expected_code, expected_age) in [
+            (HostedRepoError::NotFound, 404, "not_found", None),
+            (HostedRepoError::NameTaken, 409, "name_taken", None),
+            (HostedRepoError::InvalidState, 409, "invalid_state", None),
+            (
+                HostedRepoError::RecoveryExpired {
+                    expired_age_ms: 9_500,
+                },
+                409,
+                "recovery_expired",
+                Some(9_500),
+            ),
+            (
+                HostedRepoError::AmbiguousDeletedName,
+                409,
+                "ambiguous_name",
+                None,
+            ),
+            (
+                HostedRepoError::Rule(RepoRuleError::InvalidName),
+                400,
+                "invalid_request",
+                None,
+            ),
+            (
+                HostedRepoError::Rule(RepoRuleError::CountLimit {
+                    current: 10,
+                    limit: 10,
+                }),
+                409,
+                "count_limit",
+                None,
+            ),
+            (
+                HostedRepoError::Rule(RepoRuleError::SizeLimit {
+                    size_bytes: 2048,
+                    limit_bytes: 1024,
+                }),
+                409,
+                "size_limit",
+                None,
+            ),
+        ] {
+            let response = fault(error);
+            assert_eq!(response.status, expected_status);
+            let body = response.json();
+            assert_eq!(body["error"]["code"], expected_code);
+            assert!(
+                body["error"]["cause"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            assert!(
+                body["error"]["source"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            assert!(
+                body["error"]["next_step"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            assert_eq!(body["error"]["age_ms"].as_u64(), expected_age);
+        }
+
+        let count_body = fault(HostedRepoError::Rule(RepoRuleError::CountLimit {
+            current: 10,
+            limit: 10,
+        }))
+        .json();
+        assert!(
+            count_body["error"]["cause"]
+                .as_str()
+                .unwrap()
+                .contains("10 of 10")
+        );
+
+        let size_body = fault(HostedRepoError::Rule(RepoRuleError::SizeLimit {
+            size_bytes: 2048,
+            limit_bytes: 1024,
+        }))
+        .json();
+        assert!(
+            size_body["error"]["cause"]
+                .as_str()
+                .unwrap()
+                .contains("2048 bytes > 1024 byte limit")
+        );
+    }
 }

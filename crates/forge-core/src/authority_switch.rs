@@ -4,12 +4,27 @@
 //! `Mirror` -> `FreezeSource` -> `FinalSyncAndCompare` -> `Switch` -> `MirrorBack` -> `Seal`.
 //! Until sealed, a switch can be rolled back while advancing the fencing epoch.
 
+use alloc::format;
+use core::fmt;
+
+use crate::refusal::RefusalContext;
+
 /// Which host may currently accept writes for the repository.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WritableAuthority {
     Remote,
     Frozen,
     Supremal,
+}
+
+impl WritableAuthority {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::Frozen => "frozen",
+            Self::Supremal => "supremal",
+        }
+    }
 }
 
 /// Ordered steps of switching authoritative hosting to Supremal.
@@ -114,6 +129,83 @@ pub enum SwitchError {
         requested: WritableAuthority,
         current: WritableAuthority,
     },
+}
+
+impl SwitchError {
+    pub fn refusal(self) -> RefusalContext<'static> {
+        match self {
+            Self::AlreadySealed => RefusalContext::borrowed(
+                "switch_already_sealed",
+                "authority switch is already sealed",
+                "authority_switch",
+                None,
+                "treat Supremal as the permanent authority; sealed switches cannot be modified or rolled back",
+            ),
+            Self::RefsNotMatched => RefusalContext::borrowed(
+                "switch_refs_not_matched",
+                "source and destination refs do not match",
+                "authority_switch",
+                None,
+                "run final sync and verify all refs match before switching or rolling back",
+            ),
+            Self::ApprovalRequired => RefusalContext::borrowed(
+                "switch_approval_required",
+                "explicit human approval is required for this authority switch transition",
+                "authority_switch",
+                None,
+                "obtain human approval and retry the transition",
+            ),
+            Self::InvalidStep { current, requested } => RefusalContext::new(
+                "switch_invalid_step",
+                format!(
+                    "cannot transition authority switch from '{}' to '{}'",
+                    current.as_str(),
+                    requested.as_str()
+                ),
+                "authority_switch",
+                None,
+                "advance the authority switch through the next ordered step",
+            ),
+            Self::RollbackNotAllowed { step } => RefusalContext::new(
+                "switch_rollback_not_allowed",
+                format!("rollback is not allowed from step '{}'", step.as_str()),
+                "authority_switch",
+                None,
+                "cannot roll back a sealed switch; manage the repository on Supremal",
+            ),
+            Self::StaleEpoch { presented, current } => RefusalContext::new(
+                "switch_stale_epoch",
+                format!("stale authority fencing epoch {presented}; current epoch is {current}"),
+                "authority_switch",
+                None,
+                "refresh the current authority switch state and retry with the latest epoch",
+            ),
+            Self::RepositoryFrozen => RefusalContext::borrowed(
+                "switch_repository_frozen",
+                "repository writes are frozen during authority switch",
+                "authority_switch",
+                None,
+                "wait for the authority switch to complete or roll back before retrying writes",
+            ),
+            Self::WrongAuthority { requested, current } => RefusalContext::new(
+                "switch_wrong_authority",
+                format!(
+                    "write targeted '{}' authority, but current writable authority is '{}'",
+                    requested.as_str(),
+                    current.as_str()
+                ),
+                "authority_switch",
+                None,
+                "direct writes to the current writable authority",
+            ),
+        }
+    }
+}
+
+impl fmt::Display for SwitchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.refusal().fmt(f)
+    }
 }
 
 /// Advance the switch state machine by one step, preserving at most one writable copy.
@@ -292,5 +384,41 @@ mod tests {
         assert_eq!(rolled.authority, WritableAuthority::Remote);
         assert_eq!(rolled.step, SwitchStep::Mirror);
         assert!(rolled.epoch > s3.epoch);
+    }
+
+    #[test]
+    fn every_switch_error_formats_refusal_metadata() {
+        use alloc::string::ToString;
+
+        for err in [
+            SwitchError::AlreadySealed,
+            SwitchError::RefsNotMatched,
+            SwitchError::ApprovalRequired,
+            SwitchError::InvalidStep {
+                current: SwitchStep::Mirror,
+                requested: SwitchStep::Seal,
+            },
+            SwitchError::RollbackNotAllowed {
+                step: SwitchStep::Seal,
+            },
+            SwitchError::StaleEpoch {
+                presented: 1,
+                current: 3,
+            },
+            SwitchError::RepositoryFrozen,
+            SwitchError::WrongAuthority {
+                requested: WritableAuthority::Remote,
+                current: WritableAuthority::Supremal,
+            },
+        ] {
+            let ctx = err.refusal();
+            assert_eq!(ctx.source, "authority_switch");
+            assert!(!ctx.code.is_empty());
+            assert!(!ctx.cause.is_empty());
+            assert!(!ctx.next_step.is_empty());
+            let formatted = err.to_string();
+            assert!(formatted.contains("source=authority_switch"));
+            assert!(formatted.contains("next step:"));
+        }
     }
 }

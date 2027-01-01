@@ -3,6 +3,9 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
+
+use crate::refusal::RefusalContext;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RefUpdate {
@@ -63,6 +66,54 @@ pub enum PolicyDenial {
     ObjectTooLarge,
     Secret,
     SignatureRequired,
+}
+
+impl PolicyDenial {
+    pub const fn refusal(self) -> RefusalContext<'static> {
+        match self {
+            Self::ProtectedRef => RefusalContext::borrowed(
+                "protected-ref",
+                "direct updates to this protected ref are not allowed",
+                "write_policy",
+                None,
+                "submit the change through the landing queue",
+            ),
+            Self::PackTooLarge => RefusalContext::borrowed(
+                "max-push-bytes",
+                "push exceeds configured size limit",
+                "write_policy",
+                None,
+                "reduce the push size or use LFS for large files",
+            ),
+            Self::ObjectTooLarge => RefusalContext::borrowed(
+                "max-blob-bytes",
+                "blob exceeds configured file size limit",
+                "write_policy",
+                None,
+                "shrink the file or store it in LFS",
+            ),
+            Self::Secret => RefusalContext::borrowed(
+                "secret-scan",
+                "secret detected in proposed change before publication",
+                "write_policy",
+                None,
+                "remove and rotate the secret, then push again",
+            ),
+            Self::SignatureRequired => RefusalContext::borrowed(
+                "required-signature",
+                "commits on this protected ref must be validly signed",
+                "write_policy",
+                None,
+                "sign the commits and push again",
+            ),
+        }
+    }
+}
+
+impl fmt::Display for PolicyDenial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.refusal().fmt(f)
+    }
 }
 
 impl PushPolicy {

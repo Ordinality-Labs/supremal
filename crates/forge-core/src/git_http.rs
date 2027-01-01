@@ -1,3 +1,7 @@
+use core::fmt;
+
+use crate::refusal::RefusalContext;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GitAction {
     Read,
@@ -24,9 +28,50 @@ pub struct GitAccessToken<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GitAuthError {
     Unauthorized,
-    Expired,
+    Expired { expired_age_ms: u64 },
     ForbiddenRepository,
     ForbiddenAction,
+}
+
+impl GitAuthError {
+    pub const fn refusal(self) -> RefusalContext<'static> {
+        match self {
+            Self::Unauthorized => RefusalContext::borrowed(
+                "git_http_unauthorized",
+                "missing or unrecognized Git HTTP access token",
+                "git_http_auth",
+                None,
+                "authenticate with a valid Bearer or Basic Git access token",
+            ),
+            Self::Expired { expired_age_ms } => RefusalContext::borrowed(
+                "git_http_token_expired",
+                "Git HTTP access token has expired",
+                "git_http_auth",
+                Some(expired_age_ms),
+                "mint a new Git HTTP access token and retry the request",
+            ),
+            Self::ForbiddenRepository => RefusalContext::borrowed(
+                "git_http_forbidden_repository",
+                "Git HTTP access token is not scoped to this repository",
+                "git_http_auth",
+                None,
+                "use a Git access token scoped to the target repository",
+            ),
+            Self::ForbiddenAction => RefusalContext::borrowed(
+                "git_http_forbidden_action",
+                "Git HTTP access token does not permit write access",
+                "git_http_auth",
+                None,
+                "use a Git access token with write permission for git-receive-pack",
+            ),
+        }
+    }
+}
+
+impl fmt::Display for GitAuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.refusal().fmt(f)
+    }
 }
 
 pub fn authorize_git_request(
@@ -37,7 +82,9 @@ pub fn authorize_git_request(
 ) -> Result<(), GitAuthError> {
     let token = token.ok_or(GitAuthError::Unauthorized)?;
     if token.expires_at_ms <= now_ms {
-        return Err(GitAuthError::Expired);
+        return Err(GitAuthError::Expired {
+            expired_age_ms: now_ms.saturating_sub(token.expires_at_ms),
+        });
     }
     if token.repo != repo {
         return Err(GitAuthError::ForbiddenRepository);
@@ -216,7 +263,11 @@ mod tests {
         );
         assert_eq!(
             authorize_git_request(Some(&token), token.repo, GitAction::Read, 10),
-            Err(GitAuthError::Expired)
+            Err(GitAuthError::Expired { expired_age_ms: 0 })
+        );
+        assert_eq!(
+            authorize_git_request(Some(&token), token.repo, GitAction::Read, 35),
+            Err(GitAuthError::Expired { expired_age_ms: 25 })
         );
         assert_eq!(
             authorize_git_request(Some(&token), "wrong/repo", GitAction::Read, 0),
@@ -232,6 +283,32 @@ mod tests {
                 authorize_git_request(Some(&token), token.repo, action, 0),
                 Ok(())
             );
+        }
+    }
+
+    #[test]
+    fn every_git_auth_error_formats_refusal_metadata() {
+        use alloc::string::ToString;
+
+        for err in [
+            GitAuthError::Unauthorized,
+            GitAuthError::Expired {
+                expired_age_ms: 750,
+            },
+            GitAuthError::ForbiddenRepository,
+            GitAuthError::ForbiddenAction,
+        ] {
+            let ctx = err.refusal();
+            assert_eq!(ctx.source, "git_http_auth");
+            assert!(!ctx.code.is_empty());
+            assert!(!ctx.cause.is_empty());
+            assert!(!ctx.next_step.is_empty());
+            let formatted = err.to_string();
+            assert!(formatted.contains("source=git_http_auth"));
+            assert!(formatted.contains("next step:"));
+            if let Some(age) = ctx.age_ms {
+                assert!(formatted.contains(&alloc::format!("age_ms={age}")));
+            }
         }
     }
 }

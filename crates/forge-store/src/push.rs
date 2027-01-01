@@ -8,9 +8,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use forge_core::push::{
     PolicyDenial, Publication, PushAccess, PushPolicy, RefUpdate, Refs, publication, reconcile_refs,
+};
+use forge_core::refusal::RefusalContext;
+use forge_core::write_policy::{
+    ActorRole, AuditOutcome, PolicyAuditEvent, PolicyDecision, RefProtectionRule,
+    RefUpdate as WritePolicyRefUpdate, SecretScanResult, WritePath, WritePolicy, evaluate_write,
+    scan_blob_for_secrets,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -44,6 +51,36 @@ pub trait PushAuthorizer {
     fn authorize(&self, repository: &str, credential: &str) -> Option<PushAccess>;
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyAuditRecord {
+    pub write_path: WritePath,
+    pub actor: String,
+    pub ref_name: String,
+    pub outcome: AuditOutcome,
+    pub rule: String,
+    pub detail: String,
+}
+
+impl PolicyAuditRecord {
+    fn from_event(event: PolicyAuditEvent<'_>) -> Self {
+        Self {
+            write_path: event.write_path,
+            actor: event.actor.to_owned(),
+            ref_name: event.ref_name.to_owned(),
+            outcome: event.outcome,
+            rule: event.rule.to_owned(),
+            detail: event.detail.to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PushPolicyRefusal {
+    pub denial: PolicyDenial,
+    pub refusal: RefusalContext<'static>,
+    pub audit: PolicyAuditRecord,
+}
+
 #[derive(Debug)]
 pub struct PushReceipt {
     pub id: i64,
@@ -51,39 +88,53 @@ pub struct PushReceipt {
     pub conflicts: Vec<String>,
     /// Refs are already committed. Restart repair will restore the record.
     pub record_pending: bool,
+    pub policy_audits: Vec<PolicyAuditRecord>,
 }
 
 #[derive(Debug)]
 pub enum PushError {
-    Unauthorized,
-    Policy(PolicyDenial),
-    RefConflict(Vec<String>),
+    Unauthorized(Box<RefusalContext<'static>>),
+    Policy(Box<PushPolicyRefusal>),
+    RefConflict {
+        refs: Vec<String>,
+        refusal: Box<RefusalContext<'static>>,
+    },
     Storage(StoreError),
     /// The transaction may already be visible; do not report a rejection.
-    PublicationUncertain(StoreError),
+    PublicationUncertain {
+        error: StoreError,
+        refusal: Box<RefusalContext<'static>>,
+    },
+}
+
+impl PushError {
+    pub fn refusal(&self) -> RefusalContext<'_> {
+        match self {
+            Self::Unauthorized(refusal) => (**refusal).clone(),
+            Self::Policy(policy) => policy.refusal.clone(),
+            Self::RefConflict { refusal, .. } => (**refusal).clone(),
+            Self::Storage(error) => RefusalContext::new(
+                "push_storage_error",
+                error.to_string(),
+                "push_repository",
+                None,
+                "inspect repository storage health and retry the push",
+            ),
+            Self::PublicationUncertain { refusal, .. } => (**refusal).clone(),
+        }
+    }
 }
 
 impl fmt::Display for PushError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unauthorized => f.write_str("push is not authorized"),
-            Self::Policy(reason) => write!(f, "push denied by policy: {reason:?}"),
-            Self::RefConflict(refs) => write!(f, "ref conflict: {}", refs.join(", ")),
             Self::Storage(error) => error.fmt(f),
-            Self::PublicationUncertain(error) => {
-                write!(f, "push publication is uncertain: {error}")
-            }
+            _ => self.refusal().fmt(f),
         }
     }
 }
 
 impl std::error::Error for PushError {}
-
-impl From<PolicyDenial> for PushError {
-    fn from(error: PolicyDenial) -> Self {
-        Self::Policy(error)
-    }
-}
 
 impl From<StoreError> for PushError {
     fn from(error: StoreError) -> Self {
@@ -180,10 +231,19 @@ impl PushRepository {
         mut point: impl FnMut(PushCheckpoint) -> io::Result<()>,
     ) -> Result<PushReceipt, PushError> {
         use PushCheckpoint::*;
+        let started = Instant::now();
         let access = authorizer
             .authorize(&self.name, request.credential)
             .filter(|access| access.can_write && !access.actor.is_empty())
-            .ok_or(PushError::Unauthorized)?;
+            .ok_or_else(|| {
+                PushError::Unauthorized(Box::new(RefusalContext::new(
+                    "push_unauthorized",
+                    format!("push to repository '{}' is not authorized", self.name),
+                    "push_authorizer",
+                    Some(elapsed_ms(&started)),
+                    "provide a valid write credential with push access to this repository",
+                )))
+            })?;
         point(Authenticated)?;
         let _lock = lock_repository(&self.root)?;
         let mut db = self
@@ -211,7 +271,19 @@ impl PushRepository {
                 .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate);
             command
         };
-        policy.check_pack_size(request.pack.len() as u64)?;
+        let pack_bytes = request.pack.len() as u64;
+        if pack_bytes > policy.max_pack_bytes {
+            evaluate_push_policy(
+                policy,
+                &access,
+                request.updates,
+                pack_bytes,
+                Some(0),
+                SecretScanResult::Clean,
+                Some(true),
+                elapsed_ms(&started),
+            )?;
+        }
         let mut pack = Pack::default();
         if !request.pack.is_empty() {
             point(ReceivePack)?;
@@ -235,8 +307,10 @@ impl PushRepository {
         }
         point(Quarantined)?;
 
-        policy.check_refs(&access, request.updates)?;
         let mut signature_verified = BTreeSet::new();
+        let mut max_object_size = 0_u64;
+        let mut secret_scan = SecretScanResult::Clean;
+        let mut signatures_valid = Some(true);
         if let Some(index) = pack.files.last() {
             let output = checked(
                 isolated(&["verify-pack", "-v", "--"])
@@ -274,20 +348,43 @@ impl PushRepository {
                 else {
                     return Err(backend("invalid object metadata from Git").into());
                 };
-                let size = size
+                let size: u64 = size
                     .parse()
                     .map_err(|_| backend("invalid object size from Git"))?;
-                policy.check_object_size(size)?;
-                if !policy.secret_patterns.is_empty() {
-                    let bytes = checked(isolated(&["cat-file", kind, oid]).output()?)?;
-                    policy.check_content(&bytes)?;
+                max_object_size = max_object_size.max(size);
+                if max_object_size > policy.max_object_bytes {
+                    break;
                 }
-                if policy.require_signed_commits && kind == "commit" {
-                    verify_commit(&isolated, oid)?;
-                    signature_verified.insert(oid.to_owned());
+                if !policy.secret_patterns.is_empty() && secret_scan == SecretScanResult::Clean {
+                    let bytes = checked(isolated(&["cat-file", kind, oid]).output()?)?;
+                    secret_scan = scan_object_for_secrets(policy, &bytes);
+                    if matches!(secret_scan, SecretScanResult::Found { .. }) {
+                        break;
+                    }
+                }
+                if policy.require_signed_commits
+                    && kind == "commit"
+                    && signatures_valid == Some(true)
+                {
+                    if verify_commit(&isolated, oid)? {
+                        signature_verified.insert(oid.to_owned());
+                    } else {
+                        signatures_valid = Some(false);
+                        break;
+                    }
                 }
             }
         }
+        evaluate_push_policy(
+            policy,
+            &access,
+            request.updates,
+            pack_bytes,
+            Some(max_object_size),
+            secret_scan,
+            signatures_valid,
+            elapsed_ms(&started),
+        )?;
         let (conflicts, updates): (Vec<_>, Vec<_>) = request
             .updates
             .iter()
@@ -297,7 +394,17 @@ impl PushRepository {
             .map(|update| update.name.clone())
             .collect();
         if updates.is_empty() || (request.atomic && !conflicts.is_empty()) {
-            return Err(PushError::RefConflict(conflicts));
+            let refusal = RefusalContext::new(
+                "push_ref_conflict",
+                format!("ref conflict on {}", conflicts.join(", ")),
+                "push_repository",
+                Some(elapsed_ms(&started)),
+                "fetch the latest refs, rebase or merge your changes, and push again",
+            );
+            return Err(PushError::RefConflict {
+                refs: conflicts,
+                refusal: Box::new(refusal),
+            });
         }
         let updates = updates.into_iter().cloned().collect::<Vec<_>>();
         for update in &updates {
@@ -315,19 +422,31 @@ impl PushRepository {
                 "--no-object-names",
             ]);
             let reachable = checked(walk.args(&targets).args(["--not", "--all"]).output()?)?;
-            if policy.require_signed_commits {
+            if policy.require_signed_commits && signatures_valid == Some(true) {
                 for oid in output_str(&reachable)?.lines() {
                     check_id(oid)?;
                     if signature_verified.contains(oid) {
                         continue;
                     }
                     let kind = checked(isolated(&["cat-file", "-t", oid]).output()?)?;
-                    if output_str(&kind)?.trim_end() == "commit" {
-                        verify_commit(&isolated, oid)?;
+                    if output_str(&kind)?.trim_end() == "commit" && !verify_commit(&isolated, oid)?
+                    {
+                        signatures_valid = Some(false);
+                        break;
                     }
                 }
             }
         }
+        let policy_audits = evaluate_push_policy(
+            policy,
+            &access,
+            &updates,
+            pack_bytes,
+            Some(max_object_size),
+            secret_scan,
+            signatures_valid,
+            elapsed_ms(&started),
+        )?;
         point(PolicyChecked)?;
 
         let destination = objects.join("pack");
@@ -377,22 +496,23 @@ impl PushRepository {
                 let actual = self
                     .git
                     .list_refs()
-                    .map_err(PushError::PublicationUncertain)?
+                    .map_err(|err| publication_uncertain(err, elapsed_ms(&started)))?
                     .into_iter()
                     .collect::<Refs>();
                 return Err(
                     if publication(&updates, &actual) == Publication::Unpublished {
                         error.into()
                     } else {
-                        PushError::PublicationUncertain(error)
+                        publication_uncertain(error, elapsed_ms(&started))
                     },
                 );
             }
-            self.sync_refs().map_err(PushError::PublicationUncertain)?;
+            self.sync_refs()
+                .map_err(|err| publication_uncertain(err, elapsed_ms(&started)))?;
             Ok::<_, PushError>(())
         })();
         match publish {
-            Err(error @ PushError::PublicationUncertain(_)) => return Err(error),
+            Err(error @ PushError::PublicationUncertain { .. }) => return Err(error),
             Err(error) => {
                 if !commit_attempted && !installed.is_empty() {
                     for path in installed.iter().rev() {
@@ -417,6 +537,7 @@ impl PushRepository {
             updated: updates.into_iter().map(|update| update.name).collect(),
             conflicts,
             record_pending,
+            policy_audits,
         })
     }
 
@@ -491,15 +612,173 @@ impl PushRepository {
     }
 }
 
-fn verify_commit(isolated: &impl Fn(&[&str]) -> Command, oid: &str) -> Result<(), PushError> {
-    if !isolated(&["verify-commit", "--raw", oid])
+fn elapsed_ms(started: &Instant) -> u64 {
+    started.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+fn publication_uncertain(error: StoreError, age_ms: u64) -> PushError {
+    let refusal = RefusalContext::new(
+        "push_publication_uncertain",
+        format!("push publication is uncertain: {error}"),
+        "push_repository",
+        Some(age_ms),
+        "inspect the repository refs and run repair before retrying; do not assume the push was rejected",
+    );
+    PushError::PublicationUncertain {
+        error,
+        refusal: Box::new(refusal),
+    }
+}
+
+fn scan_object_for_secrets(policy: &PushPolicy, bytes: &[u8]) -> SecretScanResult<'static> {
+    if let found @ SecretScanResult::Found { .. } = scan_blob_for_secrets(bytes) {
+        return found;
+    }
+    if policy.check_content(bytes).is_err() {
+        return SecretScanResult::Found {
+            rule: "secret-custom-pattern",
+        };
+    }
+    SecretScanResult::Clean
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_push_policy(
+    policy: &PushPolicy,
+    access: &PushAccess,
+    updates: &[RefUpdate],
+    pack_bytes: u64,
+    max_object_bytes: Option<u64>,
+    secret_scan: SecretScanResult<'_>,
+    signatures_valid: Option<bool>,
+    measurement_age_ms: u64,
+) -> Result<Vec<PolicyAuditRecord>, PushError> {
+    let mut rules = Vec::with_capacity(
+        policy.protected_refs.len() + usize::from(policy.require_signed_commits),
+    );
+    for pattern in &policy.protected_refs {
+        rules.push(RefProtectionRule {
+            name: "protected-ref",
+            pattern: pattern.as_str(),
+            allow_direct_push: access.can_update_protected_refs,
+            allow_force_push: access.can_update_protected_refs,
+            allow_delete: access.can_update_protected_refs,
+            require_signature: policy.require_signed_commits,
+            max_push_bytes: Some(policy.max_pack_bytes),
+            max_blob_bytes: Some(policy.max_object_bytes),
+            scan_secrets: !policy.secret_patterns.is_empty(),
+        });
+    }
+    if policy.require_signed_commits {
+        rules.push(RefProtectionRule {
+            name: "required-signature",
+            pattern: "refs/*",
+            allow_direct_push: true,
+            allow_force_push: true,
+            allow_delete: true,
+            require_signature: true,
+            max_push_bytes: Some(policy.max_pack_bytes),
+            max_blob_bytes: Some(policy.max_object_bytes),
+            scan_secrets: !policy.secret_patterns.is_empty(),
+        });
+    }
+    let write_policy = WritePolicy {
+        rules: &rules,
+        default_max_push_bytes: Some(policy.max_pack_bytes),
+        default_max_blob_bytes: Some(policy.max_object_bytes),
+        scan_secrets_globally: !policy.secret_patterns.is_empty(),
+        allow_owner_override: false,
+    };
+    let role = if access.can_update_protected_refs {
+        ActorRole::Maintainer
+    } else {
+        ActorRole::Contributor
+    };
+    let mut audits = Vec::with_capacity(updates.len());
+    for update in updates {
+        let wp_update = WritePolicyRefUpdate {
+            ref_name: &update.name,
+            old_oid: update.expected.as_deref(),
+            new_oid: update.new.as_deref(),
+            is_force_push: false,
+            push_bytes: Some(pack_bytes),
+            max_blob_bytes: max_object_bytes,
+            signatures_valid,
+            secret_scan,
+            evaluation_error: None,
+            measurement_age_ms: Some(measurement_age_ms),
+        };
+        let (decision, audit) = evaluate_write(
+            WritePath::GitPush,
+            &access.actor,
+            role,
+            &write_policy,
+            &wp_update,
+            None,
+        );
+        let audit_record = PolicyAuditRecord::from_event(audit);
+        match decision {
+            PolicyDecision::Allow | PolicyDecision::AllowWithOverride { .. } => {
+                audits.push(audit_record);
+            }
+            PolicyDecision::Refuse(refusal) => {
+                let (denial, cause) = match refusal.rule {
+                    "max-push-bytes" => (
+                        PolicyDenial::PackTooLarge,
+                        format!(
+                            "{} ({pack_bytes} bytes > {} byte limit) on {}",
+                            refusal.reason, policy.max_pack_bytes, update.name
+                        ),
+                    ),
+                    "max-blob-bytes" => (
+                        PolicyDenial::ObjectTooLarge,
+                        format!(
+                            "{} ({} bytes > {} byte limit) on {}",
+                            refusal.reason,
+                            max_object_bytes.unwrap_or(0),
+                            policy.max_object_bytes,
+                            update.name
+                        ),
+                    ),
+                    "protected-ref" => (
+                        PolicyDenial::ProtectedRef,
+                        format!("{} ({})", refusal.reason, update.name),
+                    ),
+                    "required-signature" => (
+                        PolicyDenial::SignatureRequired,
+                        format!("{} ({})", refusal.reason, update.name),
+                    ),
+                    rule if rule.starts_with("secret-") => (
+                        PolicyDenial::Secret,
+                        format!("{} on {}", refusal.reason, update.name),
+                    ),
+                    _ => (
+                        PolicyDenial::ProtectedRef,
+                        format!("{} ({})", refusal.reason, update.name),
+                    ),
+                };
+                return Err(PushError::Policy(Box::new(PushPolicyRefusal {
+                    denial,
+                    refusal: RefusalContext::new(
+                        refusal.rule.to_owned(),
+                        cause,
+                        refusal.source.to_owned(),
+                        refusal.age_ms,
+                        refusal.next_step.to_owned(),
+                    ),
+                    audit: audit_record,
+                })));
+            }
+        }
+    }
+    Ok(audits)
+}
+
+fn verify_commit(isolated: &impl Fn(&[&str]) -> Command, oid: &str) -> Result<bool, StoreError> {
+    Ok(isolated(&["verify-commit", "--raw", oid])
         .output()?
         .status
-        .success()
-    {
-        return Err(PolicyDenial::SignatureRequired.into());
-    }
-    Ok(())
+        .success())
 }
 
 fn validate_updates(updates: &[RefUpdate]) -> Result<(), StoreError> {
@@ -823,4 +1102,24 @@ fn finish_push(
     }
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publication_uncertain_includes_cause_source_age_and_next_step() {
+        let err = publication_uncertain(backend("ref sync failed"), 42);
+        let ctx = err.refusal();
+        assert_eq!(ctx.code, "push_publication_uncertain");
+        assert_eq!(ctx.source, "push_repository");
+        assert_eq!(ctx.age_ms, Some(42));
+        assert!(!ctx.next_step.is_empty());
+        let formatted = err.to_string();
+        assert!(formatted.contains("ref sync failed"));
+        assert!(formatted.contains("source=push_repository"));
+        assert!(formatted.contains("age_ms=42"));
+        assert!(formatted.contains("next step:"));
+    }
 }
