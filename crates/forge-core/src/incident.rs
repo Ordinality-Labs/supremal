@@ -19,49 +19,421 @@ pub struct FailureSignature<'a> {
 
 /// Cause attribution for a failed queue batch, in strict Design §5 precedence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Attribution {
+pub enum Attribution<'a> {
     Infrastructure,
     Trunk,
-    OneChange,
+    OneChange { change_id: &'a str },
     Combination,
     Unknown,
 }
 
-/// Inputs used to attribute a failed batch.
+/// Stable reason explaining how the attribution engine reached its outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AttributionInput {
-    pub is_infrastructure: bool,
-    pub reproduces_on_trunk: bool,
-    /// Number of batch members that reproduce the failure when merged alone.
-    pub failing_members_alone: usize,
-    /// True when every member passes alone (and trunk passes alone).
-    pub all_members_pass_alone: bool,
-    /// Total number of members in the batch.
-    pub member_count: usize,
-    /// Historical fallback when Supremal cannot run the check:
-    /// true when every finished batch with one candidate change fails and at
-    /// least two batches without it do not.
-    pub historical_single_culprit: bool,
+pub enum AttributionReason {
+    InfrastructurePatternMatched,
+    TrunkSignatureMatched,
+    IsolatedSingleCulprit,
+    HistoricalSingleCulprit,
+    CombinationAllMembersPassAlone,
+    TrunkVerdictNotEvaluated,
+    TrunkFailedWithUnmatchedSignature,
+    IncompleteMemberVerdicts,
+    MultipleMembersFailAlone,
+    NoMatchingMemberFailure,
+    InsufficientHistoricalEvidence,
+    InsufficientBatchEvidence,
+}
+
+impl AttributionReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InfrastructurePatternMatched => "infrastructure_pattern_matched",
+            Self::TrunkSignatureMatched => "trunk_signature_matched",
+            Self::IsolatedSingleCulprit => "isolated_single_culprit",
+            Self::HistoricalSingleCulprit => "historical_single_culprit",
+            Self::CombinationAllMembersPassAlone => "combination_all_members_pass_alone",
+            Self::TrunkVerdictNotEvaluated => "trunk_verdict_not_evaluated",
+            Self::TrunkFailedWithUnmatchedSignature => "trunk_failed_with_unmatched_signature",
+            Self::IncompleteMemberVerdicts => "incomplete_member_verdicts",
+            Self::MultipleMembersFailAlone => "multiple_members_fail_alone",
+            Self::NoMatchingMemberFailure => "no_matching_member_failure",
+            Self::InsufficientHistoricalEvidence => "insufficient_historical_evidence",
+            Self::InsufficientBatchEvidence => "insufficient_batch_evidence",
+        }
+    }
+}
+
+/// Complete attribution outcome paired with the reason explaining how it was reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttributionDecision<'a> {
+    pub attribution: Attribution<'a>,
+    pub reason: AttributionReason,
+}
+
+/// Category of infrastructure failure detected in batch diagnostics (Design §5 rule 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfrastructureKind {
+    RunnerLoss,
+    NetworkFailure,
+    QuotaExhausted,
+    ResourceExhausted,
+}
+
+/// Isolated evaluation evidence for a single batch member merged onto trunk alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberVerdict<'a> {
+    pub change_id: &'a str,
+    pub verdict: CheckVerdict,
+    /// Failure signatures observed when this member was evaluated alone.
+    pub signatures: &'a [FailureSignature<'a>],
+}
+
+/// A queue batch record used for historical single-culprit inference (Design §5 rule 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoricalBatch<'a> {
+    pub members: &'a [&'a str],
+    pub signatures: &'a [FailureSignature<'a>],
+    pub finished: bool,
+}
+
+/// Typed evidence inputs used to attribute a failed queue batch (Design §5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributionInput<'a> {
+    /// Raw failure diagnostic lines or excerpts from the failed batch.
+    pub diagnostics: &'a [&'a str],
+    /// Parsed failure signatures observed in the failed batch.
+    pub batch_signatures: &'a [FailureSignature<'a>],
+    /// Change IDs of the members included in the failed batch.
+    pub batch_members: &'a [&'a str],
+    /// Verdict of the failing check on the trunk commit under the batch.
+    pub trunk_verdict: CheckVerdict,
+    /// Failure signatures observed on the trunk commit under the batch.
+    pub trunk_signatures: &'a [FailureSignature<'a>],
+    /// Isolated per-member evaluation results when Supremal can run the check.
+    /// `None` means isolated evaluation is unavailable, enabling historical fallback.
+    pub isolated_verdicts: Option<&'a [MemberVerdict<'a>]>,
+    /// Batch history used for historical single-culprit inference only when
+    /// `isolated_verdicts` is `None`.
+    pub history: &'a [HistoricalBatch<'a>],
+}
+
+const RUNNER_LOSS_PATTERNS: [&str; 4] = [
+    "runner lost",
+    "lost communication with the runner",
+    "the runner has received a shutdown signal",
+    "runner died",
+];
+
+const NETWORK_FAILURE_PATTERNS: [&str; 7] = [
+    "connection timed out",
+    "connection reset",
+    "connection refused",
+    "could not resolve host",
+    "network is unreachable",
+    "temporary failure in name resolution",
+    "tls handshake timeout",
+];
+
+const QUOTA_EXHAUSTED_PATTERNS: [&str; 5] = [
+    "quota exceeded",
+    "rate limit exceeded",
+    "usage limit exceeded",
+    "api rate limit",
+    "spending limit",
+];
+
+const RESOURCE_EXHAUSTED_PATTERNS: [&str; 1] = ["no space left on device"];
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let ned = needle.as_bytes();
+    if ned.is_empty() {
+        return true;
+    }
+    if ned.len() > hay.len() {
+        return false;
+    }
+    hay.windows(ned.len())
+        .any(|window| window.eq_ignore_ascii_case(ned))
+}
+
+/// Detect known runner loss, network failure, quota exhaustion, or host resource
+/// exhaustion patterns in batch diagnostics (Design §5 rule 1).
+pub fn detect_infrastructure_failure(diagnostics: &[&str]) -> Option<InfrastructureKind> {
+    for diagnostic in diagnostics {
+        for line in diagnostic.lines() {
+            if RUNNER_LOSS_PATTERNS
+                .iter()
+                .any(|pattern| contains_ascii_ignore_case(line, pattern))
+            {
+                return Some(InfrastructureKind::RunnerLoss);
+            }
+            if NETWORK_FAILURE_PATTERNS
+                .iter()
+                .any(|pattern| contains_ascii_ignore_case(line, pattern))
+            {
+                return Some(InfrastructureKind::NetworkFailure);
+            }
+            if QUOTA_EXHAUSTED_PATTERNS
+                .iter()
+                .any(|pattern| contains_ascii_ignore_case(line, pattern))
+            {
+                return Some(InfrastructureKind::QuotaExhausted);
+            }
+            if RESOURCE_EXHAUSTED_PATTERNS
+                .iter()
+                .any(|pattern| contains_ascii_ignore_case(line, pattern))
+            {
+                return Some(InfrastructureKind::ResourceExhausted);
+            }
+        }
+    }
+    None
+}
+
+/// Return `true` only when the trunk verdict is [`CheckVerdict::Fail`] and at least
+/// one batch failure signature matches a failure signature observed on the trunk
+/// (Design §5 rule 2).
+pub fn matches_trunk_signature(
+    trunk_verdict: CheckVerdict,
+    trunk_signatures: &[FailureSignature<'_>],
+    batch_signatures: &[FailureSignature<'_>],
+) -> bool {
+    trunk_verdict == CheckVerdict::Fail
+        && batch_signatures.iter().any(|batch_sig| {
+            trunk_signatures
+                .iter()
+                .any(|trunk_sig| trunk_sig == batch_sig)
+        })
+}
+
+/// Evaluate per-member isolated check results against the batch's failure signatures
+/// (Design §5 rules 3 and 4).
+///
+/// Missing or `CheckVerdict::NotEvaluated` verdicts for any batch member block
+/// attribution and return `Attribution::Unknown`.
+pub fn evaluate_isolated_members<'a>(
+    batch_members: &[&'a str],
+    batch_signatures: &[FailureSignature<'a>],
+    isolated_verdicts: &[MemberVerdict<'a>],
+) -> AttributionDecision<'a> {
+    let mut distinct_members = Vec::new();
+    let mut seen_members = BTreeSet::new();
+    for &member in batch_members {
+        if seen_members.insert(member) {
+            distinct_members.push(member);
+        }
+    }
+
+    if distinct_members.is_empty() {
+        return AttributionDecision {
+            attribution: Attribution::Unknown,
+            reason: AttributionReason::InsufficientBatchEvidence,
+        };
+    }
+
+    let mut failing_members: Vec<(&'a str, bool)> = Vec::new();
+    for &member in &distinct_members {
+        let mut saw_pass = false;
+        let mut saw_fail = false;
+        let mut saw_not_evaluated = false;
+        let mut matches_batch_sig = false;
+
+        for entry in isolated_verdicts
+            .iter()
+            .filter(|entry| entry.change_id == member)
+        {
+            match entry.verdict {
+                CheckVerdict::Pass => saw_pass = true,
+                CheckVerdict::Fail => {
+                    saw_fail = true;
+                    if entry.signatures.iter().any(|member_sig| {
+                        batch_signatures
+                            .iter()
+                            .any(|batch_sig| batch_sig == member_sig)
+                    }) {
+                        matches_batch_sig = true;
+                    }
+                }
+                CheckVerdict::NotEvaluated => saw_not_evaluated = true,
+            }
+        }
+
+        if saw_not_evaluated || (!saw_pass && !saw_fail) || (saw_pass && saw_fail) {
+            return AttributionDecision {
+                attribution: Attribution::Unknown,
+                reason: AttributionReason::IncompleteMemberVerdicts,
+            };
+        }
+
+        if saw_fail {
+            failing_members.push((member, matches_batch_sig));
+        }
+    }
+
+    match failing_members.as_slice() {
+        [] => {
+            if distinct_members.len() >= 2 {
+                AttributionDecision {
+                    attribution: Attribution::Combination,
+                    reason: AttributionReason::CombinationAllMembersPassAlone,
+                }
+            } else {
+                AttributionDecision {
+                    attribution: Attribution::Unknown,
+                    reason: AttributionReason::InsufficientBatchEvidence,
+                }
+            }
+        }
+        [(change_id, true)] => AttributionDecision {
+            attribution: Attribution::OneChange { change_id },
+            reason: AttributionReason::IsolatedSingleCulprit,
+        },
+        [(_, false)] => AttributionDecision {
+            attribution: Attribution::Unknown,
+            reason: AttributionReason::NoMatchingMemberFailure,
+        },
+        _ => AttributionDecision {
+            attribution: Attribution::Unknown,
+            reason: AttributionReason::MultipleMembersFailAlone,
+        },
+    }
+}
+
+/// Infer a single historical culprit when isolated evaluation is unavailable
+/// (Design §5 rule 3 fallback).
+///
+/// Considers only finished batches. A candidate change qualifies for a batch
+/// signature only when:
+/// - at least one finished batch contains the candidate and every finished batch
+///   containing it shows the signature;
+/// - zero finished batches without the candidate show the signature; and
+/// - at least two finished batches without the candidate omit the signature.
+///
+/// Returns `Some(change_id)` only when a unique candidate change qualifies.
+pub fn find_historical_culprit<'a>(
+    batch_members: &[&'a str],
+    batch_signatures: &[FailureSignature<'a>],
+    history: &[HistoricalBatch<'a>],
+) -> Option<&'a str> {
+    if batch_members.is_empty() || batch_signatures.is_empty() {
+        return None;
+    }
+
+    let mut distinct_members = Vec::new();
+    let mut seen_members = BTreeSet::new();
+    for &member in batch_members {
+        if seen_members.insert(member) {
+            distinct_members.push(member);
+        }
+    }
+
+    let mut qualifying_culprit: Option<&'a str> = None;
+
+    for &candidate in &distinct_members {
+        let qualifies = batch_signatures.iter().any(|target_sig| {
+            let mut with_candidate = 0_usize;
+            let mut all_with_candidate_show_sig = true;
+            let mut without_candidate_omitting_sig = 0_usize;
+            let mut without_candidate_showing_sig = 0_usize;
+
+            for batch in history.iter().filter(|batch| batch.finished) {
+                let has_candidate = batch.members.contains(&candidate);
+                let shows_sig = batch.signatures.iter().any(|sig| sig == target_sig);
+
+                if has_candidate {
+                    with_candidate += 1;
+                    if !shows_sig {
+                        all_with_candidate_show_sig = false;
+                        break;
+                    }
+                } else if shows_sig {
+                    without_candidate_showing_sig += 1;
+                    break;
+                } else {
+                    without_candidate_omitting_sig += 1;
+                }
+            }
+
+            with_candidate >= 1
+                && all_with_candidate_show_sig
+                && without_candidate_showing_sig == 0
+                && without_candidate_omitting_sig >= 2
+        });
+
+        if qualifies {
+            if qualifying_culprit.is_some() {
+                return None;
+            }
+            qualifying_culprit = Some(candidate);
+        }
+    }
+
+    qualifying_culprit
 }
 
 /// Attribute a failed batch in strict Design §5 order:
 /// Infrastructure -> Trunk -> OneChange -> Combination -> Unknown.
 ///
-/// A change is never blamed for a failure that reproduces on the trunk alone.
-pub const fn attribute_batch(input: &AttributionInput) -> Attribution {
-    if input.is_infrastructure {
-        return Attribution::Infrastructure;
+/// A change is never blamed for a failure that reproduces on the trunk alone,
+/// when the trunk verdict is missing or failing, when sibling verdicts are
+/// incomplete, or when stale history conflicts with direct isolated results.
+pub fn attribute_batch<'a>(input: &AttributionInput<'a>) -> AttributionDecision<'a> {
+    if detect_infrastructure_failure(input.diagnostics).is_some() {
+        return AttributionDecision {
+            attribution: Attribution::Infrastructure,
+            reason: AttributionReason::InfrastructurePatternMatched,
+        };
     }
-    if input.reproduces_on_trunk {
-        return Attribution::Trunk;
+
+    if matches_trunk_signature(
+        input.trunk_verdict,
+        input.trunk_signatures,
+        input.batch_signatures,
+    ) {
+        return AttributionDecision {
+            attribution: Attribution::Trunk,
+            reason: AttributionReason::TrunkSignatureMatched,
+        };
     }
-    if input.failing_members_alone == 1 || input.historical_single_culprit {
-        return Attribution::OneChange;
+
+    match input.trunk_verdict {
+        CheckVerdict::NotEvaluated => {
+            return AttributionDecision {
+                attribution: Attribution::Unknown,
+                reason: AttributionReason::TrunkVerdictNotEvaluated,
+            };
+        }
+        CheckVerdict::Fail => {
+            return AttributionDecision {
+                attribution: Attribution::Unknown,
+                reason: AttributionReason::TrunkFailedWithUnmatchedSignature,
+            };
+        }
+        CheckVerdict::Pass => {}
     }
-    if input.all_members_pass_alone && input.member_count >= 2 {
-        return Attribution::Combination;
+
+    if let Some(isolated_verdicts) = input.isolated_verdicts {
+        return evaluate_isolated_members(
+            input.batch_members,
+            input.batch_signatures,
+            isolated_verdicts,
+        );
     }
-    Attribution::Unknown
+
+    if let Some(change_id) =
+        find_historical_culprit(input.batch_members, input.batch_signatures, input.history)
+    {
+        return AttributionDecision {
+            attribution: Attribution::OneChange { change_id },
+            reason: AttributionReason::HistoricalSingleCulprit,
+        };
+    }
+
+    AttributionDecision {
+        attribution: Attribution::Unknown,
+        reason: AttributionReason::InsufficientHistoricalEvidence,
+    }
 }
 
 /// Configurable thresholds for opening a non-trunk incident from repeated batches.
@@ -860,61 +1232,449 @@ FAILED: static guardrail unit tests";
     }
 
     #[test]
-    fn attribution_never_blames_change_for_trunk_or_infra_failure() {
-        assert_eq!(
-            attribute_batch(&AttributionInput {
-                is_infrastructure: true,
-                reproduces_on_trunk: true,
-                failing_members_alone: 1,
-                all_members_pass_alone: false,
-                member_count: 2,
-                historical_single_culprit: true,
-            }),
-            Attribution::Infrastructure
+    fn attribution_enforces_strict_design_section_5_precedence() {
+        let sig = parse_failure_signature(
+            "check (linux static)",
+            "ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900",
         );
+        let batch_sigs = [sig.clone()];
+        let trunk_sigs = [sig.clone()];
+        let members = ["pr-101", "pr-102"];
+        let one_culprit = [
+            MemberVerdict {
+                change_id: "pr-101",
+                verdict: CheckVerdict::Fail,
+                signatures: &batch_sigs,
+            },
+            MemberVerdict {
+                change_id: "pr-102",
+                verdict: CheckVerdict::Pass,
+                signatures: &[],
+            },
+        ];
+        let all_pass = [
+            MemberVerdict {
+                change_id: "pr-101",
+                verdict: CheckVerdict::Pass,
+                signatures: &[],
+            },
+            MemberVerdict {
+                change_id: "pr-102",
+                verdict: CheckVerdict::Pass,
+                signatures: &[],
+            },
+        ];
+
+        // 1. Infrastructure beats Trunk, OneChange, and Combination.
+        let infra = attribute_batch(&AttributionInput {
+            diagnostics: &["Lost communication with the runner"],
+            batch_signatures: &batch_sigs,
+            batch_members: &members,
+            trunk_verdict: CheckVerdict::Fail,
+            trunk_signatures: &trunk_sigs,
+            isolated_verdicts: Some(&one_culprit),
+            history: &[],
+        });
+        assert_eq!(infra.attribution, Attribution::Infrastructure);
         assert_eq!(
-            attribute_batch(&AttributionInput {
-                is_infrastructure: false,
-                reproduces_on_trunk: true,
-                failing_members_alone: 1,
-                all_members_pass_alone: false,
-                member_count: 2,
-                historical_single_culprit: true,
-            }),
-            Attribution::Trunk
+            infra.reason,
+            AttributionReason::InfrastructurePatternMatched
         );
+
+        // 2. Trunk beats OneChange when trunk verdict is Fail and signature matches.
+        let trunk = attribute_batch(&AttributionInput {
+            diagnostics: &["ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900"],
+            batch_signatures: &batch_sigs,
+            batch_members: &members,
+            trunk_verdict: CheckVerdict::Fail,
+            trunk_signatures: &trunk_sigs,
+            isolated_verdicts: Some(&one_culprit),
+            history: &[],
+        });
+        assert_eq!(trunk.attribution, Attribution::Trunk);
+        assert_eq!(trunk.reason, AttributionReason::TrunkSignatureMatched);
+
+        // 3. OneChange attaches the exact blamed change identity when trunk passes
+        //    and all siblings explicitly pass alone.
+        let one_change = attribute_batch(&AttributionInput {
+            diagnostics: &["ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900"],
+            batch_signatures: &batch_sigs,
+            batch_members: &members,
+            trunk_verdict: CheckVerdict::Pass,
+            trunk_signatures: &[],
+            isolated_verdicts: Some(&one_culprit),
+            history: &[],
+        });
         assert_eq!(
-            attribute_batch(&AttributionInput {
-                is_infrastructure: false,
-                reproduces_on_trunk: false,
-                failing_members_alone: 1,
-                all_members_pass_alone: false,
-                member_count: 2,
-                historical_single_culprit: false,
-            }),
-            Attribution::OneChange
+            one_change.attribution,
+            Attribution::OneChange {
+                change_id: "pr-101"
+            }
         );
+        assert_eq!(one_change.reason, AttributionReason::IsolatedSingleCulprit);
+
+        // 4. Combination requires trunk Pass, >= 2 members, and every member passing alone.
+        let combination = attribute_batch(&AttributionInput {
+            diagnostics: &["ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900"],
+            batch_signatures: &batch_sigs,
+            batch_members: &members,
+            trunk_verdict: CheckVerdict::Pass,
+            trunk_signatures: &[],
+            isolated_verdicts: Some(&all_pass),
+            history: &[],
+        });
+        assert_eq!(combination.attribution, Attribution::Combination);
         assert_eq!(
-            attribute_batch(&AttributionInput {
-                is_infrastructure: false,
-                reproduces_on_trunk: false,
-                failing_members_alone: 0,
-                all_members_pass_alone: true,
-                member_count: 2,
-                historical_single_culprit: false,
-            }),
-            Attribution::Combination
+            combination.reason,
+            AttributionReason::CombinationAllMembersPassAlone
         );
+
+        // 5. Unknown when no isolated or historical evidence identifies a cause.
+        let unknown = attribute_batch(&AttributionInput {
+            diagnostics: &["ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900"],
+            batch_signatures: &batch_sigs,
+            batch_members: &members,
+            trunk_verdict: CheckVerdict::Pass,
+            trunk_signatures: &[],
+            isolated_verdicts: None,
+            history: &[],
+        });
+        assert_eq!(unknown.attribution, Attribution::Unknown);
         assert_eq!(
-            attribute_batch(&AttributionInput {
-                is_infrastructure: false,
-                reproduces_on_trunk: false,
-                failing_members_alone: 0,
-                all_members_pass_alone: false,
-                member_count: 2,
-                historical_single_culprit: false,
-            }),
+            unknown.reason,
+            AttributionReason::InsufficientHistoricalEvidence
+        );
+    }
+
+    #[test]
+    fn false_blame_probe_cases_all_return_unknown() {
+        let sig = parse_failure_signature("check (linux)", "error[E0425]: cannot find value `x`");
+        let other_trunk_sig = parse_failure_signature(
+            "check (linux static)",
+            "ERROR: scripts/experiment-2/selftest-perf.sh: 836 lines exceeds the 800-line limit",
+        );
+        let batch_sigs = [sig.clone()];
+        let trunk_sigs = [other_trunk_sig];
+        let members = ["pr-201", "pr-202"];
+        let history = [
+            HistoricalBatch {
+                members: &["pr-201", "pr-203"],
+                signatures: &batch_sigs,
+                finished: true,
+            },
+            HistoricalBatch {
+                members: &["pr-204"],
+                signatures: &[],
+                finished: true,
+            },
+            HistoricalBatch {
+                members: &["pr-205"],
+                signatures: &[],
+                finished: true,
+            },
+        ];
+
+        // Probe 1: NotEvaluated trunk verdict must never blame OneChange or Combination.
+        let isolated_one = [
+            MemberVerdict {
+                change_id: "pr-201",
+                verdict: CheckVerdict::Fail,
+                signatures: &batch_sigs,
+            },
+            MemberVerdict {
+                change_id: "pr-202",
+                verdict: CheckVerdict::Pass,
+                signatures: &[],
+            },
+        ];
+        let probe_trunk_unevaluated = attribute_batch(&AttributionInput {
+            diagnostics: &["error[E0425]: cannot find value `x`"],
+            batch_signatures: &batch_sigs,
+            batch_members: &members,
+            trunk_verdict: CheckVerdict::NotEvaluated,
+            trunk_signatures: &[],
+            isolated_verdicts: Some(&isolated_one),
+            history: &history,
+        });
+        assert_eq!(probe_trunk_unevaluated.attribution, Attribution::Unknown);
+        assert_eq!(
+            probe_trunk_unevaluated.reason,
+            AttributionReason::TrunkVerdictNotEvaluated
+        );
+
+        let all_pass = [
+            MemberVerdict {
+                change_id: "pr-201",
+                verdict: CheckVerdict::Pass,
+                signatures: &[],
+            },
+            MemberVerdict {
+                change_id: "pr-202",
+                verdict: CheckVerdict::Pass,
+                signatures: &[],
+            },
+        ];
+        let probe_combination_trunk_unevaluated = attribute_batch(&AttributionInput {
+            diagnostics: &["error[E0425]: cannot find value `x`"],
+            batch_signatures: &batch_sigs,
+            batch_members: &members,
+            trunk_verdict: CheckVerdict::NotEvaluated,
+            trunk_signatures: &[],
+            isolated_verdicts: Some(&all_pass),
+            history: &[],
+        });
+        assert_eq!(
+            probe_combination_trunk_unevaluated.attribution,
             Attribution::Unknown
+        );
+        assert_eq!(
+            probe_combination_trunk_unevaluated.reason,
+            AttributionReason::TrunkVerdictNotEvaluated
+        );
+
+        // Probe 2: NotEvaluated sibling member verdict must never blame the failing member.
+        let sibling_unevaluated = [
+            MemberVerdict {
+                change_id: "pr-201",
+                verdict: CheckVerdict::Fail,
+                signatures: &batch_sigs,
+            },
+            MemberVerdict {
+                change_id: "pr-202",
+                verdict: CheckVerdict::NotEvaluated,
+                signatures: &[],
+            },
+        ];
+        let probe_sibling = attribute_batch(&AttributionInput {
+            diagnostics: &["error[E0425]: cannot find value `x`"],
+            batch_signatures: &batch_sigs,
+            batch_members: &members,
+            trunk_verdict: CheckVerdict::Pass,
+            trunk_signatures: &[],
+            isolated_verdicts: Some(&sibling_unevaluated),
+            history: &history,
+        });
+        assert_eq!(probe_sibling.attribution, Attribution::Unknown);
+        assert_eq!(
+            probe_sibling.reason,
+            AttributionReason::IncompleteMemberVerdicts
+        );
+
+        // Probe 3: Stale historical culprit must never override direct isolated evaluation
+        // when isolated verdicts exist (e.g., multiple members fail alone).
+        let both_fail = [
+            MemberVerdict {
+                change_id: "pr-201",
+                verdict: CheckVerdict::Fail,
+                signatures: &batch_sigs,
+            },
+            MemberVerdict {
+                change_id: "pr-202",
+                verdict: CheckVerdict::Fail,
+                signatures: &batch_sigs,
+            },
+        ];
+        let probe_stale_history = attribute_batch(&AttributionInput {
+            diagnostics: &["error[E0425]: cannot find value `x`"],
+            batch_signatures: &batch_sigs,
+            batch_members: &members,
+            trunk_verdict: CheckVerdict::Pass,
+            trunk_signatures: &[],
+            isolated_verdicts: Some(&both_fail),
+            history: &history,
+        });
+        assert_eq!(probe_stale_history.attribution, Attribution::Unknown);
+        assert_eq!(
+            probe_stale_history.reason,
+            AttributionReason::MultipleMembersFailAlone
+        );
+
+        // Probe 4: Trunk is Fail with an unrelated signature -> must neither misattribute
+        // to Trunk nor blame OneChange/Combination; must return Unknown.
+        let probe_trunk_unrelated = attribute_batch(&AttributionInput {
+            diagnostics: &["error[E0425]: cannot find value `x`"],
+            batch_signatures: &batch_sigs,
+            batch_members: &members,
+            trunk_verdict: CheckVerdict::Fail,
+            trunk_signatures: &trunk_sigs,
+            isolated_verdicts: Some(&isolated_one),
+            history: &history,
+        });
+        assert_eq!(probe_trunk_unrelated.attribution, Attribution::Unknown);
+        assert_eq!(
+            probe_trunk_unrelated.reason,
+            AttributionReason::TrunkFailedWithUnmatchedSignature
+        );
+    }
+
+    #[test]
+    fn pure_evaluators_handle_infrastructure_trunk_isolated_and_history_rules() {
+        // Infrastructure patterns (case-insensitive across runner, network, quota, disk).
+        assert_eq!(
+            detect_infrastructure_failure(&["FATAL: Runner Lost while running job"]),
+            Some(InfrastructureKind::RunnerLoss)
+        );
+        assert_eq!(
+            detect_infrastructure_failure(&["curl: (6) Could not resolve host: github.com"]),
+            Some(InfrastructureKind::NetworkFailure)
+        );
+        assert_eq!(
+            detect_infrastructure_failure(&["API rate limit exceeded for installation"]),
+            Some(InfrastructureKind::QuotaExhausted)
+        );
+        assert_eq!(
+            detect_infrastructure_failure(&["write error: No space left on device"]),
+            Some(InfrastructureKind::ResourceExhausted)
+        );
+        assert_eq!(
+            detect_infrastructure_failure(&["error[E0425]: cannot find value `x`"]),
+            None
+        );
+
+        // Trunk signature matcher requires Fail verdict AND matching signature.
+        let sig_a = parse_failure_signature("linux", "error[E0425]: cannot find value `x`");
+        let sig_b = parse_failure_signature("linux", "error[E0308]: mismatched types");
+        assert!(matches_trunk_signature(
+            CheckVerdict::Fail,
+            core::slice::from_ref(&sig_a),
+            core::slice::from_ref(&sig_a),
+        ));
+        assert!(!matches_trunk_signature(
+            CheckVerdict::Pass,
+            core::slice::from_ref(&sig_a),
+            core::slice::from_ref(&sig_a),
+        ));
+        assert!(!matches_trunk_signature(
+            CheckVerdict::NotEvaluated,
+            core::slice::from_ref(&sig_a),
+            core::slice::from_ref(&sig_a),
+        ));
+        assert!(!matches_trunk_signature(
+            CheckVerdict::Fail,
+            core::slice::from_ref(&sig_b),
+            core::slice::from_ref(&sig_a),
+        ));
+
+        // Isolated member evaluator rejects unmatched failing signature and single-member combination.
+        let unmatched_fail = evaluate_isolated_members(
+            &["pr-1", "pr-2"],
+            core::slice::from_ref(&sig_a),
+            &[
+                MemberVerdict {
+                    change_id: "pr-1",
+                    verdict: CheckVerdict::Fail,
+                    signatures: core::slice::from_ref(&sig_b),
+                },
+                MemberVerdict {
+                    change_id: "pr-2",
+                    verdict: CheckVerdict::Pass,
+                    signatures: &[],
+                },
+            ],
+        );
+        assert_eq!(unmatched_fail.attribution, Attribution::Unknown);
+        assert_eq!(
+            unmatched_fail.reason,
+            AttributionReason::NoMatchingMemberFailure
+        );
+
+        let single_member_pass = evaluate_isolated_members(
+            &["pr-1"],
+            core::slice::from_ref(&sig_a),
+            &[MemberVerdict {
+                change_id: "pr-1",
+                verdict: CheckVerdict::Pass,
+                signatures: &[],
+            }],
+        );
+        assert_eq!(single_member_pass.attribution, Attribution::Unknown);
+        assert_eq!(
+            single_member_pass.reason,
+            AttributionReason::InsufficientBatchEvidence
+        );
+
+        // Historical culprit fallback runs when isolated evaluation is unavailable.
+        let valid_history = [
+            HistoricalBatch {
+                members: &["pr-1", "pr-2"],
+                signatures: core::slice::from_ref(&sig_a),
+                finished: true,
+            },
+            HistoricalBatch {
+                members: &["pr-1", "pr-3"],
+                signatures: core::slice::from_ref(&sig_a),
+                finished: true,
+            },
+            HistoricalBatch {
+                members: &["pr-2", "pr-4"],
+                signatures: &[],
+                finished: true,
+            },
+            HistoricalBatch {
+                members: &["pr-3", "pr-5"],
+                signatures: &[],
+                finished: true,
+            },
+            // Unfinished batch without signature must be ignored.
+            HistoricalBatch {
+                members: &["pr-1"],
+                signatures: &[],
+                finished: false,
+            },
+        ];
+        let historical_decision = attribute_batch(&AttributionInput {
+            diagnostics: &["error[E0425]: cannot find value `x`"],
+            batch_signatures: core::slice::from_ref(&sig_a),
+            batch_members: &["pr-1", "pr-2"],
+            trunk_verdict: CheckVerdict::Pass,
+            trunk_signatures: &[],
+            isolated_verdicts: None,
+            history: &valid_history,
+        });
+        assert_eq!(
+            historical_decision.attribution,
+            Attribution::OneChange { change_id: "pr-1" }
+        );
+        assert_eq!(
+            historical_decision.reason,
+            AttributionReason::HistoricalSingleCulprit
+        );
+
+        // Only one finished batch without the candidate -> insufficient history.
+        assert_eq!(
+            find_historical_culprit(
+                &["pr-1", "pr-2"],
+                core::slice::from_ref(&sig_a),
+                &valid_history[..3],
+            ),
+            None
+        );
+
+        // Ambiguous co-occurring members -> must return None.
+        let ambiguous_history = [
+            HistoricalBatch {
+                members: &["pr-1", "pr-2"],
+                signatures: core::slice::from_ref(&sig_a),
+                finished: true,
+            },
+            HistoricalBatch {
+                members: &["pr-3"],
+                signatures: &[],
+                finished: true,
+            },
+            HistoricalBatch {
+                members: &["pr-4"],
+                signatures: &[],
+                finished: true,
+            },
+        ];
+        assert_eq!(
+            find_historical_culprit(
+                &["pr-1", "pr-2"],
+                core::slice::from_ref(&sig_a),
+                &ambiguous_history,
+            ),
+            None
         );
     }
 
