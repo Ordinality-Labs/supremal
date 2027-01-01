@@ -128,12 +128,15 @@ pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
         }
     }
 
-    // 2. Evaluated (checker edits require a sandbox; limit hits stay NotEvaluated).
+    // 2. Evaluated (checker edits require a sandbox; unsandboxed runs require a
+    //    trusted trunk tool; limit hits stay NotEvaluated).
     if let Some(eval) = input.evaluated {
         let reason = if eval.sandbox_unavailable {
             Some(NotEvaluatedReason::SandboxUnavailable)
         } else if input.change_edits_checker && !eval.ran_in_sandbox {
             Some(NotEvaluatedReason::CheckerModifiedByChange)
+        } else if !eval.ran_in_sandbox && !eval.used_trusted_tool {
+            Some(NotEvaluatedReason::UntrustedReporter)
         } else if eval.hit_timeout {
             Some(NotEvaluatedReason::TimedOut)
         } else if eval.hit_memory_limit {
@@ -499,6 +502,114 @@ mod tests {
         });
         assert_eq!(d.verdict, CheckVerdict::NotEvaluated);
         assert_eq!(d.reason, Some(NotEvaluatedReason::UntrustedReporter));
+    }
+
+    #[test]
+    fn unsandboxed_evaluation_without_trusted_tool_is_not_evaluated() {
+        for passed in [true, false] {
+            let d = judge_check(&CheckJudgmentInput {
+                evaluated: Some(EvaluationRun {
+                    passed,
+                    used_trusted_tool: false,
+                    ran_in_sandbox: false,
+                    ..EvaluationRun::default()
+                }),
+                ..empty_input()
+            });
+            assert_eq!(d.verdict, CheckVerdict::NotEvaluated);
+            assert_eq!(d.basis, VerdictBasis::NotEvaluated);
+            assert_eq!(d.reason, Some(NotEvaluatedReason::UntrustedReporter));
+            assert!(!d.ran_in_sandbox);
+        }
+
+        // Default EvaluationRun fails closed as UntrustedReporter.
+        let default_run = judge_check(&CheckJudgmentInput {
+            evaluated: Some(EvaluationRun::default()),
+            ..empty_input()
+        });
+        assert_eq!(default_run.verdict, CheckVerdict::NotEvaluated);
+        assert_eq!(default_run.basis, VerdictBasis::NotEvaluated);
+        assert_eq!(
+            default_run.reason,
+            Some(NotEvaluatedReason::UntrustedReporter)
+        );
+        assert!(!default_run.ran_in_sandbox);
+
+        // Sandboxed runs without a trusted trunk tool still produce Pass/Fail.
+        for (passed, expected_verdict) in [(true, CheckVerdict::Pass), (false, CheckVerdict::Fail)]
+        {
+            let sandboxed = judge_check(&CheckJudgmentInput {
+                evaluated: Some(EvaluationRun {
+                    passed,
+                    used_trusted_tool: false,
+                    ran_in_sandbox: true,
+                    ..EvaluationRun::default()
+                }),
+                ..empty_input()
+            });
+            assert_eq!(sandboxed.verdict, expected_verdict);
+            assert_eq!(sandboxed.basis, VerdictBasis::Evaluated);
+            assert_eq!(sandboxed.reason, None);
+            assert!(sandboxed.ran_in_sandbox);
+        }
+    }
+
+    #[test]
+    fn evaluation_guard_precedence_preserves_sandbox_and_checker_reasons() {
+        let sandbox_unavailable = judge_check(&CheckJudgmentInput {
+            evaluated: Some(EvaluationRun {
+                passed: true,
+                used_trusted_tool: false,
+                ran_in_sandbox: false,
+                sandbox_unavailable: true,
+                hit_timeout: true,
+                ..EvaluationRun::default()
+            }),
+            change_edits_checker: true,
+            ..empty_input()
+        });
+        assert_eq!(sandbox_unavailable.verdict, CheckVerdict::NotEvaluated);
+        assert_eq!(sandbox_unavailable.basis, VerdictBasis::NotEvaluated);
+        assert_eq!(
+            sandbox_unavailable.reason,
+            Some(NotEvaluatedReason::SandboxUnavailable)
+        );
+
+        let checker_modified = judge_check(&CheckJudgmentInput {
+            evaluated: Some(EvaluationRun {
+                passed: true,
+                used_trusted_tool: false,
+                ran_in_sandbox: false,
+                sandbox_unavailable: false,
+                hit_timeout: true,
+                ..EvaluationRun::default()
+            }),
+            change_edits_checker: true,
+            ..empty_input()
+        });
+        assert_eq!(checker_modified.verdict, CheckVerdict::NotEvaluated);
+        assert_eq!(checker_modified.basis, VerdictBasis::NotEvaluated);
+        assert_eq!(
+            checker_modified.reason,
+            Some(NotEvaluatedReason::CheckerModifiedByChange)
+        );
+
+        let untrusted_over_limit = judge_check(&CheckJudgmentInput {
+            evaluated: Some(EvaluationRun {
+                passed: true,
+                used_trusted_tool: false,
+                ran_in_sandbox: false,
+                hit_timeout: true,
+                ..EvaluationRun::default()
+            }),
+            ..empty_input()
+        });
+        assert_eq!(untrusted_over_limit.verdict, CheckVerdict::NotEvaluated);
+        assert_eq!(untrusted_over_limit.basis, VerdictBasis::NotEvaluated);
+        assert_eq!(
+            untrusted_over_limit.reason,
+            Some(NotEvaluatedReason::UntrustedReporter)
+        );
     }
 
     #[test]
