@@ -394,3 +394,167 @@ fn sup_mcp_store_without_actor_exits_with_usage_error() {
     assert!(!dir.0.join("claims.db").exists());
     assert!(!dir.0.join(".supremal").exists());
 }
+
+#[test]
+fn sup_cli_rejects_oversized_claim_ttls_while_allowing_long_delegations() {
+    let store = TestStore::new("cli-ttl-cap");
+    // 1-hour delegation (3600000 ms) remains allowed even though claim leases are capped at 30 minutes.
+    assert_eq!(store.run("delegate", ISSUE, 0)["issued_by"], "oncall");
+
+    assert_eq!(
+        store.run(
+            "claim",
+            &[
+                "--actor",
+                "bot",
+                "--scope",
+                "incident",
+                "--repository",
+                "org/repo",
+                "--target",
+                "1",
+                "--delegation-id",
+                "d1",
+                "--ttl-ms",
+                "1800001",
+            ],
+            1
+        ),
+        json!({"reason_code": "invalid_input", "decision_required": false})
+    );
+    assert_eq!(store.run("claims", &[], 0), json!({"claims": []}));
+
+    let claim = store.run("claim", CLAIM, 0);
+    let id = claim["claim_id"].to_string();
+    assert_eq!(
+        store.run(
+            "heartbeat",
+            &["--actor", "bot", "--claim-id", &id, "--ttl-ms", "1800001",],
+            1
+        )["reason_code"],
+        "invalid_input"
+    );
+    assert_eq!(
+        store.run(
+            "takeover",
+            &[
+                "--human",
+                "oncall",
+                "--claim-id",
+                &id,
+                "--ttl-ms",
+                "1800001",
+            ],
+            1
+        )["reason_code"],
+        "invalid_input"
+    );
+    assert_eq!(store.run("claims", &[], 0)["claims"], json!([claim]));
+}
+
+#[test]
+fn sup_mcp_rejects_oversized_claim_heartbeat_and_takeover_ttls() {
+    let store = TestStore::new("mcp-ttl-cap");
+    store.run("delegate", ISSUE, 0);
+
+    let call = |id: i64, name: &str, arguments: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        })
+    };
+    let run_mcp = |identity: &[&str], requests: Vec<Value>| -> Vec<Value> {
+        let mut proc = store
+            .command("mcp")
+            .args(identity)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = proc.stdin.take().unwrap();
+        for request in requests {
+            writeln!(stdin, "{request}").unwrap();
+        }
+        drop(stdin);
+        let out = proc.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let data = |line: &Value| -> Value {
+        let envelope: Value =
+            serde_json::from_str(line["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        envelope["data"].clone()
+    };
+
+    let agent_lines = run_mcp(
+        &["--actor", "bot"],
+        vec![
+            call(
+                1,
+                "forge_claim",
+                json!({
+                    "scope": "incident",
+                    "repository": "org/repo",
+                    "target": "1",
+                    "delegation_id": "d1",
+                    "ttl_ms": 1_800_001
+                }),
+            ),
+            call(
+                2,
+                "forge_claim",
+                json!({
+                    "scope": "incident",
+                    "repository": "org/repo",
+                    "target": "1",
+                    "delegation_id": "d1",
+                    "ttl_ms": 1_800_000
+                }),
+            ),
+            call(
+                3,
+                "forge_heartbeat",
+                json!({"claim_id": 1, "ttl_ms": 1_800_001}),
+            ),
+        ],
+    );
+    assert_eq!(agent_lines[0]["result"]["isError"], true);
+    assert_eq!(data(&agent_lines[0])["reason_code"], "invalid_input");
+    assert_eq!(agent_lines[1]["result"]["isError"], false);
+    assert_eq!(data(&agent_lines[1])["owner"], "bot");
+    assert_eq!(agent_lines[2]["result"]["isError"], true);
+    assert_eq!(data(&agent_lines[2])["reason_code"], "invalid_input");
+
+    let human_lines = run_mcp(
+        &["--human", "oncall"],
+        vec![
+            call(
+                1,
+                "forge_takeover",
+                json!({"claim_id": 1, "ttl_ms": 1_800_001}),
+            ),
+            call(
+                2,
+                "forge_takeover",
+                json!({"claim_id": 1, "ttl_ms": 1_800_000}),
+            ),
+            call(
+                3,
+                "forge_heartbeat",
+                json!({"claim_id": 1, "ttl_ms": 1_800_001}),
+            ),
+        ],
+    );
+    assert_eq!(human_lines[0]["result"]["isError"], true);
+    assert_eq!(data(&human_lines[0])["reason_code"], "invalid_input");
+    assert_eq!(human_lines[1]["result"]["isError"], false);
+    assert_eq!(data(&human_lines[1])["owner"], "oncall");
+    assert_eq!(human_lines[2]["result"]["isError"], true);
+    assert_eq!(data(&human_lines[2])["reason_code"], "invalid_input");
+}
