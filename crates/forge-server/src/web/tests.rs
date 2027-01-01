@@ -52,17 +52,553 @@ fn every_snapshot_route_redacts_credentials_before_serving_json() {
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssetKind {
+    Html,
+    Css,
+    Js,
+}
+
+fn asset_kind(content_type: &str) -> AssetKind {
+    let mime = content_type.split(';').next().unwrap_or_default().trim();
+    match mime {
+        "text/html" => AssetKind::Html,
+        "text/css" => AssetKind::Css,
+        "text/javascript" => AssetKind::Js,
+        other => panic!("unexpected static asset MIME type: {other}"),
+    }
+}
+
+fn has_uri_scheme(value: &str) -> bool {
+    let Some((scheme, _)) = value.split_once(':') else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn extract_html_attributes(html: &str) -> Vec<(String, String, String)> {
+    let bytes = html.as_bytes();
+    let mut attrs = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if html[i..].starts_with("<!--") {
+            i = html[i + 4..]
+                .find("-->")
+                .map_or(bytes.len(), |end| i + 4 + end + 3);
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() || !bytes[i].is_ascii_alphabetic() {
+            continue;
+        }
+        let tag_start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b':'))
+        {
+            i += 1;
+        }
+        let tag = html[tag_start..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i] != b'>' {
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] == b'>' {
+                break;
+            }
+            let attr_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'=' | b'>' | b'/')
+            {
+                i += 1;
+            }
+            let attr = html[attr_start..i].to_ascii_lowercase();
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'=' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    break;
+                }
+                let value = if matches!(bytes[i], b'"' | b'\'') {
+                    let quote = bytes[i];
+                    i += 1;
+                    let val_start = i;
+                    while i < bytes.len() && bytes[i] != quote {
+                        i += 1;
+                    }
+                    let val = html[val_start..i].to_string();
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    val
+                } else {
+                    let val_start = i;
+                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    html[val_start..i].to_string()
+                };
+                attrs.push((tag.clone(), attr, value));
+            }
+        }
+        if i < bytes.len() && bytes[i] == b'>' {
+            i += 1;
+        }
+    }
+    attrs
+}
+
+fn validate_html_offline(name: &str, html: &str) -> Result<(), String> {
+    for (tag, attr, value) in extract_html_attributes(html) {
+        if value.trim_start().starts_with("//") {
+            return Err(format!(
+                "{name}: protocol-relative URL in <{tag} {attr}=\"{value}\">"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_css_offline(name: &str, css: &str) -> Result<(), String> {
+    let bytes = css.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if css[i..].starts_with("/*") {
+            i = css[i + 2..]
+                .find("*/")
+                .map_or(bytes.len(), |end| i + 2 + end + 2);
+            continue;
+        }
+        if matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i];
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            let value = &css[start..i];
+            if value.trim_start().starts_with("//") {
+                return Err(format!("{name}: protocol-relative URL in CSS string"));
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'@' {
+            let rest = &css[i + 1..];
+            if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("import") {
+                let next = rest.as_bytes().get(6).copied();
+                if next.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'-' && b != b'_') {
+                    return Err(format!("{name}: forbidden CSS @import rule"));
+                }
+            }
+        }
+        let prev_is_ident =
+            i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_'));
+        if !prev_is_ident && css[i..].len() >= 4 && css[i..i + 4].eq_ignore_ascii_case("url(") {
+            i += 4;
+            let start = i;
+            let mut in_quote = None;
+            while i < bytes.len() {
+                if let Some(q) = in_quote {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        in_quote = None;
+                    }
+                    i += 1;
+                } else if matches!(bytes[i], b'"' | b'\'') {
+                    in_quote = Some(bytes[i]);
+                    i += 1;
+                } else if bytes[i] == b')' {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            let raw = css[start..i].trim();
+            let unquoted = if (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
+                || (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2)
+            {
+                raw[1..raw.len() - 1].trim()
+            } else {
+                raw
+            };
+            let lower = unquoted.to_ascii_lowercase();
+            if lower.starts_with("//") {
+                return Err(format!("{name}: protocol-relative CSS url({raw})"));
+            }
+            if !lower.starts_with("data:") && !lower.starts_with('#') && has_uri_scheme(&lower) {
+                return Err(format!("{name}: external CSS url({raw})"));
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn scan_template_chunk(bytes: &[u8], js: &str, i: &mut usize) -> (String, bool) {
+    let mut chunk = String::new();
+    while *i < bytes.len() {
+        if bytes[*i] == b'\\' && *i + 1 < bytes.len() {
+            chunk.push(bytes[*i] as char);
+            chunk.push(bytes[*i + 1] as char);
+            *i += 2;
+        } else if bytes[*i] == b'`' {
+            *i += 1;
+            return (chunk, false);
+        } else if bytes[*i] == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'{' {
+            *i += 2;
+            return (chunk, true);
+        } else {
+            let ch = js[*i..].chars().next().unwrap();
+            chunk.push(ch);
+            *i += ch.len_utf8();
+        }
+    }
+    (chunk, false)
+}
+
+fn extract_js_strings(js: &str) -> Vec<String> {
+    let bytes = js.as_bytes();
+    let mut strings = Vec::new();
+    let mut template_braces: Vec<usize> = Vec::new();
+    let mut can_start_regex = true;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if js[i..].starts_with("//") {
+            i = js[i + 2..]
+                .find('\n')
+                .map_or(bytes.len(), |end| i + 2 + end + 1);
+            continue;
+        }
+        if js[i..].starts_with("/*") {
+            i = js[i + 2..]
+                .find("*/")
+                .map_or(bytes.len(), |end| i + 2 + end + 2);
+            continue;
+        }
+        if matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i];
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            strings.push(js[start..i].to_string());
+            if i < bytes.len() {
+                i += 1;
+            }
+            can_start_regex = false;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            i += 1;
+            let (chunk, entered_expr) = scan_template_chunk(bytes, js, &mut i);
+            strings.push(chunk);
+            if entered_expr {
+                template_braces.push(0);
+                can_start_regex = true;
+            } else {
+                can_start_regex = false;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && can_start_regex {
+            i += 1;
+            let mut in_class = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i] == b'[' {
+                    in_class = true;
+                    i += 1;
+                } else if bytes[i] == b']' {
+                    in_class = false;
+                    i += 1;
+                } else if bytes[i] == b'/' && !in_class {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            can_start_regex = false;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            if let Some(depth) = template_braces.last_mut() {
+                *depth += 1;
+            }
+            can_start_regex = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            if let Some(depth) = template_braces.last_mut() {
+                if *depth == 0 {
+                    template_braces.pop();
+                    i += 1;
+                    let (chunk, entered_expr) = scan_template_chunk(bytes, js, &mut i);
+                    strings.push(chunk);
+                    if entered_expr {
+                        template_braces.push(0);
+                        can_start_regex = true;
+                    } else {
+                        can_start_regex = false;
+                    }
+                    continue;
+                }
+                *depth -= 1;
+            }
+            can_start_regex = false;
+            i += 1;
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || matches!(bytes[i], b'_' | b'$') {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$'))
+            {
+                i += 1;
+            }
+            let ident = &js[start..i];
+            can_start_regex = matches!(
+                ident,
+                "return"
+                    | "case"
+                    | "in"
+                    | "of"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "throw"
+                    | "new"
+                    | "yield"
+                    | "await"
+                    | "else"
+                    | "do"
+            );
+            continue;
+        }
+        if bytes[i].is_ascii_digit() {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_'))
+            {
+                i += 1;
+            }
+            can_start_regex = false;
+            continue;
+        }
+        can_start_regex = !matches!(bytes[i], b')' | b']');
+        let ch = js[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    strings
+}
+
+fn validate_js_offline(name: &str, js: &str) -> Result<(), String> {
+    for literal in extract_js_strings(js) {
+        if literal.trim_start().starts_with("//") {
+            return Err(format!(
+                "{name}: protocol-relative URL in JS string `{literal}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_offline_asset(name: &str, kind: AssetKind, body: &str) -> Result<(), String> {
+    if body.trim().is_empty() {
+        return Err(format!("{name}: embedded asset must not be empty"));
+    }
+    let lower = body.to_ascii_lowercase();
+    for scheme in ["http://", "https://", "ws://", "wss://"] {
+        if lower.contains(scheme) {
+            return Err(format!("{name}: forbidden remote scheme `{scheme}`"));
+        }
+    }
+    match kind {
+        AssetKind::Html => validate_html_offline(name, body),
+        AssetKind::Css => validate_css_offline(name, body),
+        AssetKind::Js => validate_js_offline(name, body),
+    }
+}
+
+fn validate_index_routes(html: &str, served_paths: &[&str]) -> Result<(), String> {
+    let mut script_paths = Vec::new();
+    for (tag, attr, value) in extract_html_attributes(html) {
+        if (tag == "link" && attr == "href") || (tag == "script" && attr == "src") {
+            if !served_paths.contains(&value.as_str()) {
+                return Err(format!(
+                    "index references unserved static route `<{tag} {attr}=\"{value}\">`"
+                ));
+            }
+            if tag == "script" {
+                script_paths.push(value);
+            }
+        }
+    }
+    let messages_pos = script_paths
+        .iter()
+        .position(|path| path == "/messages.js")
+        .ok_or_else(|| "index must load /messages.js".to_string())?;
+    let app_pos = script_paths
+        .iter()
+        .position(|path| path == "/app.js")
+        .ok_or_else(|| "index must load /app.js".to_string())?;
+    if messages_pos >= app_pos {
+        return Err("index must load /messages.js before /app.js".to_string());
+    }
+    Ok(())
+}
+
 #[test]
 fn embedded_assets_are_local() {
-    for asset in [INDEX, TOKENS, CSS, MESSAGES, SCRIPT] {
-        assert!(!asset.trim().is_empty());
-        assert!(!asset.contains("http://"));
-        assert!(!asset.contains("https://"));
+    let served_paths: Vec<&str> = STATIC_ASSETS.iter().map(|asset| asset.path).collect();
+    for asset in STATIC_ASSETS {
+        let kind = asset_kind(asset.content_type);
+        validate_offline_asset(asset.path, kind, asset.body).unwrap_or_else(|err| panic!("{err}"));
     }
-    for asset in ["/tokens.css", "/app.css", "/messages.js", "/app.js"] {
-        assert!(INDEX.contains(asset));
-    }
-    assert!(INDEX.find("/messages.js").unwrap() < INDEX.find("/app.js").unwrap());
+    validate_index_routes(INDEX, &served_paths).unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn offline_asset_validator_rejects_remote_schemes_protocol_relative_urls_and_unserved_routes() {
+    let served_paths: Vec<&str> = STATIC_ASSETS.iter().map(|asset| asset.path).collect();
+
+    assert!(
+        validate_offline_asset(
+            "upper-https.js",
+            AssetKind::Js,
+            r#"const api = "HTTPS://cdn.example.com/a.js";"#
+        )
+        .is_err()
+    );
+    assert!(
+        validate_offline_asset(
+            "wss.js",
+            AssetKind::Js,
+            r#"const sock = new WebSocket("wss://live.example.com/events");"#
+        )
+        .is_err()
+    );
+    assert!(
+        validate_offline_asset(
+            "proto-html.html",
+            AssetKind::Html,
+            r#"<script src="//cdn.example.com/app.js"></script>"#
+        )
+        .is_err()
+    );
+    assert!(
+        validate_offline_asset(
+            "proto-css.css",
+            AssetKind::Css,
+            r#"body { background: url("//cdn.example.com/bg.png"); }"#
+        )
+        .is_err()
+    );
+    assert!(
+        validate_offline_asset(
+            "proto-js.js",
+            AssetKind::Js,
+            r#"const url = "//cdn.example.com/lib.js";"#
+        )
+        .is_err()
+    );
+    assert!(
+        validate_offline_asset(
+            "proto-js-template.js",
+            AssetKind::Js,
+            "const url = `//cdn.example.com/${path}`;"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_offline_asset(
+            "import.css",
+            AssetKind::Css,
+            r#"@IMPORT url("/tokens.css");"#
+        )
+        .is_err()
+    );
+    assert!(
+        validate_offline_asset(
+            "external-url.css",
+            AssetKind::Css,
+            r#"body { background-image: url(ftp://example.com/bg.png); }"#
+        )
+        .is_err()
+    );
+    assert!(
+        validate_index_routes(
+            r#"<script src="/messages.js"></script><script src="/app.js"></script><script src="/unserved.js"></script>"#,
+            &served_paths
+        )
+        .is_err()
+    );
+    assert!(
+        validate_index_routes(
+            r#"<script src="/app.js"></script><script src="/messages.js"></script>"#,
+            &served_paths
+        )
+        .is_err()
+    );
+
+    // JS line comments and inline data: URIs remain permitted.
+    assert!(
+        validate_offline_asset(
+            "allowed.js",
+            AssetKind::Js,
+            "// local comment\nconst img = `data:image/png;base64,${raw}`;\nconst re = /[&<>\"']/g;"
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_offline_asset(
+            "allowed.css",
+            AssetKind::Css,
+            r#"body { background: url("data:image/svg+xml,<svg/>"); }"#
+        )
+        .is_ok()
+    );
 }
 
 #[test]

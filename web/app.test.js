@@ -207,7 +207,7 @@ test("message catalog works in Node and browser and covers the renderers", () =>
 });
 
 test("both token themes meet AA for all used foregrounds and component boundaries", () => {
-  const tokens = read("../docs/prototypes/tokens.css");
+  const tokens = read("./tokens.css");
   function luminance(hex) {
     const digits = hex.length === 3 ? Array.from(hex, digit => digit.repeat(2)).join("") : hex;
     const [r, g, b] = digits.match(/../g).map(pair => {

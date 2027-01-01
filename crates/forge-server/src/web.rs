@@ -16,13 +16,59 @@ mod snapshot;
 mod tests;
 mod token;
 
+#[derive(Debug, Clone, Copy)]
+struct StaticAsset {
+    path: &'static str,
+    content_type: &'static str,
+    body: &'static str,
+}
+
 const INDEX: &str = include_str!("../../../web/index.html");
-const TOKENS: &str = include_str!("../../../docs/prototypes/tokens.css");
+const TOKENS: &str = include_str!("../../../web/tokens.css");
 const CSS: &str = include_str!("../../../web/app.css");
 const MESSAGES: &str = include_str!("../../../web/messages.js");
 const SCRIPT: &str = include_str!("../../../web/app.js");
+const STATIC_ASSETS: &[StaticAsset] = &[
+    StaticAsset {
+        path: "/",
+        content_type: "text/html; charset=utf-8",
+        body: INDEX,
+    },
+    StaticAsset {
+        path: "/index.html",
+        content_type: "text/html; charset=utf-8",
+        body: INDEX,
+    },
+    StaticAsset {
+        path: "/tokens.css",
+        content_type: "text/css; charset=utf-8",
+        body: TOKENS,
+    },
+    StaticAsset {
+        path: "/app.css",
+        content_type: "text/css; charset=utf-8",
+        body: CSS,
+    },
+    StaticAsset {
+        path: "/messages.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: MESSAGES,
+    },
+    StaticAsset {
+        path: "/app.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: SCRIPT,
+    },
+];
 const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn static_asset(path: &str) -> Option<(&'static str, &'static str)> {
+    STATIC_ASSETS
+        .iter()
+        .find(|asset| asset.path == path)
+        .map(|asset| (asset.content_type, asset.body))
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum DataStatus {
@@ -438,12 +484,10 @@ impl WebServer {
                 false,
             );
         }
+        if let Some((content_type, body)) = static_asset(request.target.as_str()) {
+            return ("200 OK", content_type, body, false);
+        }
         let (content_type, body) = match request.target.as_str() {
-            "/" | "/index.html" => ("text/html; charset=utf-8", INDEX),
-            "/tokens.css" => ("text/css; charset=utf-8", TOKENS),
-            "/app.css" => ("text/css; charset=utf-8", CSS),
-            "/messages.js" => ("text/javascript; charset=utf-8", MESSAGES),
-            "/app.js" => ("text/javascript; charset=utf-8", SCRIPT),
             "/api/v1/views/landing" => ("application/json", self.landing.as_str()),
             "/api/v1/views/trunk" => ("application/json", self.trunk.as_str()),
             "/api/v1/views/reviews" | "/api/diff" => ("application/json", self.diff.as_str()),

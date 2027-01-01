@@ -436,7 +436,7 @@ Default limits: 3 repairs at once, 2 attempts per incident, then a person decide
 | Activity | Actions, grants and agents, with a stop button |
 | Settings | Accounts, repositories, storage and limits |
 
-It starts from the tokens in `docs/prototypes/tokens.css`. State is always written in words as well as color.
+It starts from the tokens in `web/tokens.css`. State is always written in words as well as color.
 
 **Search and code relationships.** SpannerCG answers questions about code. Supremal stores relationships between changes, checks, incidents, people and releases, and joins the two by repository and commit.
 
