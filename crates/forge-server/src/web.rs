@@ -164,6 +164,7 @@ pub struct Views {
     pub landing: LandingView,
     pub trunk: TrunkView,
     pub diff: Option<Value>,
+    pub diff_ignore_whitespace: Option<Value>,
 }
 
 impl LandingView {
@@ -246,6 +247,9 @@ impl Views {
         if let Some(diff) = &self.diff {
             value["diff"] = diff.clone();
         }
+        if let Some(diff_ignore_whitespace) = &self.diff_ignore_whitespace {
+            value["diff_ignore_whitespace"] = diff_ignore_whitespace.clone();
+        }
         redaction::redacted(value)
     }
 }
@@ -261,6 +265,7 @@ pub struct WebServer {
     landing: String,
     trunk: String,
     diff: String,
+    diff_ignore_whitespace: Option<String>,
     views: String,
 }
 
@@ -281,6 +286,8 @@ impl WebServer {
         let session_token = token::generate()?;
         let session_cookie_name = format!("sup_session_{}", address.port());
         let payload = views.to_json();
+        let diff_ignore_whitespace = (!payload["diff_ignore_whitespace"].is_null())
+            .then(|| payload["diff_ignore_whitespace"].to_string());
         Ok(Self {
             listener,
             port: address.port(),
@@ -292,6 +299,7 @@ impl WebServer {
             landing: payload["landing"].to_string(),
             trunk: payload["trunk"].to_string(),
             diff: payload["diff"].to_string(),
+            diff_ignore_whitespace,
             views: payload.to_string(),
         })
     }
@@ -438,7 +446,20 @@ impl WebServer {
                 false,
             );
         }
-        let (content_type, body) = match request.target.as_str() {
+        let (path, query) = request
+            .target
+            .split_once('?')
+            .unwrap_or((&request.target, ""));
+        let ignore_whitespace = query.split('&').any(|pair| {
+            matches!(
+                pair,
+                "ignore_whitespace=1"
+                    | "ignore_whitespace=true"
+                    | "whitespace=ignore_all"
+                    | "whitespace=ignore_change"
+            )
+        });
+        let (content_type, body) = match path {
             "/" | "/index.html" => ("text/html; charset=utf-8", INDEX),
             "/tokens.css" => ("text/css; charset=utf-8", TOKENS),
             "/app.css" => ("text/css; charset=utf-8", CSS),
@@ -446,7 +467,16 @@ impl WebServer {
             "/app.js" => ("text/javascript; charset=utf-8", SCRIPT),
             "/api/v1/views/landing" => ("application/json", self.landing.as_str()),
             "/api/v1/views/trunk" => ("application/json", self.trunk.as_str()),
-            "/api/v1/views/reviews" | "/api/diff" => ("application/json", self.diff.as_str()),
+            "/api/v1/views/reviews" | "/api/diff" => (
+                "application/json",
+                if ignore_whitespace {
+                    self.diff_ignore_whitespace
+                        .as_deref()
+                        .unwrap_or(self.diff.as_str())
+                } else {
+                    self.diff.as_str()
+                },
+            ),
             "/api/views" => ("application/json", self.views.as_str()),
             _ => return ("404 Not Found", TEXT, "Not found.", false),
         };

@@ -241,6 +241,7 @@ const ROW_HEIGHT = 28;
 const WINDOW_SIZE = 120;
 const OVERSCAN = 12;
 const RASTER_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif"]);
+const VALID_TOKEN_KINDS = new Set(["keyword", "string", "comment", "number", "type", "function", "punctuation"]);
 const LINE_LABELS = new Map([
   ["added", ["+", "addedLine"]], ["removed", ["−", "removedLine"]],
   ["moved_from", ["movedFrom", "movedFromLine"]], ["moved_to", ["movedTo", "movedToLine"]],
@@ -254,25 +255,214 @@ function node(parent, tag, className, text) {
   return child;
 }
 
+function appendIsolatedParts(parent, value, className = "") {
+  const text = String(value ?? t("unknown"));
+  if (text.search(BIDI) < 0) {
+    if (text) node(parent, "span", className, text);
+    return;
+  }
+  const container = className ? node(parent, "span", className) : parent;
+  for (const [index, part] of text.split(BIDI_PARTS).entries()) {
+    if (!part) continue;
+    if (index % 2 === 0) node(container, "span", "", part);
+    else {
+      const info = bidiInfo(part);
+      const description = t("bidiControl", info);
+      const badge = node(container, "span", "bidi-mark");
+      badge.setAttribute("dir", "ltr");
+      badge.setAttribute("title", description);
+      badge.setAttribute("aria-label", description);
+      node(badge, "span", "", info.point).setAttribute("aria-hidden", "true");
+      node(badge, "span", "sr-only", description);
+    }
+  }
+}
+
 function isolated(value) {
   return typeof value === "function" ? value : parent => {
     const bdi = node(parent, "bdi", "");
     bdi.setAttribute("dir", "auto");
-    for (const [index, part] of String(value ?? t("unknown")).split(BIDI_PARTS).entries()) {
-      if (!part) continue;
-      if (index % 2 === 0) node(bdi, "span", "", part);
-      else {
-        const info = bidiInfo(part);
-        const description = t("bidiControl", info);
-        const badge = node(bdi, "span", "bidi-mark");
-        badge.setAttribute("dir", "ltr");
-        badge.setAttribute("title", description);
-        badge.setAttribute("aria-label", description);
-        node(badge, "span", "", info.point).setAttribute("aria-hidden", "true");
-        node(badge, "span", "sr-only", description);
+    appendIsolatedParts(bdi, value);
+  };
+}
+
+function utf8RangesToUtf16(text, items) {
+  if (!Array.isArray(items) || !items.length) return [];
+  let ascii = true;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) >= 128) { ascii = false; break; }
+  }
+  if (ascii) {
+    return items.filter(item =>
+      Number.isInteger(item?.start) && Number.isInteger(item?.end) &&
+      item.start >= 0 && item.start < item.end && item.end <= text.length);
+  }
+  const map = new Map([[0, 0]]);
+  let byteOffset = 0;
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i);
+    const utf16Len = cp > 0xffff ? 2 : 1;
+    const utf8Len = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    byteOffset += utf8Len;
+    i += utf16Len;
+    map.set(byteOffset, i);
+  }
+  const converted = [];
+  for (const item of items) {
+    if (!Number.isInteger(item?.start) || !Number.isInteger(item?.end) || item.start < 0 || item.start >= item.end) continue;
+    const start = map.get(item.start);
+    const end = map.get(item.end);
+    if (start !== undefined && end !== undefined && start < end) {
+      converted.push({ ...item, start, end });
+    }
+  }
+  return converted;
+}
+
+function renderCodeLine(codeEl, entry) {
+  const text = entry.text ?? "";
+  const tokens = utf8RangesToUtf16(text, entry.tokens).filter(tok => VALID_TOKEN_KINDS.has(tok.kind));
+  const spans = utf8RangesToUtf16(text, entry.spans);
+  if (!tokens.length && !spans.length) {
+    isolated(text)(codeEl);
+    return;
+  }
+  const points = new Set([0, text.length]);
+  for (const tok of tokens) { points.add(tok.start); points.add(tok.end); }
+  for (const span of spans) { points.add(span.start); points.add(span.end); }
+  const sorted = Array.from(points).sort((a, b) => a - b);
+  const inlineClass = entry.kind === "added" || entry.kind === "moved_to" ? "diff-inline-add" : "diff-inline-del";
+  const bdi = node(codeEl, "bdi", "");
+  bdi.setAttribute("dir", "auto");
+  let ti = 0;
+  let si = 0;
+  for (let i = 0; i + 1 < sorted.length; i++) {
+    const start = sorted[i];
+    const end = sorted[i + 1];
+    if (start >= end) continue;
+    while (ti < tokens.length && tokens[ti].end <= start) ti++;
+    while (si < spans.length && spans[si].end <= start) si++;
+    const tok = ti < tokens.length && tokens[ti].start <= start && tokens[ti].end >= end ? tokens[ti] : null;
+    const inSpan = si < spans.length && spans[si].start <= start && spans[si].end >= end;
+    const classes = [];
+    if (tok) classes.push(`syn-${tok.kind}`);
+    if (inSpan) classes.push(inlineClass);
+    appendIsolatedParts(bdi, text.slice(start, end), classes.join(" "));
+  }
+}
+
+function stripWhitespace(value) {
+  return String(value ?? "").replace(/\s+/g, "");
+}
+
+function filterWhitespaceHunk(hunk) {
+  const rawLines = Array.isArray(hunk.lines)
+    ? hunk.lines
+    : list(hunk.rows).flatMap(row => {
+      if (row?.left?.kind === "context") return [row.left];
+      return [row?.left, row?.right].filter(Boolean);
+    });
+  const out = [];
+  let idx = 0;
+  let hasEdit = false;
+  while (idx < rawLines.length) {
+    const cur = rawLines[idx];
+    if (!cur || cur.kind === "context") {
+      if (cur) out.push(cur);
+      idx++;
+      continue;
+    }
+    const removed = [];
+    const added = [];
+    while (idx < rawLines.length && rawLines[idx] && rawLines[idx].kind !== "context") {
+      const line = rawLines[idx];
+      if (line.kind === "removed" || line.kind === "moved_from") removed.push(line);
+      else added.push(line);
+      idx++;
+    }
+    const wsOnly = removed.length === added.length &&
+      removed.every((line, i) => stripWhitespace(line.text) === stripWhitespace(added[i].text));
+    if (wsOnly) {
+      for (let i = 0; i < added.length; i++) {
+        out.push({
+          ...added[i],
+          kind: "context",
+          old_line: removed[i].old_line,
+          new_line: added[i].new_line,
+          spans: [],
+        });
+      }
+    } else {
+      hasEdit = true;
+      out.push(...removed, ...added);
+    }
+  }
+  if (!hasEdit) return null;
+  return { ...hunk, lines: out, rows: undefined };
+}
+
+function filterWhitespaceFiles(files, diff) {
+  if (diff?.whitespace === "ignore_all" || diff?.whitespace === "ignore_change") return files;
+  const filtered = [];
+  for (const file of files) {
+    if (file.file_kind && file.file_kind !== "text") {
+      filtered.push(file);
+      continue;
+    }
+    const rawHunks = list(file.hunks);
+    if (!rawHunks.length) {
+      filtered.push(file);
+      continue;
+    }
+    const hunks = rawHunks.map(filterWhitespaceHunk).filter(Boolean);
+    if (!hunks.length && !file.old_path) continue;
+    let additions = 0;
+    let deletions = 0;
+    for (const hunk of hunks) {
+      for (const line of hunk.lines) {
+        if (line.kind === "added" || line.kind === "moved_to") additions++;
+        else if (line.kind === "removed" || line.kind === "moved_from") deletions++;
       }
     }
-  };
+    filtered.push({ ...file, hunks, additions, deletions });
+  }
+  return filtered;
+}
+
+function buildFileTree(files) {
+  const root = { name: "", fullPath: "", dirs: new Map(), files: [] };
+  for (const [index, file] of files.entries()) {
+    const parts = file.path.split("/").filter(Boolean);
+    const fileName = parts.length ? parts.at(-1) : file.path;
+    let dir = root;
+    let prefix = "";
+    for (let i = 0; i + 1 < parts.length; i++) {
+      const seg = parts[i];
+      prefix = prefix ? `${prefix}/${seg}` : seg;
+      if (!dir.dirs.has(seg)) dir.dirs.set(seg, { name: seg, fullPath: prefix, dirs: new Map(), files: [] });
+      dir = dir.dirs.get(seg);
+    }
+    dir.files.push({ file, index, name: fileName });
+  }
+  function compact(nodeDir) {
+    const nextDirs = [];
+    for (const child of nodeDir.dirs.values()) {
+      let cur = child;
+      while (cur.dirs.size === 1 && cur.files.length === 0) {
+        const only = cur.dirs.values().next().value;
+        cur = {
+          name: `${cur.name}/${only.name}`,
+          fullPath: only.fullPath,
+          dirs: only.dirs,
+          files: only.files,
+        };
+      }
+      nextDirs.push(compact(cur));
+    }
+    nextDirs.sort((a, b) => a.name.localeCompare(b.name));
+    return { name: nodeDir.name, fullPath: nodeDir.fullPath, dirs: nextDirs, files: nodeDir.files };
+  }
+  return compact(root);
 }
 
 function appendMessage(parent, key, params) {
@@ -290,20 +480,15 @@ function diffPath(file, format) {
   return { old: format(file.old_path), path: format(file.path), similarity: file.similarity ?? 0 };
 }
 
-function renderReviews(root, diff) {
+function renderReviews(root, diff, options = {}) {
   root.replaceChildren();
   if (!diff) {
     node(root, "p", "muted", t("noReviewDiff"));
     return;
   }
-  appendMessage(node(root, "p", "review-revisions"), "revisions", { base: diff.base_rev, head: diff.head_rev });
-  const sinceReview = diff.trunk_changes_removed || diff.compared_against_rev;
-  if (sinceReview) {
-    node(root, "p", "review-badge", t(diff.trunk_changes_removed ? "sinceReviewWithoutTrunk" : "sinceReview"));
-  }
-
-  const files = list(diff.files).filter(file => typeof file?.path === "string");
+  const allFiles = list(diff.files).filter(file => typeof file?.path === "string");
   const comments = new Map();
+  const commentCounts = new Map();
   let outdated;
   for (const comment of list(diff.comments)) {
     const placement = comment?.placement;
@@ -325,58 +510,241 @@ function renderReviews(root, diff) {
       if (!byLine.has(key)) byLine.set(key, []);
       byLine.get(key).push(comment);
       comments.set(placement.path, byLine);
+      commentCounts.set(placement.path, (commentCounts.get(placement.path) ?? 0) + 1);
     }
   }
-  if (!files.length) {
+  const sinceReview = diff.trunk_changes_removed || diff.compared_against_rev;
+  const headerBar = node(root, "div", "review-header");
+  const revWrap = node(headerBar, "div", "");
+  appendMessage(node(revWrap, "p", "review-revisions"), "revisions", { base: diff.base_rev, head: diff.head_rev });
+  if (sinceReview) {
+    node(revWrap, "p", "review-badge", t(diff.trunk_changes_removed ? "sinceReviewWithoutTrunk" : "sinceReview"));
+  }
+  if (!allFiles.length) {
     node(root, "p", "muted", t(sinceReview ? "noChangesSinceReview" : "noChangedFiles"));
     if (outdated) root.append(outdated);
     return;
   }
 
-  const controls = node(root, "div", "review-controls");
-  const modes = node(controls, "div", "review-controls");
+  const controls = node(headerBar, "div", "review-controls");
+  const modes = node(controls, "div", "review-mode-group");
   modes.setAttribute("role", "group");
   modes.setAttribute("aria-label", t("diffMode"));
   const unified = node(modes, "button", "", t("unified"));
   const split = node(modes, "button", "", t("split"));
-  const fileLabel = node(controls, "label", "", t("fileLabel"));
-  const fileSelect = node(fileLabel, "select", "");
-  fileSelect.setAttribute("aria-label", t("fileLabel").trim());
-  for (const [index, file] of files.entries()) {
-    const option = node(fileSelect, "option", "", file.old_path ? t("renamedPath", diffPath(file, plainText)) : plainText(file.path));
-    option.setAttribute("dir", "auto");
-    option.value = String(index);
-  }
-  const body = node(root, "section", "card review-file");
+  const whitespaceButton = node(controls, "button", "", t("ignoreWhitespace"));
+  for (const button of [unified, split, whitespaceButton]) button.type = "button";
+
+  const workbench = node(root, "div", "review-workbench");
+  const treePanel = node(workbench, "aside", "card review-tree-panel");
+  const treeHeader = node(treePanel, "div", "review-tree-header");
+  const treeTitle = node(treeHeader, "h2", "");
+  const treeEl = node(treePanel, "div", "review-tree");
+  treeEl.setAttribute("role", "tree");
+  treeEl.setAttribute("aria-label", t("fileTree"));
+
+  const body = node(workbench, "section", "card review-file");
   body.setAttribute("aria-labelledby", "reviewFile-heading");
   if (outdated) root.append(outdated);
+
   let mode = "unified";
+  let ignoreWhitespace = Boolean(options.ignoreWhitespace);
+  let activeFiles = ignoreWhitespace ? filterWhitespaceFiles(allFiles, diff) : allFiles;
+  let selectedPath = activeFiles[0]?.path ?? null;
   const expanded = new Set();
-  for (const button of [unified, split]) button.type = "button";
+  const collapsedDirs = new Set();
+  const treeButtons = new Map();
+
+  function visibleTreeItems() {
+    const items = [];
+    function walk(container) {
+      for (const child of container.children) {
+        if (child.hidden) continue;
+        if (child.attributes?.get("role") === "treeitem" || child.getAttribute?.("role") === "treeitem") {
+          items.push(child);
+        }
+        if (child.children?.length) walk(child);
+      }
+    }
+    walk(treeEl);
+    return items;
+  }
+
+  function updateRovingTabIndex(activeItem) {
+    const items = visibleTreeItems();
+    const target = activeItem && items.includes(activeItem) ? activeItem : items[0];
+    for (const item of items) item.tabIndex = item === target ? 0 : -1;
+  }
+
+  function buildTreeView() {
+    treeEl.replaceChildren();
+    treeButtons.clear();
+    treeTitle.textContent = t("changedFiles", { count: activeFiles.length });
+    const tree = buildFileTree(activeFiles);
+    const parentDirByGroup = new Map();
+
+    function appendDir(parent, dir) {
+      const folder = node(parent, "div", "tree-folder");
+      const isCollapsed = collapsedDirs.has(dir.fullPath);
+      const dirBtn = node(folder, "button", "tree-dir");
+      dirBtn.type = "button";
+      dirBtn.setAttribute("role", "treeitem");
+      dirBtn.setAttribute("aria-expanded", String(!isCollapsed));
+      dirBtn.setAttribute("data-dir-path", dir.fullPath);
+      const chevron = node(dirBtn, "span", "tree-chevron", isCollapsed ? "▸" : "▾");
+      chevron.setAttribute("aria-hidden", "true");
+      isolated(`${dir.name}/`)(node(dirBtn, "span", "tree-file-name"));
+
+      const group = node(folder, "div", "tree-group");
+      group.setAttribute("role", "group");
+      group.hidden = isCollapsed;
+      parentDirByGroup.set(group, dirBtn);
+
+      dirBtn.onclick = () => {
+        const nowCollapsed = !collapsedDirs.has(dir.fullPath);
+        if (nowCollapsed) collapsedDirs.add(dir.fullPath);
+        else collapsedDirs.delete(dir.fullPath);
+        dirBtn.setAttribute("aria-expanded", String(!nowCollapsed));
+        chevron.textContent = nowCollapsed ? "▸" : "▾";
+        group.hidden = nowCollapsed;
+        updateRovingTabIndex(dirBtn);
+      };
+
+      for (const sub of dir.dirs) appendDir(group, sub);
+      for (const entry of dir.files) appendFile(group, entry);
+    }
+
+    function appendFile(parent, { file, index, name }) {
+      const isSelected = file.path === selectedPath;
+      const commentCount = commentCounts.get(file.path) ?? 0;
+      const hasStats = file.additions != null || file.deletions != null;
+      const label = file.old_path ? t("renamedPath", diffPath(file, plainText)) : name;
+      const rich = hasStats || Boolean(file.derived_rule) || commentCount > 0 || Boolean(file.old_path) || label.search(BIDI) >= 0;
+      const btn = node(parent, "button", "tree-file", rich ? undefined : label);
+      btn.type = "button";
+      btn.setAttribute("role", "treeitem");
+      btn.setAttribute("aria-selected", String(isSelected));
+      btn.setAttribute("data-file-index", String(index));
+      btn.setAttribute("data-file-path", file.path);
+      if (rich) {
+        const nameEl = node(btn, "span", "tree-file-name");
+        if (file.old_path) appendMessage(nameEl, "renamedPath", diffPath(file, value => value));
+        else isolated(name)(nameEl);
+        if (hasStats || file.derived_rule || commentCount > 0) {
+          const meta = node(btn, "span", "tree-file-meta");
+          if (hasStats) {
+            node(meta, "span", "tree-add", `+${file.additions ?? 0}`);
+            node(meta, "span", "tree-del", `−${file.deletions ?? 0}`);
+          }
+          if (file.derived_rule) {
+            node(meta, "span", "tree-derived", file.derived_rule);
+          }
+          if (commentCount > 0) {
+            const badge = node(meta, "span", "tree-comments", String(commentCount));
+            const labelText = t(commentCount === 1 ? "oneComment" : "commentsCount", { count: commentCount });
+            badge.setAttribute("title", labelText);
+            badge.setAttribute("aria-label", labelText);
+          }
+        }
+      }
+      btn.onclick = () => {
+        selectedPath = file.path;
+        for (const [path, item] of treeButtons.entries()) {
+          item.setAttribute("aria-selected", String(path === selectedPath));
+        }
+        updateRovingTabIndex(btn);
+        paintFile();
+      };
+      treeButtons.set(file.path, btn);
+    }
+
+    for (const dir of tree.dirs) appendDir(treeEl, dir);
+    for (const entry of tree.files) appendFile(treeEl, entry);
+    updateRovingTabIndex(treeButtons.get(selectedPath));
+
+    treeEl.onkeydown = event => {
+      const items = visibleTreeItems();
+      const target = event.target;
+      const idx = items.indexOf(target);
+      if (idx < 0) return;
+      const isDir = target.attributes?.get("aria-expanded") != null || target.getAttribute?.("aria-expanded") != null;
+      const expandedAttr = target.attributes?.get("aria-expanded") ?? target.getAttribute?.("aria-expanded");
+      let next = null;
+      if (event.key === "ArrowDown") next = items[Math.min(items.length - 1, idx + 1)];
+      else if (event.key === "ArrowUp") next = items[Math.max(0, idx - 1)];
+      else if (event.key === "Home") next = items[0];
+      else if (event.key === "End") next = items.at(-1);
+      else if (event.key === "ArrowRight") {
+        if (isDir && expandedAttr === "false") { target.onclick(); return; }
+        if (isDir && expandedAttr === "true" && idx + 1 < items.length) next = items[idx + 1];
+      } else if (event.key === "ArrowLeft") {
+        if (isDir && expandedAttr === "true") { target.onclick(); return; }
+        for (const [group, parentBtn] of parentDirByGroup.entries()) {
+          if (group.children.some(child => child === target || child.children?.includes(target))) {
+            next = parentBtn;
+            break;
+          }
+        }
+      } else if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault?.();
+        target.onclick?.();
+        return;
+      } else return;
+      if (next) {
+        event.preventDefault?.();
+        updateRovingTabIndex(next);
+        next.focus();
+      }
+    };
+  }
+
   unified.onclick = () => { mode = "unified"; paintFile(); };
   split.onclick = () => { mode = "split"; paintFile(); };
-  fileSelect.onchange = paintFile;
+  whitespaceButton.onclick = () => {
+    ignoreWhitespace = !ignoreWhitespace;
+    if (options.onToggleWhitespace) {
+      options.onToggleWhitespace(ignoreWhitespace);
+      return;
+    }
+    activeFiles = ignoreWhitespace ? filterWhitespaceFiles(allFiles, diff) : allFiles;
+    if (!activeFiles.some(file => file.path === selectedPath)) {
+      selectedPath = activeFiles[0]?.path ?? null;
+    }
+    buildTreeView();
+    paintFile();
+  };
 
   function paintFile() {
     unified.setAttribute("aria-pressed", String(mode === "unified"));
     split.setAttribute("aria-pressed", String(mode === "split"));
-    const file = files[Number(fileSelect.value)] ?? files[0];
+    whitespaceButton.setAttribute("aria-pressed", String(ignoreWhitespace));
+    const file = activeFiles.find(item => item.path === selectedPath) ?? activeFiles[0];
     body.replaceChildren();
-    const heading = reviewHeading(body, "reviewFile", undefined, "review-path");
+    if (!file) {
+      node(body, "p", "muted", t("noChangesWithoutWhitespace"));
+      return;
+    }
+    const fileHeader = node(body, "div", "review-file-header");
+    const heading = reviewHeading(fileHeader, "reviewFile", undefined, "review-path");
     if (file.old_path) appendMessage(heading, "renamedPath", diffPath(file, value => value));
     else isolated(file.path)(heading);
+    if (!file.file_kind || file.file_kind === "text") {
+      const additions = file.additions ?? 0;
+      const deletions = file.deletions ?? 0;
+      node(fileHeader, "p", "review-file-stats", t("diffSummary", { additions, deletions }));
+    }
     if (file.collapsed_by_default) {
       appendMessage(node(body, "p", "review-badge"), "derived", { rule: file.derived_rule ?? t("configuredRule") });
-      const toggle = node(body, "button", "", t(expanded.has(file) ? "collapse" : "expand"));
+      const toggle = node(body, "button", "review-expand", t(expanded.has(file.path) ? "collapse" : "expand"));
       toggle.type = "button";
-      toggle.setAttribute("aria-expanded", String(expanded.has(file)));
+      toggle.setAttribute("aria-expanded", String(expanded.has(file.path)));
       toggle.onclick = () => {
-        if (expanded.has(file)) expanded.delete(file);
-        else expanded.add(file);
+        if (expanded.has(file.path)) expanded.delete(file.path);
+        else expanded.add(file.path);
         paintFile();
         body.querySelector("button").focus();
       };
-      if (!expanded.has(file)) return;
+      if (!expanded.has(file.path)) return;
     }
     if (file.truncated && file.truncation_reason) {
       isolated(file.truncation_reason)(node(body, "p", "muted"));
@@ -388,14 +756,12 @@ function renderReviews(root, diff) {
       if (!sides.length) binaryFallback(body, file.byte_size);
       for (const [label, blob] of sides) renderImage(body, label, blob, file.byte_size);
     } else {
-      const additions = file.additions ?? 0;
-      const deletions = file.deletions ?? 0;
-      node(body, "p", "", t("diffSummary", { additions, deletions }));
       const rows = reviewRows(file, mode, comments.get(file.path));
       if (rows.length) windowRows(body, rows, mode);
-      else node(body, "p", "muted", t("noTextChanges"));
+      else node(body, "p", "muted", t(ignoreWhitespace ? "noChangesWithoutWhitespace" : "noTextChanges"));
     }
   }
+  buildTreeView();
   paintFile();
 }
 
@@ -519,7 +885,7 @@ function windowRows(parent, rows, mode) {
             const mark = node(cell, "span", "diff-mark", entry.group_id == null ? label : t("moveGroup", { label, group: entry.group_id }));
             if (entry.group_id == null) mark.setAttribute("aria-hidden", "true");
           }
-          isolated(entry.text ?? "")(node(cell, "code", ""));
+          renderCodeLine(node(cell, "code", ""), entry);
           if (entry.no_newline_at_eof) node(cell, "span", "diff-mark", t("noNewline"));
         }
       }
@@ -609,6 +975,7 @@ function start() {
   let repositoryRequestPending = false;
   let renderedReview = Symbol();
   let cachedReviewSnapshot;
+  let ignoreWhitespace = false;
   let active = 0;
   let showUtc = false;
   let returnFocus;
@@ -640,7 +1007,16 @@ function start() {
     if (reviews) {
       if (renderedReview !== data) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
-        renderReviews(content, data);
+        renderReviews(content, data, {
+          ignoreWhitespace,
+          onToggleWhitespace(next) {
+            ignoreWhitespace = next;
+            renderedReview = Symbol();
+            cachedReviewSnapshot = undefined;
+            announce(next ? "whitespaceIgnored" : "whitespacePreserved");
+            void load(active, true);
+          },
+        });
         renderedReview = data;
         if (focused) (document.getElementById(focused.id) ?? panel).focus();
       }
@@ -660,7 +1036,12 @@ function start() {
     pending.set(index, done.promise);
     paint();
     try {
-      const url = index === repoIndex ? "/api/repos?include_deleted=true" : `/api/v1/views/${tabs[index].dataset.view}`;
+      const viewName = tabs[index].dataset.view;
+      const url = index === repoIndex
+        ? "/api/repos?include_deleted=true"
+        : viewName === "reviews" && ignoreWhitespace
+          ? "/api/v1/views/reviews?ignore_whitespace=1"
+          : `/api/v1/views/${viewName}`;
       const response = await fetch(url, { cache: "no-store" });
       if (!response.ok) {
         failures.add(index);

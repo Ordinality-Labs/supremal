@@ -26,6 +26,19 @@
   --negative: #9d2340;
   --caution: #795103;
   --neutral: #435571;
+  --syn-keyword: #1745a1;
+  --syn-string: #14613e;
+  --syn-comment: #435571;
+  --syn-number: #795103;
+  --syn-type: #5b2c91;
+  --syn-function: #0d5876;
+  --syn-punctuation: #435571;
+  --diff-add-bg: #eaf7ef;
+  --diff-del-bg: #fdf0f2;
+  --diff-add-span: #b8ebd0;
+  --diff-del-span: #f9ccd4;
+  --diff-add-span-text: #062f1a;
+  --diff-del-span-text: #590a1c;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -41,5 +54,18 @@
     --negative: #ffacbc;
     --caution: #f4ce80;
     --neutral: #c0cde0;
+    --syn-keyword: #adc7ff;
+    --syn-string: #9ae2bf;
+    --syn-comment: #c0cde0;
+    --syn-number: #f4ce80;
+    --syn-type: #dbbfff;
+    --syn-function: #8fd8f8;
+    --syn-punctuation: #c0cde0;
+    --diff-add-bg: #152e24;
+    --diff-del-bg: #331922;
+    --diff-add-span: #1e573b;
+    --diff-del-span: #6e2234;
+    --diff-add-span-text: #eefcf4;
+    --diff-del-span-text: #fff0f3;
   }
 }

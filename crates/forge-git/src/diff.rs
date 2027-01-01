@@ -7,8 +7,8 @@ use std::process::{Command, Output};
 use forge_core::derived::DerivedFileConfig;
 use forge_core::diff::{
     CommentAnchor, DEFAULT_MIN_MOVE_LINES, DiffLimits, FileChangeKind, FileDiff, FileKind,
-    ImageBlob, ReviewDiff, classify_file_kind, detect_moved_code, diff_since_last_review,
-    parse_unified_diff, relocate_comments,
+    ImageBlob, ReviewDiff, WhitespaceMode, classify_file_kind, detect_moved_code,
+    diff_since_last_review, parse_unified_diff, relocate_comments,
 };
 
 use crate::{GitError, safe_git_command, validate_safe_rev};
@@ -22,10 +22,11 @@ pub fn compare_revisions(
     derived: &DerivedFileConfig,
     limits: &DiffLimits,
     anchors: &[CommentAnchor],
+    whitespace: WhitespaceMode,
 ) -> Result<ReviewDiff, DiffError> {
     let base = commit(repo, base_rev)?;
     let head = commit(repo, head_rev)?;
-    let mut files = patch(repo, &base, &head, derived, limits)?;
+    let mut files = patch(repo, &base, &head, derived, limits, whitespace)?;
     detect_moved_code(&mut files, DEFAULT_MIN_MOVE_LINES);
     for file in &mut files {
         load_images(repo, &base, &head, file, limits)?;
@@ -54,11 +55,26 @@ pub fn compare_since_last_review(
     derived: &DerivedFileConfig,
     limits: &DiffLimits,
     anchors: &[CommentAnchor],
+    whitespace: WhitespaceMode,
 ) -> Result<ReviewDiff, DiffError> {
     let (old_base_id, old_head_id) = (commit(repo, old_base)?, commit(repo, old_head)?);
     let (new_base_id, new_head_id) = (commit(repo, new_base)?, commit(repo, new_head)?);
-    let mut old = patch(repo, &old_base_id, &old_head_id, derived, limits)?;
-    let mut new = patch(repo, &new_base_id, &new_head_id, derived, limits)?;
+    let mut old = patch(
+        repo,
+        &old_base_id,
+        &old_head_id,
+        derived,
+        limits,
+        whitespace,
+    )?;
+    let mut new = patch(
+        repo,
+        &new_base_id,
+        &new_head_id,
+        derived,
+        limits,
+        whitespace,
+    )?;
     let mut unchanged = BTreeSet::new();
     let new_by_path: BTreeMap<_, _> = new.iter().map(|file| (file.path.as_str(), file)).collect();
     for file in &old {
@@ -112,7 +128,14 @@ pub fn compare_since_last_review(
         }
     }
     if !anchors.is_empty() {
-        let rewrites = patch(repo, &old_head_id, &new_head_id, derived, limits)?;
+        let rewrites = patch(
+            repo,
+            &old_head_id,
+            &new_head_id,
+            derived,
+            limits,
+            WhitespaceMode::Preserve,
+        )?;
         let contents = anchor_contents(repo, &new_head_id, anchors, &rewrites, limits)?;
         review.comments = relocate_comments(anchors, &rewrites, &contents);
     }
@@ -219,8 +242,9 @@ fn patch(
     head: &str,
     derived: &DerivedFileConfig,
     limits: &DiffLimits,
+    whitespace: WhitespaceMode,
 ) -> Result<Vec<FileDiff>, DiffError> {
-    let args = [
+    let mut args = vec![
         "-c",
         "diff.suppressBlankEmpty=false",
         "diff",
@@ -234,10 +258,13 @@ fn patch(
         "--dst-prefix=b/",
         "--submodule=short",
         "--no-relative",
-        base,
-        head,
-        "--",
     ];
+    match whitespace {
+        WhitespaceMode::Preserve => {}
+        WhitespaceMode::IgnoreAll => args.push("-w"),
+        WhitespaceMode::IgnoreChange => args.push("-b"),
+    }
+    args.extend([base, head, "--"]);
     let bytes = checked(&args, git(repo, &args).output()?)?;
     Ok(parse_unified_diff(
         &String::from_utf8_lossy(&bytes),
@@ -438,6 +465,7 @@ mod tests {
                     ..DiffLimits::default()
                 },
                 &[],
+                WhitespaceMode::Preserve,
             )
             .unwrap()
         }
@@ -458,6 +486,7 @@ mod tests {
                 &DerivedFileConfig::default(),
                 &DiffLimits::default(),
                 anchors,
+                WhitespaceMode::Preserve,
             )
             .unwrap()
         }
@@ -670,6 +699,7 @@ mod tests {
             &DerivedFileConfig::default(),
             &DiffLimits::default(),
             &[],
+            WhitespaceMode::Preserve,
         )
         .unwrap();
         assert_eq!(result.total_files, 1);
@@ -803,5 +833,50 @@ mod tests {
             commit(&repo.0.path, "missing"),
             Err(GitError::CommandFailed { .. })
         ));
+    }
+
+    #[test]
+    fn ignores_whitespace_changes_with_w_and_b_modes() {
+        let repo = Repo::new();
+        repo.put("code.rs", "fn main() {\n    let a = 1;\n}\n");
+        let base = repo.commit();
+        repo.put("code.rs", "fn main() {\n        let a = 1;\n}\n");
+        let head = repo.commit();
+
+        let preserve = compare_revisions(
+            &repo.0.path,
+            &base,
+            &head,
+            &DerivedFileConfig::default(),
+            &DiffLimits::default(),
+            &[],
+            WhitespaceMode::Preserve,
+        )
+        .unwrap();
+        assert_eq!(preserve.total_files, 1);
+
+        let ignore_all = compare_revisions(
+            &repo.0.path,
+            &base,
+            &head,
+            &DerivedFileConfig::default(),
+            &DiffLimits::default(),
+            &[],
+            WhitespaceMode::IgnoreAll,
+        )
+        .unwrap();
+        assert_eq!(ignore_all.total_files, 0);
+
+        let ignore_change = compare_revisions(
+            &repo.0.path,
+            &base,
+            &head,
+            &DerivedFileConfig::default(),
+            &DiffLimits::default(),
+            &[],
+            WhitespaceMode::IgnoreChange,
+        )
+        .unwrap();
+        assert_eq!(ignore_change.total_files, 0);
     }
 }

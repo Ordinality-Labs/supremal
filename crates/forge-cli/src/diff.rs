@@ -4,14 +4,14 @@ use std::process::ExitCode;
 use forge_core::derived::DerivedRuleKind;
 use forge_core::diff::{
     DiffLimits, DiffLine, DiffLineKind, DiffMode, FileChangeKind, FileDiff, FileKind, ImageBlob,
-    ReviewDiff, to_split_rows,
+    ReviewDiff, TokenKind, WhitespaceMode, to_split_rows,
 };
 use forge_git::diff::{compare_revisions, compare_since_last_review, read_derived_config};
 use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
-const USAGE: &str = "Usage: sup diff --repo <PATH> --base <REV> --head <REV> [--since-base <REV> --since-head <REV>] [--mode unified|split] [--json]";
+const USAGE: &str = "Usage: sup diff --repo <PATH> --base <REV> --head <REV> [--since-base <REV> --since-head <REV>] [--mode unified|split] [--ignore-whitespace|-w|--ignore-space-change|-b] [--json]";
 
 struct Options<'a> {
     repo: &'a Path,
@@ -19,6 +19,7 @@ struct Options<'a> {
     head: &'a str,
     since: Option<(&'a str, &'a str)>,
     mode: DiffMode,
+    whitespace: WhitespaceMode,
 }
 
 impl<'a> Options<'a> {
@@ -26,11 +27,20 @@ impl<'a> Options<'a> {
         let (mut repo, mut base, mut head, mut since_base, mut since_head, mut mode) =
             (None, None, None, None, None, None);
         let mut json = false;
+        let mut whitespace = None;
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
             let slot = match arg {
                 "--json" if !json => {
                     json = true;
+                    continue;
+                }
+                "--ignore-whitespace" | "-w" if whitespace.is_none() => {
+                    whitespace = Some(WhitespaceMode::IgnoreAll);
+                    continue;
+                }
+                "--ignore-space-change" | "-b" if whitespace.is_none() => {
+                    whitespace = Some(WhitespaceMode::IgnoreChange);
                     continue;
                 }
                 "--repo" => &mut repo,
@@ -62,6 +72,7 @@ impl<'a> Options<'a> {
                 Some("split") => DiffMode::Split,
                 _ => return None,
             },
+            whitespace: whitespace.unwrap_or(WhitespaceMode::Preserve),
         })
     }
 }
@@ -83,6 +94,7 @@ pub fn run(args: &[String]) -> ExitCode {
                 &derived,
                 &limits,
                 &[],
+                options.whitespace,
             ),
             None => compare_revisions(
                 options.repo,
@@ -91,6 +103,7 @@ pub fn run(args: &[String]) -> ExitCode {
                 &derived,
                 &limits,
                 &[],
+                options.whitespace,
             ),
         });
     let review = match result {
@@ -101,7 +114,7 @@ pub fn run(args: &[String]) -> ExitCode {
         emit_json(
             "diff",
             true,
-            &review_json(&review, options.mode).to_string(),
+            &review_json(&review, options.mode, options.whitespace).to_string(),
         );
     } else {
         print_summary(&review);
@@ -133,9 +146,30 @@ fn derived_name(rule: DerivedRuleKind) -> &'static str {
     }
 }
 
-fn review_json(review: &ReviewDiff, mode: DiffMode) -> Value {
+fn whitespace_name(whitespace: WhitespaceMode) -> &'static str {
+    match whitespace {
+        WhitespaceMode::Preserve => "preserve",
+        WhitespaceMode::IgnoreAll => "ignore_all",
+        WhitespaceMode::IgnoreChange => "ignore_change",
+    }
+}
+
+fn token_kind_name(kind: TokenKind) -> &'static str {
+    match kind {
+        TokenKind::Keyword => "keyword",
+        TokenKind::String => "string",
+        TokenKind::Comment => "comment",
+        TokenKind::Number => "number",
+        TokenKind::Type => "type",
+        TokenKind::Function => "function",
+        TokenKind::Punctuation => "punctuation",
+    }
+}
+
+fn review_json(review: &ReviewDiff, mode: DiffMode, whitespace: WhitespaceMode) -> Value {
     json!({
         "mode": mode_name(mode),
+        "whitespace": whitespace_name(whitespace),
         "base_rev": review.base_rev,
         "head_rev": review.head_rev,
         "compared_against_rev": review.compared_against_rev,
@@ -210,8 +244,32 @@ fn line_json(line: &DiffLine) -> Value {
         DiffLineKind::MovedFrom { group_id } => ("moved_from", Some(group_id)),
         DiffLineKind::MovedTo { group_id } => ("moved_to", Some(group_id)),
     };
-    json!({ "kind": kind, "group_id": group_id, "old_line": line.old_line, "new_line": line.new_line, "text": line.text,
-        "no_newline_at_eof": line.no_newline_at_eof })
+    let tokens: Vec<_> = line
+        .tokens
+        .iter()
+        .map(|token| {
+            json!({
+                "start": token.start,
+                "end": token.end,
+                "kind": token_kind_name(token.kind),
+            })
+        })
+        .collect();
+    let spans: Vec<_> = line
+        .spans
+        .iter()
+        .map(|span| json!({ "start": span.start, "end": span.end }))
+        .collect();
+    json!({
+        "kind": kind,
+        "group_id": group_id,
+        "old_line": line.old_line,
+        "new_line": line.new_line,
+        "text": line.text,
+        "no_newline_at_eof": line.no_newline_at_eof,
+        "tokens": tokens,
+        "spans": spans,
+    })
 }
 
 fn image_json(blob: &ImageBlob) -> Value {

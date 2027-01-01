@@ -138,6 +138,58 @@ fn review_diff_round_trips_and_uses_the_same_authenticated_views_and_csp() {
     );
 }
 
+#[test]
+fn review_diff_serves_optional_ignore_whitespace_payload_with_fallback() {
+    let mut view = snapshot();
+    let full = json!({
+        "base_rev": "trunk",
+        "head_rev": "head",
+        "whitespace": "preserve",
+        "files": [{"path": "indent.rs", "hunks": []}],
+        "comments": [],
+    });
+    let filtered = json!({
+        "base_rev": "trunk",
+        "head_rev": "head",
+        "whitespace": "ignore_all",
+        "files": [],
+        "comments": [],
+    });
+    view["diff"] = full.clone();
+    view["diff_ignore_whitespace"] = filtered.clone();
+    let parsed = Views::from_json(&view).unwrap();
+    assert_eq!(parsed.to_json(), view);
+    let server = WebServer::bind(0, &parsed).unwrap();
+    let headers = format!("Authorization: Bearer {}\r\n", server.session_token());
+    for (path, expected) in [
+        ("/api/v1/views/reviews", &full),
+        ("/api/v1/views/reviews?ignore_whitespace=1", &filtered),
+        ("/api/diff?ignore_whitespace=true", &filtered),
+    ] {
+        let response = request(&server, path, &headers);
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(&serde_json::from_str::<Value>(body).unwrap(), expected);
+    }
+
+    // Without diff_ignore_whitespace, query falls back to the regular diff payload.
+    view.as_object_mut()
+        .unwrap()
+        .remove("diff_ignore_whitespace");
+    let fallback_server = WebServer::bind(0, &Views::from_json(&view).unwrap()).unwrap();
+    let fallback_headers = format!(
+        "Authorization: Bearer {}\r\n",
+        fallback_server.session_token()
+    );
+    let response = request(
+        &fallback_server,
+        "/api/v1/views/reviews?ignore_whitespace=1",
+        &fallback_headers,
+    );
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    assert_eq!(serde_json::from_str::<Value>(body).unwrap(), full);
+}
+
 fn request(server: &WebServer, path: &str, headers: &str) -> String {
     web_request(server, "GET", path, headers, "")
 }

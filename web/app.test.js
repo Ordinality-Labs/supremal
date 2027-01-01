@@ -222,11 +222,19 @@ test("both token themes meet AA for all used foregrounds and component boundarie
   for (const [index, colors] of themes.entries()) {
     const ratio = (a, b) => (Math.max(colors[a], colors[b]) + .05) / (Math.min(colors[a], colors[b]) + .05);
     for (const background of ["page", "surface", "inset"]) {
-      for (const foreground of ["text", "muted", "accent", "positive", "negative", "caution", "neutral"]) {
+      for (const foreground of ["text", "muted", "accent", "positive", "negative", "caution", "neutral",
+        "syn-keyword", "syn-string", "syn-comment", "syn-number", "syn-type", "syn-function", "syn-punctuation"]) {
         assert.ok(ratio(foreground, background) >= 4.5, `theme ${index}: ${foreground} / ${background} = ${ratio(foreground, background)}`);
       }
       assert.ok(ratio("border", background) >= 3, `theme ${index}: border / ${background} = ${ratio("border", background)}`);
     }
+    for (const background of ["diff-add-bg", "diff-del-bg"]) {
+      for (const foreground of ["text", "syn-keyword", "syn-string", "syn-comment", "syn-number", "syn-type", "syn-function", "syn-punctuation"]) {
+        assert.ok(ratio(foreground, background) >= 4.5, `theme ${index}: ${foreground} / ${background} = ${ratio(foreground, background)}`);
+      }
+    }
+    assert.ok(ratio("diff-add-span-text", "diff-add-span") >= 4.5, `theme ${index}: diff-add-span`);
+    assert.ok(ratio("diff-del-span-text", "diff-del-span") >= 4.5, `theme ${index}: diff-del-span`);
   }
 });
 
@@ -506,9 +514,8 @@ test("refresh preserves the Reviews workspace when the comparison has not change
   const root = { get children() { return content.children; }, className: "" };
   key(get("landing-tab"), "3");
   await settle();
-  const select = nodes(root, el => el.tagName === "select")[0];
-  select.value = "1";
-  select.onchange();
+  const fileBtn = nodes(root, el => el.attributes?.get("data-file-index") === "1")[0];
+  fileBtn.onclick();
   button(root, "Split").onclick();
   button(root, "Expand").onclick();
   const scroller = withClass(root, "diff-scroll")[0];
@@ -517,8 +524,8 @@ test("refresh preserves the Reviews workspace when the comparison has not change
   await settle();
   assert.equal(calls.at(-1), "/api/v1/views/reviews");
   assert.equal(get("live-announcer").textContent, "Reviews observations refreshed.");
-  assert.equal(nodes(root, el => el.tagName === "select")[0], select);
-  assert.equal(select.value, "1");
+  assert.equal(nodes(root, el => el.attributes?.get("data-file-index") === "1")[0], fileBtn);
+  assert.equal(fileBtn.attributes.get("aria-selected"), "true");
   assert.equal(button(root, "Split").attributes.get("aria-pressed"), "true");
   assert.equal(button(root, "Collapse").attributes.get("aria-expanded"), "true");
   assert.equal(withClass(root, "diff-scroll")[0], scroller);
@@ -601,9 +608,8 @@ const textFile = (path, lines, extra = {}) => ({
 });
 
 function selectFile(root, index) {
-  const select = root.querySelector("select");
-  select.value = String(index);
-  select.onchange();
+  const item = nodes(root, el => el.attributes.get("data-file-index") === String(index))[0];
+  item.onclick();
 }
 
 test("Reviews switches between unified and split rows, shows moves and renames, and expands derived files", () => {
@@ -704,17 +710,17 @@ test("Reviews labels real diff sections and lines, and isolates bidi controls in
     { kind: "added", new_line: 5, text: "العربية\u2066" },
   ], { additions: 1, deletions: 1 })]));
   assert.equal(root.querySelector("section").attributes.get("aria-labelledby"), "reviewFile-heading");
-  assert.equal(root.querySelector("h2").id, "reviewFile-heading");
+  assert.equal(root.querySelector("section").querySelector("h2").id, "reviewFile-heading");
   assert.equal(root.querySelector("h3").textContent, "@@ -3 +5 @@");
   assert.match(root.textContent, /Additions: 1 · Deletions: 1/);
   assert.deepEqual(withClass(root, "diff-number").map(el => el.attributes.get("aria-hidden")), ["true", "true"]);
   assert.match(withClass(root, "diff-removed")[0].textContent, /^Removed line 3:/);
   assert.match(withClass(root, "diff-added")[0].textContent, /^Added line 5:/);
-  assert.match(root.querySelector("option").textContent, /ملف\[Bidirectional control character U\+202E \(RLO\)\]/);
+  assert.match(withClass(root, "tree-file")[0].textContent, /ملف.*U\+202E/);
   assert.equal(root.querySelector("code").querySelector("bdi").attributes.get("dir"), "auto");
   assert.deepEqual(withClass(root, "bidi-mark").map(el => el.attributes.get("aria-label")), [
-    "Bidirectional control character U+202E (RLO)", "Bidirectional control character U+200F (RLM)",
-    "Bidirectional control character U+2066 (LRI)",
+    "Bidirectional control character U+202E (RLO)", "Bidirectional control character U+202E (RLO)",
+    "Bidirectional control character U+200F (RLM)", "Bidirectional control character U+2066 (LRI)",
   ]);
   assert.doesNotMatch(root.textContent, /[\u202E\u200F\u2066]/);
 });
@@ -763,4 +769,91 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     t.diagnostic(`${name} DOM projection p95: ${p95.toFixed(1)} ms`);
     assert.ok(p95 < 1000);
   }
+});
+
+test("Reviews renders a keyboard-accessible compacted directory tree with stats and comment badges", () => {
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([
+    textFile("crates/forge-core/src/diff.rs", movedLines, { additions: 42, deletions: 14 }),
+    textFile("web/app.js", movedLines, { additions: 10, deletions: 3 }),
+    textFile("web/app.css", movedLines, { additions: 5, deletions: 1, derived_rule: "regenerate" }),
+  ], {
+    comments: [
+      { author: "A", body: "one", placement: { kind: "current", path: "crates/forge-core/src/diff.rs", line: 5, side: "new" } },
+      { author: "B", body: "two", placement: { kind: "current", path: "crates/forge-core/src/diff.rs", line: 5, side: "new" } },
+    ],
+  }));
+  const tree = nodes(root, el => el.attributes.get("role") === "tree")[0];
+  assert.ok(tree);
+  const dirs = withClass(root, "tree-dir");
+  assert.deepEqual(dirs.map(el => el.attributes.get("data-dir-path")), ["crates/forge-core/src", "web"]);
+  assert.match(dirs[0].textContent, /crates\/forge-core\/src\//);
+  const fileItems = withClass(root, "tree-file");
+  assert.equal(fileItems.length, 3);
+  assert.match(fileItems[0].textContent, /diff\.rs\+42−142/);
+  assert.equal(withClass(fileItems[0], "tree-comments")[0].attributes.get("aria-label"), "2 comments");
+  assert.equal(withClass(fileItems[2], "tree-derived")[0].textContent, "regenerate");
+
+  // Keyboard navigation and collapse/expand.
+  tree.onkeydown({ key: "ArrowLeft", target: dirs[0], preventDefault() {} });
+  assert.equal(dirs[0].attributes.get("aria-expanded"), "false");
+  tree.onkeydown({ key: "ArrowRight", target: dirs[0], preventDefault() {} });
+  assert.equal(dirs[0].attributes.get("aria-expanded"), "true");
+  tree.onkeydown({ key: "ArrowDown", target: dirs[0], preventDefault() {} });
+  assert.equal(dom.activeElement, fileItems[0]);
+  tree.onkeydown({ key: "End", target: fileItems[0], preventDefault() {} });
+  assert.equal(dom.activeElement, fileItems[2]);
+  tree.onkeydown({ key: "Enter", target: fileItems[2], preventDefault() {} });
+  assert.equal(fileItems[2].attributes.get("aria-selected"), "true");
+  assert.match(withClass(root, "review-path")[0].textContent, /web\/app\.css/);
+});
+
+test("Reviews toggles Ignore whitespace with client-side fallback and merges UTF-8 syntax tokens and intraline spans safely", () => {
+  const root = dom.createElement("main");
+  const diff = comparison([
+    textFile("src/lib.rs", [
+      {
+        kind: "removed",
+        old_line: 1,
+        text: "let s = \"עברית\";",
+        tokens: [
+          { start: 0, end: 3, kind: "keyword" },
+          { start: 8, end: 20, kind: "string" },
+          { start: 0, end: 3, kind: "evil\" onclick=x" },
+        ],
+        spans: [{ start: 8, end: 20 }],
+      },
+      {
+        kind: "added",
+        new_line: 1,
+        text: "let s = \"שלום\";",
+        tokens: [
+          { start: 0, end: 3, kind: "keyword" },
+          { start: 8, end: 18, kind: "string" },
+        ],
+        spans: [{ start: 8, end: 18 }],
+      },
+    ], { additions: 1, deletions: 1 }),
+    textFile("src/indent.rs", [
+      { kind: "removed", old_line: 1, text: "    let a = 1;" },
+      { kind: "added", new_line: 1, text: "        let a = 1;" },
+    ], { additions: 1, deletions: 1 }),
+  ]);
+  renderReviews(root, diff);
+  assert.equal(withClass(root, "tree-file").length, 2);
+  assert.equal(withClass(root, "syn-keyword")[0].textContent, "let");
+  assert.equal(withClass(root, "diff-inline-del")[0].textContent, "\"עברית\"");
+  assert.equal(withClass(root, "diff-inline-add")[0].textContent, "\"שלום\"");
+  assert.equal(nodes(root, el => el.className.includes("evil")).length, 0);
+
+  const wsButton = button(root, "Ignore whitespace");
+  assert.equal(wsButton.attributes.get("aria-pressed"), "false");
+  wsButton.onclick();
+  assert.equal(wsButton.attributes.get("aria-pressed"), "true");
+  assert.equal(withClass(root, "tree-file").length, 1);
+  assert.match(withClass(root, "tree-file")[0].textContent, /lib\.rs/);
+
+  wsButton.onclick();
+  assert.equal(wsButton.attributes.get("aria-pressed"), "false");
+  assert.equal(withClass(root, "tree-file").length, 2);
 });

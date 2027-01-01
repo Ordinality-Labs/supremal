@@ -13,6 +13,7 @@ impl Views {
             landing: parse_landing(&value["landing"])?,
             trunk: parse_trunk(&value["trunk"])?,
             diff: optional(&value["diff"], parse_diff)?,
+            diff_ignore_whitespace: optional(&value["diff_ignore_whitespace"], parse_diff)?,
         })
     }
 }

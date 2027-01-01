@@ -3,11 +3,26 @@
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use crate::derived::{DerivedFileConfig, DerivedRuleKind};
+pub use crate::syntax::{SyntaxToken, TokenKind, tokenize_line};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffMode {
     Unified,
     Split,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum WhitespaceMode {
+    #[default]
+    Preserve,
+    IgnoreAll,
+    IgnoreChange,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlineSpan {
+    pub start: usize,
+    pub end: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +81,8 @@ pub struct DiffLine {
     pub new_line: Option<u32>,
     pub text: String,
     pub no_newline_at_eof: bool,
+    pub tokens: Vec<SyntaxToken>,
+    pub spans: Vec<InlineSpan>,
 }
 
 impl DiffLineKind {
@@ -95,6 +112,7 @@ pub struct SplitRow {
 }
 
 pub fn to_split_rows(hunk: &DiffHunk) -> Vec<SplitRow> {
+    let max_line_bytes = DiffLimits::default().max_line_bytes;
     let mut rows = Vec::new();
     for block in hunk
         .lines
@@ -111,14 +129,227 @@ pub fn to_split_rows(hunk: &DiffHunk) -> Vec<SplitRow> {
         let mut left = block.iter().filter(|l| l.kind.direction() == Some(false));
         let mut right = block.iter().filter(|l| l.kind.direction() == Some(true));
         loop {
-            let (left, right) = (left.next().cloned(), right.next().cloned());
+            let (mut left, mut right) = (left.next().cloned(), right.next().cloned());
             if left.is_none() && right.is_none() {
                 break;
+            }
+            if let (Some(l), Some(r)) = (&mut left, &mut right)
+                && l.spans.is_empty()
+                && r.spans.is_empty()
+                && l.text != r.text
+            {
+                let (left_spans, right_spans) =
+                    compute_intraline_spans(&l.text, &r.text, max_line_bytes);
+                l.spans = left_spans;
+                r.spans = right_spans;
             }
             rows.push(SplitRow { left, right });
         }
     }
     rows
+}
+
+const MAX_INTRALINE_WORDS: usize = 256;
+const MAX_INTRALINE_DP_CELLS: usize = 16_384;
+
+/// Compute bounded word-level intraline edit spans for a paired removed (`old`) and added (`new`) line.
+/// Returns UTF-8 byte ranges for `(old_spans, new_spans)`. Skips lines exceeding `max_line_bytes`.
+pub fn compute_intraline_spans(
+    old: &str,
+    new: &str,
+    max_line_bytes: usize,
+) -> (Vec<InlineSpan>, Vec<InlineSpan>) {
+    if old == new || old.len() > max_line_bytes || new.len() > max_line_bytes {
+        return (Vec::new(), Vec::new());
+    }
+    if old.is_empty() {
+        return (
+            Vec::new(),
+            alloc::vec![InlineSpan {
+                start: 0,
+                end: new.len()
+            }],
+        );
+    }
+    if new.is_empty() {
+        return (
+            alloc::vec![InlineSpan {
+                start: 0,
+                end: old.len()
+            }],
+            Vec::new(),
+        );
+    }
+
+    let old_words = split_words(old);
+    let new_words = split_words(new);
+
+    let mut prefix = 0;
+    let min_len = old_words.len().min(new_words.len());
+    while prefix < min_len
+        && old[old_words[prefix].0..old_words[prefix].1]
+            == new[new_words[prefix].0..new_words[prefix].1]
+    {
+        prefix += 1;
+    }
+
+    let mut suffix = 0;
+    while suffix + prefix < min_len {
+        let oi = old_words.len() - 1 - suffix;
+        let ni = new_words.len() - 1 - suffix;
+        if old[old_words[oi].0..old_words[oi].1] == new[new_words[ni].0..new_words[ni].1] {
+            suffix += 1;
+        } else {
+            break;
+        }
+    }
+
+    let old_mid = &old_words[prefix..old_words.len() - suffix];
+    let new_mid = &new_words[prefix..new_words.len() - suffix];
+
+    if old_mid.is_empty() && new_mid.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    // Bound DP table size to prevent quadratic slowdowns on minified/long lines.
+    if old_mid.len() > MAX_INTRALINE_WORDS
+        || new_mid.len() > MAX_INTRALINE_WORDS
+        || old_mid.len().saturating_mul(new_mid.len()) > MAX_INTRALINE_DP_CELLS
+    {
+        let old_spans = match (old_mid.first(), old_mid.last()) {
+            (Some(&(start, _)), Some(&(_, end))) => alloc::vec![InlineSpan { start, end }],
+            _ => Vec::new(),
+        };
+        let new_spans = match (new_mid.first(), new_mid.last()) {
+            (Some(&(start, _)), Some(&(_, end))) => alloc::vec![InlineSpan { start, end }],
+            _ => Vec::new(),
+        };
+        return (old_spans, new_spans);
+    }
+
+    let m = old_mid.len();
+    let n = new_mid.len();
+    let cols = n + 1;
+    let mut dp = alloc::vec![0u16; (m + 1) * cols];
+    for i in (0..m).rev() {
+        let ow = &old[old_mid[i].0..old_mid[i].1];
+        for j in (0..n).rev() {
+            let nw = &new[new_mid[j].0..new_mid[j].1];
+            dp[i * cols + j] = if ow == nw {
+                dp[(i + 1) * cols + (j + 1)].saturating_add(1)
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+
+    let mut old_matched = alloc::vec![false; m];
+    let mut new_matched = alloc::vec![false; n];
+    let (mut i, mut j) = (0, 0);
+    while i < m && j < n {
+        if old[old_mid[i].0..old_mid[i].1] == new[new_mid[j].0..new_mid[j].1] {
+            old_matched[i] = true;
+            new_matched[j] = true;
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+
+    (
+        coalesce_unmatched_spans(old_mid, &old_matched),
+        coalesce_unmatched_spans(new_mid, &new_matched),
+    )
+}
+
+fn split_words(text: &str) -> Vec<(usize, usize)> {
+    let mut words = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        let mut end = start + ch.len_utf8();
+        if ch.is_alphanumeric() || ch == '_' {
+            while let Some(&(next_idx, next_ch)) = chars.peek() {
+                if next_ch.is_alphanumeric() || next_ch == '_' {
+                    end = next_idx + next_ch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+        } else if ch.is_whitespace() {
+            while let Some(&(next_idx, next_ch)) = chars.peek() {
+                if next_ch.is_whitespace() {
+                    end = next_idx + next_ch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+        }
+        words.push((start, end));
+    }
+    words
+}
+
+fn coalesce_unmatched_spans(words: &[(usize, usize)], matched: &[bool]) -> Vec<InlineSpan> {
+    let mut spans: Vec<InlineSpan> = Vec::new();
+    for (&(start, end), &is_matched) in words.iter().zip(matched) {
+        if is_matched {
+            continue;
+        }
+        if let Some(last) = spans.last_mut()
+            && last.end == start
+        {
+            last.end = end;
+        } else {
+            spans.push(InlineSpan { start, end });
+        }
+    }
+    spans
+}
+
+fn compute_hunk_intraline_spans(
+    hunk: &mut DiffHunk,
+    truncated_lines: &[bool],
+    max_line_bytes: usize,
+) {
+    let mut index = 0;
+    while index < hunk.lines.len() {
+        if hunk.lines[index].kind.direction().is_none() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < hunk.lines.len() && hunk.lines[index].kind.direction().is_some() {
+            index += 1;
+        }
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+        for (i, line) in hunk.lines.iter().enumerate().take(index).skip(start) {
+            match line.kind.direction() {
+                Some(false) => removed.push(i),
+                Some(true) => added.push(i),
+                None => {}
+            }
+        }
+        for (&r_idx, &a_idx) in removed.iter().zip(added.iter()) {
+            if truncated_lines.get(r_idx).copied().unwrap_or(false)
+                || truncated_lines.get(a_idx).copied().unwrap_or(false)
+            {
+                continue;
+            }
+            let (left_spans, right_spans) = compute_intraline_spans(
+                &hunk.lines[r_idx].text,
+                &hunk.lines[a_idx].text,
+                max_line_bytes,
+            );
+            hunk.lines[r_idx].spans = left_spans;
+            hunk.lines[a_idx].spans = right_spans;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,7 +421,7 @@ pub fn parse_unified_diff(
         let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
         if let Some(header) = line.strip_prefix("diff --git ") {
             if let Some(file) = file.take() {
-                files.push(file.finish(derived));
+                files.push(file.finish(derived, limits));
             }
             file = header_paths(header).map(|(old, new)| PatchFile::new(old, new));
         }
@@ -203,7 +434,7 @@ pub fn parse_unified_diff(
         }
     }
     if let Some(file) = file {
-        files.push(file.finish(derived));
+        files.push(file.finish(derived, limits));
     }
     files
 }
@@ -215,6 +446,7 @@ struct PatchFile {
     binary: bool,
     line_count: usize,
     hunk: Option<HunkCursor>,
+    truncated_lines: Vec<Vec<bool>>,
 }
 
 impl PatchFile {
@@ -241,13 +473,25 @@ impl PatchFile {
             binary: false,
             line_count: 0,
             hunk: None,
+            truncated_lines: Vec::new(),
         }
     }
 
-    fn finish(mut self, derived: &DerivedFileConfig) -> FileDiff {
+    fn finish(mut self, derived: &DerivedFileConfig, limits: &DiffLimits) -> FileDiff {
         self.diff.derived_rule = derived.rule_for(&self.diff.path).map(|rule| rule.kind);
         self.diff.collapsed_by_default = self.diff.derived_rule.is_some();
         self.diff.file_kind = classify_file_kind(&self.diff.path, self.binary);
+        if self.diff.file_kind == FileKind::Text {
+            for (hunk, truncated) in self.diff.hunks.iter_mut().zip(&self.truncated_lines) {
+                for (line, &was_truncated) in hunk.lines.iter_mut().zip(truncated) {
+                    if !was_truncated {
+                        line.tokens =
+                            tokenize_line(&self.diff.path, &line.text, limits.max_line_bytes);
+                    }
+                }
+                compute_hunk_intraline_spans(hunk, truncated, limits.max_line_bytes);
+            }
+        }
         self.diff
     }
 
@@ -277,6 +521,7 @@ impl PatchFile {
                             header: header.into(),
                             lines: Vec::new(),
                         });
+                        self.truncated_lines.push(Vec::new());
                     }
                     HunkCursor {
                         old_start,
@@ -321,7 +566,8 @@ impl PatchFile {
                 return;
             }
             let prefix = line_prefix(content, limits.max_line_bytes);
-            if prefix.len() < content.len() {
+            let line_truncated = prefix.len() < content.len();
+            if line_truncated {
                 self.truncate("line byte limit exceeded");
             }
             if let Some(hunk) = self.diff.hunks.last_mut() {
@@ -331,7 +577,12 @@ impl PatchFile {
                     new_line,
                     text: prefix.into(),
                     no_newline_at_eof: false,
+                    tokens: Vec::new(),
+                    spans: Vec::new(),
                 });
+                if let Some(flags) = self.truncated_lines.last_mut() {
+                    flags.push(line_truncated);
+                }
             }
             return;
         }
@@ -1541,5 +1792,49 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn computes_syntax_tokens_and_intraline_spans_respecting_limits_and_utf8() {
+        let raw = "\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,2 +1,2 @@
+-pub fn parse(raw: &str) -> Option<u32> {
++pub fn parse(patch_text: &str) -> Option<usize> {
+     let msg = \"עברית\";
+";
+        let files = parse(raw);
+        let lines = &files[0].hunks[0].lines;
+        let removed = &lines[0];
+        let added = &lines[1];
+        assert!(!removed.tokens.is_empty());
+        assert!(!added.tokens.is_empty());
+        let removed_spans: Vec<&str> = removed
+            .spans
+            .iter()
+            .map(|s| &removed.text[s.start..s.end])
+            .collect();
+        let added_spans: Vec<&str> = added
+            .spans
+            .iter()
+            .map(|s| &added.text[s.start..s.end])
+            .collect();
+        assert_eq!(removed_spans, alloc::vec!["raw", "u32"]);
+        assert_eq!(added_spans, alloc::vec!["patch_text", "usize"]);
+        let rows = to_split_rows(&files[0].hunks[0]);
+        assert_eq!(rows[0].left.as_ref().unwrap().spans, removed.spans);
+        assert_eq!(rows[0].right.as_ref().unwrap().spans, added.spans);
+
+        // Lines exceeding max_line_bytes are truncated and skip tokenization & intraline diffing.
+        let limits = DiffLimits {
+            max_line_bytes: 12,
+            ..DiffLimits::default()
+        };
+        let limited = parse_unified_diff(raw, &DerivedFileConfig::default(), &limits);
+        assert!(limited[0].truncated);
+        assert!(limited[0].hunks[0].lines[0].tokens.is_empty());
+        assert!(limited[0].hunks[0].lines[0].spans.is_empty());
+        assert!(limited[0].hunks[0].lines[1].tokens.is_empty());
+        assert!(limited[0].hunks[0].lines[1].spans.is_empty());
     }
 }

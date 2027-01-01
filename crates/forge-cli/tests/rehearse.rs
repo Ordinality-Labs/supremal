@@ -148,6 +148,84 @@ fn diff_renders_both_modes_and_since_review_summary() {
 }
 
 #[test]
+fn diff_supports_ignore_whitespace_flags_and_emits_tokens_and_spans() {
+    let repo = Repo::new();
+    fs::write(
+        repo.0.join("lib.rs"),
+        "pub fn add(a: u32) -> u32 {\n    let x = 1;\n    a + x\n}\n",
+    )
+    .unwrap();
+    fs::write(repo.0.join("indent.rs"), "fn f() {\n    let v = 1;\n}\n").unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "Initial"]);
+    fs::write(
+        repo.0.join("lib.rs"),
+        "pub fn add(value: usize) -> usize {\n    let x = 1;\n    value + x\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("indent.rs"),
+        "fn f() {\n        let v = 1;\n}\n",
+    )
+    .unwrap();
+    repo.git(&["commit", "-am", "Edit and reindent"]);
+
+    let base_args = ["--base", "HEAD~", "--head", "HEAD"];
+    let preserved = json(
+        &repo.run("diff", &[&base_args[..], &["--json"]].concat(), 0),
+        "diff",
+        true,
+    );
+    assert_eq!(preserved["whitespace"], "preserve");
+    assert_eq!(preserved["total_files"], 2);
+    let lib = preserved["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "lib.rs")
+        .unwrap();
+    let lines = lib["hunks"][0]["lines"].as_array().unwrap();
+    assert!(!lines[0]["tokens"].as_array().unwrap().is_empty());
+    assert!(!lines[0]["spans"].as_array().unwrap().is_empty());
+    assert!(!lines[1]["spans"].as_array().unwrap().is_empty());
+
+    let ignored = json(
+        &repo.run(
+            "diff",
+            &[&base_args[..], &["--ignore-whitespace", "--json"]].concat(),
+            0,
+        ),
+        "diff",
+        true,
+    );
+    assert_eq!(ignored["whitespace"], "ignore_all");
+    assert_eq!(ignored["total_files"], 1);
+    assert_eq!(ignored["files"][0]["path"], "lib.rs");
+
+    let space_change = json(
+        &repo.run("diff", &[&base_args[..], &["-b", "--json"]].concat(), 0),
+        "diff",
+        true,
+    );
+    assert_eq!(space_change["whitespace"], "ignore_change");
+    assert_eq!(space_change["total_files"], 1);
+    assert_eq!(space_change["files"][0]["path"], "lib.rs");
+
+    // Conflicting whitespace flags are rejected.
+    let conflict = repo.run(
+        "diff",
+        &[&base_args[..], &["-w", "-b", "--json"]].concat(),
+        64,
+    );
+    assert!(
+        json(&conflict, "diff", false)["error"]
+            .as_str()
+            .unwrap()
+            .contains("Usage: sup diff")
+    );
+}
+
+#[test]
 fn refresh_resolves_head_from_current_checkout_when_reopening_mirror() {
     let repo = Repo::new();
     repo.branch("conflicting", "branch\n");
