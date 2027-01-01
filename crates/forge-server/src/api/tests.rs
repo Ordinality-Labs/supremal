@@ -3,8 +3,15 @@ use std::net::Shutdown;
 use std::sync::atomic::AtomicUsize;
 
 use forge_connect::TransportError;
-use forge_connect::action::{ActionTransport, Dispatch};
-use forge_core::action::{ActionClass, ActionKind, ActionPreview, ActorRole, Grant};
+use forge_connect::action::{
+    ActionPolicyDecision, ActionPolicyEvaluator, ActionTransport, Dispatch,
+    StoreActionPolicyEvaluator,
+};
+use forge_core::account::AccountId;
+use forge_core::action::{
+    ActionActors, ActionClass, ActionDenial, ActionKind, ActionPreview, ActionState, ActorRole,
+    Grant,
+};
 use forge_core::claim::{Actor, Delegation, Scope, Work};
 use forge_core::review::{
     AllowedNow, FourFacts, HostApproval, HostSays, ProofVerifies, ReviewAccount, ReviewInboxItem,
@@ -80,16 +87,30 @@ fn github_actions_require_a_profile_and_permanent_account_id() {
         actor: "operator".into(),
         account: account.into(),
     };
-    let wrong_store = Server::bind_with_actions(addr, &db.0, identity("github:github.com:42"));
+    let wrong_store = Server::bind_with_actions(
+        addr,
+        &db.0,
+        identity("github:github.com:42"),
+        Box::new(StoreActionPolicyEvaluator::new(&db.0)),
+    );
     assert_eq!(
         wrong_store.err().unwrap().kind(),
         io::ErrorKind::InvalidInput
     );
-    let login = Server::bind_with_actions(addr, profile.database(), identity("octocat"));
+    let login = Server::bind_with_actions(
+        addr,
+        profile.database(),
+        identity("octocat"),
+        Box::new(StoreActionPolicyEvaluator::new(profile.database())),
+    );
     assert_eq!(login.err().unwrap().kind(), io::ErrorKind::InvalidInput);
-    let server =
-        Server::bind_with_actions(addr, profile.database(), identity("GitHub:GitHub.com:42"))
-            .unwrap();
+    let server = Server::bind_with_actions(
+        addr,
+        profile.database(),
+        identity("GitHub:GitHub.com:42"),
+        Box::new(StoreActionPolicyEvaluator::new(profile.database())),
+    )
+    .unwrap();
     assert!(server.state.actions.is_some());
     server.shutdown().unwrap();
 }
@@ -108,6 +129,7 @@ fn hosted_repo_reads_allow_session_actor_names_with_spaces() {
             actor: "Alice Smith".into(),
             account: "GitHub:GitHub.com:42".into(),
         },
+        Box::new(StoreActionPolicyEvaluator::new(profile.database())),
     )
     .unwrap();
     assert_eq!(get(&server, "/v1/repos")["data"]["items"], json!([]));
@@ -725,6 +747,46 @@ impl ActionTransport for Mock {
     }
 }
 
+struct AllowAllPolicy;
+
+impl ActionPolicyEvaluator for AllowAllPolicy {
+    fn evaluate(
+        &self,
+        _preview: &ActionPreview,
+        _actors: &ActionActors,
+    ) -> std::result::Result<ActionPolicyDecision, TransportError> {
+        Ok(ActionPolicyDecision {
+            permission_allowed: true,
+            policy_allowed: true,
+        })
+    }
+}
+
+struct FlippingPolicy {
+    calls: Arc<AtomicUsize>,
+    deny_from_call: usize,
+    fail_from_call: Option<usize>,
+}
+
+impl ActionPolicyEvaluator for FlippingPolicy {
+    fn evaluate(
+        &self,
+        _preview: &ActionPreview,
+        _actors: &ActionActors,
+    ) -> std::result::Result<ActionPolicyDecision, TransportError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(fail_at) = self.fail_from_call
+            && call >= fail_at
+        {
+            return Err(TransportError::Failed("policy backend unreachable".into()));
+        }
+        Ok(ActionPolicyDecision {
+            permission_allowed: true,
+            policy_allowed: call < self.deny_from_call,
+        })
+    }
+}
+
 #[test]
 fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     let db = Database::new();
@@ -739,6 +801,7 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
                     account: "login".into(),
                 },
                 Box::new(Mock(Arc::clone(&sends))),
+                Box::new(AllowAllPolicy),
             )),
         )
         .unwrap()
@@ -817,4 +880,189 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn actions_endpoint_supersedes_on_presend_policy_denial_and_fails_closed_on_error() {
+    let db = Database::new();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    forge_connect::action::ActionPipeline::new(&mut store, &Mock(Arc::clone(&sends)))
+        .create_grant(
+            &Grant {
+                id: "grant".into(),
+                actor: "bot".into(),
+                repository: "org/repo".into(),
+                max_class: ActionClass::A1,
+                kinds: vec![ActionKind::AddLabel],
+                expires_at_ms: i64::MAX,
+                rate_limit_count: 5,
+                rate_limit_window_ms: 60000,
+                issued_by: "alice".into(),
+                issued_by_role: ActorRole::Human,
+            },
+            claims::now_ms(),
+        )
+        .unwrap();
+    drop(store);
+
+    let post = |server: &Server, key: &str, body: &Value| {
+        let body = body.to_string();
+        request(
+            server,
+            &format!(
+                "{}Idempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                head(server, "POST", "/api/v1/actions"),
+                body.len()
+            ),
+        )
+    };
+    let input = json!({
+        "kind": "add_label",
+        "repository": "org/repo",
+        "subject": "pull/42",
+        "expected_revision": "head",
+        "label": "ready",
+        "grant_id": "grant"
+    });
+
+    // Policy allows drafting/preview/pre-approval (calls 1..=3) and denies on pre-send recheck (call 4).
+    let deny_calls = Arc::new(AtomicUsize::new(0));
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(actions::Actions::new(
+            ActionIdentity {
+                actor: "bot".into(),
+                account: "login".into(),
+            },
+            Box::new(Mock(Arc::clone(&sends))),
+            Box::new(FlippingPolicy {
+                calls: Arc::clone(&deny_calls),
+                deny_from_call: 4,
+                fail_from_call: None,
+            }),
+        )),
+    )
+    .unwrap();
+    let denied = post(&server, "policy-flipped", &input);
+    assert_eq!(denied.0, 403, "{}", denied.2);
+    let fault: Value = serde_json::from_str(&denied.2).unwrap();
+    assert_eq!(fault["error"]["code"], "action_refused");
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+    assert!(deny_calls.load(Ordering::SeqCst) >= 4);
+    server.shutdown().unwrap();
+
+    let store = SqliteStore::open_readonly(&db.0).unwrap();
+    let record = store
+        .get_action_by_idempotency_key("policy-flipped")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.state, ActionState::Superseded.as_str());
+    assert_eq!(
+        record.outcome.as_deref(),
+        Some(ActionDenial::Policy.reason())
+    );
+    drop(store);
+
+    // Evaluator returns an error during pre-send recheck (call 4) -> fail closed without sending.
+    let err_calls = Arc::new(AtomicUsize::new(0));
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(actions::Actions::new(
+            ActionIdentity {
+                actor: "bot".into(),
+                account: "login".into(),
+            },
+            Box::new(Mock(Arc::clone(&sends))),
+            Box::new(FlippingPolicy {
+                calls: Arc::clone(&err_calls),
+                deny_from_call: usize::MAX,
+                fail_from_call: Some(4),
+            }),
+        )),
+    )
+    .unwrap();
+    let failed = post(&server, "policy-error", &input);
+    assert_eq!(failed.0, 503, "{}", failed.2);
+    let fault: Value = serde_json::from_str(&failed.2).unwrap();
+    assert_eq!(fault["error"]["code"], "action_unavailable");
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+    assert!(err_calls.load(Ordering::SeqCst) >= 4);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn store_action_policy_evaluator_tracks_live_profile_and_fails_closed() {
+    let db = Database::new();
+    let profile = forge_store::profile::Profile::new(db.0.parent().unwrap(), "work").unwrap();
+    let account = AccountId::parse("github:github.com:42").unwrap();
+    let preview = forge_connect::action::AddLabelAction {
+        repository: "org/repo".into(),
+        subject: forge_connect::action::GitHubSubject::PullRequest(7),
+        label: "ready".into(),
+    }
+    .preview(&account.to_string(), "head", "k1");
+    let actors = ActionActors {
+        initiator: "bot".into(),
+        agent: None,
+        executor: "sup serve".into(),
+        account: account.to_string(),
+    };
+
+    // Missing database fails closed with an error.
+    let evaluator = StoreActionPolicyEvaluator::new(profile.database());
+    assert!(evaluator.evaluate(&preview, &actors).is_err());
+
+    // Open profile store without an active account -> permission denied.
+    let mut store = SqliteStore::open(profile.database()).unwrap();
+    let decision = evaluator.evaluate(&preview, &actors).unwrap();
+    assert_eq!(
+        decision,
+        ActionPolicyDecision {
+            permission_allowed: false,
+            policy_allowed: true,
+        }
+    );
+
+    // Activate account and bind repository -> both allowed.
+    store.activate_account(&account).unwrap();
+    store.bind_repository("org/repo", &account).unwrap();
+    assert_eq!(
+        evaluator.evaluate(&preview, &actors).unwrap(),
+        ActionPolicyDecision {
+            permission_allowed: true,
+            policy_allowed: true,
+        }
+    );
+
+    // Disconnect account -> permission immediately denied.
+    store.disconnect_account(&account).unwrap();
+    assert_eq!(
+        evaluator.evaluate(&preview, &actors).unwrap(),
+        ActionPolicyDecision {
+            permission_allowed: false,
+            policy_allowed: true,
+        }
+    );
+
+    // Re-activate and stop automation -> policy immediately denied.
+    store.activate_account(&account).unwrap();
+    drop(store);
+    SqliteStore::stop_at_path(
+        &profile.database(),
+        claims::now_ms(),
+        "operator",
+        "test stop",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        evaluator.evaluate(&preview, &actors).unwrap(),
+        ActionPolicyDecision {
+            permission_allowed: true,
+            policy_allowed: false,
+        }
+    );
 }

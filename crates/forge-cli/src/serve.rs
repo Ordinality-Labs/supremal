@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use forge_core::git_http::GitTransferLimits;
-use forge_server::api::{ActionIdentity, Server};
+use forge_server::api::{ActionIdentity, Server, StoreActionPolicyEvaluator};
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
 };
@@ -60,14 +60,18 @@ pub fn run(args: &[String]) -> ExitCode {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
     let server = match (actor, account) {
         (None, None) => Server::bind(addr, db),
-        (Some(actor), Some(account)) => Server::bind_with_actions(
-            addr,
-            db,
-            ActionIdentity {
-                actor: actor.clone(),
-                account: account.clone(),
-            },
-        ),
+        (Some(actor), Some(account)) => {
+            let policy = Box::new(StoreActionPolicyEvaluator::new(db.clone()));
+            Server::bind_with_actions(
+                addr,
+                db,
+                ActionIdentity {
+                    actor: actor.clone(),
+                    account: account.clone(),
+                },
+                policy,
+            )
+        }
         _ => return usage(),
     };
     let server = match server {

@@ -25,6 +25,9 @@ use http::{Fault, Request, Result, decode};
 
 pub use actions::ActionIdentity;
 pub use contract::openapi_document;
+pub use forge_connect::action::{
+    ActionPolicyDecision, ActionPolicyEvaluator, StoreActionPolicyEvaluator,
+};
 
 const POLL: Duration = Duration::from_millis(50);
 const BACKUP_POLL: Duration = Duration::from_secs(5);
@@ -53,14 +56,20 @@ impl Server {
         Self::start(addr, db.as_ref(), None)
     }
 
-    /// Bind a write-enabled session to a trusted, launch-time actor and account.
+    /// Bind a write-enabled session to a trusted, launch-time actor, account,
+    /// and live policy evaluator.
     pub fn bind_with_actions(
         addr: SocketAddr,
         db: impl AsRef<Path>,
         identity: ActionIdentity,
+        policy: Box<dyn ActionPolicyEvaluator + Send + Sync>,
     ) -> io::Result<Self> {
         let db = db.as_ref();
-        Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
+        Self::start(
+            addr,
+            db,
+            Some(actions::Actions::github(identity, db, policy)?),
+        )
     }
 
     fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {

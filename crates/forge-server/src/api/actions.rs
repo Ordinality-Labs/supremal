@@ -5,8 +5,8 @@ use std::sync::Mutex;
 
 use forge_connect::GhCliTransport;
 use forge_connect::action::{
-    ActionConditions, ActionPipeline, ActionRequest, ActionTransport, AddLabelAction,
-    GhCliActionTransport, GitHubSubject,
+    ActionConditions, ActionPipeline, ActionPolicyEvaluator, ActionRequest, ActionTransport,
+    AddLabelAction, GhCliActionTransport, GitHubSubject,
 };
 use forge_core::account::AccountId;
 use forge_core::action::{ActionActors, ActionState};
@@ -26,6 +26,7 @@ pub struct ActionIdentity {
 pub(super) struct Actions {
     identity: ActionIdentity,
     transport: Box<dyn ActionTransport + Send + Sync>,
+    policy: Box<dyn ActionPolicyEvaluator + Send + Sync>,
     serial: Mutex<()>,
 }
 
@@ -34,7 +35,11 @@ impl Actions {
         &self.identity.actor
     }
 
-    pub fn github(mut identity: ActionIdentity, db: &Path) -> io::Result<Self> {
+    pub fn github(
+        mut identity: ActionIdentity,
+        db: &Path,
+        policy: Box<dyn ActionPolicyEvaluator + Send + Sync>,
+    ) -> io::Result<Self> {
         let profile = Profile::from_database(db).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -53,16 +58,19 @@ impl Actions {
         Ok(Self::new(
             identity,
             Box::new(GhCliActionTransport::new(transport)),
+            policy,
         ))
     }
 
     pub fn new(
         identity: ActionIdentity,
         transport: Box<dyn ActionTransport + Send + Sync>,
+        policy: Box<dyn ActionPolicyEvaluator + Send + Sync>,
     ) -> Self {
         Self {
             identity,
             transport,
+            policy,
             serial: Mutex::new(()),
         }
     }
@@ -150,11 +158,12 @@ pub(super) fn submit(
         }
     }
     let record = ActionPipeline::new(&mut store, actions.transport.as_ref())
-        .execute(&request, |_| {
+        .execute(&request, |preview| {
+            let decision = actions.policy.evaluate(preview, &request.actors)?;
             Ok(ActionConditions {
                 now_ms: claims::now_ms(),
-                permission_allowed: true,
-                policy_allowed: true,
+                permission_allowed: decision.permission_allowed,
+                policy_allowed: decision.policy_allowed,
             })
         })
         .map_err(|_| unavailable())?;

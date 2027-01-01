@@ -4,9 +4,11 @@ mod github;
 
 use std::fmt;
 use std::io::Read;
+use std::path::PathBuf;
 use std::process::{Child, ExitStatus};
 use std::time::Duration;
 
+use forge_core::account::AccountId;
 use forge_core::action::{
     ActionActors, ActionClass, ActionDenial, ActionKind, ActionPreview, ActionState, ActorRole,
     Authorization, AuthorizationCheck, Grant, GrantError, HumanApproval, authorize_and_recheck,
@@ -125,6 +127,72 @@ pub struct ActionConditions {
     pub now_ms: i64,
     pub permission_allowed: bool,
     pub policy_allowed: bool,
+}
+
+/// Live local permission and policy decision for an action check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionPolicyDecision {
+    pub permission_allowed: bool,
+    pub policy_allowed: bool,
+}
+
+/// Evaluates live local permission and policy for an action at each check.
+///
+/// Implementations must fail closed by returning an error whenever policy or
+/// permission state cannot be read.
+pub trait ActionPolicyEvaluator {
+    fn evaluate(
+        &self,
+        preview: &ActionPreview,
+        actors: &ActionActors,
+    ) -> Result<ActionPolicyDecision, TransportError>;
+}
+
+/// Fail-closed [`ActionPolicyEvaluator`] backed by a local profile SQLite store.
+///
+/// Re-reads automation stop state and profile repository-account bindings on
+/// every check, failing closed whenever the store cannot be opened or read.
+pub struct StoreActionPolicyEvaluator {
+    db: PathBuf,
+}
+
+impl StoreActionPolicyEvaluator {
+    pub fn new(db: impl Into<PathBuf>) -> Self {
+        Self { db: db.into() }
+    }
+}
+
+impl ActionPolicyEvaluator for StoreActionPolicyEvaluator {
+    fn evaluate(
+        &self,
+        preview: &ActionPreview,
+        actors: &ActionActors,
+    ) -> Result<ActionPolicyDecision, TransportError> {
+        let store = SqliteStore::open_readonly(&self.db)
+            .map_err(|error| TransportError::Failed(format!("policy store unreadable: {error}")))?;
+        let policy_allowed = !store
+            .is_automation_stopped()
+            .map_err(|error| TransportError::Failed(format!("policy state unreadable: {error}")))?;
+        let permission_allowed = if actors.account != preview.account {
+            false
+        } else if let Some(account) = AccountId::parse(&preview.account) {
+            match store.resolve_repository_account(&account, &preview.target.repository) {
+                Ok(resolved) => resolved == account,
+                Err(StoreError::InvalidInput(_)) => false,
+                Err(error) => {
+                    return Err(TransportError::Failed(format!(
+                        "permission state unreadable: {error}"
+                    )));
+                }
+            }
+        } else {
+            false
+        };
+        Ok(ActionPolicyDecision {
+            permission_allowed,
+            policy_allowed,
+        })
+    }
 }
 
 #[derive(Debug)]

@@ -5,14 +5,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use forge_connect::TransportError;
-use forge_connect::action::Dispatch;
+use forge_connect::action::{ActionConditions, Dispatch};
 use forge_connect::ci_evidence::CommitObject;
 use forge_connect::github_actions::{
     DispatchError, EvidenceBindingPolicy, GITHUB_ACTIONS_REPORTER, GitHubActionsDispatcher,
     GitHubActionsTransport, WorkflowDispatchRequest, WorkflowJobSummary, WorkflowRunSummary,
     parse_iso8601_ms,
 };
-use forge_core::action::{ActionActors, ActionClass, ActionKind, ActionState, ActorRole, Grant};
+use forge_core::action::{
+    ActionActors, ActionClass, ActionDenial, ActionKind, ActionPreview, ActionState, ActorRole,
+    Grant,
+};
 use forge_core::ci_evidence::{CheckBinding, ReporterTrust};
 use forge_core::routing::{
     Destination, HardLimitViolation, JobRequirements, Network, RunnerDestination, TrustClass,
@@ -428,8 +431,18 @@ fn sample_request(action_id: &str, grant_id: Option<&str>) -> WorkflowDispatchRe
         preferred_order: vec!["ord-local".into()],
         actors: actors(),
         grant_id: grant_id.map(str::to_owned),
-        now_ms: NOW,
-        policy_allowed: true,
+    }
+}
+
+fn live_conditions(
+    now_ms: i64,
+) -> impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError> {
+    move |_| {
+        Ok(ActionConditions {
+            now_ms,
+            permission_allowed: true,
+            policy_allowed: true,
+        })
     }
 }
 
@@ -522,7 +535,7 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
 
     let req = sample_request("dispatch-1", Some("grant-dispatch"));
     let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
-    let outcome = dispatcher.dispatch(&req).unwrap();
+    let outcome = dispatcher.dispatch(&req, live_conditions(NOW)).unwrap();
 
     assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
     assert_eq!(outcome.chosen.destination_id, "ord-local");
@@ -594,7 +607,7 @@ fn lost_dispatch_reply_confirms_via_readback_without_starting_job_twice() {
 
     let req = sample_request("dispatch-lost-reply", Some("grant-dispatch"));
     let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
-    let outcome = dispatcher.dispatch(&req).unwrap();
+    let outcome = dispatcher.dispatch(&req, live_conditions(NOW)).unwrap();
 
     // Confirmed via read-back with exactly ONE dispatch call — never started twice.
     assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
@@ -617,7 +630,7 @@ fn unreachable_readback_leaves_action_unconfirmed_and_never_retries_blindly() {
 
     let req = sample_request("dispatch-unconfirmed", Some("grant-dispatch"));
     let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
-    let outcome = dispatcher.dispatch(&req).unwrap();
+    let outcome = dispatcher.dispatch(&req, live_conditions(NOW)).unwrap();
 
     assert_eq!(outcome.action.state, ActionState::Unconfirmed.as_str());
     assert_eq!(transport.dispatched_calls.lock().unwrap().len(), 1);
@@ -638,7 +651,7 @@ fn confirmed_absent_dispatch_retries_once_and_succeeds() {
 
     let req = sample_request("dispatch-retry", Some("grant-dispatch"));
     let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
-    let outcome = dispatcher.dispatch(&req).unwrap();
+    let outcome = dispatcher.dispatch(&req, live_conditions(NOW)).unwrap();
 
     assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
     assert_eq!(outcome.run_id, Some(9077));
@@ -660,7 +673,7 @@ fn cancelling_superseded_runs_stops_older_work_and_records_minutes_used() {
     let req = sample_request("dispatch-old", Some("grant-ci"));
     {
         let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
-        let outcome = dispatcher.dispatch(&req).unwrap();
+        let outcome = dispatcher.dispatch(&req, live_conditions(NOW)).unwrap();
         assert_eq!(outcome.run_id, Some(9101));
     }
 
@@ -707,7 +720,7 @@ fn cancelling_superseded_runs_stops_older_work_and_records_minutes_used() {
                 NEW_SHA,
                 &actors(),
                 Some("grant-ci"),
-                NOW + 80_000,
+                live_conditions(NOW + 80_000),
             )
             .unwrap()
     };
@@ -752,7 +765,7 @@ fn fallback_uses_only_destinations_meeting_the_same_hard_limits() {
     let req = sample_request("dispatch-fallback-ok", Some("grant-dispatch"));
     {
         let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
-        let outcome = dispatcher.dispatch(&req).unwrap();
+        let outcome = dispatcher.dispatch(&req, live_conditions(NOW)).unwrap();
         assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
         assert_eq!(outcome.chosen.destination_id, "gh-linux-trusted");
         assert_eq!(outcome.chosen.runner_label, "ubuntu-latest");
@@ -781,7 +794,9 @@ fn fallback_uses_only_destinations_meeting_the_same_hard_limits() {
     let req2 = sample_request("dispatch-fallback-refused", Some("grant-dispatch"));
     let err = {
         let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
-        dispatcher.dispatch(&req2).unwrap_err()
+        dispatcher
+            .dispatch(&req2, live_conditions(NOW))
+            .unwrap_err()
     };
     match err {
         DispatchError::AllEligibleUnavailable {
@@ -819,7 +834,9 @@ fn refuses_without_dispatch_grant_and_supersedes_on_stale_revision() {
     let req_wrong_grant = sample_request("dispatch-no-grant", Some("grant-label-only"));
     {
         let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
-        let outcome = dispatcher.dispatch(&req_wrong_grant).unwrap();
+        let outcome = dispatcher
+            .dispatch(&req_wrong_grant, live_conditions(NOW))
+            .unwrap();
         assert_eq!(outcome.action.state, ActionState::Refused.as_str());
     }
     assert!(transport.dispatched_calls.lock().unwrap().is_empty());
@@ -839,7 +856,9 @@ fn refuses_without_dispatch_grant_and_supersedes_on_stale_revision() {
     let req_stale = sample_request("dispatch-stale", Some("grant-dispatch"));
     {
         let mut dispatcher = GitHubActionsDispatcher::new(&mut temp_stale.store, &transport);
-        let outcome = dispatcher.dispatch(&req_stale).unwrap();
+        let outcome = dispatcher
+            .dispatch(&req_stale, live_conditions(NOW))
+            .unwrap();
         assert_eq!(outcome.action.state, ActionState::Superseded.as_str());
     }
     assert!(transport.dispatched_calls.lock().unwrap().is_empty());
@@ -871,7 +890,7 @@ fn recovery_after_unconfirmed_dispatch_does_not_start_duplicate_run() {
     let req = sample_request("dispatch-recover", Some("grant-dispatch"));
     {
         let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
-        let first = dispatcher.dispatch(&req).unwrap();
+        let first = dispatcher.dispatch(&req, live_conditions(NOW)).unwrap();
         assert_eq!(first.action.state, ActionState::Unconfirmed.as_str());
         assert_eq!(first.run_id, None);
     }
@@ -881,7 +900,7 @@ fn recovery_after_unconfirmed_dispatch_does_not_start_duplicate_run() {
     *transport.fail_list_runs.lock().unwrap() = false;
     {
         let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
-        let second = dispatcher.dispatch(&req).unwrap();
+        let second = dispatcher.dispatch(&req, live_conditions(NOW)).unwrap();
         assert_eq!(second.action.state, ActionState::Confirmed.as_str());
         assert_eq!(second.run_id, Some(9301));
     }
@@ -937,7 +956,7 @@ fn replaying_confirmed_dispatch_preserves_completed_status_and_minutes() {
     };
     {
         let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
-        dispatcher.dispatch(&req).unwrap();
+        dispatcher.dispatch(&req, live_conditions(NOW)).unwrap();
         let followed = dispatcher
             .follow_and_bind("dispatch-replay", &policy, 2, NOW + 130_000)
             .unwrap();
@@ -945,7 +964,7 @@ fn replaying_confirmed_dispatch_preserves_completed_status_and_minutes() {
         assert_eq!(followed.record.minutes_used, 2);
 
         // Replaying the same dispatch must NOT reset status or zero minutes_used.
-        let replayed = dispatcher.dispatch(&req).unwrap();
+        let replayed = dispatcher.dispatch(&req, live_conditions(NOW)).unwrap();
         assert_eq!(replayed.record.status, "completed");
         assert_eq!(replayed.record.conclusion.as_deref(), Some("success"));
         assert_eq!(replayed.record.minutes_used, 2);
@@ -1011,7 +1030,7 @@ fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
     };
     {
         let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
-        let outcome = dispatcher.dispatch(&req).unwrap();
+        let outcome = dispatcher.dispatch(&req, live_conditions(NOW)).unwrap();
         assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
         assert_eq!(outcome.run_id, None);
 
@@ -1024,4 +1043,191 @@ fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
         assert_eq!(followed.record.github_run_id, Some(9001));
         assert_eq!(followed.bound_results.len(), 1);
     }
+}
+
+#[test]
+fn dispatch_supersedes_when_grant_expires_or_policy_flips_between_preview_and_send() {
+    // Case 1: Grant expires between pre-approval and pre-send recheck.
+    let mut temp_expiry = TempStore::new("dispatch-grant-expiry");
+    create_grant(
+        &mut temp_expiry.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    let transport_expiry = FakeGitHubActions::new();
+    let req_expiry = sample_request("dispatch-expiry", Some("grant-dispatch"));
+    let mut checks = 0usize;
+    let outcome = GitHubActionsDispatcher::new(&mut temp_expiry.store, &transport_expiry)
+        .dispatch(&req_expiry, |_| {
+            checks += 1;
+            // Calls 1..=4 cover dispatch_window_start_ms, drafted, previewed, and pre-approval;
+            // call 5 is the pre-send recheck right after read_revision.
+            let now_ms = if checks >= 5 {
+                NOW + 3_600_001
+            } else {
+                NOW + checks as i64
+            };
+            Ok(ActionConditions {
+                now_ms,
+                permission_allowed: true,
+                policy_allowed: true,
+            })
+        })
+        .unwrap();
+    assert_eq!(outcome.action.state, ActionState::Superseded.as_str());
+    assert_eq!(
+        outcome.action.outcome.as_deref(),
+        Some(ActionDenial::Grant.reason())
+    );
+    assert!(transport_expiry.dispatched_calls.lock().unwrap().is_empty());
+
+    // Case 2: Policy flips to false between pre-approval and pre-send recheck.
+    let mut temp_policy = TempStore::new("dispatch-policy-flip");
+    create_grant(
+        &mut temp_policy.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    let transport_policy = FakeGitHubActions::new();
+    let req_policy = sample_request("dispatch-policy-flip", Some("grant-dispatch"));
+    let mut checks = 0usize;
+    let outcome = GitHubActionsDispatcher::new(&mut temp_policy.store, &transport_policy)
+        .dispatch(&req_policy, |_| {
+            checks += 1;
+            Ok(ActionConditions {
+                now_ms: NOW + checks as i64,
+                permission_allowed: true,
+                policy_allowed: checks < 5,
+            })
+        })
+        .unwrap();
+    assert_eq!(outcome.action.state, ActionState::Superseded.as_str());
+    assert_eq!(
+        outcome.action.outcome.as_deref(),
+        Some(ActionDenial::Policy.reason())
+    );
+    assert!(transport_policy.dispatched_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn dispatch_fails_closed_when_conditions_error_during_presend_recheck() {
+    let mut temp = TempStore::new("dispatch-conditions-error");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    let transport = FakeGitHubActions::new();
+    let req = sample_request("dispatch-cond-err", Some("grant-dispatch"));
+    let mut checks = 0usize;
+    let err = GitHubActionsDispatcher::new(&mut temp.store, &transport)
+        .dispatch(&req, |_| {
+            checks += 1;
+            if checks >= 5 {
+                return Err(TransportError::Failed(
+                    "policy evaluator unavailable".into(),
+                ));
+            }
+            Ok(ActionConditions {
+                now_ms: NOW + checks as i64,
+                permission_allowed: true,
+                policy_allowed: true,
+            })
+        })
+        .unwrap_err();
+    assert!(matches!(err, DispatchError::Action(_)));
+    assert!(transport.dispatched_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn cancel_superseded_rechecks_live_grant_expiry_policy_and_fails_closed_on_error() {
+    let setup = |name: &str| {
+        let mut temp = TempStore::new(name);
+        create_grant(
+            &mut temp.store,
+            "grant-ci",
+            vec![ActionKind::DispatchJob, ActionKind::CancelJob],
+        );
+        let transport = FakeGitHubActions::new();
+        transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9501)));
+        let req = sample_request("dispatch-to-cancel", Some("grant-ci"));
+        let outcome = GitHubActionsDispatcher::new(&mut temp.store, &transport)
+            .dispatch(&req, live_conditions(NOW))
+            .unwrap();
+        assert_eq!(outcome.run_id, Some(9501));
+        transport
+            .ref_shas
+            .lock()
+            .unwrap()
+            .insert(REF.into(), NEW_SHA.into());
+        (temp, transport)
+    };
+
+    // Case 1: Grant expires between pre-approval and pre-send recheck.
+    let (mut temp_expiry, transport_expiry) = setup("cancel-grant-expiry");
+    let mut checks = 0usize;
+    let cancelled = GitHubActionsDispatcher::new(&mut temp_expiry.store, &transport_expiry)
+        .cancel_superseded(REPO, REF, NEW_SHA, &actors(), Some("grant-ci"), |_| {
+            checks += 1;
+            // Calls 1..=3 cover drafted, previewed, and pre-approval;
+            // call 4 is the pre-send recheck right after read_revision.
+            let now_ms = if checks >= 4 {
+                NOW + 3_600_001
+            } else {
+                NOW + 10_000 + checks as i64
+            };
+            Ok(ActionConditions {
+                now_ms,
+                permission_allowed: true,
+                policy_allowed: true,
+            })
+        })
+        .unwrap();
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(cancelled[0].action.state, ActionState::Superseded.as_str());
+    assert_eq!(
+        cancelled[0].action.outcome.as_deref(),
+        Some(ActionDenial::Grant.reason())
+    );
+    assert!(transport_expiry.cancelled_runs.lock().unwrap().is_empty());
+
+    // Case 2: Policy flips to false between pre-approval and pre-send recheck.
+    let (mut temp_policy, transport_policy) = setup("cancel-policy-flip");
+    let mut checks = 0usize;
+    let cancelled = GitHubActionsDispatcher::new(&mut temp_policy.store, &transport_policy)
+        .cancel_superseded(REPO, REF, NEW_SHA, &actors(), Some("grant-ci"), |_| {
+            checks += 1;
+            Ok(ActionConditions {
+                now_ms: NOW + 10_000 + checks as i64,
+                permission_allowed: true,
+                policy_allowed: checks < 4,
+            })
+        })
+        .unwrap();
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(cancelled[0].action.state, ActionState::Superseded.as_str());
+    assert_eq!(
+        cancelled[0].action.outcome.as_deref(),
+        Some(ActionDenial::Policy.reason())
+    );
+    assert!(transport_policy.cancelled_runs.lock().unwrap().is_empty());
+
+    // Case 3: Evaluator error during pre-send recheck aborts without cancelling on host.
+    let (mut temp_err, transport_err) = setup("cancel-cond-err");
+    let mut checks = 0usize;
+    let err = GitHubActionsDispatcher::new(&mut temp_err.store, &transport_err)
+        .cancel_superseded(REPO, REF, NEW_SHA, &actors(), Some("grant-ci"), |_| {
+            checks += 1;
+            if checks >= 4 {
+                return Err(TransportError::Failed("policy evaluator failed".into()));
+            }
+            Ok(ActionConditions {
+                now_ms: NOW + 10_000 + checks as i64,
+                permission_allowed: true,
+                policy_allowed: true,
+            })
+        })
+        .unwrap_err();
+    assert!(matches!(err, DispatchError::Action(_)));
+    assert!(transport_err.cancelled_runs.lock().unwrap().is_empty());
 }

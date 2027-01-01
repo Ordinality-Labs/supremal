@@ -414,8 +414,6 @@ pub struct WorkflowDispatchRequest {
     pub preferred_order: Vec<String>,
     pub actors: ActionActors,
     pub grant_id: Option<String>,
-    pub now_ms: i64,
-    pub policy_allowed: bool,
 }
 
 /// Result of dispatching a workflow through the action pipeline.
@@ -510,11 +508,46 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         Self { store, transport }
     }
 
+    fn dispatch_preview(
+        &self,
+        request: &WorkflowDispatchRequest,
+        chosen: &EligibleRunner,
+    ) -> ActionPreview {
+        let idempotency_key = format!(
+            "gh-dispatch:{}:{}:{}:{}:{}",
+            request.repository,
+            request.workflow,
+            request.target_ref,
+            request.expected_revision,
+            chosen.runner_label
+        );
+        ActionPreview {
+            account: self.transport.account().to_owned(),
+            target: ActionTarget {
+                repository: request.repository.clone(),
+                subject: request.target_ref.clone(),
+            },
+            expected_revision: request.expected_revision.clone(),
+            effect: format!(
+                "dispatch {} on {} with inputs.runner={}",
+                request.workflow, request.target_ref, chosen.runner_label
+            ),
+            cost: format!(
+                "runs workflow on {} ({} micro-USD/min)",
+                chosen.destination_id, chosen.price_per_min_micro_usd
+            ),
+            action_class: ActionKind::DispatchJob.class(),
+            action_kind: ActionKind::DispatchJob,
+            idempotency_key,
+        }
+    }
+
     /// Dispatch a workflow run through [`ActionPipeline`], passing `inputs.runner`
     /// and falling back ONLY to destinations that satisfy every hard limit.
     pub fn dispatch(
         &mut self,
         request: &WorkflowDispatchRequest,
+        mut conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
     ) -> Result<DispatchOutcome, DispatchError> {
         validate_repo(&request.repository)?;
         validate_workflow(&request.workflow)?;
@@ -545,21 +578,6 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                     "action id belongs to a different intent",
                 )));
             }
-            if rec.github_run_id.is_none() {
-                let empty = HashSet::new();
-                if let Ok(Some(run)) = find_dispatched_run(
-                    self.transport,
-                    &rec.repository,
-                    &rec.workflow,
-                    &rec.head_sha,
-                    rec.created_at_ms,
-                    &empty,
-                ) {
-                    rec.github_run_id = Some(run.id);
-                    rec.updated_at_ms = request.now_ms;
-                    self.store.upsert_dispatched_run(&rec)?;
-                }
-            }
             let chosen = plan
                 .eligible
                 .iter()
@@ -573,6 +591,22 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                     reliability_bps: 0,
                     price_per_min_micro_usd: 0,
                 });
+            if rec.github_run_id.is_none() {
+                let empty = HashSet::new();
+                if let Ok(Some(run)) = find_dispatched_run(
+                    self.transport,
+                    &rec.repository,
+                    &rec.workflow,
+                    &rec.head_sha,
+                    rec.created_at_ms,
+                    &empty,
+                ) {
+                    let preview = self.dispatch_preview(request, &chosen);
+                    rec.github_run_id = Some(run.id);
+                    rec.updated_at_ms = conditions(&preview)?.now_ms;
+                    self.store.upsert_dispatched_run(&rec)?;
+                }
+            }
             return Ok(DispatchOutcome {
                 action: act.clone(),
                 run_id: rec.github_run_id,
@@ -582,12 +616,6 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 record: rec,
             });
         }
-
-        let dispatch_window_start_ms = existing_record
-            .as_ref()
-            .map(|rec| rec.created_at_ms)
-            .or_else(|| existing_action.as_ref().map(|act| act.created_at_ms))
-            .unwrap_or(request.now_ms);
 
         let mut skipped_unavailable = Vec::new();
         let chosen = if let Some(ref act) = existing_action {
@@ -679,32 +707,15 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 .collect()
         };
 
-        let idempotency_key = format!(
-            "gh-dispatch:{}:{}:{}:{}:{}",
-            request.repository,
-            request.workflow,
-            request.target_ref,
-            request.expected_revision,
-            chosen.runner_label
-        );
-        let preview = ActionPreview {
-            account: self.transport.account().to_owned(),
-            target: ActionTarget {
-                repository: request.repository.clone(),
-                subject: request.target_ref.clone(),
-            },
-            expected_revision: request.expected_revision.clone(),
-            effect: format!(
-                "dispatch {} on {} with inputs.runner={}",
-                request.workflow, request.target_ref, chosen.runner_label
-            ),
-            cost: format!(
-                "runs workflow on {} ({} micro-USD/min)",
-                chosen.destination_id, chosen.price_per_min_micro_usd
-            ),
-            action_class: ActionKind::DispatchJob.class(),
-            action_kind: ActionKind::DispatchJob,
-            idempotency_key: idempotency_key.clone(),
+        let preview = self.dispatch_preview(request, &chosen);
+        let idempotency_key = preview.idempotency_key.clone();
+        let dispatch_window_start_ms = match existing_record
+            .as_ref()
+            .map(|rec| rec.created_at_ms)
+            .or_else(|| existing_action.as_ref().map(|act| act.created_at_ms))
+        {
+            Some(ts) => ts,
+            None => conditions(&preview)?.now_ms,
         };
 
         let action_request = ActionRequest {
@@ -724,15 +735,8 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             observed_run_id: RefCell::new(None),
         };
 
-        let policy_allowed = request.policy_allowed;
-        let now_ms = request.now_ms;
-        let action = ActionPipeline::new(self.store, &adapter).execute(&action_request, |_| {
-            Ok(ActionConditions {
-                now_ms,
-                policy_allowed,
-                permission_allowed: true,
-            })
-        })?;
+        let action =
+            ActionPipeline::new(self.store, &adapter).execute(&action_request, &mut conditions)?;
 
         let parsed_state = ActionState::parse(&action.state);
         let mut run_id = existing_record
@@ -762,15 +766,28 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         };
 
         let record = if let Some(mut prev) = existing_record {
-            if prev.github_run_id.is_none() {
+            let mut updated = false;
+            if prev.github_run_id.is_none() && run_id.is_some() {
                 prev.github_run_id = run_id;
+                updated = true;
             }
             if prev.status == "unconfirmed" && parsed_state == Some(ActionState::Confirmed) {
                 prev.status = "dispatched".to_owned();
-                prev.updated_at_ms = request.now_ms;
+                updated = true;
+            }
+            if updated {
+                prev.updated_at_ms = conditions(&action_request.preview)?.now_ms;
             }
             prev
         } else {
+            let updated_at_ms = if matches!(
+                parsed_state,
+                Some(ActionState::Confirmed | ActionState::Unconfirmed)
+            ) {
+                conditions(&action_request.preview)?.now_ms
+            } else {
+                action.updated_at_ms
+            };
             DispatchedRunRecord {
                 id: request.action_id.clone(),
                 idempotency_key,
@@ -787,7 +804,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 duration_secs: 0,
                 minutes_used: 0,
                 created_at_ms: dispatch_window_start_ms,
-                updated_at_ms: request.now_ms,
+                updated_at_ms,
             }
         };
         if matches!(
@@ -956,7 +973,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         current_revision: &str,
         actors: &ActionActors,
         grant_id: Option<&str>,
-        now_ms: i64,
+        mut conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
     ) -> Result<Vec<CancelledRunOutcome>, DispatchError> {
         validate_repo(repository)?;
         let active_records = self
@@ -1012,13 +1029,8 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 transport: self.transport,
                 run_id,
             };
-            let action = ActionPipeline::new(self.store, &adapter).execute(&request, |_| {
-                Ok(ActionConditions {
-                    now_ms,
-                    policy_allowed: true,
-                    permission_allowed: true,
-                })
-            })?;
+            let action =
+                ActionPipeline::new(self.store, &adapter).execute(&request, &mut conditions)?;
 
             let (duration_secs, minutes_used) =
                 if ActionState::parse(&action.state) == Some(ActionState::Confirmed) {
@@ -1026,12 +1038,13 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                     let jobs = self.transport.list_run_jobs(repository, run_id)?;
                     let (secs, mins) = compute_run_usage(&run, &jobs);
                     if run.status == "completed" && run.conclusion.as_deref() == Some("cancelled") {
+                        let cancelled_at_ms = conditions(&request.preview)?.now_ms;
                         self.store.record_run_cancellation(
                             run_id,
                             current_revision,
                             secs,
                             mins,
-                            now_ms,
+                            cancelled_at_ms,
                         )?;
                     } else if let Some(mut rec) = active_records
                         .iter()
@@ -1047,7 +1060,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                         }
                         rec.duration_secs = secs;
                         rec.minutes_used = mins;
-                        rec.updated_at_ms = now_ms;
+                        rec.updated_at_ms = conditions(&request.preview)?.now_ms;
                         self.store.upsert_dispatched_run(&rec)?;
                     }
                     (secs, mins)
@@ -1069,7 +1082,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                             rec.conclusion = run.conclusion.clone();
                             rec.duration_secs = secs;
                             rec.minutes_used = mins;
-                            rec.updated_at_ms = now_ms;
+                            rec.updated_at_ms = conditions(&request.preview)?.now_ms;
                             self.store.upsert_dispatched_run(&rec)?;
                         }
                         (secs, mins)
