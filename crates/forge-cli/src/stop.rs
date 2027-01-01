@@ -5,13 +5,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_connect::stop::{StopReport, stop_all_automation};
 use forge_core::action::ActorRole;
-use forge_store::SqliteStore;
+use forge_store::{SqliteStore, StoreError};
 use serde_json::json;
 
-use super::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, SCHEMA, redact_secrets};
+use super::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, SCHEMA, redact_secrets};
 
-fn automation_store_path() -> PathBuf {
-    SqliteStore::configured_path().unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH))
+fn automation_store_path() -> Result<PathBuf, StoreError> {
+    SqliteStore::resolve_path(None)
 }
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
@@ -32,12 +32,13 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             _ => return usage(),
         }
     }
-    let path = automation_store_path();
     let reason = reason.map_or_else(
         || "stopped by local operator".to_owned(),
         |value| redact_secrets(value),
     );
-    match stop_all_automation(&path, now_ms(), &reason) {
+    let result =
+        automation_store_path().and_then(|path| stop_all_automation(&path, now_ms(), &reason));
+    match result {
         Ok(report) => {
             print_report(&report, json);
             ExitCode::from(EXIT_OK)
@@ -134,7 +135,16 @@ pub(crate) fn resume(args: &[String]) -> ExitCode {
         eprintln!("Usage: sup resume (requires interactive confirmation)");
         return ExitCode::from(EXIT_USAGE);
     }
-    let path = automation_store_path();
+    let path = match automation_store_path() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!(
+                "Could not resume automation: {}",
+                redact_secrets(&error.to_string())
+            );
+            return ExitCode::from(EXIT_FAILED);
+        }
+    };
     print!("Turn automation back on? Type 'resume' to confirm: ");
     let mut answer = String::new();
     if io::stdout().flush().is_err()

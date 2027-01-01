@@ -1,10 +1,9 @@
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use forge_connect::GhCliTransport;
 use forge_core::account::AccountId;
 use forge_store::profile::{CachedRepository, Profile};
-use forge_store::{CURRENT_SCHEMA_VERSION, SqliteStore};
+use forge_store::{CURRENT_SCHEMA_VERSION, SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
@@ -58,8 +57,7 @@ fn execute(
     action: &str,
     params: &[String],
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let root =
-        std::env::var_os("SUP_DATA_DIR").map_or_else(|| PathBuf::from(".supremal"), PathBuf::from);
+    let root = StorageConfig::default_data_root()?;
     let profile = Profile::new(&root, name)?;
     let database = profile.database();
     match (action, params) {

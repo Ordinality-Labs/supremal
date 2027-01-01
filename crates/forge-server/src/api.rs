@@ -70,8 +70,8 @@ impl Server {
                 "API bind address must be loopback",
             ));
         }
-        let storage =
-            StorageConfig::load(&StorageConfig::data_root(Some(db))).map_err(io::Error::other)?;
+        let data_root = StorageConfig::data_root(Some(db)).map_err(io::Error::other)?;
+        let storage = StorageConfig::load(&data_root).map_err(io::Error::other)?;
         let listener = TcpListener::bind(addr)?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -152,9 +152,9 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
             && last_backup_check.is_none_or(|t| t.elapsed() >= BACKUP_POLL)
         {
             last_backup_check = Some(Instant::now());
-            let data_root = StorageConfig::data_root(Some(&state.db));
-            if let Ok(Some(backup_state)) =
-                forge_store::backup::BackupState::load_optional(&data_root)
+            if let Ok(data_root) = StorageConfig::data_root(Some(&state.db))
+                && let Ok(Some(backup_state)) =
+                    forge_store::backup::BackupState::load_optional(&data_root)
                 && backup_state.is_due(claims::now_ms())
                 && backup_running
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -318,9 +318,8 @@ fn reply(
         Doctor => views::doctor(
             SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
             Ok(&state.storage),
-            forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
-                &state.db,
-            ))),
+            StorageConfig::data_root(Some(&state.db))
+                .and_then(|root| forge_store::backup::BackupState::load_optional(&root)),
         ),
         Landing => views::landing_report(),
         OpenApi => openapi_document(),

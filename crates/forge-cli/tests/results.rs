@@ -6,6 +6,11 @@ use serde_json::{Value, json};
 fn run(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_sup"))
         .current_dir(root)
+        .env_remove("SUP_STORE_PATH")
+        .env_remove("SUP_DATA_DIR")
+        .env("HOME", root.join("home"))
+        .env("XDG_DATA_HOME", root.join("xdg"))
+        .env("LOCALAPPDATA", root.join("localappdata"))
         .arg("result")
         .args(args)
         .output()

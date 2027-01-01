@@ -32,7 +32,6 @@ mod web;
 mod why;
 
 const SCHEMA: &str = "ordinality.forge.v1";
-const DEFAULT_STORE_PATH: &str = ".supremal/supremal.db";
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
 const EXIT_INCOMPLETE: u8 = 2;
@@ -371,9 +370,14 @@ fn cmd_incident(json: bool) -> ExitCode {
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {
-    let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
-    let config = StorageConfig::load(&data_root);
-    let backup = forge_store::backup::BackupState::load_optional(&data_root);
+    let (config, backup) = match StorageConfig::data_root(SqliteStore::configured_path().as_deref())
+    {
+        Ok(data_root) => (
+            StorageConfig::load(&data_root),
+            forge_store::backup::BackupState::load_optional(&data_root),
+        ),
+        Err(err) => (Err(err), Ok(None)),
+    };
     let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
     if json {
         println!("{response}");

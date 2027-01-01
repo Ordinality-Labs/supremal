@@ -6,7 +6,7 @@ use forge_store::review::{parse_review_draft, review_draft_json, review_item_jso
 use forge_store::{SqliteStore, StoreError};
 use serde_json::{Map, Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -49,7 +49,7 @@ impl Command {
 
 struct Options {
     command: Command,
-    path: PathBuf,
+    path: Option<PathBuf>,
     values: Value,
     json: bool,
 }
@@ -88,11 +88,9 @@ fn parse(args: &[String]) -> Option<Options> {
             _ => return None,
         }
     }
-    (values.len() == command.fields().len()).then(|| Options {
+    (values.len() == command.fields().len()).then_some(Options {
         command,
-        path: path
-            .or_else(SqliteStore::configured_path)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH)),
+        path,
         values: Value::Object(values),
         json,
     })
@@ -100,10 +98,11 @@ fn parse(args: &[String]) -> Option<Options> {
 
 impl Options {
     fn execute(&self) -> Result<(u8, Value), StoreError> {
+        let path = SqliteStore::resolve_path(self.path.as_deref())?;
         let store = if matches!(self.command, Command::Save | Command::Delete) {
-            SqliteStore::open(&self.path)?
+            SqliteStore::open(&path)?
         } else {
-            SqliteStore::open_readonly(&self.path)?
+            SqliteStore::open_readonly(&path)?
         };
         let id = || self.values["id"].as_str().expect("parsed id");
         let result = match self.command {

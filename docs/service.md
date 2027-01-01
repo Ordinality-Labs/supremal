@@ -4,8 +4,10 @@
 (pass `--bind [::1]:0` for IPv6). It prints its bound address and a new
 session token on startup; use `--json` to read them programmatically. Treat
 the output as a credential and do not send it to logs or shared files. The
-store defaults to `SUP_STORE_PATH` or `.supremal/supremal.db`; override it
-with `--db PATH`.
+store defaults to `SUP_STORE_PATH`, or `supremal.db` under `SUP_DATA_DIR` / the
+OS user data directory (`$XDG_DATA_HOME/supremal` or `$HOME/.local/share/supremal`
+on Linux, `$HOME/Library/Application Support/supremal` on macOS,
+`%LOCALAPPDATA%\supremal` on Windows); override it with `--db PATH`.
 
 Use `Authorization: Bearer <session token>` and the exact bound address as
 the HTTP Host on every request. Cross-origin requests are not supported.

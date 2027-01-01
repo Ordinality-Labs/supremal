@@ -285,19 +285,41 @@ fn stop_rejects_a_missing_configured_database_without_creating_a_latch() {
 fn stop_rejects_a_missing_default_database_without_creating_it() {
     let root =
         std::env::temp_dir().join(format!("sup-missing-default-stop-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let home = root.join("home");
+    let xdg = root.join("xdg");
+    let local_app_data = root.join("localappdata");
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let expected_dir = if cfg!(target_os = "windows") {
+        local_app_data.join("supremal")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Application Support")
+            .join("supremal")
+    } else {
+        xdg.join("supremal")
+    };
+    let expected_db = expected_dir.join("supremal.db");
     let output = Command::new(env!("CARGO_BIN_EXE_sup"))
-        .current_dir(&root)
+        .current_dir(&work)
         .env_remove("SUP_STORE_PATH")
+        .env_remove("SUP_DATA_DIR")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &xdg)
+        .env("LOCALAPPDATA", &local_app_data)
         .args(["stop", "--json"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let error = json["data"]["error"].as_str().unwrap();
-    assert!(error.contains(".supremal/supremal.db"), "{error}");
+    assert!(
+        error.contains(&expected_db.display().to_string()),
+        "expected {expected_db:?} in error: {error}"
+    );
     assert!(error.contains("does not exist"), "{error}");
-    assert!(!root.join(".supremal").exists());
+    assert!(!work.join(".supremal").exists());
+    assert!(!expected_dir.exists());
     std::fs::remove_dir_all(root).unwrap();
 }
 

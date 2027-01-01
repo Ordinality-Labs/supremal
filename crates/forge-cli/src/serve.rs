@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use forge_server::git_http::{
 use forge_store::SqliteStore;
 use serde_json::json;
 
-use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 pub fn run(args: &[String]) -> ExitCode {
     if args.iter().any(|arg| arg == "--git") {
@@ -54,10 +54,21 @@ pub fn run(args: &[String]) -> ExitCode {
     else {
         return usage();
     };
-    let db = db
-        .map(PathBuf::from)
-        .or_else(SqliteStore::configured_path)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+    let db = match SqliteStore::resolve_path(db.map(|p| Path::new(p.as_str()))) {
+        Ok(db) => db,
+        Err(error) => {
+            if json {
+                emit_json(
+                    "serve",
+                    false,
+                    &json!({"error":error.to_string()}).to_string(),
+                );
+            } else {
+                eprintln!("sup serve: {error}");
+            }
+            return ExitCode::from(EXIT_UNREADABLE);
+        }
+    };
     let server = match (actor, account) {
         (None, None) => Server::bind(addr, db),
         (Some(actor), Some(account)) => Server::bind_with_actions(

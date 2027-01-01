@@ -1,18 +1,16 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_core::budget::{Cost, Credit, DAY_MS, Limits, Period, Scope, Usage};
 use forge_store::{
-    StoreError,
+    SqliteStore, StoreError,
     budget::{BudgetStore, Job, JobRequest},
 };
 use serde_json::{Value, json};
 
-use crate::{
-    DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json,
-    redact_secrets,
-};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
 
 const USAGE: &str = "Usage: sup budget <command> [--store PATH] [--json]
   set [--day daily|YYYY-MM-DD] [--repository REPO] [--provider PROVIDER] [--agent AGENT]
@@ -77,7 +75,7 @@ pub fn run(args: &[String]) -> ExitCode {
     ExitCode::from(exit)
 }
 
-fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str)> {
+fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, Option<&'a str>)> {
     let mut opts = BTreeMap::new();
     let mut billed_jobs = Vec::new();
     let mut args = flags.iter().map(String::as_str);
@@ -97,7 +95,7 @@ fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str
             return None;
         }
     }
-    let path = opts.remove("store").unwrap_or(DEFAULT_STORE_PATH);
+    let path = opts.remove("store");
     let request = match command {
         "set" => Request::Set(
             Scope {
@@ -213,7 +211,16 @@ fn now_ms() -> Result<i64, StoreError> {
         .ok_or_else(|| StoreError::InvalidInput("system time is out of range".into()))
 }
 
-fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
+fn execute(request: Request<'_>, explicit_store: Option<&str>) -> Result<Value, StoreError> {
+    let path = SqliteStore::resolve_path(explicit_store.map(Path::new))?;
+    if !path.try_exists()? {
+        match request {
+            Request::List(_) => return Ok(json!({ "budgets": [] })),
+            Request::Credit(_, _, None, _) => return Ok(json!({ "credit": null })),
+            Request::Status(_) => return Err(StoreError::InvalidInput("unknown job ID".into())),
+            _ => {}
+        }
+    }
     let mut store = BudgetStore::open(path)?;
     Ok(match request {
         Request::Set(scope, limits) => json!({ "id": store.set_budget(scope, limits)? }),

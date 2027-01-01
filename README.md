@@ -233,7 +233,10 @@ on the host to revoke its tokens there.
 ## Keep remote accounts in separate profiles
 
 Use a distinct name such as `work` or `personal` for each profile. Profiles
-live under `SUP_DATA_DIR` (default `.supremal`) and do not share account
+live under `SUP_DATA_DIR` (defaulting to the OS user data directory:
+`$XDG_DATA_HOME/supremal` or `$HOME/.local/share/supremal` on Linux,
+`$HOME/Library/Application Support/supremal` on macOS, `%LOCALAPPDATA%\supremal`
+on Windows) and do not share account
 bindings or repository caches. The commands that work on a local clone still
 require no account.
 
@@ -279,8 +282,8 @@ replay-backed answers from `forge_why`; clients cannot supply a file path.
 
 ## Stop automation
 
-`sup stop` and `sup resume` use `.supremal/supremal.db` in the current directory
-by default, like `sup claim`. Set `SUP_STORE_PATH` to the database used by the
+`sup stop` and `sup resume` use `supremal.db` in `SUP_DATA_DIR` or the OS user
+data directory by default, like `sup claim`. Set `SUP_STORE_PATH` to the database used by the
 automation service if it uses a different path. Both commands require an
 existing store. Run `sup stop` (optionally `--reason <text>` or `--json`). The stop
 survives a restart and does not depend on reaching the service or the host. The report
@@ -293,8 +296,9 @@ claims are not restored.
 
 ## Claim work
 
-Claims use `.supremal/supremal.db` in the current directory by default. Pass
-`--store PATH` to share a specific local database. For example:
+Claims use `supremal.db` in `SUP_DATA_DIR` or the OS user data directory by
+default. Pass `SUP_STORE_PATH` or `--store PATH` to share a specific local
+database. For example:
 
 ```sh
 sup delegate --human oncall --agent repair-bot --delegation-id repair-42 --scope incident --repository org/repo --target 42 --ttl-ms 600000 --max-attempts 2

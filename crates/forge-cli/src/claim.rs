@@ -7,9 +7,9 @@ use forge_core::claim::Actor;
 use forge_server::why::WhyReplay;
 use forge_server::{claims, mcp::ClaimSession};
 use forge_store::SqliteStore;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 pub fn run(command: &str, args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
@@ -104,8 +104,11 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
     if values.len() != claims::arguments(command).len() {
         return Err(Usage);
     }
-    let mut store =
-        SqliteStore::open_claims(store.unwrap_or(DEFAULT_STORE_PATH)).map_err(|_| Store)?;
+    let path = SqliteStore::resolve_path(store.map(Path::new)).map_err(|_| Store)?;
+    if command == "claims" && !path.try_exists().map_err(|_| Store)? {
+        return Ok(Some(json!({ "claims": [] })));
+    }
+    let mut store = SqliteStore::open_claims(path).map_err(|_| Store)?;
     if command == "mcp" {
         let session = ClaimSession::new(store, actor);
         let mut session = if let Some(path) = events {

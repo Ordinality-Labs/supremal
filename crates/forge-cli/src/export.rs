@@ -13,7 +13,7 @@ use forge_store::backup::{
 use forge_store::export::{
     ExportOptions, ExportSource, export_bundle, restore_bundle, verify_bundle,
 };
-use forge_store::{SqliteStore, StorageConfig};
+use forge_store::{SqliteStore, StorageConfig, StoreError};
 use serde_json::json;
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
@@ -65,7 +65,10 @@ fn cmd_export(args: &[String]) -> ExitCode {
     let Some(output_dir) = output else {
         return export_usage();
     };
-    let source = resolve_source(data_dir.as_deref(), db.as_deref());
+    let source = match resolve_source(data_dir.as_deref(), db.as_deref()) {
+        Ok(source) => source,
+        Err(err) => return emit_error("export", json_mode, &err.to_string()),
+    };
     match export_bundle(
         &source,
         &output_dir,
@@ -272,7 +275,10 @@ fn cmd_backup_schedule(args: &[String]) -> ExitCode {
         Ok(secs) => secs,
         Err(err) => return emit_error("backup schedule", json_mode, &err.to_string()),
     };
-    let root = resolve_data_root(data_dir.as_deref());
+    let root = match resolve_data_root(data_dir.as_deref()) {
+        Ok(root) => root,
+        Err(err) => return emit_error("backup schedule", json_mode, &err.to_string()),
+    };
     match configure_backup_schedule(&root, interval_secs, &dest, retain, now_ms()) {
         Ok(state) => {
             if json_mode {
@@ -334,7 +340,10 @@ fn cmd_backup_run(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let source = resolve_source(data_dir.as_deref(), db.as_deref());
+    let source = match resolve_source(data_dir.as_deref(), db.as_deref()) {
+        Ok(source) => source,
+        Err(err) => return emit_error("backup run", json_mode, &err.to_string()),
+    };
     match run_scheduled_backup(&source, now_ms(), force, destination.as_deref()) {
         Ok(report) => {
             if json_mode {
@@ -389,7 +398,10 @@ fn cmd_backup_test_restore(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let root = resolve_data_root(data_dir.as_deref());
+    let root = match resolve_data_root(data_dir.as_deref()) {
+        Ok(root) => root,
+        Err(err) => return emit_error("backup test-restore", json_mode, &err.to_string()),
+    };
     match test_restore_backup(&root, bundle.as_deref(), now_ms()) {
         Ok(report) => {
             if json_mode {
@@ -435,7 +447,10 @@ fn cmd_backup_status(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let root = resolve_data_root(data_dir.as_deref());
+    let root = match resolve_data_root(data_dir.as_deref()) {
+        Ok(root) => root,
+        Err(err) => return emit_error("backup status", json_mode, &err.to_string()),
+    };
     match BackupState::load_or_default(&root) {
         Ok(state) => {
             if json_mode {
@@ -490,20 +505,20 @@ fn print_tested_restore_line(state: &BackupState) {
     }
 }
 
-fn resolve_data_root(explicit: Option<&Path>) -> PathBuf {
+fn resolve_data_root(explicit: Option<&Path>) -> Result<PathBuf, StoreError> {
     if let Some(dir) = explicit {
-        return dir.to_path_buf();
+        return Ok(dir.to_path_buf());
     }
     StorageConfig::data_root(SqliteStore::configured_path().as_deref())
 }
 
-fn resolve_source(data_dir: Option<&Path>, db: Option<&Path>) -> ExportSource {
+fn resolve_source(data_dir: Option<&Path>, db: Option<&Path>) -> Result<ExportSource, StoreError> {
     let root = if let Some(dir) = data_dir {
         dir.to_path_buf()
     } else if let Some(db_path) = db {
-        StorageConfig::data_root(Some(db_path))
+        StorageConfig::data_root(Some(db_path))?
     } else {
-        StorageConfig::data_root(SqliteStore::configured_path().as_deref())
+        StorageConfig::data_root(SqliteStore::configured_path().as_deref())?
     };
     let database = db
         .map(Path::to_path_buf)
@@ -515,7 +530,7 @@ fn resolve_source(data_dir: Option<&Path>, db: Option<&Path>) -> ExportSource {
             }
         })
         .unwrap_or_else(|| root.join("supremal.db"));
-    ExportSource::with_database(root, database)
+    Ok(ExportSource::with_database(root, database))
 }
 
 fn next_value<'a>(args: &'a [String], i: &mut usize) -> Option<&'a str> {

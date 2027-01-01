@@ -116,10 +116,17 @@ fn sup_lists_claims_transfers_ownership_and_surfaces_incident_decision() {
 #[test]
 fn stop_without_store_override_revokes_active_default_database_claims() {
     let store = TestStore::new("stop-default");
+    let home = store.0.join("home");
+    let xdg = store.0.join("xdg");
+    let local_app_data = store.0.join("localappdata");
     let run = |args: &[&str], expected: i32| {
         let out = Command::new(env!("CARGO_BIN_EXE_sup"))
             .current_dir(&store.0)
             .env_remove("SUP_STORE_PATH")
+            .env_remove("SUP_DATA_DIR")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &xdg)
+            .env("LOCALAPPDATA", &local_app_data)
             .args(args)
             .arg("--json")
             .output()
@@ -128,6 +135,7 @@ fn stop_without_store_override_revokes_active_default_database_claims() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"].clone()
     };
     run(&[&["delegate"][..], ISSUE].concat(), 0);
+    assert!(!store.0.join(".supremal").exists());
     let claim = run(&[&["claim"][..], CLAIM].concat(), 0);
     assert_eq!(run(&["claims"], 0)["claims"], json!([claim]));
     let stop = run(&["stop"], 0);

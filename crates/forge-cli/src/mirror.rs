@@ -158,7 +158,7 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
         .db
         .map(PathBuf::from)
         .or_else(SqliteStore::configured_path);
-    let root = StorageConfig::data_root(db.as_deref());
+    let root = StorageConfig::data_root(db.as_deref())?;
     let db = db.unwrap_or_else(|| root.join("supremal.db"));
     let mut store = SqliteStore::open(db)?;
     if command == "status" && options.repo.is_none() {

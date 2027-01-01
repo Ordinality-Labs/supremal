@@ -178,11 +178,15 @@ fn invalid_usage_and_missing_trunk_input_have_structured_errors() {
             .unwrap()
             .starts_with("Usage: sup runner")
     );
+    let data_dir = fixture.0.join("data");
     let default = Command::new(env!("CARGO_BIN_EXE_sup"))
         .current_dir(&fixture.0)
+        .env_remove("SUP_STORE_PATH")
+        .env("SUP_DATA_DIR", &data_dir)
         .args(["runner", "list", "--json"])
         .output()
         .unwrap();
     assert!(default.status.success());
-    assert!(fixture.0.join(".supremal/supremal.db").exists());
+    assert!(data_dir.join("supremal.db").exists());
+    assert!(!fixture.0.join(".supremal").exists());
 }

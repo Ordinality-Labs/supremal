@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::Path,
     process::ExitCode,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -11,7 +11,7 @@ use forge_connect::auth::{
 use forge_core::auth::{CredentialRef, CredentialStatus, Provider, identity_scopes};
 use forge_store::SqliteStore;
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, redact_secrets};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, redact_secrets};
 
 struct Clock;
 
@@ -66,10 +66,13 @@ pub fn run(args: &[String]) -> ExitCode {
     if !remainder.is_empty() || (command == "logout" && reference.is_none()) {
         return usage();
     }
-    let path = store
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("SUP_STORE_PATH").map(PathBuf::from))
-        .unwrap_or_else(|| DEFAULT_STORE_PATH.into());
+    let path = match SqliteStore::resolve_path(store.map(Path::new)) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("sup auth: {}", redact_secrets(&error.to_string()));
+            return ExitCode::from(EXIT_FAILED);
+        }
+    };
     let mut secrets = OsCredentialStore;
     let mut http = CurlOAuthTransport;
     let result = match command.as_str() {

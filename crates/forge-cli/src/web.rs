@@ -7,7 +7,7 @@ use forge_server::web::{Views, WebServer};
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let mut args = args.iter();
@@ -60,9 +60,13 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         emit_json("ui", true, &views.to_json().to_string());
         return ExitCode::from(EXIT_OK);
     }
-    let store = store
-        .or_else(SqliteStore::configured_path)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+    let store = match SqliteStore::resolve_path(store.as_deref()) {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("Could not start Supremal UI: {error}");
+            return ExitCode::from(EXIT_FAILED);
+        }
+    };
     match WebServer::bind_with_repositories(port.unwrap_or(0), &views, &store) {
         Ok(server) => {
             println!("Supremal is listening at {}", server.url());

@@ -1,5 +1,4 @@
 use std::io::{self, Write};
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use forge_connect::fixture::{
@@ -7,8 +6,8 @@ use forge_connect::fixture::{
 };
 use forge_connect::{ConnectorScope, GhCliTransport, ListChangedRequest};
 use forge_core::account::AccountId;
-use forge_store::SqliteStore;
 use forge_store::profile::Profile;
+use forge_store::{SqliteStore, StorageConfig};
 use serde_json::Value;
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE};
@@ -74,8 +73,7 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 
 fn record_github(profile: &str, repository: &str) -> Result<Value, Box<dyn std::error::Error>> {
-    let root =
-        std::env::var_os("SUP_DATA_DIR").map_or_else(|| PathBuf::from(".supremal"), PathBuf::from);
+    let root = StorageConfig::default_data_root()?;
     let profile = Profile::new(&root, profile)?;
     let host = AccountId::new("github", "github.com", "0").expect("valid GitHub host");
     let account = SqliteStore::open_readonly(profile.database())?

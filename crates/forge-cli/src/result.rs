@@ -12,8 +12,7 @@ use forge_store::{SqliteStore, StoreError};
 use serde_json::{Value, json};
 
 use crate::{
-    DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE,
-    emit_json, redact_secrets,
+    EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
 };
 
 const USAGE: &str = "Usage: sup result explain --input FILE [--store PATH] [--json]\n\
@@ -30,7 +29,7 @@ enum Command {
 
 struct Options {
     command: Command,
-    store: PathBuf,
+    store: Option<PathBuf>,
     json: bool,
 }
 
@@ -69,7 +68,7 @@ fn parse(args: &[String]) -> Option<Options> {
     };
     Some(Options {
         command,
-        store: store.unwrap_or_else(|| DEFAULT_STORE_PATH.into()),
+        store,
         json,
     })
 }
@@ -249,9 +248,8 @@ fn explain(applicability: Applicability, verdict: &str) -> Outcome {
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
     let (name, json, (exit, data, message)) = if let Some(options) = parse(args) {
-        let outcome = options
-            .command
-            .execute(&options.store)
+        let outcome = SqliteStore::resolve_path(options.store.as_deref())
+            .and_then(|path| options.command.execute(&path))
             .unwrap_or_else(|error| {
                 let message = redact_secrets(&error.to_string());
                 (EXIT_UNREADABLE, json!({"error": message}), message)

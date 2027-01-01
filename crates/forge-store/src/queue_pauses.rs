@@ -175,9 +175,7 @@ impl SqliteStore {
 
 /// Read pause warnings without creating a database or taking the writer lock.
 pub fn queue_pause_warnings() -> Result<Vec<String>, StoreError> {
-    let Some(path) = SqliteStore::configured_path() else {
-        return Ok(Vec::new());
-    };
+    let path = SqliteStore::resolve_path(None)?;
     if !path.try_exists()? {
         return Ok(Vec::new());
     }

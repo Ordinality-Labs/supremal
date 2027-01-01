@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,7 +11,7 @@ use forge_store::runner::{LeaseClaim, RunnerStoreError, wire};
 use forge_store::{SqliteStore, sha256_hex};
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 const USAGE: &str = "Usage: sup runner <command> [--store PATH] [--json]
   register ID TRUST PLATFORM ARCH [TOOL...]
@@ -109,8 +110,8 @@ fn parse_options(args: &[String]) -> Option<Options<'_>> {
 fn execute(args: &[String]) -> Result<Value, Error> {
     let (command, args) = args.split_first().ok_or(Error::Usage)?;
     let Options { store, positional } = parse_options(args).ok_or(Error::Usage)?;
-    let path = store.unwrap_or(DEFAULT_STORE_PATH);
-    let open = || SqliteStore::open(path).map_err(Error::Store);
+    let path = SqliteStore::resolve_path(store.map(Path::new)).map_err(Error::Store)?;
+    let open = || SqliteStore::open(&path).map_err(Error::Store);
     match (command.as_str(), positional.as_slice()) {
         ("register", [id, trust, platform, arch, tools @ ..]) => {
             let trust_class = wire::parse_trust(trust).ok_or(Error::Usage)?;
