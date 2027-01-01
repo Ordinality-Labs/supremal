@@ -11,6 +11,7 @@ use crate::model::{
     CheckEntry, FetchOutcome, ProposalRecord, RevisionRecord, TransportError, TrunkTip,
     merge_revisions,
 };
+use crate::support::RateLimitHeaders;
 
 pub use http::{CurlForgejoTransport, ForgejoHttpResponse, ForgejoHttpTransport};
 
@@ -628,7 +629,14 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
             .request("GET", &self.url(path), None)
             .map_err(ReadError::Transport)?;
         if !(200..300).contains(&response.status) {
-            return Err(ReadError::Http(response.status));
+            return Err(ReadError::Http(
+                response.status,
+                RateLimitHeaders::from_parts(
+                    response.retry_after_seconds,
+                    response.rate_limit_reset_at,
+                    response.rate_limit_remaining,
+                ),
+            ));
         }
         let value = serde_json::from_str(&response.body).map_err(|_| ReadError::Invalid("JSON"))?;
         Ok((value, response.total_count))
@@ -758,7 +766,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
             .request("POST", &self.url(path), Some(body))?;
         if !(200..300).contains(&response.status) {
             return Err(TransportError::Failed(
-                ReadError::Http(response.status).message(),
+                ReadError::Http(response.status, RateLimitHeaders::default()).message(),
             ));
         }
         Ok(response.body)
@@ -795,7 +803,7 @@ struct Page<T> {
 
 enum ReadError {
     Transport(TransportError),
-    Http(u16),
+    Http(u16, RateLimitHeaders),
     Invalid(&'static str),
 }
 
@@ -803,7 +811,7 @@ impl ReadError {
     fn message(&self) -> String {
         match self {
             Self::Transport(err) => err.to_string(),
-            Self::Http(status) => format!("Forgejo/Gitea API returned HTTP {status}"),
+            Self::Http(status, _) => format!("Forgejo/Gitea API returned HTTP {status}"),
             Self::Invalid(kind) => format!("invalid Forgejo/Gitea response: {kind}"),
         }
     }
@@ -812,14 +820,14 @@ impl ReadError {
         let message = self.message();
         match self {
             Self::Transport(err) => outcome_from_transport(err, fetched_at_ms),
-            Self::Http(404) => FetchOutcome::Deleted {
+            Self::Http(404, _) => FetchOutcome::Deleted {
                 target: target.to_owned(),
                 message,
                 fetched_at_ms,
             },
-            Self::Http(429) => FetchOutcome::RateLimited {
-                remaining: 0,
-                reset_at: None,
+            Self::Http(429, rate_limit) => FetchOutcome::RateLimited {
+                remaining: rate_limit.remaining.unwrap_or(0),
+                reset_at: rate_limit.resolve_reset_at(fetched_at_ms),
                 message,
                 fetched_at_ms,
             },

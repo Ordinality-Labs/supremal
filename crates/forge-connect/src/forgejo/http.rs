@@ -4,12 +4,16 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 
 use crate::model::TransportError;
+use crate::support::parse_rate_limit_headers;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgejoHttpResponse {
     pub status: u16,
     pub body: String,
     pub total_count: Option<u64>,
+    pub retry_after_seconds: Option<u64>,
+    pub rate_limit_reset_at: Option<String>,
+    pub rate_limit_remaining: Option<u32>,
 }
 
 pub trait ForgejoHttpTransport {
@@ -147,14 +151,19 @@ fn parse_response(bytes: &[u8]) -> Result<ForgejoHttpResponse, TransportError> {
             response = body;
             continue;
         }
-        let total_count = lines
-            .filter_map(|line| line.split_once(':'))
+        let headers: Vec<(&str, &str)> = lines.filter_map(|line| line.split_once(':')).collect();
+        let total_count = headers
+            .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("x-total-count"))
             .and_then(|(_, count)| count.trim().parse().ok());
+        let rate_limit = parse_rate_limit_headers(headers);
         return Ok(ForgejoHttpResponse {
             status,
             body: body.to_owned(),
             total_count,
+            retry_after_seconds: rate_limit.retry_after_seconds,
+            rate_limit_reset_at: rate_limit.reset_at,
+            rate_limit_remaining: rate_limit.remaining,
         });
     }
     Err(failed("missing HTTP response headers"))
@@ -180,6 +189,17 @@ mod tests {
         assert_eq!(empty.status, 204);
         assert!(empty.body.is_empty());
         assert_eq!(empty.total_count, None);
+
+        let limited = parse_response(
+            b"HTTP/2 429\r\nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT\r\nX-RateLimit-Remaining: 1\r\n\r\n{}",
+        )
+        .expect("rate limited response");
+        assert_eq!(limited.status, 429);
+        assert_eq!(
+            limited.rate_limit_reset_at.as_deref(),
+            Some("2015-10-21T07:28:00Z")
+        );
+        assert_eq!(limited.rate_limit_remaining, Some(1));
     }
 
     #[test]

@@ -14,6 +14,9 @@ use crate::contract::{
     ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
     ListChangedRequest, RecordRef, denied_read, unsupported_action, valid_identifier,
 };
+use crate::support::{
+    BoundedCache, RateLimitHeaders, classify_repository_move, extract_host, verify_bound_account,
+};
 use crate::{FetchOutcome, TransportError};
 
 pub use evidence::{
@@ -36,6 +39,7 @@ pub struct AzureDevOpsConnector<T = CurlAzureTransport> {
     changes: Cache<PageKey, ChangedPage>,
     pull: Cache<PullKey, ConnectorRecord>,
     evidence: Cache<PullKey, AzurePullRequestEvidence>,
+    iterations: BoundedCache<PullKey, Vec<AzureIteration>>,
 }
 
 type PageKey = (ConnectorScope, ListChangedRequest);
@@ -51,11 +55,12 @@ impl<T: AzureHttpTransport> AzureDevOpsConnector<T> {
     pub fn new(transport: T) -> Self {
         Self {
             transport,
-            identity: Cache(None),
-            projects: Cache(None),
-            changes: Cache(None),
-            pull: Cache(None),
-            evidence: Cache(None),
+            identity: Cache::default(),
+            projects: Cache::default(),
+            changes: Cache::default(),
+            pull: Cache::default(),
+            evidence: Cache::default(),
+            iterations: BoundedCache::default(),
         }
     }
 
@@ -104,8 +109,23 @@ impl<T: AzureHttpTransport> Connector for AzureDevOpsConnector<T> {
         );
         let result = read(&mut self.transport, &url).and_then(|(value, _)| {
             let user = &value["authenticatedUser"];
+            let provider_id = identifier(user, "id").ok_or(ReadError::Invalid)?;
+            let mut hosts = vec![HOST];
+            if let Some(scope_host) = extract_host(&scope.host) {
+                hosts.push(scope_host);
+            }
+            if !verify_bound_account(
+                scope.account.as_deref(),
+                "azure-devops",
+                &hosts,
+                &provider_id,
+            ) {
+                return Err(ReadError::ScopeMismatch(
+                    "authenticated user does not match the scoped account",
+                ));
+            }
             Ok(ConnectorIdentity {
-                provider_id: identifier(user, "id").ok_or(ReadError::Invalid)?,
+                provider_id,
                 name: field(user, "providerDisplayName")
                     .or_else(|| field(user, "customDisplayName")),
                 raw_provider: user.clone(),
@@ -358,8 +378,57 @@ fn project_record(raw: &Value) -> Option<ConnectorRecord> {
     })
 }
 
+fn azure_url_org(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.eq_ignore_ascii_case(HOST) {
+        let org = path.split('/').next()?;
+        valid_org(org).then_some(org)
+    } else {
+        let (org, domain) = authority.split_once('.')?;
+        (domain.eq_ignore_ascii_case("visualstudio.com") && valid_org(org)).then_some(org)
+    }
+}
+
 fn pull_record(raw: &Value, scope: &ConnectorScope) -> Option<ConnectorRecord> {
     let number = raw["pullRequestId"].as_u64().filter(|id| *id > 0)?;
+    let selected = scope.repository.as_deref()?;
+    let locator = Locator::parse(scope)?;
+    let (repository, renamed_from, transferred_from) = match &raw["repository"] {
+        Value::Null => (Some(selected.to_owned()), None, None),
+        repo_meta if repo_meta.is_object() => {
+            for key in ["url", "webUrl", "remoteUrl"] {
+                if let Some(url) = repo_meta[key].as_str().filter(|s| !s.is_empty()) {
+                    let url_org = azure_url_org(url)?;
+                    if !url_org.eq_ignore_ascii_case(locator.org) {
+                        return None;
+                    }
+                }
+            }
+            let project_meta = &repo_meta["project"];
+            if !project_meta.is_null() && !project_meta.is_object() {
+                return None;
+            }
+            let observed_project = match project_meta["name"].as_str() {
+                Some(name) if valid_component(name) => name,
+                Some(_) => return None,
+                None => locator.project?,
+            };
+            let observed_repo = match repo_meta["name"].as_str() {
+                Some(name) if valid_component(name) => name,
+                Some(_) => return None,
+                None => locator.repo?,
+            };
+            let canonical = format!("{}/{observed_project}/{observed_repo}", locator.org);
+            let moved = classify_repository_move(selected, &canonical);
+            (
+                Some(moved.repository),
+                moved.renamed_from,
+                moved.transferred_from,
+            )
+        }
+        _ => return None,
+    };
     Some(ConnectorRecord {
         provider_id: number.to_string(),
         kind: "pull_request".to_owned(),
@@ -368,9 +437,9 @@ fn pull_record(raw: &Value, scope: &ConnectorScope) -> Option<ConnectorRecord> {
         state: field(raw, "status"),
         url: field(&raw["_links"]["web"], "href").or_else(|| field(raw, "url")),
         updated_at: field(raw, "lastUpdatedDate").or_else(|| field(raw, "closedDate")),
-        repository: scope.repository.clone(),
-        renamed_from: None,
-        transferred_from: None,
+        repository,
+        renamed_from,
+        transferred_from,
         raw_provider: raw.clone(),
     })
 }
@@ -444,18 +513,19 @@ fn page_outcome(
     }
 }
 
-enum ReadError {
+pub(super) enum ReadError {
     Empty,
     MissingPull,
     Offline,
     Failed,
     Invalid,
+    ScopeMismatch(&'static str),
     Http(u16),
-    RateLimit(Option<u64>),
+    RateLimit(RateLimitHeaders),
 }
 
 impl ReadError {
-    fn message(&self) -> String {
+    pub(super) fn message(&self) -> String {
         match self {
             Self::Empty => "Azure DevOps returned no content".to_owned(),
             Self::MissingPull => {
@@ -466,11 +536,14 @@ impl ReadError {
                 "Azure DevOps request failed; check curl, credentials, and az login".to_owned()
             }
             Self::Invalid => "Azure DevOps returned an invalid response".to_owned(),
+            Self::ScopeMismatch(reason) => (*reason).to_owned(),
             Self::Http(status) => format!("Azure DevOps API returned HTTP {status}"),
-            Self::RateLimit(Some(seconds)) => {
-                format!("Azure DevOps rate limited the request; retry after {seconds}s")
-            }
-            Self::RateLimit(None) => "Azure DevOps rate limited the request".to_owned(),
+            Self::RateLimit(headers) => match headers.retry_after_seconds {
+                Some(seconds) => {
+                    format!("Azure DevOps rate limited the request; retry after {seconds}s")
+                }
+                None => "Azure DevOps rate limited the request".to_owned(),
+            },
         }
     }
 }
@@ -496,19 +569,26 @@ fn read(
         {
             Err(ReadError::MissingPull)
         }
-        429 => Err(ReadError::RateLimit(response.retry_after_seconds)),
+        429 => Err(ReadError::RateLimit(RateLimitHeaders::from_parts(
+            response.retry_after_seconds,
+            response.rate_limit_reset_at,
+            response.rate_limit_remaining,
+        ))),
         status => Err(ReadError::Http(status)),
     }
 }
 
-struct Cache<K, V>(Option<(K, V, i64)>);
+struct Cache<K, V>(BoundedCache<K, V>);
+
+impl<K: Eq, V> Default for Cache<K, V> {
+    fn default() -> Self {
+        Self(BoundedCache::default())
+    }
+}
 
 impl<K: Eq, V: Clone> Cache<K, V> {
     fn get(&self, key: &K) -> Option<(&V, i64)> {
-        self.0
-            .as_ref()
-            .filter(|(stored, _, _)| stored == key)
-            .map(|(_, value, fetched)| (value, *fetched))
+        self.0.get(key)
     }
 
     fn finish(
@@ -520,7 +600,7 @@ impl<K: Eq, V: Clone> Cache<K, V> {
     ) -> FetchOutcome<V> {
         let err = match result {
             Ok(value) => {
-                self.0 = Some((key, value.clone(), now_ms));
+                self.0.insert(key, value.clone(), now_ms);
                 return FetchOutcome::Complete {
                     value,
                     fetched_at_ms: now_ms,
@@ -534,29 +614,23 @@ impl<K: Eq, V: Clone> Cache<K, V> {
                 fetched_at_ms: now_ms,
             },
             ReadError::MissingPull if target.is_some() => {
-                if self.get(&key).is_some() {
-                    self.0 = None;
-                }
+                self.0.remove(&key);
                 FetchOutcome::Deleted {
                     target: target.unwrap_or_default().to_owned(),
                     message,
                     fetched_at_ms: now_ms,
                 }
             }
-            ReadError::RateLimit(_) => FetchOutcome::RateLimited {
-                remaining: 0,
-                reset_at: None,
+            ReadError::RateLimit(rate_limit) => FetchOutcome::RateLimited {
+                remaining: rate_limit.remaining.unwrap_or(0),
+                reset_at: rate_limit.resolve_reset_at(now_ms),
                 message,
                 fetched_at_ms: now_ms,
             },
-            ReadError::Offline => match self.get(&key) {
-                Some((value, fetched)) => FetchOutcome::Stale {
-                    value: value.clone(),
-                    age_ms: now_ms.saturating_sub(fetched).max(0),
-                    reason: message,
-                },
-                None => denied_read(message, now_ms),
-            },
+            ReadError::Offline => self
+                .0
+                .stale_outcome(&key, message.clone(), now_ms)
+                .unwrap_or_else(|| denied_read(message, now_ms)),
             _ => denied_read(message, now_ms),
         }
     }

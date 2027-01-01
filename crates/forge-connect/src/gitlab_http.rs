@@ -2,6 +2,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use crate::TransportError;
+use crate::support::parse_rate_limit_headers;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitLabHttpResponse {
@@ -10,6 +11,9 @@ pub struct GitLabHttpResponse {
     // The empty header marks the final page; absence is not the same thing.
     pub next_page: Option<String>,
     pub location: Option<String>,
+    pub retry_after_seconds: Option<u64>,
+    pub rate_limit_reset_at: Option<String>,
+    pub rate_limit_remaining: Option<u32>,
 }
 
 pub trait GitLabHttpTransport {
@@ -112,7 +116,8 @@ fn parse_response(bytes: &[u8]) -> Result<GitLabHttpResponse, TransportError> {
         let mut next_page = None;
         let mut location = None;
         let mut link_page = None;
-        for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+        let headers: Vec<(&str, &str)> = lines.filter_map(|line| line.split_once(':')).collect();
+        for &(name, value) in &headers {
             if name.eq_ignore_ascii_case("x-next-page") {
                 next_page = Some(value.trim().to_owned());
             } else if name.eq_ignore_ascii_case("location") {
@@ -121,11 +126,15 @@ fn parse_response(bytes: &[u8]) -> Result<GitLabHttpResponse, TransportError> {
                 link_page = link_page.or_else(|| next_link_page(value));
             }
         }
+        let rate_limit = parse_rate_limit_headers(headers);
         return Ok(GitLabHttpResponse {
             status,
             body: body.to_owned(),
             next_page: next_page.or(link_page),
             location,
+            retry_after_seconds: rate_limit.retry_after_seconds,
+            rate_limit_reset_at: rate_limit.reset_at,
+            rate_limit_remaining: rate_limit.remaining,
         });
     }
     Err(failed("missing HTTP response headers"))
@@ -174,5 +183,20 @@ mod tests {
         assert_eq!(linked.next_page.as_deref(), Some("2"));
         assert!(parse_response(b"unframed body").is_err());
         assert!(CurlGitLabTransport::new(Some("token\nurl = bad".into())).is_err());
+
+        let limited = parse_response(
+            b"HTTP/2 429\r\nretry-after: 42\r\nRateLimit-Remaining: 3\r\n\r\n{\"message\":\"slow down\"}",
+        )
+        .unwrap();
+        assert_eq!(limited.status, 429);
+        assert_eq!(limited.retry_after_seconds, Some(42));
+        assert_eq!(limited.rate_limit_remaining, Some(3));
+        assert_eq!(limited.rate_limit_reset_at, None);
+
+        let reset = parse_response(b"HTTP/2 429\r\nRateLimit-Reset: 1767225600\r\n\r\n{}").unwrap();
+        assert_eq!(
+            reset.rate_limit_reset_at.as_deref(),
+            Some("2026-01-01T00:00:00Z")
+        );
     }
 }

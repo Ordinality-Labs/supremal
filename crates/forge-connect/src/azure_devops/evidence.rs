@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use super::{
-    AzureDevOpsConnector, AzureHttpTransport, Locator, PAGE_SIZE, encode, field, identifier,
-    invalid_scope, read, read_pull, rows,
+    AzureDevOpsConnector, AzureHttpTransport, Locator, PAGE_SIZE, ReadError, encode, field,
+    identifier, invalid_scope, read, read_pull, rows,
 };
 use crate::contract::{ConnectorRecord, ConnectorScope, denied_read};
 use crate::{FetchOutcome, RevisionRecord, merge_revisions};
@@ -87,7 +87,12 @@ impl<T: AzureHttpTransport> AzureDevOpsConnector<T> {
         let target = number.to_string();
         let pull_request = match read_pull(&mut self.transport, &repo_url, scope, number) {
             Ok(record) => record,
-            Err(err) => return self.evidence.finish(key, Err(err), Some(&target), now_ms),
+            Err(err) => {
+                if matches!(err, ReadError::MissingPull) {
+                    self.iterations.remove(&key);
+                }
+                return self.evidence.finish(key, Err(err), Some(&target), now_ms);
+            }
         };
         let base = format!("{repo_url}/pullrequests/{number}");
         let mut missing = Vec::new();
@@ -153,9 +158,14 @@ impl<T: AzureHttpTransport> AzureDevOpsConnector<T> {
             Vec::new()
         };
         let old = self
-            .evidence
+            .iterations
             .get(&key)
-            .map(|(evidence, _)| evidence.iterations.as_slice())
+            .map(|(iterations, _)| iterations.as_slice())
+            .or_else(|| {
+                self.evidence
+                    .get(&key)
+                    .map(|(evidence, _)| evidence.iterations.as_slice())
+            })
             .unwrap_or_default();
         let iterations: Vec<_> = old
             .iter()
@@ -178,6 +188,8 @@ impl<T: AzureHttpTransport> AzureDevOpsConnector<T> {
                 },
             );
         }
+        self.iterations
+            .insert(key.clone(), iterations.clone(), now_ms);
         let value = AzurePullRequestEvidence {
             pull_request,
             iterations,
@@ -191,7 +203,6 @@ impl<T: AzureHttpTransport> AzureDevOpsConnector<T> {
         if missing.is_empty() {
             self.evidence.finish(key, Ok(value), Some(&target), now_ms)
         } else {
-            self.evidence.0 = Some((key, value.clone(), now_ms));
             FetchOutcome::Partial {
                 value,
                 reason: missing.join("; "),

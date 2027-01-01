@@ -44,6 +44,9 @@ impl<'a> Script<'a> {
                 body: body.to_string(),
                 next_page: None,
                 location: None,
+                retry_after_seconds: None,
+                rate_limit_reset_at: None,
+                rate_limit_remaining: None,
             },
         ));
     }

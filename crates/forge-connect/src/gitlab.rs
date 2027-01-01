@@ -15,6 +15,9 @@ use crate::contract::{
     ListChangedRequest, RecordRef, unsupported_action, valid_identifier,
 };
 use crate::github::outcome_from_transport;
+use crate::support::{
+    BoundedCache, RateLimitHeaders, classify_repository_move, extract_host, verify_bound_account,
+};
 use crate::{
     CheckEntry, FetchOutcome, ProposalRecord, QueueAttemptRecord, RevisionRecord, TransportError,
     TrunkTip, merge_revisions,
@@ -51,6 +54,10 @@ pub struct GitLabConnector<T> {
     transport: T,
     base_url: String,
     account: Option<String>,
+    identity: BoundedCache<ConnectorScope, ConnectorIdentity>,
+    changes: BoundedCache<(ConnectorScope, ListChangedRequest), ChangedPage>,
+    records: BoundedCache<(ConnectorScope, u64), ConnectorRecord>,
+    merge_requests: BoundedCache<(ConnectorScope, u64), GitLabMergeRequest>,
 }
 
 impl<T: GitLabHttpTransport> GitLabConnector<T> {
@@ -75,6 +82,10 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
             transport,
             base_url: base_url.into(),
             account,
+            identity: BoundedCache::default(),
+            changes: BoundedCache::default(),
+            records: BoundedCache::default(),
+            merge_requests: BoundedCache::default(),
         })
     }
 
@@ -272,9 +283,10 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
         iid: u64,
         now_ms: i64,
     ) -> FetchOutcome<GitLabMergeRequest> {
+        let key = (scope.clone(), iid);
         let (project, raw_provider, data) = match self.merge_request(scope, iid) {
             Ok(value) => value,
-            Err(error) => return error.outcome(now_ms),
+            Err(error) => return cached_error(&mut self.merge_requests, &key, error, now_ms),
         };
         let Some(mut proposal) = proposal(&raw_provider) else {
             return ReadError::Invalid("invalid merge request summary").outcome(now_ms);
@@ -349,18 +361,18 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
                 },
             );
         }
-        finish(
-            GitLabMergeRequest {
-                proposal,
-                raw_provider,
-                versions,
-                discussions,
-                approvals,
-                pipelines,
-            },
-            issues,
-            now_ms,
-        )
+        let value = GitLabMergeRequest {
+            proposal,
+            raw_provider,
+            versions,
+            discussions,
+            approvals,
+            pipelines,
+        };
+        if issues.is_empty() {
+            self.merge_requests.insert(key, value.clone(), now_ms);
+        }
+        finish(value, issues, now_ms)
     }
 
     pub fn read_trunk_tip(
@@ -486,12 +498,14 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
             });
         match result {
             Ok(value) => finish(value, Vec::new(), now_ms),
-            Err(ReadError::Http(404)) => match self.page(&format!("{path}?scope=active"), 1, 1) {
-                Ok(_) => FetchOutcome::Empty {
-                    fetched_at_ms: now_ms,
-                },
-                Err(error) => error.feature_outcome("merge trains", now_ms),
-            },
+            Err(ReadError::Http(404, _)) => {
+                match self.page(&format!("{path}?scope=active"), 1, 1) {
+                    Ok(_) => FetchOutcome::Empty {
+                        fetched_at_ms: now_ms,
+                    },
+                    Err(error) => error.feature_outcome("merge trains", now_ms),
+                }
+            }
             Err(error) => error.feature_outcome("merge trains", now_ms),
         }
     }
@@ -506,7 +520,7 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
         }
         let (project, data) = self.project(scope)?;
         let raw = match self.object(&format!("{project}/merge_requests/{iid}")) {
-            Err(ReadError::Http(404))
+            Err(ReadError::Http(404, _))
                 if self
                     .page(&format!("{project}/merge_requests"), 1, 1)
                     .is_ok() =>
@@ -542,14 +556,8 @@ impl<T: GitLabHttpTransport> Connector for GitLabConnector<T> {
                 .filter(|id| *id != 0)
                 .ok_or(ReadError::Invalid("user response is missing its ID"))?
                 .to_string();
-            if self
-                .account
-                .as_deref()
-                .and_then(AccountId::parse)
-                .is_some_and(|account| {
-                    account.provider() != "gitlab" || account.user_id() != provider_id
-                })
-            {
+            let host = extract_host(&self.base_url).unwrap_or_default();
+            if !verify_bound_account(self.account.as_deref(), "gitlab", &[host], &provider_id) {
                 return Err(ReadError::Invalid(
                     "user response does not match the bound account",
                 ));
@@ -560,7 +568,13 @@ impl<T: GitLabHttpTransport> Connector for GitLabConnector<T> {
                 raw_provider,
             })
         });
-        from_result(result, now_ms)
+        match result {
+            Ok(value) => {
+                self.identity.insert(scope.clone(), value.clone(), now_ms);
+                finish(value, Vec::new(), now_ms)
+            }
+            Err(error) => cached_error(&mut self.identity, scope, error, now_ms),
+        }
     }
 
     fn list_changed(
@@ -576,14 +590,15 @@ impl<T: GitLabHttpTransport> Connector for GitLabConnector<T> {
                 None => return ReadError::Invalid("invalid page cursor").outcome(now_ms),
             },
         };
+        let key = (scope.clone(), request.clone());
         let (project, data) = match self.project(scope) {
             Ok(value) => value,
-            Err(error) => return error.outcome(now_ms),
+            Err(error) => return cached_error(&mut self.changes, &key, error, now_ms),
         };
         let path = format!("{project}/merge_requests?scope=all&order_by=updated_at&sort=desc");
         let page = match self.page(&path, number, PAGE_SIZE) {
             Ok(page) => page,
-            Err(error) => return error.outcome(now_ms),
+            Err(error) => return cached_error(&mut self.changes, &key, error, now_ms),
         };
         let mut seen = BTreeSet::new();
         let mut issues = Vec::new();
@@ -605,15 +620,15 @@ impl<T: GitLabHttpTransport> Connector for GitLabConnector<T> {
         if page.invalid_cursor {
             issues.push("invalid next page".into());
         }
-        finish(
-            ChangedPage {
-                records,
-                complete: issues.is_empty() && page.next.is_none(),
-                next_cursor: page.next.map(|n| n.to_string()),
-            },
-            issues,
-            now_ms,
-        )
+        let changed_page = ChangedPage {
+            records,
+            complete: issues.is_empty() && page.next.is_none(),
+            next_cursor: page.next.map(|n| n.to_string()),
+        };
+        if issues.is_empty() {
+            self.changes.insert(key, changed_page.clone(), now_ms);
+        }
+        finish(changed_page, issues, now_ms)
     }
 
     fn read_one(
@@ -622,14 +637,23 @@ impl<T: GitLabHttpTransport> Connector for GitLabConnector<T> {
         target: &RecordRef,
         now_ms: i64,
     ) -> FetchOutcome<ConnectorRecord> {
-        let result = positive_number(&target.provider_id)
-            .ok_or(ReadError::Invalid("invalid merge request IID"))
-            .and_then(|iid| self.merge_request(scope, iid))
+        let Some(iid) = positive_number(&target.provider_id) else {
+            return ReadError::Invalid("invalid merge request IID").outcome(now_ms);
+        };
+        let key = (scope.clone(), iid);
+        let result = self
+            .merge_request(scope, iid)
             .and_then(|(_, value, project)| {
                 connector_record(value, &project, scope)
                     .ok_or(ReadError::Invalid("invalid merge request"))
             });
-        from_result(result, now_ms)
+        match result {
+            Ok(value) => {
+                self.records.insert(key, value.clone(), now_ms);
+                finish(value, Vec::new(), now_ms)
+            }
+            Err(error) => cached_error(&mut self.records, &key, error, now_ms),
+        }
     }
 
     fn capabilities(&mut self, scope: &ConnectorScope) -> CapabilityReport {
@@ -795,7 +819,7 @@ struct Page {
 
 enum ReadError {
     Transport(TransportError),
-    Http(u16),
+    Http(u16, RateLimitHeaders),
     Invalid(&'static str),
     Deleted(String),
 }
@@ -803,7 +827,7 @@ enum ReadError {
 impl ReadError {
     fn message(&self) -> String {
         match self {
-            Self::Http(status) => format!("GitLab API returned HTTP {status}"),
+            Self::Http(status, _) => format!("GitLab API returned HTTP {status}"),
             Self::Transport(error) => error.to_string(),
             Self::Invalid(reason) => reason.to_string(),
             Self::Deleted(_) => "merge request is no longer visible in the selected project".into(),
@@ -812,7 +836,7 @@ impl ReadError {
 
     fn feature_message(&self, feature: &str) -> String {
         match self {
-            Self::Http(403 | 404 | 405 | 501) => format!(
+            Self::Http(403 | 404 | 405 | 501, _) => format!(
                 "GitLab {feature} API is unavailable for this instance, project, or account ({})",
                 self.message()
             ),
@@ -833,9 +857,9 @@ impl ReadError {
     fn into_outcome<T>(self, message: String, fetched_at_ms: i64) -> FetchOutcome<T> {
         match self {
             Self::Transport(error) => outcome_from_transport(error, fetched_at_ms),
-            Self::Http(429) => FetchOutcome::RateLimited {
-                remaining: 0,
-                reset_at: None,
+            Self::Http(429, rate_limit) => FetchOutcome::RateLimited {
+                remaining: rate_limit.remaining.unwrap_or(0),
+                reset_at: rate_limit.resolve_reset_at(fetched_at_ms),
                 message,
                 fetched_at_ms,
             },
@@ -852,9 +876,40 @@ impl ReadError {
     }
 }
 
+fn cached_error<K: Eq, V: Clone>(
+    cache: &mut BoundedCache<K, V>,
+    key: &K,
+    error: ReadError,
+    now_ms: i64,
+) -> FetchOutcome<V> {
+    match error {
+        ReadError::Transport(TransportError::Offline(msg)) => {
+            let reason = TransportError::Offline(msg).to_string();
+            cache
+                .stale_outcome(key, reason.clone(), now_ms)
+                .unwrap_or_else(|| FetchOutcome::Denied {
+                    message: reason,
+                    fetched_at_ms: now_ms,
+                })
+        }
+        ReadError::Deleted(target) => {
+            cache.remove(key);
+            ReadError::Deleted(target).outcome(now_ms)
+        }
+        other => other.outcome(now_ms),
+    }
+}
+
 fn decode(response: &GitLabHttpResponse) -> Result<Value, ReadError> {
     if !(200..300).contains(&response.status) {
-        return Err(ReadError::Http(response.status));
+        return Err(ReadError::Http(
+            response.status,
+            RateLimitHeaders::from_parts(
+                response.retry_after_seconds,
+                response.rate_limit_reset_at.clone(),
+                response.rate_limit_remaining,
+            ),
+        ));
     }
     serde_json::from_str(&response.body).map_err(|_| ReadError::Invalid("invalid GitLab JSON"))
 }
@@ -944,12 +999,7 @@ fn connector_record(
     let repository = field(project, "path_with_namespace")
         .filter(|path| valid_project(path))
         .unwrap_or(selected);
-    let moved = selected.contains('/') && !selected.eq_ignore_ascii_case(repository);
-    let transferred = moved
-        && match (selected.rsplit_once('/'), repository.rsplit_once('/')) {
-            (Some((old, _)), Some((new, _))) => !old.eq_ignore_ascii_case(new),
-            _ => true,
-        };
+    let moved = classify_repository_move(selected, repository);
     Some(ConnectorRecord {
         provider_id: number.to_string(),
         kind: "merge_request".into(),
@@ -958,9 +1008,9 @@ fn connector_record(
         state: owned_field(&raw_provider, "state"),
         url: owned_field(&raw_provider, "web_url"),
         updated_at: owned_field(&raw_provider, "updated_at"),
-        repository: Some(repository.into()),
-        renamed_from: (moved && !transferred).then(|| selected.to_owned()),
-        transferred_from: transferred.then(|| selected.to_owned()),
+        repository: Some(moved.repository),
+        renamed_from: moved.renamed_from,
+        transferred_from: moved.transferred_from,
         raw_provider,
     })
 }

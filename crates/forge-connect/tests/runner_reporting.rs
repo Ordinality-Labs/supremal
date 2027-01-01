@@ -72,6 +72,9 @@ impl Transport for Script {
             status: expected.status,
             body: expected.response.to_string(),
             total_count: None,
+            retry_after_seconds: None,
+            rate_limit_reset_at: None,
+            rate_limit_remaining: None,
         })
     }
 }

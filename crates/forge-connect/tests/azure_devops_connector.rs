@@ -44,6 +44,8 @@ fn reply(url: String, status: u16, body: Value) -> Step {
             body: body.to_string(),
             continuation: None,
             retry_after_seconds: None,
+            rate_limit_reset_at: None,
+            rate_limit_remaining: None,
         }),
     )
 }

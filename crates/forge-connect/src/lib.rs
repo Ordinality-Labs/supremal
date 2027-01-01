@@ -19,6 +19,7 @@ pub mod queue_control;
 pub mod review;
 pub mod runner_report;
 pub mod stop;
+pub(crate) mod support;
 
 pub use account::{
     AccountIdentity, CredentialRef, CredentialStore, CredentialStoreError, CredentialToken,

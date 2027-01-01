@@ -8,9 +8,10 @@ use forge_connect::fixture::{FixtureError, record_github_fixture, record_mergify
 use forge_connect::{
     ActionResult, CapabilityKind, CapabilityReport, ChangedPage, Connector, ConnectorAction,
     ConnectorError, ConnectorIdentity, ConnectorRecord, ConnectorRegistry, ConnectorScope,
-    DEFAULT_MERGIFY_API_VERSION, FetchOutcome, GitHubConnector, GitLabConnector,
-    GitLabHttpResponse, GitLabHttpTransport, GraphQlTransport, ListChangedRequest,
-    MergifyConnector, MergifyHttpTransport, RateBudget, RecordRef, TransportError,
+    DEFAULT_MERGIFY_API_VERSION, FetchOutcome, ForgeFlavor, ForgejoConnector, ForgejoHttpResponse,
+    ForgejoHttpTransport, GitHubConnector, GitLabConnector, GitLabHttpResponse,
+    GitLabHttpTransport, GraphQlTransport, ListChangedRequest, MergifyConnector,
+    MergifyHttpTransport, RateBudget, RecordRef, TransportError, parse_rfc3339_ms,
 };
 use forge_core::account::AccountId;
 use forge_core::action::{ActionKind, ActionTarget};
@@ -71,18 +72,26 @@ impl AzureHttpTransport for Script {
         assert!(url.starts_with("https://dev.azure.com/example/"));
         let body = self.reply(url);
         let value: Value = serde_json::from_str(&body).unwrap();
-        let status = match value["typeKey"].as_str() {
-            Some("GitPullRequestNotFoundException") => 404,
-            _ if value.is_null() => 204,
-            _ if value["message"] == "provider denied" => 403,
-            _ if value["message"] == "unknown repository" => 404,
-            _ => 200,
-        };
+        if value["__offline"] == true {
+            return Err(TransportError::Offline("network down".to_owned()));
+        }
+        let status = value["http_status"].as_u64().map_or_else(
+            || match value["typeKey"].as_str() {
+                Some("GitPullRequestNotFoundException") => 404,
+                _ if value.is_null() => 204,
+                _ if value["message"] == "provider denied" => 403,
+                _ if value["message"] == "unknown repository" => 404,
+                _ => 200,
+            },
+            |s| s as u16,
+        );
         Ok(AzureHttpResponse {
             status,
-            body,
+            body: value.get("json").unwrap_or(&value).to_string(),
             continuation: None,
-            retry_after_seconds: None,
+            retry_after_seconds: value["retry_after_seconds"].as_u64(),
+            rate_limit_reset_at: value["rate_limit_reset_at"].as_str().map(str::to_owned),
+            rate_limit_remaining: value["rate_limit_remaining"].as_u64().map(|n| n as u32),
         })
     }
 }
@@ -100,11 +109,17 @@ impl GitLabHttpTransport for Script {
         } else {
             serde_json::from_str(&self.reply(path)).unwrap()
         };
+        if response["__offline"] == true {
+            return Err(TransportError::Offline("network down".to_owned()));
+        }
         Ok(GitLabHttpResponse {
             status: response["http_status"].as_u64().unwrap_or(200) as u16,
             body: response.get("json").unwrap_or(&response).to_string(),
             next_page: response["next_page"].as_str().map(str::to_owned),
             location: response["location"].as_str().map(str::to_owned),
+            retry_after_seconds: response["retry_after_seconds"].as_u64(),
+            rate_limit_reset_at: response["rate_limit_reset_at"].as_str().map(str::to_owned),
+            rate_limit_remaining: response["rate_limit_remaining"].as_u64().map(|n| n as u32),
         })
     }
 }
@@ -117,6 +132,13 @@ impl Provider {
         }
     }
 
+    fn account(self) -> &'static str {
+        match self {
+            Self::GitLab => "87",
+            _ => "ACCOUNT",
+        }
+    }
+
     fn scope(self) -> ConnectorScope {
         ConnectorScope {
             host: match self {
@@ -126,7 +148,7 @@ impl Provider {
                 Self::GitLab => "gitlab.example",
             }
             .to_owned(),
-            account: Some("ACCOUNT".to_owned()),
+            account: Some(self.account().to_owned()),
             repository: Some(self.repo().to_owned()),
         }
     }
@@ -441,6 +463,7 @@ fn run_contract(provider: Provider) {
 
     let (kind, permission) = provider.action();
     let mut action = action(kind);
+    action.account = provider.account().to_owned();
     action.target.repository = provider.repo().to_owned();
     let report = registry.capabilities(id, &scope).unwrap();
     assert_eq!(report.scope, scope);
@@ -601,9 +624,25 @@ fn run_repository_lifecycle(provider: Provider) {
     let scope = provider.scope();
     let id = provider.id();
     if matches!(provider, Provider::AzureDevOps) {
+        let mut renamed_pr = provider.record();
+        renamed_pr["repository"] = json!({
+            "id": "repo-1",
+            "name": "new",
+            "url": "https://dev.azure.com/example/team/_apis/git/repositories/repo-1",
+            "project": {"id": "proj-1", "name": "team"},
+        });
+        let mut transferred_pr = provider.record();
+        transferred_pr["repository"] = json!({
+            "id": "repo-1",
+            "name": "new",
+            "url": "https://dev.azure.com/example/destination/_apis/git/repositories/repo-1",
+            "project": {"id": "proj-2", "name": "destination"},
+        });
         provider.script(
             &mut registry,
             vec![
+                ("/pullrequests/123?", renamed_pr.clone()),
+                ("/pullrequests/123?", transferred_pr.clone()),
                 (
                     "/pullrequests/123?",
                     json!({"message":"unknown repository"}),
@@ -614,6 +653,22 @@ fn run_repository_lifecycle(provider: Provider) {
                 ),
             ],
         );
+        let renamed = complete(registry.read_one(id, &scope, &target, NOW).unwrap());
+        assert_eq!(renamed.repository.as_deref(), Some("example/team/new"));
+        assert_eq!(renamed.renamed_from.as_deref(), Some("example/team/old"));
+        assert_eq!(renamed.transferred_from, None);
+        assert_eq!(renamed.raw_provider, renamed_pr);
+        let transferred = complete(registry.read_one(id, &scope, &target, NOW).unwrap());
+        assert_eq!(
+            transferred.repository.as_deref(),
+            Some("example/destination/new")
+        );
+        assert_eq!(
+            transferred.transferred_from.as_deref(),
+            Some("example/team/old")
+        );
+        assert_eq!(transferred.renamed_from, None);
+        assert_eq!(transferred.raw_provider, transferred_pr);
         assert!(matches!(
             registry.read_one(id, &scope, &target, NOW).unwrap(),
             FetchOutcome::Denied { .. }
@@ -930,8 +985,14 @@ impl Connector for Broken {
 
 #[test]
 fn isolated_connector_errors_do_not_interrupt_other_connectors() {
-    run_isolation(Provider::Mergify);
-    run_isolation(Provider::GitLab);
+    for provider in [
+        Provider::GitHub,
+        Provider::Mergify,
+        Provider::AzureDevOps,
+        Provider::GitLab,
+    ] {
+        run_isolation(provider);
+    }
 }
 
 fn run_isolation(provider: Provider) {
@@ -966,8 +1027,10 @@ fn run_isolation(provider: Provider) {
         );
         assert_eq!(registry.act(id, &scope, &action), Err(error("act")));
     }
+    let mut panic_cap_scope = provider.scope();
+    panic_cap_scope.host = "other.example".to_owned();
     assert_eq!(
-        registry.capabilities("panic", &provider.scope()),
+        registry.capabilities("panic", &panic_cap_scope),
         Err(ConnectorError::Panicked {
             operation: "capabilities"
         })
@@ -990,4 +1053,474 @@ fn run_isolation(provider: Provider) {
         .complete
     );
     assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn multi_entry_stale_fallback_and_per_key_deletion_eviction() {
+    for provider in [Provider::GitLab, Provider::AzureDevOps] {
+        let mut registry = ConnectorRegistry::default();
+        let scope = provider.scope();
+        let id = provider.id();
+        let mut pr10 = provider.record();
+        let mut pr20 = provider.record();
+        let (identify_req, identify_resp, read10, read20, deleted10) = match provider {
+            Provider::GitLab => {
+                pr10["iid"] = json!(10);
+                pr10["title"] = json!("MR 10");
+                pr20["iid"] = json!(20);
+                pr20["title"] = json!("MR 20");
+                (
+                    "/user",
+                    json!({"id": 87, "username": "example"}),
+                    "/merge_requests/10",
+                    "/merge_requests/20",
+                    json!({"http_status": 404}),
+                )
+            }
+            Provider::AzureDevOps => {
+                pr10["pullRequestId"] = json!(10);
+                pr10["title"] = json!("PR 10");
+                pr20["pullRequestId"] = json!(20);
+                pr20["title"] = json!("PR 20");
+                (
+                    "/_apis/connectionData?",
+                    json!({"authenticatedUser": {"id": "ACCOUNT", "providerDisplayName": "Example"}}),
+                    "/pullrequests/10?",
+                    "/pullrequests/20?",
+                    json!({"typeKey": "GitPullRequestNotFoundException"}),
+                )
+            }
+            _ => unreachable!(),
+        };
+        let offline = json!({"__offline": true});
+        let mut steps = vec![
+            (identify_req, identify_resp),
+            (identify_req, offline.clone()),
+            (
+                provider.list_request(),
+                provider.list(vec![pr10.clone()], None),
+            ),
+            (provider.list_request(), offline.clone()),
+            (read10, provider.read(pr10.clone(), provider.repo())),
+            (read20, provider.read(pr20.clone(), provider.repo())),
+            (read10, offline.clone()),
+            (read20, offline.clone()),
+            (read10, deleted10),
+        ];
+        if matches!(provider, Provider::GitLab) {
+            steps.push(("/merge_requests?per_page=1", provider.list(vec![], None)));
+        }
+        steps.extend([(read10, offline.clone()), (read20, offline)]);
+        provider.script(&mut registry, steps);
+
+        // Identify caches and serves Stale offline.
+        assert!(registry.identify(id, &scope, NOW).unwrap().is_complete());
+        assert!(matches!(
+            registry.identify(id, &scope, NOW + 12).unwrap(),
+            FetchOutcome::Stale { age_ms: 12, .. }
+        ));
+
+        // Changed page caches and serves Stale offline.
+        let req = ListChangedRequest::default();
+        assert!(
+            registry
+                .list_changed(id, &scope, &req, NOW)
+                .unwrap()
+                .is_complete()
+        );
+        assert!(matches!(
+            registry.list_changed(id, &scope, &req, NOW + 15).unwrap(),
+            FetchOutcome::Stale { age_ms: 15, .. }
+        ));
+
+        // Multi-entry PR/MR cache retains both 10 and 20 simultaneously.
+        let ref10 = RecordRef {
+            provider_id: "10".to_owned(),
+        };
+        let ref20 = RecordRef {
+            provider_id: "20".to_owned(),
+        };
+        assert!(
+            registry
+                .read_one(id, &scope, &ref10, NOW)
+                .unwrap()
+                .is_complete()
+        );
+        assert!(
+            registry
+                .read_one(id, &scope, &ref20, NOW + 5)
+                .unwrap()
+                .is_complete()
+        );
+        assert!(matches!(
+            registry.read_one(id, &scope, &ref10, NOW + 20).unwrap(),
+            FetchOutcome::Stale { value, age_ms: 20, .. } if value.title.as_deref() == Some(pr10["title"].as_str().unwrap())
+        ));
+        assert!(matches!(
+            registry.read_one(id, &scope, &ref20, NOW + 25).unwrap(),
+            FetchOutcome::Stale { value, age_ms: 20, .. } if value.title.as_deref() == Some(pr20["title"].as_str().unwrap())
+        ));
+
+        // Deleting 10 evicts only 10, leaving 20 intact in the cache.
+        assert!(matches!(
+            registry.read_one(id, &scope, &ref10, NOW + 30).unwrap(),
+            FetchOutcome::Deleted { target, .. } if target == "10"
+        ));
+        assert!(matches!(
+            registry.read_one(id, &scope, &ref10, NOW + 35).unwrap(),
+            FetchOutcome::Denied { .. }
+        ));
+        assert!(matches!(
+            registry.read_one(id, &scope, &ref20, NOW + 35).unwrap(),
+            FetchOutcome::Stale { value, age_ms: 30, .. } if value.title.as_deref() == Some(pr20["title"].as_str().unwrap())
+        ));
+    }
+}
+
+#[test]
+fn partial_reads_preserve_complete_cached_snapshots() {
+    // 1. Azure DevOps evidence: two PRs cached simultaneously; partial read of PR 10
+    //    does not overwrite PR 10's complete evidence snapshot.
+    let scope = Provider::AzureDevOps.scope();
+    let pr_json = |id: u64| {
+        json!({
+            "pullRequestId": id,
+            "title": format!("PR {id}"),
+            "status": "active",
+            "repository": {
+                "id": "repo-1",
+                "name": "old",
+                "project": {"id": "proj-1", "name": "team"}
+            }
+        })
+    };
+    let evidence_steps = |id: u64, iter_id: u64, commit: &str, fail_policies: bool| {
+        let mut steps = vec![
+            ("/pullrequests/", pr_json(id)),
+            (
+                "/iterations?",
+                json!({"count": 1, "value": [{"id": iter_id, "sourceRefCommit": {"commitId": commit}}]}),
+            ),
+            (
+                "/threads?",
+                json!({"count": 1, "value": [{"id": 1, "status": "active"}]}),
+            ),
+            ("/reviewers?", json!({"count": 0, "value": []})),
+            ("/statuses?", json!({"count": 0, "value": []})),
+            (
+                "/_apis/policy/evaluations?",
+                if fail_policies {
+                    json!({"http_status": 403, "message": "denied"})
+                } else {
+                    json!({"count": 1, "value": [{"evaluationId": "pol-1", "status": "approved"}]})
+                },
+            ),
+            ("/_apis/build/builds?", json!({"count": 0, "value": []})),
+        ];
+        if id == 10 {
+            steps[0].0 = "/pullrequests/10?";
+        } else {
+            steps[0].0 = "/pullrequests/20?";
+        }
+        steps
+    };
+    let mut steps = Vec::new();
+    steps.extend(evidence_steps(10, 1, "sha-10-a", false));
+    steps.extend(evidence_steps(20, 1, "sha-20-a", false));
+    steps.extend(evidence_steps(10, 2, "sha-10-b", true));
+    steps.push(("/pullrequests/10?", json!({"__offline": true})));
+    steps.push(("/pullrequests/20?", json!({"__offline": true})));
+
+    let mut ado = AzureDevOpsConnector::new(Script {
+        steps: steps.into(),
+        calls: Rc::new(Cell::new(0)),
+    });
+    let complete10 = match ado.read_pull_request_evidence(&scope, 10, NOW) {
+        FetchOutcome::Complete { value, .. } => value,
+        other => panic!("expected Complete for PR 10, got {}", other.kind()),
+    };
+    assert_eq!(complete10.policies.len(), 1);
+    assert!(
+        ado.read_pull_request_evidence(&scope, 20, NOW + 5)
+            .is_complete()
+    );
+
+    // Partial read of PR 10 fails policies, returns Partial with merged iterations,
+    // but must NOT overwrite the complete cached snapshot of PR 10.
+    let partial10 = match ado.read_pull_request_evidence(&scope, 10, NOW + 10) {
+        FetchOutcome::Partial { value, .. } => value,
+        other => panic!("expected Partial for PR 10, got {}", other.kind()),
+    };
+    assert_eq!(partial10.iterations.len(), 2);
+    assert!(partial10.policies.is_empty());
+
+    // Going offline returns the last COMPLETE snapshot for both PR 10 and PR 20.
+    match ado.read_pull_request_evidence(&scope, 10, NOW + 25) {
+        FetchOutcome::Stale {
+            value, age_ms: 25, ..
+        } => {
+            assert_eq!(value.policies.len(), 1);
+            assert_eq!(value.pull_request.number, Some(10));
+        }
+        other => panic!(
+            "expected Stale complete snapshot for PR 10, got {}",
+            other.kind()
+        ),
+    }
+    match ado.read_pull_request_evidence(&scope, 20, NOW + 25) {
+        FetchOutcome::Stale {
+            value, age_ms: 20, ..
+        } => {
+            assert_eq!(value.policies.len(), 1);
+            assert_eq!(value.pull_request.number, Some(20));
+        }
+        other => panic!(
+            "expected Stale complete snapshot for PR 20, got {}",
+            other.kind()
+        ),
+    }
+
+    // 2. GitLab list_changed: partial page must not overwrite complete cached page.
+    let mut registry = ConnectorRegistry::default();
+    let gl = Provider::GitLab;
+    let gl_scope = gl.scope();
+    let record = gl.record();
+    gl.script(
+        &mut registry,
+        vec![
+            (gl.list_request(), gl.list(vec![record.clone()], None)),
+            (
+                gl.list_request(),
+                gl.list(vec![record.clone(), Value::Null], None),
+            ),
+            (gl.list_request(), json!({"__offline": true})),
+        ],
+    );
+    let req = ListChangedRequest::default();
+    assert!(
+        registry
+            .list_changed(gl.id(), &gl_scope, &req, NOW)
+            .unwrap()
+            .is_complete()
+    );
+    assert!(matches!(
+        registry
+            .list_changed(gl.id(), &gl_scope, &req, NOW + 10)
+            .unwrap(),
+        FetchOutcome::Partial { .. }
+    ));
+    assert!(matches!(
+        registry.list_changed(gl.id(), &gl_scope, &req, NOW + 30).unwrap(),
+        FetchOutcome::Stale { value, age_ms: 30, .. } if value.complete && value.records.len() == 1
+    ));
+}
+
+#[test]
+fn account_and_repository_scope_mismatches_are_denied() {
+    // 1. GitLab: mismatched raw user ID is denied.
+    let mut gl_raw = GitLabConnector::new(
+        Script {
+            steps: vec![("/user", json!({"id": 99, "username": "wrong"}))].into(),
+            calls: Rc::new(Cell::new(0)),
+        },
+        "https://gitlab.example",
+        Some("87".to_owned()),
+    )
+    .unwrap();
+    let mut gl_scope = Provider::GitLab.scope();
+    gl_scope.account = Some("87".to_owned());
+    assert!(matches!(
+        gl_raw.identify(&gl_scope, NOW),
+        FetchOutcome::Denied { message, .. } if message.contains("bound account")
+    ));
+
+    // 2. GitLab: AccountId with mismatched instance host against base_url is denied.
+    let bad_instance = AccountId::new("gitlab", "other.example", "87")
+        .unwrap()
+        .to_string();
+    let mut gl_host = GitLabConnector::new(
+        Script {
+            steps: vec![("/user", json!({"id": 87, "username": "example"}))].into(),
+            calls: Rc::new(Cell::new(0)),
+        },
+        "https://gitlab.example",
+        Some(bad_instance.clone()),
+    )
+    .unwrap();
+    gl_scope.account = Some(bad_instance);
+    assert!(matches!(
+        gl_host.identify(&gl_scope, NOW),
+        FetchOutcome::Denied { message, .. } if message.contains("bound account")
+    ));
+
+    // 3. GitLab: matching AccountId (provider + host + user_id) succeeds.
+    let good_account = AccountId::new("gitlab", "gitlab.example", "87")
+        .unwrap()
+        .to_string();
+    let mut gl_ok = GitLabConnector::new(
+        Script {
+            steps: vec![("/user", json!({"id": 87, "username": "example"}))].into(),
+            calls: Rc::new(Cell::new(0)),
+        },
+        "https://gitlab.example",
+        Some(good_account.clone()),
+    )
+    .unwrap();
+    gl_scope.account = Some(good_account);
+    assert!(gl_ok.identify(&gl_scope, NOW).is_complete());
+
+    // 4. Azure DevOps: mismatched scope.account against authenticatedUser.id is denied,
+    //    and mismatched cross-org raw["repository"] is denied.
+    let mut bad_repo_pr = Provider::AzureDevOps.record();
+    bad_repo_pr["repository"] = json!({
+        "id": "repo-other",
+        "name": "other",
+        "url": "https://dev.azure.com/other-org/team/_apis/git/repositories/repo-other",
+        "project": {"id": "proj-other", "name": "team"}
+    });
+    let mut ado = AzureDevOpsConnector::new(Script {
+        steps: vec![
+            (
+                "/_apis/connectionData?",
+                json!({"authenticatedUser": {"id": "SOMEONE-ELSE", "providerDisplayName": "Other"}}),
+            ),
+            (
+                "/_apis/connectionData?",
+                json!({"authenticatedUser": {"id": "ACCOUNT", "providerDisplayName": "Example"}}),
+            ),
+            ("/pullrequests/123?", bad_repo_pr),
+        ]
+        .into(),
+        calls: Rc::new(Cell::new(0)),
+    });
+    let ado_scope = Provider::AzureDevOps.scope();
+    assert!(matches!(
+        ado.identify(&ado_scope, NOW),
+        FetchOutcome::Denied { message, .. } if message.contains("does not match")
+    ));
+    let mut ado_bad_instance_scope = ado_scope.clone();
+    ado_bad_instance_scope.account = Some(
+        AccountId::new("azure-devops", "other.example", "ACCOUNT")
+            .unwrap()
+            .to_string(),
+    );
+    assert!(matches!(
+        ado.identify(&ado_bad_instance_scope, NOW),
+        FetchOutcome::Denied { message, .. } if message.contains("does not match")
+    ));
+    assert!(matches!(
+        ado.read_one(
+            &ado_scope,
+            &RecordRef {
+                provider_id: "123".to_owned()
+            },
+            NOW
+        ),
+        FetchOutcome::Denied { .. }
+    ));
+}
+
+#[test]
+fn rate_limited_responses_report_reset_at_and_remaining_across_providers() {
+    // 1. GitLab with Retry-After delta seconds and RateLimit-Remaining.
+    let mut registry = ConnectorRegistry::default();
+    Provider::GitLab.script(
+        &mut registry,
+        vec![(
+            "/user",
+            json!({
+                "http_status": 429,
+                "retry_after_seconds": 30,
+                "rate_limit_remaining": 0,
+                "json": {"message": "too many requests"}
+            }),
+        )],
+    );
+    match registry
+        .identify(Provider::GitLab.id(), &Provider::GitLab.scope(), NOW)
+        .unwrap()
+    {
+        FetchOutcome::RateLimited {
+            remaining,
+            reset_at,
+            ..
+        } => {
+            assert_eq!(remaining, 0);
+            let reset = reset_at.expect("GitLab must populate reset_at on HTTP 429");
+            assert_eq!(parse_rfc3339_ms(&reset), Some(NOW + 30_000));
+        }
+        other => panic!("expected GitLab RateLimited, got {}", other.kind()),
+    }
+
+    // 2. Azure DevOps with Retry-After delta seconds and RateLimit-Remaining.
+    Provider::AzureDevOps.script(
+        &mut registry,
+        vec![(
+            "/_apis/connectionData?",
+            json!({
+                "http_status": 429,
+                "retry_after_seconds": 45,
+                "rate_limit_remaining": 2,
+                "json": {"message": "throttled"}
+            }),
+        )],
+    );
+    match registry
+        .identify(
+            Provider::AzureDevOps.id(),
+            &Provider::AzureDevOps.scope(),
+            NOW,
+        )
+        .unwrap()
+    {
+        FetchOutcome::RateLimited {
+            remaining,
+            reset_at,
+            ..
+        } => {
+            assert_eq!(remaining, 2);
+            let reset = reset_at.expect("Azure DevOps must populate reset_at on HTTP 429");
+            assert_eq!(parse_rfc3339_ms(&reset), Some(NOW + 45_000));
+        }
+        other => panic!("expected Azure DevOps RateLimited, got {}", other.kind()),
+    }
+
+    // 3. Forgejo with RateLimit-Reset timestamp and RateLimit-Remaining.
+    struct ForgejoRateLimitTransport;
+    impl ForgejoHttpTransport for ForgejoRateLimitTransport {
+        fn request(
+            &mut self,
+            _method: &str,
+            _url: &str,
+            _body: Option<&Value>,
+        ) -> Result<ForgejoHttpResponse, TransportError> {
+            Ok(ForgejoHttpResponse {
+                status: 429,
+                body: "{\"message\":\"rate limit exceeded\"}".to_owned(),
+                total_count: None,
+                retry_after_seconds: None,
+                rate_limit_reset_at: Some("2026-01-01T00:00:00Z".to_owned()),
+                rate_limit_remaining: Some(0),
+            })
+        }
+    }
+    let mut forgejo = ForgejoConnector::new(
+        ForgejoRateLimitTransport,
+        "https://forge.example",
+        ForgeFlavor::Forgejo,
+        false,
+    )
+    .unwrap();
+    match forgejo.identify(NOW) {
+        FetchOutcome::RateLimited {
+            remaining,
+            reset_at,
+            ..
+        } => {
+            assert_eq!(remaining, 0);
+            assert_eq!(reset_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+            assert!(parse_rfc3339_ms(reset_at.as_deref().unwrap()).is_some());
+        }
+        other => panic!("expected Forgejo RateLimited, got {}", other.kind()),
+    }
 }
