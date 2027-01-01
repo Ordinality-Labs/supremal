@@ -17,8 +17,9 @@ no requests outside the local server.
   returns focus. Tab and Shift+Tab cycle through the dialog controls.
 - Outside editable controls, **1** opens Landing, **2** opens Trunk, **3** opens Reviews, **4** opens Repositories,
   **R** refreshes, and **U** toggles UTC. To turn these single-key shortcuts
-  off for the current page session, uncheck **Enable single-key shortcuts**
-  in Commands. The buttons and command palette still work.
+  off, uncheck **Enable single-key shortcuts** in Commands; the setting
+  persists across reloads in browser storage (or for the current session if
+  storage is unavailable). The buttons and command palette still work.
 - **Show UTC** adds the UTC timestamp alongside local time. UTC is always
   available in the timestamp's tooltip and to screen readers. Bidi control
   characters in data are shown as labeled Unicode code-point badges.

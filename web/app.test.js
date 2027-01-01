@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const { escapeHtml, formatAge, globalShortcut, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -256,13 +256,21 @@ test("view landmarks, section headings, live regions and accessibility styles ar
   assert.match(css, /forced-colors: active.*outline-color: Highlight.*CanvasText.*ButtonBorder/s);
 });
 
-function keyboardFixture(t, views = { landing, trunk }) {
+function keyboardFixture(t, views = { landing, trunk }, { localStorage } = {}) {
   const elements = new Map();
   const calls = [];
   let fail = false;
+  function connectTree(el, connected) {
+    el.isConnected = connected;
+    if (el.id) {
+      if (connected) elements.set(el.id, el);
+      else if (elements.get(el.id) === el) elements.delete(el.id);
+    }
+    for (const child of el.children) connectTree(child, connected);
+  }
   class Element {
     constructor(id = "", parent, editable = false) {
-      this.id = id;
+      this._id = id;
       this.parent = parent;
       this.editable = editable;
       this.isConnected = true;
@@ -275,16 +283,22 @@ function keyboardFixture(t, views = { landing, trunk }) {
       this.innerHTML = "";
       if (id) elements.set(id, this);
     }
+    get id() { return this._id; }
+    set id(value) {
+      if (this._id && elements.get(this._id) === this) elements.delete(this._id);
+      this._id = value;
+      if (value && this.isConnected) elements.set(value, this);
+    }
     querySelector(selector) { return this.children.find(child => child.selector === selector); }
     contains(target) { return target === this || (!!target?.parent && this.contains(target.parent)); }
     closest(selector) {
-      if (selector === "[hidden]") return this.hidden ? this : this.parent?.closest(selector);
+      if (selector === "[hidden]") return this.hidden ? this : this.parent?.closest?.(selector) ?? null;
       return this.editable ? this : null;
     }
     addEventListener(type, callback) { this.listeners.set(type, callback); }
     dispatch(type, options = {}) {
       const event = {
-        target: this, defaultPrevented: false, ctrlKey: false, metaKey: false,
+        target: this, defaultPrevented: false, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false,
         preventDefault() { this.defaultPrevented = true; }, ...options,
       };
       this.listeners.get(type)?.(event);
@@ -302,6 +316,65 @@ function keyboardFixture(t, views = { landing, trunk }) {
     scrollIntoView() { this.scrolled = true; }
   }
   const document = new Element();
+  document.closest = undefined;
+  document.body = new Element("", document);
+  document.documentElement = new Element("", document);
+  const reviewDom = {
+    createElement(tag) {
+      const el = dom.createElement(tag);
+      el.ownerDocument = reviewDom;
+      el.isConnected = false;
+      el._id = "";
+      Object.defineProperty(el, "id", {
+        get: () => el._id,
+        set(value) {
+          if (el._id && elements.get(el._id) === el) elements.delete(el._id);
+          el._id = value;
+          if (value && el.isConnected) elements.set(value, el);
+        },
+      });
+      const baseAppend = el.append.bind(el);
+      el.append = (...children) => {
+        for (const child of children) {
+          const items = child.tagName === "#fragment" ? child.children : [child];
+          for (const item of items) {
+            item.parent = el;
+            connectTree(item, el.isConnected);
+          }
+        }
+        baseAppend(...children);
+      };
+      el.replaceChildren = (...children) => {
+        for (const child of el.children) {
+          child.parent = null;
+          connectTree(child, false);
+        }
+        el.children = [];
+        el.text = "";
+        el.append(...children);
+      };
+      el.closest = selector => {
+        if (selector === "[hidden]") return el.hidden ? el : el.parent?.closest?.(selector) ?? null;
+        return ["input", "textarea", "select"].includes(el.tagName) ? el : null;
+      };
+      el.focus = () => { document.activeElement = el; };
+      el.dispatch = (type, options = {}) => {
+        const event = {
+          target: el, defaultPrevented: false, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false,
+          preventDefault() { this.defaultPrevented = true; }, ...options,
+        };
+        el.listeners.get(type)?.(event);
+        el.parent?.bubble?.(type, event);
+        return event;
+      };
+      el.bubble = (type, event) => {
+        el.listeners.get(type)?.(event);
+        el.parent?.bubble?.(type, event);
+      };
+      return el;
+    },
+    createDocumentFragment: () => dom.createDocumentFragment(),
+  };
   const window = new Element();
   const location = { hash: "#/landing" };
   const history = {
@@ -317,8 +390,22 @@ function keyboardFixture(t, views = { landing, trunk }) {
     content.selector = ".content";
     panel.children.push(status, content);
     if (view === "reviews") {
-      content.ownerDocument = dom;
-      content.append = (...children) => content.children.push(...children);
+      content.ownerDocument = reviewDom;
+      content.append = (...children) => {
+        for (const child of children) {
+          child.parent = content;
+          connectTree(child, content.isConnected);
+          content.children.push(child);
+        }
+      };
+      content.replaceChildren = (...children) => {
+        for (const child of content.children) {
+          child.parent = null;
+          connectTree(child, false);
+        }
+        content.children = [];
+        content.append(...children);
+      };
     }
     Object.defineProperty(content, "innerHTML", {
       get: () => content.html ?? "",
@@ -350,7 +437,9 @@ function keyboardFixture(t, views = { landing, trunk }) {
     const key = url.startsWith("/api/repos?") ? "repositories" : url.split("/").at(-1);
     return { ok: !fail, json: async () => structuredClone(views[key] ?? null) };
   };
-  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine: true }, fetch })) {
+  const globals = { document, window, location, history, navigator: { onLine: true }, fetch };
+  if (localStorage !== undefined) globals.localStorage = localStorage;
+  for (const [key, value] of Object.entries(globals)) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
@@ -763,4 +852,196 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     t.diagnostic(`${name} DOM projection p95: ${p95.toFixed(1)} ms`);
     assert.ok(p95 < 1000);
   }
+});
+
+test("dynamic retry and Reviews controls have deterministic IDs and preserve focus across changed refreshes", async t => {
+  assert.match(renderStatus({ ...trunk, data_status: "offline" }), /id="retry-button" class="retry"/);
+  assert.match(renderStatus({ ...trunk, data_status: "offline" }, { view: "trunk" }), /id="trunk-retry" class="retry"/);
+
+  const views = {
+    landing,
+    trunk,
+    reviews: comparison([
+      textFile("derived-v1.rs", movedLines, { collapsed_by_default: true, derived_rule: "generated" }),
+    ]),
+  };
+  const { get, document, key, settle } = keyboardFixture(t, views);
+  key(get("landing-tab"), "3");
+  await settle();
+
+  assert.equal(get("review-mode-unified").textContent, "Unified");
+  assert.equal(get("review-mode-split").textContent, "Split");
+  assert.equal(get("review-file-select").tagName, "select");
+  assert.equal(get("review-derived-toggle").textContent, "Expand");
+
+  // Focus derived-file toggle, refresh with changed diff that still has a derived file -> focus stays on toggle
+  const oldToggle = get("review-derived-toggle");
+  oldToggle.focus();
+  views.reviews = comparison([
+    textFile("derived-v2.rs", movedLines, { collapsed_by_default: true, derived_rule: "generated" }),
+  ]);
+  key(oldToggle, "r");
+  await settle();
+  assert.notEqual(get("review-derived-toggle"), oldToggle);
+  assert.equal(document.activeElement, get("review-derived-toggle"));
+
+  // Switch to a non-derived diff and verify Unified, Split, File selector, and diff-scroll preserve focus on refresh
+  views.reviews = comparison([textFile("alpha-v1.rs", movedLines)]);
+  key(get("reviews-tab"), "r");
+  await settle();
+  assert.equal(get("review-diff-scroll").className, "diff-scroll");
+
+  for (const [index, id] of ["review-mode-unified", "review-mode-split", "review-file-select", "review-diff-scroll"].entries()) {
+    const before = get(id);
+    assert.ok(before, id);
+    before.focus();
+    views.reviews = comparison([textFile(`alpha-v${index + 2}.rs`, movedLines)]);
+    key(get("reviews-tab"), "r");
+    await settle();
+    const after = get(id);
+    assert.notEqual(after, before, `${id} should be re-rendered`);
+    assert.equal(document.activeElement, after, `focus should remain on ${id}`);
+  }
+});
+
+test("command palette guards focus return against document.body, documentElement, disconnected/hidden nodes, and restores re-rendered Reviews controls", async t => {
+  const views = {
+    landing,
+    trunk,
+    reviews: comparison([textFile("before.rs", movedLines)]),
+  };
+  const { get, document, key, settle } = keyboardFixture(t, views);
+  await settle();
+
+  // Opening and closing from document.body or document.documentElement falls back to #commands-button
+  for (const nonFocusable of [document.body, document.documentElement]) {
+    nonFocusable.focus();
+    key(nonFocusable, "k", { ctrlKey: true });
+    assert.equal(get("command-palette").open, true);
+    key(get("command-search"), "Escape");
+    assert.equal(get("command-palette").open, false);
+    assert.equal(document.activeElement, get("commands-button"));
+  }
+
+  // Opening from a Reviews control, refreshing Reviews while palette is open, then closing restores focus to the re-rendered control
+  key(get("landing-tab"), "3");
+  await settle();
+  const oldSplit = get("review-mode-split");
+  oldSplit.focus();
+  key(oldSplit, "k", { ctrlKey: true });
+  assert.equal(get("command-palette").open, true);
+
+  views.reviews = comparison([textFile("after.rs", movedLines)]);
+  globalThis.window.dispatch("online");
+  await settle();
+  assert.equal(oldSplit.isConnected, false);
+  key(get("command-search"), "Escape");
+  const newSplit = get("review-mode-split");
+  assert.notEqual(newSplit, oldSplit);
+  assert.equal(document.activeElement, newSplit);
+
+  // Opening from a control that becomes disconnected without replacement falls back to #commands-button
+  const ephemeral = { id: "gone", isConnected: true, focus() { document.activeElement = this; } };
+  document.activeElement = ephemeral;
+  get("commands-button").dispatch("click");
+  ephemeral.isConnected = false;
+  key(get("command-search"), "Escape");
+  assert.equal(document.activeElement, get("commands-button"));
+
+  // Opening from a control inside a hidden ancestor falls back to #commands-button
+  newSplit.focus();
+  key(newSplit, "k", { ctrlKey: true });
+  get("reviews-panel").hidden = true;
+  key(get("command-search"), "Escape");
+  assert.equal(document.activeElement, get("commands-button"));
+  get("reviews-panel").hidden = false;
+});
+
+test("character-shortcuts preference persists in localStorage and degrades gracefully when storage throws", async t => {
+  const store = new Map();
+  const storage = {
+    getItem: key => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => { store.set(key, String(value)); },
+  };
+
+  // First session: defaults to checked, unchecking writes to localStorage
+  {
+    const { get, settle } = keyboardFixture(t, { landing, trunk }, { localStorage: storage });
+    await settle();
+    const toggle = get("character-shortcuts");
+    assert.equal(toggle.checked, true);
+    toggle.checked = false;
+    toggle.dispatch("change");
+    assert.equal(store.get("supremal.characterShortcuts"), "false");
+  }
+
+  // Second session (reload): restores unchecked state and blocks single-key shortcuts
+  {
+    const { get, key, settle } = keyboardFixture(t, { landing, trunk }, { localStorage: storage });
+    await settle();
+    const toggle = get("character-shortcuts");
+    assert.equal(toggle.checked, false);
+    assert.equal(key(get("landing-tab"), "2").defaultPrevented, false);
+    assert.equal(get("trunk-panel").hidden, true);
+    // Ctrl+K command palette still works
+    key(get("landing-tab"), "k", { ctrlKey: true });
+    assert.equal(get("command-palette").open, true);
+    key(get("command-search"), "Escape");
+    // Re-checking persists "true"
+    toggle.checked = true;
+    toggle.dispatch("change");
+    assert.equal(store.get("supremal.characterShortcuts"), "true");
+  }
+
+  // Throwing localStorage falls back cleanly to in-memory checkbox state
+  const brokenStorage = {
+    getItem() { throw new Error("SecurityError"); },
+    setItem() { throw new Error("QuotaExceededError"); },
+  };
+  {
+    const { get, key, settle } = keyboardFixture(t, { landing, trunk }, { localStorage: brokenStorage });
+    await settle();
+    const toggle = get("character-shortcuts");
+    assert.equal(toggle.checked, true);
+    toggle.checked = false;
+    assert.doesNotThrow(() => toggle.dispatch("change"));
+    assert.equal(key(get("landing-tab"), "2").defaultPrevented, false);
+  }
+});
+
+test("tablist keydown ignores modified, composing, and defaultPrevented events", async t => {
+  const { get, key, settle } = keyboardFixture(t);
+  await settle();
+  const trunkTab = get("trunk-tab");
+  key(get("landing-tab"), "2");
+  assert.equal(get("trunk-panel").hidden, false);
+
+  for (const [keyName, options] of [
+    ["ArrowLeft", { altKey: true }],
+    ["ArrowLeft", { metaKey: true }],
+    ["ArrowRight", { ctrlKey: true }],
+    ["Home", { shiftKey: true }],
+    ["End", { isComposing: true }],
+    ["ArrowLeft", { defaultPrevented: true }],
+  ]) {
+    const event = key(trunkTab, keyName, options);
+    assert.equal(event.defaultPrevented, Boolean(options.defaultPrevented));
+    assert.equal(get("trunk-panel").hidden, false);
+  }
+
+  // Unmodified ArrowLeft still switches back to Landing
+  const plain = key(trunkTab, "ArrowLeft");
+  assert.equal(plain.defaultPrevented, true);
+  assert.equal(get("landing-panel").hidden, false);
+});
+
+test("globalShortcut does not throw on document or non-element targets without closest()", async t => {
+  assert.equal(globalShortcut({ key: "2", target: {}, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false }), "trunk");
+  assert.equal(globalShortcut({ key: "k", target: null, ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }), "palette");
+
+  const { document, get, key, settle } = keyboardFixture(t);
+  await settle();
+  assert.equal(document.closest, undefined);
+  assert.doesNotThrow(() => key(document, "2"));
+  assert.equal(get("trunk-panel").hidden, false);
 });

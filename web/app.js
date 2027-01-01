@@ -92,8 +92,8 @@ function batchRan(value) {
   return t(value === true ? "yes" : value === false ? "no" : "unknown");
 }
 
-function notice(key, glyph, tone, detail, retry = false) {
-  return `<div class="notice state-${tone}">${label([key, glyph, tone])}<p>${detail}</p>${retry ? `<button type="button" class="retry">${t("retry")}</button>` : ""}</div>`;
+function notice(key, glyph, tone, detail, retry = false, retryId = "retry-button") {
+  return `<div class="notice state-${tone}">${label([key, glyph, tone])}<p>${detail}</p>${retry ? `<button type="button" id="${escapeHtml(retryId)}" class="retry">${t("retry")}</button>` : ""}</div>`;
 }
 
 function viewStatus(data, { offline = false, loading = false } = {}, formatSource = safeText) {
@@ -114,7 +114,9 @@ function viewStatus(data, { offline = false, loading = false } = {}, formatSourc
 
 function renderStatus(data, options) {
   const status = viewStatus(data, options);
-  return status ? notice(...status) : "";
+  if (!status) return "";
+  const [key, glyph, tone, detail, retry = false] = status;
+  return notice(key, glyph, tone, detail, retry, options?.view ? `${options.view}-retry` : "retry-button");
 }
 
 function sectionHeading(key, className = "") {
@@ -228,7 +230,7 @@ function globalShortcut(event) {
   const key = event.key.toLowerCase();
   if (key === "k" && (event.ctrlKey !== event.metaKey)) return "palette";
   if (event.ctrlKey || event.metaKey || event.target?.isContentEditable ||
-      event.target?.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
+      event.target?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
   return ({ "1": "landing", "2": "trunk", "3": "reviews", "4": "repositories", r: "refresh", u: "utc" })[key];
 }
 
@@ -338,9 +340,12 @@ function renderReviews(root, diff) {
   modes.setAttribute("role", "group");
   modes.setAttribute("aria-label", t("diffMode"));
   const unified = node(modes, "button", "", t("unified"));
+  unified.id = "review-mode-unified";
   const split = node(modes, "button", "", t("split"));
+  split.id = "review-mode-split";
   const fileLabel = node(controls, "label", "", t("fileLabel"));
   const fileSelect = node(fileLabel, "select", "");
+  fileSelect.id = "review-file-select";
   fileSelect.setAttribute("aria-label", t("fileLabel").trim());
   for (const [index, file] of files.entries()) {
     const option = node(fileSelect, "option", "", file.old_path ? t("renamedPath", diffPath(file, plainText)) : plainText(file.path));
@@ -368,6 +373,7 @@ function renderReviews(root, diff) {
     if (file.collapsed_by_default) {
       appendMessage(node(body, "p", "review-badge"), "derived", { rule: file.derived_rule ?? t("configuredRule") });
       const toggle = node(body, "button", "", t(expanded.has(file) ? "collapse" : "expand"));
+      toggle.id = "review-derived-toggle";
       toggle.type = "button";
       toggle.setAttribute("aria-expanded", String(expanded.has(file)));
       toggle.onclick = () => {
@@ -475,6 +481,7 @@ function reviewRows(file, mode, comments) {
 
 function windowRows(parent, rows, mode) {
   const scroller = node(parent, "div", "diff-scroll");
+  scroller.id = "review-diff-scroll";
   scroller.tabIndex = 0;
   scroller.setAttribute("role", "region");
   scroller.setAttribute("aria-label", t("diffRows"));
@@ -585,6 +592,8 @@ function repositoryRequest(action, fields, repo) {
   return [`${target}/${action}${expected}`, "POST", action === "rename" ? { new_name: name } : undefined];
 }
 
+const CHARACTER_SHORTCUTS_KEY = "supremal.characterShortcuts";
+
 function start() {
   for (const element of document.querySelectorAll("[data-message]")) element.textContent = t(element.dataset.message);
   for (const element of document.querySelectorAll("[data-label]")) element.setAttribute("aria-label", t(element.dataset.label));
@@ -600,6 +609,12 @@ function start() {
   const matches = document.getElementById("command-matches");
   const closeButton = document.getElementById("command-close");
   const characterShortcuts = document.getElementById("character-shortcuts");
+  try {
+    const saved = globalThis.localStorage?.getItem(CHARACTER_SHORTCUTS_KEY);
+    characterShortcuts.checked = saved !== "false";
+  } catch {
+    characterShortcuts.checked = true;
+  }
   const paletteFocus = [search, characterShortcuts, closeButton];
   const cache = new Map();
   const pending = new Map();
@@ -631,6 +646,7 @@ function start() {
     const markup = renderStatus((reviews || repositories) && data ? { data_status: "ready" } : data, {
       offline: !navigator.onLine || failures.has(active),
       loading: pending.has(active),
+      view: tabs[active].dataset.view,
     });
     if (status.innerHTML !== markup) status.innerHTML = markup;
     const retry = status.querySelector(".retry");
@@ -841,10 +857,23 @@ function start() {
     updateCommands();
   }
 
+  function canRestoreFocus(element) {
+    return Boolean(
+      element &&
+      element !== document &&
+      element !== document.body &&
+      element !== document.documentElement &&
+      element.isConnected &&
+      !element.closest?.("[hidden]")
+    );
+  }
+
   function closePalette() {
     dialog.close();
-    const previous = returnFocus?.isConnected ? returnFocus : document.getElementById(returnFocusId);
-    const target = previous && !previous.closest("[hidden]") ? previous : commandsButton;
+    const previous = returnFocus?.isConnected
+      ? returnFocus
+      : (returnFocusId ? document.getElementById(returnFocusId) : null);
+    const target = canRestoreFocus(previous) ? previous : commandsButton;
     target.focus();
     returnFocus = null;
     returnFocusId = null;
@@ -861,6 +890,13 @@ function start() {
   commandsButton.addEventListener("click", openPalette);
   utcButton.addEventListener("click", toggleUtc);
   closeButton.addEventListener("click", closePalette);
+  characterShortcuts.addEventListener("change", () => {
+    try {
+      globalThis.localStorage?.setItem(CHARACTER_SHORTCUTS_KEY, String(characterShortcuts.checked));
+    } catch {
+      // Fall back to in-memory checkbox state when storage is unavailable.
+    }
+  });
   dialog.addEventListener("cancel", event => {
     event.preventDefault();
     closePalette();
@@ -903,6 +939,7 @@ function start() {
   tabs.forEach((tab, index) => {
     tab.addEventListener("click", () => navigate(index));
     tab.addEventListener("keydown", event => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       let next;
       if (event.key === "ArrowLeft") next = (index + tabs.length - 1) % tabs.length;
       else if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
@@ -923,5 +960,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, globalShortcut, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
 else start();
