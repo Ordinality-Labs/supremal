@@ -531,8 +531,8 @@ function estimateTextChars(value) {
   for (let i = 0; i < text.length; i++) {
     if (text.charCodeAt(i) > 0x7e) width += 1;
   }
-  if (text.search(BIDI) >= 0) {
-    for (const _ of text.matchAll(BIDI)) width += 8;
+  if (text.search(INVISIBLE_CONTROL) >= 0) {
+    for (const _ of text.matchAll(INVISIBLE_CONTROL)) width += 8;
   }
   return width;
 }
@@ -563,7 +563,7 @@ function estimateViewportChars(rows, mode) {
 
 function setIsolatedText(container, bdi, plainSpan, state, value) {
   const text = String(value ?? t("unknown"));
-  if (text.search(BIDI) < 0) {
+  if (text.search(INVISIBLE_CONTROL) < 0) {
     if (state.hasBidi) {
       bdi.replaceChildren(plainSpan);
       container.replaceChildren(bdi);
