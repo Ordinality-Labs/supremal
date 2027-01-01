@@ -5,8 +5,12 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use ctutils::CtEq;
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
 use forge_store::sha256_hex;
 use serde_json::{Map, Value, json};
@@ -25,7 +29,9 @@ const CSS: &str = include_str!("../../../web/app.css");
 const MESSAGES: &str = include_str!("../../../web/messages.js");
 const SCRIPT: &str = include_str!("../../../web/app.js");
 const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const POLL: Duration = Duration::from_millis(50);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CONNECTIONS: usize = 32;
 const MAX_REVIEW_PAGE: usize = 500;
 const DETAIL_FIELDS: [&str; 3] = ["hunks", "image_old", "image_new"];
 
@@ -470,6 +476,10 @@ fn etag_matches(header: &str, etag: &str) -> bool {
 
 pub struct WebServer {
     listener: TcpListener,
+    state: Arc<State>,
+}
+
+struct State {
     port: u16,
     host: String,
     origin: String,
@@ -483,6 +493,7 @@ pub struct WebServer {
     review: Option<ReviewStore>,
     empty_review_etag: String,
     views_etag: String,
+    stop: AtomicBool,
 }
 
 impl WebServer {
@@ -513,8 +524,7 @@ impl WebServer {
         let views_etag = format_etag(&sha256_hex(
             format!("{landing_etag}:{trunk_etag}:{review_tag}").as_bytes(),
         ));
-        Ok(Self {
-            listener,
+        let state = Arc::new(State {
             port: address.port(),
             host,
             origin,
@@ -528,26 +538,78 @@ impl WebServer {
             review,
             empty_review_etag,
             views_etag,
-        })
+            stop: AtomicBool::new(false),
+        });
+        Ok(Self { listener, state })
     }
 
     pub fn session_token(&self) -> &str {
-        &self.session_token
+        &self.state.session_token
     }
 
     pub fn url(&self) -> String {
-        format!("{}/?token={}", self.origin, self.session_token())
+        format!("{}/?token={}", self.state.origin, self.session_token())
     }
 
     pub fn serve(&self) -> io::Result<()> {
-        for stream in self.listener.incoming() {
-            // A malformed or disconnected client must not stop the listener.
-            let _ = self.handle(stream?);
+        self.listener.set_nonblocking(true)?;
+        let mut workers: Vec<JoinHandle<()>> = Vec::new();
+        let result = loop {
+            workers.retain(|worker| !worker.is_finished());
+            if self.state.stop.load(Ordering::Relaxed) {
+                break Ok(());
+            }
+            if workers.len() >= MAX_CONNECTIONS {
+                thread::park_timeout(POLL);
+                continue;
+            }
+            match self.listener.accept() {
+                Ok((stream, peer)) if peer.ip().is_loopback() => {
+                    let state = Arc::clone(&self.state);
+                    let worker = thread::Builder::new().spawn(move || {
+                        // A malformed or disconnected client must not stop the listener.
+                        let _ = state.handle(stream);
+                    });
+                    match worker {
+                        Ok(worker) => workers.push(worker),
+                        Err(error) => break Err(error),
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::park_timeout(POLL);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => break Err(error),
+            }
+        };
+        let _ = self.listener.set_nonblocking(false);
+        for worker in workers {
+            let _ = worker.join();
         }
-        Ok(())
+        result
     }
 
+    #[cfg(test)]
+    fn stop(&self) {
+        self.state.stop.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn handle(&self, stream: TcpStream) -> io::Result<()> {
+        self.state.handle(stream)
+    }
+
+    #[cfg(test)]
+    fn route(&self, request: &str) -> HttpResponse<'_> {
+        self.state.route(request)
+    }
+}
+
+impl State {
     fn handle(&self, mut stream: TcpStream) -> io::Result<()> {
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
         stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
         let response = match Request::head(&mut stream) {
             Ok((request, buffered)) => match self.authorize(&request) {
@@ -601,8 +663,7 @@ impl WebServer {
             write!(
                 stream,
                 "Location: /\r\nSet-Cookie: {}={}; HttpOnly; SameSite=Strict; Path=/\r\n",
-                self.session_cookie_name,
-                self.session_token()
+                self.session_cookie_name, self.session_token
             )?;
         }
         stream.write_all(b"\r\n")?;
@@ -631,6 +692,10 @@ impl WebServer {
         }
     }
 
+    fn token_matches(&self, candidate: &str) -> bool {
+        bool::from(candidate.as_bytes().ct_eq(self.session_token.as_bytes()))
+    }
+
     fn authorize(&self, request: &Request) -> Result<(), HttpResponse<'static>> {
         let Some(host) = request
             .header("host")
@@ -640,39 +705,39 @@ impl WebServer {
         };
         if request
             .header("sec-fetch-site")
-            .is_some_and(|site| matches!(site, "cross-site" | "same-site"))
+            .is_some_and(|site| !matches!(site, "same-origin" | "none"))
             || request.header("origin").is_some_and(|origin| {
                 origin
                     .strip_prefix("http://")
                     .and_then(|authority| self.loopback_authority(authority))
                     != Some(host)
             })
+            || request.method == "OPTIONS"
         {
             return Err(FORBIDDEN);
         }
         if let Some(token) = request.target.strip_prefix("/?token=") {
-            return Err(
-                if request.method == "GET" && token == self.session_token() {
-                    HttpResponse {
-                        status: "303 See Other",
-                        content_type: Some(TEXT),
-                        body: Cow::Borrowed(""),
-                        etag: None,
-                        start_session: true,
-                    }
-                } else {
-                    UNAUTHORIZED
-                },
-            );
+            return Err(if request.method == "GET" && self.token_matches(token) {
+                HttpResponse {
+                    status: "303 See Other",
+                    content_type: Some(TEXT),
+                    body: Cow::Borrowed(""),
+                    etag: None,
+                    start_session: true,
+                }
+            } else {
+                UNAUTHORIZED
+            });
         }
         if request
             .header("authorization")
             .and_then(|value| value.strip_prefix("Bearer "))
-            == Some(self.session_token())
+            .is_some_and(|token| self.token_matches(token))
             || request.header("cookie").is_some_and(|value| {
                 value.split(';').any(|cookie| {
-                    cookie.trim().split_once('=')
-                        == Some((self.session_cookie_name.as_str(), self.session_token()))
+                    cookie.trim().split_once('=').is_some_and(|(name, value)| {
+                        name == self.session_cookie_name && self.token_matches(value)
+                    })
                 })
             })
         {

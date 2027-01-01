@@ -866,6 +866,98 @@ test("Reviews handles empty comparisons and renders only current anchors inline"
   assert.equal(withClass(root, "review-comment")[0].textContent, comments[0].textContent);
 });
 
+test("Reviews renders unshown current comments for empty diffs, omitted files, and omitted hunks in unified and split modes", () => {
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([], {
+    compared_against_rev: "old",
+    trunk_changes_removed: true,
+    comments: [
+      { author: "Reviewer A", body: "still applies on unchanged file", placement: { kind: "current", path: "unchanged.rs", side: "new", line: 42 } },
+      { author: "Reviewer B", body: "stale note", placement: { kind: "outdated", original_revision: "old-oid", original_path: "old.rs", original_line: 6, reason: "ambiguous" } },
+    ],
+  }));
+  const emptyUnshown = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "unshownComments-heading")[0];
+  assert.ok(emptyUnshown);
+  assert.equal(emptyUnshown.querySelector("h2").id, "unshownComments-heading");
+  assert.equal(emptyUnshown.querySelector("h2").textContent, "Comments outside shown diff");
+  assert.equal(withClass(emptyUnshown, "meta")[0].textContent, "unchanged.rs · new line 42");
+  assert.equal(withClass(emptyUnshown, "review-comment")[0].textContent, "Reviewer A: still applies on unchanged file");
+  assert.match(root.textContent, /Outdatedold-oid · old.rs:6 · ambiguous/);
+
+  renderReviews(root, comparison([textFile("a.rs", movedLines)], {
+    comments: [
+      { author: "Inline", body: "visible anchor", placement: { kind: "current", path: "a.rs", side: "new", line: 5 } },
+      { author: "Omitted file", body: "file not in diff", placement: { kind: "current", path: "missing.rs", side: "old", line: 12 } },
+      { author: "Omitted hunk", body: "line outside hunk", placement: { kind: "current", path: "a.rs", side: "new", line: 99 } },
+    ],
+  }));
+  const assertPartition = () => {
+    const fileSection = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "reviewFile-heading")[0];
+    const unshownSection = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "unshownComments-heading")[0];
+    assert.deepEqual(withClass(fileSection, "review-comment").map(el => el.textContent), [
+      "new line 5 · Inline: visible anchor",
+    ]);
+    assert.deepEqual(withClass(unshownSection, "meta").map(el => el.textContent), [
+      "missing.rs · old line 12",
+      "a.rs · new line 99",
+    ]);
+    assert.deepEqual(withClass(unshownSection, "review-comment").map(el => el.textContent), [
+      "Omitted file: file not in diff",
+      "Omitted hunk: line outside hunk",
+    ]);
+  };
+  assertPartition();
+  button(root, "Split").onclick();
+  assertPartition();
+  button(root, "Unified").onclick();
+  assertPartition();
+});
+
+test("Reviews handles unselected, collapsed derived, non-text, row-based, and incomplete current comment anchors", () => {
+  const root = dom.createElement("main");
+  const png = { mime: "image/png", data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", byte_size: 68 };
+  renderReviews(root, comparison([
+    textFile("a.rs", movedLines),
+    { path: "rows.rs", file_kind: "text", hunks: [{ header: "@@ -3 +5 @@", rows: [{ left: movedLines[0], right: movedLines[1] }] }] },
+    textFile("caps.json", movedLines, { collapsed_by_default: true, derived_rule: "add_differences" }),
+    { path: "plain.bin", file_kind: "binary", byte_size: 19 },
+    { path: "pixel.png", file_kind: "image", image_new: png },
+  ], {
+    comments: [
+      { author: "Other file", body: "inline on rows.rs", placement: { kind: "current", path: "rows.rs", side: "old", line: 3 } },
+      { author: "Derived", body: "inline on derived", placement: { kind: "current", path: "caps.json", side: "new", line: 5 } },
+      { author: "Binary", body: "binary note", placement: { kind: "current", path: "plain.bin", side: "new", line: 1 } },
+      { author: "Image", body: "image note", placement: { kind: "current", path: "pixel.png", side: "new", line: 2 } },
+      { author: "Missing fields", body: "fallback note", placement: { kind: "current" } },
+      { author: "<script>alert(1)</script>", body: "rtl\u202E", placement: { kind: "current", path: "bad\u200F.rs", side: "new", line: 77 } },
+    ],
+  }));
+  const unshownSection = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "unshownComments-heading")[0];
+  assert.deepEqual(withClass(unshownSection, "meta").map(el => el.textContent), [
+    "plain.bin · new line 1",
+    "pixel.png · new line 2",
+    "Unknown · Unknown line Unknown",
+    "badU+200FBidirectional control character U+200F (RLM).rs · new line 77",
+  ]);
+  assert.deepEqual(withClass(unshownSection, "review-comment").map(el => el.textContent), [
+    "Binary: binary note",
+    "Image: image note",
+    "Missing fields: fallback note",
+    "<script>alert(1)</script>: rtlU+202EBidirectional control character U+202E (RLO)",
+  ]);
+  assert.equal(nodes(unshownSection, el => el.tagName === "script").length, 0);
+  assert.doesNotMatch(unshownSection.textContent, /[\u200F\u202E]/);
+
+  selectFile(root, 1);
+  const rowsFile = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "reviewFile-heading")[0];
+  assert.deepEqual(withClass(rowsFile, "review-comment").map(el => el.textContent), ["old line 3 · Other file: inline on rows.rs"]);
+
+  selectFile(root, 2);
+  assert.equal(withClass(rowsFile, "review-comment").length, 0);
+  button(root, "Expand").onclick();
+  assert.deepEqual(withClass(rowsFile, "review-comment").map(el => el.textContent), ["new line 5 · Derived: inline on derived"]);
+});
+
 test("Reviews renders allowed raster data and plain fallbacks without accepting remote or SVG sources", () => {
   const root = dom.createElement("main");
   const png = { mime: "image/png", data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", byte_size: 68 };
@@ -1128,4 +1220,55 @@ test("Reviews lazy-loads per-file details, defers collapsed derived files, cache
   assert.equal(calls.at(-1), "/api/v1/views/reviews/files/0");
   assert.match(withClass(root, "diff-lines")[0].textContent, /updated line/);
   assert.equal(stringifyCalls, 0);
+});
+
+test("Reviews partitions current comments into inline and unshown cards as lazy file details load", async t => {
+  const summaryFile = (path, extra = {}) => ({ path, file_kind: "text", additions: 1, deletions: 0, ...extra });
+  const views = {
+    landing,
+    trunk,
+    reviews: comparison([
+      summaryFile("first.rs"),
+      summaryFile("second.rs"),
+    ], {
+      comments: [
+        { author: "Inline 0", body: "visible on first", placement: { kind: "current", path: "first.rs", side: "new", line: 1 } },
+        { author: "Outside 0", body: "outside hunk on first", placement: { kind: "current", path: "first.rs", side: "new", line: 99 } },
+        { author: "Inline 1", body: "visible on second", placement: { kind: "current", path: "second.rs", side: "new", line: 1 } },
+        { author: "Missing", body: "not in diff", placement: { kind: "current", path: "missing.rs", side: "new", line: 5 } },
+      ],
+    }),
+    reviewFiles: [
+      { hunks: [{ header: "@@ -0,0 +1 @@", lines: [{ kind: "added", new_line: 1, text: "first line" }] }] },
+      { hunks: [{ header: "@@ -0,0 +1 @@", lines: [{ kind: "added", new_line: 1, text: "second line" }] }] },
+    ],
+  };
+  const { get, key, settle } = keyboardFixture(t, views);
+  const content = get("reviews-panel").querySelector(".content");
+  const root = { get children() { return content.children; }, className: "" };
+
+  key(get("landing-tab"), "3");
+  await settle();
+  await settle();
+  const fileSection = () => nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "reviewFile-heading")[0];
+  const unshownSection = () => nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "unshownComments-heading")[0];
+  assert.deepEqual(withClass(fileSection(), "review-comment").map(el => el.textContent), [
+    "new line 1 · Inline 0: visible on first",
+  ]);
+  assert.deepEqual(withClass(unshownSection(), "review-comment").map(el => el.textContent), [
+    "Outside 0: outside hunk on first",
+    "Missing: not in diff",
+  ]);
+
+  const select = nodes(root, el => el.tagName === "select")[0];
+  select.value = "1";
+  select.onchange();
+  await settle();
+  assert.deepEqual(withClass(fileSection(), "review-comment").map(el => el.textContent), [
+    "new line 1 · Inline 1: visible on second",
+  ]);
+  assert.deepEqual(withClass(unshownSection(), "review-comment").map(el => el.textContent), [
+    "Outside 0: outside hunk on first",
+    "Missing: not in diff",
+  ]);
 });

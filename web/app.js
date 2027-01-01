@@ -22,7 +22,7 @@ const VERDICTS = new Map([
 const SECTIONS = [
   ["trunkState", "openIncident", "changes"],
   ["verdicts", "breakages", "exposure"],
-  ["reviewFile", "outdatedComments"],
+  ["reviewFile", "unshownComments", "outdatedComments"],
   [],
 ];
 const LOCAL_TIME = new Intl.DateTimeFormat(undefined, {
@@ -343,35 +343,115 @@ function renderReviews(root, diff, options = {}) {
     node(root, "p", "review-badge", t(diff.trunk_changes_removed ? "sinceReviewWithoutTrunk" : "sinceReview"));
   }
 
+  const { getFileDetail, loadFileDetail } = options;
   const entries = list(diff.files)
     .map((file, index) => ({ file, index }))
     .filter(({ file }) => typeof file?.path === "string");
-  const comments = new Map();
+  const currentComments = [];
   let outdated;
   for (const comment of list(diff.comments)) {
     const placement = comment?.placement;
     if (placement?.kind === "outdated") {
-      outdated ??= root.ownerDocument.createElement("section");
-      outdated.className = "card";
-      if (!outdated.firstChild) {
-        outdated.setAttribute("aria-labelledby", "outdatedComments-heading");
-        reviewHeading(outdated, "outdatedComments", t("outdatedComments"));
-      }
+      outdated ??= commentCard(root, "outdatedComments");
       appendMessage(node(outdated, "p", "meta"), "outdatedLocation", {
         revision: placement.original_revision ?? "", path: placement.original_path ?? "",
         line: placement.original_line ?? "", reason: placement.reason ?? "",
       });
       appendComment(node(outdated, "p", "review-comment"), comment);
     } else if (placement?.kind === "current") {
-      const byLine = comments.get(placement.path) ?? new Map();
-      const key = `${placement.side}:${placement.line}`;
-      if (!byLine.has(key)) byLine.set(key, []);
-      byLine.get(key).push(comment);
-      comments.set(placement.path, byLine);
+      currentComments.push(comment);
     }
   }
+  const comments = new Map();
+  let unshown = null;
+  let prefixNodes = [];
+
+  function resolveFile(entry) {
+    const baseFile = entry.file;
+    if (!hasInlineDetail(baseFile) && (getFileDetail || loadFileDetail)) {
+      const cached = getFileDetail?.(entry.index);
+      if (cached !== undefined) return { ...baseFile, ...cached };
+    }
+    return baseFile;
+  }
+
+  function populateUnshown(card, items) {
+    for (const comment of items) {
+      const placement = comment.placement;
+      appendMessage(node(card, "p", "meta"), "unshownLocation", {
+        path: placement.path || t("unknown"),
+        side: placement.side || t("unknown"),
+        line: placement.line == null || placement.line === "" ? t("unknown") : placement.line,
+      });
+      appendComment(node(card, "p", "review-comment"), comment);
+    }
+  }
+
+  function partitionComments(mount) {
+    comments.clear();
+    const visibleAnchors = new Map();
+    const pendingPaths = new Set();
+    for (const entry of entries) {
+      const resolved = resolveFile(entry);
+      if (resolved.file_kind === "binary" || resolved.file_kind === "image") continue;
+      if (!hasInlineDetail(resolved) && (getFileDetail || loadFileDetail)) {
+        pendingPaths.add(resolved.path);
+        continue;
+      }
+      const keys = anchorKeys(resolved);
+      if (!keys.size) continue;
+      const existing = visibleAnchors.get(resolved.path);
+      if (existing) for (const key of keys) existing.add(key);
+      else visibleAnchors.set(resolved.path, keys);
+    }
+    const unshownItems = [];
+    for (const comment of currentComments) {
+      const placement = comment.placement;
+      const key = `${placement.side}:${placement.line}`;
+      const valid = typeof placement.path === "string"
+        && (placement.side === "old" || placement.side === "new")
+        && placement.line != null;
+      if (valid && (visibleAnchors.get(placement.path)?.has(key) || pendingPaths.has(placement.path))) {
+        const byLine = comments.get(placement.path) ?? new Map();
+        if (!byLine.has(key)) byLine.set(key, []);
+        byLine.get(key).push(comment);
+        comments.set(placement.path, byLine);
+      } else {
+        unshownItems.push(comment);
+      }
+    }
+    if (!mount) {
+      if (unshownItems.length) {
+        unshown = commentCard(root, "unshownComments");
+        populateUnshown(unshown, unshownItems);
+      }
+      return;
+    }
+    if (!unshownItems.length) {
+      if (unshown) {
+        if (typeof unshown.remove === "function") unshown.remove();
+        else root.replaceChildren(...prefixNodes, ...(outdated ? [outdated] : []));
+        unshown = null;
+      }
+      return;
+    }
+    if (unshown) {
+      unshown.replaceChildren();
+      reviewHeading(unshown, "unshownComments", t("unshownComments"));
+      populateUnshown(unshown, unshownItems);
+    } else {
+      unshown = commentCard(root, "unshownComments");
+      populateUnshown(unshown, unshownItems);
+      if (outdated && typeof root.insertBefore === "function") root.insertBefore(unshown, outdated);
+      else if (!outdated) root.append(unshown);
+      else root.replaceChildren(...prefixNodes, unshown, outdated);
+    }
+  }
+
+  partitionComments(false);
   if (!entries.length) {
     node(root, "p", "muted", t(sinceReview ? "noChangesSinceReview" : "noChangedFiles"));
+    if (unshown) root.append(unshown);
     if (outdated) root.append(outdated);
     return;
   }
@@ -392,8 +472,9 @@ function renderReviews(root, diff, options = {}) {
   }
   const body = node(root, "section", "card review-file");
   body.setAttribute("aria-labelledby", "reviewFile-heading");
+  prefixNodes = [...root.children];
+  if (unshown) root.append(unshown);
   if (outdated) root.append(outdated);
-  const { getFileDetail, loadFileDetail } = options;
   let mode = "unified";
   let activeToken = 0;
   const expanded = new Set();
@@ -436,6 +517,7 @@ function renderReviews(root, diff, options = {}) {
         Promise.resolve(loadFileDetail(entry.index)).then(() => {
           if (token !== activeToken) return;
           const refocusToggle = toggle && root.ownerDocument.activeElement === toggle;
+          partitionComments(true);
           paintFile();
           if (refocusToggle) body.querySelector("button")?.focus();
         }, () => {
@@ -470,6 +552,14 @@ function renderReviews(root, diff, options = {}) {
     }
   }
   paintFile();
+}
+
+function commentCard(root, id) {
+  const card = root.ownerDocument.createElement("section");
+  card.className = "card";
+  card.setAttribute("aria-labelledby", `${id}-heading`);
+  reviewHeading(card, id, t(id));
+  return card;
 }
 
 function reviewHeading(parent, id, text, className = "") {
@@ -515,6 +605,28 @@ function splitRows(lines) {
   }
   flush();
   return rows;
+}
+
+function anchorKeys(file) {
+  const keys = new Set();
+  if (file.file_kind === "binary" || file.file_kind === "image") return keys;
+  const addLine = line => {
+    if (line?.old_line != null) keys.add(`old:${line.old_line}`);
+    if (line?.new_line != null) keys.add(`new:${line.new_line}`);
+  };
+  for (const hunk of list(file.hunks)) {
+    if (!hunk) continue;
+    if (Array.isArray(hunk.lines)) {
+      for (const line of hunk.lines) addLine(line);
+    } else {
+      for (const row of list(hunk.rows)) {
+        if (row?.left?.old_line != null) keys.add(`old:${row.left.old_line}`);
+        if (row?.left?.kind === "context" && row?.left?.new_line != null) keys.add(`new:${row.left.new_line}`);
+        if (row?.right?.new_line != null) keys.add(`new:${row.right.new_line}`);
+      }
+    }
+  }
+  return keys;
 }
 
 function reviewRows(file, mode, comments) {
