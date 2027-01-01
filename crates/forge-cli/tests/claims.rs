@@ -216,3 +216,133 @@ fn sup_mcp_uses_session_identity_and_shares_cli_claims() {
     assert_eq!(data(6)["released"], true);
     assert_eq!(store.run("claims", &[], 0), json!({"claims":[]}));
 }
+
+#[test]
+fn sup_mcp_without_actor_runs_read_only_without_creating_sqlite_store() {
+    let dir = TestStore::new("mcp-readonly");
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_STORE_PATH")
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = proc.stdin.take().unwrap();
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"forge_trunk","arguments":{}}
+        }),
+        json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{"name":"forge_claim","arguments":{}}
+        }),
+        json!({"jsonrpc":"2.0","id":"probe","method":"ping"}),
+    ] {
+        writeln!(stdin, "{request}").unwrap();
+    }
+    drop(stdin);
+    let out = proc.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5);
+    assert_eq!(lines[4], json!({"jsonrpc":"2.0","id":"probe","result":{}}));
+
+    let tool_names: Vec<&str> = lines[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tool_names,
+        vec![
+            "forge_trunk",
+            "forge_next",
+            "forge_why",
+            "forge_packet",
+            "forge_rehearse",
+            "forge_stacks",
+        ]
+    );
+    assert_eq!(lines[2]["result"]["isError"], false);
+    assert_eq!(lines[3]["result"]["isError"], true);
+    assert!(
+        lines[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown or disallowed tool: forge_claim")
+    );
+    assert!(!dir.0.join(".supremal").exists());
+}
+
+#[test]
+fn sup_mcp_without_actor_supports_events_replay_and_rejects_unreadable_events() {
+    let dir = TestStore::new("mcp-readonly-events");
+    let events_path = dir.0.join("events.jsonl");
+    std::fs::write(
+        &events_path,
+        "{\"kind\":\"pr_landed\",\"number\":42,\"timestamp_ms\":1,\"sequence\":0}\n",
+    )
+    .unwrap();
+
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_STORE_PATH")
+        .args(["mcp", "--events", events_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = proc.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"forge_why","arguments":{"change":"42"}}
+        })
+    )
+    .unwrap();
+    drop(stdin);
+    let out = proc.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let response: Value =
+        serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(response["result"]["isError"], false);
+    let envelope: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["data"]["reason_code"], "landed");
+    assert_eq!(envelope["data"]["untrusted_context"][0]["text"], "#42");
+    assert!(!dir.0.join(".supremal").exists());
+
+    let missing = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_STORE_PATH")
+        .args(["mcp", "--events", "missing-events.jsonl"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(74), "{missing:?}");
+    assert!(!dir.0.join(".supremal").exists());
+}
+
+#[test]
+fn sup_mcp_store_without_actor_exits_with_usage_error() {
+    let dir = TestStore::new("mcp-store-no-actor");
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_STORE_PATH")
+        .args(["mcp", "--store", "claims.db"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(64), "{out:?}");
+    assert!(!dir.0.join("claims.db").exists());
+    assert!(!dir.0.join(".supremal").exists());
+}
