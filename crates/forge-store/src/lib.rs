@@ -115,6 +115,7 @@ impl SqliteStore {
         let timeout = Duration::from_secs(5);
         let started = Instant::now();
         loop {
+            migrations::probe_schema_version(path)?;
             if path.exists() {
                 let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
                 conn.busy_timeout(timeout)?;
@@ -124,10 +125,7 @@ impl SqliteStore {
                     return Ok(conn);
                 }
                 if found > CURRENT_SCHEMA_VERSION {
-                    return Err(StoreError::SchemaTooNew {
-                        found,
-                        supported: CURRENT_SCHEMA_VERSION,
-                    });
+                    return Err(StoreError::schema_too_new(path, found));
                 }
             }
             match Self::open(path) {
@@ -150,6 +148,9 @@ impl SqliteStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
+        // Check version read-only first when the file already exists so a newer
+        // database is never touched (not even lock files, WAL headers, or backups).
+        migrations::probe_schema_version(&path)?;
         #[cfg(unix)]
         let profile = profile::Profile::from_database(&path);
         #[cfg(unix)]
@@ -157,19 +158,6 @@ impl SqliteStore {
             profile.secure_directory()?;
         }
         let writer_lock = WriterLock::acquire(&path)?;
-
-        // Check version read-only first when the file already exists so a newer
-        // database is never touched (not even WAL headers or backups).
-        if path.exists() && std::fs::metadata(&path)?.len() > 0 {
-            let probe = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let found = migrations::read_user_version(&probe)?;
-            if found > CURRENT_SCHEMA_VERSION {
-                return Err(StoreError::SchemaTooNew {
-                    found,
-                    supported: CURRENT_SCHEMA_VERSION,
-                });
-            }
-        }
 
         #[cfg(unix)]
         if let Some(profile) = &profile {
@@ -203,10 +191,7 @@ impl SqliteStore {
         let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let found = migrations::read_user_version(&conn)?;
         if found > CURRENT_SCHEMA_VERSION {
-            return Err(StoreError::SchemaTooNew {
-                found,
-                supported: CURRENT_SCHEMA_VERSION,
-            });
+            return Err(StoreError::schema_too_new(path, found));
         }
         Ok(Self {
             conn,
@@ -1056,19 +1041,35 @@ mod tests {
             .unwrap();
         drop(conn);
 
+        let lock_path = db.with_file_name(format!(
+            "{}.writer.lock",
+            db.file_name().unwrap().to_str().unwrap()
+        ));
         let before = std::fs::read(&db).unwrap();
         let err = match SqliteStore::open(&db) {
             Ok(_) => panic!("newer schema should be refused"),
             Err(err) => err,
         };
-        assert!(matches!(
-            err,
-            StoreError::SchemaTooNew {
-                found: 99,
-                supported: CURRENT_SCHEMA_VERSION
-            }
-        ));
-        assert!(err.to_string().contains("99"));
+        assert!(!lock_path.exists());
+        let StoreError::SchemaTooNew {
+            path,
+            found,
+            supported,
+            observed_at_ms,
+        } = &err
+        else {
+            panic!("expected SchemaTooNew, got {err:?}");
+        };
+        assert_eq!(path, &db);
+        assert_eq!(*found, 99);
+        assert_eq!(*supported, CURRENT_SCHEMA_VERSION);
+        assert!(*observed_at_ms > 0);
+        let rendered = err.to_string();
+        assert!(rendered.contains(&db.display().to_string()));
+        assert!(rendered.contains("99"));
+        assert!(rendered.contains(&CURRENT_SCHEMA_VERSION.to_string()));
+        assert!(rendered.contains(&observed_at_ms.to_string()));
+        assert!(rendered.contains("upgrade Supremal before opening it"));
         let after = std::fs::read(&db).unwrap();
         assert_eq!(before, after);
 
@@ -1076,7 +1077,15 @@ mod tests {
             Ok(_) => panic!("newer schema readonly should be refused"),
             Err(err) => err,
         };
-        assert!(matches!(err_ro, StoreError::SchemaTooNew { found: 99, .. }));
+        assert!(matches!(
+            err_ro,
+            StoreError::SchemaTooNew {
+                ref path,
+                found: 99,
+                supported: CURRENT_SCHEMA_VERSION,
+                observed_at_ms,
+            } if path == &db && observed_at_ms > 0
+        ));
         cleanup(&db);
     }
 

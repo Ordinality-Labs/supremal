@@ -884,10 +884,10 @@ impl ExportManifest {
         )
         .map_err(|_| damaged("manifest.json", "schema_version out of range"))?;
         if schema_version > CURRENT_SCHEMA_VERSION {
-            return Err(StoreError::SchemaTooNew {
-                found: schema_version,
-                supported: CURRENT_SCHEMA_VERSION,
-            });
+            return Err(StoreError::schema_too_new(
+                PathBuf::from("manifest.json"),
+                schema_version,
+            ));
         }
         let counts = ExportInventory::from_json_value(
             obj.get("counts")
@@ -1000,10 +1000,7 @@ pub fn export_bundle(
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let schema_version = read_user_version(&conn)?;
     if schema_version > CURRENT_SCHEMA_VERSION {
-        return Err(StoreError::SchemaTooNew {
-            found: schema_version,
-            supported: CURRENT_SCHEMA_VERSION,
-        });
+        return Err(StoreError::schema_too_new(&source.database, schema_version));
     }
 
     let tx = conn.unchecked_transaction()?;

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
@@ -28,6 +28,19 @@ pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
     Ok(version)
 }
 
+/// Probe an existing non-empty SQLite database in read-only mode and refuse it
+/// if its `PRAGMA user_version` is newer than [`CURRENT_SCHEMA_VERSION`].
+pub(crate) fn probe_schema_version(path: &Path) -> Result<(), StoreError> {
+    if path.is_file() && std::fs::metadata(path)?.len() > 0 {
+        let probe = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let found = read_user_version(&probe)?;
+        if found > CURRENT_SCHEMA_VERSION {
+            return Err(StoreError::schema_too_new(path, found));
+        }
+    }
+    Ok(())
+}
+
 /// Return the backup file path created before upgrading from `from_version`.
 pub fn backup_path_for(db_path: &Path, from_version: u32) -> PathBuf {
     let file_name = db_path
@@ -42,10 +55,7 @@ pub fn backup_path_for(db_path: &Path, from_version: u32) -> PathBuf {
 pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), StoreError> {
     let current = read_user_version(conn)?;
     if current > CURRENT_SCHEMA_VERSION {
-        return Err(StoreError::SchemaTooNew {
-            found: current,
-            supported: CURRENT_SCHEMA_VERSION,
-        });
+        return Err(StoreError::schema_too_new(db_path, current));
     }
 
     let mut version = current;

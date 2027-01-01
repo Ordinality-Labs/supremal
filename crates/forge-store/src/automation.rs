@@ -289,10 +289,7 @@ impl SqliteStore {
         conn.busy_timeout(Duration::from_millis(25))?;
         let found = crate::migrations::read_user_version(&conn)?;
         if found > crate::CURRENT_SCHEMA_VERSION {
-            return Err(StoreError::SchemaTooNew {
-                found,
-                supported: crate::CURRENT_SCHEMA_VERSION,
-            });
+            return Err(StoreError::schema_too_new(path, found));
         }
         Ok(conn)
     }

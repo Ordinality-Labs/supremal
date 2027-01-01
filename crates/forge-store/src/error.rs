@@ -2,7 +2,9 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::migrations::CURRENT_SCHEMA_VERSION;
 use crate::roles::{Guarantee, StorageRole};
 
 #[derive(Debug)]
@@ -15,8 +17,10 @@ pub enum StoreError {
     },
     /// The database file was created by a newer version of Supremal.
     SchemaTooNew {
+        path: PathBuf,
         found: u32,
         supported: u32,
+        observed_at_ms: i64,
     },
     /// The disk or configured database page limit is full.
     DiskFull {
@@ -60,9 +64,15 @@ impl fmt::Display for StoreError {
                 "store is locked by another writer ({}): only one writer is allowed at a time",
                 path.display()
             ),
-            Self::SchemaTooNew { found, supported } => write!(
+            Self::SchemaTooNew {
+                path,
+                found,
+                supported,
+                observed_at_ms,
+            } => write!(
                 f,
-                "database schema version {found} is newer than this program supports (version {supported}); upgrade Supremal before opening it"
+                "database {} has schema version {found}, which is newer than this program supports (version {supported}) (observed at {observed_at_ms}ms); upgrade Supremal before opening it",
+                path.display()
             ),
             Self::DiskFull { message } => {
                 write!(f, "store cannot write because disk is full: {message}")
@@ -95,6 +105,31 @@ impl std::error::Error for StoreError {
             _ => None,
         }
     }
+}
+
+impl StoreError {
+    /// Construct a [`StoreError::SchemaTooNew`] error with the current wall-clock
+    /// observation timestamp and [`CURRENT_SCHEMA_VERSION`].
+    pub fn schema_too_new(path: impl Into<PathBuf>, found: u32) -> Self {
+        Self::SchemaTooNew {
+            path: path.into(),
+            found,
+            supported: CURRENT_SCHEMA_VERSION,
+            observed_at_ms: observed_at_ms(),
+        }
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Wall clock observation timestamp for schema refusal errors"
+)]
+fn observed_at_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 impl From<std::io::Error> for StoreError {

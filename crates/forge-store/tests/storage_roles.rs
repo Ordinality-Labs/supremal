@@ -8,9 +8,11 @@ use forge_store::roles::{
     validate_backend,
 };
 use forge_store::{
-    BareGitDataStore, DerivedRecord, FilesystemFileStore, ObservationInput, RecordKind,
-    SqliteRelationshipStore, SqliteSearchStore, SqliteStore, StorageConfig, StoreError, ViewMeta,
+    BareGitDataStore, CURRENT_SCHEMA_VERSION, DerivedRecord, FilesystemFileStore, ObservationInput,
+    RecordKind, SqliteRelationshipStore, SqliteSearchStore, SqliteStore, StorageConfig, StoreError,
+    ViewMeta,
 };
+use rusqlite::Connection;
 
 struct TestRoot(PathBuf);
 
@@ -344,4 +346,72 @@ fn search_indexes_literal_terms_and_updates_source_revision() {
     assert!(search.search_terms(&["healthy"], 10).unwrap().is_empty());
     assert_eq!(search.latest_source_revision().unwrap(), None);
     assert!(SqliteSearchStore::open(&root.0).is_err());
+}
+
+#[test]
+fn relationship_store_refuses_newer_schema_version_without_modifying_file() {
+    let root = TestRoot::new("relationships-newer");
+    let path = root.0.join("indexes.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE sentinel (x INTEGER); PRAGMA user_version = 99;")
+        .unwrap();
+    drop(conn);
+
+    let before = fs::read(&path).unwrap();
+    let err = match SqliteRelationshipStore::open(&path) {
+        Ok(_) => panic!("newer schema should be refused"),
+        Err(err) => err,
+    };
+    let StoreError::SchemaTooNew {
+        path: err_path,
+        found,
+        supported,
+        observed_at_ms,
+    } = &err
+    else {
+        panic!("expected SchemaTooNew, got {err:?}");
+    };
+    assert_eq!(err_path, &path);
+    assert_eq!(*found, 99);
+    assert_eq!(*supported, CURRENT_SCHEMA_VERSION);
+    assert!(*observed_at_ms > 0);
+    let rendered = err.to_string();
+    assert!(rendered.contains(&path.display().to_string()));
+    assert!(rendered.contains(&observed_at_ms.to_string()));
+    assert!(rendered.contains("upgrade Supremal before opening it"));
+    assert_eq!(before, fs::read(&path).unwrap());
+}
+
+#[test]
+fn search_store_refuses_newer_schema_version_without_modifying_file() {
+    let root = TestRoot::new("search-newer");
+    let path = root.0.join("indexes.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE sentinel (x INTEGER); PRAGMA user_version = 99;")
+        .unwrap();
+    drop(conn);
+
+    let before = fs::read(&path).unwrap();
+    let err = match SqliteSearchStore::open(&path) {
+        Ok(_) => panic!("newer schema should be refused"),
+        Err(err) => err,
+    };
+    let StoreError::SchemaTooNew {
+        path: err_path,
+        found,
+        supported,
+        observed_at_ms,
+    } = &err
+    else {
+        panic!("expected SchemaTooNew, got {err:?}");
+    };
+    assert_eq!(err_path, &path);
+    assert_eq!(*found, 99);
+    assert_eq!(*supported, CURRENT_SCHEMA_VERSION);
+    assert!(*observed_at_ms > 0);
+    let rendered = err.to_string();
+    assert!(rendered.contains(&path.display().to_string()));
+    assert!(rendered.contains(&observed_at_ms.to_string()));
+    assert!(rendered.contains("upgrade Supremal before opening it"));
+    assert_eq!(before, fs::read(&path).unwrap());
 }
