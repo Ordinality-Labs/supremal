@@ -336,10 +336,11 @@ test("view landmarks, section headings, live regions and accessibility styles ar
   assert.match(css, /forced-colors: active.*outline-color: Highlight.*CanvasText.*ButtonBorder/s);
 });
 
-function keyboardFixture(t, views = { landing, trunk }, { localStorage } = {}) {
+function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localStorage } = {}) {
   const elements = new Map();
   const calls = [];
   let fail = false;
+  let throwError = false;
   class Element {
     constructor(id = "", parent, editable = false) {
       this.id = id;
@@ -427,10 +428,11 @@ function keyboardFixture(t, views = { landing, trunk }, { localStorage } = {}) {
   document.createElement = () => new Element();
   const fetch = async url => {
     calls.push(url);
+    if (throwError) throw new Error("connection refused");
     const key = url.startsWith("/api/repos?") ? "repositories" : url.split("/").at(-1);
     return { ok: !fail, json: async () => structuredClone(views[key] ?? null) };
   };
-  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine: true }, fetch, localStorage })) {
+  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine }, fetch, localStorage })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
@@ -438,9 +440,11 @@ function keyboardFixture(t, views = { landing, trunk }, { localStorage } = {}) {
   tabs[0].focus();
   start();
   return {
-    get: document.getElementById, document, skip, calls, location,
+    get: document.getElementById, document, window, skip, calls, location,
     makeEditable: () => new Element("", document, true),
     rejectNext: () => { fail = true; },
+    throwNext: () => { throwError = true; },
+    recover: () => { fail = false; throwError = false; },
     settle: () => new Promise(resolve => setImmediate(resolve)),
     key: (target, key, options) => target.dispatch("keydown", { key, ...options }),
   };
@@ -459,6 +463,50 @@ test("loading and refreshing announce empty, partial, and offline observations",
   views.landing = { ...landing, data_status: "offline" };
   key(get("landing-tab"), "r");
   await settle();
+  assert.match(live.textContent, /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
+});
+
+test("offline host with reachable local API loads cleanly and only shows Offline on local failures", async t => {
+  const views = { landing, trunk };
+  const { get, window, key, rejectNext, throwNext, recover, settle } = keyboardFixture(t, views, { onLine: false });
+  const live = get("live-announcer");
+  const status = get("landing-panel").querySelector(".view-status");
+  await settle();
+  assert.equal(status.innerHTML, "");
+  assert.equal(live.textContent, "Landing observations loaded.");
+
+  window.dispatch("offline");
+  assert.equal(status.innerHTML, "");
+  assert.equal(live.textContent, "Landing observations loaded.");
+
+  key(get("landing-tab"), "r");
+  await settle();
+  assert.equal(status.innerHTML, "");
+  assert.equal(live.textContent, "Landing observations refreshed.");
+
+  rejectNext();
+  key(get("landing-tab"), "r");
+  await settle();
+  assert.match(status.innerHTML, /Offline.*Retry/);
+  assert.match(live.textContent, /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
+
+  recover();
+  window.dispatch("online");
+  await settle();
+  assert.equal(status.innerHTML, "");
+  assert.equal(live.textContent, "Landing observations loaded.");
+
+  throwNext();
+  key(get("landing-tab"), "r");
+  await settle();
+  assert.match(status.innerHTML, /Offline.*Retry/);
+  assert.match(live.textContent, /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
+
+  recover();
+  views.landing = { ...landing, data_status: "offline" };
+  key(get("landing-tab"), "r");
+  await settle();
+  assert.match(status.innerHTML, /Offline.*Retry/);
   assert.match(live.textContent, /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
 });
 
