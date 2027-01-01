@@ -203,18 +203,8 @@ fn verdict(check: &CheckEntry) -> VerdictDecision {
     })
 }
 
-fn change_state() -> ChangeState {
-    ChangeState {
-        data_missing_or_stale: false,
-        own_check_failed_while_trunk_passes: false,
-        conflicts_with_trunk: false,
-        incident_open: false,
-        repairs_open_incident: false,
-        needs_decision: false,
-        conflicts_with_change_ahead: false,
-        queued: false,
-        evidence_age_ms: 0,
-    }
+fn change_state() -> ChangeState<'static> {
+    ChangeState::EMPTY
 }
 
 #[test]

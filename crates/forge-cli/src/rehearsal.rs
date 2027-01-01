@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use forge_core::next_step::{Actor, ChangeState, NextStep, decide_next_step};
+use forge_core::next_step::{Actor, ChangeState, NextStep, NextStepEvidence, decide_next_step};
 use forge_core::vcs::{
     DisagreementKind, GitBackendLoss, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
     UnsupportedOperation, compare_rehearsal_outcomes, describe_git_backend_losses, track_changes,
@@ -626,6 +626,61 @@ fn comparison(row: &Comparison, left: Option<&String>, right: Option<&String>) -
     })
 }
 
+fn evidence_json(evidence: NextStepEvidence<'_>) -> Value {
+    match evidence {
+        NextStepEvidence::MissingOrStale { source, since } => json!({
+            "kind": "missing_or_stale",
+            "source": source,
+            "since": since,
+        }),
+        NextStepEvidence::OwnCheckFailed {
+            job,
+            failure,
+            repro_command,
+        } => json!({
+            "kind": "own_check_failed",
+            "job": job,
+            "failure": failure,
+            "repro_command": repro_command,
+        }),
+        NextStepEvidence::ConflictsWithTrunk { paths, landing } => json!({
+            "kind": "conflicts_with_trunk",
+            "paths": paths,
+            "landing": landing,
+        }),
+        NextStepEvidence::RepairsOpenIncident { incident_id } => json!({
+            "kind": "repairs_open_incident",
+            "incident_id": incident_id,
+        }),
+        NextStepEvidence::OpenIncident { incident_id } => json!({
+            "kind": "open_incident",
+            "incident_id": incident_id,
+        }),
+        NextStepEvidence::NeedsDecision { decision_owner } => json!({
+            "kind": "needs_decision",
+            "decision_owner": decision_owner,
+        }),
+        NextStepEvidence::QueuedSiblingConflict {
+            blocking_change,
+            paths,
+            repair_needed_when,
+        } => json!({
+            "kind": "queued_sibling_conflict",
+            "blocking_change": blocking_change,
+            "paths": paths,
+            "repair_needed_when": repair_needed_when,
+        }),
+        NextStepEvidence::QueuedOrRunning {
+            queue_position,
+            normal_duration_ms,
+        } => json!({
+            "kind": "queued_or_running",
+            "queue_position": queue_position,
+            "normal_duration_ms": normal_duration_ms,
+        }),
+    }
+}
+
 fn output_next(
     options: &Options<'_>,
     heads: &[String],
@@ -638,52 +693,105 @@ fn output_next(
     {
         jj.print();
     }
-    let mut earlier_conflict = HashSet::new();
+    let mut earlier_conflict: HashMap<usize, (usize, Vec<String>)> = HashMap::new();
     let indices: HashMap<_, _> = heads
         .iter()
         .enumerate()
         .map(|(i, head)| (head, i))
         .collect();
     for row in report.pairs.iter().filter(|row| !row.result.clean) {
-        earlier_conflict.insert(indices[&row.left_commit].max(indices[&row.right_commit]));
+        let left = indices[&row.left_commit];
+        let right = indices[&row.right_commit];
+        let (earlier, later) = if left < right {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let redacted: Vec<String> = row
+            .result
+            .conflict_paths
+            .iter()
+            .map(|path| redact_secrets(path))
+            .collect();
+        earlier_conflict
+            .entry(later)
+            .and_modify(|existing| {
+                if earlier < existing.0 {
+                    *existing = (earlier, redacted.clone());
+                }
+            })
+            .or_insert((earlier, redacted));
     }
     let trunk: HashMap<_, _> = report
         .trunk
         .iter()
-        .map(|row| (&row.right_commit, row.result.clean))
+        .map(|row| {
+            let redacted: Vec<String> = row
+                .result
+                .conflict_paths
+                .iter()
+                .map(|path| redact_secrets(path))
+                .collect();
+            (&row.right_commit, (row.result.clean, redacted))
+        })
         .collect();
     let shown = options.output_limit.unwrap_or(heads.len()).min(heads.len());
     let partial = shown < heads.len() || !report.coverage.complete();
-    let items: Vec<_> = heads.iter().take(shown).enumerate().map(|(i, head)| {
-        let conflicts_with_trunk = trunk.get(head) == Some(&false);
-        let conflicts_with_change_ahead = earlier_conflict.contains(&i);
-        let decision = decide_next_step(&ChangeState {
-            data_missing_or_stale: !report.coverage.complete() && !conflicts_with_trunk && !conflicts_with_change_ahead,
-            own_check_failed_while_trunk_passes: false,
-            conflicts_with_trunk,
-            incident_open: false,
-            repairs_open_incident: false,
-            needs_decision: false,
-            conflicts_with_change_ahead,
-            queued: true,
-            evidence_age_ms: 0,
-        });
-        if !options.json {
-            println!("{}: {}", labels[head], decision.message);
-        }
-        json!({
-            "change": labels[head], "commit": head,
-            "step": match decision.step {
-                NextStep::Wait => "wait", NextStep::Repair => "repair", NextStep::Decide => "decide",
-                NextStep::Unknown => "unknown",
-            },
-            "actor": match decision.actor {
-                Actor::Agent => "agent", Actor::Maintainer => "maintainer", Actor::None => "none",
-            },
-            "reason_code": decision.reason_code, "message": decision.message,
-            "do_not_push": decision.do_not_push, "evidence_age_ms": decision.evidence_age_ms,
+    let items: Vec<_> = heads
+        .iter()
+        .take(shown)
+        .enumerate()
+        .map(|(i, head)| {
+            let trunk_entry = trunk.get(head);
+            let conflicts_with_trunk = matches!(trunk_entry, Some((false, _)));
+            let trunk_paths: Vec<&str> = trunk_entry
+                .map(|(_, paths)| paths.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            let sibling_entry = earlier_conflict.get(&i);
+            let conflicts_with_change_ahead = sibling_entry.is_some();
+            let blocking_change =
+                sibling_entry.map(|(earlier, _)| labels[&heads[*earlier]].as_str());
+            let sibling_paths: Vec<&str> = sibling_entry
+                .map(|(_, paths)| paths.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            let data_missing_or_stale = !report.coverage.complete()
+                && !conflicts_with_trunk
+                && !conflicts_with_change_ahead;
+            let decision = decide_next_step(&ChangeState {
+                data_missing_or_stale,
+                missing_source: data_missing_or_stale.then_some("rehearsal"),
+                conflicts_with_trunk,
+                trunk_conflict_paths: &trunk_paths,
+                conflicts_with_change_ahead,
+                blocking_change,
+                sibling_conflict_paths: &sibling_paths,
+                queued: true,
+                queue_position: u32::try_from(i + 1).ok(),
+                evidence_age_ms: 0,
+                ..ChangeState::EMPTY
+            });
+            if !options.json {
+                println!("{}: {}", labels[head], decision.message);
+            }
+            json!({
+                "change": labels[head],
+                "commit": head,
+                "rule_order": decision.rule_order,
+                "step": match decision.step {
+                    NextStep::Wait => "wait", NextStep::Repair => "repair", NextStep::Decide => "decide",
+                    NextStep::Unknown => "unknown",
+                },
+                "actor": match decision.actor {
+                    Actor::Agent => "agent", Actor::Maintainer => "maintainer", Actor::None => "none",
+                },
+                "reason_code": decision.reason_code,
+                "message": decision.message,
+                "do_not_push": decision.do_not_push,
+                "evidence_age_ms": decision.evidence_age_ms,
+                "evidence": evidence_json(decision.evidence),
+            })
         })
-    }).collect();
+        .collect();
     if options.json {
         let mut data = json!({
             "items": items, "total": heads.len(), "shown": shown, "partial": partial,
