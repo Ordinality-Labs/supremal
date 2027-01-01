@@ -26,4 +26,6 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo build --locked --workspace
+      - name: Verify recorded landing baseline
+        run: python -m unittest scripts.test_baseline_report -v
       - run: cargo nextest run --locked --workspace --no-tests fail
