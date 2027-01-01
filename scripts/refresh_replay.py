@@ -1,54 +1,64 @@
-"""Rehearse recorded branch refreshes against main immediately before the merge."""
+"""Rehearse recorded branch refreshes against each merge commit's second parent."""
 
 import argparse
 import os
 import subprocess
+import sys
 import tempfile
-from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from replay_check import WINDOW, read_events
-from replay_fetch import PIN, git
+try:
+    from replay_check import WINDOW, read_events
+    from replay_fetch import PIN, git
+except ModuleNotFoundError:
+    from scripts.replay_check import WINDOW, read_events
+    from scripts.replay_fetch import PIN, git
 
 
-def collect(repo, events):
+def collect(repo, events, pin=PIN):
     """Identify main merges by their parents, not by every queued head change."""
     main = [row.split() for row in git("log", "--first-parent", "--reverse",
-                                      "--format=%H %ct", PIN, cwd=repo).splitlines()]
+                                      "--format=%H %ct", pin, cwd=repo).splitlines()]
     main_oids = {oid for oid, _ in main}
-    main_times = [int(at) for _, at in main]
-    if main_times != sorted(main_times):
-        raise ValueError("main timestamps are not chronological")
     revisions = [event for event in events if event["kind"] == "revision"]
-    trunk_start = min(event["timestamp_ms"] // 1000 for event in events if event["kind"] == "main")
-    trunk_end = int(main[-1][1])
-    history = git("log", "--merges", "--format=%H %ct %P", PIN, cwd=repo)
+    main_event_times = [event["timestamp_ms"] // 1000 for event in events if event["kind"] == "main"]
+    trunk_start = min(main_event_times) if main_event_times else min(int(at) for _, at in main)
+    trunk_end = max(int(at) for _, at in main)
+    history = git("log", "--merges", "--format=%H %ct %P", pin, cwd=repo)
     merges = {fields[0]: fields[1:] for row in history.splitlines() if len(fields := row.split()) == 4}
     candidates = []
+    seen = set()
+    skipped_non_merge = 0
     for revision in revisions:
         oid = revision["oid"]
-        if oid not in merges or oid in main_oids:
+        pair = (revision["number"], oid)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        if oid not in merges:
+            skipped_non_merge += 1
+            continue
+        if oid in main_oids:
             continue
         commit_time, old_head, merged_base = merges[oid]
         at = int(commit_time)
         if merged_base not in main_oids or old_head in main_oids or not trunk_start <= at <= trunk_end:
             continue
-        index = bisect_left(main_times, at)
-        if index == 0:
-            continue
-        # A trunk commit in the same second has no reliable relative ordering.
-        same_second = index < len(main) and main_times[index] == at
-        base = main[index - 1][0]
-        candidates.append((revision["number"], oid, at, old_head, base, same_second))
+        candidates.append((revision["number"], oid, at, old_head, merged_base))
+
+    print(
+        f"refresh_replay: rehearsed {len(candidates)} 2-parent main merge(s) reachable from {pin[:12]}; "
+        f"skipped {skipped_non_merge} revision(s) not 2-parent merges reachable from PIN "
+        f"(excludes rebase refreshes, squash-merged PRs, and unmerged PRs)",
+        file=sys.stderr,
+    )
 
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=repo).strip()
 
     def rehearse(item):
-        number, oid, at, head, base, same_second = item
+        number, oid, at, head, base = item
         data = {"number": number, "refresh": oid, "at": at, "head_before": head, "trunk": base}
-        if same_second:
-            return dict(data, reason="ambiguous_order")
         with tempfile.TemporaryDirectory(prefix="sup-refresh-") as scratch:
             env = dict(os.environ, GIT_OBJECT_DIRECTORY=scratch,
                        GIT_ALTERNATE_OBJECT_DIRECTORIES=str(Path(common) / "objects"))

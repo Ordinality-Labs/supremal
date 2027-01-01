@@ -36,13 +36,15 @@ addresses; review the remaining provider content before publishing a fixture.
   source report distinguishes 30% ratchet-broken from 44% ratchet-broken **or**
   Linux-gate red. One-off measurements outside the original report are not
   replayed.
-- `refreshes.csv`: historical PR commits that merged first-parent `main` into
-  a branch head, with the old head, the observed trunk, and the rehearsal
-  result. Same-second order is treated as unknown. This records merge commits,
-  not push events or the author's intent. Reproduce it from Ordinality Git
-  history with `python scripts/refresh_replay.py --repo ORDINALITY_DIR`. The
-  offline `python scripts/baseline_report.py --json` report names the refreshes
-  that a clean text rehearsal would have avoided.
+- `refreshes.csv`: historical 2-parent PR merge commits reachable from `PIN`
+  that merged first-parent `main` into a branch head, rehearsed against each
+  merge commit's second parent (`merged_base`), with the old head, the observed
+  trunk, and the rehearsal result. Rebase refreshes, squash-merged PRs, and
+  unmerged PRs are excluded, and this records merge commits rather than push
+  events or the author's intent. Reproduce it from Ordinality Git history with
+  `python scripts/refresh_replay.py --repo ORDINALITY_DIR`. The offline
+  `python scripts/baseline_report.py --json` report (or `--show-refreshes` in
+  text mode) names the refreshes that a clean text rehearsal would have avoided.
 
 Run from the Supremal root with Python 3.10 or newer. No Git checkout, credentials,
 or network are needed:

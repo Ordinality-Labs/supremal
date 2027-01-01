@@ -48,9 +48,27 @@ class BaselineReportTests(unittest.TestCase):
             "clean_text_merge": 291, "merge_conflict": 314, "ambiguous_order": 3,
         })
         clean = result["unnecessary_recorded_refreshes"][0]
+        self.assertEqual(len(result["unnecessary_recorded_refreshes"]), 291)
         self.assertEqual(clean["number"], 3337)
         self.assertEqual(clean["refresh"], "d52bffb12ea1ec69dc4fb70050b615e2064b44d0")
-        self.assertIn(f"Unnecessary: PR #3337 at {clean['refresh']}", render_text(envelope))
+        self.assertIn("rebase refreshes", result["limits"])
+        self.assertIn("squash-merged PRs", result["limits"])
+        self.assertIn("unmerged PRs", result["limits"])
+
+        default_text = render_text(envelope)
+        self.assertNotIn(f"Unnecessary: PR #3337 at {clean['refresh']}", default_text)
+        self.assertLess(default_text.index("Volume & Queue"), default_text.index("Limits"))
+        self.assertLess(len(default_text.splitlines()), 80)
+
+        verbose_text = render_text(envelope, show_unnecessary_refreshes=True)
+        self.assertIn("Unnecessary Recorded Refreshes", verbose_text)
+        self.assertIn(f"Unnecessary: PR #3337 at {clean['refresh']}", verbose_text)
+        self.assertLess(verbose_text.index("Volume & Queue"), verbose_text.index("Limits"))
+        self.assertLess(
+            verbose_text.index("Limits"),
+            verbose_text.index(f"Unnecessary: PR #3337 at {clean['refresh']}"),
+        )
+
         empty = compute_baseline_report(read_events(WINDOW))["data"]["branch_refreshes"]
         self.assertEqual(empty["recorded_made"], 0)
         self.assertEqual(empty["unnecessary_recorded_refreshes"], [])
@@ -200,10 +218,33 @@ class BaselineReportTests(unittest.TestCase):
         self.assertEqual(payload["schema"], SCHEMA)
         self.assertEqual(payload["command"], COMMAND)
 
-        text = render_text(payload)
+        full_json_buf = StringIO()
+        with patch("sys.stdout", full_json_buf):
+            code = main([str(WINDOW), "--json"])
+        self.assertEqual(code, 0)
+        full_payload = json.loads(full_json_buf.getvalue())
+        self.assertEqual(len(full_payload["data"]["branch_refreshes"]["unnecessary_recorded_refreshes"]), 291)
+
+        default_text_buf = StringIO()
+        with patch("sys.stdout", default_text_buf):
+            code = main([str(WINDOW)])
+        self.assertEqual(code, 0)
+        text = default_text_buf.getvalue()
         self.assertIn("Baseline Report: Time to Verified Landing", text)
+        self.assertIn("Volume & Queue", text)
         self.assertIn("D2 Target Check", text)
         self.assertIn("Limits", text)
+        self.assertNotIn("Unnecessary: PR #3337", text)
+        self.assertLess(text.index("Volume & Queue"), text.index("Limits"))
+
+        verbose_text_buf = StringIO()
+        with patch("sys.stdout", verbose_text_buf):
+            code = main([str(WINDOW), "--show-refreshes"])
+        self.assertEqual(code, 0)
+        verbose_text = verbose_text_buf.getvalue()
+        self.assertIn("Unnecessary Recorded Refreshes", verbose_text)
+        self.assertIn("Unnecessary: PR #3337", verbose_text)
+        self.assertLess(verbose_text.index("Limits"), verbose_text.index("Unnecessary: PR #3337"))
 
     def test_verification_accepts_the_matching_merge_commit_before_landing(self):
         t0 = parse_iso_utc("2026-12-29")

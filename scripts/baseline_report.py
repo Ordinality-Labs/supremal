@@ -436,7 +436,8 @@ def compute_baseline_report(
             "recorded_made_by_rehearsal_result": refresh_reasons,
             "would_avoid": len(unnecessary),
             "unnecessary_recorded_refreshes": unnecessary,
-            "limits": "Counts observed merges from first-parent main into recorded PR heads, not all pushes. "
+            "limits": "Counts observed 2-parent merges from first-parent main into recorded PR heads reachable from PIN, "
+                      "excluding rebase refreshes, squash-merged PRs, and unmerged PRs. "
                       "A clean text rehearsal would have avoided the refresh; a conflict does not establish "
                       "queue proximity or incident state. Commit time stands in for push time.",
         },
@@ -560,7 +561,7 @@ def _fmt_stat(stat: dict[str, Any]) -> str:
     return f"median {stat['median_minutes']}m, p90 {stat['p90_minutes']}m, max {stat['max_minutes']}m (n={stat['count']})"
 
 
-def render_text(envelope: dict[str, Any]) -> str:
+def render_text(envelope: dict[str, Any], *, show_unnecessary_refreshes: bool = False) -> str:
     d = envelope["data"]
     w = d["window"]
     v = d["volume"]
@@ -580,8 +581,6 @@ def render_text(envelope: dict[str, Any]) -> str:
         f"  Rehearsal results: {', '.join(f'{reason}={count}' for reason, count in refreshes['recorded_made_by_rehearsal_result'].items()) or 'none'}",
         f"  Would avoid: {refreshes['would_avoid']}",
         f"  {refreshes['limits']}",
-        *[f"  Unnecessary: PR #{row['number']} at {row['refresh']} ({row['reason']})"
-          for row in refreshes["unnecessary_recorded_refreshes"]],
         "",
         "Volume & Queue",
         f"  Landed PRs: {v['landed_prs']}",
@@ -628,6 +627,12 @@ def render_text(envelope: dict[str, Any]) -> str:
     ])
     for limit in d["limits"]:
         lines.append(f"  - {limit}")
+    if show_unnecessary_refreshes and refreshes["unnecessary_recorded_refreshes"]:
+        lines.extend(["", "Unnecessary Recorded Refreshes"])
+        for row in refreshes["unnecessary_recorded_refreshes"]:
+            lines.append(
+                f"  Unnecessary: PR #{row['number']} at {row['refresh']} ({row['reason']})"
+            )
     return "\n".join(lines)
 
 
@@ -637,6 +642,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--from", dest="from_date", help="start UTC date or ISO-8601 timestamp (inclusive)")
     parser.add_argument("--to", dest="to_date", help="end UTC date or ISO-8601 timestamp (inclusive)")
     parser.add_argument("--json", action="store_true", help="emit versioned JSON (ordinality.forge.v1)")
+    parser.add_argument(
+        "--show-refreshes",
+        action="store_true",
+        help="append the list of unnecessary recorded refreshes after Limits",
+    )
     args = parser.parse_args(argv)
 
     from_ts = parse_iso_utc(args.from_date, end_of_day=False) if args.from_date else None
@@ -659,7 +669,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(envelope, indent=2))
     else:
-        print(render_text(envelope))
+        print(render_text(envelope, show_unnecessary_refreshes=args.show_refreshes))
     return 0
 
 
