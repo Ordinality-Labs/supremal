@@ -1,7 +1,7 @@
 //! JSON responses shared by the CLI and the local API.
 
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
-use forge_store::{StorageConfig, StoreError};
+use forge_store::{IncidentRecord, SqliteStore, StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
@@ -46,13 +46,31 @@ pub fn why(change: &str) -> Value {
 }
 
 pub fn incidents() -> Value {
+    incidents_from_records(&[])
+}
+
+pub fn incidents_from_records(records: &[IncidentRecord]) -> Value {
+    let open_incidents: Vec<Value> = records
+        .iter()
+        .filter(|incident| incident.is_open())
+        .map(IncidentRecord::to_json_value)
+        .collect();
+    let items: Vec<Value> = records.iter().map(IncidentRecord::to_json_value).collect();
     envelope(
         "incident",
         true,
         json!({
-            "open_incidents": [], "items": [], "next_cursor": null, "has_more": false
+            "open_incidents": open_incidents,
+            "items": items,
+            "next_cursor": null,
+            "has_more": false
         }),
     )
+}
+
+pub fn incidents_from_store(store: &SqliteStore) -> Result<Value, StoreError> {
+    let records = store.list_incidents()?;
+    Ok(incidents_from_records(&records))
 }
 
 pub fn doctor(

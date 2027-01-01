@@ -260,3 +260,32 @@ fn a_45_revision_change_opens_within_budget() {
     );
     println!("45 revisions: JSON/core {json_elapsed:?}; HTML {page_elapsed:?}");
 }
+
+#[test]
+fn why_replay_opens_incident_on_three_disjoint_failed_batches_and_closes_only_on_trunk_pass() {
+    let base = r#"
+{"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0}
+{"kind":"revision","number":42,"timestamp_ms":1000,"sequence":1,"oid":"rev1","index":0}
+{"kind":"pr_check","number":42,"index":0,"timestamp_ms":2000,"sequence":2,"name":"check (linux)","conclusion":"SUCCESS","checks_complete":true}
+{"kind":"batch_opened","number":101,"members":[10,11],"timestamp_ms":3000,"sequence":3}
+{"kind":"batch_check","number":101,"timestamp_ms":4000,"sequence":4,"name":"check (linux)","conclusion":"FAILURE","detail":"error[E0425]: cannot find value `x`"}
+{"kind":"batch_opened","number":102,"members":[11,12],"timestamp_ms":5000,"sequence":5}
+{"kind":"batch_check","number":102,"timestamp_ms":6000,"sequence":6,"name":"check (linux)","conclusion":"FAILURE","detail":"error[E0425]: cannot find value `x`"}
+{"kind":"batch_opened","number":103,"members":[13,14],"timestamp_ms":7000,"sequence":7}
+{"kind":"batch_check","number":103,"timestamp_ms":8000,"sequence":8,"name":"check (linux)","conclusion":"FAILURE","detail":"error[E0425]: cannot find value `x`"}
+{"kind":"main","timestamp_ms":9000,"sequence":9,"oid":"c2","ratchet_broken":null}
+"#;
+    let still_open = WhyReplay::read(Cursor::new(base)).unwrap().explain("42");
+    assert_eq!(still_open.reason_code, "open_incident");
+    assert!(still_open.do_not_push);
+
+    let recovered = format!(
+        "{base}{}\n",
+        r#"{"kind":"main","timestamp_ms":10000,"sequence":10,"oid":"c3","ratchet_broken":false}"#
+    );
+    let after_pass = WhyReplay::read(Cursor::new(recovered))
+        .unwrap()
+        .explain("42");
+    assert_ne!(after_pass.reason_code, "open_incident");
+    assert!(!after_pass.do_not_push);
+}

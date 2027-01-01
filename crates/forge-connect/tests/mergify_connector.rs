@@ -2,10 +2,12 @@ use std::path::PathBuf;
 
 use forge_connect::{
     BatchOutcome, CheckEntry, DEFAULT_MERGIFY_API_VERSION, FetchOutcome, MERGIFY_CHECK_NAME,
-    MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, TransportError,
-    classify_batch_jobs, parse_attempt_from_check, parse_batch_members_and_stack,
-    parse_live_status_json, summarize_dequeue_reasons,
+    MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, QueueBatchRecord, TransportError,
+    classify_batch_jobs, classify_batch_jobs_with_diagnostics, extract_failure_diagnostics,
+    parse_attempt_from_check, parse_batch_members_and_stack, parse_live_status_json,
+    summarize_dequeue_reasons,
 };
+use forge_core::incident::parse_failure_signature;
 use serde_json::Value;
 
 struct MockMergify {
@@ -143,6 +145,7 @@ fn breaking_batches_show_linux_static_and_automation_skipped() {
             .map(|c| CheckEntry {
                 name: c["name"].as_str().unwrap().to_owned(),
                 title: None,
+                text: None,
                 status: Some("COMPLETED".to_owned()),
                 conclusion: c["conclusion"].as_str().map(ToOwned::to_owned),
                 started_at: None,
@@ -162,6 +165,7 @@ fn cancelled_jobs_count_as_run_but_not_as_batch_failures() {
     let check = |name: &str, conclusion: &str| CheckEntry {
         name: name.to_owned(),
         title: None,
+        text: None,
         status: Some("COMPLETED".to_owned()),
         conclusion: Some(conclusion.to_owned()),
         started_at: None,
@@ -192,6 +196,7 @@ fn parses_batch_members_and_stack_and_preserves_unknown_dequeue_reasons() {
         &CheckEntry {
             name: MERGIFY_CHECK_NAME.to_owned(),
             title: Some("Pull request manually updated".to_owned()),
+            text: None,
             status: Some("COMPLETED".to_owned()),
             conclusion: Some("NEUTRAL".to_owned()),
             started_at: Some("2026-12-30T01:00:00Z".to_owned()),
@@ -221,4 +226,102 @@ fn recorded_window_reference_has_941_batches_and_659_failed() {
         serde_json::from_str(&fixture("ordinality-2026-12-28", "expected.json")).unwrap();
     assert_eq!(expected["queue"]["batches"].as_u64(), Some(941));
     assert_eq!(expected["queue"]["failed"].as_u64(), Some(659));
+}
+
+#[test]
+fn queue_batch_captures_failure_diagnostics_for_signature_parsing() {
+    let checks = vec![
+        CheckEntry {
+            name: "check (linux static)".to_owned(),
+            title: Some("Static checks failed".to_owned()),
+            text: Some(
+                "ERROR: scripts/experiment-2/selftest-perf.sh: 836 lines exceeds allowlist cap 800"
+                    .to_owned(),
+            ),
+            status: Some("COMPLETED".to_owned()),
+            conclusion: Some("FAILURE".to_owned()),
+            started_at: None,
+            completed_at: None,
+        },
+        CheckEntry {
+            name: "check (linux)".to_owned(),
+            title: Some("error[E0425]: cannot find value `x`".to_owned()),
+            text: None,
+            status: Some("COMPLETED".to_owned()),
+            conclusion: Some("FAILURE".to_owned()),
+            started_at: None,
+            completed_at: None,
+        },
+        CheckEntry {
+            name: "check (windows)".to_owned(),
+            title: Some("passed".to_owned()),
+            text: None,
+            status: Some("COMPLETED".to_owned()),
+            conclusion: Some("SUCCESS".to_owned()),
+            started_at: None,
+            completed_at: None,
+        },
+    ];
+    let (ran, failed, skipped, diagnostics, outcome) =
+        classify_batch_jobs_with_diagnostics(&checks);
+    assert_eq!(outcome, BatchOutcome::Failed);
+    assert_eq!(diagnostics, extract_failure_diagnostics(&checks));
+    assert_eq!(diagnostics.len(), 2);
+    assert!(!diagnostics.contains_key("check (windows)"));
+
+    let batch = QueueBatchRecord {
+        number: Some(4650),
+        id: Some("batch-4650".to_owned()),
+        members: vec![4568, 4493],
+        base_commit: Some("abc1234".to_owned()),
+        stacked_on: Vec::new(),
+        parent_ids: Vec::new(),
+        started_at: None,
+        ended_at: None,
+        outcome,
+        jobs_ran: ran,
+        jobs_failed: failed,
+        jobs_skipped: skipped,
+        failure_diagnostics: diagnostics,
+    };
+
+    let ratchet_sig = parse_failure_signature(
+        "check (linux static)",
+        &batch.failure_diagnostics["check (linux static)"],
+    );
+    assert_eq!(ratchet_sig.check, "file-size-ratchet");
+    assert_eq!(ratchet_sig.kind, "over-baseline");
+    assert_eq!(ratchet_sig.subject, "scripts/experiment-2/selftest-perf.sh");
+
+    let rustc_sig =
+        parse_failure_signature("check (linux)", &batch.failure_diagnostics["check (linux)"]);
+    assert_eq!(rustc_sig.check, "check (linux)");
+    assert_eq!(rustc_sig.kind, "compile-error");
+    assert_eq!(rustc_sig.subject, "E0425");
+
+    let live = parse_live_status_json(
+        r#"{
+            "paused": false,
+            "batches": [{
+                "id": 4651,
+                "status": "failed",
+                "pull_requests": [{"number": 4568}],
+                "checks": [{
+                    "name": "check (linux static)",
+                    "conclusion": "FAILURE",
+                    "title": "Ratchet failure",
+                    "text": "ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900"
+                }]
+            }]
+        }"#,
+        DEFAULT_MERGIFY_API_VERSION,
+    )
+    .unwrap();
+    let live_sig = parse_failure_signature(
+        "check (linux static)",
+        &live.batches[0].failure_diagnostics["check (linux static)"],
+    );
+    assert_eq!(live_sig.check, "file-size-ratchet");
+    assert_eq!(live_sig.kind, "over-baseline");
+    assert_eq!(live_sig.subject, "docs/prototypes/app.js");
 }

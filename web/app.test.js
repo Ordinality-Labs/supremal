@@ -92,10 +92,30 @@ test("states distinguish no data, available partial data, and offline retry with
 });
 
 test("known-but-unpopulated sections do not imply a healthy trunk or an open incident", () => {
-  assert.match(renderLanding({ ...landing, trunk: null, open_incident: null, groups: [] }),
+  assert.match(renderLanding({ ...landing, trunk: null, open_incidents: [], groups: [] }),
     /Unknown.*No trunk verdict available.*No open incident.*No changes in this group/s);
   assert.match(renderTrunk({ ...trunk, checks: [], breakages: [], exposure: [] }),
     /No check verdicts recorded.*No past breakages recorded.*No landing batches are known/s);
+});
+
+test("Landing renders multiple concurrent open incidents", () => {
+  const multi = {
+    ...landing,
+    open_incidents: [
+      landing.open_incidents[0],
+      {
+        id: "INC-43",
+        check: "file-size-ratchet",
+        culprit_landing: "PR #219",
+        batch: "batch-78",
+        batch_ran_check: false,
+        affected_count: 5,
+        age: 1798647000000,
+      },
+    ],
+  };
+  const html = renderLanding(multi, now);
+  assert.match(html, /INC-42.*Integration tests.*INC-43.*file-size-ratchet/s);
 });
 
 test("untrusted text is escaped in both text and attributes; dates show local time and UTC", () => {

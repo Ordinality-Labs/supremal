@@ -432,6 +432,7 @@ fn revisions_keep_force_pushed_heads_and_distinguish_ancestors() {
         checks: vec![forge_connect::CheckEntry {
             name: "old check".to_owned(),
             title: None,
+            text: None,
             status: Some("success".to_owned()),
             conclusion: None,
             started_at: None,

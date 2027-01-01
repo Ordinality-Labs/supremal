@@ -124,19 +124,19 @@ function sectionHeading(key, className = "") {
 function renderLanding(data, now = Date.now(), options) {
   if (!data || data.data_status === "empty") return "";
   const trunk = data.trunk;
-  const incident = data.open_incident;
+  const incidents = Array.isArray(data.open_incidents) ? data.open_incidents : [];
   const groups = new Map(data.groups.map(group => [group.bucket, group.changes]));
   const summary = trunk ? fields([
     ["branch", code(trunk.branch)], ["commit", code(trunk.commit)],
     ["checks", t("checkTotals", { passed: escapeHtml(trunk.passed), failed: escapeHtml(trunk.failed), notEvaluated: escapeHtml(trunk.not_evaluated) })],
     ["updated", formatAge(trunk.age, now, options)],
   ]) : `<p class="muted">${t("noTrunkVerdict")}</p>`;
-  const openIncident = incident ? fields([
+  const openIncident = incidents.length ? `<ul class="rows" role="list">${incidents.map(incident => `<li>${fields([
     ["incident", code(incident.id)], ["failingCheck", safeText(incident.check)],
     ["culprit", code(incident.culprit_landing)], ["batch", code(incident.batch)],
     ["batchRan", batchRan(incident.batch_ran_check)], ["affected", escapeHtml(incident.affected_count)],
     ["opened", formatAge(incident.age, now, options)],
-  ]) : `<p class="muted">${t(data.data_status === "ready" ? "noIncident" : "noKnownIncident")}</p>`;
+  ])}</li>`).join("")}</ul>` : `<p class="muted">${t(data.data_status === "ready" ? "noIncident" : "noKnownIncident")}</p>`;
   return `
     <div class="overview">
       <section class="notice state-${verdict(trunk?.verdict)[2]}" aria-labelledby="trunkState-heading">

@@ -625,6 +625,7 @@ impl RateBudget {
 pub struct CheckEntry {
     pub name: String,
     pub title: Option<String>,
+    pub text: Option<String>,
     pub status: Option<String>,
     pub conclusion: Option<String>,
     pub started_at: Option<String>,

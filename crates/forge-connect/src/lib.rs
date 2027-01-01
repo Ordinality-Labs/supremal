@@ -45,9 +45,10 @@ pub use gitlab::{
     GitLabMergeRequest, GitLabPipeline, GitLabTrainAttempt,
 };
 pub use mergify::{
-    BatchOutcome, DEFAULT_MERGIFY_API_VERSION, LiveQueueStatus, MERGIFY_CHECK_NAME,
-    MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, QueueBatchRecord, QueueSnapshot,
-    classify_batch_jobs, parse_attempt_from_check, parse_batch_members_and_stack,
+    BatchOutcome, ClassifiedBatchJobs, DEFAULT_MERGIFY_API_VERSION, LiveQueueStatus,
+    MERGIFY_CHECK_NAME, MergifyConnector, MergifyHttpTransport, QueueAttemptRecord,
+    QueueBatchRecord, QueueSnapshot, classify_batch_jobs, classify_batch_jobs_with_diagnostics,
+    extract_failure_diagnostics, parse_attempt_from_check, parse_batch_members_and_stack,
     parse_live_status_json, summarize_dequeue_reasons,
 };
 pub use model::{

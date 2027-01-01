@@ -362,12 +362,46 @@ fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
 }
 
 fn cmd_incident(json: bool) -> ExitCode {
-    if json {
-        println!("{}", views::incidents());
-    } else {
-        println!("Open incidents: none.");
+    match forge_store::list_configured_incidents() {
+        Ok(records) => {
+            if json {
+                println!("{}", views::incidents_from_records(&records));
+            } else {
+                let open: Vec<_> = records.iter().filter(|inc| inc.is_open()).collect();
+                if open.is_empty() {
+                    println!("Open incidents: none.");
+                } else {
+                    println!("Open incidents ({}):", open.len());
+                    for incident in open {
+                        let culprit = incident.culprit_landing.as_deref().unwrap_or("unknown");
+                        println!(
+                            "  {} [{}] {}: {} ({}) | culprit: {} | affected batches: {}",
+                            redact_secrets(&incident.id),
+                            incident.attribution,
+                            redact_secrets(&incident.signature.check),
+                            redact_secrets(&incident.signature.kind),
+                            redact_secrets(&incident.signature.subject),
+                            redact_secrets(culprit),
+                            incident.affected_batches,
+                        );
+                    }
+                }
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(err) => {
+            let message = redact_secrets(&err.to_string());
+            if json {
+                println!(
+                    "{}",
+                    views::envelope("incident", false, serde_json::json!({"error": message}))
+                );
+            } else {
+                eprintln!("Error reading incidents: {message}");
+            }
+            ExitCode::from(EXIT_FAILED)
+        }
     }
-    ExitCode::from(EXIT_OK)
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {

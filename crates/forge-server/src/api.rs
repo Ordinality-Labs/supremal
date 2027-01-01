@@ -314,7 +314,24 @@ fn reply(
         Trunk => views::trunk(),
         Next => views::next(page.map(|page| page.limit)),
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
-        Incidents => views::incidents(),
+        Incidents => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let records = store.list_incidents().map_err(Fault::store)?;
+            let open_incidents: Vec<Value> = records
+                .iter()
+                .filter(|incident| incident.is_open())
+                .map(forge_store::IncidentRecord::to_json_value)
+                .collect();
+            let mut data = page.expect("incidents page").apply(
+                records
+                    .into_iter()
+                    .map(|incident| (incident.id.clone(), incident.to_json_value())),
+            );
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("open_incidents".to_owned(), Value::Array(open_incidents));
+            }
+            views::envelope("incident", true, data)
+        }
         Doctor => views::doctor(
             SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
             Ok(&state.storage),

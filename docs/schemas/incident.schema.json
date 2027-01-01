@@ -9,9 +9,73 @@
     "ok": { "type": "boolean" },
     "data": {
       "type": "object",
-      "required": ["open_incidents"],
+      "required": ["open_incidents", "items", "next_cursor", "has_more"],
       "properties": {
-        "open_incidents": { "type": "array" }
+        "open_incidents": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/incident_item" }
+        },
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/incident_item" }
+        },
+        "next_cursor": { "type": ["string", "null"] },
+        "has_more": { "type": "boolean" }
+      }
+    }
+  },
+  "$defs": {
+    "failure_signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["check", "kind", "subject"],
+      "properties": {
+        "check": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "minLength": 1 },
+        "subject": { "type": "string" }
+      }
+    },
+    "incident_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "status",
+        "signature",
+        "check",
+        "attribution",
+        "culprit_landing",
+        "batch",
+        "batch_ran_check",
+        "affected_batches",
+        "affected_changes",
+        "opened_at_ms",
+        "resolved_at_ms",
+        "opened_commit",
+        "resolved_commit",
+        "diagnostic"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "status": { "enum": ["open", "closed"] },
+        "signature": { "$ref": "#/$defs/failure_signature" },
+        "check": { "type": "string", "minLength": 1 },
+        "attribution": {
+          "enum": ["infrastructure", "trunk", "one_change", "combination", "unknown"]
+        },
+        "culprit_landing": { "type": ["string", "null"] },
+        "batch": { "type": ["string", "null"] },
+        "batch_ran_check": { "type": ["boolean", "null"] },
+        "affected_batches": { "type": "integer", "minimum": 0 },
+        "affected_changes": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        },
+        "opened_at_ms": { "type": "integer" },
+        "resolved_at_ms": { "type": ["integer", "null"] },
+        "opened_commit": { "type": ["string", "null"] },
+        "resolved_commit": { "type": ["string", "null"] },
+        "diagnostic": { "type": ["string", "null"] }
       }
     }
   }

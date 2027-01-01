@@ -124,7 +124,7 @@ fn parse_landing(value: &Value) -> Parsed<LandingView> {
                 age: age(&trunk["age"])?,
             })
         })?,
-        open_incident: optional(&value["open_incident"], |incident| {
+        open_incidents: array(&value["open_incidents"], |incident| {
             Ok(OpenIncidentView {
                 id: string(&incident["id"])?,
                 check: string(&incident["check"])?,

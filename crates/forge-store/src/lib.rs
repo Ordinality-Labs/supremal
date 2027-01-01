@@ -15,6 +15,7 @@ pub mod export;
 mod filesystem;
 mod git_data;
 pub mod hosted_repo;
+pub mod incidents;
 pub mod migrations;
 pub mod mirror;
 pub mod profile;
@@ -41,6 +42,9 @@ pub use automation::{AutomationFence, StopStoreSummary};
 pub use error::StoreError;
 pub use filesystem::FilesystemFileStore;
 pub use git_data::BareGitDataStore;
+pub use incidents::{
+    IncidentProjector, IncidentRecord, IncidentSignature, list_configured_incidents,
+};
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
 pub use records::{
@@ -365,10 +369,10 @@ impl SqliteStore {
     pub fn rebuild_views<F>(
         &mut self,
         view_version: u32,
-        projector: F,
+        mut projector: F,
     ) -> Result<ViewMeta, StoreError>
     where
-        F: Fn(&Observation) -> Vec<DerivedRecord>,
+        F: FnMut(&Observation) -> Vec<DerivedRecord>,
     {
         let observations = self.list_observations()?;
         let last_seq = observations.last().map_or(0, |o| o.seq);

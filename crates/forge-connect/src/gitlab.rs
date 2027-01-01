@@ -1055,6 +1055,7 @@ fn check(raw: &Value, fallback_name: Option<&str>) -> Option<CheckEntry> {
     Some(CheckEntry {
         name: name.into(),
         title: None,
+        text: owned_field(raw, "failure_reason"),
         status: Some(status.into()),
         conclusion: conclusion.map(str::to_owned),
         started_at: owned_field(raw, "started_at"),

@@ -11,15 +11,17 @@
       "not_evaluated": 0,
       "age": 1798646400000
     },
-    "open_incident": {
-      "id": "INC-42",
-      "check": "Integration tests",
-      "culprit_landing": "PR #218",
-      "batch": "batch-77",
-      "batch_ran_check": false,
-      "affected_count": 12,
-      "age": 1798646400000
-    },
+    "open_incidents": [
+      {
+        "id": "INC-42",
+        "check": "Integration tests",
+        "culprit_landing": "PR #218",
+        "batch": "batch-77",
+        "batch_ran_check": false,
+        "affected_count": 12,
+        "age": 1798646400000
+      }
+    ],
     "groups": [
       {
         "bucket": "decide",

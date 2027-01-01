@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use forge_core::account::AccountId;
 use forge_store::profile::Profile;
-use forge_store::{SqliteStore, StoreError};
+use forge_store::{IncidentProjector, IncidentRecord, SqliteStore, StoreError};
 
 /// Design §19 idle memory budget: 150 MB.
 pub const IDLE_MEMORY_BUDGET_BYTES: u64 = 150 * 1024 * 1024;
@@ -68,6 +68,49 @@ impl NotificationGate {
     pub fn sent_count(&self) -> usize {
         self.sent.len()
     }
+
+    /// Reconcile `NewIncident` notifications against the current `view_incidents`
+    /// snapshot: clears keys for closed/resolved incidents so recurrences can
+    /// notify again, and emits at most one notification per open incident.
+    pub fn reconcile_incidents(&mut self, incidents: &[IncidentRecord]) -> Vec<Notification> {
+        let open_keys: BTreeSet<String> = incidents
+            .iter()
+            .filter(|inc| inc.is_open())
+            .map(IncidentRecord::notification_key)
+            .collect();
+        let resolved_keys: Vec<String> = self
+            .sent
+            .iter()
+            .filter(|(kind, key)| *kind == NotifyKind::NewIncident && !open_keys.contains(key))
+            .map(|(_, key)| key.clone())
+            .collect();
+        for key in resolved_keys {
+            self.clear(NotifyKind::NewIncident, &key);
+        }
+
+        let mut emitted = Vec::new();
+        for incident in incidents.iter().filter(|inc| inc.is_open()) {
+            let key = incident.notification_key();
+            let summary = incident.notification_summary();
+            if let Some(notification) = self.consider(NotifyKind::NewIncident, &key, &summary) {
+                emitted.push(notification);
+            }
+        }
+        emitted
+    }
+
+    /// Rebuild derived incident views atomically and emit deduplicated
+    /// notifications for newly opened incidents while clearing resolved ones.
+    pub fn rebuild_incidents_and_notify(
+        &mut self,
+        store: &mut SqliteStore,
+        view_version: u32,
+        projector: &mut IncidentProjector,
+    ) -> Result<Vec<Notification>, StoreError> {
+        store.rebuild_views(view_version, |obs| projector.project(obs))?;
+        let incidents = store.list_incidents()?;
+        Ok(self.reconcile_incidents(&incidents))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -109,6 +152,30 @@ impl ProfileNotifications {
             account: account.clone(),
             notification,
         }))
+    }
+
+    pub fn reconcile_incidents(
+        &mut self,
+        account: &AccountId,
+    ) -> Result<Vec<AccountNotification>, StoreError> {
+        let store = SqliteStore::open_readonly(self.profile.database())?;
+        if !store.is_account_active(account)? {
+            self.gates.remove(account);
+            return Ok(Vec::new());
+        }
+        let incidents = store.list_incidents()?;
+        let notifications = self
+            .gates
+            .entry(account.clone())
+            .or_default()
+            .reconcile_incidents(&incidents);
+        Ok(notifications
+            .into_iter()
+            .map(|notification| AccountNotification {
+                account: account.clone(),
+                notification,
+            })
+            .collect())
     }
 }
 

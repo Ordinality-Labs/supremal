@@ -2257,12 +2257,19 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) {
             .get("conclusion")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
+        let text = node
+            .get("text")
+            .or_else(|| node.get("summary"))
+            .or_else(|| node.get("description"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
         out.push(CheckEntry {
             name: name.to_owned(),
             title: node
                 .get("title")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            text,
             status,
             conclusion,
             started_at: node

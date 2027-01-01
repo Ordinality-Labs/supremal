@@ -391,8 +391,27 @@ fn landing_prioritizes_groups_and_retains_required_row_data() {
     }
     assert_eq!(groups[0]["changes"][0]["account"], "工程 & QA");
     assert_eq!(view["trunk"]["verdict"], "broken");
-    assert_eq!(view["open_incident"]["id"], "INC-42");
-    assert_eq!(view["open_incident"]["batch_ran_check"], false);
+    assert_eq!(view["open_incidents"][0]["id"], "INC-42");
+    assert_eq!(view["open_incidents"][0]["batch_ran_check"], false);
+
+    let mut multi = fixture;
+    multi["landing"]["open_incidents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": "INC-43",
+            "check": "file-size-ratchet",
+            "culprit_landing": "PR #219",
+            "batch": "batch-78",
+            "batch_ran_check": false,
+            "affected_count": 4,
+            "age": 1798647000000_i64
+        }));
+    let multi_view = Views::from_json(&multi).unwrap().landing.to_json();
+    let incidents = multi_view["open_incidents"].as_array().unwrap();
+    assert_eq!(incidents.len(), 2);
+    assert_eq!(incidents[0]["id"], "INC-42");
+    assert_eq!(incidents[1]["id"], "INC-43");
 }
 
 #[test]

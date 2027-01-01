@@ -1,9 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
 use flate2::read::MultiGzDecoder;
+use forge_core::incident::{
+    IncidentThresholds, parse_failure_signature, should_close_incident, should_open_incident,
+};
+use forge_core::trunk::CheckVerdict;
 use forge_core::why::{
     ChangeEvidence, ChangeExplanation, RevisionFact, RevisionObservation, StateSpan, TimedState,
     TimelineEntry, TimelineKind, explain_change,
@@ -492,15 +496,35 @@ impl WhyReplay {
         let Some(change_start) = evidence.opened_ms else {
             return;
         };
+        let thresholds = IncidentThresholds::DEFAULT;
         let mut broken_since: Option<&Event> = None;
-        for event in self.trunk.iter().map(|&index| &self.events[index]) {
+        let mut batch_members: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        let mut recent_batches: VecDeque<ReplayBatchEntry> = VecDeque::new();
+
+        for event in &self.events {
             if event.timestamp_ms > end {
                 break;
             }
-            match (event.ratchet_broken, broken_since) {
-                (Some(true), None) => broken_since = Some(event),
-                (Some(false), Some(start)) => {
-                    if event.timestamp_ms >= change_start {
+            match event.kind.as_str() {
+                "main" => {
+                    let verdict = match event.ratchet_broken {
+                        Some(true) => CheckVerdict::Fail,
+                        Some(false) => CheckVerdict::Pass,
+                        None => CheckVerdict::NotEvaluated,
+                    };
+                    if broken_since.is_none() {
+                        if should_open_incident(
+                            matches!(verdict, CheckVerdict::Fail),
+                            0,
+                            false,
+                            thresholds,
+                        ) {
+                            broken_since = Some(event);
+                        }
+                    } else if should_close_incident(verdict)
+                        && let Some(start) = broken_since.take()
+                        && event.timestamp_ms >= change_start
+                    {
                         incident(evidence, start, event.timestamp_ms);
                         evidence.timeline.push(event.entry(
                             TimelineKind::Incident,
@@ -508,7 +532,51 @@ impl WhyReplay {
                             String::new(),
                         ));
                     }
-                    broken_since = None;
+                }
+                "batch_opened" => {
+                    if let Some(number) = event.number {
+                        batch_members.insert(number, event.members.iter().copied().collect());
+                    }
+                }
+                "batch_check" if event.failed() => {
+                    if let Some(number) = event.number
+                        && let Some(members) = batch_members.remove(&number)
+                    {
+                        let check_name = event.name.as_deref().unwrap_or("batch_check");
+                        let diag = event.detail.as_deref().unwrap_or("");
+                        let sig = parse_failure_signature(check_name, diag);
+                        let key = (
+                            sig.check.to_owned(),
+                            sig.kind.to_owned(),
+                            sig.subject.into_owned(),
+                        );
+                        recent_batches.push_back(ReplayBatchEntry {
+                            members,
+                            signature: Some(key.clone()),
+                        });
+                        while recent_batches.len() > thresholds.window_size {
+                            recent_batches.pop_front();
+                        }
+                        if broken_since.is_none() && !diag.is_empty() {
+                            let (matching, common) = replay_window_stats(&recent_batches, &key);
+                            if should_open_incident(false, matching, common, thresholds) {
+                                broken_since = Some(event);
+                            }
+                        }
+                    }
+                }
+                "batch_completed" | "batch_landed" => {
+                    if let Some(number) = event.number
+                        && let Some(members) = batch_members.remove(&number)
+                    {
+                        recent_batches.push_back(ReplayBatchEntry {
+                            members,
+                            signature: None,
+                        });
+                        while recent_batches.len() > thresholds.window_size {
+                            recent_batches.pop_front();
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -537,6 +605,28 @@ fn push_span(evidence: &mut ChangeEvidence<'_>, state: TimedState, start_ms: u64
         end_ms,
         state,
     });
+}
+
+type SignatureKey = (String, String, String);
+
+struct ReplayBatchEntry {
+    members: BTreeSet<u64>,
+    signature: Option<SignatureKey>,
+}
+
+fn replay_window_stats(window: &VecDeque<ReplayBatchEntry>, sig: &SignatureKey) -> (usize, bool) {
+    let mut matching = 0_usize;
+    let mut common: Option<BTreeSet<u64>> = None;
+    for entry in window {
+        if entry.signature.as_ref() == Some(sig) {
+            matching += 1;
+            common = Some(match common {
+                None => entry.members.clone(),
+                Some(existing) => existing.intersection(&entry.members).copied().collect(),
+            });
+        }
+    }
+    (matching, common.is_some_and(|set| !set.is_empty()))
 }
 
 fn incident(evidence: &mut ChangeEvidence<'_>, start: &Event, end: u64) {

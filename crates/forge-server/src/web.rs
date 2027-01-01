@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
+use forge_store::IncidentRecord;
 use serde_json::{Value, json};
 
 mod redaction;
@@ -87,6 +88,25 @@ pub struct OpenIncidentView {
     pub age: Option<i64>,
 }
 
+impl OpenIncidentView {
+    pub fn from_incident(incident: &IncidentRecord) -> Self {
+        Self {
+            id: incident.id.clone(),
+            check: incident.check.clone(),
+            culprit_landing: incident.culprit_landing.clone(),
+            batch: incident.batch.clone(),
+            batch_ran_check: incident.batch_ran_check,
+            affected_count: Some(
+                incident
+                    .affected_changes
+                    .len()
+                    .max(incident.affected_batches),
+            ),
+            age: Some(incident.opened_at_ms),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TrunkSummary {
     pub verdict: TrunkHealth,
@@ -103,7 +123,7 @@ pub struct LandingView {
     pub data_status: DataStatus,
     pub missing_sources: Vec<String>,
     pub trunk: Option<TrunkSummary>,
-    pub open_incident: Option<OpenIncidentView>,
+    pub open_incidents: Vec<OpenIncidentView>,
     pub changes: Vec<ChangeRow>,
 }
 
@@ -187,11 +207,11 @@ impl LandingView {
                 "branch": trunk.branch, "commit": trunk.commit, "passed": trunk.passed,
                 "failed": trunk.failed, "not_evaluated": trunk.not_evaluated, "age": trunk.age,
             })),
-            "open_incident": self.open_incident.as_ref().map(|incident| json!({
+            "open_incidents": self.open_incidents.iter().map(|incident| json!({
                 "id": incident.id, "check": incident.check, "culprit_landing": incident.culprit_landing,
                 "batch": incident.batch, "batch_ran_check": incident.batch_ran_check,
                 "affected_count": incident.affected_count, "age": incident.age,
-            })),
+            })).collect::<Vec<_>>(),
             "groups": groups.map(|(bucket, changes)| json!({
                 "bucket": bucket.as_str(), "count": changes.len(), "changes": changes,
             })),

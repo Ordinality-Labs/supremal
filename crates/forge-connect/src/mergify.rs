@@ -88,6 +88,8 @@ pub struct QueueBatchRecord {
     pub jobs_ran: Vec<String>,
     pub jobs_failed: Vec<String>,
     pub jobs_skipped: Vec<String>,
+    /// Failure diagnostic strings keyed by check name (from check run titles and failure text).
+    pub failure_diagnostics: BTreeMap<String, String>,
 }
 
 /// One change's attempt through the merge queue.
@@ -748,9 +750,68 @@ fn extract_pr_numbers(text: &str) -> Vec<u64> {
 pub fn classify_batch_jobs(
     checks: &[CheckEntry],
 ) -> (Vec<String>, Vec<String>, Vec<String>, BatchOutcome) {
+    let (ran, failed, skipped, _diagnostics, outcome) =
+        classify_batch_jobs_with_diagnostics(checks);
+    (ran, failed, skipped, outcome)
+}
+
+/// Extract failure diagnostic text for each failed non-Mergify check run from its
+/// title and failure text so downstream projectors can call `parse_failure_signature`.
+pub fn extract_failure_diagnostics(checks: &[CheckEntry]) -> BTreeMap<String, String> {
+    let mut diagnostics = BTreeMap::new();
+    for check in checks {
+        if check.name.starts_with("Mergify") {
+            continue;
+        }
+        let Some(conclusion) = check.conclusion.as_deref() else {
+            continue;
+        };
+        if !FAILURE_CONCLUSIONS.contains(&conclusion) {
+            continue;
+        }
+        let diagnostic = combine_check_diagnostic(
+            check.title.as_deref(),
+            check.text.as_deref(),
+            Some(conclusion),
+        );
+        if !diagnostic.is_empty() {
+            diagnostics.insert(check.name.clone(), diagnostic);
+        }
+    }
+    diagnostics
+}
+
+fn combine_check_diagnostic(
+    title: Option<&str>,
+    text: Option<&str>,
+    fallback: Option<&str>,
+) -> String {
+    let title = title.map(str::trim).filter(|s| !s.is_empty());
+    let text = text.map(str::trim).filter(|s| !s.is_empty());
+    match (title, text) {
+        (Some(t), Some(body)) if t == body => t.to_owned(),
+        (Some(t), Some(body)) => format!("{t}\n{body}"),
+        (Some(t), None) => t.to_owned(),
+        (None, Some(body)) => body.to_owned(),
+        (None, None) => fallback.map(str::trim).unwrap_or_default().to_owned(),
+    }
+}
+
+/// Classified batch job lists, failure diagnostics, and overall batch outcome.
+pub type ClassifiedBatchJobs = (
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    BTreeMap<String, String>,
+    BatchOutcome,
+);
+
+/// Classify a batch's check runs into ran, failed, skipped, failure diagnostics, and overall outcome.
+pub fn classify_batch_jobs_with_diagnostics(checks: &[CheckEntry]) -> ClassifiedBatchJobs {
     let mut ran = Vec::new();
     let mut failed = Vec::new();
     let mut skipped = Vec::new();
+    let mut diagnostics = BTreeMap::new();
     let mut has_pending = false;
 
     for check in checks {
@@ -763,6 +824,14 @@ pub fn classify_batch_jobs(
             Some(c) if FAILURE_CONCLUSIONS.contains(&c) => {
                 ran.push(check.name.clone());
                 failed.push(check.name.clone());
+                let diagnostic = combine_check_diagnostic(
+                    check.title.as_deref(),
+                    check.text.as_deref(),
+                    Some(c),
+                );
+                if !diagnostic.is_empty() {
+                    diagnostics.insert(check.name.clone(), diagnostic);
+                }
             }
             None => has_pending = true,
             Some(_) => ran.push(check.name.clone()),
@@ -776,7 +845,7 @@ pub fn classify_batch_jobs(
     } else {
         BatchOutcome::Passed
     };
-    (ran, failed, skipped, outcome)
+    (ran, failed, skipped, diagnostics, outcome)
 }
 
 /// Extract a queue attempt record from a `Mergify Merge Queue` check entry,
@@ -865,6 +934,35 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
                 "pending" | "queued" | "running" => BatchOutcome::Pending,
                 other => BatchOutcome::Unknown(other.to_owned()),
             };
+            let mut failure_diagnostics = BTreeMap::new();
+            if let Some(map) = item.get("failure_diagnostics").and_then(Value::as_object) {
+                for (check_name, value) in map {
+                    if let Some(text) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        failure_diagnostics.insert(check_name.clone(), text.to_owned());
+                    }
+                }
+            }
+            if let Some(checks) = item.get("checks").and_then(Value::as_array) {
+                for check in checks {
+                    let Some(name) = check.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let conclusion = check.get("conclusion").and_then(Value::as_str);
+                    if conclusion.is_some_and(|c| FAILURE_CONCLUSIONS.contains(&c)) {
+                        let diag = combine_check_diagnostic(
+                            check.get("title").and_then(Value::as_str),
+                            check
+                                .get("text")
+                                .or_else(|| check.get("summary"))
+                                .and_then(Value::as_str),
+                            conclusion,
+                        );
+                        if !diag.is_empty() {
+                            failure_diagnostics.insert(name.to_owned(), diag);
+                        }
+                    }
+                }
+            }
             batches.push(QueueBatchRecord {
                 number,
                 id,
@@ -884,6 +982,7 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
                 jobs_ran: Vec::new(),
                 jobs_failed: Vec::new(),
                 jobs_skipped: Vec::new(),
+                failure_diagnostics,
             });
         }
     }

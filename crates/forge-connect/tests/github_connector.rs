@@ -397,6 +397,7 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
         checks: vec![CheckEntry {
             name: "check (linux)".to_owned(),
             title: None,
+            text: None,
             status: Some("COMPLETED".to_owned()),
             conclusion: Some("FAILURE".to_owned()),
             started_at: None,
@@ -414,6 +415,7 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
             checks: vec![CheckEntry {
                 name: "check (linux)".to_owned(),
                 title: None,
+                text: None,
                 status: Some("COMPLETED".to_owned()),
                 conclusion: Some("SUCCESS".to_owned()),
                 started_at: None,

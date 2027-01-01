@@ -983,6 +983,7 @@ fn check(v: &Value) -> Option<CheckEntry> {
     Some(CheckEntry {
         name: field(v, "context")?,
         title: field(v, "description"),
+        text: None,
         status: Some(field(v, "status")?),
         conclusion: None,
         started_at: field(v, "created_at"),
