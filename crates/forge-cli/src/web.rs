@@ -46,7 +46,14 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         match serde_json::from_reader::<_, Value>(BufReader::new(file)) {
             Ok(value) => match Views::from_json(&value) {
                 Ok(views) => views,
-                Err(message) => return input_error(json, message, EXIT_FAILED),
+                Err(error) => {
+                    if json {
+                        emit_json("ui", false, &error.to_refusal().to_data_value().to_string());
+                    } else {
+                        eprintln!("Supremal UI: {error}");
+                    }
+                    return ExitCode::from(EXIT_FAILED);
+                }
             },
             Err(err) if err.is_io() => {
                 return input_error(json, "cannot read view snapshot", EXIT_UNREADABLE);

@@ -83,24 +83,30 @@ fn loopback_serves_assets_and_views() {
         ("/api/v1/views/reviews", "application/json", "null"),
         ("/api/diff", "application/json", "null"),
         ("/api/views", "application/json", &server.views),
-        ("/nonexistent", TEXT, "Not found."),
     ];
     for (path, content_type, body) in paths {
         let headers = format!("Authorization: Bearer {}\r\n", server.session_token());
         let response = request(&server, path, &headers);
         let (head, actual_body) = response.split_once("\r\n\r\n").unwrap();
-        let status = if path == "/nonexistent" {
-            "404 Not Found"
-        } else {
-            "200 OK"
-        };
-        assert!(head.starts_with(&format!("HTTP/1.1 {status}\r\n")));
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(head.contains(&format!("\r\nContent-Type: {content_type}\r\n")));
         assert!(head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())));
         assert!(head.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
         assert_eq!(actual_body, body);
         assert!(request(&server, path, "").starts_with("HTTP/1.1 401 Unauthorized\r\n"));
     }
+    let headers = format!("Authorization: Bearer {}\r\n", server.session_token());
+    let missing = request(&server, "/nonexistent", &headers);
+    let (head, actual_body) = missing.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 404 Not Found\r\n"));
+    assert!(head.contains(&format!("\r\nContent-Type: {TEXT}\r\n")));
+    assert!(head.contains(&format!("\r\nContent-Length: {}\r\n", actual_body.len())));
+    assert!(head.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+    assert!(actual_body.contains("reason_code: not_found"));
+    assert!(actual_body.contains("source: web_server"));
+    assert!(actual_body.contains("observed_at_ms:"));
+    assert!(actual_body.contains("next_step:"));
+    assert!(request(&server, "/nonexistent", "").starts_with("HTTP/1.1 401 Unauthorized\r\n"));
 }
 
 #[test]
@@ -132,10 +138,12 @@ fn review_diff_round_trips_and_uses_the_same_authenticated_views_and_csp() {
         assert_eq!(&serde_json::from_str::<Value>(body).unwrap(), expected);
     }
     view["diff"]["files"] = json!("not an array");
-    assert_eq!(
-        Views::from_json(&view).unwrap_err(),
-        "expected a review diff with revisions and files"
-    );
+    let err = Views::from_json(&view).unwrap_err();
+    assert_eq!(err.path.as_ref(), "$.diff.files");
+    assert_eq!(err.expected, "array");
+    assert_eq!(err.source, "web_snapshot");
+    assert!(err.observed_at_ms > 0);
+    assert!(!err.next_step().is_empty());
 }
 
 fn request(server: &WebServer, path: &str, headers: &str) -> String {
@@ -310,26 +318,49 @@ fn rejects_other_hosts_and_origins_and_non_read_requests() {
             .0,
         "200 OK"
     );
-    for headers in [
-        "Accept: */*".into(),
-        "Host: another.invalid".into(),
-        format!("Host: {host}\r\nOrigin: http://another.invalid"),
-        format!("Host: {host}\r\nHost: {host}"),
-        format!("Host: {host}\r\nSec-Fetch-Site: cross-site"),
+    for (headers, expected_code) in [
+        ("Accept: */*".into(), "invalid_host"),
+        ("Host: another.invalid".into(), "invalid_host"),
+        (
+            format!("Host: {host}\r\nOrigin: http://another.invalid"),
+            "origin_mismatch",
+        ),
+        (
+            format!("Host: {host}\r\nHost: {host}"),
+            "duplicate_host_header",
+        ),
+        (
+            format!("Host: {host}\r\nOrigin: {origin}\r\nOrigin: {origin}"),
+            "duplicate_origin_header",
+        ),
+        (
+            format!("Host: {host}\r\nSec-Fetch-Site: cross-site"),
+            "cross_site_request",
+        ),
     ] {
-        assert_eq!(
-            server.route(&format!("GET / HTTP/1.1\r\n{headers}\r\n{auth}")),
-            FORBIDDEN,
-            "{headers}"
+        let (status, content_type, body, _) =
+            server.route(&format!("GET / HTTP/1.1\r\n{headers}\r\n{auth}"));
+        assert_eq!(status, "403 Forbidden", "{headers}");
+        assert_eq!(content_type, TEXT, "{headers}");
+        assert!(
+            body.contains(&format!("reason_code: {expected_code}")),
+            "{body}"
         );
+        assert!(body.contains("source: web_server"), "{body}");
+        assert!(body.contains("observed_at_ms:"), "{body}");
+        assert!(body.contains("next_step:"), "{body}");
+        assert!(!body.contains(server.session_token()), "{body}");
     }
-    assert_eq!(
-        server
-            .route(&format!("POST / HTTP/1.1\r\nHost: {host}\r\n{auth}"))
-            .0,
-        "405 Method Not Allowed"
-    );
-    assert_eq!(server.route("MALFORMED"), BAD_REQUEST);
+    let (status, content_type, body, _) =
+        server.route(&format!("POST / HTTP/1.1\r\nHost: {host}\r\n{auth}"));
+    assert_eq!(status, "405 Method Not Allowed");
+    assert_eq!(content_type, TEXT);
+    assert!(body.contains("reason_code: method_not_allowed"));
+    let (status, content_type, body, _) = server.route("MALFORMED");
+    assert_eq!(status, "400 Bad Request");
+    assert_eq!(content_type, TEXT);
+    assert!(body.contains("reason_code: invalid_request"));
+    assert!(body.contains("source: web_server"));
 }
 
 #[test]
@@ -421,10 +452,11 @@ fn distinguishes_empty_partial_offline_and_invalid_data() {
     fixture["trunk"]["data_status"] = json!("offline");
     assert_eq!(Views::from_json(&fixture).unwrap().to_json(), fixture);
     fixture["trunk"]["data_status"] = json!("typo");
-    assert_eq!(
-        Views::from_json(&fixture).unwrap_err(),
-        "invalid data status"
-    );
+    let err = Views::from_json(&fixture).unwrap_err();
+    assert_eq!(err.path.as_ref(), "$.trunk.data_status");
+    assert_eq!(err.source, "web_snapshot");
+    assert!(err.observed_at_ms > 0);
+    assert!(!err.next_step().is_empty());
 }
 
 #[test]
@@ -449,4 +481,176 @@ fn builds_and_serializes_200_rows_under_budget() {
         p95 < Duration::from_secs(1),
         "200-row build and serialization p95: {p95:?}"
     );
+}
+
+#[test]
+fn json_routes_and_accept_json_return_structured_envelopes_without_leaking_secrets() {
+    let server = WebServer::bind(0, &Views::default()).unwrap();
+    let host = &server.host;
+    let origin = &server.origin;
+    let token = server.session_token();
+    let auth = format!("Authorization: Bearer {token}");
+
+    let assert_json_refusal =
+        |response: Response<'_>, expected_status: &str, expected_code: &str| {
+            assert_eq!(response.0, expected_status);
+            assert_eq!(response.1, "application/json");
+            assert!(!response.2.contains(token));
+            let envelope: Value = serde_json::from_str(&response.2).unwrap();
+            assert_eq!(envelope["schema"], crate::SCHEMA);
+            assert_eq!(envelope["command"], "web");
+            assert_eq!(envelope["ok"], false);
+            assert_eq!(envelope["data"]["reason_code"], expected_code);
+            assert_eq!(envelope["data"]["source"], "web_server");
+            assert!(envelope["data"]["observed_at_ms"].as_i64().unwrap() > 0);
+            assert!(!envelope["data"]["cause"].as_str().unwrap().is_empty());
+            assert!(!envelope["data"]["next_step"].as_str().unwrap().is_empty());
+        };
+
+    for path in [
+        "/api/v1/views/landing",
+        "/api/v1/views/trunk",
+        "/api/v1/views/reviews",
+        "/api/diff",
+        "/api/views",
+    ] {
+        assert_json_refusal(
+            server.route(&format!("GET {path} HTTP/1.1\r\nHost: {host}")),
+            "401 Unauthorized",
+            "unauthorized",
+        );
+        assert_json_refusal(
+            server.route(&format!("POST {path} HTTP/1.1\r\nHost: {host}\r\n{auth}")),
+            "405 Method Not Allowed",
+            "method_not_allowed",
+        );
+        assert_json_refusal(
+            server.route(&format!(
+                "GET {path} HTTP/1.1\r\nHost: evil.invalid\r\n{auth}"
+            )),
+            "403 Forbidden",
+            "invalid_host",
+        );
+        assert_json_refusal(
+            server.route(&format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\nHost: {host}\r\n{auth}"
+            )),
+            "403 Forbidden",
+            "duplicate_host_header",
+        );
+        assert_json_refusal(
+            server.route(&format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nOrigin: {origin}\r\n{auth}"
+            )),
+            "403 Forbidden",
+            "duplicate_origin_header",
+        );
+        assert_json_refusal(
+            server.route(&format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://evil.invalid\r\n{auth}"
+            )),
+            "403 Forbidden",
+            "origin_mismatch",
+        );
+        assert_json_refusal(
+            server.route(&format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: cross-site\r\n{auth}"
+            )),
+            "403 Forbidden",
+            "cross_site_request",
+        );
+    }
+
+    assert_json_refusal(
+        server.route(&format!(
+            "GET /api/unknown HTTP/1.1\r\nHost: {host}\r\n{auth}"
+        )),
+        "404 Not Found",
+        "not_found",
+    );
+    assert_json_refusal(
+        server.route(&format!(
+            "GET / HTTP/1.1\r\nHost: {host}\r\nAccept: application/json"
+        )),
+        "401 Unauthorized",
+        "unauthorized",
+    );
+}
+
+#[test]
+fn timeout_partial_eof_and_clean_idle_eof_behave_explicitly() {
+    let mut server = WebServer::bind(0, &Views::default()).unwrap();
+    assert_eq!(server.request_timeout, REQUEST_TIMEOUT);
+    server.request_timeout = Duration::from_millis(50);
+    let address = server.listener.local_addr().unwrap();
+
+    // 1. Clean 0-byte idle EOF remains silent.
+    let idle_response = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            server.handle(server.listener.accept().unwrap().0).unwrap();
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        worker.join().unwrap();
+        response
+    });
+    assert!(idle_response.is_empty());
+
+    // 2. Partial-header EOF returns explicit 400 Bad Request with security headers.
+    let partial_response = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            server.handle(server.listener.accept().unwrap().0).unwrap();
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(stream, "GET /api/views HTTP/1.1\r\nHost: {address}\r\n").unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        worker.join().unwrap();
+        response
+    });
+    let (head, body) = partial_response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    assert!(head.contains("\r\nContent-Type: application/json\r\n"));
+    assert!(head.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+    assert!(head.contains("\r\nX-Content-Type-Options: nosniff\r\n"));
+    let envelope: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(envelope["schema"], crate::SCHEMA);
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["data"]["reason_code"], "incomplete_request");
+    assert_eq!(envelope["data"]["source"], "web_server");
+    assert!(envelope["data"]["observed_at_ms"].as_i64().unwrap() > 0);
+    assert!(!envelope["data"]["next_step"].as_str().unwrap().is_empty());
+
+    // 3. Stalled connection past request timeout returns explicit 408 Request Timeout.
+    let timeout_response = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            server.handle(server.listener.accept().unwrap().0).unwrap();
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(stream, "GET /api/views HTTP/1.1\r\n").unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        worker.join().unwrap();
+        response
+    });
+    let (head, body) = timeout_response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 408 Request Timeout\r\n"));
+    assert!(head.contains("\r\nContent-Type: application/json\r\n"));
+    assert!(head.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+    assert!(head.contains("\r\nCross-Origin-Resource-Policy: same-origin\r\n"));
+    assert!(head.contains("\r\nReferrer-Policy: no-referrer\r\n"));
+    assert!(head.contains("\r\nCache-Control: no-store\r\n"));
+    let envelope: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(envelope["schema"], crate::SCHEMA);
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["data"]["reason_code"], "request_timeout");
+    assert_eq!(envelope["data"]["source"], "web_server");
+    assert!(envelope["data"]["observed_at_ms"].as_i64().unwrap() > 0);
+    assert!(!envelope["data"]["next_step"].as_str().unwrap().is_empty());
 }

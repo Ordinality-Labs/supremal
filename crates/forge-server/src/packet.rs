@@ -7,7 +7,10 @@ use forge_core::packet::{
     REPAIR_PACKAGE_SCHEMA, WorkPacket, build_packet, redact_secrets,
 };
 
+use serde_json::Value;
+
 use crate::mcp::{json_escape, parse_json_str_body};
+use crate::refusal::Refusal;
 
 pub(crate) const MCP_INPUT_SCHEMA: &str = concat!(
     r#"{"type":"object","oneOf":[{"required":["change"]},{"required":["incident"]}],"properties":{"#,
@@ -30,18 +33,43 @@ pub enum InputError {
 }
 
 impl InputError {
-    pub fn data_json(&self) -> String {
+    pub fn to_refusal(&self) -> Refusal {
         match self {
-            Self::Invalid => r#"{"reason_code":"invalid_packet_input"}"#.to_owned(),
-            Self::Packet(PacketError::SensitiveReproductionData) => {
-                r#"{"reason_code":"sensitive_reproduction_data"}"#.to_owned()
-            }
-            Self::Packet(PacketError::RevisionReplaced { requested, current }) => format!(
-                r#"{{"reason_code":"revision_replaced","requested":{},"current":{}}}"#,
-                optional(requested.as_deref()),
-                optional(current.as_deref()),
+            Self::Invalid => Refusal::new(
+                "invalid_packet_input",
+                "Packet input is missing required structure or contains invalid field types.",
+                "packet_validator",
+                "Provide a valid JSON object matching the forge_packet input schema.",
+            ),
+            Self::Packet(PacketError::SensitiveReproductionData) => Refusal::new(
+                "sensitive_reproduction_data",
+                "Packet reproduction command or input contains sensitive credential data.",
+                "packet_validator",
+                "Remove credentials or secrets from the reproduction command and retry.",
+            ),
+            Self::Packet(PacketError::RevisionReplaced { requested, current }) => Refusal::new(
+                "revision_replaced",
+                "The requested packet revision has already been replaced by a newer revision.",
+                "packet_validator",
+                "Fetch a fresh packet for the current revision before attempting repair.",
+            )
+            .with_field(
+                "requested",
+                requested
+                    .as_deref()
+                    .map_or(Value::Null, |value| Value::String(redact_secrets(value))),
+            )
+            .with_field(
+                "current",
+                current
+                    .as_deref()
+                    .map_or(Value::Null, |value| Value::String(redact_secrets(value))),
             ),
         }
+    }
+
+    pub fn data_json(&self) -> String {
+        self.to_refusal().to_data_value().to_string()
     }
 }
 

@@ -1,9 +1,10 @@
 //! Embedded forge views and local repository management.
 
-use std::io::{self, Write};
+use std::borrow::Cow;
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
 use serde_json::{Value, json};
@@ -11,7 +12,9 @@ use serde_json::{Value, json};
 mod redaction;
 use crate::api::http::{self, Query, Request};
 use crate::hosted_repo;
+use crate::refusal::Refusal;
 mod snapshot;
+pub use snapshot::SnapshotParseError;
 #[cfg(test)]
 mod tests;
 mod token;
@@ -23,6 +26,7 @@ const MESSAGES: &str = include_str!("../../../web/messages.js");
 const SCRIPT: &str = include_str!("../../../web/app.js");
 const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_HEAD: usize = 8192;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum DataStatus {
@@ -262,6 +266,7 @@ pub struct WebServer {
     trunk: String,
     diff: String,
     views: String,
+    request_timeout: Duration,
 }
 
 impl WebServer {
@@ -293,6 +298,7 @@ impl WebServer {
             trunk: payload["trunk"].to_string(),
             diff: payload["diff"].to_string(),
             views: payload.to_string(),
+            request_timeout: REQUEST_TIMEOUT,
         })
     }
 
@@ -313,9 +319,10 @@ impl WebServer {
     }
 
     fn handle(&self, mut stream: TcpStream) -> io::Result<()> {
-        stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-        let response = match Request::head(&mut stream) {
-            Ok((request, buffered)) => match self.authorize(&request) {
+        stream.set_write_timeout(Some(self.request_timeout))?;
+        let response = match self.read_head(&mut stream) {
+            Ok(None) => return Ok(()),
+            Ok(Some((request, buffered))) => match self.authorize(&request) {
                 Err(response) => response,
                 Ok(()) => {
                     let (path, query) = request
@@ -345,7 +352,7 @@ impl WebServer {
                     self.view(&request)
                 }
             },
-            Err(error) => Self::head_error(error),
+            Err(response) => response,
         };
         let (status, content_type, body, start_session) = response;
         write!(
@@ -365,50 +372,211 @@ impl WebServer {
         stream.write_all(body.as_bytes())
     }
 
-    #[cfg(test)]
-    fn route(&self, request: &str) -> Response<'_> {
-        match Request::parse_head(format!("{request}\r\n\r\n").as_bytes()) {
-            Ok(Some((request, _))) => self
-                .authorize(&request)
-                .map_or_else(|error| error, |()| self.view(&request)),
-            Err(error) => Self::head_error(error),
-            Ok(None) => BAD_REQUEST,
+    fn read_head(
+        &self,
+        stream: &mut TcpStream,
+    ) -> Result<Option<(Request, Vec<u8>)>, Response<'static>> {
+        let mut bytes = Vec::new();
+        let start = Instant::now();
+        let mut buffer = [0u8; 1024];
+        loop {
+            let remaining = MAX_HEAD - bytes.len();
+            if remaining == 0 {
+                return Err(refusal_response(
+                    "431 Request Header Fields Too Large",
+                    Refusal::new(
+                        "header_too_large",
+                        "HTTP request headers exceed the 8192-byte limit.",
+                        "web_server",
+                        "Reduce the size of the HTTP request headers and retry.",
+                    ),
+                    raw_head_wants_json(&bytes),
+                ));
+            }
+            let remaining_time = self.request_timeout.saturating_sub(start.elapsed());
+            if remaining_time.is_zero() {
+                return Err(timeout_response(&bytes));
+            }
+            stream
+                .set_read_timeout(Some(remaining_time))
+                .map_err(|_| timeout_response(&bytes))?;
+            let capacity = buffer.len().min(remaining);
+            match stream.read(&mut buffer[..capacity]) {
+                Ok(0) if bytes.is_empty() => return Ok(None),
+                Ok(0) => {
+                    return Err(refusal_response(
+                        "400 Bad Request",
+                        Refusal::new(
+                            "incomplete_request",
+                            "Connection closed before complete HTTP request headers were received.",
+                            "web_server",
+                            "Send a complete HTTP/1.1 request terminated by CRLF CRLF before closing the socket.",
+                        ),
+                        raw_head_wants_json(&bytes),
+                    ));
+                }
+                Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(timeout_response(&bytes));
+                }
+                Err(_) => {
+                    return Err(refusal_response(
+                        "400 Bad Request",
+                        Refusal::new(
+                            "read_error",
+                            "Could not read HTTP request headers from the socket.",
+                            "web_server",
+                            "Retry the request over a healthy loopback connection.",
+                        ),
+                        raw_head_wants_json(&bytes),
+                    ));
+                }
+            }
+            if inspect_raw_head(&bytes)?.is_some() {
+                let (request, end) = Self::parse_request_head(&bytes)?;
+                return Ok(Some((request, bytes.split_off(end))));
+            }
         }
     }
 
-    fn head_error(error: http::Fault) -> Response<'static> {
+    fn parse_request_head(bytes: &[u8]) -> Result<(Request, usize), Response<'static>> {
+        let wants_json = raw_head_wants_json(bytes);
+        match Request::parse_head(bytes) {
+            Ok(Some(parsed)) => Ok(parsed),
+            Ok(None) => Err(refusal_response(
+                "400 Bad Request",
+                Refusal::new(
+                    "incomplete_request",
+                    "HTTP request headers are incomplete.",
+                    "web_server",
+                    "Send a complete HTTP/1.1 request terminated by CRLF CRLF.",
+                ),
+                wants_json,
+            )),
+            Err(error) => Err(Self::head_error(&error, wants_json)),
+        }
+    }
+
+    #[cfg(test)]
+    fn route(&self, request: &str) -> Response<'_> {
+        let raw = format!("{request}\r\n\r\n");
+        let bytes = raw.as_bytes();
+        match inspect_raw_head(bytes) {
+            Err(response) => response,
+            Ok(None) => refusal_response(
+                "400 Bad Request",
+                Refusal::new(
+                    "incomplete_request",
+                    "HTTP request headers are incomplete.",
+                    "web_server",
+                    "Send a complete HTTP/1.1 request terminated by CRLF CRLF.",
+                ),
+                raw_head_wants_json(bytes),
+            ),
+            Ok(Some(_)) => match Self::parse_request_head(bytes) {
+                Ok((request, _)) => self
+                    .authorize(&request)
+                    .map_or_else(|error| error, |()| self.view(&request)),
+                Err(response) => response,
+            },
+        }
+    }
+
+    fn head_error(error: &http::Fault, wants_json: bool) -> Response<'static> {
         if error.status == 403 {
-            FORBIDDEN
+            refusal_response(
+                "403 Forbidden",
+                Refusal::new(
+                    "forbidden_origin",
+                    "Request origin or host headers are not allowed.",
+                    "web_server",
+                    "Send a single loopback Host header and a matching Origin header if present.",
+                ),
+                wants_json,
+            )
         } else {
-            BAD_REQUEST
+            refusal_response(
+                "400 Bad Request",
+                Refusal::new(
+                    "invalid_request",
+                    "HTTP request target, headers, or framing are invalid.",
+                    "web_server",
+                    "Send a valid HTTP/1.1 origin-form request without duplicate headers or unsupported framing.",
+                ),
+                wants_json,
+            )
         }
     }
 
     fn authorize(&self, request: &Request) -> Result<(), Response<'static>> {
+        let wants_json = request_wants_json(request);
         let Some(host) = request
             .header("host")
             .and_then(|host| self.loopback_authority(host))
         else {
-            return Err(FORBIDDEN);
+            return Err(refusal_response(
+                "403 Forbidden",
+                Refusal::new(
+                    "invalid_host",
+                    "Request Host header is missing or does not match the loopback server address.",
+                    "web_server",
+                    "Send a Host header matching the loopback address printed at startup.",
+                ),
+                wants_json,
+            ));
         };
         if request
             .header("sec-fetch-site")
             .is_some_and(|site| matches!(site, "cross-site" | "same-site"))
-            || request.header("origin").is_some_and(|origin| {
-                origin
-                    .strip_prefix("http://")
-                    .and_then(|authority| self.loopback_authority(authority))
-                    != Some(host)
-            })
         {
-            return Err(FORBIDDEN);
+            return Err(refusal_response(
+                "403 Forbidden",
+                Refusal::new(
+                    "cross_site_request",
+                    "Cross-site or same-site browser fetch metadata is not allowed.",
+                    "web_server",
+                    "Open Supremal directly in a top-level browser tab or send a same-origin request.",
+                ),
+                wants_json,
+            ));
+        }
+        if request.header("origin").is_some_and(|origin| {
+            origin
+                .strip_prefix("http://")
+                .and_then(|authority| self.loopback_authority(authority))
+                != Some(host)
+        }) {
+            return Err(refusal_response(
+                "403 Forbidden",
+                Refusal::new(
+                    "origin_mismatch",
+                    "Request Origin header does not match the loopback server origin.",
+                    "web_server",
+                    "Send requests from the loopback origin printed at startup or omit Origin for non-browser clients.",
+                ),
+                wants_json,
+            ));
         }
         if let Some(token) = request.target.strip_prefix("/?token=") {
             return Err(
                 if request.method == "GET" && token == self.session_token() {
-                    ("303 See Other", TEXT, "", true)
+                    ("303 See Other", TEXT, Cow::Borrowed(""), true)
                 } else {
-                    UNAUTHORIZED
+                    refusal_response(
+                        "401 Unauthorized",
+                        Refusal::new(
+                            "invalid_session_token",
+                            "Session bootstrap token is invalid or used with a non-GET method.",
+                            "web_server",
+                            "Open the exact Supremal URL printed at startup using GET.",
+                        ),
+                        wants_json,
+                    )
                 },
             );
         }
@@ -425,17 +593,31 @@ impl WebServer {
         {
             Ok(())
         } else {
-            Err(UNAUTHORIZED)
+            Err(refusal_response(
+                "401 Unauthorized",
+                Refusal::new(
+                    "unauthorized",
+                    "Request is missing a valid Supremal session cookie or Bearer token.",
+                    "web_server",
+                    "Open the Supremal URL printed at startup or supply the session Bearer token.",
+                ),
+                wants_json,
+            ))
         }
     }
 
     fn view(&self, request: &Request) -> Response<'_> {
+        let wants_json = request_wants_json(request);
         if request.method != "GET" {
-            return (
+            return refusal_response(
                 "405 Method Not Allowed",
-                TEXT,
-                "Only GET is supported.",
-                false,
+                Refusal::new(
+                    "method_not_allowed",
+                    "Only GET requests are supported on this view route.",
+                    "web_server",
+                    "Retry the request using the GET method.",
+                ),
+                wants_json,
             );
         }
         let (content_type, body) = match request.target.as_str() {
@@ -444,13 +626,24 @@ impl WebServer {
             "/app.css" => ("text/css; charset=utf-8", CSS),
             "/messages.js" => ("text/javascript; charset=utf-8", MESSAGES),
             "/app.js" => ("text/javascript; charset=utf-8", SCRIPT),
-            "/api/v1/views/landing" => ("application/json", self.landing.as_str()),
-            "/api/v1/views/trunk" => ("application/json", self.trunk.as_str()),
-            "/api/v1/views/reviews" | "/api/diff" => ("application/json", self.diff.as_str()),
-            "/api/views" => ("application/json", self.views.as_str()),
-            _ => return ("404 Not Found", TEXT, "Not found.", false),
+            "/api/v1/views/landing" => (JSON, self.landing.as_str()),
+            "/api/v1/views/trunk" => (JSON, self.trunk.as_str()),
+            "/api/v1/views/reviews" | "/api/diff" => (JSON, self.diff.as_str()),
+            "/api/views" => (JSON, self.views.as_str()),
+            _ => {
+                return refusal_response(
+                    "404 Not Found",
+                    Refusal::new(
+                        "not_found",
+                        "The requested web route does not exist.",
+                        "web_server",
+                        "Request /, /api/v1/views/landing, /api/v1/views/trunk, /api/v1/views/reviews, /api/diff, or /api/views.",
+                    ),
+                    wants_json,
+                );
+            }
         };
-        ("200 OK", content_type, body, false)
+        ("200 OK", content_type, Cow::Borrowed(body), false)
     }
 
     fn loopback_authority<'a>(&self, value: &'a str) -> Option<&'a str> {
@@ -467,13 +660,135 @@ impl WebServer {
     }
 }
 
-type Response<'a> = (&'static str, &'static str, &'a str, bool);
+type Response<'a> = (&'static str, &'static str, Cow<'a, str>, bool);
 const TEXT: &str = "text/plain; charset=utf-8";
-const BAD_REQUEST: Response<'static> = ("400 Bad Request", TEXT, "Invalid request.", false);
-const FORBIDDEN: Response<'static> = ("403 Forbidden", TEXT, "Request origin not allowed.", false);
-const UNAUTHORIZED: Response<'static> = (
-    "401 Unauthorized",
-    TEXT,
-    "Open the Supremal URL printed at startup.",
-    false,
-);
+const JSON: &str = "application/json";
+
+fn refusal_response(status: &'static str, refusal: Refusal, wants_json: bool) -> Response<'static> {
+    if wants_json {
+        (
+            status,
+            JSON,
+            Cow::Owned(refusal.to_envelope_json("web")),
+            false,
+        )
+    } else {
+        (status, TEXT, Cow::Owned(refusal.to_plain_text()), false)
+    }
+}
+
+fn timeout_response(bytes: &[u8]) -> Response<'static> {
+    refusal_response(
+        "408 Request Timeout",
+        Refusal::new(
+            "request_timeout",
+            "Timed out waiting for complete HTTP request headers.",
+            "web_server",
+            "Send complete HTTP/1.1 request headers within the request timeout and retry.",
+        ),
+        raw_head_wants_json(bytes),
+    )
+}
+
+fn path_wants_json(target: &str) -> bool {
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    path.starts_with("/api/v1/views/")
+        || matches!(path, "/api/diff" | "/api/views")
+        || path.starts_with("/api/")
+}
+
+fn accept_wants_json(accept: Option<&str>) -> bool {
+    accept.is_some_and(|value| {
+        value.split(',').any(|part| {
+            part.split(';')
+                .next()
+                .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+        })
+    })
+}
+
+fn request_wants_json(request: &Request) -> bool {
+    path_wants_json(&request.target) || accept_wants_json(request.header("accept"))
+}
+
+fn raw_head_wants_json(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines = text.lines();
+    if let Some(first) = lines.next()
+        && let Some(target) = first.split_whitespace().nth(1)
+        && path_wants_json(target)
+    {
+        return true;
+    }
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("accept")
+            && accept_wants_json(Some(value))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn inspect_raw_head(bytes: &[u8]) -> Result<Option<usize>, Response<'static>> {
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut request = httparse::Request::new(&mut headers);
+    let end = match request.parse(bytes) {
+        Ok(httparse::Status::Partial) => return Ok(None),
+        Ok(httparse::Status::Complete(end)) => end,
+        Err(_) => {
+            return Err(refusal_response(
+                "400 Bad Request",
+                Refusal::new(
+                    "invalid_request",
+                    "HTTP request line or headers are malformed.",
+                    "web_server",
+                    "Send a valid HTTP/1.1 request line and headers.",
+                ),
+                raw_head_wants_json(bytes),
+            ));
+        }
+    };
+    let mut host_count = 0usize;
+    let mut origin_count = 0usize;
+    let mut accept_json = false;
+    for header in request.headers {
+        if header.name.eq_ignore_ascii_case("host") {
+            host_count += 1;
+        } else if header.name.eq_ignore_ascii_case("origin") {
+            origin_count += 1;
+        } else if header.name.eq_ignore_ascii_case("accept")
+            && let Ok(value) = std::str::from_utf8(header.value)
+            && accept_wants_json(Some(value))
+        {
+            accept_json = true;
+        }
+    }
+    let wants_json = accept_json || request.path.is_some_and(path_wants_json);
+    if host_count > 1 {
+        return Err(refusal_response(
+            "403 Forbidden",
+            Refusal::new(
+                "duplicate_host_header",
+                "Request included multiple Host headers.",
+                "web_server",
+                "Send a single Host header matching the loopback server address.",
+            ),
+            wants_json,
+        ));
+    }
+    if origin_count > 1 {
+        return Err(refusal_response(
+            "403 Forbidden",
+            Refusal::new(
+                "duplicate_origin_header",
+                "Request included multiple Origin headers.",
+                "web_server",
+                "Send at most one Origin header matching the loopback server origin.",
+            ),
+            wants_json,
+        ));
+    }
+    Ok(Some(end))
+}

@@ -3,6 +3,8 @@ use forge_core::claim::{Actor, Claim, Delegation, Scope, Work};
 use forge_store::claim::{ClaimError, ClaimStore, DelegationRecord};
 use serde_json::{Value, json};
 
+use crate::refusal::Refusal;
+
 pub const TOOLS: &[(&str, &str)] = &[
     ("claim", "Reserve delegated work"),
     ("heartbeat", "Renew an active claim owned by you"),
@@ -64,15 +66,27 @@ impl From<ClaimError> for RequestError {
 }
 
 impl RequestError {
-    pub fn data(&self) -> Value {
+    pub fn to_refusal(&self) -> Refusal {
         match self {
-            Self::Usage => json!({"reason_code":"invalid_arguments"}),
-            Self::Claim(ClaimError::Refused(reason)) => json!({
-                "reason_code":reason.code(),
-                "decision_required":reason.decision_required()
-            }),
-            Self::Claim(ClaimError::Store(_)) | Self::Store => json!({"reason_code":"store_error"}),
+            Self::Usage => Refusal::new(
+                "invalid_arguments",
+                "Claim command arguments are missing, unexpected, or invalid.",
+                "claim_validator",
+                "Check the required argument names and types via tools/list or --help and retry.",
+            ),
+            Self::Claim(ClaimError::Refused(reason)) => Refusal::from_claim_refusal(*reason),
+            Self::Claim(ClaimError::Store(error)) => Refusal::from_store_error(error),
+            Self::Store => Refusal::new(
+                "store_error",
+                "Local claim store operation failed.",
+                "forge_store",
+                "Run sup doctor to inspect the local store.",
+            ),
         }
+    }
+
+    pub fn data(&self) -> Value {
+        self.to_refusal().to_data_value()
     }
 }
 
@@ -152,9 +166,7 @@ pub fn dispatch(
             Ok(json!({"claim_id":id,"released":true}))
         }
         "claims" => {
-            let claims = store
-                .list_claims(clock())
-                .map_err(|_| RequestError::Store)?;
+            let claims = store.list_claims(clock()).map_err(ClaimError::Store)?;
             Ok(json!({"claims":claims.into_iter().map(claim_json).collect::<Vec<_>>()}))
         }
         "takeover" => Ok(claim_json(store.takeover(

@@ -14,11 +14,13 @@ use forge_core::rehearsal::{
     DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
     UnrehearsedReason, advise_rehearsal,
 };
+use forge_store::StoreError;
 use forge_store::claim::ClaimStore;
 use serde_json::{Value, json};
 
 use crate::claims;
 use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name};
+use crate::refusal::Refusal;
 use crate::why::{WhyReplay, render_change_json, unknown};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
@@ -104,10 +106,20 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
                 ),
             }
         }
-        _ => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"method not found: {}"}}}}"#,
-            json_escape(&method),
-        ),
+        _ => {
+            let safe_method = bound_text(&redact_secrets(&method), 256).text;
+            let refusal = Refusal::new(
+                "method_not_found",
+                format!("JSON-RPC method '{safe_method}' is not supported."),
+                "mcp_server",
+                "Send a supported MCP JSON-RPC method: initialize, notifications/initialized, ping, tools/list, or tools/call.",
+            );
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"method not found: {}","data":{}}}}}"#,
+                json_escape(&safe_method),
+                refusal.to_jsonrpc_error_data(),
+            )
+        }
     };
     Some(response)
 }
@@ -140,14 +152,58 @@ fn dispatch_with_replay(
             Ok(render_change_json(&explanation))
         }
         "forge_packet" => {
-            let data = mcp_packet_json(request_json).map_err(|error| error.data_json())?;
+            let data = mcp_packet_json(request_json)
+                .map_err(|error| error.to_refusal().to_envelope_json("packet"))?;
             Ok(format!(
                 r#"{{"schema":"{SCHEMA}","command":"packet","ok":true,"data":{data}}}"#
             ))
         }
-        "forge_rehearse" => dispatch_rehearse(request_json),
-        other => Err(format!("unknown or disallowed tool: {other}")),
+        "forge_rehearse" => dispatch_rehearse(request_json).map_err(|cause| {
+            Refusal::new(
+                "invalid_rehearse_input",
+                cause,
+                "mcp_server",
+                "Provide valid forge_rehearse JSON arguments with string change IDs, conflict endpoints, and valid rehearsal states.",
+            )
+            .to_envelope_json("rehearse")
+        }),
+        other => {
+            let safe_name = bound_text(&redact_secrets(other), 128).text;
+            let refusal = if is_disallowed_write_tool(other) {
+                Refusal::new(
+                    "tool_disallowed",
+                    format!("Tool '{safe_name}' is disallowed in this read-only MCP session."),
+                    "mcp_server",
+                    "Call tools/list to inspect available read-only tools, or launch sup mcp --actor <name> or --human <name> for claim tools.",
+                )
+            } else {
+                Refusal::new(
+                    "unknown_tool",
+                    format!("Tool '{safe_name}' is unknown to this MCP server."),
+                    "mcp_server",
+                    "Call tools/list to inspect the supported MCP tools.",
+                )
+            };
+            Err(refusal.to_envelope_json("mcp"))
+        }
     }
+}
+
+fn is_disallowed_write_tool(name: &str) -> bool {
+    claims::TOOLS
+        .iter()
+        .any(|(command, _)| name.strip_prefix("forge_") == Some(*command))
+        || matches!(
+            name,
+            "forge_delegate"
+                | "forge_request"
+                | "forge_push"
+                | "forge_merge"
+                | "forge_land"
+                | "forge_refresh"
+                | "forge_stop"
+                | "forge_resume"
+        )
 }
 
 /// Run the MCP server loop over standard input/output lines.
@@ -178,13 +234,28 @@ impl<'a> ClaimSession<'a> {
     }
 
     pub fn handle_jsonrpc_line(&mut self, line: &str) -> Option<String> {
-        let Ok(request) = serde_json::from_str::<Value>(line) else {
-            return (!line.trim().is_empty()).then(|| {
-                json!({
-                    "jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}
-                })
-                .to_string()
-            });
+        let request = match serde_json::from_str::<Value>(line) {
+            Ok(request) => request,
+            Err(err) => {
+                return (!line.trim().is_empty()).then(|| {
+                    let refusal = Refusal::new(
+                        "json_parse_error",
+                        format!("Malformed JSON-RPC request: {err}"),
+                        "mcp_server",
+                        "Send a single valid JSON-RPC 2.0 object per line.",
+                    );
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {
+                            "code": -32700,
+                            "message": "parse error",
+                            "data": refusal.to_jsonrpc_error_data(),
+                        }
+                    })
+                    .to_string()
+                });
+            }
         };
         let id = request.get("id");
         match request.get("method").and_then(Value::as_str) {
@@ -266,6 +337,14 @@ impl<'a> ClaimSession<'a> {
     }
 }
 
+fn format_queue_pause_warning_error(error: &StoreError) -> String {
+    let refusal = Refusal::from_store_error(error);
+    format!(
+        "WARNING: {} (source: {}, observed_at_ms: {}). Run sup doctor.",
+        refusal.cause, refusal.source, refusal.observed_at_ms
+    )
+}
+
 fn serve_lines<R: BufRead, W: Write>(
     reader: R,
     mut writer: W,
@@ -273,11 +352,14 @@ fn serve_lines<R: BufRead, W: Write>(
 ) -> std::io::Result<()> {
     match forge_store::queue_pause_warnings() {
         Ok(warnings) => {
+            let observed_at_ms = claims::now_ms();
             for warning in warnings {
-                eprintln!("WARNING: {warning}. Run sup doctor.");
+                eprintln!(
+                    "WARNING: {warning} (source: forge_store, observed_at_ms: {observed_at_ms}). Run sup doctor."
+                );
             }
         }
-        Err(_) => eprintln!("WARNING: could not read queue pause state. Run sup doctor."),
+        Err(error) => eprintln!("{}", format_queue_pause_warning_error(&error)),
     }
     for line in reader.lines() {
         let line = line?;
@@ -624,8 +706,37 @@ mod tests {
 
     #[test]
     fn rejects_unknown_or_write_tools() {
-        let err = dispatch_tool("forge_request", "{}").unwrap_err();
-        assert!(err.contains("unknown or disallowed"));
+        let disallowed: Value =
+            serde_json::from_str(&dispatch_tool("forge_request", "{}").unwrap_err()).unwrap();
+        assert_eq!(disallowed["schema"], SCHEMA);
+        assert_eq!(disallowed["ok"], false);
+        assert_eq!(disallowed["data"]["reason_code"], "tool_disallowed");
+        assert_eq!(disallowed["data"]["source"], "mcp_server");
+        assert!(disallowed["data"]["observed_at_ms"].as_i64().unwrap() > 0);
+        assert!(!disallowed["data"]["cause"].as_str().unwrap().is_empty());
+        assert!(!disallowed["data"]["next_step"].as_str().unwrap().is_empty());
+
+        let unknown: Value =
+            serde_json::from_str(&dispatch_tool("forge_nonexistent", "{}").unwrap_err()).unwrap();
+        assert_eq!(unknown["schema"], SCHEMA);
+        assert_eq!(unknown["ok"], false);
+        assert_eq!(unknown["data"]["reason_code"], "unknown_tool");
+        assert_eq!(unknown["data"]["source"], "mcp_server");
+        assert!(unknown["data"]["observed_at_ms"].as_i64().unwrap() > 0);
+
+        let rpc: Value = serde_json::from_str(
+            &handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"forge_claim","arguments":{}}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rpc["result"]["isError"], true);
+        let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+        let envelope: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(envelope["schema"], SCHEMA);
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["data"]["reason_code"], "tool_disallowed");
     }
 
     #[test]
@@ -861,11 +972,182 @@ mod tests {
 
     #[test]
     fn replaced_packet_is_a_tool_error() {
-        let response = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+        let response: Value = serde_json::from_str(
+            &handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
             "name":"forge_packet","arguments":{"change":"pr-42","revision":"old","current_revision":"new"}
-        }}"#).unwrap();
-        assert!(response.contains(r#""isError":true"#));
-        assert!(response.contains("revision_replaced"));
+        }}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(response["result"]["isError"], true);
+        let envelope: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(envelope["schema"], SCHEMA);
+        assert_eq!(envelope["command"], "packet");
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["data"]["reason_code"], "revision_replaced");
+        assert_eq!(envelope["data"]["requested"], "old");
+        assert_eq!(envelope["data"]["current"], "new");
+        assert_eq!(envelope["data"]["source"], "packet_validator");
+        assert!(envelope["data"]["observed_at_ms"].as_i64().unwrap() > 0);
+        assert!(!envelope["data"]["cause"].as_str().unwrap().is_empty());
+        assert!(!envelope["data"]["next_step"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn packet_and_rehearse_errors_return_structured_envelopes() {
+        let invalid: Value =
+            serde_json::from_str(&dispatch_tool("forge_packet", "not-json").unwrap_err()).unwrap();
+        assert_eq!(invalid["schema"], SCHEMA);
+        assert_eq!(invalid["command"], "packet");
+        assert_eq!(invalid["ok"], false);
+        assert_eq!(invalid["data"]["reason_code"], "invalid_packet_input");
+        assert_eq!(invalid["data"]["source"], "packet_validator");
+        assert!(invalid["data"]["observed_at_ms"].as_i64().unwrap() > 0);
+        assert!(!invalid["data"]["next_step"].as_str().unwrap().is_empty());
+
+        let secret = concat!("ghp_", "mockReproCommandSecret0123456789");
+        let sensitive_req = json!({
+            "change": "pr-42",
+            "reproduction_command": format!("curl -H 'Authorization: Bearer {secret}' https://example.invalid")
+        })
+        .to_string();
+        let sensitive: Value =
+            serde_json::from_str(&dispatch_tool("forge_packet", &sensitive_req).unwrap_err())
+                .unwrap();
+        assert_eq!(sensitive["schema"], SCHEMA);
+        assert_eq!(sensitive["ok"], false);
+        assert_eq!(
+            sensitive["data"]["reason_code"],
+            "sensitive_reproduction_data"
+        );
+        assert!(!sensitive.to_string().contains(secret));
+        assert_eq!(sensitive["data"]["source"], "packet_validator");
+        assert!(sensitive["data"]["observed_at_ms"].as_i64().unwrap() > 0);
+
+        let rehearse_err: Value = serde_json::from_str(
+            &dispatch_tool(
+                "forge_rehearse",
+                r#"{"changes":[{"id":"c1","rehearsal":{"state":"bogus"}}]}"#,
+            )
+            .unwrap_err(),
+        )
+        .unwrap();
+        assert_eq!(rehearse_err["schema"], SCHEMA);
+        assert_eq!(rehearse_err["command"], "rehearse");
+        assert_eq!(rehearse_err["ok"], false);
+        assert_eq!(
+            rehearse_err["data"]["reason_code"],
+            "invalid_rehearse_input"
+        );
+        assert_eq!(rehearse_err["data"]["source"], "mcp_server");
+        assert!(rehearse_err["data"]["observed_at_ms"].as_i64().unwrap() > 0);
+    }
+
+    #[test]
+    fn jsonrpc_protocol_errors_include_diagnostic_error_data() {
+        let method_err: Value = serde_json::from_str(
+            &handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":9,"method":"bogus/method"}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(method_err["error"]["code"], -32601);
+        assert_eq!(
+            method_err["error"]["data"]["reason_code"],
+            "method_not_found"
+        );
+        assert_eq!(method_err["error"]["data"]["source"], "mcp_server");
+        assert!(
+            method_err["error"]["data"]["observed_at_ms"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            !method_err["error"]["data"]["next_step"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = forge_store::SqliteStore::open_claims(dir.path().join("claims.db")).unwrap();
+        let mut session = ClaimSession::new(
+            store,
+            Actor {
+                name: "bot",
+                role: forge_core::action::ActorRole::Agent,
+            },
+        );
+        let parse_err: Value =
+            serde_json::from_str(&session.handle_jsonrpc_line("{not-json").unwrap()).unwrap();
+        assert_eq!(parse_err["error"]["code"], -32700);
+        assert_eq!(
+            parse_err["error"]["data"]["reason_code"],
+            "json_parse_error"
+        );
+        assert!(
+            parse_err["error"]["data"]["cause"]
+                .as_str()
+                .unwrap()
+                .contains("key must be a string")
+        );
+        assert_eq!(parse_err["error"]["data"]["source"], "mcp_server");
+        assert!(
+            parse_err["error"]["data"]["observed_at_ms"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            !parse_err["error"]["data"]["next_step"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+
+        let refusal_rpc: Value = serde_json::from_str(
+            &session
+                .handle_jsonrpc_line(
+                    r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"forge_takeover","arguments":{"claim_id":1,"ttl_ms":1000}}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(refusal_rpc["result"]["isError"], true);
+        let refusal_env: Value = serde_json::from_str(
+            refusal_rpc["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(refusal_env["schema"], SCHEMA);
+        assert_eq!(refusal_env["ok"], false);
+        assert_eq!(refusal_env["data"]["reason_code"], "human_required");
+        assert_eq!(refusal_env["data"]["decision_required"], false);
+        assert_eq!(refusal_env["data"]["source"], "claim_policy");
+        assert!(refusal_env["data"]["observed_at_ms"].as_i64().unwrap() > 0);
+        assert!(
+            !refusal_env["data"]["next_step"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn startup_pause_warning_preserves_store_error_diagnostics() {
+        let warning = format_queue_pause_warning_error(&StoreError::SchemaTooNew {
+            found: 99,
+            supported: 5,
+        });
+        assert!(warning.contains("99"));
+        assert!(warning.contains("5"));
+        assert!(warning.contains("source: forge_store"));
+        assert!(warning.contains("observed_at_ms:"));
+        assert!(warning.contains("Run sup doctor."));
     }
 
     #[test]
