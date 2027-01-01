@@ -1,11 +1,8 @@
-use std::{
-    io::Write,
-    process::{Command, Stdio},
-};
-
 use serde_json::Value;
 
 use super::{AuthError, SecretString};
+use crate::http::{self, HttpRequest};
+use crate::url::encode_form;
 
 pub struct OAuthRequest {
     pub url: String,
@@ -29,25 +26,6 @@ impl OAuthRequest {
             form: Some(SecretString::new(encode_form(form))),
         }
     }
-}
-
-pub(super) fn encode_form(form: &[(&str, &str)]) -> String {
-    let encode = |value: &str| -> String {
-        value
-            .bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-                    char::from(b).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect()
-    };
-    form.iter()
-        .map(|(key, value)| format!("{}={}", encode(key), encode(value)))
-        .collect::<Vec<_>>()
-        .join("&")
 }
 
 pub struct OAuthResponse {
@@ -82,75 +60,27 @@ pub struct CurlOAuthTransport;
 
 impl OAuthHttpTransport for CurlOAuthTransport {
     fn request(&mut self, request: OAuthRequest) -> Result<OAuthResponse, AuthError> {
-        let quoted = |value: &str| {
-            format!(
-                "\"{}\"",
-                value
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-                    .replace('\r', "\\r")
-                    .replace('\n', "\\n")
-            )
+        let method = if request.form.is_some() {
+            "POST"
+        } else {
+            "GET"
         };
-        let mut config = format!("url = {}\n", quoted(&request.url));
+        let mut http_request = HttpRequest::new(method, request.url)
+            .max_time_secs(20)
+            .max_filesize_bytes(1_048_576)
+            .header("Accept", "application/json")
+            .header("User-Agent", "supremal");
         if let Some(token) = request.bearer {
-            config.push_str(&format!(
-                "header = {}\n",
-                quoted(&format!("Authorization: Bearer {}", token.expose_secret()))
-            ));
+            http_request = http_request
+                .secret_header("Authorization", format!("Bearer {}", token.expose_secret()));
         }
         if let Some(form) = request.form {
-            config.push_str(&format!("data = {}\n", quoted(form.expose_secret())));
+            http_request = http_request.form_body(form.expose_secret().to_owned());
         }
-        let mut child = Command::new("curl")
-            .args([
-                "--disable",
-                "--silent",
-                "--proto",
-                "=https",
-                "--globoff",
-                "--max-time",
-                "20",
-                "--max-filesize",
-                "1048576",
-                "--header",
-                "Accept: application/json",
-                "--user-agent",
-                "supremal",
-                "--write-out",
-                "\n%{http_code}",
-                "--config",
-                "-",
-            ])
-            .env_remove("SSLKEYLOGFILE")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| AuthError::RequestFailed)?;
-        if child
-            .stdin
-            .take()
-            .ok_or(AuthError::RequestFailed)?
-            .write_all(config.as_bytes())
-            .is_err()
-        {
-            let _ = child.wait();
-            return Err(AuthError::RequestFailed);
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|_| AuthError::RequestFailed)?;
-        if !output.status.success() {
-            return Err(AuthError::RequestFailed);
-        }
-        let mut body = String::from_utf8(output.stdout).map_err(|_| AuthError::InvalidResponse)?;
-        let (data, status) = body.rsplit_once('\n').ok_or(AuthError::InvalidResponse)?;
-        let status = status.parse().map_err(|_| AuthError::InvalidResponse)?;
-        body.truncate(data.len());
+        let response = http::send(&http_request).map_err(|_| AuthError::RequestFailed)?;
         Ok(OAuthResponse {
-            status,
-            body: SecretString::new(body),
+            status: response.status,
+            body: SecretString::new(response.body),
         })
     }
 }

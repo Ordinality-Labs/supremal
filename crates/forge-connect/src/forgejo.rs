@@ -1,16 +1,17 @@
 //! Forgejo and Gitea REST connector.
 
-pub(crate) mod http;
+mod http;
 
 use std::fmt;
 
 use serde_json::{Value, json};
 
-use crate::github::outcome_from_transport;
+pub use crate::contract::CapabilitySupport;
 use crate::model::{
     CheckEntry, FetchOutcome, ProposalRecord, RevisionRecord, TransportError, TrunkTip,
-    merge_revisions,
+    merge_revisions, outcome_from_transport,
 };
+use crate::url::encode_path_segment as segment;
 
 pub use http::{CurlForgejoTransport, ForgejoHttpResponse, ForgejoHttpTransport};
 
@@ -48,16 +49,8 @@ pub struct HostIdentity {
     pub login: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CapabilitySupport {
-    Native,
-    Delegated,
-    LinkOnly,
-    Unsupported,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapabilityEntry {
+pub struct HostCapabilityEntry {
     pub name: &'static str,
     pub support: CapabilitySupport,
     pub reason: Option<String>,
@@ -66,7 +59,7 @@ pub struct CapabilityEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCapabilities {
     pub flavor: ForgeFlavor,
-    pub entries: Vec<CapabilityEntry>,
+    pub entries: Vec<HostCapabilityEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,7 +213,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         ];
         let entries = native
             .into_iter()
-            .map(|name| CapabilityEntry {
+            .map(|name| HostCapabilityEntry {
                 name,
                 support: CapabilitySupport::Native,
                 reason: None,
@@ -233,10 +226,10 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         }
     }
 
-    pub fn unsupported_actions(&self) -> Vec<CapabilityEntry> {
+    pub fn unsupported_actions(&self) -> Vec<HostCapabilityEntry> {
         ["merge_queue", "merge_queue_pause", "merge_queue_resume"]
             .into_iter()
-            .map(|name| CapabilityEntry {
+            .map(|name| HostCapabilityEntry {
                 name,
                 support: CapabilitySupport::Unsupported,
                 reason: Some(NO_QUEUE.to_owned()),
@@ -883,22 +876,6 @@ fn add_reason(reason: &mut Option<String>, detail: &str) {
     } else {
         *reason = Some(detail.to_owned());
     }
-}
-
-fn segment(value: &str) -> String {
-    use std::fmt::Write as _;
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'_' | b'~')
-            || (byte == b'.' && !matches!(value, "." | ".."))
-        {
-            encoded.push(char::from(byte));
-        } else {
-            let _ = write!(encoded, "%{byte:02X}");
-        }
-    }
-    encoded
 }
 
 fn repository_path(owner: &str, repo: &str) -> String {

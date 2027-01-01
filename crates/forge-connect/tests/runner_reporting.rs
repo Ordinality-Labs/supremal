@@ -2,10 +2,10 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use forge_connect::TransportError;
 use forge_connect::runner_report::{
-    Authorization, Destination, Host, Outcome, ReportError, Transport, publish,
+    Authorization, Destination, Host, HttpResponse, Outcome, ReportError, Transport, publish,
 };
-use forge_connect::{ForgejoHttpResponse, TransportError};
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
 use forge_store::SqliteStore;
@@ -62,16 +62,15 @@ impl Transport for Script {
         url: &str,
         auth: &str,
         body: Option<&Value>,
-    ) -> Result<ForgejoHttpResponse, TransportError> {
+    ) -> Result<HttpResponse, TransportError> {
         let expected = self.0.pop_front().expect("unexpected API request");
         assert_eq!(method, expected.method);
         assert_eq!(url, expected.url);
         assert_eq!(auth, expected.auth);
         assert_eq!(body, expected.body.as_ref());
-        Ok(ForgejoHttpResponse {
+        Ok(HttpResponse {
             status: expected.status,
             body: expected.response.to_string(),
-            total_count: None,
         })
     }
 }

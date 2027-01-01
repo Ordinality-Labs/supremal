@@ -6,7 +6,9 @@ use forge_core::runner_report::{Conclusion, RunnerReport};
 use forge_store::{SqliteStore, StoreError, runner_report::StartDelivery, sha256_hex};
 use serde_json::{Value, json};
 
-use crate::{ForgejoHttpResponse, TransportError, forgejo::http};
+use crate::http::{self, HttpRequest};
+use crate::model::TransportError;
+use crate::url::percent_encode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Host {
@@ -29,6 +31,12 @@ pub enum Authorization<'a> {
     ForgejoToken(&'a str),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
 pub trait Transport {
     fn request(
         &mut self,
@@ -36,7 +44,7 @@ pub trait Transport {
         url: &str,
         authorization: &str,
         body: Option<&Value>,
-    ) -> Result<ForgejoHttpResponse, TransportError>;
+    ) -> Result<HttpResponse, TransportError>;
 }
 
 pub struct CurlTransport;
@@ -48,8 +56,24 @@ impl Transport for CurlTransport {
         url: &str,
         authorization: &str,
         body: Option<&Value>,
-    ) -> Result<ForgejoHttpResponse, TransportError> {
-        http::request(method, url, body, Some(authorization))
+    ) -> Result<HttpResponse, TransportError> {
+        if !authorization
+            .bytes()
+            .all(|b| b == b' ' || (b.is_ascii_graphic() && !matches!(b, b'\\' | b'"')))
+        {
+            return Err(failed("invalid authorization header"));
+        }
+        let mut request = HttpRequest::new(method, url)
+            .header("Accept", "application/json")
+            .secret_header("Authorization", authorization);
+        if let Some(body) = body {
+            request = request.json_body(body.to_string());
+        }
+        let response = http::send(&request)?;
+        Ok(HttpResponse {
+            status: response.status,
+            body: response.body,
+        })
     }
 }
 
@@ -331,7 +355,7 @@ fn send(
             if let Some(source_ref) = &dest.source_ref {
                 wanted["ref"] = json!(source_ref);
                 list.push_str("&ref=");
-                list.push_str(&crate::gitlab::segment(source_ref));
+                list.push_str(&percent_encode(source_ref));
             }
             let statuses = request(transport, "GET", &list, &auth, None)?;
             if let Some(status) = array(&statuses)?.iter().find(|status| {

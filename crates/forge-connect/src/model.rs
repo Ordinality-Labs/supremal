@@ -706,6 +706,21 @@ impl fmt::Display for TransportError {
 
 impl std::error::Error for TransportError {}
 
+pub(crate) const OFFLINE_PREFIX: &str = "offline: ";
+
+pub(crate) fn outcome_from_transport<T>(err: TransportError, now_ms: i64) -> FetchOutcome<T> {
+    match err {
+        TransportError::Offline(msg) => FetchOutcome::Denied {
+            message: format!("{OFFLINE_PREFIX}{msg}"),
+            fetched_at_ms: now_ms,
+        },
+        TransportError::Failed(msg) => FetchOutcome::Denied {
+            message: msg,
+            fetched_at_ms: now_ms,
+        },
+    }
+}
+
 /// Executes a GitHub GraphQL query string and returns raw JSON.
 pub trait GraphQlTransport {
     fn account_id(&self) -> Option<&AccountId> {

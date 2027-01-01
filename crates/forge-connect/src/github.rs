@@ -23,8 +23,9 @@ use crate::contract::{
 };
 use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
 use crate::model::{
-    CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
-    RequestPriority, RevisionRecord, TransportError, TrunkTip,
+    CheckEntry, FetchOutcome, GraphQlTransport, OFFLINE_PREFIX, ProposalRecord, RateBudget,
+    RateLimitSnapshot, RequestPriority, RevisionRecord, TransportError, TrunkTip,
+    outcome_from_transport,
 };
 
 /// Resolve a GitHub `pull_request` test merge from the run's checkout
@@ -1756,8 +1757,6 @@ fn parse_envelope_root<T>(
     ParsedEnvelope::Ok { data, rate }
 }
 
-const OFFLINE_PREFIX: &str = "offline: ";
-
 const CONTRACT_RATE_FIELDS: &str = "rateLimit { cost remaining limit resetAt }";
 const CONTRACT_VIEWER_FIELDS: &str = "viewer { id databaseId login }";
 const CONTRACT_PR_FIELDS: &str =
@@ -2219,19 +2218,6 @@ fn terminal_reason<T>(outcome: FetchOutcome<T>) -> String {
         | FetchOutcome::Deleted { message, .. }
         | FetchOutcome::RateLimited { message, .. } => message,
         outcome => outcome.kind().to_owned(),
-    }
-}
-
-pub(crate) fn outcome_from_transport<T>(err: TransportError, now_ms: i64) -> FetchOutcome<T> {
-    match err {
-        TransportError::Offline(msg) => FetchOutcome::Denied {
-            message: format!("{OFFLINE_PREFIX}{msg}"),
-            fetched_at_ms: now_ms,
-        },
-        TransportError::Failed(msg) => FetchOutcome::Denied {
-            message: msg,
-            fetched_at_ms: now_ms,
-        },
     }
 }
 

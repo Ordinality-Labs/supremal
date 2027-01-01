@@ -1,7 +1,5 @@
-use std::io::Write;
-use std::process::{Command, Stdio};
-
 use crate::TransportError;
+use crate::http::{self, HttpRequest, HttpResponse};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitLabHttpResponse {
@@ -36,99 +34,30 @@ impl CurlGitLabTransport {
 
 impl GitLabHttpTransport for CurlGitLabTransport {
     fn get(&mut self, url: &str) -> Result<GitLabHttpResponse, TransportError> {
-        let mut child = Command::new("curl")
-            .args([
-                "--disable",
-                "--silent",
-                "--globoff",
-                "--proto",
-                "=http,https",
-                "--connect-timeout",
-                "5",
-                "--max-time",
-                "30",
-                "--include",
-                "--suppress-connect-headers",
-                "-K",
-                "-",
-                "--header",
-                "Accept: application/json",
-                "--url",
-            ])
-            .arg(url)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| failed("could not start curl"))?;
-        let config = (|| {
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| failed("missing curl stdin"))?;
-            if let Some(token) = &self.token {
-                writeln!(stdin, "header = \"Authorization: Bearer {token}\"")
-                    .map_err(|_| failed("could not configure curl request"))?;
-            }
-            Ok(())
-        })();
-        let output = child
-            .wait_with_output()
-            .map_err(|_| failed("could not wait for curl"))?;
-        if !output.status.success() {
-            return Err(match output.status.code() {
-                Some(code @ (5 | 6 | 7 | 28 | 52 | 55 | 56)) => {
-                    TransportError::Offline(format!("curl exit code {code}"))
-                }
-                Some(code) => failed(&format!("curl exit code {code}")),
-                None => failed("curl did not exit normally"),
-            });
+        let mut request = HttpRequest::new("GET", url)
+            .allow_http(true)
+            .header("Accept", "application/json");
+        if let Some(token) = &self.token {
+            request = request.secret_header("Authorization", format!("Bearer {token}"));
         }
-        config?;
-        parse_response(&output.stdout)
+        let response = http::send(&request)?;
+        Ok(from_http_response(response))
     }
 }
 
-fn parse_response(bytes: &[u8]) -> Result<GitLabHttpResponse, TransportError> {
-    let mut response = std::str::from_utf8(bytes).map_err(|_| failed("non-UTF-8 HTTP response"))?;
-    while let Some((header, body)) = response.split_once("\r\n\r\n") {
-        let mut lines = header.split("\r\n");
-        let status = lines
-            .next()
-            .and_then(|line| {
-                let mut parts = line.split_ascii_whitespace();
-                parts.next()?.starts_with("HTTP/").then_some(())?;
-                parts
-                    .next()?
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|n| (100..600).contains(n))
-            })
-            .ok_or_else(|| failed("missing HTTP status"))?;
-        if status < 200 {
-            response = body;
-            continue;
-        }
-        let mut next_page = None;
-        let mut location = None;
-        let mut link_page = None;
-        for (name, value) in lines.filter_map(|line| line.split_once(':')) {
-            if name.eq_ignore_ascii_case("x-next-page") {
-                next_page = Some(value.trim().to_owned());
-            } else if name.eq_ignore_ascii_case("location") {
-                location = Some(value.trim().to_owned());
-            } else if name.eq_ignore_ascii_case("link") {
-                link_page = link_page.or_else(|| next_link_page(value));
-            }
-        }
-        return Ok(GitLabHttpResponse {
-            status,
-            body: body.to_owned(),
-            next_page: next_page.or(link_page),
-            location,
-        });
+fn from_http_response(response: HttpResponse) -> GitLabHttpResponse {
+    let next_page = response
+        .header_values("x-next-page")
+        .last()
+        .map(str::to_owned)
+        .or_else(|| response.header_values("link").find_map(next_link_page));
+    let location = response.header_values("location").last().map(str::to_owned);
+    GitLabHttpResponse {
+        status: response.status,
+        body: response.body,
+        next_page,
+        location,
     }
-    Err(failed("missing HTTP response headers"))
 }
 
 fn next_link_page(header: &str) -> Option<String> {
@@ -159,20 +88,27 @@ mod tests {
 
     #[test]
     fn parses_final_headers_without_losing_the_body() {
-        let response = parse_response(
-            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200\r\nx-Next-Page: 2\r\n\r\n[{}]",
-        )
-        .unwrap();
+        let response = from_http_response(
+            http::parse_response(
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200\r\nx-Next-Page: 2\r\n\r\n[{}]",
+            )
+            .unwrap(),
+        );
         assert_eq!(response.status, 200);
         assert_eq!(response.next_page.as_deref(), Some("2"));
         assert_eq!(response.body, "[{}]");
-        let empty = parse_response(b"HTTP/2 200\r\nX-Next-Page: \r\n\r\n[]").unwrap();
+        let empty = from_http_response(
+            http::parse_response(b"HTTP/2 200\r\nX-Next-Page: \r\n\r\n[]").unwrap(),
+        );
         assert_eq!(empty.next_page.as_deref(), Some(""));
-        let linked = parse_response(
-            b"HTTP/2 200\r\nLink: <https://host/path?page=2&per_page=100>; rel=\"next\", <https://host/path?page=3>; rel=\"last\"\r\n\r\n[{}]",
-        ).unwrap();
+        let linked = from_http_response(
+            http::parse_response(
+                b"HTTP/2 200\r\nLink: <https://host/path?page=2&per_page=100>; rel=\"next\", <https://host/path?page=3>; rel=\"last\"\r\n\r\n[{}]",
+            )
+            .unwrap(),
+        );
         assert_eq!(linked.next_page.as_deref(), Some("2"));
-        assert!(parse_response(b"unframed body").is_err());
+        assert!(http::parse_response(b"unframed body").is_err());
         assert!(CurlGitLabTransport::new(Some("token\nurl = bad".into())).is_err());
     }
 }

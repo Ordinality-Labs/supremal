@@ -4,10 +4,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::http::encode_form;
 use super::{
     AuthError, OAuthClock, OAuthConfig, OAuthHttpTransport, OAuthRequest, SignInPrompt, Tokens,
 };
+use crate::url::encode_form;
 
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 

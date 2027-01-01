@@ -13,12 +13,14 @@ pub mod forgejo;
 pub mod github;
 pub mod github_actions;
 pub mod gitlab;
+mod http;
 pub mod mergify;
 pub mod model;
 pub mod queue_control;
 pub mod review;
 pub mod runner_report;
 pub mod stop;
+mod url;
 
 pub use account::{
     AccountIdentity, CredentialRef, CredentialStore, CredentialStoreError, CredentialToken,
@@ -26,15 +28,14 @@ pub use account::{
 };
 pub use azure_devops::AzureDevOpsConnector;
 pub use contract::{
-    ActionResult, CapabilityDenial, CapabilityEntry as ConnectorCapabilityEntry, CapabilityKind,
-    CapabilityReport, CapabilitySupport as ConnectorCapabilitySupport, ChangedPage, Connector,
-    ConnectorAction, ConnectorError, ConnectorIdentity, ConnectorRecord, ConnectorRegistry,
-    ConnectorScope, ListChangedRequest, RecordRef,
+    ActionResult, CapabilityDenial, CapabilityEntry, CapabilityKind, CapabilityReport,
+    CapabilitySupport, ChangedPage, Connector, ConnectorAction, ConnectorError, ConnectorIdentity,
+    ConnectorRecord, ConnectorRegistry, ConnectorScope, ListChangedRequest, RecordRef,
 };
 pub use forgejo::{
-    CapabilityEntry, CapabilitySupport, CommentRecord, CommentSide, CurlForgejoTransport,
-    ForgeFlavor, ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, HostCapabilities,
-    HostIdentity, RepositoryRecord, ReviewRecord, UnsupportedActionError, detect_flavor,
+    CommentRecord, CommentSide, CurlForgejoTransport, ForgeFlavor, ForgejoConnector,
+    ForgejoHttpResponse, ForgejoHttpTransport, HostCapabilities, HostCapabilityEntry, HostIdentity,
+    RepositoryRecord, ReviewRecord, UnsupportedActionError, detect_flavor,
 };
 pub use github::{
     DEFAULT_GITHUB_HOST, GhCliAccountConfig, GhCliConfigTransport, GhCliTransport, GitHubConnector,

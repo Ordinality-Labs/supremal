@@ -14,6 +14,7 @@ use crate::contract::{
     ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
     ListChangedRequest, RecordRef, denied_read, unsupported_action, valid_identifier,
 };
+use crate::url::encode_path_segment as encode;
 use crate::{FetchOutcome, TransportError};
 
 pub use evidence::{
@@ -318,18 +319,6 @@ fn invalid_scope<V>(now_ms: i64) -> FetchOutcome<V> {
         "expected an Azure DevOps Services scope with repository org/project/repo",
         now_ms,
     )
-}
-
-fn encode(value: &str) -> String {
-    let mut encoded = String::new();
-    for b in value.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(char::from(b));
-        } else {
-            let _ = write!(encoded, "%{b:02X}");
-        }
-    }
-    encoded
 }
 
 fn field(value: &Value, key: &str) -> Option<String> {

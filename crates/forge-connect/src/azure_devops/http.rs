@@ -1,8 +1,8 @@
-use std::io::Write;
 use std::process::{Command, Stdio};
 
 use crate::TransportError;
 use crate::auth::SecretString;
+use crate::http::{self, HttpRequest, HttpResponse};
 
 const AZURE_DEVOPS_RESOURCE: &str = "499b84ac-1321-427f-aa17-267ca6975798";
 
@@ -110,60 +110,16 @@ impl<P: AzureTokenProvider> AzureHttpTransport for CurlAzureTransport<P> {
         if !valid_token(secret) {
             return Err(failed("invalid Azure DevOps token"));
         }
-        let mut child = Command::new("curl")
-            .args([
-                "--disable",
-                "--silent",
-                "--proto",
-                "=https",
-                "--globoff",
-                "--connect-timeout",
-                "5",
-                "--max-time",
-                "30",
-                "--max-filesize",
-                "16777216",
-                "--include",
-                "--suppress-connect-headers",
-                "--header",
-                "Accept: application/json",
-                "--header",
-                "X-TFS-FedAuthRedirect: Suppress",
-                "--config",
-                "-",
-                "--url",
-                url,
-            ])
-            .env_remove("SSLKEYLOGFILE")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| failed("could not start curl"))?;
-        let config = if basic {
-            format!("user = \":{secret}\"\n")
+        let mut request = HttpRequest::new("GET", url)
+            .header("Accept", "application/json")
+            .header("X-TFS-FedAuthRedirect", "Suppress");
+        if basic {
+            request = request.basic_auth_user(format!(":{secret}"));
         } else {
-            format!("header = \"Authorization: Bearer {secret}\"\n")
-        };
-        let configured = child
-            .stdin
-            .take()
-            .is_some_and(|mut stdin| stdin.write_all(config.as_bytes()).is_ok());
-        let output = child
-            .wait_with_output()
-            .map_err(|_| failed("could not wait for curl"))?;
-        if !output.status.success() {
-            return Err(match output.status.code() {
-                Some(5 | 6 | 7 | 28 | 52 | 55 | 56) => {
-                    TransportError::Offline("Azure DevOps could not be reached".to_owned())
-                }
-                _ => failed("Azure DevOps HTTP request failed"),
-            });
+            request = request.secret_header("Authorization", format!("Bearer {secret}"));
         }
-        if !configured {
-            return Err(failed("could not configure Azure DevOps HTTP request"));
-        }
-        let response = parse_response(&output.stdout)?;
+        let raw = http::send(&request)?;
+        let response = from_http_response(raw);
         if response.body.contains(secret)
             || response
                 .continuation
@@ -185,37 +141,21 @@ fn valid_token(token: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
 }
 
-fn parse_response(bytes: &[u8]) -> Result<AzureHttpResponse, TransportError> {
-    let mut response = std::str::from_utf8(bytes).map_err(|_| failed("invalid HTTP response"))?;
-    while let Some((headers, body)) = response.split_once("\r\n\r\n") {
-        let mut lines = headers.lines();
-        let status: u16 = lines
-            .next()
-            .filter(|line| line.starts_with("HTTP/"))
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|code| code.parse().ok())
-            .ok_or_else(|| failed("invalid HTTP status"))?;
-        if (100..200).contains(&status) {
-            response = body;
-            continue;
-        }
-        let mut continuation = None;
-        let mut retry_after_seconds = None;
-        for (name, value) in lines.filter_map(|line| line.split_once(':')) {
-            if name.eq_ignore_ascii_case("x-ms-continuationtoken") {
-                continuation = Some(value.trim().to_owned());
-            } else if name.eq_ignore_ascii_case("Retry-After") {
-                retry_after_seconds = value.trim().parse().ok();
-            }
-        }
-        return Ok(AzureHttpResponse {
-            status,
-            body: body.to_owned(),
-            continuation,
-            retry_after_seconds,
-        });
+fn from_http_response(response: HttpResponse) -> AzureHttpResponse {
+    let continuation = response
+        .header_values("x-ms-continuationtoken")
+        .last()
+        .map(str::to_owned);
+    let retry_after_seconds = response
+        .header_values("retry-after")
+        .last()
+        .and_then(|value| value.parse().ok());
+    AzureHttpResponse {
+        status: response.status,
+        body: response.body,
+        continuation,
+        retry_after_seconds,
     }
-    Err(failed("missing HTTP response headers"))
 }
 
 fn failed(message: &str) -> TransportError {
@@ -261,15 +201,17 @@ mod tests {
 
     #[test]
     fn reads_final_headers_case_insensitively() {
-        let response = parse_response(
-            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 429\r\nX-MS-ContinuationToken: a+/=\r\nretry-after: 17\r\n\r\n{}",
-        )
-        .ok()
-        .unwrap();
+        let response = from_http_response(
+            http::parse_response(
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 429\r\nX-MS-ContinuationToken: a+/=\r\nretry-after: 17\r\n\r\n{}",
+            )
+            .ok()
+            .unwrap(),
+        );
         assert_eq!(response.status, 429);
         assert_eq!(response.continuation.as_deref(), Some("a+/="));
         assert_eq!(response.retry_after_seconds, Some(17));
         assert_eq!(response.body, "{}");
-        assert!(parse_response(b"not HTTP").is_err());
+        assert!(http::parse_response(b"not HTTP").is_err());
     }
 }

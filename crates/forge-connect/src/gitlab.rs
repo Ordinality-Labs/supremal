@@ -14,7 +14,8 @@ use crate::contract::{
     ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
     ListChangedRequest, RecordRef, unsupported_action, valid_identifier,
 };
-use crate::github::outcome_from_transport;
+use crate::model::outcome_from_transport;
+use crate::url::encode_path_segment as segment;
 use crate::{
     CheckEntry, FetchOutcome, ProposalRecord, QueueAttemptRecord, RevisionRecord, TransportError,
     TrunkTip, merge_revisions,
@@ -911,19 +912,6 @@ fn valid_project(project: &str) -> bool {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
             })
-}
-
-pub(crate) fn segment(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            use std::fmt::Write;
-            let _ = write!(encoded, "%{byte:02X}");
-        }
-    }
-    encoded
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {

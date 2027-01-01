@@ -4,8 +4,6 @@
 //! explicitly reporting that live queue state is missing.
 
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::process::{Command, Stdio};
 
 use forge_core::action::ActionKind;
 use serde_json::Value;
@@ -18,6 +16,7 @@ use crate::contract::{
     ListChangedRequest, RecordRef, denied_read, repository_parts, unsupported_action,
     valid_identifier,
 };
+use crate::http::{self, HttpRequest};
 use crate::model::{CheckEntry, FetchOutcome, TransportError};
 
 /// Pinned `Mergify-Version` header value sent on every live API request.
@@ -168,11 +167,10 @@ impl CurlMergifyQueuePauseTransport {
         body: Option<&Value>,
         dispatch: Dispatch<'_>,
     ) -> Result<String, TransportError> {
-        let child = dispatch.start(|| {
-            start_queue_request(method, url, version, body, &self.application_key, "30")
-        })?;
+        let request = build_queue_request(method, url, version, body, &self.application_key, 30);
+        let child = dispatch.start(|| http::spawn(&request))?;
         let (status, stdout) = dispatch.wait_for_child(child)?;
-        queue_response(method, status, stdout)
+        queue_response(method, status, &stdout)
     }
 }
 
@@ -193,23 +191,21 @@ pub(crate) fn record_live_status(
             "invalid Mergify application key".to_owned(),
         ));
     }
-    let output = start_queue_request(
+    let request = build_queue_request(
         "GET",
         &live_status_url(owner, repo),
         DEFAULT_MERGIFY_API_VERSION,
         None,
         key,
-        "30",
-    )?
-    .wait_with_output()
-    .map_err(|_| TransportError::Offline("Mergify status read unavailable".to_owned()))?;
-    if !output.status.success() {
+        30,
+    );
+    let response = http::send(&request)?;
+    if !(200..300).contains(&response.status) {
         return Err(TransportError::Failed(
             "Mergify status request failed".to_owned(),
         ));
     }
-    String::from_utf8(output.stdout)
-        .map_err(|_| TransportError::Failed("Mergify status response was not UTF-8".to_owned()))
+    Ok(response.body)
 }
 
 pub(crate) fn read_configured_queue_pause(repository: &str) -> Result<HostPause, TransportError> {
@@ -217,83 +213,49 @@ pub(crate) fn read_configured_queue_pause(repository: &str) -> Result<HostPause,
         .map_err(|_| TransportError::Offline("Mergify read key not configured".to_owned()))?;
     let credential = CurlMergifyQueuePauseTransport::new(key)?;
     let url = format!("https://api.mergify.com/v1/repos/{repository}/merge-queue/pause");
-    let response = start_queue_request(
+    let request = build_queue_request(
         "GET",
         &url,
         QUEUE_PAUSE_API_VERSION,
         None,
         &credential.application_key,
-        "2",
-    )?
-    .wait_with_output()
-    .map_err(|_| TransportError::Offline("Mergify pause read unavailable".to_owned()))?;
-    parse_queue_pause(&queue_response("GET", response.status, response.stdout)?)
+        2,
+    );
+    let response = http::send(&request)?;
+    if !(200..300).contains(&response.status) {
+        return Err(queue_response_unconfirmed("GET"));
+    }
+    parse_queue_pause(&response.body)
 }
 
-fn start_queue_request(
+fn build_queue_request(
     method: &str,
     url: &str,
     version: &str,
     body: Option<&Value>,
     key: &str,
-    timeout: &str,
-) -> Result<std::process::Child, TransportError> {
-    let mut command = Command::new("curl");
-    command
-        .args([
-            "--disable",
-            "--silent",
-            "--fail",
-            "--max-time",
-            timeout,
-            "--proto",
-            "=https",
-            "--request",
-            method,
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut config = format!(
-        "url = {}\nheader = {}\nheader = {}\n",
-        serde_json::json!(url),
-        serde_json::json!(format!("Authorization: Bearer {key}")),
-        serde_json::json!(format!("Mergify-Version: {version}")),
-    );
+    timeout_secs: u64,
+) -> HttpRequest {
+    let mut request = HttpRequest::new(method, url)
+        .max_time_secs(timeout_secs)
+        .secret_header("Authorization", format!("Bearer {key}"))
+        .header("Mergify-Version", version);
     if let Some(body) = body {
-        config.push_str(&format!(
-            "header = \"Content-Type: application/json\"\ndata-binary = {}\n",
-            serde_json::json!(body.to_string()),
-        ));
+        request = request.json_body(body.to_string());
     }
-    let mut child = command
-        .spawn()
-        .map_err(|_| TransportError::Offline("could not invoke curl for Mergify".to_owned()))?;
-    if child
-        .stdin
-        .take()
-        .expect("piped curl stdin")
-        .write_all(config.as_bytes())
-        .is_err()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(queue_response_unconfirmed(method));
-    }
-    Ok(child)
+    request
 }
 
 fn queue_response(
     method: &str,
     status: std::process::ExitStatus,
-    stdout: Vec<u8>,
+    stdout: &[u8],
 ) -> Result<String, TransportError> {
-    if !status.success() {
+    let response = http::finish_response(status, stdout)?;
+    if !(200..300).contains(&response.status) {
         return Err(queue_response_unconfirmed(method));
     }
-    String::from_utf8(stdout).map_err(|_| queue_response_unconfirmed(method))
+    Ok(response.body)
 }
 
 fn queue_response_unconfirmed(method: &str) -> TransportError {
