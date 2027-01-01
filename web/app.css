@@ -87,6 +87,8 @@ dd { margin: 0; }
   font-size: var(--text-small);
 }
 .history-mark.state-neutral { border-style: dashed; }
+.history-commit summary { cursor: pointer; }
+.history-full-commit { margin-block-start: var(--space-1); overflow-wrap: anywhere; }
 .history-time { display: block; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .bidi-mark { border: 1px solid currentColor; border-radius: .25em; padding-inline: .2em; color: var(--caution); background: var(--inset); font-family: var(--font-mono); }
@@ -133,6 +135,7 @@ dd { margin: 0; }
 .diff-line code { min-width: 0; white-space: pre-wrap; }
 
 .review-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
+.review-controls label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .review-controls label, .review-controls select { max-inline-size: 100%; min-inline-size: 0; }
 .review-controls select { font: inherit; }
 .review-controls button, .review-file button { border: 1px solid currentColor; border-radius: var(--corner); color: var(--accent); background: var(--surface); padding: var(--space-1) var(--space-3); min-height: 2.75rem; cursor: pointer; }

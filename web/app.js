@@ -1,8 +1,76 @@
 "use strict";
 
 const catalog = typeof module !== "undefined" ? require("./messages.js") : globalThis.SUPREMAL_MESSAGES;
+const FORMATTERS = new Map();
+
+function uiLocale() {
+  return (typeof document !== "undefined" && document.documentElement?.lang?.trim()) || "en";
+}
+
+function createFormatters(locale) {
+  return {
+    locale,
+    dateTime: new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }),
+    relativeTime: new Intl.RelativeTimeFormat(locale, { numeric: "always", style: "narrow" }),
+    number: new Intl.NumberFormat(locale),
+    list: new Intl.ListFormat(locale, { style: "short", type: "unit" }),
+    plural: new Intl.PluralRules(locale),
+    segmenter: typeof Intl.Segmenter === "function" ? new Intl.Segmenter(locale, { granularity: "grapheme" }) : null,
+  };
+}
+
+function formatters(locale = uiLocale()) {
+  let cached = FORMATTERS.get(locale);
+  if (!cached) {
+    try {
+      cached = createFormatters(locale);
+    } catch {
+      return locale === "en" ? createFormatters("en") : formatters("en");
+    }
+    FORMATTERS.set(locale, cached);
+  }
+  return cached;
+}
+
+function interpolate(template, params = {}) {
+  return template.replace(/\{(\w+)\}/g, (_, name) => String(params[name]));
+}
+
 function t(key, params = {}) {
-  return catalog[key].replace(/\{(\w+)\}/g, (_, name) => String(params[name]));
+  return interpolate(catalog[key], params);
+}
+
+function tPlural(key, count, params = {}) {
+  const category = count === 0 && Object.hasOwn(catalog, `${key}Zero`)
+    ? "zero"
+    : formatters().plural.select(count);
+  const suffix = category[0].toUpperCase() + category.slice(1);
+  return interpolate(catalog[`${key}${suffix}`] ?? catalog[`${key}Other`], params);
+}
+
+function formatNumber(value) {
+  if (value == null) return t("unknown");
+  return typeof value === "number" && Number.isFinite(value) ? formatters().number.format(value) : String(value);
+}
+
+function formatList(items, formatItem, escapeSeparator = true) {
+  if (!items?.length) return "";
+  let index = 0;
+  return formatters().list.formatToParts(items.map(String)).map(part =>
+    part.type === "element"
+      ? formatItem(items[index++])
+      : (escapeSeparator ? escapeHtml(part.value) : part.value)
+  ).join("");
+}
+
+function truncateGraphemes(value, limit) {
+  const text = String(value);
+  const { segmenter } = formatters();
+  const graphemes = segmenter
+    ? Array.from(segmenter.segment(text), part => part.segment)
+    : Array.from(text);
+  if (graphemes.length <= limit) return { text, truncated: false };
+  return { text: graphemes.slice(0, limit).join(""), truncated: true };
 }
 
 const BUCKETS = [
@@ -25,7 +93,6 @@ const SECTIONS = [
   ["reviewFile", "outdatedComments"],
   [],
 ];
-const LOCAL_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 const BIDI_PARTS = new RegExp(`(${BIDI.source})`);
 const BIDI_NAMES = {
@@ -65,15 +132,16 @@ function formatAge(timestamp, now = Date.now(), { showUtc = false } = {}) {
   if (!Number.isFinite(timestamp)) return t("timeUnknown");
   const date = new Date(timestamp);
   if (!Number.isFinite(date.getTime())) return t("timeUnknown");
+  const { dateTime, relativeTime } = formatters();
   const seconds = Math.max(0, Math.floor((now - timestamp) / 1000));
   let age = t("justNow");
-  if (seconds >= 86400) age = t("daysAgo", { count: Math.floor(seconds / 86400) });
-  else if (seconds >= 3600) age = t("hoursAgo", { count: Math.floor(seconds / 3600) });
-  else if (seconds >= 60) age = t("minutesAgo", { count: Math.floor(seconds / 60) });
+  if (seconds >= 86400) age = relativeTime.format(-Math.floor(seconds / 86400), "day");
+  else if (seconds >= 3600) age = relativeTime.format(-Math.floor(seconds / 3600), "hour");
+  else if (seconds >= 60) age = relativeTime.format(-Math.floor(seconds / 60), "minute");
   const utc = date.toISOString();
   const detail = escapeHtml(t("utcTime", { time: utc }));
-  const local = escapeHtml(t("localAge", { age, time: LOCAL_TIME.format(date) }));
-  return `<time datetime="${utc}" title="${detail}">${local}<span class="sr-only">${t("timeDetail", { utc: detail })}</span>${showUtc ? `<span class="utc" aria-hidden="true"> · ${detail}</span>` : ""}</time>`;
+  const local = escapeHtml(t("localAge", { age, time: dateTime.format(date) }));
+  return `<time datetime="${utc}" title="${detail}">${local}<span class="sr-only">${t("timeDetail", { utc: detail })}</span>${showUtc ? `<span class="utc" aria-hidden="true">${t("utcSuffix", { utc: detail })}</span>` : ""}</time>`;
 }
 
 function label([key, glyph, tone]) {
@@ -106,7 +174,7 @@ function viewStatus(data, { offline = false, loading = false } = {}, formatSourc
     return ["noObservations", "○", "neutral", t("emptyObservations")];
   }
   if (data?.data_status === "partial") {
-    const sources = data.missing_sources.map(formatSource).join(", ");
+    const sources = formatList(data.missing_sources, formatSource, formatSource !== plainText);
     return ["partial", "!", "caution", sources ? t("missingSources", { sources }) : t("unknownSources")];
   }
   return null;
@@ -128,13 +196,13 @@ function renderLanding(data, now = Date.now(), options) {
   const groups = new Map(data.groups.map(group => [group.bucket, group.changes]));
   const summary = trunk ? fields([
     ["branch", code(trunk.branch)], ["commit", code(trunk.commit)],
-    ["checks", t("checkTotals", { passed: escapeHtml(trunk.passed), failed: escapeHtml(trunk.failed), notEvaluated: escapeHtml(trunk.not_evaluated) })],
+    ["checks", t("checkTotals", { passed: escapeHtml(formatNumber(trunk.passed)), failed: escapeHtml(formatNumber(trunk.failed)), notEvaluated: escapeHtml(formatNumber(trunk.not_evaluated)) })],
     ["updated", formatAge(trunk.age, now, options)],
   ]) : `<p class="muted">${t("noTrunkVerdict")}</p>`;
   const openIncident = incident ? fields([
     ["incident", code(incident.id)], ["failingCheck", safeText(incident.check)],
     ["culprit", code(incident.culprit_landing)], ["batch", code(incident.batch)],
-    ["batchRan", batchRan(incident.batch_ran_check)], ["affected", escapeHtml(incident.affected_count)],
+    ["batchRan", batchRan(incident.batch_ran_check)], ["affected", escapeHtml(formatNumber(incident.affected_count))],
     ["opened", formatAge(incident.age, now, options)],
   ]) : `<p class="muted">${t(data.data_status === "ready" ? "noIncident" : "noKnownIncident")}</p>`;
   return `
@@ -149,7 +217,7 @@ function renderLanding(data, now = Date.now(), options) {
       <div class="sections">${BUCKETS.map(([key, text, glyph, tone]) => {
         const rows = groups.get(key) ?? [];
         return `<section class="card bucket" aria-labelledby="${key}-heading">
-          <h3 id="${key}-heading">${label([text, glyph, tone])}<span class="count">${t("groupCount", { count: rows.length })}</span></h3>
+          <h3 id="${key}-heading">${label([text, glyph, tone])}<span class="count">${t("groupCount", { count: formatNumber(rows.length) })}</span></h3>
           ${rows.length ? `<ul class="rows" role="list">${rows.map(row => `<li class="change">
             <div><strong>${safeText(row.change)}</strong>
             <span class="meta">${t("rowAccount", { account: safeText(row.account) })}</span>
@@ -176,9 +244,15 @@ function renderTrunk(data, now = Date.now(), options) {
     ${check.history.length ? `<ul class="history" role="list" aria-label="${escapeHtml(t("recentHistory"))}">${check.history.map(entry => {
       const [key, glyph, tone] = verdict(entry.verdict);
       const text = t(key);
-      const shortCommit = entry.commit.search(BIDI) < 0 ? Array.from(entry.commit).slice(0, 12).join("") : entry.commit;
-      return `<li class="history-mark state-${tone}" title="${escapeHtml(t("commitTitle", { commit: plainText(entry.commit), verdict: text }))}">
-        <span class="history-visible" aria-hidden="true">${code(shortCommit)} ${glyph} ${text}</span>
+      const { text: shortCommit, truncated } = entry.commit.search(BIDI) < 0
+        ? truncateGraphemes(entry.commit, 12)
+        : { text: entry.commit, truncated: false };
+      const visible = `<span class="history-visible" aria-hidden="true">${code(shortCommit)} ${glyph} ${text}</span>`;
+      const summary = truncated
+        ? `<details class="history-commit"><summary aria-label="${escapeHtml(t("commitDisclosure", { commit: plainText(shortCommit), verdict: text }))}">${visible}</summary><div class="history-full-commit">${code(entry.commit)}</div></details>`
+        : visible;
+      return `<li class="history-mark state-${tone}">
+        ${summary}
         <span class="sr-only">${t("commitHistoryItem", { commit: safeText(entry.commit), verdict: text, age: formatAge(entry.age, now) })}</span>
         <span class="history-time" aria-hidden="true">${formatAge(entry.age, now, options)}</span>
       </li>`;
@@ -193,7 +267,7 @@ function renderTrunk(data, now = Date.now(), options) {
     ])}`, "noBreakages") +
   renderList("exposure", data.exposure, entry => `
     <h3>${safeText(entry.check)}</h3>
-    ${fields([["skippedPaths", entry.skipped_paths.length ? entry.skipped_paths.map(code).join(", ") : t("noneRecorded")],
+    ${fields([["skippedPaths", entry.skipped_paths.length ? formatList(entry.skipped_paths, code) : t("noneRecorded")],
       ...sourceFields(entry)])}`, "noExposure");
 }
 
@@ -212,13 +286,13 @@ function renderDiff({ path, hunks = [] }) {
       if (kind === "add") additions++;
       if (kind === "remove") deletions++;
       const number = escapeHtml((kind === "remove" ? oldLine : newLine ?? oldLine) ?? "");
-      return `<li class="diff-line state-${tone}"><span class="sr-only">${t(key, { number })}: </span><span aria-hidden="true">${escapeHtml(oldLine ?? "")}</span><span aria-hidden="true">${escapeHtml(newLine ?? "")}</span><span aria-hidden="true">${sign}</span><code>${safeText(text ?? "")}</code></li>`;
+      return `<li class="diff-line state-${tone}"><span class="sr-only">${t("diffLinePrefix", { label: t(key, { number }) })}</span><span aria-hidden="true">${escapeHtml(oldLine ?? "")}</span><span aria-hidden="true">${escapeHtml(newLine ?? "")}</span><span aria-hidden="true">${sign}</span><code>${safeText(text ?? "")}</code></li>`;
     }).join("");
     return `<h3><code>${safeText(header)}</code></h3>${rows ? `<ul class="diff-lines" role="list">${rows}</ul>` : `<p>${t("noDiff")}</p>`}`;
   }).join("");
   return `<section class="card diff" role="region" aria-label="${escapeHtml(t("diff", { path: plainText(path) }))}">
     <h2>${t("diff", { path: code(path) })}</h2>
-    <p>${t("diffSummary", { additions, deletions })}</p>
+    <p>${t("diffSummary", { additions: formatNumber(additions), deletions: formatNumber(deletions) })}</p>
     ${markup || `<p>${t("noDiff")}</p>`}
   </section>`;
 }
@@ -232,9 +306,18 @@ function globalShortcut(event) {
   return ({ "1": "landing", "2": "trunk", "3": "reviews", "4": "repositories", r: "refresh", u: "utc" })[key];
 }
 
+function normalizeSearchText(value, locale) {
+  return String(value).normalize("NFC").toLocaleLowerCase(locale);
+}
+
 function filterCommands(commands, value) {
-  const terms = value.toLocaleLowerCase().trim().split(/\s+/);
-  return commands.filter(command => terms.every(term => command.label.toLocaleLowerCase().includes(term)));
+  const { locale } = formatters();
+  const trimmed = normalizeSearchText(value, locale).trim();
+  const terms = trimmed ? trimmed.split(/\s+/) : [];
+  return commands.filter(command => {
+    const label = normalizeSearchText(command.label, locale);
+    return terms.every(term => label.includes(term));
+  });
 }
 
 const ROW_HEIGHT = 28;
@@ -287,7 +370,7 @@ function list(value) {
 }
 
 function diffPath(file, format) {
-  return { old: format(file.old_path), path: format(file.path), similarity: file.similarity ?? 0 };
+  return { old: format(file.old_path), path: format(file.path), similarity: formatNumber(file.similarity ?? 0) };
 }
 
 function renderReviews(root, diff) {
@@ -341,7 +424,7 @@ function renderReviews(root, diff) {
   const split = node(modes, "button", "", t("split"));
   const fileLabel = node(controls, "label", "", t("fileLabel"));
   const fileSelect = node(fileLabel, "select", "");
-  fileSelect.setAttribute("aria-label", t("fileLabel").trim());
+  fileSelect.setAttribute("aria-label", t("fileLabel"));
   for (const [index, file] of files.entries()) {
     const option = node(fileSelect, "option", "", file.old_path ? t("renamedPath", diffPath(file, plainText)) : plainText(file.path));
     option.setAttribute("dir", "auto");
@@ -390,7 +473,7 @@ function renderReviews(root, diff) {
     } else {
       const additions = file.additions ?? 0;
       const deletions = file.deletions ?? 0;
-      node(body, "p", "", t("diffSummary", { additions, deletions }));
+      node(body, "p", "", t("diffSummary", { additions: formatNumber(additions), deletions: formatNumber(deletions) }));
       const rows = reviewRows(file, mode, comments.get(file.path));
       if (rows.length) windowRows(body, rows, mode);
       else node(body, "p", "muted", t("noTextChanges"));
@@ -407,7 +490,8 @@ function reviewHeading(parent, id, text, className = "") {
 }
 
 function binaryFallback(parent, bytes) {
-  node(parent, "p", "muted", t("binaryPreview", { bytes: Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : 0 }));
+  const count = Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : 0;
+  node(parent, "p", "muted", tPlural("binaryPreview", count, { bytes: formatNumber(count) }));
 }
 
 function renderImage(parent, label, blob, bytes) {
@@ -510,7 +594,7 @@ function windowRows(parent, rows, mode) {
               entry.old_line != null && entry.new_line != null
             ? t("contextBothLines", { old: entry.old_line, new: entry.new_line })
             : t(marker?.[1] ?? "contextLine", { number: lineNumber ?? "" });
-          node(cell, "span", "sr-only", `${lineLabel}: `);
+          node(cell, "span", "sr-only", t("diffLinePrefix", { label: lineLabel }));
           const number = mode === "split" ? (side === 0 ? entry.old_line : entry.new_line)
             : `${entry.old_line ?? ""} ${entry.new_line ?? ""}`;
           node(cell, "span", "diff-number", number ?? "").setAttribute("aria-hidden", "true");
@@ -537,7 +621,7 @@ function repoSettings(repo) {
     repo: `${repo.owner}/${repo.name}`,
     state: t(REPO_STATES[repo.state] ?? "unknown"),
     visibility: t(repo.visibility === "public" ? "repoVisibilityPublic" : "repoVisibilityPrivate"),
-    size: repo.size_bytes,
+    size: formatNumber(repo.size_bytes),
     description: repo.description,
   };
 }
@@ -557,13 +641,13 @@ function renderRepositories(data) {
     const deleted = repo.state === "deleted";
     const own = repo.owner.toLowerCase() === data.actor.toLowerCase();
     const deadline = deleted && Number.isFinite(repo.purge_after_ms)
-      ? `<p>${escapeHtml(t("repoRecoverUntil", { date: LOCAL_TIME.format(repo.purge_after_ms) }))}</p>` : "";
+      ? `<p>${escapeHtml(t("repoRecoverUntil", { date: formatters().dateTime.format(repo.purge_after_ms) }))}</p>` : "";
     const actions = !own ? "" : deleted
       ? form("restore", "repoRestore", field("restore-name", "repoRestoreName", false))
       : form("rename", "repoRename", field("rename-name", "repoNewName", true)) +
         (repo.state === "archived" ? form("unarchive", "repoUnarchive") : form("archive", "repoArchive")) +
         form("delete", "repoDelete");
-    return `<li><h2>${name}</h2><p>${escapeHtml(t("repoSettings", settings))}</p>
+    return `<li><h2>${name}</h2><p>${escapeHtml(tPlural("repoSettings", Number.isFinite(repo.size_bytes) ? repo.size_bytes : 0, settings))}</p>
       ${repo.description ? `<p>${safeText(repo.description)}</p>` : ""}${deadline}${actions}</li>`;
   }).join("")}</ul>`;
 }
@@ -827,7 +911,7 @@ function start() {
     highlight(results.length ? 0 : -1);
     list.scrollTop = 0;
     const count = results.length;
-    const message = t(count === 0 ? "noMatches" : count === 1 ? "oneMatch" : "matches", { count });
+    const message = tPlural("commandMatches", count, { count: formatNumber(count) });
     if (matches.textContent !== message) matches.textContent = message;
   }
 
@@ -923,5 +1007,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, tPlural, escapeHtml, safeText, formatAge, filterCommands, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
 else start();

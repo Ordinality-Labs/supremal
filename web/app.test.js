@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const { escapeHtml, filterCommands, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t, tPlural } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -108,9 +108,11 @@ test("untrusted text is escaped in both text and attributes; dates show local ti
   assert.equal(html.split(safe).length - 1, 4);
   const check = { ...trunk.checks[0], name: untrusted, history: [{ commit: untrusted, verdict: "pass", age: 0 }] };
   const trunkHtml = renderTrunk({ ...trunk, checks: [check] });
-  assert.ok(trunkHtml.includes(`title="${safe}: Pass"`));
+  assert.ok(trunkHtml.includes(`aria-label="Show full commit ${escapeHtml("<img src=x o")}: Pass"`));
+  assert.ok(trunkHtml.includes(`<div class="history-full-commit"><code><bdi dir="auto">${safe}</bdi></code></div>`));
+  assert.doesNotMatch(trunkHtml, /<li class="history-mark[^"]*" title=/);
   assert.doesNotMatch(trunkHtml, /<img/);
-  const local = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(0);
+  const local = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" }).format(0);
   const age = formatAge(0, 90000);
   assert.ok(age.includes(`1m ago · ${escapeHtml(local)}`));
   assert.match(age, /title="1970-01-01T00:00:00.000Z \(UTC\)"/);
@@ -184,7 +186,7 @@ test("UTC remains available when hidden and is shown without double-reading when
 test("recent commit history always displays local time and adds UTC only when enabled", () => {
   const check = { ...trunk.checks[0], history: [{ commit: "abc", verdict: "pass", age: 0 }] };
   const snapshot = { ...trunk, checks: [check] };
-  const local = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(0);
+  const local = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" }).format(0);
   for (const showUtc of [false, true]) {
     const html = renderTrunk(snapshot, 0, { showUtc });
     const history = html.match(/<li class="history-mark[^]*?<\/li>/)[0];
@@ -202,6 +204,10 @@ test("message catalog works in Node and browser and covers the renderers", () =>
   assert.equal(t("checkTotals", { passed: 0, failed: 2, notEvaluated: 3 }), "0 passed · 2 failed · 3 not evaluated");
   assert.equal(t("jumpTo", { section: "{count}" }), "Go to {count}");
   for (const [, key] of read("./app.js").matchAll(/\bt\("([^"]+)"/g)) assert.ok(messages[key], key);
+  for (const [, key] of read("./app.js").matchAll(/\btPlural\("([^"]+)"/g)) assert.ok(messages[`${key}Other`], key);
+  assert.equal(messages.fileLabel, "File");
+  assert.match(css, /\.review-controls label\s*\{[^}]*gap:/);
+  assert.match(css, /\.history-commit summary\s*\{/);
   for (const [, key] of index.matchAll(/data-(?:message|label)="([^"]+)"/g)) assert.ok(messages[key], key);
   assert.match(index, /<script src="\/messages.js" defer><\/script>\s*<script src="\/app.js" defer>/);
 });
@@ -763,4 +769,135 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     t.diagnostic(`${name} DOM projection p95: ${p95.toFixed(1)} ms`);
     assert.ok(p95 < 1000);
   }
+});
+
+function withDocumentLang(lang, fn) {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", {
+    value: lang === undefined ? undefined : { documentElement: { lang } },
+    configurable: true,
+  });
+  try {
+    return fn();
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "document", previous);
+    else delete globalThis.document;
+  }
+}
+
+test("formatters follow document.documentElement.lang and fall back to en without a DOM", () => {
+  const enDate = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" }).format(0);
+  const enAge = formatAge(0, 180000);
+  assert.ok(enAge.includes(`3m ago · ${escapeHtml(enDate)}`));
+
+  withDocumentLang("de", () => {
+    const deDate = new Intl.DateTimeFormat("de", { dateStyle: "medium", timeStyle: "short" }).format(0);
+    const deRel = new Intl.RelativeTimeFormat("de", { numeric: "always", style: "narrow" }).format(-3, "minute");
+    const deAge = formatAge(0, 180000);
+    assert.ok(deAge.includes(`${escapeHtml(deRel)} · ${escapeHtml(deDate)}`));
+    const repoHtml = renderRepositories({
+      actor: "local",
+      items: [{ id: "r1", owner: "local", name: "big", state: "deleted", visibility: "private", size_bytes: 1234, purge_after_ms: 0 }],
+    });
+    assert.ok(repoHtml.includes(new Intl.NumberFormat("de").format(1234)));
+    assert.ok(repoHtml.includes(escapeHtml(deDate)));
+  });
+
+  withDocumentLang("invalid_locale_$$$", () => {
+    assert.ok(formatAge(0, 180000).includes(`3m ago · ${escapeHtml(enDate)}`));
+  });
+});
+
+test("Intl.ListFormat joins missing_sources and skipped_paths while preserving HTML escaping", () => {
+  const partial = { ...landing, data_status: "partial", missing_sources: ["<One>", "Two & Co", "Three"] };
+  const statusHtml = renderStatus(partial);
+  assert.match(statusHtml, /Missing or stale: <bdi dir="auto">&lt;One&gt;<\/bdi>, <bdi dir="auto">Two &amp; Co<\/bdi>, <bdi dir="auto">Three<\/bdi>\./);
+
+  const exposure = [{ ...trunk.exposure[0], skipped_paths: ["a/<b>", "c/d"] }];
+  const trunkHtml = renderTrunk({ ...trunk, exposure }, now);
+  assert.match(trunkHtml, /<code><bdi dir="auto">a\/&lt;b&gt;<\/bdi><\/code>, <code><bdi dir="auto">c\/d<\/bdi><\/code>/);
+
+  withDocumentLang("ja", () => {
+    const jaList = new Intl.ListFormat("ja", { style: "short", type: "unit" }).formatToParts(["A", "B"]);
+    const jaSeparator = jaList.find(part => part.type === "literal")?.value ?? "";
+    const jaStatus = renderStatus({ ...landing, data_status: "partial", missing_sources: ["A", "B"] });
+    assert.ok(jaStatus.includes(`<bdi dir="auto">A</bdi>${escapeHtml(jaSeparator)}<bdi dir="auto">B</bdi>`));
+  });
+});
+
+test("Intl.PluralRules and Intl.NumberFormat handle singular, plural, and grouped counts", () => {
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([
+    { path: "one.bin", file_kind: "binary", byte_size: 1 },
+    { path: "many.bin", file_kind: "binary", byte_size: 1024 },
+  ]));
+  assert.match(root.textContent, /Binary file \(1 byte\) — preview unavailable/);
+  selectFile(root, 1);
+  assert.match(root.textContent, /Binary file \(1,024 bytes\) — preview unavailable/);
+
+  const singleByteRepo = renderRepositories({
+    actor: "local",
+    items: [{ id: "r1", owner: "local", name: "tiny", state: "active", visibility: "private", size_bytes: 1 }],
+  });
+  assert.match(singleByteRepo, /Private · Active · 1 byte/);
+  assert.doesNotMatch(singleByteRepo, /1 bytes/);
+
+  assert.equal(tPlural("commandMatches", 0, { count: "0" }), "No matching commands");
+  assert.equal(tPlural("commandMatches", 1, { count: "1" }), "1 matching command");
+  assert.equal(tPlural("commandMatches", 1234, { count: "1,234" }), "1,234 matching commands");
+});
+
+test("filterCommands applies NFC normalization before locale-aware case folding", () => {
+  const commands = [
+    { label: "Open Caf\u00E9 view" },
+    { label: "Open re\u0301sume\u0301 view" },
+    { label: "Refresh current view" },
+  ];
+  assert.deepEqual(filterCommands(commands, "cafe\u0301").map(c => c.label), ["Open Caf\u00E9 view"]);
+  assert.deepEqual(filterCommands(commands, "R\u00C9SUM\u00C9").map(c => c.label), ["Open re\u0301sume\u0301 view"]);
+  assert.equal(filterCommands(commands, "   ").length, 3);
+});
+
+test("renderTrunk truncates commits by grapheme clusters with keyboard-accessible disclosure and Segmenter fallback", () => {
+  const combining = `${"a".repeat(11)}e\u0301z`;
+  const emoji = "👨‍👩‍👧‍👦".repeat(13);
+  const fullSha = "0123456789abcdef0123456789abcdef01234567";
+  const shortCommit = "6d3be48";
+  const check = {
+    ...trunk.checks[0],
+    history: [
+      { commit: combining, verdict: "pass", age: 0 },
+      { commit: emoji, verdict: "fail", age: 0 },
+      { commit: fullSha, verdict: "pass", age: 0 },
+      { commit: shortCommit, verdict: "pass", age: 0 },
+    ],
+  };
+  const html = renderTrunk({ ...trunk, checks: [check] }, now);
+  assert.ok(html.includes(`<details class="history-commit"><summary aria-label="Show full commit ${"a".repeat(11)}e\u0301: Pass">`));
+  assert.ok(html.includes(`<div class="history-full-commit"><code><bdi dir="auto">${combining}</bdi></code></div>`));
+  assert.ok(html.includes(`<summary aria-label="Show full commit ${"👨‍👩‍👧‍👦".repeat(12)}: Fail">`));
+  assert.ok(html.includes(`<summary aria-label="Show full commit 0123456789ab: Pass">`));
+  assert.ok(html.includes(`<div class="history-full-commit"><code><bdi dir="auto">${fullSha}</bdi></code></div>`));
+  assert.equal((html.match(/<details class="history-commit">/g) ?? []).length, 3);
+  assert.doesNotMatch(html, /<li class="history-mark[^"]*" title=/);
+
+  const fallbackContext = {
+    SUPREMAL_MESSAGES: messages,
+    Intl: {
+      DateTimeFormat: Intl.DateTimeFormat,
+      RelativeTimeFormat: Intl.RelativeTimeFormat,
+      NumberFormat: Intl.NumberFormat,
+      ListFormat: Intl.ListFormat,
+      PluralRules: Intl.PluralRules,
+    },
+    module: { exports: {} },
+  };
+  fallbackContext.exports = fallbackContext.module.exports;
+  fallbackContext.require = () => messages;
+  vm.runInNewContext(read("./app.js"), fallbackContext);
+  const fallbackHtml = fallbackContext.module.exports.renderTrunk({
+    ...trunk,
+    checks: [{ ...trunk.checks[0], history: [{ commit: fullSha, verdict: "pass", age: 0 }] }],
+  }, now);
+  assert.ok(fallbackHtml.includes('<details class="history-commit"><summary aria-label="Show full commit 0123456789ab: Pass">'));
 });
