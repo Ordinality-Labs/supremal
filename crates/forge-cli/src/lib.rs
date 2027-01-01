@@ -1,0 +1,243 @@
+//! Shared top-level CLI subcommand inventory for `sup`.
+
+/// Every top-level subcommand dispatched by `sup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TopLevelCommand {
+    Auth,
+    Backup,
+    Browse,
+    Budget,
+    Claim,
+    Claims,
+    Classify,
+    Delegate,
+    Diff,
+    Doctor,
+    Export,
+    Fixture,
+    Heartbeat,
+    Incident,
+    Init,
+    Mcp,
+    Mirror,
+    Next,
+    Packet,
+    Profile,
+    Refresh,
+    Rehearse,
+    Release,
+    Repo,
+    Report,
+    Reproduce,
+    Restore,
+    Result,
+    Resume,
+    Reviews,
+    RouteSim,
+    Runner,
+    Serve,
+    Stop,
+    Suggest,
+    Takeover,
+    Trunk,
+    Ui,
+    Why,
+}
+
+impl TopLevelCommand {
+    /// Exhaustive list of all top-level CLI subcommands.
+    pub const ALL: &'static [Self] = &[
+        Self::Auth,
+        Self::Backup,
+        Self::Browse,
+        Self::Budget,
+        Self::Claim,
+        Self::Claims,
+        Self::Classify,
+        Self::Delegate,
+        Self::Diff,
+        Self::Doctor,
+        Self::Export,
+        Self::Fixture,
+        Self::Heartbeat,
+        Self::Incident,
+        Self::Init,
+        Self::Mcp,
+        Self::Mirror,
+        Self::Next,
+        Self::Packet,
+        Self::Profile,
+        Self::Refresh,
+        Self::Rehearse,
+        Self::Release,
+        Self::Repo,
+        Self::Report,
+        Self::Reproduce,
+        Self::Restore,
+        Self::Result,
+        Self::Resume,
+        Self::Reviews,
+        Self::RouteSim,
+        Self::Runner,
+        Self::Serve,
+        Self::Stop,
+        Self::Suggest,
+        Self::Takeover,
+        Self::Trunk,
+        Self::Ui,
+        Self::Why,
+    ];
+
+    /// Parses a top-level subcommand name.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "auth" => Some(Self::Auth),
+            "backup" => Some(Self::Backup),
+            "browse" => Some(Self::Browse),
+            "budget" => Some(Self::Budget),
+            "claim" => Some(Self::Claim),
+            "claims" => Some(Self::Claims),
+            "classify" => Some(Self::Classify),
+            "delegate" => Some(Self::Delegate),
+            "diff" => Some(Self::Diff),
+            "doctor" => Some(Self::Doctor),
+            "export" => Some(Self::Export),
+            "fixture" => Some(Self::Fixture),
+            "heartbeat" => Some(Self::Heartbeat),
+            "incident" => Some(Self::Incident),
+            "init" => Some(Self::Init),
+            "mcp" => Some(Self::Mcp),
+            "mirror" => Some(Self::Mirror),
+            "next" => Some(Self::Next),
+            "packet" => Some(Self::Packet),
+            "profile" => Some(Self::Profile),
+            "refresh" => Some(Self::Refresh),
+            "rehearse" => Some(Self::Rehearse),
+            "release" => Some(Self::Release),
+            "repo" => Some(Self::Repo),
+            "report" => Some(Self::Report),
+            "reproduce" => Some(Self::Reproduce),
+            "restore" => Some(Self::Restore),
+            "result" => Some(Self::Result),
+            "resume" => Some(Self::Resume),
+            "reviews" => Some(Self::Reviews),
+            "route-sim" => Some(Self::RouteSim),
+            "runner" => Some(Self::Runner),
+            "serve" => Some(Self::Serve),
+            "stop" => Some(Self::Stop),
+            "suggest" => Some(Self::Suggest),
+            "takeover" => Some(Self::Takeover),
+            "trunk" => Some(Self::Trunk),
+            "ui" => Some(Self::Ui),
+            "why" => Some(Self::Why),
+            _ => None,
+        }
+    }
+
+    /// Returns the CLI subcommand name as invoked on the command line.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::Backup => "backup",
+            Self::Browse => "browse",
+            Self::Budget => "budget",
+            Self::Claim => "claim",
+            Self::Claims => "claims",
+            Self::Classify => "classify",
+            Self::Delegate => "delegate",
+            Self::Diff => "diff",
+            Self::Doctor => "doctor",
+            Self::Export => "export",
+            Self::Fixture => "fixture",
+            Self::Heartbeat => "heartbeat",
+            Self::Incident => "incident",
+            Self::Init => "init",
+            Self::Mcp => "mcp",
+            Self::Mirror => "mirror",
+            Self::Next => "next",
+            Self::Packet => "packet",
+            Self::Profile => "profile",
+            Self::Refresh => "refresh",
+            Self::Rehearse => "rehearse",
+            Self::Release => "release",
+            Self::Repo => "repo",
+            Self::Report => "report",
+            Self::Reproduce => "reproduce",
+            Self::Restore => "restore",
+            Self::Result => "result",
+            Self::Resume => "resume",
+            Self::Reviews => "reviews",
+            Self::RouteSim => "route-sim",
+            Self::Runner => "runner",
+            Self::Serve => "serve",
+            Self::Stop => "stop",
+            Self::Suggest => "suggest",
+            Self::Takeover => "takeover",
+            Self::Trunk => "trunk",
+            Self::Ui => "ui",
+            Self::Why => "why",
+        }
+    }
+}
+
+/// Authoritative list of all top-level CLI subcommand names dispatched by `sup`.
+pub const TOP_LEVEL_COMMANDS: &[&str] = &[
+    TopLevelCommand::Auth.as_str(),
+    TopLevelCommand::Backup.as_str(),
+    TopLevelCommand::Browse.as_str(),
+    TopLevelCommand::Budget.as_str(),
+    TopLevelCommand::Claim.as_str(),
+    TopLevelCommand::Claims.as_str(),
+    TopLevelCommand::Classify.as_str(),
+    TopLevelCommand::Delegate.as_str(),
+    TopLevelCommand::Diff.as_str(),
+    TopLevelCommand::Doctor.as_str(),
+    TopLevelCommand::Export.as_str(),
+    TopLevelCommand::Fixture.as_str(),
+    TopLevelCommand::Heartbeat.as_str(),
+    TopLevelCommand::Incident.as_str(),
+    TopLevelCommand::Init.as_str(),
+    TopLevelCommand::Mcp.as_str(),
+    TopLevelCommand::Mirror.as_str(),
+    TopLevelCommand::Next.as_str(),
+    TopLevelCommand::Packet.as_str(),
+    TopLevelCommand::Profile.as_str(),
+    TopLevelCommand::Refresh.as_str(),
+    TopLevelCommand::Rehearse.as_str(),
+    TopLevelCommand::Release.as_str(),
+    TopLevelCommand::Repo.as_str(),
+    TopLevelCommand::Report.as_str(),
+    TopLevelCommand::Reproduce.as_str(),
+    TopLevelCommand::Restore.as_str(),
+    TopLevelCommand::Result.as_str(),
+    TopLevelCommand::Resume.as_str(),
+    TopLevelCommand::Reviews.as_str(),
+    TopLevelCommand::RouteSim.as_str(),
+    TopLevelCommand::Runner.as_str(),
+    TopLevelCommand::Serve.as_str(),
+    TopLevelCommand::Stop.as_str(),
+    TopLevelCommand::Suggest.as_str(),
+    TopLevelCommand::Takeover.as_str(),
+    TopLevelCommand::Trunk.as_str(),
+    TopLevelCommand::Ui.as_str(),
+    TopLevelCommand::Why.as_str(),
+];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{TOP_LEVEL_COMMANDS, TopLevelCommand};
+
+    #[test]
+    fn top_level_command_table_is_complete_unique_and_round_trips() {
+        assert_eq!(TOP_LEVEL_COMMANDS.len(), TopLevelCommand::ALL.len());
+        let mut seen = BTreeSet::new();
+        for (&cmd, &name) in TopLevelCommand::ALL.iter().zip(TOP_LEVEL_COMMANDS.iter()) {
+            assert_eq!(cmd.as_str(), name);
+            assert_eq!(TopLevelCommand::parse(name), Some(cmd));
+            assert!(seen.insert(name), "duplicate top-level command: {name}");
+        }
+        assert_eq!(TopLevelCommand::parse("nope"), None);
+    }
+}

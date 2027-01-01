@@ -1,58 +1,58 @@
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+mod common;
 
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use common::CheckoutGuard;
 use serde_json::Value;
 
-static NEXT: AtomicU64 = AtomicU64::new(0);
-
-struct Repo(PathBuf);
+struct Repo(CheckoutGuard);
 
 impl Repo {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "sup-cli-rehearse-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        let repo = Self(path);
-        repo.git(&["init", "-b", "main"]);
-        repo.git(&["config", "user.name", "Test"]);
-        repo.git(&["config", "user.email", "test@example.invalid"]);
-        repo.git(&["commit", "--allow-empty", "-m", "Base"]);
-        repo
+        Self(CheckoutGuard::new_on_main("rehearse"))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.checkout_dir()
+    }
+
+    fn scratch(&self) -> &Path {
+        self.0.scratch_dir()
     }
 
     fn git(&self, args: &[&str]) {
-        let output = Command::new("git")
-            .current_dir(&self.0)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        self.0.git(args);
     }
 
     fn branch(&self, name: &str, content: &str) {
         self.git(&["checkout", "-b", name, "main"]);
-        fs::write(self.0.join("path.txt"), content).unwrap();
+        fs::write(self.path().join("path.txt"), content).unwrap();
         self.git(&["add", "path.txt"]);
         self.git(&["commit", "-m", name]);
     }
 
     fn run(&self, command: &str, args: &[&str], exit_code: i32) -> Output {
-        run(&self.0, command, args, exit_code)
-    }
-}
-
-impl Drop for Repo {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let before = self.0.snapshot();
+        let out = self
+            .0
+            .sup_command()
+            .arg(command)
+            .arg("--repo")
+            .arg(self.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(exit_code),
+            "stdout: {}; stderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        self.0.assert_unchanged(&before);
+        out
     }
 }
 
@@ -85,11 +85,11 @@ fn json(out: &Output, command: &str, ok: bool) -> Value {
 #[test]
 fn diff_renders_both_modes_and_since_review_summary() {
     let repo = Repo::new();
-    fs::write(repo.0.join("counts"), "old\n").unwrap();
-    fs::write(repo.0.join(".supremal.json"), r#"{"derived_files":[{"path":"counts","rule":"add_differences","check":["{tool}/check"]}]}"#).unwrap();
+    fs::write(repo.path().join("counts"), "old\n").unwrap();
+    fs::write(repo.path().join(".supremal.json"), r#"{"derived_files":[{"path":"counts","rule":"add_differences","check":["{tool}/check"]}]}"#).unwrap();
     repo.git(&["add", "-A"]);
     repo.git(&["commit", "-m", "Configure rules"]);
-    fs::write(repo.0.join("counts"), "new\n").unwrap();
+    fs::write(repo.path().join("counts"), "new\n").unwrap();
     repo.git(&["commit", "-am", "Update counts"]);
     let normal = ["--base", "HEAD~", "--head", "HEAD"];
     let output = repo.run("diff", &[&normal[..], &["--json"]].concat(), 0);
@@ -152,15 +152,18 @@ fn refresh_resolves_head_from_current_checkout_when_reopening_mirror() {
     let repo = Repo::new();
     repo.branch("conflicting", "branch\n");
     repo.git(&["switch", "main"]);
-    fs::write(repo.0.join("path.txt"), "trunk\n").unwrap();
+    fs::write(repo.path().join("path.txt"), "trunk\n").unwrap();
     repo.git(&["add", "path.txt"]);
     repo.git(&["commit", "-m", "trunk"]);
 
-    let data_dir = repo.0.join("refresh data");
+    let data_dir = repo.scratch().join("refresh data");
     let refresh = || {
-        let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        let before = repo.0.snapshot();
+        let out = repo
+            .0
+            .sup_command()
             .arg("refresh")
-            .arg(&repo.0)
+            .arg(repo.path())
             .arg(&data_dir)
             .args(["main", "HEAD", "near", "no-incident"])
             .output()
@@ -170,6 +173,7 @@ fn refresh_resolves_head_from_current_checkout_when_reopening_mirror() {
             "{}",
             String::from_utf8_lossy(&out.stdout)
         );
+        repo.0.assert_unchanged(&before);
         json(&out, "refresh", true)
     };
     assert_eq!(refresh()["reason"], "clean_text_merge");
@@ -187,7 +191,7 @@ fn rehearsal_discovers_heads_caches_pairs_and_surfaces_queue_guidance() {
     let repo = Repo::new();
     repo.branch("first", "first\n");
     repo.branch("second", "second\n");
-    let db = repo.0.join("rehearsal SQLite.db");
+    let db = repo.scratch().join("rehearsal SQLite.db");
     let db = db.to_str().unwrap();
     let args = ["--json", "--db", db, "--landing-order"];
     let data = json(&repo.run("rehearse", &args, 0), "rehearse", true);
@@ -230,29 +234,35 @@ fn run_with_mock_ord(repo: &Repo, scenario: &str, args: &[&str], exit_code: i32)
                 .is_ok_and(|out| out.status.success())
         })
         .expect("python3 or python is required for Ordinality rehearsal tests");
-    fs::write(
-        repo.0.join("mock_ord.py"),
-        include_str!("../../forge-git/tests/mock_ord.py"),
-    )
-    .unwrap();
+    let script = repo.scratch().join("mock_ord.py");
+    fs::write(&script, include_str!("../../forge-git/tests/mock_ord.py")).unwrap();
     #[cfg(windows)]
-    let shim = repo.0.join("ord.cmd");
+    let shim = repo.scratch().join("ord.cmd");
     #[cfg(unix)]
-    let shim = repo.0.join("ord");
+    let shim = repo.scratch().join("ord");
     #[cfg(windows)]
-    let body = format!("@echo off\r\n{python} mock_ord.py {scenario} %*\r\n");
+    let body = format!(
+        "@echo off\r\n{python} \"{}\" {scenario} %*\r\n",
+        script.display()
+    );
     #[cfg(unix)]
-    let body = format!("#!/bin/sh\nexec {python} mock_ord.py {scenario} \"$@\"\n");
+    let body = format!(
+        "#!/bin/sh\nexec {python} \"{}\" {scenario} \"$@\"\n",
+        script.display()
+    );
     fs::write(&shim, body).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+    let before = repo.0.snapshot();
+    let out = repo
+        .0
+        .sup_command()
         .env("SUP_ORD_BIN", &shim)
         .args(["rehearse", "--repo"])
-        .arg(&repo.0)
+        .arg(repo.path())
         .args(args)
         .output()
         .unwrap();
@@ -263,6 +273,7 @@ fn run_with_mock_ord(repo: &Repo, scenario: &str, args: &[&str], exit_code: i32)
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    repo.0.assert_unchanged(&before);
     out
 }
 
@@ -297,7 +308,7 @@ fn repo_with_clean_git_pair() -> Repo {
     let repo = Repo::new();
     repo.branch("first", "first\n");
     repo.git(&["checkout", "-b", "second", "main"]);
-    fs::write(repo.0.join("other.txt"), "other\n").unwrap();
+    fs::write(repo.path().join("other.txt"), "other\n").unwrap();
     repo.git(&["add", "other.txt"]);
     repo.git(&["commit", "-m", "second"]);
     repo
@@ -462,7 +473,7 @@ fn rehearsal_distinguishes_clean_incomplete_and_errors() {
         assert_eq!(data["coverage"][coverage], true);
         assert_eq!(data["coverage"]["complete"], false);
     }
-    let bad_db = repo.0.join("not-a-db");
+    let bad_db = repo.scratch().join("not-a-db");
     fs::create_dir(&bad_db).unwrap();
     for (args, exit) in [
         (&["--max-heads", "many", "--json"][..], 64),
@@ -472,5 +483,7 @@ fn rehearsal_distinguishes_clean_incomplete_and_errors() {
         let data = json(&repo.run("rehearse", args, exit), "rehearse", false);
         assert!(data["error"].is_string());
     }
-    run(&repo.0.join("absent"), "rehearse", &[], 74);
+    let before = repo.0.snapshot();
+    run(&repo.scratch().join("absent"), "rehearse", &[], 74);
+    repo.0.assert_unchanged(&before);
 }

@@ -1,23 +1,22 @@
+mod common;
+
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use common::CheckoutGuard;
 use serde_json::{Value, json};
 
-struct TestStore(PathBuf);
+struct TestStore(CheckoutGuard);
 
 impl TestStore {
     fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("sup-claims-{}-{label}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(CheckoutGuard::new(label))
     }
 
     fn command(&self, command: &str) -> Command {
-        let mut invocation = Command::new(env!("CARGO_BIN_EXE_sup"));
-        invocation
-            .current_dir(&self.0)
-            .args([command, "--store", "claims.db"]);
+        let db = self.0.scratch_dir().join("claims.db");
+        let mut invocation = self.0.sup_command();
+        invocation.arg(command).arg("--store").arg(db);
         invocation
     }
 
@@ -29,16 +28,11 @@ impl TestStore {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(code), "{out:?}");
+        self.0.assert_clean();
         let result: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(result["schema"], "ordinality.forge.v1");
         assert_eq!(result["ok"], code == 0);
         result["data"].clone()
-    }
-}
-
-impl Drop for TestStore {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -117,9 +111,10 @@ fn sup_lists_claims_transfers_ownership_and_surfaces_incident_decision() {
 fn stop_without_store_override_revokes_active_default_database_claims() {
     let store = TestStore::new("stop-default");
     let run = |args: &[&str], expected: i32| {
-        let out = Command::new(env!("CARGO_BIN_EXE_sup"))
-            .current_dir(&store.0)
-            .env_remove("SUP_STORE_PATH")
+        let out = store
+            .0
+            .sup_command()
+            .current_dir(store.0.scratch_dir())
             .args(args)
             .arg("--json")
             .output()
@@ -147,6 +142,7 @@ fn stop_without_store_override_revokes_active_default_database_claims() {
         ],
         1,
     );
+    store.0.assert_clean();
 }
 
 #[test]
@@ -215,4 +211,5 @@ fn sup_mcp_uses_session_identity_and_shares_cli_claims() {
     assert_eq!(data(5)["claims"], json!([data(4)]));
     assert_eq!(data(6)["released"], true);
     assert_eq!(store.run("claims", &[], 0), json!({"claims":[]}));
+    store.0.assert_clean();
 }

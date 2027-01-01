@@ -1,6 +1,7 @@
 use std::env;
 use std::process::ExitCode;
 
+use forge_cli::TopLevelCommand;
 use forge_server::views::{self, redact_secrets};
 use forge_store::{SqliteStore, StorageConfig};
 
@@ -56,23 +57,26 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_OK);
     }
 
-    match args[0].as_str() {
-        "auth" => return auth::run(&args[1..]),
-        "browse" => return browse::run(&args[1..]),
-        "budget" => return budget::run(&args[1..]),
-        "classify" => return classify::run(&args[1..]),
-        "fixture" => return fixture::run(&args[1..]),
-        "mirror" => return mirror::run(&args[1..]),
-        "profile" => return profile::run(&args[1..]),
-        "stop" => return stop::run(&args[1..]),
-        "resume" => return stop::resume(&args[1..]),
-        "result" => return result::run(&args[1..]),
-        "repo" => return repo::run(&args[1..]),
-        "reproduce" => return reproduce::run(&args[1..]),
-        "reviews" => return review::run(&args[1..]),
-        "route-sim" => return routing::run(&args[1..]),
-        "runner" => return runner::run(&args[1..]),
-        _ => {}
+    let parsed = TopLevelCommand::parse(args[0].as_str());
+    if let Some(cmd) = parsed {
+        match cmd {
+            TopLevelCommand::Auth => return auth::run(&args[1..]),
+            TopLevelCommand::Browse => return browse::run(&args[1..]),
+            TopLevelCommand::Budget => return budget::run(&args[1..]),
+            TopLevelCommand::Classify => return classify::run(&args[1..]),
+            TopLevelCommand::Fixture => return fixture::run(&args[1..]),
+            TopLevelCommand::Mirror => return mirror::run(&args[1..]),
+            TopLevelCommand::Profile => return profile::run(&args[1..]),
+            TopLevelCommand::Stop => return stop::run(&args[1..]),
+            TopLevelCommand::Resume => return stop::resume(&args[1..]),
+            TopLevelCommand::Result => return result::run(&args[1..]),
+            TopLevelCommand::Repo => return repo::run(&args[1..]),
+            TopLevelCommand::Reproduce => return reproduce::run(&args[1..]),
+            TopLevelCommand::Reviews => return review::run(&args[1..]),
+            TopLevelCommand::RouteSim => return routing::run(&args[1..]),
+            TopLevelCommand::Runner => return runner::run(&args[1..]),
+            _ => {}
+        }
     }
 
     // Preserve exact legacy --version [--json] behavior.
@@ -106,34 +110,31 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_FAILED);
     }
     let rest = &args[1..];
-    if command == "serve" {
-        return serve::run(rest);
-    }
-    if matches!(
-        command,
-        "claim" | "claims" | "delegate" | "heartbeat" | "release" | "takeover" | "mcp"
-    ) {
-        return claim::run(command, rest);
-    }
-    if command == "packet" {
-        return packet::run(rest);
-    }
-    if command == "diff" {
-        return diff::run(rest);
-    }
-    if matches!(command, "export" | "restore" | "backup") {
-        return export::run(command, rest);
-    }
-    if command == "refresh" {
-        return refresh::run(rest);
-    }
-    if command == "ui" {
-        return web::run(rest);
-    }
-    if (command == "rehearse" && rest.iter().any(|arg| is_git_rehearsal_arg(arg)))
-        || (command == "next" && rest.iter().any(|arg| arg == "--head"))
-    {
-        return rehearsal::run(command, rest);
+    if let Some(cmd) = parsed {
+        match cmd {
+            TopLevelCommand::Serve => return serve::run(rest),
+            TopLevelCommand::Claim
+            | TopLevelCommand::Claims
+            | TopLevelCommand::Delegate
+            | TopLevelCommand::Heartbeat
+            | TopLevelCommand::Release
+            | TopLevelCommand::Takeover
+            | TopLevelCommand::Mcp => return claim::run(cmd.as_str(), rest),
+            TopLevelCommand::Packet => return packet::run(rest),
+            TopLevelCommand::Diff => return diff::run(rest),
+            TopLevelCommand::Export | TopLevelCommand::Restore | TopLevelCommand::Backup => {
+                return export::run(cmd.as_str(), rest);
+            }
+            TopLevelCommand::Refresh => return refresh::run(rest),
+            TopLevelCommand::Ui => return web::run(rest),
+            TopLevelCommand::Rehearse if rest.iter().any(|arg| is_git_rehearsal_arg(arg)) => {
+                return rehearsal::run(cmd.as_str(), rest);
+            }
+            TopLevelCommand::Next if rest.iter().any(|arg| arg == "--head") => {
+                return rehearsal::run(cmd.as_str(), rest);
+            }
+            _ => {}
+        }
     }
 
     let mut json = false;
@@ -224,32 +225,73 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    if matches!(command, "init" | "trunk" | "next" | "incident")
-        || (command == "why" && !positional.is_empty())
-        || (command == "suggest" && positional == ["order"])
-        || (command == "report" && positional == ["landing"])
+    if matches!(
+        parsed,
+        Some(
+            TopLevelCommand::Init
+                | TopLevelCommand::Trunk
+                | TopLevelCommand::Next
+                | TopLevelCommand::Incident
+        )
+    ) || (parsed == Some(TopLevelCommand::Why) && !positional.is_empty())
+        || (parsed == Some(TopLevelCommand::Suggest) && positional == ["order"])
+        || (parsed == Some(TopLevelCommand::Report) && positional == ["landing"])
     {
         warn_on_startup_pause();
     }
 
-    match command {
-        "init" => cmd_init(json),
-        "trunk" => cmd_trunk(json, fail_on_broken),
-        "next" => cmd_next(json, limit),
-        "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
-        "why" => cmd_why(json, &positional),
-        "incident" => cmd_incident(json),
-        "doctor" => cmd_doctor(json),
-        "rehearse" if positional.is_empty() => rehearse::run(json, input),
-        "rehearse" => rehearse::usage(),
-        "suggest" if positional == ["order"] => suggest::run(json, input),
-        "suggest" => suggest::usage(),
-        "report" if positional == ["landing"] => cmd_report_landing(json),
-        "report" => {
+    match parsed {
+        Some(TopLevelCommand::Init) => cmd_init(json),
+        Some(TopLevelCommand::Trunk) => cmd_trunk(json, fail_on_broken),
+        Some(TopLevelCommand::Next) => cmd_next(json, limit),
+        Some(TopLevelCommand::Why) if events.is_some() || html.is_some() => {
+            why::run(json, &positional, events, html)
+        }
+        Some(TopLevelCommand::Why) => cmd_why(json, &positional),
+        Some(TopLevelCommand::Incident) => cmd_incident(json),
+        Some(TopLevelCommand::Doctor) => cmd_doctor(json),
+        Some(TopLevelCommand::Rehearse) if positional.is_empty() => rehearse::run(json, input),
+        Some(TopLevelCommand::Rehearse) => rehearse::usage(),
+        Some(TopLevelCommand::Suggest) if positional == ["order"] => suggest::run(json, input),
+        Some(TopLevelCommand::Suggest) => suggest::usage(),
+        Some(TopLevelCommand::Report) if positional == ["landing"] => cmd_report_landing(json),
+        Some(TopLevelCommand::Report) => {
             eprintln!("Usage: {NAME} report landing [--json]");
             ExitCode::from(EXIT_USAGE)
         }
-        _ => {
+        Some(
+            TopLevelCommand::Auth
+            | TopLevelCommand::Backup
+            | TopLevelCommand::Browse
+            | TopLevelCommand::Budget
+            | TopLevelCommand::Claim
+            | TopLevelCommand::Claims
+            | TopLevelCommand::Classify
+            | TopLevelCommand::Delegate
+            | TopLevelCommand::Diff
+            | TopLevelCommand::Export
+            | TopLevelCommand::Fixture
+            | TopLevelCommand::Heartbeat
+            | TopLevelCommand::Mcp
+            | TopLevelCommand::Mirror
+            | TopLevelCommand::Packet
+            | TopLevelCommand::Profile
+            | TopLevelCommand::Refresh
+            | TopLevelCommand::Release
+            | TopLevelCommand::Repo
+            | TopLevelCommand::Reproduce
+            | TopLevelCommand::Restore
+            | TopLevelCommand::Result
+            | TopLevelCommand::Resume
+            | TopLevelCommand::Reviews
+            | TopLevelCommand::RouteSim
+            | TopLevelCommand::Runner
+            | TopLevelCommand::Serve
+            | TopLevelCommand::Stop
+            | TopLevelCommand::Takeover
+            | TopLevelCommand::Ui,
+        ) => unreachable!("top-level command was dispatched earlier"),
+        None => {
             eprintln!("Unknown command: {}", redact_secrets(command));
             ExitCode::from(EXIT_USAGE)
         }

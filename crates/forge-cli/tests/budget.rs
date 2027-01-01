@@ -1,23 +1,25 @@
-use std::path::PathBuf;
-use std::process::Command;
+mod common;
 
+use common::CheckoutGuard;
 use serde_json::{Value, json};
 
-struct BudgetCli(PathBuf);
+struct BudgetCli(CheckoutGuard);
 
 impl BudgetCli {
     fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("sup-budget-{}-{label}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(CheckoutGuard::new(label))
     }
 
     fn run(&self, args: &[&str], code: i32) -> Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_sup"))
-            .current_dir(&self.0)
+        let db = self.0.scratch_dir().join("budget.db");
+        let output = self
+            .0
+            .sup_command()
             .arg("budget")
             .args(args)
-            .args(["--store", "budget.db", "--json"])
+            .arg("--store")
+            .arg(db)
+            .arg("--json")
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(code), "{output:?}");
@@ -25,6 +27,10 @@ impl BudgetCli {
         assert_eq!(response["schema"], "ordinality.forge.v1");
         assert_eq!(response["ok"], code == 0);
         response["data"].clone()
+    }
+
+    fn assert_clean(&self) {
+        self.0.assert_clean();
     }
 
     fn reserve(&self, id: &str, flags: &[&str]) -> Value {
@@ -43,12 +49,6 @@ impl BudgetCli {
         ];
         args.extend_from_slice(flags);
         self.run(&args, 0)
-    }
-}
-
-impl Drop for BudgetCli {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -124,6 +124,7 @@ fn reserve_waits_for_approval_then_compares_costs_and_records_spend() {
         list["budgets"][0]["reserved"],
         json!({"usd_micros":"0", "minutes":"0"})
     );
+    cli.assert_clean();
 }
 
 #[test]
@@ -169,6 +170,7 @@ fn a_credit_refresh_can_identify_jobs_already_billed() {
         );
     }
     assert_eq!(cli.run(&account, 0)["credit"]["balance_usd_micros"], 5);
+    cli.assert_clean();
 }
 
 #[test]
@@ -234,6 +236,7 @@ fn unknown_input_and_invalid_transitions_are_reported_and_cancel_releases_reserv
         cli.run(&["cancel", "--id", "approved"], 0)["state"],
         "canceled"
     );
+    cli.assert_clean();
 }
 
 #[test]
@@ -290,4 +293,5 @@ fn concurrent_cli_processes_keep_one_shared_budget_without_overbooking() {
     );
     let list = cli.run(&["list"], 0);
     assert_eq!(list["budgets"][0]["reserved"]["usd_micros"], "30");
+    cli.assert_clean();
 }

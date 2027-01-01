@@ -1,5 +1,9 @@
+mod common;
+
 use std::process::{Command, Output};
 use std::time::Instant;
+
+use common::CheckoutGuard;
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
@@ -283,12 +287,9 @@ fn stop_rejects_a_missing_configured_database_without_creating_a_latch() {
 
 #[test]
 fn stop_rejects_a_missing_default_database_without_creating_it() {
-    let root =
-        std::env::temp_dir().join(format!("sup-missing-default-stop-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
-        .current_dir(&root)
-        .env_remove("SUP_STORE_PATH")
+    let guard = CheckoutGuard::new("missing-default-stop");
+    let output = guard
+        .sup_command()
         .args(["stop", "--json"])
         .output()
         .unwrap();
@@ -297,8 +298,8 @@ fn stop_rejects_a_missing_default_database_without_creating_it() {
     let error = json["data"]["error"].as_str().unwrap();
     assert!(error.contains(".supremal/supremal.db"), "{error}");
     assert!(error.contains("does not exist"), "{error}");
-    assert!(!root.join(".supremal").exists());
-    std::fs::remove_dir_all(root).unwrap();
+    assert!(!guard.checkout_dir().join(".supremal").exists());
+    guard.assert_clean();
 }
 
 #[test]
@@ -397,6 +398,7 @@ fn refresh_requires_explicit_landing_and_incident_context() {
 
 #[test]
 fn all_six_commands_emit_valid_envelope_json_and_text() {
+    let guard = CheckoutGuard::new("six-commands");
     let cases = [
         (&["init"][..], "init"),
         (&["trunk"][..], "trunk"),
@@ -407,13 +409,17 @@ fn all_six_commands_emit_valid_envelope_json_and_text() {
     ];
 
     for (args, command) in cases {
-        let text = run(args);
+        let text = guard.sup_command().args(args).output().expect("run sup");
         assert_eq!(text.status.code(), Some(0), "text failed for {command}");
         assert!(!text.stdout.is_empty());
 
         let mut json_args = args.to_vec();
         json_args.push("--json");
-        let out = run(&json_args);
+        let out = guard
+            .sup_command()
+            .args(&json_args)
+            .output()
+            .expect("run sup");
         assert_eq!(out.status.code(), Some(0), "json failed for {command}");
         let body = String::from_utf8(out.stdout).unwrap();
         assert!(body.contains(r#""schema":"ordinality.forge.v1""#));
@@ -421,6 +427,7 @@ fn all_six_commands_emit_valid_envelope_json_and_text() {
         assert!(body.contains(r#""ok":true"#));
         assert!(body.contains(r#""data":{"#));
     }
+    guard.assert_clean();
 }
 
 #[test]
