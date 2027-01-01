@@ -552,6 +552,10 @@ impl Drop for WorktreeGuard {
         );
         let _ = remove_dir_force(&self.path);
         let _ = run_git(Some(&self.mirror_dir), &["worktree", "prune"], None, false);
+        // A process spawned by another thread can briefly inherit this open
+        // description before exec closes it. Closing only our handle would
+        // leave that copy holding the shared lock after the guard is gone.
+        let _ = self._lease.unlock();
     }
 }
 
@@ -563,6 +567,9 @@ pub(crate) struct ScratchGuard {
 impl Drop for ScratchGuard {
     fn drop(&mut self) {
         let _ = remove_dir_force(&self.path);
+        if let Some(lease) = &self._lease {
+            let _ = lease.unlock();
+        }
     }
 }
 
@@ -816,4 +823,86 @@ pub(crate) fn remove_dir_force(path: &Path) -> Result<(), GitError> {
     }
     fs::remove_dir_all(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    struct Root(PathBuf);
+
+    impl Root {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "sup-lease-release-{}-{}",
+                std::process::id(),
+                NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn dropping_a_worktree_releases_its_lease_even_if_a_duplicate_handle_survives() {
+        let root = Root::new();
+        let lock_path = root.0.join("disposable.lock");
+        let lease = open_lock_file(&lock_path).unwrap();
+        lease.lock_shared().unwrap();
+        let inherited = lease.try_clone().unwrap();
+        let probe = open_lock_file(&lock_path).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        let path = root.0.join("worktree");
+        fs::create_dir(&path).unwrap();
+        let guard = WorktreeGuard {
+            mirror_dir: root.0.join("missing-mirror.git"),
+            path: path.clone(),
+            _lease: lease,
+        };
+        drop(guard);
+        assert!(!path.exists());
+        probe.try_lock().unwrap();
+        drop(inherited);
+    }
+
+    #[test]
+    fn dropping_scratch_releases_only_its_own_shared_lease() {
+        let root = Root::new();
+        let lock_path = root.0.join("disposable.lock");
+        let first = open_lock_file(&lock_path).unwrap();
+        let second = open_lock_file(&lock_path).unwrap();
+        first.lock_shared().unwrap();
+        second.lock_shared().unwrap();
+        let inherited = first.try_clone().unwrap();
+        let first_path = root.0.join("scratch-first");
+        let second_path = root.0.join("scratch-second");
+        fs::create_dir(&first_path).unwrap();
+        fs::create_dir(&second_path).unwrap();
+        let guard = ScratchGuard {
+            path: first_path,
+            _lease: Some(first),
+        };
+        let other = ScratchGuard {
+            path: second_path,
+            _lease: Some(second),
+        };
+        let probe = open_lock_file(&lock_path).unwrap();
+        drop(guard);
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(other);
+        probe.try_lock().unwrap();
+        drop(inherited);
+    }
 }

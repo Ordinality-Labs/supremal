@@ -1061,25 +1061,16 @@ pub fn export_bundle(
             digests.push(digest);
         }
         digests.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        let file_store = FilesystemFileStore::open(files_dir)?;
         for digest in digests {
-            let bytes = fs::read(files_dir.join(digest.as_str()))?;
-            let actual = sha256_hex(&bytes);
-            if actual != digest.as_str() {
-                return Err(StoreError::Backend {
-                    backend: "filesystem".into(),
-                    message: format!(
-                        "source file {} failed checksum verification (got {actual})",
-                        digest.as_str()
-                    ),
-                });
-            }
+            let bytes = file_store.get(&digest)?;
             let rel_path = format!("files/{}", digest.as_str());
             write_synced(&output_dir.join(&rel_path), &bytes)?;
             parts.push(BundlePart {
                 path: rel_path,
                 kind: "file".into(),
                 size_bytes: bytes.len() as u64,
-                sha256: actual,
+                sha256: digest.as_str().to_owned(),
             });
             file_count += 1;
         }
