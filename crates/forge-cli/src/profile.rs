@@ -65,6 +65,20 @@ fn execute(
     match (action, params) {
         ("connect", [value, ..]) => {
             let account = parse_account(value)?;
+            if let Some(client) = crate::client::ServeClient::connect(&database) {
+                let resp = client.post(
+                    "/api/v1/profile",
+                    &json!({
+                        "command": "connect",
+                        "account": account.to_string(),
+                        "gh_user": params.get(2).map(String::as_str),
+                    }),
+                )?;
+                if resp.is_ok() {
+                    return Ok(resp.data().clone());
+                }
+                return Err(resp.error_message().into());
+            }
             let transport = GhCliTransport::new(profile, account.clone())?;
             let mut store = SqliteStore::open(database)?;
             transport.connect_account(&mut store, params.get(2).map(String::as_str))?;
@@ -72,10 +86,24 @@ fn execute(
         }
         ("gh-config" | "disconnect", [value]) => {
             let account = parse_account(value)?;
-            let transport = GhCliTransport::new(profile.clone(), account.clone())?;
             if action == "gh-config" {
+                let _transport = GhCliTransport::new(profile.clone(), account.clone())?;
                 Ok(json!({ "account": account.to_string(), "path": profile.gh_config(&account) }))
+            } else if let Some(client) = crate::client::ServeClient::connect(&database) {
+                let resp = client.post(
+                    "/api/v1/profile",
+                    &json!({
+                        "command": "disconnect",
+                        "account": account.to_string(),
+                    }),
+                )?;
+                if resp.is_ok() {
+                    Ok(resp.data().clone())
+                } else {
+                    Err(resp.error_message().into())
+                }
             } else {
+                let transport = GhCliTransport::new(profile.clone(), account.clone())?;
                 let mut store = SqliteStore::open(database)?;
                 transport.disconnect_account(&mut store)?;
                 Ok(json!({ "account": account.to_string(), "active": false }))
@@ -83,6 +111,20 @@ fn execute(
         }
         ("bind", [repository, account]) => {
             let account = parse_account(account)?;
+            if let Some(client) = crate::client::ServeClient::connect(&database) {
+                let resp = client.post(
+                    "/api/v1/profile",
+                    &json!({
+                        "command": "bind",
+                        "repository": repository,
+                        "account": account.to_string(),
+                    }),
+                )?;
+                if resp.is_ok() {
+                    return Ok(resp.data().clone());
+                }
+                return Err(resp.error_message().into());
+            }
             SqliteStore::open(database)?.bind_repository(repository, &account)?;
             Ok(json!({ "account": account.to_string(), "repository": repository }))
         }
@@ -113,6 +155,21 @@ fn execute(
                 repository: repository.to_ascii_lowercase(),
                 payload,
             };
+            if let Some(client) = crate::client::ServeClient::connect(&database) {
+                let resp = client.post(
+                    "/api/v1/profile",
+                    &json!({
+                        "command": "cache",
+                        "account": row.account.to_string(),
+                        "repository": row.repository,
+                        "payload": row.payload,
+                    }),
+                )?;
+                if resp.is_ok() {
+                    return Ok(resp.data().clone());
+                }
+                return Err(resp.error_message().into());
+            }
             SqliteStore::open(database)?.cache_repository(&row)?;
             repository_json(row)
         }

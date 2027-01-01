@@ -214,6 +214,79 @@ fn now_ms() -> Result<i64, StoreError> {
 }
 
 fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
+    if let Some(client) = crate::client::ServeClient::connect(std::path::Path::new(path)) {
+        let payload = match &request {
+            Request::Set(scope, limits) => {
+                let (period, utc_day) = match scope.period {
+                    Period::AllTime => ("all_time", None),
+                    Period::Daily => ("daily", None),
+                    Period::Day(day) => ("day", Some(day)),
+                };
+                json!({
+                    "command": "set",
+                    "period": period,
+                    "utc_day_since_epoch": utc_day,
+                    "repository": scope.repository,
+                    "provider": scope.provider,
+                    "agent": scope.agent,
+                    "money": limits.money,
+                    "minutes": limits.minutes,
+                })
+            }
+            Request::List(day) => json!({
+                "command": "list",
+                "utc_day_since_epoch": day,
+            }),
+            Request::Credit(provider, account, credit, billed_jobs) => json!({
+                "command": "credit",
+                "provider": provider,
+                "account": account,
+                "credit": credit.map(|c| json!({
+                    "balance": c.balance,
+                    "expires_at_ms": c.expires_at_ms,
+                })),
+                "billed_jobs": billed_jobs,
+            }),
+            Request::Reserve(req) => json!({
+                "command": "reserve",
+                "id": req.id,
+                "repository": req.repository,
+                "provider": req.provider,
+                "account": req.account,
+                "agent": req.agent,
+                "money": req.list_money,
+                "minutes": req.minutes,
+                "quota_minutes": req.quota_minutes,
+            }),
+            Request::Status(id) => json!({ "command": "status", "id": id }),
+            Request::Approve(id, limits) => json!({
+                "command": "approve",
+                "id": id,
+                "money": limits.money,
+                "minutes": limits.minutes,
+            }),
+            Request::Deny(id) => json!({ "command": "deny", "id": id }),
+            Request::Cancel(id) => json!({ "command": "cancel", "id": id }),
+            Request::Settle(id, cost, net) => json!({
+                "command": "settle",
+                "id": id,
+                "money": cost.money,
+                "minutes": cost.minutes,
+                "net_money": net,
+            }),
+        };
+        let resp = client
+            .post("/api/v1/budget", &payload)
+            .map_err(|err| StoreError::Io(std::io::Error::other(err)))?;
+        if resp.is_ok() {
+            return Ok(resp.data().clone());
+        }
+        return if resp.status == 400 {
+            Err(StoreError::InvalidInput(resp.error_message()))
+        } else {
+            Err(StoreError::Io(std::io::Error::other(resp.error_message())))
+        };
+    }
     let mut store = BudgetStore::open(path)?;
     Ok(match request {
         Request::Set(scope, limits) => json!({ "id": store.set_budget(scope, limits)? }),

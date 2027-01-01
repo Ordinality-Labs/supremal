@@ -201,6 +201,22 @@ impl SqliteStore {
         Ok(AutomationFence(file))
     }
 
+    /// Write the emergency `.stopped` marker file immediately without touching SQLite.
+    pub fn latch_stop_marker(
+        path: &Path,
+        at_ms: i64,
+        operator: &str,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        if !path.is_file() {
+            return Err(StoreError::InvalidInput(format!(
+                "automation database does not exist or is not a file: {}",
+                path.display()
+            )));
+        }
+        set_marker(path, at_ms, operator, reason)
+    }
+
     /// Latch first, then synchronize with local dispatch. SQLite's own short
     /// writer lock serializes the revocation with an already-open service.
     /// The nested result distinguishes a durable latch from deferred cleanup.

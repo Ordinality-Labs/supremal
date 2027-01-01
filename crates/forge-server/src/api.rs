@@ -1,7 +1,9 @@
 //! Authenticated HTTP/1.1 on a literal loopback socket.
 
 mod actions;
+mod cli_writes;
 mod contract;
+pub mod discovery;
 pub(crate) mod http;
 #[cfg(test)]
 mod tests;
@@ -10,8 +12,8 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -36,6 +38,7 @@ pub struct Server {
     addr: SocketAddr,
     state: Arc<State>,
     thread: Option<JoinHandle<io::Result<()>>>,
+    discovery: Option<discovery::DiscoveryGuard>,
 }
 
 struct State {
@@ -43,8 +46,10 @@ struct State {
     origin: String,
     token: String,
     db: PathBuf,
+    canonical_db: PathBuf,
     storage: StorageConfig,
     stop: AtomicBool,
+    writer: Mutex<SqliteStore>,
     actions: Option<actions::Actions>,
 }
 
@@ -83,14 +88,18 @@ impl Server {
                 write!(token, "{byte:02x}").expect("write to String");
                 token
             });
-        drop(SqliteStore::open(db).map_err(io::Error::other)?);
+        let writer = SqliteStore::open(db).map_err(io::Error::other)?;
+        let canonical_db = discovery::canonical_db_path(db);
+        let discovery = discovery::DiscoveryGuard::write(&canonical_db, addr, &token)?;
         let state = Arc::new(State {
             host: addr.to_string(),
             origin: format!("http://{addr}"),
             token,
             db: db.to_owned(),
+            canonical_db,
             storage,
             stop: AtomicBool::new(false),
+            writer: Mutex::new(writer),
             actions,
         });
         let thread = {
@@ -103,7 +112,12 @@ impl Server {
             addr,
             state,
             thread: Some(thread),
+            discovery: Some(discovery),
         })
+    }
+
+    pub fn discovery_path(&self) -> Option<&Path> {
+        self.discovery.as_ref().map(discovery::DiscoveryGuard::path)
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -115,12 +129,16 @@ impl Server {
     }
 
     pub fn wait(mut self) -> io::Result<()> {
-        self.join()
+        let result = self.join();
+        drop(self.discovery.take());
+        result
     }
 
     pub fn shutdown(mut self) -> io::Result<()> {
         self.state.stop.store(true, Ordering::Relaxed);
-        self.join()
+        let result = self.join();
+        drop(self.discovery.take());
+        result
     }
 
     fn join(&mut self) -> io::Result<()> {
@@ -136,6 +154,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.state.stop.store(true, Ordering::Relaxed);
         let _ = self.join();
+        drop(self.discovery.take());
     }
 }
 
@@ -295,9 +314,15 @@ fn reply(
             .actions
             .as_ref()
             .map_or("local", actions::Actions::actor);
-        return crate::hosted_repo::reply(route, &state.db, actor, request, params, || {
-            request.body(stream, buffered)
-        });
+        return crate::hosted_repo::reply(
+            route,
+            &state.db,
+            Some(&state.writer),
+            actor,
+            request,
+            params,
+            || request.body(stream, buffered),
+        );
     }
     let page = match route {
         Next | Incidents | Claims | Actions | Reviews | ReviewDrafts => Some(Page::parse(&params)?),
@@ -311,6 +336,14 @@ fn reply(
         }
     };
     let value = match route {
+        Health => views::envelope(
+            "health",
+            true,
+            json!({
+                "pid": std::process::id(),
+                "db": state.canonical_db.to_string_lossy(),
+            }),
+        ),
         Trunk => views::trunk(),
         Next => views::next(page.map(|page| page.limit)),
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
@@ -364,7 +397,9 @@ fn reply(
         SaveReviewDraft => {
             let draft = parse_review_draft(&request.body(stream, buffered)?)
                 .map_err(|_| Fault::bad_request("invalid review draft"))?;
-            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
+            let store = state.writer.lock().map_err(|_| {
+                Fault::new(503, "store_unavailable", "the local store is unavailable")
+            })?;
             store.save_review_draft(&draft).map_err(Fault::store)?;
             views::envelope("reviews draft save", true, review_draft_json(&draft))
         }
@@ -373,7 +408,9 @@ fn reply(
                 .get("id")
                 .filter(|id| !id.trim().is_empty())
                 .ok_or_else(|| Fault::bad_request("review draft id is required"))?;
-            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
+            let store = state.writer.lock().map_err(|_| {
+                Fault::new(503, "store_unavailable", "the local store is unavailable")
+            })?;
             if !store.delete_review_draft(id).map_err(Fault::store)? {
                 return Err(Fault::new(404, "not_found", "unknown review draft"));
             }
@@ -392,6 +429,20 @@ fn reply(
             views::envelope("actions", true, page.expect("actions page").apply(items))
         }
         SubmitAction => return actions::submit(state, request, stream, buffered),
+        SubmitClaim => return cli_writes::submit_claim(state, request.body(stream, buffered)?),
+        AuthWrite => return cli_writes::auth(state, request.body(stream, buffered)?),
+        ProfileWrite => return cli_writes::profile(state, request.body(stream, buffered)?),
+        RehearsalCacheWrite => {
+            return cli_writes::rehearsal_cache(state, request.body(stream, buffered)?);
+        }
+        ResultsWrite => return cli_writes::results(state, request.body(stream, buffered)?),
+        RunnerWrite => return cli_writes::runner(state, request.body(stream, buffered)?),
+        RunnerReportWrite => {
+            return cli_writes::runner_report(state, request.body(stream, buffered)?);
+        }
+        BudgetWrite => return cli_writes::budget(state, request.body(stream, buffered)?),
+        StopWrite => return cli_writes::stop(state, request.body(stream, buffered)?),
+        ResumeWrite => return cli_writes::resume(state, request.body(stream, buffered)?),
         Events | Repos(_) => unreachable!(),
     };
     Ok((200, value))

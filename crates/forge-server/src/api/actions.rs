@@ -10,8 +10,8 @@ use forge_connect::action::{
 };
 use forge_core::account::AccountId;
 use forge_core::action::{ActionActors, ActionState};
+use forge_store::ActionRecord;
 use forge_store::profile::Profile;
-use forge_store::{ActionRecord, SqliteStore};
 use serde_json::{Value, json};
 
 use super::http::{Fault, Request, Result};
@@ -130,7 +130,10 @@ pub(super) fn submit(
     })?;
     let request = prepare(input, &actions.identity, key)?;
     let _lock = actions.serial.lock().map_err(|_| unavailable())?;
-    let mut store = SqliteStore::open(&state.db).map_err(Fault::store)?;
+    let mut store = state
+        .writer
+        .lock()
+        .map_err(|_| Fault::new(503, "store_unavailable", "the local store is unavailable"))?;
     if let Some(previous) = store
         .get_action_by_idempotency_key(key)
         .map_err(Fault::store)?

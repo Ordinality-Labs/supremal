@@ -41,6 +41,9 @@
     "/v1/repos/id/{id}/restore": {
       "post": { "operationId": "restoreHostedRepositoryById", "description": "Restores the permanent ID; optionally provide JSON new_name.", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{32}$" } }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
     },
+    "/api/v1/health": {
+      "get": { "operationId": "health", "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
     "/api/v1/trunk": {
       "get": { "operationId": "trunk", "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
     },
@@ -76,6 +79,11 @@
         "operationId": "claims",
         "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
         "responses": { "200": { "$ref": "#/components/responses/Page" }, "default": { "$ref": "#/components/responses/Error" } }
+      },
+      "post": {
+        "operationId": "submitClaim",
+        "description": "Execute a claim, delegation, heartbeat, release, or takeover mutation through the server's single writer.",
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
       }
     },
     "/api/v1/reviews": {
@@ -121,6 +129,69 @@
           "409": { "$ref": "#/components/responses/Error" },
           "default": { "$ref": "#/components/responses/Error" }
         }
+      }
+    },
+    "/api/v1/auth": {
+      "post": {
+        "operationId": "authWrite",
+        "description": "Persist, update, or delete local credential references through the server's single writer.",
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/profile": {
+      "post": {
+        "operationId": "profileWrite",
+        "description": "Execute profile connect, disconnect, bind, or cache mutations through the server's single writer.",
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/rehearsal/cache": {
+      "post": {
+        "operationId": "rehearsalCacheWrite",
+        "description": "Persist trial-merge rehearsal cache entries through the server's single writer.",
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/results": {
+      "post": {
+        "operationId": "resultsWrite",
+        "description": "Execute result applicability mutations (explain with reuse logging, declare-inputs, reuse-policy) through the server's single writer.",
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/runner": {
+      "post": {
+        "operationId": "runnerWrite",
+        "description": "Execute runner lifecycle, queue, lease, log, result, and status mutations through the server's single writer.",
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/runner/report": {
+      "post": {
+        "operationId": "runnerReportWrite",
+        "description": "Publish a runner result and record delivery state through the server's single writer.",
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/budget": {
+      "post": {
+        "operationId": "budgetWrite",
+        "description": "Execute budget set, credit, reserve, approve, deny, cancel, settle, list, or status operations through the server's single writer.",
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/stop": {
+      "post": {
+        "operationId": "stopAutomation",
+        "description": "Revoke active grants and claims and perform stop read-back through the server's single writer.",
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/resume": {
+      "post": {
+        "operationId": "resumeAutomation",
+        "description": "Resume automation after human confirmation through the server's single writer.",
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
       }
     },
     "/api/v1/events": {

@@ -6,10 +6,11 @@ use std::{
 
 use forge_connect::auth::{
     AuthError, CurlOAuthTransport, OAuthClock, OAuthConfig, OsCredentialStore, SignInPrompt,
-    ensure_valid_token, logout, sign_in,
+    ensure_valid_token, logout, logout_with, sign_in, sign_in_with,
 };
 use forge_core::auth::{CredentialRef, CredentialStatus, Provider, identity_scopes};
-use forge_store::SqliteStore;
+use forge_store::{SqliteStore, StoreError};
+use serde_json::json;
 
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, redact_secrets};
 
@@ -90,24 +91,58 @@ pub fn run(args: &[String]) -> ExitCode {
                 for permission in identity_scopes(provider) {
                     println!("{}", permission.explanation);
                 }
-                let row = sign_in(
-                    &config,
-                    &mut http,
-                    &mut secrets,
-                    &Clock,
-                    || SqliteStore::open(&path),
-                    |prompt| match prompt {
-                        SignInPrompt::Device {
-                            verification_url,
-                            user_code,
-                        } => {
-                            println!("Open {verification_url} and enter code {user_code}.");
-                        }
-                        SignInPrompt::Browser { authorization_url } => {
-                            println!("Open {authorization_url} in a browser on this machine.");
-                        }
-                    },
-                )?;
+                let prompt_fn = |prompt: SignInPrompt<'_>| match prompt {
+                    SignInPrompt::Device {
+                        verification_url,
+                        user_code,
+                    } => {
+                        println!("Open {verification_url} and enter code {user_code}.");
+                    }
+                    SignInPrompt::Browser { authorization_url } => {
+                        println!("Open {authorization_url} in a browser on this machine.");
+                    }
+                };
+                let row = if let Some(client) = crate::client::ServeClient::connect(&path) {
+                    sign_in_with(
+                        &config,
+                        &mut http,
+                        &mut secrets,
+                        &Clock,
+                        |provider, instance, user_id| {
+                            if !path.try_exists()? {
+                                return Ok(None);
+                            }
+                            SqliteStore::open_readonly(&path)?
+                                .credential_ref_for_account(provider, instance, user_id)
+                        },
+                        |row| {
+                            let resp = client
+                                .post(
+                                    "/api/v1/auth",
+                                    &json!({
+                                        "command": "save",
+                                        "credential": credential_json(row),
+                                    }),
+                                )
+                                .map_err(|err| StoreError::Io(std::io::Error::other(err)))?;
+                            if resp.is_ok() {
+                                Ok(())
+                            } else {
+                                Err(StoreError::Io(std::io::Error::other(resp.error_message())))
+                            }
+                        },
+                        prompt_fn,
+                    )?
+                } else {
+                    sign_in(
+                        &config,
+                        &mut http,
+                        &mut secrets,
+                        &Clock,
+                        || SqliteStore::open(&path),
+                        prompt_fn,
+                    )?
+                };
                 println!("{}", status_line(&row));
                 Ok(EXIT_OK)
             })
@@ -116,11 +151,25 @@ pub fn run(args: &[String]) -> ExitCode {
             if !path.try_exists().map_err(forge_store::StoreError::from)? {
                 return Ok(no_account(reference));
             }
-            let mut db = SqliteStore::open(&path)?;
-            let mut rows = if let Some(id) = reference {
-                db.credential_ref(id)?.into_iter().collect()
+            let remote = crate::client::ServeClient::connect(&path);
+            let mut local_db = if remote.is_none() {
+                Some(SqliteStore::open(&path)?)
             } else {
-                db.credential_refs()?
+                None
+            };
+            let mut rows = if let Some(db) = local_db.as_ref() {
+                if let Some(id) = reference {
+                    db.credential_ref(id)?.into_iter().collect()
+                } else {
+                    db.credential_refs()?
+                }
+            } else {
+                let reader = SqliteStore::open_readonly(&path)?;
+                if let Some(id) = reference {
+                    reader.credential_ref(id)?.into_iter().collect()
+                } else {
+                    reader.credential_refs()?
+                }
             };
             if rows.is_empty() {
                 return Ok(no_account(reference));
@@ -137,7 +186,25 @@ pub fn run(args: &[String]) -> ExitCode {
                         exit = EXIT_FAILED;
                         continue;
                     }
-                    db.update_credential_status(row)?;
+                    if let Some(client) = remote.as_ref() {
+                        let resp = client
+                            .post(
+                                "/api/v1/auth",
+                                &json!({
+                                    "command": "update-status",
+                                    "credential": credential_json(row),
+                                }),
+                            )
+                            .map_err(|err| StoreError::Io(std::io::Error::other(err)))?;
+                        if !resp.is_ok() {
+                            return Err(StoreError::Io(std::io::Error::other(
+                                resp.error_message(),
+                            ))
+                            .into());
+                        }
+                    } else if let Some(db) = local_db.as_mut() {
+                        db.update_credential_status(row)?;
+                    }
                 }
                 println!("{}", status_line(row));
                 if row.status != CredentialStatus::Active {
@@ -151,11 +218,30 @@ pub fn run(args: &[String]) -> ExitCode {
             if !path.try_exists().map_err(forge_store::StoreError::from)? {
                 return Ok(no_account(reference));
             }
-            let mut db = SqliteStore::open(&path)?;
-            let Some(row) = db.credential_ref(id)? else {
-                return Ok(no_account(reference));
-            };
-            logout(&mut db, &row, &mut secrets)?;
+            if let Some(client) = crate::client::ServeClient::connect(&path) {
+                let Some(row) = SqliteStore::open_readonly(&path)?.credential_ref(id)? else {
+                    return Ok(no_account(reference));
+                };
+                logout_with(&row, &mut secrets, |cred_id| {
+                    let resp = client
+                        .post(
+                            "/api/v1/auth",
+                            &json!({ "command": "delete", "id": cred_id }),
+                        )
+                        .map_err(|err| StoreError::Io(std::io::Error::other(err)))?;
+                    if resp.is_ok() {
+                        Ok(())
+                    } else {
+                        Err(StoreError::Io(std::io::Error::other(resp.error_message())))
+                    }
+                })?;
+            } else {
+                let mut db = SqliteStore::open(&path)?;
+                let Some(row) = db.credential_ref(id)? else {
+                    return Ok(no_account(reference));
+                };
+                logout(&mut db, &row, &mut secrets)?;
+            }
             println!(
                 "Signed out locally. To revoke access on the host, remove the app's authorization there."
             );
@@ -167,6 +253,22 @@ pub fn run(args: &[String]) -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(err) => failure(&err),
     }
+}
+
+fn credential_json(row: &CredentialRef) -> serde_json::Value {
+    json!({
+        "id": row.id,
+        "provider": row.provider.as_str(),
+        "instance": row.instance,
+        "provider_user_id": row.provider_user_id,
+        "login": row.login,
+        "scopes": row.scopes,
+        "store_backend": row.store_backend,
+        "status": row.status.as_str(),
+        "expires_at_ms": row.expires_at_ms,
+        "created_at_ms": row.created_at_ms,
+        "updated_at_ms": row.updated_at_ms,
+    })
 }
 
 fn failure(err: &AuthError) -> ExitCode {

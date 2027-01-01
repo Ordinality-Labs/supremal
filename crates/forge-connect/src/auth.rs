@@ -363,6 +363,38 @@ pub fn sign_in(
     open_database: impl FnOnce() -> Result<SqliteStore, StoreError>,
     prompt: impl FnOnce(SignInPrompt<'_>),
 ) -> Result<CredentialRef, AuthError> {
+    let db_slot: std::cell::RefCell<Option<SqliteStore>> = std::cell::RefCell::new(None);
+    let mut open = Some(open_database);
+    sign_in_with(
+        cfg,
+        http,
+        secrets,
+        clock,
+        |provider, instance, user_id| {
+            let open_fn = open.take().expect("open_database called once");
+            let db = open_fn()?;
+            let previous = db.credential_ref_for_account(provider, instance, user_id)?;
+            *db_slot.borrow_mut() = Some(db);
+            Ok(previous)
+        },
+        |row| {
+            let mut slot = db_slot.borrow_mut();
+            let db = slot.as_mut().expect("database opened before save");
+            db.save_credential_ref(row)
+        },
+        prompt,
+    )
+}
+
+pub fn sign_in_with(
+    cfg: &OAuthConfig,
+    http: &mut impl OAuthHttpTransport,
+    secrets: &mut impl CredentialStore,
+    clock: &impl OAuthClock,
+    mut lookup_previous: impl FnMut(Provider, &str, &str) -> Result<Option<CredentialRef>, StoreError>,
+    mut save_row: impl FnMut(&CredentialRef) -> Result<(), StoreError>,
+    prompt: impl FnOnce(SignInPrompt<'_>),
+) -> Result<CredentialRef, AuthError> {
     let id = loopback::random_id().map(|suffix| format!("cred_{suffix}"))?;
     let probe = SecretString::new("supremal-store-check".to_owned());
     secrets.put(&id, &probe)?;
@@ -372,8 +404,7 @@ pub fn sign_in(
         Flow::LoopbackPkce => loopback::flow(cfg, http, clock, prompt)?,
     };
     let account = verify_account_on_host(cfg, http, &tokens)?.ok_or(AuthError::Denied)?;
-    let mut db = open_database()?;
-    let previous = db.credential_ref_for_account(cfg.provider, &cfg.instance, &account.id)?;
+    let previous = lookup_previous(cfg.provider, &cfg.instance, &account.id)?;
     if previous
         .as_ref()
         .is_some_and(|row| row.store_backend != secrets.backend())
@@ -395,7 +426,7 @@ pub fn sign_in(
         updated_at_ms: now,
     };
     secrets.put(&row.id, &tokens.encode(cfg))?;
-    if let Err(err) = db.save_credential_ref(&row) {
+    if let Err(err) = save_row(&row) {
         if previous.is_none() {
             secrets.delete(&row.id)?;
         }
@@ -492,11 +523,19 @@ pub fn logout(
     row: &CredentialRef,
     secrets: &mut impl CredentialStore,
 ) -> Result<(), AuthError> {
+    logout_with(row, secrets, |id| db.delete_credential_ref(id))
+}
+
+pub fn logout_with(
+    row: &CredentialRef,
+    secrets: &mut impl CredentialStore,
+    delete_row: impl FnOnce(&str) -> Result<(), StoreError>,
+) -> Result<(), AuthError> {
     if row.store_backend != secrets.backend() {
         return Err(AuthError::StoreUnavailable);
     }
     match secrets.delete(&row.id) {
-        Ok(()) | Err(AuthError::SecretMissing) => Ok(db.delete_credential_ref(&row.id)?),
+        Ok(()) | Err(AuthError::SecretMissing) => Ok(delete_row(&row.id)?),
         Err(err) => Err(err),
     }
 }

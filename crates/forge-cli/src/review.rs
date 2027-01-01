@@ -100,12 +100,46 @@ fn parse(args: &[String]) -> Option<Options> {
 
 impl Options {
     fn execute(&self) -> Result<(u8, Value), StoreError> {
+        let id = || self.values["id"].as_str().expect("parsed id");
+        if matches!(self.command, Command::Save | Command::Delete)
+            && let Some(client) = crate::client::ServeClient::connect(&self.path)
+        {
+            match self.command {
+                Command::Save => {
+                    let draft = parse_review_draft(&self.values)?;
+                    let resp = client
+                        .post("/api/v1/reviews/drafts", &self.values)
+                        .map_err(StoreError::InvalidInput)?;
+                    if resp.is_ok() {
+                        return Ok((EXIT_OK, resp.data().clone()));
+                    }
+                    return Err(StoreError::InvalidInput(format!(
+                        "draft {}: {}",
+                        draft.id,
+                        resp.error_message()
+                    )));
+                }
+                Command::Delete => {
+                    let query_id = crate::client::percent_encode(id());
+                    let resp = client
+                        .delete(&format!("/api/v1/reviews/drafts?id={query_id}"))
+                        .map_err(StoreError::InvalidInput)?;
+                    if resp.is_ok() {
+                        return Ok((EXIT_OK, resp.data().clone()));
+                    }
+                    if resp.status == 404 {
+                        return Ok((EXIT_FAILED, json!({"error": "unknown review draft"})));
+                    }
+                    return Err(StoreError::InvalidInput(resp.error_message()));
+                }
+                _ => unreachable!(),
+            }
+        }
         let store = if matches!(self.command, Command::Save | Command::Delete) {
             SqliteStore::open(&self.path)?
         } else {
             SqliteStore::open_readonly(&self.path)?
         };
-        let id = || self.values["id"].as_str().expect("parsed id");
         let result = match self.command {
             Command::Inbox => {
                 json!({"items": store.list_review_items()?.iter().map(review_item_json).collect::<Vec<_>>()})

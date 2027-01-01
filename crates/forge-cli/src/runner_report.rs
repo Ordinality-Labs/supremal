@@ -140,11 +140,44 @@ fn report(
         Host::GitLab => Authorization::GitLabToken(&token),
         Host::Forgejo => Authorization::ForgejoToken(&token),
     };
-    let store = match store_override {
+    let store_path = match store_override {
         Some(path) => path,
         None => field(&target, "store")?,
     };
-    let mut store = SqliteStore::open(store)?;
+    if let Some(client) = crate::client::ServeClient::connect(Path::new(store_path)) {
+        let resp = client
+            .post(
+                "/api/v1/runner/report",
+                &json!({
+                    "host": field(&target, "host")?,
+                    "trust_class": field(&target, "trust_class")?,
+                    "conclusion": field(&result, "conclusion")?,
+                    "attempt": attempt,
+                    "origin": field(&target, "origin")?,
+                    "repository": field(&target, "repository")?,
+                    "source_ref": target.get("source_ref").and_then(Value::as_str),
+                    "tested_commit": field(&result, "commit")?,
+                    "tested_tree": field(&result, "tree")?,
+                    "check": field(&target, "check")?,
+                    "log_url": field(&result, "log_url")?,
+                    "current_commit": commit,
+                    "current_tree": tree,
+                    "token": token,
+                    "installation_id": target["installation_id"].as_u64(),
+                }),
+            )
+            .map_err(std::io::Error::other)?;
+        if !resp.is_ok() {
+            return Err(resp.error_message().into());
+        }
+        return match resp.data()["outcome"].as_str() {
+            Some("delivered") => Ok(Outcome::Delivered),
+            Some("already_delivered") => Ok(Outcome::AlreadyDelivered),
+            Some("superseded") => Ok(Outcome::Superseded),
+            _ => Err("invalid runner report outcome from sup serve".into()),
+        };
+    }
+    let mut store = SqliteStore::open(store_path)?;
     Ok(publish(
         &mut store,
         &mut CurlTransport,

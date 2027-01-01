@@ -9,6 +9,7 @@ mod browse;
 mod budget;
 mod claim;
 mod classify;
+mod client;
 mod diff;
 mod export;
 mod fixture;

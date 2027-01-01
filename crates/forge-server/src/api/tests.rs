@@ -112,7 +112,7 @@ fn hosted_repo_reads_allow_session_actor_names_with_spaces() {
     .unwrap();
     assert_eq!(get(&server, "/v1/repos")["data"]["items"], json!([]));
 
-    let mut store = SqliteStore::open(profile.database()).unwrap();
+    let mut store = server.state.writer.lock().unwrap();
     for (name, visibility) in [
         ("Public", RepoVisibility::Public),
         ("Private", RepoVisibility::Private),
@@ -289,7 +289,20 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
                 status,
                 match (method.as_str(), path.as_str()) {
                     ("post", "/api/v1/actions") | ("delete", "/api/v1/reviews/drafts") => 400,
-                    ("post", "/api/v1/reviews/drafts") => 415,
+                    (
+                        "post",
+                        "/api/v1/reviews/drafts"
+                        | "/api/v1/claims"
+                        | "/api/v1/auth"
+                        | "/api/v1/profile"
+                        | "/api/v1/rehearsal/cache"
+                        | "/api/v1/results"
+                        | "/api/v1/runner"
+                        | "/api/v1/runner/report"
+                        | "/api/v1/budget"
+                        | "/api/v1/stop"
+                        | "/api/v1/resume",
+                    ) => 415,
                     ("post", "/v1/repos" | "/v1/repos/local/missing/rename") => 415,
                     (_, path) if path.starts_with("/v1/repos/") => 404,
                     _ => 200,
@@ -339,7 +352,10 @@ fn hosted_repository_lifecycle_and_private_lookup() {
         (status, serde_json::from_str::<Value>(&body).unwrap())
     };
     assert_eq!(get(&server, "/v1/repos")["data"]["items"], json!([]));
-    SqliteStore::open(&db.0)
+    server
+        .state
+        .writer
+        .lock()
         .unwrap()
         .create_hosted_repo(
             "alice",
@@ -598,8 +614,10 @@ fn events_catch_up_follow_disconnect_resume_and_shutdown() {
             head(&server, "GET", "/api/v1/events")
         ),
     ));
-    let mut store = SqliteStore::open(&db.0).unwrap();
-    append(&mut store, "three");
+    {
+        let mut store = server.state.writer.lock().unwrap();
+        append(&mut store, "three");
+    }
     let mut line = String::new();
     loop {
         line.clear();
@@ -611,8 +629,11 @@ fn events_catch_up_follow_disconnect_resume_and_shutdown() {
     assert_eq!(line, "id: 3\n");
     live.get_ref().shutdown(Shutdown::Both).unwrap();
     drop(live);
-    append(&mut store, "four");
-    append(&mut store, "five");
+    {
+        let mut store = server.state.writer.lock().unwrap();
+        append(&mut store, "four");
+        append(&mut store, "five");
+    }
     for (target, headers) in [
         ("/api/v1/events?once=1&after=3", ""),
         ("/api/v1/events?once=1&after=0", "Last-Event-ID: 3\r\n"),
@@ -759,7 +780,7 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     let mut input = json!({"kind":"add_label","repository":"org/repo","subject":"pull/42","expected_revision":"head","label":"ready"});
     assert_eq!(post(&server, "no-grant", &input).0, 403);
     assert_eq!(sends.load(Ordering::Relaxed), 0);
-    let mut store = SqliteStore::open(&db.0).unwrap();
+    let mut store = server.state.writer.lock().unwrap();
     forge_connect::action::ActionPipeline::new(&mut store, &Mock(Arc::clone(&sends)))
         .create_grant(
             &Grant {
@@ -817,4 +838,173 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn server_holds_single_writer_and_manages_discovery_file() {
+    let db = Database::new();
+    let server = db.bind();
+
+    // Direct SqliteStore::open must fail with WriterLocked while server is running.
+    let err = SqliteStore::open(&db.0).err().unwrap();
+    assert!(
+        matches!(err, forge_store::StoreError::WriterLocked { .. }),
+        "expected WriterLocked, got {err:?}"
+    );
+
+    // Discovery file exists with expected fields and owner-only permissions on Unix.
+    let disc_path = discovery::discovery_path(&db.0);
+    assert!(disc_path.is_file());
+    let info = discovery::read_discovery(&db.0).expect("readable discovery file");
+    assert_eq!(info.address, server.local_addr());
+    assert_eq!(info.pid, std::process::id());
+    assert_eq!(info.db, discovery::canonical_db_path(&db.0));
+    assert_eq!(info.session_token, server.session_token());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&disc_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "discovery file must be 0600, got {mode:o}");
+    }
+
+    // Health endpoint confirms liveness and DB path.
+    let health = get(&server, "/api/v1/health");
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["data"]["pid"], std::process::id());
+
+    // Clean shutdown removes discovery file and releases writer lock.
+    server.shutdown().unwrap();
+    assert!(!disc_path.exists());
+    assert!(SqliteStore::open(&db.0).is_ok());
+}
+
+#[test]
+fn concurrent_review_draft_and_action_writes_succeed_without_503() {
+    struct FastTransport;
+    impl ActionTransport for FastTransport {
+        fn read_revision(
+            &self,
+            _repository: &str,
+            _subject: &str,
+        ) -> std::result::Result<String, TransportError> {
+            Ok("head".into())
+        }
+        fn send(
+            &self,
+            _preview: &ActionPreview,
+            _dispatch: Dispatch<'_>,
+        ) -> std::result::Result<String, TransportError> {
+            Ok("sent".into())
+        }
+        fn read_effect_applied(
+            &self,
+            _preview: &ActionPreview,
+        ) -> std::result::Result<bool, TransportError> {
+            Ok(true)
+        }
+    }
+
+    let db = Database::new();
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(actions::Actions::new(
+            ActionIdentity {
+                actor: "bot".into(),
+                account: "github:github.com:42".into(),
+            },
+            Box::new(FastTransport),
+        )),
+    )
+    .unwrap();
+
+    {
+        let mut store = server.state.writer.lock().unwrap();
+        forge_connect::action::ActionPipeline::new(&mut store, &FastTransport)
+            .create_grant(
+                &Grant {
+                    id: "concurrent-grant".into(),
+                    actor: "bot".into(),
+                    repository: "org/repo".into(),
+                    max_class: ActionClass::A1,
+                    kinds: vec![ActionKind::AddLabel],
+                    expires_at_ms: i64::MAX,
+                    rate_limit_count: 100,
+                    rate_limit_window_ms: 60000,
+                    issued_by: "alice".into(),
+                    issued_by_role: ActorRole::Human,
+                },
+                claims::now_ms(),
+            )
+            .unwrap();
+    }
+
+    let addr = server.local_addr();
+    let token = server.session_token().to_owned();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+
+    let b1 = Arc::clone(&barrier);
+    let t1 = token.clone();
+    let draft_thread = thread::spawn(move || {
+        b1.wait();
+        let body = json!({
+            "id": "concurrent-draft",
+            "provider": "github",
+            "instance": "github.com",
+            "account": "reviewer",
+            "repository": "org/repo",
+            "change": "42",
+            "revision": "rev1",
+            "body": "LGTM"
+        })
+        .to_string();
+        let req = format!(
+            "POST /api/v1/reviews/drafts HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {t1}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let status: u16 = raw.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, raw)
+    });
+
+    let b2 = Arc::clone(&barrier);
+    let t2 = token;
+    let action_thread = thread::spawn(move || {
+        b2.wait();
+        let body = json!({
+            "kind": "add_label",
+            "repository": "org/repo",
+            "subject": "pull/42",
+            "expected_revision": "head",
+            "label": "ready",
+            "grant_id": "concurrent-grant"
+        })
+        .to_string();
+        let req = format!(
+            "POST /api/v1/actions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {t2}\r\nIdempotency-Key: concurrent-key-1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let status: u16 = raw.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, raw)
+    });
+
+    let (draft_status, draft_raw) = draft_thread.join().unwrap();
+    let (action_status, action_raw) = action_thread.join().unwrap();
+    assert_eq!(draft_status, 200, "draft failed: {draft_raw}");
+    assert_eq!(action_status, 200, "action failed: {action_raw}");
+    server.shutdown().unwrap();
 }

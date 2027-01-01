@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -8,7 +9,7 @@ use serde_json::{Value, json};
 use crate::SCHEMA;
 
 const MAX_HEAD: usize = 8192;
-const MAX_BODY: usize = 8192;
+const MAX_BODY: usize = 16 * 1024 * 1024;
 const READ_BUDGET: Duration = Duration::from_secs(2);
 
 pub(crate) type Result<T> = std::result::Result<T, Fault>;
@@ -16,18 +17,25 @@ pub(crate) type Result<T> = std::result::Result<T, Fault>;
 pub(crate) struct Fault {
     pub status: u16,
     code: &'static str,
-    message: &'static str,
+    message: Cow<'static, str>,
     retryable: bool,
+    details: Option<Value>,
 }
 
 impl Fault {
-    pub fn new(status: u16, code: &'static str, message: &'static str) -> Self {
+    pub fn new(status: u16, code: &'static str, message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             status,
             code,
-            message,
+            message: message.into(),
             retryable: matches!(status, 408 | 503),
+            details: None,
         }
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
     }
 
     pub fn non_retryable(mut self) -> Self {
@@ -35,7 +43,7 @@ impl Fault {
         self
     }
 
-    pub fn bad_request(message: &'static str) -> Self {
+    pub fn bad_request(message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(400, "invalid_request", message)
     }
 
@@ -44,10 +52,16 @@ impl Fault {
     }
 
     pub fn json(&self) -> Value {
-        json!({"schema": SCHEMA, "ok": false, "error": {
-            "code": self.code, "message": self.message, "status": self.status,
-            "retryable": self.retryable
-        }})
+        let mut error = json!({
+            "code": self.code,
+            "message": self.message,
+            "status": self.status,
+            "retryable": self.retryable,
+        });
+        if let Some(details) = &self.details {
+            error["details"] = details.clone();
+        }
+        json!({"schema": SCHEMA, "ok": false, "error": error})
     }
 }
 

@@ -10,6 +10,7 @@ pub fn openapi_document() -> Value {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Route<'a> {
+    Health,
     Trunk,
     Next,
     Why,
@@ -17,12 +18,22 @@ pub(super) enum Route<'a> {
     Doctor,
     Landing,
     Claims,
+    SubmitClaim,
     Reviews,
     ReviewDrafts,
     SaveReviewDraft,
     DeleteReviewDraft,
     Actions,
     SubmitAction,
+    AuthWrite,
+    ProfileWrite,
+    RehearsalCacheWrite,
+    ResultsWrite,
+    RunnerWrite,
+    RunnerReportWrite,
+    BudgetWrite,
+    StopWrite,
+    ResumeWrite,
     Events,
     OpenApi,
     Repos(crate::hosted_repo::Route<'a>),
@@ -34,11 +45,13 @@ pub(super) fn route<'a>(method: &str, path: &'a str) -> Result<Route<'a>> {
         return route.map(Repos);
     }
     let route = match path {
+        "/api/v1/health" => Health,
         "/api/v1/trunk" => Trunk,
         "/api/v1/next" => Next,
         "/api/v1/incidents" => Incidents,
         "/api/v1/doctor" => Doctor,
         "/api/v1/report/landing" => Landing,
+        "/api/v1/claims" if method == "POST" => return Ok(SubmitClaim),
         "/api/v1/claims" => Claims,
         "/api/v1/reviews" => Reviews,
         "/api/v1/reviews/drafts" if method == "POST" => return Ok(SaveReviewDraft),
@@ -46,6 +59,30 @@ pub(super) fn route<'a>(method: &str, path: &'a str) -> Result<Route<'a>> {
         "/api/v1/reviews/drafts" => ReviewDrafts,
         "/api/v1/actions" if method == "POST" => return Ok(SubmitAction),
         "/api/v1/actions" => Actions,
+        "/api/v1/auth" if method == "POST" => return Ok(AuthWrite),
+        "/api/v1/profile" if method == "POST" => return Ok(ProfileWrite),
+        "/api/v1/rehearsal/cache" if method == "POST" => return Ok(RehearsalCacheWrite),
+        "/api/v1/results" if method == "POST" => return Ok(ResultsWrite),
+        "/api/v1/runner" if method == "POST" => return Ok(RunnerWrite),
+        "/api/v1/runner/report" if method == "POST" => return Ok(RunnerReportWrite),
+        "/api/v1/budget" if method == "POST" => return Ok(BudgetWrite),
+        "/api/v1/stop" if method == "POST" => return Ok(StopWrite),
+        "/api/v1/resume" if method == "POST" => return Ok(ResumeWrite),
+        "/api/v1/auth"
+        | "/api/v1/profile"
+        | "/api/v1/rehearsal/cache"
+        | "/api/v1/results"
+        | "/api/v1/runner"
+        | "/api/v1/runner/report"
+        | "/api/v1/budget"
+        | "/api/v1/stop"
+        | "/api/v1/resume" => {
+            return Err(Fault::new(
+                405,
+                "method_not_allowed",
+                "method not supported on this path",
+            ));
+        }
         "/api/v1/events" => Events,
         "/api/v1/openapi.json" => OpenApi,
         path if path

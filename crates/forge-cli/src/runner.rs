@@ -28,6 +28,7 @@ enum Error {
     Input(&'static str),
     Store(forge_store::StoreError),
     Runner(RunnerStoreError),
+    Remote(u8, String),
 }
 
 impl From<RunnerStoreError> for Error {
@@ -59,6 +60,7 @@ pub fn run(args: &[String]) -> ExitCode {
                 Error::Store(err) => (EXIT_UNREADABLE, err.to_string()),
                 Error::Runner(RunnerStoreError::Store(err)) => (EXIT_UNREADABLE, err.to_string()),
                 Error::Runner(err) => (EXIT_FAILED, err.to_string()),
+                Error::Remote(exit, message) => (exit, message),
             };
             (
                 exit,
@@ -110,6 +112,9 @@ fn execute(args: &[String]) -> Result<Value, Error> {
     let (command, args) = args.split_first().ok_or(Error::Usage)?;
     let Options { store, positional } = parse_options(args).ok_or(Error::Usage)?;
     let path = store.unwrap_or(DEFAULT_STORE_PATH);
+    if let Some(client) = crate::client::ServeClient::connect(std::path::Path::new(path)) {
+        return execute_remote(&client, command, &positional);
+    }
     let open = || SqliteStore::open(path).map_err(Error::Store);
     match (command.as_str(), positional.as_slice()) {
         ("register", [id, trust, platform, arch, tools @ ..]) => {
@@ -248,6 +253,105 @@ fn enqueue(
         protected_approved: flag("protected_approved")?,
     };
     Ok(wire::job(&store.enqueue_runner_job(spec)?))
+}
+
+fn execute_remote(
+    client: &crate::client::ServeClient,
+    command: &str,
+    positional: &[&str],
+) -> Result<Value, Error> {
+    let payload = match (command, positional) {
+        ("register", [id, trust, platform, arch, tools @ ..]) => {
+            wire::parse_trust(trust).ok_or(Error::Usage)?;
+            json!({
+                "command": "register",
+                "id": id,
+                "trust": trust,
+                "platform": platform,
+                "arch": arch,
+                "tools": tools,
+            })
+        }
+        ("approve" | "drain" | "revoke", [id]) => json!({ "command": command, "id": id }),
+        ("list", []) => json!({ "command": "list" }),
+        ("enqueue", [trunk]) => json!({
+            "command": "enqueue",
+            "trunk": read_json(trunk)?,
+        }),
+        ("enqueue", [trunk, change]) => json!({
+            "command": "enqueue",
+            "trunk": read_json(trunk)?,
+            "change": read_json(change)?,
+        }),
+        ("lease", [runner, duration]) => json!({
+            "command": "lease",
+            "runner": runner,
+            "duration_ms": positive_number(duration)?,
+        }),
+        ("renew", [runner, job, fence, duration]) => {
+            let c = claim(runner, job, fence)?;
+            json!({
+                "command": "renew",
+                "runner": c.runner_id,
+                "job": c.job_id,
+                "fence": c.fence,
+                "duration_ms": positive_number(duration)?,
+            })
+        }
+        ("log", [runner, job, fence, stream, text]) => {
+            let c = claim(runner, job, fence)?;
+            wire::parse_stream(stream).ok_or(Error::Usage)?;
+            json!({
+                "command": "log",
+                "runner": c.runner_id,
+                "job": c.job_id,
+                "fence": c.fence,
+                "stream": stream,
+                "text": text,
+            })
+        }
+        ("result", [runner, job, fence, outcome, files @ ..]) => {
+            let c = claim(runner, job, fence)?;
+            wire::parse_outcome(outcome).ok_or(Error::Usage)?;
+            let mut artifacts = Vec::with_capacity(files.len());
+            for file_path in files {
+                let path = std::path::Path::new(file_path);
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or(Error::Usage)?;
+                let bytes =
+                    fs::read(path).map_err(|_| Error::Input("could not read artifact file"))?;
+                artifacts.push(json!({
+                    "name": name,
+                    "content_base64": crate::client::encode_base64(&bytes),
+                }));
+            }
+            json!({
+                "command": "result",
+                "runner": c.runner_id,
+                "job": c.job_id,
+                "fence": c.fence,
+                "outcome": outcome,
+                "artifacts": artifacts,
+            })
+        }
+        ("status", []) => json!({ "command": "status" }),
+        ("status", [id]) => json!({ "command": "status", "job": id }),
+        _ => return Err(Error::Usage),
+    };
+    let resp = client
+        .post("/api/v1/runner", &payload)
+        .map_err(|err| Error::Remote(EXIT_UNREADABLE, err))?;
+    if resp.is_ok() {
+        return Ok(resp.data().clone());
+    }
+    let exit = match resp.status {
+        400 => EXIT_USAGE,
+        503 => EXIT_UNREADABLE,
+        _ => EXIT_FAILED,
+    };
+    Err(Error::Remote(exit, resp.error_message()))
 }
 
 fn read_json(path: &str) -> Result<Value, Error> {

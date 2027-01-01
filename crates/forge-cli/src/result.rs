@@ -102,6 +102,33 @@ impl Command {
                     };
                     if reuse_enabled {
                         drop(store);
+                        if let Some(client) = crate::client::ServeClient::connect(path) {
+                            let resp = client
+                                .post(
+                                    "/api/v1/results",
+                                    &json!({
+                                        "command": "explain",
+                                        "result": value["result"],
+                                        "candidate": value["candidate"],
+                                    }),
+                                )
+                                .map_err(|err| StoreError::Io(std::io::Error::other(err)))?;
+                            if resp.is_ok() {
+                                let data = resp.data();
+                                let exit = u8::try_from(
+                                    data["exit_code"].as_u64().unwrap_or(u64::from(EXIT_OK)),
+                                )
+                                .unwrap_or(EXIT_FAILED);
+                                let message =
+                                    data["message"].as_str().unwrap_or_default().to_owned();
+                                return Ok((exit, data["result"].clone(), message));
+                            }
+                            return if resp.status == 400 {
+                                Err(StoreError::InvalidInput(resp.error_message()))
+                            } else {
+                                Err(StoreError::Io(std::io::Error::other(resp.error_message())))
+                            };
+                        }
                         SqliteStore::open(path)?.explain_result(&result, &candidate)?
                     } else {
                         store.explain_result(&result, &candidate)?
@@ -117,6 +144,39 @@ impl Command {
                 let value = read_input(input)?;
                 let declaration = parse_declaration(&value["declaration"])?;
                 let history = parse_history(&value["history"])?;
+                if let Some(client) = crate::client::ServeClient::connect(path) {
+                    let resp = client
+                        .post(
+                            "/api/v1/results",
+                            &json!({
+                                "command": "declare-inputs",
+                                "declaration": value["declaration"],
+                                "history": value["history"],
+                            }),
+                        )
+                        .map_err(|err| StoreError::Io(std::io::Error::other(err)))?;
+                    if resp.is_ok() {
+                        return Ok((
+                            EXIT_OK,
+                            resp.data().clone(),
+                            format!("Saved input declaration for {}", declaration.check_name),
+                        ));
+                    }
+                    if resp.status == 409
+                        && let Some(details) = resp.error_details()
+                    {
+                        let message = details["error"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| resp.error_message());
+                        return Ok((EXIT_FAILED, details.clone(), message));
+                    }
+                    return if resp.status == 400 {
+                        Err(StoreError::InvalidInput(resp.error_message()))
+                    } else {
+                        Err(StoreError::Io(std::io::Error::other(resp.error_message())))
+                    };
+                }
                 let store = SqliteStore::open(path)?;
                 match store.save_check_input_declaration(&declaration, &history) {
                     Ok(()) => {}
@@ -145,7 +205,27 @@ impl Command {
             Self::ReusePolicy { check, enable } => {
                 let policy = if let Some(enabled) = enable {
                     let policy = ReusePolicy { enabled: *enabled };
-                    SqliteStore::open(path)?.set_result_reuse_policy(check, policy)?;
+                    if let Some(client) = crate::client::ServeClient::connect(path) {
+                        let resp = client
+                            .post(
+                                "/api/v1/results",
+                                &json!({
+                                    "command": "reuse-policy",
+                                    "check": check,
+                                    "enabled": enabled,
+                                }),
+                            )
+                            .map_err(|err| StoreError::Io(std::io::Error::other(err)))?;
+                        if !resp.is_ok() {
+                            return if resp.status == 400 {
+                                Err(StoreError::InvalidInput(resp.error_message()))
+                            } else {
+                                Err(StoreError::Io(std::io::Error::other(resp.error_message())))
+                            };
+                        }
+                    } else {
+                        SqliteStore::open(path)?.set_result_reuse_policy(check, policy)?;
+                    }
                     policy
                 } else {
                     open_readonly(path)?

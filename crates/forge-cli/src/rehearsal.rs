@@ -147,8 +147,8 @@ fn run_local(
         Ok(inputs) => inputs,
         Err(error) => return failure(command, options.json, EXIT_UNREADABLE, &error.to_string()),
     };
-    let mut cache = match options.db.as_ref().map(SqliteStore::open).transpose() {
-        Ok(store) => store.map(PersistentCache::new),
+    let mut cache = match options.db.as_deref().map(PersistentCache::open).transpose() {
+        Ok(cache) => cache,
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
     let limits = RehearsalLimits {
@@ -809,8 +809,16 @@ fn output_next(
     ExitCode::from(if partial { EXIT_INCOMPLETE } else { EXIT_OK })
 }
 
+enum CacheBackend {
+    Direct(SqliteStore),
+    Remote {
+        reader: Option<SqliteStore>,
+        client: crate::client::ServeClient,
+    },
+}
+
 struct PersistentCache {
-    store: SqliteStore,
+    backend: CacheBackend,
     pending: Vec<PendingMerge>,
 }
 
@@ -835,11 +843,21 @@ fn store_key(key: CacheKey<'_>) -> RehearsalKey<'_> {
 }
 
 impl PersistentCache {
-    fn new(store: SqliteStore) -> Self {
-        Self {
-            store,
+    fn open(path: &Path) -> Result<Self, forge_store::StoreError> {
+        let backend = if let Some(client) = crate::client::ServeClient::connect(path) {
+            let reader = if path.try_exists()? {
+                Some(SqliteStore::open_readonly(path)?)
+            } else {
+                None
+            };
+            CacheBackend::Remote { reader, client }
+        } else {
+            CacheBackend::Direct(SqliteStore::open(path)?)
+        };
+        Ok(Self {
+            backend,
             pending: Vec::new(),
-        }
+        })
     }
 
     fn flush(mut self) -> Result<(), forge_store::StoreError> {
@@ -847,17 +865,51 @@ impl PersistentCache {
             return Ok(());
         }
         let pending = self.pending;
-        self.store.put_rehearsal_batch(pending.iter().map(|entry| {
-            (
-                store_key(CacheKey {
-                    kind: entry.kind,
-                    left_commit: &entry.left,
-                    right_commit: &entry.right,
-                    attributes: &entry.attributes,
-                }),
-                &entry.result,
-            )
-        }))
+        match self.backend {
+            CacheBackend::Direct(ref mut store) => {
+                store.put_rehearsal_batch(pending.iter().map(|entry| {
+                    (
+                        store_key(CacheKey {
+                            kind: entry.kind,
+                            left_commit: &entry.left,
+                            right_commit: &entry.right,
+                            attributes: &entry.attributes,
+                        }),
+                        &entry.result,
+                    )
+                }))
+            }
+            CacheBackend::Remote { ref client, .. } => {
+                let entries: Vec<_> = pending
+                    .iter()
+                    .map(|entry| {
+                        json!({
+                            "kind": match entry.kind {
+                                MergeKind::Trunk => "trunk",
+                                MergeKind::Pair => "pair",
+                            },
+                            "left": entry.left,
+                            "right": entry.right,
+                            "attributes": entry.attributes,
+                            "clean": entry.result.clean,
+                            "tree_oid": entry.result.tree_oid,
+                            "conflict_paths": entry.result.conflict_paths,
+                            "computed_at_ms": entry.result.computed_at_ms,
+                        })
+                    })
+                    .collect();
+                let resp = client
+                    .post("/api/v1/rehearsal/cache", &json!({ "entries": entries }))
+                    .map_err(|err| forge_store::StoreError::Io(io::Error::other(err)))?;
+                if resp.is_ok() {
+                    Ok(())
+                } else {
+                    Err(forge_store::StoreError::Io(io::Error::other(
+                        resp.error_message(),
+                    )))
+                }
+            }
+        }
     }
 }
 
@@ -874,14 +926,20 @@ impl RehearsalCache for PersistentCache {
         &self,
         key: CacheKey<'_>,
     ) -> Result<Option<TrialMergeResult>, Box<dyn std::error::Error>> {
-        Ok(self
-            .store
-            .get_rehearsal(store_key(key))?
-            .map(|entry| TrialMergeResult {
-                clean: entry.clean,
-                tree_oid: entry.tree_oid,
-                conflict_paths: entry.conflict_paths,
-            }))
+        let store = match &self.backend {
+            CacheBackend::Direct(store) => Some(store),
+            CacheBackend::Remote { reader, .. } => reader.as_ref(),
+        };
+        Ok(match store {
+            Some(store) => store
+                .get_rehearsal(store_key(key))?
+                .map(|entry| TrialMergeResult {
+                    clean: entry.clean,
+                    tree_oid: entry.tree_oid,
+                    conflict_paths: entry.conflict_paths,
+                }),
+            None => None,
+        })
     }
 
     fn put(

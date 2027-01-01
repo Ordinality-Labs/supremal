@@ -13,11 +13,10 @@ use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAG
 
 pub fn run(command: &str, args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
-    let result = parse_and_run(command, args);
-    let (exit, data) = match result {
+    let (exit, data) = match parse_and_run(command, args) {
         Ok(Some(data)) => (EXIT_OK, data),
         Ok(None) => return ExitCode::from(EXIT_OK),
-        Err(error) => {
+        Err(ClaimCliError::Request(error)) => {
             let exit = match error {
                 claims::RequestError::Usage => EXIT_USAGE,
                 claims::RequestError::Store => EXIT_UNREADABLE,
@@ -25,6 +24,7 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
             };
             (exit, error.data())
         }
+        Err(ClaimCliError::Remote(exit, data)) => (exit, data),
     };
     if json {
         emit_json(command, exit == EXIT_OK, &data.to_string());
@@ -36,7 +36,18 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
     ExitCode::from(exit)
 }
 
-fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims::RequestError> {
+enum ClaimCliError {
+    Request(claims::RequestError),
+    Remote(u8, Value),
+}
+
+impl From<claims::RequestError> for ClaimCliError {
+    fn from(error: claims::RequestError) -> Self {
+        Self::Request(error)
+    }
+}
+
+fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, ClaimCliError> {
     use claims::RequestError::{Store, Usage};
     let mut store = None;
     let mut events = None;
@@ -67,7 +78,7 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
                         ActorRole::Human
                     }
                     ("--actor", "claim" | "heartbeat" | "release" | "mcp") => ActorRole::Agent,
-                    _ => return Err(Usage),
+                    _ => return Err(Usage.into()),
                 };
                 let name = args
                     .next()
@@ -88,7 +99,7 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
                     Value::from(value.as_str())
                 };
                 if values.insert(key, value).is_some() {
-                    return Err(Usage);
+                    return Err(Usage.into());
                 }
             }
         }
@@ -102,10 +113,38 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
         actor.ok_or(Usage)?
     };
     if values.len() != claims::arguments(command).len() {
-        return Err(Usage);
+        return Err(Usage.into());
     }
-    let mut store =
-        SqliteStore::open_claims(store.unwrap_or(DEFAULT_STORE_PATH)).map_err(|_| Store)?;
+    let db_path = Path::new(store.unwrap_or(DEFAULT_STORE_PATH));
+    if command != "mcp"
+        && command != "claims"
+        && let Some(client) = crate::client::ServeClient::connect(db_path)
+    {
+        let role_str = match actor.role {
+            ActorRole::Human => "human",
+            ActorRole::Agent => "agent",
+            ActorRole::RepositoryText => "repository_text",
+        };
+        let body = serde_json::json!({
+            "command": command,
+            "actor": { "name": actor.name, "role": role_str },
+            "args": Value::Object(values),
+        });
+        let resp = client.post("/api/v1/claims", &body).map_err(|_| Store)?;
+        if resp.is_ok() {
+            return Ok(Some(resp.data().clone()));
+        }
+        let exit = match resp.status {
+            400 => EXIT_USAGE,
+            503 => EXIT_UNREADABLE,
+            _ => EXIT_FAILED,
+        };
+        let data = resp.error_details().cloned().unwrap_or_else(
+            || serde_json::json!({"reason_code": resp.error_code().unwrap_or("store_error")}),
+        );
+        return Err(ClaimCliError::Remote(exit, data));
+    }
+    let mut store = SqliteStore::open_claims(db_path).map_err(|_| Store)?;
     if command == "mcp" {
         let session = ClaimSession::new(store, actor);
         let mut session = if let Some(path) = events {
@@ -126,4 +165,5 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
         claims::now_ms,
     )
     .map(Some)
+    .map_err(Into::into)
 }
