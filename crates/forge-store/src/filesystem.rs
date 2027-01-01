@@ -26,7 +26,9 @@ impl FilesystemFileStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::descriptor().validate()?;
         fs::create_dir_all(path.as_ref())?;
-        Ok(Self(fs::canonicalize(path)?))
+        let root = fs::canonicalize(path)?;
+        cleanup_orphaned_staged_files(&root)?;
+        Ok(Self(root))
     }
 
     fn path(&self, digest: &FileDigest) -> PathBuf {
@@ -95,6 +97,7 @@ impl FilesystemFileStore {
     ) -> Result<FileDigest, StoreError> {
         let digest: FileDigest = sha256_hex(bytes).parse()?;
         let target = self.path(&digest);
+        let mut published_new = false;
         if !target.try_exists()? {
             let (mut file, staged) = StagedFile::create(&self.0)?;
             file.write_all(bytes)?;
@@ -102,12 +105,12 @@ impl FilesystemFileStore {
             drop(file);
             checkpoint(crate::WriteBoundary::Prepared)?;
             match fs::hard_link(&staged.0, &target) {
-                Ok(()) => (),
+                Ok(()) => published_new = true,
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
                 Err(err) => return Err(err.into()),
             }
         }
-        if fs::read(&target)? != bytes {
+        if !published_new && !self.verify_checksum(&digest)? {
             return Err(StoreError::Backend {
                 backend: Self::descriptor().name.into(),
                 message: format!("existing contents do not match digest {}", digest.as_str()),
@@ -170,5 +173,87 @@ impl StagedFile {
 impl Drop for StagedFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn cleanup_orphaned_staged_files(root: &Path) -> Result<(), StoreError> {
+    let current_pid = std::process::id();
+    for entry in fs::read_dir(root)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(pid) = parse_staged_pid(name) else {
+            continue;
+        };
+        if pid == current_pid || pid_is_alive(pid) {
+            continue;
+        }
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => (),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+fn parse_staged_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(".staged-")?;
+    let (pid_str, seq_str) = rest.split_once('-')?;
+    let pid: u32 = pid_str.parse().ok()?;
+    seq_str.parse::<u64>().ok()?;
+    Some(pid)
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(output) = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "stat="])
+            .output()
+        else {
+            return true;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let state = String::from_utf8_lossy(&output.stdout);
+        let state = state.trim();
+        !state.is_empty() && !state.starts_with('Z')
+    }
+    #[cfg(windows)]
+    {
+        let pid_str = pid.to_string();
+        let Ok(output) = std::process::Command::new("tasklist")
+            .args(["/NH", "/FO", "CSV", "/FI"])
+            .arg(format!("PID eq {pid_str}"))
+            .output()
+        else {
+            return true;
+        };
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains(&format!(",\"{pid_str}\","))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        true
     }
 }
