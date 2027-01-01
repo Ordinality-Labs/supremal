@@ -94,10 +94,25 @@ jobs:
           bash scripts/forgejo_gitea_test_env.sh both -- \
             cargo nextest run --locked -p forge-connect --test forgejo_connector --no-tests fail --run-ignored only
 
+  web:
+    name: Web app
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build:check
+      - run: npm run check:licenses
+      - run: npm audit --audit-level=moderate
+
   merge-gate:
     name: merge-gate
     if: ${{ always() }}
-    needs: [linux, macos, windows, core-purity, dependencies, secrets, forgejo-gitea]
+    needs: [linux, macos, windows, web, core-purity, dependencies, secrets, forgejo-gitea]
     runs-on: ubuntu-latest
     steps:
       - name: Require success from every job
@@ -105,6 +120,7 @@ jobs:
           LINUX: ${{ needs.linux.result }}
           MACOS: ${{ needs.macos.result }}
           WINDOWS: ${{ needs.windows.result }}
+          WEB: ${{ needs.web.result }}
           CORE_PURITY: ${{ needs.core-purity.result }}
           DEPENDENCIES: ${{ needs.dependencies.result }}
           SECRET_SCAN: ${{ needs.secrets.result }}
@@ -112,7 +128,7 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
-          for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES SECRET_SCAN FORGEJO_GITEA; do
+          for job in LINUX MACOS WINDOWS WEB CORE_PURITY DEPENDENCIES SECRET_SCAN FORGEJO_GITEA; do
             if [[ "${!job}" != success ]]; then
               printf '%s: expected success, got %s\n' "$job" "${!job}" >&2
               failed=1

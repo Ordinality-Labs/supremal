@@ -1,0 +1,22 @@
+{
+  "name": "supremal-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node build.mjs",
+    "build:check": "node build.mjs --check",
+    "test": "node scripts/run-tests.mjs",
+    "check:licenses": "node scripts/check-licenses.mjs"
+  },
+  "dependencies": {
+    "preact": "10.29.8"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "happy-dom": "21.0.4",
+    "preact-render-to-string": "6.8.4",
+    "typescript": "5.9.3"
+  }
+}

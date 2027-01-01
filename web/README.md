@@ -47,7 +47,17 @@ to browse that comparison in Reviews.
 `--port PORT` picks a port; the default, `0`, lets the OS choose an
 available port. `--json` prints the snapshot views without starting a listener.
 
-Run the browser rendering tests with `node --test web/app.test.js`.
+Build and test the TypeScript and Preact frontend from `web/` (Node is needed
+only at build time, never to run `sup ui`):
+
+```sh
+cd web
+npm ci
+npm run typecheck
+npm run build
+npm run build:check
+npm test
+```
 
 Repositories works with the local store. Use `sup ui --store PATH` to open
 the same database as `sup repo list --store PATH`. The web session uses the

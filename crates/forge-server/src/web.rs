@@ -16,11 +16,10 @@ mod snapshot;
 mod tests;
 mod token;
 
-const INDEX: &str = include_str!("../../../web/index.html");
+const INDEX: &str = include_str!("../../../web/dist/index.html");
 const TOKENS: &str = include_str!("../../../docs/prototypes/tokens.css");
-const CSS: &str = include_str!("../../../web/app.css");
-const MESSAGES: &str = include_str!("../../../web/messages.js");
-const SCRIPT: &str = include_str!("../../../web/app.js");
+const CSS: &str = include_str!("../../../web/dist/app.css");
+const SCRIPT: &str = include_str!("../../../web/dist/app.js");
 const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -442,7 +441,6 @@ impl WebServer {
             "/" | "/index.html" => ("text/html; charset=utf-8", INDEX),
             "/tokens.css" => ("text/css; charset=utf-8", TOKENS),
             "/app.css" => ("text/css; charset=utf-8", CSS),
-            "/messages.js" => ("text/javascript; charset=utf-8", MESSAGES),
             "/app.js" => ("text/javascript; charset=utf-8", SCRIPT),
             "/api/v1/views/landing" => ("application/json", self.landing.as_str()),
             "/api/v1/views/trunk" => ("application/json", self.trunk.as_str()),

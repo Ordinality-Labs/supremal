@@ -1,6 +1,4 @@
-"use strict";
-
-const messages = Object.freeze({
+export const messages = Object.freeze({
   brand: "Supremal",
   skip: "Skip to view",
   forgeViews: "Forge views",
@@ -151,9 +149,7 @@ const messages = Object.freeze({
   skippedPaths: "Skipped path patterns",
   noneRecorded: "None recorded",
   noExposure: "No landing batches are known to skip checks required on trunk.",
-  diff: "Diff for {path}",
   diffSummary: "Additions: {additions} · Deletions: {deletions}",
-  noDiff: "No diff lines.",
   addedLine: "Added line {number}",
   removedLine: "Removed line {number}",
   contextLine: "Context line {number}",
@@ -174,7 +170,16 @@ const messages = Object.freeze({
   reviewLoadEmpty: "{complete} {detail}",
   utcOn: "UTC time shown.",
   utcOff: "UTC time hidden.",
-});
+} as const);
 
-if (typeof module !== "undefined") module.exports = messages;
-else globalThis.SUPREMAL_MESSAGES = messages;
+export type MessageKey = keyof typeof messages;
+
+export type MessageParams = Record<string, string | number | null | undefined>;
+
+export function t(key: MessageKey, params: MessageParams = {}): string {
+  return messages[key].replace(/\{(\w+)\}/g, (_, name: string) => String(params[name] ?? ""));
+}
+
+export function splitMessage(key: MessageKey): string[] {
+  return messages[key].split(/\{(\w+)\}/);
+}
