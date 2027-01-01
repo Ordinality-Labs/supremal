@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 use forge_core::batch_rehearsal::CandidateCheckOutcome;
 use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 
+use crate::output::{
+    BoundedStream, DIAGNOSTIC_STREAM_LIMIT_BYTES, format_failure_diagnostic, spawn_bounded_reader,
+};
 use crate::{NEXT_TEMP_ID, TrunkCheckCommand};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -385,7 +388,6 @@ fn run_created_container(
     check: &TrunkCheckCommand,
     status: &mut Option<u8>,
 ) -> CandidateCheckOutcome {
-    let started = Instant::now();
     let not_evaluated = |reason, ran_in_sandbox| {
         outcome(
             check,
@@ -395,23 +397,16 @@ fn run_created_container(
             None,
         )
     };
-    match run_cli(engine.command().args(["start", id]), check.timeout) {
-        Err(CliError::Timeout) => return not_evaluated(NotEvaluatedReason::TimedOut, false),
-        Err(CliError::Failed | CliError::Exit(_)) => {
+    let attached = match run_attached_cli(
+        engine.command().args(["start", "--attach", id]),
+        check.timeout,
+    ) {
+        Ok(output) => output,
+        Err(AttachError::Timeout) => return not_evaluated(NotEvaluatedReason::TimedOut, true),
+        Err(AttachError::Failed) => {
             return not_evaluated(NotEvaluatedReason::SandboxUnavailable, false);
         }
-        Ok(_) => {}
-    }
-    match run_cli(
-        engine.command().args(["wait", id]),
-        check.timeout.saturating_sub(started.elapsed()),
-    ) {
-        Err(CliError::Timeout) => return not_evaluated(NotEvaluatedReason::TimedOut, true),
-        Err(CliError::Failed | CliError::Exit(_)) => {
-            return not_evaluated(NotEvaluatedReason::SandboxUnavailable, true);
-        }
-        Ok(_) => {}
-    }
+    };
     let Some(state) = engine.control(&[
         "inspect",
         "--format",
@@ -422,19 +417,16 @@ fn run_created_container(
     };
     match state.split_once(' ') {
         Some((_, "true")) => not_evaluated(NotEvaluatedReason::MemoryLimit, true),
-        Some(("0", "false")) => {
+        Some(("0", "false")) if attached.status.success() => {
             *status = Some(0);
             outcome(check, CheckVerdict::Pass, None, true, None)
         }
+        Some(("0", "false")) => not_evaluated(NotEvaluatedReason::SandboxUnavailable, false),
         Some((code, "false")) if code.parse::<u8>().is_ok() => {
             *status = code.parse().ok();
-            outcome(
-                check,
-                CheckVerdict::Fail,
-                None,
-                true,
-                Some(format!("sandbox check exited with status {code}")),
-            )
+            let diagnostic = format_failure_diagnostic(&attached.stderr, &attached.stdout)
+                .or_else(|| Some(format!("sandbox check exited with status {code}")));
+            outcome(check, CheckVerdict::Fail, None, true, diagnostic)
         }
         _ => not_evaluated(NotEvaluatedReason::SandboxUnavailable, true),
     }
@@ -455,6 +447,68 @@ fn outcome(
         used_trusted_trunk_tool: false,
         ran_in_sandbox,
         diagnostic,
+    }
+}
+
+#[derive(Debug)]
+enum AttachError {
+    Timeout,
+    Failed,
+}
+
+struct AttachedOutput {
+    status: ExitStatus,
+    stdout: BoundedStream,
+    stderr: BoundedStream,
+}
+
+fn run_attached_cli(cmd: &mut Command, timeout: Duration) -> Result<AttachedOutput, AttachError> {
+    let started = Instant::now();
+    if timeout.is_zero() {
+        return Err(AttachError::Timeout);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| AttachError::Failed)?;
+    let stdout_rx = spawn_bounded_reader(child.stdout.take(), DIAGNOSTIC_STREAM_LIMIT_BYTES);
+    let stderr_rx = spawn_bounded_reader(child.stderr.take(), DIAGNOSTIC_STREAM_LIMIT_BYTES);
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AttachError::Timeout);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = stdout_rx
+                    .recv_timeout(timeout.saturating_sub(started.elapsed()))
+                    .map_err(|err| match err {
+                        mpsc::RecvTimeoutError::Timeout => AttachError::Timeout,
+                        mpsc::RecvTimeoutError::Disconnected => AttachError::Failed,
+                    })?;
+                let stderr = stderr_rx
+                    .recv_timeout(timeout.saturating_sub(started.elapsed()))
+                    .map_err(|err| match err {
+                        mpsc::RecvTimeoutError::Timeout => AttachError::Timeout,
+                        mpsc::RecvTimeoutError::Disconnected => AttachError::Failed,
+                    })?;
+                return Ok(AttachedOutput {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => thread::park_timeout(remaining.min(Duration::from_millis(10))),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AttachError::Failed);
+            }
+        }
     }
 }
 

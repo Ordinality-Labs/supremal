@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use forge_core::batch_rehearsal::CandidateCheckSpec;
 use forge_core::check_class::CheckClass;
+use forge_core::incident::{extract_failing_files, parse_failure_signature};
 use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 use forge_git::sandbox::{
     SandboxConfig, SandboxLimits, SandboxRuntime, probe_sandbox_runtime, run_check_in_sandbox,
@@ -258,6 +259,70 @@ fn local_container_reports_failure_and_removes_timed_out_checks() {
     let failure = run(&check("/bin/sh", &["-c", "exit 7"], true));
     assert_eq!(failure.verdict, CheckVerdict::Fail, "{failure:?}");
     assert!(failure.ran_in_sandbox);
+    assert_eq!(
+        failure.diagnostic.as_deref(),
+        Some("sandbox check exited with status 7"),
+        "{failure:?}"
+    );
+    let multiline = run(&check(
+        "/bin/sh",
+        &[
+            "-c",
+            concat!(
+                "printf 'error: unused variable\\n' >&2; ",
+                "printf '  --> crates/forge-git/src/sandbox.rs:12:5\\n' >&2; ",
+                "printf '  = note: `-D clippy::let_unit_value` implied by `-D warnings`\\n' >&2; ",
+                "printf '  --> crates/forge-git/src/rehearsal.rs:34:9\\n'; ",
+                "exit 1"
+            ),
+        ],
+        true,
+    ));
+    assert_eq!(multiline.verdict, CheckVerdict::Fail, "{multiline:?}");
+    assert!(multiline.ran_in_sandbox);
+    let diag = multiline.diagnostic.as_deref().unwrap();
+    assert_eq!(
+        diag,
+        concat!(
+            "error: unused variable\n",
+            "  --> crates/forge-git/src/sandbox.rs:12:5\n",
+            "  = note: `-D clippy::let_unit_value` implied by `-D warnings`\n",
+            "  --> crates/forge-git/src/rehearsal.rs:34:9"
+        )
+    );
+    let sig = parse_failure_signature("clippy", diag);
+    assert_eq!(sig.kind, "clippy");
+    assert_eq!(sig.subject, "clippy::let_unit_value");
+    assert_eq!(
+        extract_failing_files(diag),
+        vec![
+            "crates/forge-git/src/sandbox.rs",
+            "crates/forge-git/src/rehearsal.rs",
+        ]
+    );
+
+    let noisy = run(&check(
+        "/bin/sh",
+        &[
+            "-c",
+            "i=0; line='€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€'; while [ $i -lt 500 ]; do printf '%s\\n' \"$line\" >&2; printf '%s\\n' \"$line\"; i=$((i + 1)); done; exit 1",
+        ],
+        true,
+    ));
+    assert_eq!(noisy.verdict, CheckVerdict::Fail, "{noisy:?}");
+    assert!(noisy.ran_in_sandbox);
+    let noisy_diag = noisy.diagnostic.as_deref().unwrap();
+    assert!(!noisy_diag.is_empty());
+    assert!(
+        noisy_diag.len() <= 64 * 1024 + 1,
+        "sandbox diagnostic exceeded bound: {} bytes",
+        noisy_diag.len()
+    );
+    assert!(
+        !noisy_diag.contains('\u{FFFD}'),
+        "truncated sandbox UTF-8 emitted replacement character"
+    );
+
     let mut slow = check("/bin/sleep", &["60"], true);
     slow.timeout = Duration::from_secs(2);
     let timeout = run(&slow);

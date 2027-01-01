@@ -2,12 +2,10 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use forge_core::batch_rehearsal::{
@@ -16,6 +14,9 @@ use forge_core::batch_rehearsal::{
 };
 use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 
+use crate::output::{
+    BoundedStream, DIAGNOSTIC_STREAM_LIMIT_BYTES, format_failure_diagnostic, spawn_bounded_reader,
+};
 use crate::sandbox::{SandboxConfig, run_check_in_sandbox};
 use crate::{
     GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, remove_dir_force, run_git,
@@ -524,24 +525,8 @@ fn run_trusted_check(
         }
     };
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let (stdout_tx, stdout_rx) = mpsc::channel();
-    let (stderr_tx, stderr_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        let _ = stdout_tx.send(buf);
-    });
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        let _ = stderr_tx.send(buf);
-    });
+    let stdout_rx = spawn_bounded_reader(child.stdout.take(), DIAGNOSTIC_STREAM_LIMIT_BYTES);
+    let stderr_rx = spawn_bounded_reader(child.stderr.take(), DIAGNOSTIC_STREAM_LIMIT_BYTES);
 
     let deadline = Instant::now() + cfg.timeout;
     let (_tx, rx) = mpsc::channel::<()>();
@@ -582,8 +567,8 @@ fn run_trusted_check(
     };
 
     let drain_stdout = deadline.saturating_duration_since(Instant::now());
-    let stdout_bytes = match stdout_rx.recv_timeout(drain_stdout) {
-        Ok(bytes) => bytes,
+    let stdout = match stdout_rx.recv_timeout(drain_stdout) {
+        Ok(stream) => stream,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             return CandidateCheckOutcome {
                 check: cfg.spec.name.clone(),
@@ -595,11 +580,11 @@ fn run_trusted_check(
                 diagnostic: Some(format!("timed out draining stdout after {:?}", cfg.timeout)),
             };
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        Err(mpsc::RecvTimeoutError::Disconnected) => BoundedStream::default(),
     };
     let drain_stderr = deadline.saturating_duration_since(Instant::now());
-    let stderr_bytes = match stderr_rx.recv_timeout(drain_stderr) {
-        Ok(bytes) => bytes,
+    let stderr = match stderr_rx.recv_timeout(drain_stderr) {
+        Ok(stream) => stream,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             return CandidateCheckOutcome {
                 check: cfg.spec.name.clone(),
@@ -611,7 +596,7 @@ fn run_trusted_check(
                 diagnostic: Some(format!("timed out draining stderr after {:?}", cfg.timeout)),
             };
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        Err(mpsc::RecvTimeoutError::Disconnected) => BoundedStream::default(),
     };
 
     if status.success() {
@@ -625,14 +610,7 @@ fn run_trusted_check(
             diagnostic: None,
         }
     } else {
-        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-        let stdout_text = String::from_utf8_lossy(&stdout_bytes);
-        let diagnostic = stderr_text
-            .lines()
-            .chain(stdout_text.lines())
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .map(ToOwned::to_owned);
+        let diagnostic = format_failure_diagnostic(&stderr, &stdout);
         CandidateCheckOutcome {
             check: cfg.spec.name.clone(),
             class: cfg.spec.class,

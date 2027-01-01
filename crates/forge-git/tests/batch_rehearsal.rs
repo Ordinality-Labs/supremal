@@ -8,6 +8,7 @@ use forge_core::batch_rehearsal::{BreakageKind, CandidateCheckSpec, CandidateSta
 use forge_core::check_class::{
     CheckClass, CheckClassification, ClassChangeActor, ClassTransition, PairCheckObservation,
 };
+use forge_core::incident::{extract_failing_files, parse_failure_signature};
 use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 use forge_git::{ManagedMirror, QueuedHead, TrunkCheckCommand};
 
@@ -568,6 +569,204 @@ fn grandchild_holding_output_pipe_does_not_hang_past_timeout() {
     assert_eq!(
         report_exit_zero.steps[0].checks[0].reason,
         Some(NotEvaluatedReason::TimedOut)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn captures_multiline_diagnostics_for_clippy_rustc_python_and_ratchet_checks() {
+    let root = temp_dir("multiline-diagnostics");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let trunk = init_ratchet_repo(&source);
+    git_ok(&source, &["checkout", "-b", "pr-1", &trunk]);
+    fs::write(source.join("a.txt"), "a1\na2\n").unwrap();
+    git_ok(&source, &["add", "a.txt"]);
+    git_ok(&source, &["commit", "-m", "small change"]);
+    let pr_1 = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "multiline", &source).unwrap();
+
+    let run_script = |name: &str, script: &str| {
+        let check = TrunkCheckCommand {
+            spec: CandidateCheckSpec {
+                name: name.to_owned(),
+                class: CheckClass::WholeTree,
+                fast: true,
+                requires_sandbox: false,
+            },
+            program: String::from(python_exe()),
+            args: vec![String::from("-c"), script.to_owned()],
+            checker_paths: Vec::new(),
+            timeout: Duration::from_secs(10),
+            sandbox: None,
+        };
+        let report = mirror
+            .rehearse_next_batch(
+                &trunk,
+                &[QueuedHead {
+                    change_id: 1,
+                    revision: pr_1.clone(),
+                }],
+                &[check],
+            )
+            .unwrap();
+        assert_eq!(report.steps[0].checks[0].verdict, CheckVerdict::Fail);
+        report.steps[0].checks[0].diagnostic.clone().unwrap()
+    };
+
+    // 1. Multi-line Clippy diagnostic with continuation note and multiple file locations.
+    let clippy_diag = run_script(
+        "clippy",
+        r#"import sys
+print("error: this expression creates a reference which is immediately dereferenced", file=sys.stderr)
+print("  --> crates/forge-git/src/rehearsal.rs:42:12", file=sys.stderr)
+print("   |", file=sys.stderr)
+print("   = note: `-D clippy::needless-borrow` implied by `-D warnings`", file=sys.stderr)
+print("  --> crates/forge-git/src/sandbox.rs:88:5", file=sys.stdout)
+sys.exit(1)
+"#,
+    );
+    let clippy_sig = parse_failure_signature("clippy", &clippy_diag);
+    assert_eq!(clippy_sig.kind, "clippy");
+    assert_eq!(clippy_sig.subject, "clippy::needless-borrow");
+    assert_eq!(
+        extract_failing_files(&clippy_diag),
+        vec![
+            "crates/forge-git/src/rehearsal.rs",
+            "crates/forge-git/src/sandbox.rs",
+        ]
+    );
+
+    // 2. Multi-line rustc diagnostic across multiple files.
+    let rustc_diag = run_script(
+        "rustc",
+        r#"import sys
+print("error[E0425]: cannot find value `missing` in this scope", file=sys.stderr)
+print("  --> crates/forge-core/src/incident.rs:12:5", file=sys.stderr)
+print("  --> crates/forge-git/src/lib.rs:99:1", file=sys.stderr)
+sys.exit(1)
+"#,
+    );
+    let rustc_sig = parse_failure_signature("rustc", &rustc_diag);
+    assert_eq!(rustc_sig.kind, "compile-error");
+    assert_eq!(rustc_sig.subject, "E0425");
+    assert_eq!(
+        extract_failing_files(&rustc_diag),
+        vec![
+            "crates/forge-core/src/incident.rs",
+            "crates/forge-git/src/lib.rs",
+        ]
+    );
+
+    // 3. Multi-line Python traceback.
+    let python_diag = run_script(
+        "python-test",
+        r#"import sys
+print("Traceback (most recent call last):", file=sys.stderr)
+print('  File "scripts/check_ratchet.py", line 14, in <module>', file=sys.stderr)
+print('  File "scripts/helpers.py", line 8, in verify', file=sys.stderr)
+print("AssertionError: boom", file=sys.stderr)
+sys.exit(1)
+"#,
+    );
+    assert_eq!(
+        extract_failing_files(&python_diag),
+        vec!["scripts/check_ratchet.py", "scripts/helpers.py"]
+    );
+
+    // 4. Multi-file ratchet output.
+    let ratchet_diag = run_script(
+        "file-size-ratchet",
+        r#"import sys
+print("ERROR: crates/forge-git/src/rehearsal.rs: 700 lines exceeds baseline 650", file=sys.stderr)
+print("ERROR: crates/forge-git/src/sandbox.rs: 710 lines exceeds baseline 680", file=sys.stderr)
+sys.exit(1)
+"#,
+    );
+    let ratchet_sig = parse_failure_signature("file-size-ratchet", &ratchet_diag);
+    assert_eq!(ratchet_sig.kind, "over-baseline");
+    assert_eq!(ratchet_sig.subject, "crates/forge-git/src/rehearsal.rs");
+    assert_eq!(
+        extract_failing_files(&ratchet_diag),
+        vec![
+            "crates/forge-git/src/rehearsal.rs",
+            "crates/forge-git/src/sandbox.rs",
+        ]
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn noisy_failing_check_is_bounded_and_truncates_cleanly_on_utf8_boundary() {
+    let root = temp_dir("bounded-output");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let trunk = init_ratchet_repo(&source);
+    git_ok(&source, &["checkout", "-b", "pr-1", &trunk]);
+    fs::write(source.join("a.txt"), "a1\na2\n").unwrap();
+    git_ok(&source, &["add", "a.txt"]);
+    git_ok(&source, &["commit", "-m", "small change"]);
+    let pr_1 = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "bounded", &source).unwrap();
+    // Emit > 128 KiB of 3-byte UTF-8 characters on both stderr and stdout so the
+    // 32 KiB cap lands inside a multi-byte character.
+    let noisy_script = r#"import sys
+chunk = ("€" * 200 + "\n").encode("utf-8")
+for _ in range(300):
+    sys.stderr.buffer.write(chunk)
+    sys.stdout.buffer.write(chunk)
+sys.stderr.buffer.flush()
+sys.stdout.buffer.flush()
+sys.exit(1)
+"#;
+    let check = TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("noisy-check"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        },
+        program: String::from(python_exe()),
+        args: vec![String::from("-c"), noisy_script.to_owned()],
+        checker_paths: Vec::new(),
+        timeout: Duration::from_secs(10),
+        sandbox: None,
+    };
+
+    let report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[QueuedHead {
+                change_id: 1,
+                revision: pr_1,
+            }],
+            &[check],
+        )
+        .unwrap();
+
+    let outcome = &report.steps[0].checks[0];
+    assert_eq!(outcome.verdict, CheckVerdict::Fail);
+    let diagnostic = outcome.diagnostic.as_deref().unwrap();
+    assert!(!diagnostic.is_empty());
+    // Bounded to at most 32 KiB per stream (+ 1 joining newline).
+    assert!(
+        diagnostic.len() <= 64 * 1024 + 1,
+        "diagnostic exceeded bound: {} bytes",
+        diagnostic.len()
+    );
+    assert!(
+        !diagnostic.contains('\u{FFFD}'),
+        "truncated UTF-8 emitted replacement character"
     );
 
     let _ = fs::remove_dir_all(&root);
