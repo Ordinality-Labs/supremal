@@ -51,7 +51,16 @@ fn lifecycle_fork_policy_and_fenced_runner_commands() {
     assert_eq!(run(&["status"]), json!([]));
     assert_eq!(run(&["status", "missing"]), Value::Null);
     assert_eq!(
-        run(&["register", "r", "untrusted", "linux", "x86_64", "cargo"])["status"],
+        run(&[
+            "register",
+            "r",
+            "untrusted",
+            "linux",
+            "x86_64",
+            "cargo",
+            "--price-per-min",
+            "0"
+        ])["status"],
         "pending"
     );
     assert_eq!(run(&["list"])[0]["id"], "r");
@@ -140,17 +149,31 @@ fn status_expires_build_leases_and_marks_expired_publishes_uncertain() {
         ("build", "untrusted", false),
         ("release", "protected", true),
     ] {
-        run(&["register", id, trust, "linux", "x86_64"]);
+        run(&[
+            "register",
+            id,
+            trust,
+            "linux",
+            "x86_64",
+            "--price-per-min",
+            "0",
+        ]);
         run(&["approve", id]);
-        fixture.write_json("trunk.json", json!({
-            "id": id, "repository": "owner/repo", "publishes": publishes, "protected_approved": publishes,
-            "policy": {
-                "checks": ["build"], "trust_class": trust,
-                "runner": {"platform": "linux", "arch": "x86_64"},
-                "budget": {"max_duration_secs": 10, "max_cost_micro_usd": 4}
-            }
-        }));
+        fixture.write_json(
+            "trunk.json",
+            json!({
+                "id": id, "repository": "owner/repo", "publishes": publishes, "protected_approved": publishes,
+                "policy": {
+                    "checks": ["build"], "trust_class": trust,
+                    "runner": {"platform": "linux", "arch": "x86_64"},
+                    "budget": {"max_duration_secs": 10, "max_cost_micro_usd": 4}
+                }
+            }),
+        );
         run(&["enqueue", "trunk.json"]);
+        if publishes {
+            run(&["approve-job", id, "alice"]);
+        }
         let mut store = forge_store::SqliteStore::open(fixture.0.join("runner.db")).unwrap();
         assert!(store.lease_runner_job(id, 1, 10).unwrap().is_some());
     }
@@ -163,6 +186,119 @@ fn status_expires_build_leases_and_marks_expired_publishes_uncertain() {
     assert_eq!(all[0]["status"], "queued");
     assert_eq!(all[0]["current_fence"], 2);
     assert_eq!(all[1]["status"], "uncertain");
+}
+
+#[test]
+fn protected_approved_in_trunk_json_is_ignored_until_action_pipeline_approve_job() {
+    let fixture = Fixture::new();
+    let run = |args: &[&str]| fixture.run(args, 0);
+    run(&[
+        "register",
+        "release-runner",
+        "protected",
+        "linux",
+        "x86_64",
+        "--secrets-allowed",
+        "--price-per-min",
+        "0",
+    ]);
+    run(&["approve", "release-runner"]);
+    fixture.write_json(
+        "protected.json",
+        json!({
+            "id": "deploy-1",
+            "repository": "owner/repo",
+            "publishes": true,
+            "protected_approved": true,
+            "policy": {
+                "checks": ["publish"],
+                "trust_class": "protected",
+                "secrets": ["release-key"],
+                "runner": {"platform": "linux", "arch": "x86_64"},
+                "budget": {"max_duration_secs": 60, "max_cost_micro_usd": 100}
+            }
+        }),
+    );
+    let queued = run(&["enqueue", "protected.json"]);
+    assert_eq!(queued["protected_approved"], false);
+    assert!(queued["approval_action_id"].is_null());
+
+    // Caller-supplied protected_approved: true must NOT allow leasing.
+    assert_eq!(run(&["lease", "release-runner", "30000"]), Value::Null);
+
+    // Record durable human approval through ActionPipeline via approve-job.
+    let approved = run(&["approve-job", "deploy-1", "alice"]);
+    assert_eq!(approved["action_state"], "confirmed");
+    assert_eq!(approved["job"]["protected_approved"], true);
+    assert_eq!(approved["job"]["approval_action_id"], approved["action_id"]);
+
+    // Now leasing succeeds.
+    let leased = run(&["lease", "release-runner", "30000"]);
+    assert_eq!(leased["id"], "deploy-1");
+    assert_eq!(leased["lease"]["fence"], 1);
+}
+
+#[test]
+fn unpriced_runner_job_enters_pending_approval_until_sup_budget_approve() {
+    let fixture = Fixture::new();
+    let run = |args: &[&str]| fixture.run(args, 0);
+    run(&["register", "unpriced-r", "untrusted", "linux", "x86_64"]);
+    run(&["approve", "unpriced-r"]);
+    fixture.write_json(
+        "job.json",
+        json!({
+            "id": "job-unpriced",
+            "repository": "owner/repo",
+            "policy": {
+                "checks": ["test"],
+                "trust_class": "untrusted",
+                "runner": {"platform": "linux", "arch": "x86_64"},
+                "budget": {"max_duration_secs": 60, "max_cost_micro_usd": 100}
+            }
+        }),
+    );
+    run(&["enqueue", "job.json"]);
+    assert_eq!(run(&["lease", "unpriced-r", "30000"]), Value::Null);
+
+    let budget_status = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&fixture.0)
+        .args([
+            "budget",
+            "status",
+            "--store",
+            "runner.db",
+            "--id",
+            "job-unpriced",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(budget_status.status.success());
+    let status_json: Value = serde_json::from_slice(&budget_status.stdout).unwrap();
+    assert_eq!(status_json["data"]["state"], "pending_approval");
+
+    let approve = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&fixture.0)
+        .args([
+            "budget",
+            "approve",
+            "--store",
+            "runner.db",
+            "--id",
+            "job-unpriced",
+            "--money",
+            "100",
+            "--minutes",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(approve.status.success());
+
+    let leased = run(&["lease", "unpriced-r", "30000"]);
+    assert_eq!(leased["id"], "job-unpriced");
+    assert_eq!(leased["lease"]["fence"], 1);
 }
 
 #[test]

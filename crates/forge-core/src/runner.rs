@@ -4,8 +4,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::num::NonZeroU32;
 
-use crate::routing::TrustClass;
+use crate::routing::{Destination, JobRequirements, Network, TrustClass, check_hard_limits};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunnerStatus {
@@ -20,6 +21,9 @@ pub struct RunnerConstraints {
     pub platform: String,
     pub arch: String,
     pub tools: Vec<String>,
+    pub network: Network,
+    pub region: Option<String>,
+    pub licence: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +32,31 @@ pub struct RunnerRecord {
     pub status: RunnerStatus,
     pub trust_class: TrustClass,
     pub capabilities: RunnerConstraints,
+    pub secrets_allowed: bool,
+    pub price_per_min_micro_usd: Option<u64>,
+}
+
+impl RunnerRecord {
+    pub fn to_destination(&self) -> Destination {
+        Destination {
+            id: self.id.clone(),
+            platform: self.capabilities.platform.clone(),
+            arch: self.capabilities.arch.clone(),
+            tools: self.capabilities.tools.clone(),
+            trust_class: self.trust_class,
+            network: self.capabilities.network,
+            secrets_allowed: self.secrets_allowed,
+            region: self.capabilities.region.clone().unwrap_or_default(),
+            licence: self.capabilities.licence.clone().unwrap_or_default(),
+            capacity: usize::from(self.status == RunnerStatus::Approved),
+            startup_secs: 0,
+            artifact_transfer_secs: 0,
+            speed_factor_bps: NonZeroU32::MIN,
+            reliability_bps: 10_000,
+            price_per_min_micro_usd: self.price_per_min_micro_usd.unwrap_or(0),
+            artifact_transfer_micro_usd: 0,
+        }
+    }
 }
 
 impl RunnerStatus {
@@ -58,6 +87,21 @@ pub struct TrunkPolicy {
     pub budget: JobBudget,
     /// References to allowed secrets, not credential values.
     pub secrets: Vec<String>,
+}
+
+impl TrunkPolicy {
+    pub fn to_job_requirements(&self) -> JobRequirements {
+        JobRequirements {
+            platform: self.runner.platform.clone(),
+            arch: self.runner.arch.clone(),
+            required_tools: self.runner.tools.clone(),
+            trust_class: self.trust_class,
+            network: self.runner.network,
+            needs_secrets: !self.secrets.is_empty(),
+            region: self.runner.region.clone(),
+            licence: self.runner.licence.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -165,7 +209,7 @@ pub struct JobSpec {
     pub repository: String,
     pub policy: ResolvedJobPolicy,
     pub publishes: bool,
-    pub protected_approved: bool,
+    pub approval_action_id: Option<String>,
 }
 
 impl JobSpec {
@@ -276,16 +320,9 @@ impl core::error::Error for RunnerError {}
 pub fn lease_eligible(runner: &RunnerRecord, job: &JobSpec) -> bool {
     let policy = &job.policy.effective;
     runner.status == RunnerStatus::Approved
-        && runner.trust_class == policy.trust_class
         && job.has_required_publish_trust()
-        && runner.capabilities.platform == policy.runner.platform
-        && runner.capabilities.arch == policy.runner.arch
-        && policy
-            .runner
-            .tools
-            .iter()
-            .all(|tool| runner.capabilities.tools.contains(tool))
-        && (policy.trust_class != TrustClass::Protected || job.protected_approved)
+        && (policy.trust_class != TrustClass::Protected || job.approval_action_id.is_some())
+        && check_hard_limits(&policy.to_job_requirements(), &runner.to_destination()).is_empty()
 }
 
 pub fn validate_lease(
@@ -357,6 +394,9 @@ mod tests {
                 platform: "linux".into(),
                 arch: "x86_64".into(),
                 tools: vec!["cargo".into()],
+                network: Network::Limited,
+                region: Some("us-east".into()),
+                licence: Some("oss".into()),
             },
             budget: JobBudget {
                 max_duration_secs: 1,
@@ -420,7 +460,7 @@ mod tests {
             id: "test".into(),
             repository: "repo".into(),
             publishes: true,
-            protected_approved: false,
+            approval_action_id: None,
             policy: resolve_job_policy(&trunk, &ChangeRequest::default(), false),
         };
         let mut runner = RunnerRecord {
@@ -428,12 +468,36 @@ mod tests {
             status: RunnerStatus::Approved,
             trust_class: TrustClass::Protected,
             capabilities: trunk.runner.clone(),
+            secrets_allowed: true,
+            price_per_min_micro_usd: Some(10),
         };
         assert!(!lease_eligible(&runner, &job));
         assert!(job.isolation().requires_approval);
         assert_eq!(job.isolation().kind, IsolationKind::DedicatedContainerOrVm);
-        job.protected_approved = true;
+        job.approval_action_id = Some("action-1".into());
         assert!(lease_eligible(&runner, &job));
+
+        // R10.2 hard-limit checks: network, region, licence, secrets_allowed.
+        let mut wrong_network = runner.clone();
+        wrong_network.capabilities.network = Network::Offline;
+        assert!(!lease_eligible(&wrong_network, &job));
+
+        let mut wrong_region = runner.clone();
+        wrong_region.capabilities.region = Some("eu-west".into());
+        assert!(!lease_eligible(&wrong_region, &job));
+
+        let mut missing_region = runner.clone();
+        missing_region.capabilities.region = None;
+        assert!(!lease_eligible(&missing_region, &job));
+
+        let mut wrong_licence = runner.clone();
+        wrong_licence.capabilities.licence = Some("proprietary".into());
+        assert!(!lease_eligible(&wrong_licence, &job));
+
+        let mut no_secrets = runner.clone();
+        no_secrets.secrets_allowed = false;
+        assert!(!lease_eligible(&no_secrets, &job));
+
         for trust in [TrustClass::Untrusted, TrustClass::Trusted] {
             let mut lower_trust_job = job.clone();
             lower_trust_job.policy.effective.trust_class = trust;
@@ -468,6 +532,8 @@ mod tests {
             status: Draining,
             trust_class: TrustClass::Protected,
             capabilities: trunk().runner,
+            secrets_allowed: true,
+            price_per_min_micro_usd: Some(10),
         };
         let lease = JobLease {
             job_id: "j".into(),

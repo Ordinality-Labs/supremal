@@ -477,6 +477,138 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
     }
 }
 
+struct LocalRunnerApprovalTransport {
+    expected_revision: String,
+}
+
+impl ActionTransport for LocalRunnerApprovalTransport {
+    fn read_revision(&self, _repository: &str, _target: &str) -> Result<String, TransportError> {
+        Ok(self.expected_revision.clone())
+    }
+
+    fn read_effect_applied(&self, _preview: &ActionPreview) -> Result<bool, TransportError> {
+        Ok(false)
+    }
+
+    fn send(
+        &self,
+        preview: &ActionPreview,
+        dispatch: Dispatch<'_>,
+    ) -> Result<String, TransportError> {
+        dispatch.start(|| Ok(format!("approved {}", preview.target.subject)))
+    }
+}
+
+/// Record a durable human approval through [`ActionPipeline`] and link it to a
+/// queued `TrustClass::Protected` native runner job.
+pub fn approve_protected_runner_job(
+    store: &mut SqliteStore,
+    job_id: &str,
+    approver: &str,
+    now_ms: i64,
+) -> Result<ActionRecord, ActionError> {
+    if store.is_automation_stopped()? {
+        return Err(StoreError::AutomationStopped.into());
+    }
+    if approver.trim().is_empty() {
+        return Err(ActionError::Invalid("approver must be non-empty"));
+    }
+    let job = store
+        .get_runner_job(job_id)
+        .map_err(|err| match err {
+            forge_store::runner::RunnerStoreError::Store(err) => ActionError::Store(err),
+            forge_store::runner::RunnerStoreError::Domain(_) => {
+                ActionError::Invalid("failed to load runner job")
+            }
+        })?
+        .ok_or(ActionError::Invalid("unknown runner job"))?;
+    if job.status != forge_core::runner::JobStatus::Queued {
+        return Err(ActionError::Invalid("runner job is not queued"));
+    }
+    if job.spec.policy.effective.trust_class != forge_core::routing::TrustClass::Protected {
+        return Err(ActionError::Invalid(
+            "runner job does not require protected approval",
+        ));
+    }
+    let expected_revision = format!("fence:{}", job.current_fence);
+    let preview = ActionPreview {
+        account: "local".to_owned(),
+        target: forge_core::action::ActionTarget {
+            repository: job.spec.repository.clone(),
+            subject: format!("runner-job:{job_id}"),
+        },
+        expected_revision: expected_revision.clone(),
+        effect: format!("approve protected native runner job {job_id}"),
+        cost: format!(
+            "max_cost_micro_usd={}, max_duration_secs={}",
+            job.spec.policy.effective.budget.max_cost_micro_usd,
+            job.spec.policy.effective.budget.max_duration_secs
+        ),
+        action_class: ActionClass::A3,
+        action_kind: ActionKind::Publish,
+        idempotency_key: format!(
+            "runner-job-approval:{}:{}:{}",
+            job.spec.repository, job_id, job.current_fence
+        ),
+    };
+    let grant_id = format!("runner-approval-grant:{job_id}:{}", job.current_fence);
+    let transport = LocalRunnerApprovalTransport { expected_revision };
+    let mut pipeline = ActionPipeline::new(store, &transport);
+    if pipeline.store.get_grant(&grant_id)?.is_none() {
+        let grant = Grant {
+            id: grant_id.clone(),
+            actor: approver.to_owned(),
+            repository: job.spec.repository.clone(),
+            max_class: ActionClass::A3,
+            kinds: vec![ActionKind::Publish],
+            expires_at_ms: now_ms.saturating_add(60_000),
+            rate_limit_count: 1,
+            rate_limit_window_ms: 60_000,
+            issued_by: approver.to_owned(),
+            issued_by_role: ActorRole::Human,
+        };
+        pipeline.create_grant(&grant, now_ms)?;
+    }
+    let request = ActionRequest {
+        id: pipeline.store.new_action_id()?,
+        preview: preview.clone(),
+        actors: ActionActors {
+            initiator: approver.to_owned(),
+            agent: None,
+            executor: "local-operator".to_owned(),
+            account: "local".to_owned(),
+        },
+        grant_id: Some(grant_id),
+        approval: Some(HumanApproval {
+            approver: approver.to_owned(),
+            approver_role: ActorRole::Human,
+            approved_at_ms: now_ms,
+            preview,
+        }),
+    };
+    let record = pipeline.execute(&request, |_| {
+        Ok(ActionConditions {
+            now_ms,
+            permission_allowed: true,
+            policy_allowed: true,
+        })
+    })?;
+    if !matches!(record.state.as_str(), "approved" | "confirmed") {
+        return Err(ActionError::Invalid(
+            "protected runner job approval was not authorized",
+        ));
+    }
+    store
+        .link_runner_job_approval(job_id, &record.id)
+        .map_err(|err| match err {
+            forge_store::runner::RunnerStoreError::Store(err) => ActionError::Store(err),
+            forge_store::runner::RunnerStoreError::Domain(_) => {
+                ActionError::Invalid("failed to link verified approval to runner job")
+            }
+        })?;
+    Ok(record)
+}
+
 fn intent_payload(request: &ActionRequest) -> String {
     let preview = &request.preview;
     serde_json::json!({

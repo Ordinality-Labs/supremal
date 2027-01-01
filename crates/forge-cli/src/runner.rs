@@ -2,6 +2,8 @@ use std::fs;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use forge_connect::action::{ActionError, approve_protected_runner_job};
+use forge_core::routing::Network;
 use forge_core::runner::{
     HashedBlobRef, JobResultSubmission, JobSpec, LogChunk, RunnerRecord, RunnerStatus,
     resolve_job_policy,
@@ -14,7 +16,10 @@ use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAG
 
 const USAGE: &str = "Usage: sup runner <command> [--store PATH] [--json]
   register ID TRUST PLATFORM ARCH [TOOL...]
+    [--network offline|limited|internet] [--region REGION] [--licence LICENCE]
+    [--secrets-allowed] [--price-per-min USD_MICROS]
   approve ID | drain ID | revoke ID | list
+  approve-job JOB APPROVER
   enqueue TRUNK_JOB_JSON [CHANGE_JSON]
   lease RUNNER DURATION_MS
   renew RUNNER JOB FENCE DURATION_MS
@@ -28,11 +33,18 @@ enum Error {
     Input(&'static str),
     Store(forge_store::StoreError),
     Runner(RunnerStoreError),
+    Action(ActionError),
 }
 
 impl From<RunnerStoreError> for Error {
     fn from(err: RunnerStoreError) -> Self {
         Self::Runner(err)
+    }
+}
+
+impl From<ActionError> for Error {
+    fn from(err: ActionError) -> Self {
+        Self::Action(err)
     }
 }
 
@@ -59,6 +71,8 @@ pub fn run(args: &[String]) -> ExitCode {
                 Error::Store(err) => (EXIT_UNREADABLE, err.to_string()),
                 Error::Runner(RunnerStoreError::Store(err)) => (EXIT_UNREADABLE, err.to_string()),
                 Error::Runner(err) => (EXIT_FAILED, err.to_string()),
+                Error::Action(ActionError::Store(err)) => (EXIT_UNREADABLE, err.to_string()),
+                Error::Action(err) => (EXIT_FAILED, err.to_string()),
             };
             (
                 exit,
@@ -79,6 +93,16 @@ pub fn run(args: &[String]) -> ExitCode {
 pub(crate) struct Options<'a> {
     pub(crate) store: Option<&'a str>,
     pub(crate) positional: Vec<&'a str>,
+}
+
+struct RegisterOptions<'a> {
+    store: Option<&'a str>,
+    positional: Vec<&'a str>,
+    network: Network,
+    region: Option<&'a str>,
+    licence: Option<&'a str>,
+    secrets_allowed: bool,
+    price_per_min_micro_usd: Option<u64>,
 }
 
 fn parse_options(args: &[String]) -> Option<Options<'_>> {
@@ -106,26 +130,93 @@ fn parse_options(args: &[String]) -> Option<Options<'_>> {
     })
 }
 
+fn parse_register_options(args: &[String]) -> Option<RegisterOptions<'_>> {
+    let mut path = None;
+    let mut positional = Vec::new();
+    let mut network = None;
+    let mut region = None;
+    let mut licence = None;
+    let mut secrets_allowed = false;
+    let mut price_per_min_micro_usd = None;
+    let mut flags = true;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--" if flags => flags = false,
+            "--json" if flags => {}
+            "--store" if flags && path.is_none() => {
+                path = Some(
+                    args.next()
+                        .filter(|value| !value.is_empty() && !value.starts_with("--"))?,
+                );
+            }
+            "--network" if flags && network.is_none() => {
+                network = Some(wire::parse_network(args.next()?)?);
+            }
+            "--region" if flags && region.is_none() => {
+                region = Some(
+                    args.next()
+                        .filter(|value| !value.is_empty() && !value.starts_with("--"))?,
+                );
+            }
+            "--licence" if flags && licence.is_none() => {
+                licence = Some(
+                    args.next()
+                        .filter(|value| !value.is_empty() && !value.starts_with("--"))?,
+                );
+            }
+            "--secrets-allowed" if flags && !secrets_allowed => {
+                secrets_allowed = true;
+            }
+            "--price-per-min" if flags && price_per_min_micro_usd.is_none() => {
+                price_per_min_micro_usd = Some(args.next()?.parse().ok()?);
+            }
+            arg if flags && arg.starts_with("--") => return None,
+            value => positional.push(value),
+        }
+    }
+    Some(RegisterOptions {
+        store: path,
+        positional,
+        network: network.unwrap_or(Network::Limited),
+        region,
+        licence,
+        secrets_allowed,
+        price_per_min_micro_usd,
+    })
+}
+
 fn execute(args: &[String]) -> Result<Value, Error> {
     let (command, args) = args.split_first().ok_or(Error::Usage)?;
+    if command == "register" {
+        let opts = parse_register_options(args).ok_or(Error::Usage)?;
+        let [id, trust, platform, arch, tools @ ..] = opts.positional.as_slice() else {
+            return Err(Error::Usage);
+        };
+        let trust_class = wire::parse_trust(trust).ok_or(Error::Usage)?;
+        let path = opts.store.unwrap_or(DEFAULT_STORE_PATH);
+        let mut store = SqliteStore::open(path).map_err(Error::Store)?;
+        let runner = RunnerRecord {
+            id: (*id).into(),
+            status: RunnerStatus::Pending,
+            trust_class,
+            capabilities: forge_core::runner::RunnerConstraints {
+                platform: (*platform).into(),
+                arch: (*arch).into(),
+                tools: tools.iter().map(|tool| (*tool).into()).collect(),
+                network: opts.network,
+                region: opts.region.map(String::from),
+                licence: opts.licence.map(String::from),
+            },
+            secrets_allowed: opts.secrets_allowed,
+            price_per_min_micro_usd: opts.price_per_min_micro_usd,
+        };
+        return Ok(wire::runner(&store.register_runner(runner)?));
+    }
     let Options { store, positional } = parse_options(args).ok_or(Error::Usage)?;
     let path = store.unwrap_or(DEFAULT_STORE_PATH);
     let open = || SqliteStore::open(path).map_err(Error::Store);
     match (command.as_str(), positional.as_slice()) {
-        ("register", [id, trust, platform, arch, tools @ ..]) => {
-            let trust_class = wire::parse_trust(trust).ok_or(Error::Usage)?;
-            let runner = RunnerRecord {
-                id: (*id).into(),
-                status: RunnerStatus::Pending,
-                trust_class,
-                capabilities: forge_core::runner::RunnerConstraints {
-                    platform: (*platform).into(),
-                    arch: (*arch).into(),
-                    tools: tools.iter().map(|tool| (*tool).into()).collect(),
-                },
-            };
-            Ok(wire::runner(&open()?.register_runner(runner)?))
-        }
         ("approve" | "drain" | "revoke", [id]) => {
             let mut store = open()?;
             let runner = match command.as_str() {
@@ -134,6 +225,21 @@ fn execute(args: &[String]) -> Result<Value, Error> {
                 _ => store.revoke_runner(id)?,
             };
             Ok(wire::runner(&runner))
+        }
+        ("approve-job", [job_id, approver]) => {
+            let mut store = open()?;
+            let now = i64::try_from(now_ms()?).map_err(|_| Error::Input("clock out of range"))?;
+            let record = approve_protected_runner_job(&mut store, job_id, approver, now)?;
+            let job = store
+                .get_runner_job(job_id)?
+                .ok_or(RunnerStoreError::Domain(
+                    forge_core::runner::RunnerError::UnknownJob,
+                ))?;
+            Ok(json!({
+                "action_id": record.id,
+                "action_state": record.state,
+                "job": wire::job(&job)
+            }))
         }
         ("list", []) => Ok(Value::Array(
             open()?.list_runners()?.iter().map(wire::runner).collect(),
@@ -240,12 +346,13 @@ fn enqueue(
     } else {
         Default::default()
     };
+    // Untrusted JSON input must never self-approve a protected job.
     let spec = JobSpec {
         id: field("id")?,
         repository: field("repository")?,
         policy: resolve_job_policy(&trunk, &change, flag("is_fork")?),
         publishes: flag("publishes")?,
-        protected_approved: flag("protected_approved")?,
+        approval_action_id: None,
     };
     Ok(wire::job(&store.enqueue_runner_job(spec)?))
 }

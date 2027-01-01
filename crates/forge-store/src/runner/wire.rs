@@ -1,6 +1,6 @@
 //! JSON representation shared by the local store and CLI.
 
-use forge_core::routing::TrustClass;
+use forge_core::routing::{Network, TrustClass};
 use forge_core::runner::{
     ChangeRequest, HashedBlobRef, IgnoredOverride, JobBudget, JobLease, JobOutcome,
     JobResultSubmission, JobStatus, LogStream, ResolvedJobPolicy, RunnerConstraints, RunnerRecord,
@@ -27,6 +27,9 @@ labels!(runner_status, parse_runner_status, RunnerStatus, {
 labels!(trust, parse_trust, TrustClass, {
     Untrusted => "untrusted", Trusted => "trusted", Protected => "protected",
 });
+labels!(network, parse_network, Network, {
+    Offline => "offline", Limited => "limited", Internet => "internet",
+});
 labels!(job_status, parse_job_status, JobStatus, {
     Queued => "queued", Leased => "leased", Completed => "completed",
     Failed => "failed", Uncertain => "uncertain",
@@ -42,7 +45,14 @@ labels!(ignored, parse_ignored, IgnoredOverride, {
 });
 
 pub fn constraints(value: &RunnerConstraints) -> Value {
-    json!({"platform": value.platform, "arch": value.arch, "tools": value.tools})
+    json!({
+        "platform": value.platform,
+        "arch": value.arch,
+        "tools": value.tools,
+        "network": network(value.network),
+        "region": value.region,
+        "licence": value.licence
+    })
 }
 
 pub fn parse_constraints(value: &Value) -> Option<RunnerConstraints> {
@@ -50,6 +60,10 @@ pub fn parse_constraints(value: &Value) -> Option<RunnerConstraints> {
         platform: value.get("platform")?.as_str()?.into(),
         arch: value.get("arch")?.as_str()?.into(),
         tools: optional(value, "tools", strings)?.unwrap_or_default(),
+        network: optional(value, "network", |v| parse_network(v.as_str()?))?
+            .unwrap_or(Network::Limited),
+        region: optional_nullable(value, "region", |v| v.as_str().map(String::from))?,
+        licence: optional_nullable(value, "licence", |v| v.as_str().map(String::from))?,
     })
 }
 
@@ -75,6 +89,17 @@ fn optional<T>(
 ) -> Option<Option<T>> {
     match value.get(field) {
         None => Some(None),
+        Some(value) => Some(Some(parse(value)?)),
+    }
+}
+
+fn optional_nullable<T>(
+    value: &Value,
+    field: &str,
+    parse: impl FnOnce(&Value) -> Option<T>,
+) -> Option<Option<T>> {
+    match value.get(field) {
+        None | Some(Value::Null) => Some(None),
         Some(value) => Some(Some(parse(value)?)),
     }
 }
@@ -168,7 +193,9 @@ pub fn parse_result(value: &Value) -> Option<JobResultSubmission> {
 pub fn runner(value: &RunnerRecord) -> Value {
     json!({
         "id": value.id, "status": runner_status(value.status),
-        "trust_class": trust(value.trust_class), "capabilities": constraints(&value.capabilities)
+        "trust_class": trust(value.trust_class), "capabilities": constraints(&value.capabilities),
+        "secrets_allowed": value.secrets_allowed,
+        "price_per_min_micro_usd": value.price_per_min_micro_usd
     })
 }
 
@@ -189,7 +216,9 @@ pub fn job(value: &RunnerJob) -> Value {
     json!({
         "id": value.spec.id, "repository": value.spec.repository, "status": job_status(value.status),
         "current_fence": value.current_fence, "lease": value.lease.as_ref().map(lease),
-        "publishes": value.spec.publishes, "protected_approved": value.spec.protected_approved,
+        "publishes": value.spec.publishes,
+        "protected_approved": value.spec.approval_action_id.is_some(),
+        "approval_action_id": value.spec.approval_action_id,
         "policy": resolved_policy(&value.spec.policy), "result": value.result.as_ref().map(result),
         "isolation": {
             "kind": kind, "allow_secrets": isolation.allow_secrets,

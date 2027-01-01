@@ -226,76 +226,11 @@ impl BudgetStore {
         job: JobRequest<'_>,
         now: impl FnOnce() -> Result<i64, StoreError>,
     ) -> Result<Job, StoreError> {
-        for value in [job.id, job.repository, job.provider, job.agent, job.account] {
-            validate_name(value)?;
-        }
-        let (estimate_money, estimate_minutes) = sql_limits(Limits {
-            money: job.list_money,
-            minutes: job.minutes,
-        })?;
         let tx = self.write()?;
         let now_ms = now()?;
-        let day = day_at(now_ms)?;
-        if read_job(&tx, job.id)?.is_some() {
-            return Err(invalid("job ID already exists; check its status"));
-        }
-        let credit = read_credit(&tx, job.provider, job.account)?;
-        let held = account_holds(&tx, job.provider, job.account)?;
-        let estimate = Estimate::new(
-            job.list_money,
-            job.minutes,
-            credit.map(|credit| credit.available(now_ms, held.money)),
-        );
-        let matching = budgets(&tx)?
-            .into_iter()
-            .filter(|budget| {
-                budget.scope().matches(forge_core::budget::JobScope {
-                    day,
-                    repository: job.repository,
-                    provider: job.provider,
-                    agent: job.agent,
-                })
-            })
-            .map(|budget| {
-                let usage = budget_usage(&tx, budget, day)?;
-                Ok((
-                    usage.budget.id,
-                    usage.budget.limits,
-                    Usage {
-                        money: usage.spent.money + usage.reserved.money,
-                        minutes: usage.spent.minutes + usage.reserved.minutes,
-                    },
-                ))
-            })
-            .collect::<Result<Vec<_>, StoreError>>()?;
-        let reasons = approval_reasons(
-            estimate,
-            job.quota_minutes,
-            held.minutes,
-            credit.is_some(),
-            matching,
-        );
-        let (state, reason, money, minutes) = if reasons.is_empty() {
-            (JobState::Reserved, None, estimate_money, estimate_minutes)
-        } else {
-            let reasons: Vec<_> = reasons.into_iter().map(reason_text).collect();
-            (
-                JobState::PendingApproval,
-                Some(reasons.join("; ")),
-                None,
-                None,
-            )
-        };
-        tx.execute(
-            "INSERT INTO spending_jobs (
-                id, day, repository, provider, agent, account, state, estimate_money,
-                estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![job.id, day, job.repository, job.provider, job.agent, job.account,
-                    state.as_str(), estimate_money, estimate_minutes, estimate.net_money.map(sql_amount).transpose()?,
-                    credit.map(|credit| credit.expires_at_ms), reason, money, minutes],
-        )?;
-        finish(tx, job.id)
+        let reserved = reserve_in_tx(&tx, job, now_ms, ReserveOptions::strict())?;
+        tx.commit()?;
+        Ok(reserved)
     }
 
     /// Approve this job only. Unknown estimates require explicit ceilings.
@@ -323,45 +258,215 @@ impl BudgetStore {
     }
 
     pub fn cancel(&mut self, id: &str) -> Result<Job, StoreError> {
-        self.close(id, JobState::Reserved, JobState::Canceled)
+        let tx = self.write()?;
+        let job = cancel_in_tx(&tx, id)?;
+        tx.commit()?;
+        Ok(job)
     }
 
     fn close(&mut self, id: &str, from: JobState, to: JobState) -> Result<Job, StoreError> {
         let tx = self.write()?;
-        require_state(&tx, id, from)?;
-        tx.execute(
-            "UPDATE spending_jobs SET state = ?2 WHERE id = ?1",
-            params![id, to.as_str()],
-        )?;
-        finish(tx, id)
+        let job = close_in_tx(&tx, id, from, to)?;
+        tx.commit()?;
+        Ok(job)
     }
 
     pub fn settle(&mut self, id: &str, actual: Cost, net_money: u64) -> Result<Job, StoreError> {
-        let money = sql_amount(actual.money)?;
-        let minutes = sql_amount(actual.minutes)?;
-        if net_money > actual.money {
-            return Err(invalid("net money cannot exceed the actual list price"));
-        }
         let tx = self.write()?;
-        let job = require_state(&tx, id, JobState::Reserved)?;
-        tx.execute(
-            "UPDATE spending_jobs SET state = 'settled', actual_money = ?2,
-                 actual_minutes = ?3, actual_net = ?4 WHERE id = ?1",
-            params![id, money, minutes, sql_amount(net_money)?],
-        )?;
-        tx.execute(
-            "UPDATE spending_credits SET balance = MAX(0, balance - ?3)
-             WHERE provider = ?1 AND account = ?2
-               AND EXISTS (SELECT 1 FROM spending_jobs WHERE id = ?4 AND credit_billed = 0)",
-            params![
-                job.provider,
-                job.account,
-                sql_amount(actual.money - net_money)?,
-                id
-            ],
-        )?;
-        finish(tx, id)
+        let job = settle_in_tx(&tx, id, actual, net_money)?;
+        tx.commit()?;
+        Ok(job)
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReserveOptions {
+    pub max_cost_micro_usd: Option<u64>,
+    pub assume_zero_credit_if_missing: bool,
+    pub require_configured_limits: bool,
+}
+
+impl ReserveOptions {
+    pub const fn strict() -> Self {
+        Self {
+            max_cost_micro_usd: None,
+            assume_zero_credit_if_missing: false,
+            require_configured_limits: true,
+        }
+    }
+}
+
+pub(crate) fn read_job_in_tx(conn: &Connection, id: &str) -> Result<Option<Job>, StoreError> {
+    read_job(conn, id)
+}
+
+pub(crate) fn available_credit_in_tx(
+    conn: &Connection,
+    provider: &str,
+    account: &str,
+    now_ms: i64,
+) -> Result<u64, StoreError> {
+    Ok(read_credit(conn, provider, account)?.map_or(0, |credit| credit.available(now_ms, 0)))
+}
+
+pub(crate) fn reserve_in_tx(
+    tx: &Transaction<'_>,
+    job: JobRequest<'_>,
+    now_ms: i64,
+    options: ReserveOptions,
+) -> Result<Job, StoreError> {
+    for value in [job.id, job.repository, job.provider, job.agent, job.account] {
+        validate_name(value)?;
+    }
+    let (estimate_money, estimate_minutes) = sql_limits(Limits {
+        money: job.list_money,
+        minutes: job.minutes,
+    })?;
+    let day = day_at(now_ms)?;
+    if read_job(tx, job.id)?.is_some() {
+        return Err(invalid("job ID already exists; check its status"));
+    }
+    let stored_credit = read_credit(tx, job.provider, job.account)?;
+    let credit = stored_credit.or_else(|| {
+        options.assume_zero_credit_if_missing.then_some(Credit {
+            balance: 0,
+            expires_at_ms: 0,
+        })
+    });
+    let held = account_holds(tx, job.provider, job.account)?;
+    let estimate = Estimate::new(
+        job.list_money,
+        job.minutes,
+        credit.map(|credit| credit.available(now_ms, held.money)),
+    );
+    let matching = budgets(tx)?
+        .into_iter()
+        .filter(|budget| {
+            budget.scope().matches(forge_core::budget::JobScope {
+                day,
+                repository: job.repository,
+                provider: job.provider,
+                agent: job.agent,
+            })
+        })
+        .map(|budget| {
+            let usage = budget_usage(tx, budget, day)?;
+            Ok((
+                usage.budget.id,
+                usage.budget.limits,
+                Usage {
+                    money: usage.spent.money + usage.reserved.money,
+                    minutes: usage.spent.minutes + usage.reserved.minutes,
+                },
+            ))
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    let mut reasons: Vec<String> = approval_reasons(
+        estimate,
+        job.quota_minutes,
+        held.minutes,
+        credit.is_some(),
+        matching,
+    )
+    .into_iter()
+    .filter(|reason| {
+        options.require_configured_limits
+            || !matches!(
+                reason,
+                Reason::MissingMoneyLimit | Reason::MissingMinuteLimit
+            )
+    })
+    .map(reason_text)
+    .collect();
+    if let (Some(cost), Some(cap)) = (job.list_money, options.max_cost_micro_usd)
+        && cost > cap
+    {
+        reasons.push(format!(
+            "estimated cost {cost} exceeds job max_cost_micro_usd {cap}"
+        ));
+    }
+    let (state, reason, money, minutes) = if reasons.is_empty() {
+        (JobState::Reserved, None, estimate_money, estimate_minutes)
+    } else {
+        (
+            JobState::PendingApproval,
+            Some(reasons.join("; ")),
+            None,
+            None,
+        )
+    };
+    tx.execute(
+        "INSERT INTO spending_jobs (
+            id, day, repository, provider, agent, account, state, estimate_money,
+            estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            job.id,
+            day,
+            job.repository,
+            job.provider,
+            job.agent,
+            job.account,
+            state.as_str(),
+            estimate_money,
+            estimate_minutes,
+            estimate.net_money.map(sql_amount).transpose()?,
+            stored_credit.map(|credit| credit.expires_at_ms),
+            reason,
+            money,
+            minutes
+        ],
+    )?;
+    read_job(tx, job.id)?.ok_or_else(|| invalid("unknown job ID"))
+}
+
+pub(crate) fn cancel_in_tx(tx: &Transaction<'_>, id: &str) -> Result<Job, StoreError> {
+    close_in_tx(tx, id, JobState::Reserved, JobState::Canceled)
+}
+
+fn close_in_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    from: JobState,
+    to: JobState,
+) -> Result<Job, StoreError> {
+    require_state(tx, id, from)?;
+    tx.execute(
+        "UPDATE spending_jobs SET state = ?2 WHERE id = ?1",
+        params![id, to.as_str()],
+    )?;
+    read_job(tx, id)?.ok_or_else(|| invalid("unknown job ID"))
+}
+
+pub(crate) fn settle_in_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    actual: Cost,
+    net_money: u64,
+) -> Result<Job, StoreError> {
+    let money = sql_amount(actual.money)?;
+    let minutes = sql_amount(actual.minutes)?;
+    if net_money > actual.money {
+        return Err(invalid("net money cannot exceed the actual list price"));
+    }
+    let job = require_state(tx, id, JobState::Reserved)?;
+    tx.execute(
+        "UPDATE spending_jobs SET state = 'settled', actual_money = ?2,
+             actual_minutes = ?3, actual_net = ?4 WHERE id = ?1",
+        params![id, money, minutes, sql_amount(net_money)?],
+    )?;
+    tx.execute(
+        "UPDATE spending_credits SET balance = MAX(0, balance - ?3)
+         WHERE provider = ?1 AND account = ?2
+           AND EXISTS (SELECT 1 FROM spending_jobs WHERE id = ?4 AND credit_billed = 0)",
+        params![
+            job.provider,
+            job.account,
+            sql_amount(actual.money - net_money)?,
+            id
+        ],
+    )?;
+    read_job(tx, id)?.ok_or_else(|| invalid("unknown job ID"))
 }
 
 impl Budget {

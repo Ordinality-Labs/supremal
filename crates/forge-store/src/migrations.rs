@@ -9,8 +9,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = RUNNER_ADMISSION_SCHEMA_VERSION;
 
+pub(crate) const RUNNER_ADMISSION_SCHEMA_VERSION: u32 = 25;
 pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
@@ -714,6 +715,7 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             tx.commit()
         }
         CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
+        RUNNER_ADMISSION_SCHEMA_VERSION => migrate_runner_admission(conn),
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -796,6 +798,42 @@ fn migrate_claim_targets(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.execute_batch(
         "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
          PRAGMA user_version = 24;",
+    )?;
+    tx.commit()
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_runner_admission(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    if !has_column(&tx, "runners", "secrets_allowed")? {
+        tx.execute_batch(
+            "ALTER TABLE runners ADD COLUMN secrets_allowed INTEGER NOT NULL DEFAULT 0 CHECK (secrets_allowed IN (0, 1));",
+        )?;
+    }
+    if !has_column(&tx, "runners", "price_per_min_micro_usd")? {
+        tx.execute_batch(
+            "ALTER TABLE runners ADD COLUMN price_per_min_micro_usd INTEGER CHECK (price_per_min_micro_usd >= 0);",
+        )?;
+    }
+    if !has_column(&tx, "runner_jobs", "approval_action_id")? {
+        tx.execute_batch("ALTER TABLE runner_jobs ADD COLUMN approval_action_id TEXT;")?;
+    }
+    if !has_column(&tx, "runner_jobs", "budget_job_id")? {
+        tx.execute_batch("ALTER TABLE runner_jobs ADD COLUMN budget_job_id TEXT;")?;
+    }
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+         PRAGMA user_version = 25;",
     )?;
     tx.commit()
 }
@@ -1358,6 +1396,53 @@ mod tests {
             .unwrap();
         assert_eq!(rows, vec![("inc-42".into(), 2), ("inc-99".into(), 1)]);
         drop(stmt);
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_five_adds_runner_admission_columns_with_fail_closed_defaults() {
+        let db = crate::tests::temp_db("migration-runner-admission");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            r#"INSERT INTO runners (id, status, trust_class, capabilities)
+               VALUES ('legacy-runner', 'approved', 'protected',
+                       '{"platform":"linux","arch":"x86_64","tools":["cargo"]}');
+               INSERT INTO runner_jobs (id, repository, policy, publishes, protected_approved, status)
+               VALUES ('legacy-job', 'owner/repo',
+                       '{"effective":{"checks":["test"],"trust_class":"protected","runner":{"platform":"linux","arch":"x86_64","tools":["cargo"]},"budget":{"max_duration_secs":60,"max_cost_micro_usd":100},"secrets":["key"]},"ignored_overrides":[]}',
+                       1, 1, 'queued');"#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION).exists());
+
+        let runner = store.get_runner("legacy-runner").unwrap().unwrap();
+        assert!(!runner.secrets_allowed);
+        assert_eq!(runner.price_per_min_micro_usd, None);
+        assert_eq!(
+            runner.capabilities.network,
+            forge_core::routing::Network::Limited
+        );
+        assert_eq!(runner.capabilities.region, None);
+        assert_eq!(runner.capabilities.licence, None);
+
+        let job = store.get_runner_job("legacy-job").unwrap().unwrap();
+        assert_eq!(job.spec.approval_action_id, None);
+        assert_eq!(
+            job.spec.policy.effective.runner.network,
+            forge_core::routing::Network::Limited
+        );
         drop(store);
         crate::tests::cleanup(&db);
     }
