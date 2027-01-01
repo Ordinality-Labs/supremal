@@ -14,11 +14,12 @@ use forge_core::rehearsal::{
     DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
     UnrehearsedReason, advise_rehearsal,
 };
+use forge_store::SqliteStore;
 use forge_store::claim::ClaimStore;
 use serde_json::{Value, json};
 
 use crate::claims;
-use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name};
+use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json_with_sources, mcp_tool_name};
 use crate::why::{WhyReplay, render_change_json, unknown};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
@@ -122,6 +123,15 @@ fn dispatch_with_replay(
     request_json: &str,
     replay: Option<&WhyReplay>,
 ) -> Result<String, String> {
+    dispatch_with_sources(name, request_json, None, replay)
+}
+
+fn dispatch_with_sources(
+    name: &str,
+    request_json: &str,
+    store: Option<&SqliteStore>,
+    replay: Option<&WhyReplay>,
+) -> Result<String, String> {
     match name {
         "forge_trunk" => Ok(format!(
             r#"{{"schema":"{SCHEMA}","command":"trunk","ok":true,"data":{{"health":"unknown","host_gate":"unknown","checks":[],"reason":"no_observations"}}}}"#
@@ -140,7 +150,8 @@ fn dispatch_with_replay(
             Ok(render_change_json(&explanation))
         }
         "forge_packet" => {
-            let data = mcp_packet_json(request_json).map_err(|error| error.data_json())?;
+            let data = mcp_packet_json_with_sources(request_json, store, replay)
+                .map_err(|error| error.data_json())?;
             Ok(format!(
                 r#"{{"schema":"{SCHEMA}","command":"packet","ok":true,"data":{data}}}"#
             ))
@@ -234,7 +245,17 @@ impl<'a> ClaimSession<'a> {
                     let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
                     (envelope.to_string(), !ok)
                 } else {
-                    match dispatch_with_replay(name, line, self.why_replay.as_ref()) {
+                    let readonly_store = if name == "forge_packet" {
+                        SqliteStore::open_readonly(self.store.path()).ok()
+                    } else {
+                        None
+                    };
+                    match dispatch_with_sources(
+                        name,
+                        line,
+                        readonly_store.as_ref(),
+                        self.why_replay.as_ref(),
+                    ) {
                         Ok(data) => (data, false),
                         Err(error) => (error, true),
                     }
@@ -896,5 +917,120 @@ mod tests {
         assert!(packet.contains(r#""revision":null"#));
         assert!(packet.contains(r#""source":"change_id","truncated":true,"text":"pr-""#));
         assert!(!packet.contains("BAD"));
+    }
+
+    #[test]
+    fn claim_session_resolves_forge_packet_from_store_and_replay_without_writer_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("session.db");
+        let mut writer = SqliteStore::open(&db).unwrap();
+        let seq = writer
+            .append_observation(&forge_store::ObservationInput {
+                provider: "github".into(),
+                instance: "github.com".into(),
+                account: "bot".into(),
+                native_id: "pr:4791".into(),
+                observed_at_ms: 1_700_000_000_000,
+                occurred_at_ms: 1_700_000_000_000,
+                payload_digest: "digest-4791".into(),
+                payload: "{}".into(),
+            })
+            .unwrap()
+            .unwrap();
+        writer
+            .rebuild_views(1, |_| {
+                vec![
+                    forge_store::DerivedRecord {
+                        kind: forge_store::RecordKind::Change,
+                        id: "4791".into(),
+                        source_seq: seq,
+                        payload: json!({
+                            "number": 4791,
+                            "current_revision": "rev-current",
+                            "base": "base-main",
+                        })
+                        .to_string(),
+                    },
+                    forge_store::DerivedRecord {
+                        kind: forge_store::RecordKind::Check,
+                        id: "chk-1".into(),
+                        source_seq: seq,
+                        payload: json!({
+                            "change": "4791",
+                            "revision": "rev-current",
+                            "name": "check (linux)",
+                            "conclusion": "FAILURE",
+                            "signature": "packet test failed",
+                            "reproduction_command": "cargo test --locked -p forge-server",
+                        })
+                        .to_string(),
+                    },
+                ]
+            })
+            .unwrap();
+
+        let replay = WhyReplay::read(std::io::Cursor::new(concat!(
+            r#"{"timestamp_ms":1000,"sequence":1,"kind":"main","oid":"good01","ratchet_broken":false}"#,
+            "\n",
+            r#"{"timestamp_ms":2000,"sequence":2,"kind":"main","oid":"bad01","landing_pr":4568,"ratchet_broken":true,"ratchet_files":["scripts/ratchet.json"],"reproduction_command":"python3 scripts/check-ratchet.py","checks":["check (linux)"]}"#,
+            "\n",
+        )))
+        .unwrap();
+
+        // Keep `writer` alive to prove ClaimSession's forge_packet path never acquires the writer lock.
+        let claim_store = SqliteStore::open_claims(&db).unwrap();
+        let actor = Actor {
+            name: "bot",
+            role: forge_core::action::ActorRole::Agent,
+        };
+        let mut session = ClaimSession::new(claim_store, actor).with_why_replay(replay);
+
+        let change_req = r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"forge_packet","arguments":{"change":"4791"}}}"#;
+        let change_resp: Value =
+            serde_json::from_str(&session.handle_jsonrpc_line(change_req).unwrap()).unwrap();
+        assert_eq!(change_resp["result"]["isError"], false);
+        let change_env: Value = serde_json::from_str(
+            change_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(change_env["data"]["step"], "repair");
+        assert_eq!(change_env["data"]["revision"], "rev-current");
+        assert_eq!(change_env["data"]["base"], "base-main");
+        assert_eq!(change_env["data"]["signature"], "packet test failed");
+        assert_eq!(
+            change_env["data"]["reproduction_command"],
+            "cargo test --locked -p forge-server"
+        );
+        assert_eq!(change_env["data"]["checks"], json!(["check (linux)"]));
+
+        let inc_req = r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"forge_packet","arguments":{"incident":"4568"}}}"#;
+        let inc_resp: Value =
+            serde_json::from_str(&session.handle_jsonrpc_line(inc_req).unwrap()).unwrap();
+        assert_eq!(inc_resp["result"]["isError"], false);
+        let inc_env: Value =
+            serde_json::from_str(inc_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(inc_env["data"]["step"], "repair");
+        assert_eq!(inc_env["data"]["do_not_push"], true);
+        assert!(
+            inc_env["data"]["do_not"]
+                .to_string()
+                .contains("leave their branches alone")
+        );
+
+        let stale_req = r#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"forge_packet","arguments":{"change":"4791","requested_revision":"rev-old"}}}"#;
+        let stale_resp: Value =
+            serde_json::from_str(&session.handle_jsonrpc_line(stale_req).unwrap()).unwrap();
+        assert_eq!(stale_resp["result"]["isError"], true);
+        let stale_err: Value =
+            serde_json::from_str(stale_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(stale_err["reason_code"], "revision_replaced");
+        assert_eq!(stale_err["requested"], "rev-old");
+        assert_eq!(stale_err["current"], "rev-current");
+
+        drop(writer);
     }
 }

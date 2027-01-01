@@ -2,7 +2,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::{SqliteStore, StoreError};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RehearsalKind {
     Trunk,
     Pair,
@@ -47,6 +47,15 @@ pub struct CachedMerge {
     pub computed_at_ms: i64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct RehearsalRecord {
+    pub kind: RehearsalKind,
+    pub left_commit: String,
+    pub right_commit: String,
+    pub attributes: String,
+    pub merge: CachedMerge,
+}
+
 impl SqliteStore {
     pub fn get_rehearsal(&self, key: RehearsalKey<'_>) -> Result<Option<CachedMerge>, StoreError> {
         let (kind, left, right) = key.parts()?;
@@ -72,6 +81,50 @@ impl SqliteStore {
                 })
             })
             .optional()?)
+    }
+
+    /// List cached rehearsal results involving `commit_oid`, newest first.
+    pub fn list_rehearsals_for_commit(
+        &self,
+        commit_oid: &str,
+    ) -> Result<Vec<RehearsalRecord>, StoreError> {
+        if commit_oid.trim().is_empty() || self.schema_version()? < 3 {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT kind, left_commit, right_commit, attributes, clean, tree_oid, conflict_paths, computed_at_ms
+             FROM rehearsal_cache
+             WHERE left_commit = ?1 OR right_commit = ?1
+             ORDER BY computed_at_ms DESC",
+        )?;
+        let rows = statement.query_map([commit_oid], |row| {
+            let kind_str: String = row.get(0)?;
+            let kind = match kind_str.as_str() {
+                "trunk" => RehearsalKind::Trunk,
+                _ => RehearsalKind::Pair,
+            };
+            let json: String = row.get(6)?;
+            let conflict_paths = serde_json::from_str(&json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            Ok(RehearsalRecord {
+                kind,
+                left_commit: row.get(1)?,
+                right_commit: row.get(2)?,
+                attributes: row.get(3)?,
+                merge: CachedMerge {
+                    clean: row.get(4)?,
+                    tree_oid: row.get(5)?,
+                    conflict_paths,
+                    computed_at_ms: row.get(7)?,
+                },
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn put_rehearsal_batch<'a>(

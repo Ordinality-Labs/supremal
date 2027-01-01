@@ -74,29 +74,49 @@ impl SqliteStore {
              FROM ci_results WHERE provider = ?1 AND instance = ?2 AND repository = ?3
              ORDER BY seq",
         )?;
-        let results = query.query_map(fields, |row| {
-            let reporter_trust = match row.get::<_, String>(7)?.as_str() {
-                "trusted" => ReporterTrust::Trusted,
-                "untrusted" => ReporterTrust::Untrusted,
-                _ => ReporterTrust::Unknown,
-            };
-            Ok(CiResult {
-                binding: CheckBinding {
-                    tree: row.get(0)?,
-                    commit: row.get(1)?,
-                    base: row.get(2)?,
-                    check: row.get(3)?,
-                    workflow_digest: row.get(4)?,
-                    environment: row.get(5)?,
-                    reporter: row.get(6)?,
-                },
-                reporter_trust,
-                attempt: row.get(8)?,
-                conclusion: row.get(9)?,
-            })
-        })?;
+        let results = query.query_map(fields, row_to_ci_result)?;
         Ok(results.collect::<Result<_, _>>()?)
     }
+
+    /// List all CI results recorded for a specific commit OID across repositories.
+    pub fn list_ci_results_for_commit(
+        &self,
+        commit_oid: &str,
+    ) -> Result<Vec<CiResult>, StoreError> {
+        if commit_oid.trim().is_empty() || self.schema_version()? < CI_EVIDENCE_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut query = self.conn.prepare(
+            "SELECT tree_oid, commit_oid, base_oid, check_name, workflow_digest, environment,
+                    reporter, reporter_trust, attempt, conclusion
+             FROM ci_results WHERE commit_oid = ?1
+             ORDER BY seq",
+        )?;
+        let results = query.query_map([commit_oid], row_to_ci_result)?;
+        Ok(results.collect::<Result<_, _>>()?)
+    }
+}
+
+fn row_to_ci_result(row: &rusqlite::Row<'_>) -> rusqlite::Result<CiResult> {
+    let reporter_trust = match row.get::<_, String>(7)?.as_str() {
+        "trusted" => ReporterTrust::Trusted,
+        "untrusted" => ReporterTrust::Untrusted,
+        _ => ReporterTrust::Unknown,
+    };
+    Ok(CiResult {
+        binding: CheckBinding {
+            tree: row.get(0)?,
+            commit: row.get(1)?,
+            base: row.get(2)?,
+            check: row.get(3)?,
+            workflow_digest: row.get(4)?,
+            environment: row.get(5)?,
+            reporter: row.get(6)?,
+        },
+        reporter_trust,
+        attempt: row.get(8)?,
+        conclusion: row.get(9)?,
+    })
 }
 
 #[cfg(test)]

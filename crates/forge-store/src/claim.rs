@@ -48,6 +48,11 @@ impl SqliteStore {
 }
 
 impl ClaimStore {
+    /// Path to the SQLite database file backing this claim store.
+    pub fn path(&self) -> &Path {
+        &self.1
+    }
+
     fn write(&mut self) -> Result<Transaction<'_>, ClaimError> {
         let path = &self.1;
         let check = |conn: &Connection| {

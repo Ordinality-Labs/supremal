@@ -47,7 +47,7 @@ pub use records::{
     ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
     Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,
 };
-pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
+pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind, RehearsalRecord};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
 pub use storage_config::{RoleStatus, StorageConfig};
 

@@ -349,3 +349,312 @@ fn unknown_without_input_and_refuses_stale_or_invalid_input() {
         Some(64)
     );
 }
+
+fn assert_matches_packet_schema(envelope: &Value) {
+    assert_eq!(envelope["schema"], "ordinality.forge.v1");
+    assert_eq!(envelope["command"], "packet");
+    assert_eq!(envelope["ok"], true);
+    let data = envelope["data"].as_object().expect("data must be object");
+    assert_eq!(data["mode"], "read_only");
+    assert!(matches!(data["step"].as_str(), Some("repair" | "unknown")));
+    assert!(data["reason_code"].is_string());
+    assert!(matches!(
+        data["target_kind"].as_str(),
+        Some("change" | "incident")
+    ));
+    assert!(data["revision"].is_string() || data["revision"].is_null());
+    assert!(data["base"].is_string() || data["base"].is_null());
+    assert!(matches!(
+        data["failure_kind"].as_str(),
+        Some("ratchet" | "test" | "conflict" | "trunk_incident" | "other")
+    ));
+    assert!(data["signature"].is_string() || data["signature"].is_null());
+    assert!(data["reproduction_command"].is_string() || data["reproduction_command"].is_null());
+    assert!(data["paths"].is_array());
+    assert!(data["checks"].is_array());
+    assert!(data["conflict"].is_object() || data["conflict"].is_null());
+    let limits = data["limits"].as_object().expect("limits must be object");
+    assert!(limits["max_attempts"].is_u64());
+    assert!(limits["max_time_secs"].is_u64());
+    assert!(limits["max_concurrent_repairs"].is_u64());
+    assert!(data["do_not_push"].is_boolean());
+    assert!(data["do_not"].is_array());
+    let ctx = data["untrusted_context"]
+        .as_array()
+        .expect("untrusted_context must be array");
+    for item in ctx {
+        assert_eq!(item["trust"], "untrusted");
+        assert!(item["source"].is_string());
+        assert!(item["truncated"].is_boolean());
+        assert!(item["text"].is_string());
+    }
+}
+
+fn seed_packet_db(db_path: &Path) -> forge_store::SqliteStore {
+    let mut store = forge_store::SqliteStore::open(db_path).unwrap();
+    let seq = store
+        .append_observation(&forge_store::ObservationInput {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "bot".into(),
+            native_id: "pr:4791".into(),
+            observed_at_ms: 1_700_000_000_000,
+            occurred_at_ms: 1_700_000_000_000,
+            payload_digest: "digest-4791".into(),
+            payload: "{}".into(),
+        })
+        .unwrap()
+        .unwrap();
+    store
+        .rebuild_views(1, |_| {
+            vec![
+                forge_store::DerivedRecord {
+                    kind: forge_store::RecordKind::Change,
+                    id: "4791".into(),
+                    source_seq: seq,
+                    payload: json!({
+                        "number": 4791,
+                        "current_revision": "1111111111111111111111111111111111111111",
+                        "base": "2222222222222222222222222222222222222222",
+                    })
+                    .to_string(),
+                },
+                forge_store::DerivedRecord {
+                    kind: forge_store::RecordKind::Check,
+                    id: "chk-4791".into(),
+                    source_seq: seq,
+                    payload: json!({
+                        "change": "4791",
+                        "revision": "1111111111111111111111111111111111111111",
+                        "name": "check (linux)",
+                        "conclusion": "FAILURE",
+                        "signature": "cli integration failure",
+                        "reproduction_command": "cargo test --locked -p forge-cli",
+                        "paths": ["crates/forge-cli/src/packet.rs"],
+                    })
+                    .to_string(),
+                },
+                forge_store::DerivedRecord {
+                    kind: forge_store::RecordKind::Incident,
+                    id: "inc-open-1".into(),
+                    source_seq: seq,
+                    payload: json!({
+                        "id": "inc-open-1",
+                        "status": "open",
+                        "revision": "3333333333333333333333333333333333333333",
+                        "base": "2222222222222222222222222222222222222222",
+                        "signature": "trunk ratchet broken",
+                        "reproduction_command": "cargo test --locked --workspace",
+                        "checks": ["check (linux)"],
+                    })
+                    .to_string(),
+                },
+            ]
+        })
+        .unwrap();
+    store
+}
+
+#[test]
+fn sup_packet_resolves_from_store_default_store_and_overrides() {
+    let fixture = Fixture::new();
+    let default_dir = fixture.0.join(".supremal");
+    fs::create_dir_all(&default_dir).unwrap();
+    let db_path = default_dir.join("supremal.db");
+
+    // Hold the writer lock open to prove `sup packet` is strictly read-only.
+    let _writer = seed_packet_db(&db_path);
+
+    let explicit = response(
+        sup(&[
+            "packet",
+            "4791",
+            "--store",
+            db_path.to_str().unwrap(),
+            "--json",
+        ]),
+        0,
+    );
+    assert_matches_packet_schema(&explicit);
+    assert_eq!(explicit["data"]["step"], "repair");
+    assert_eq!(
+        explicit["data"]["revision"],
+        "1111111111111111111111111111111111111111"
+    );
+    assert_eq!(
+        explicit["data"]["base"],
+        "2222222222222222222222222222222222222222"
+    );
+    assert_eq!(explicit["data"]["signature"], "cli integration failure");
+    assert_eq!(
+        explicit["data"]["reproduction_command"],
+        "cargo test --locked -p forge-cli"
+    );
+    assert_eq!(explicit["data"]["checks"], json!(["check (linux)"]));
+
+    // Default `.supremal/supremal.db` resolution without --store or --input.
+    let default_out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&fixture.0)
+        .args(["packet", "4791", "--json"])
+        .output()
+        .unwrap();
+    let default_packet = response(default_out, 0);
+    assert_matches_packet_schema(&default_packet);
+    assert_eq!(default_packet["data"]["step"], "repair");
+
+    // Open trunk incident resolution.
+    let inc = response(
+        sup(&[
+            "packet",
+            "incident:inc-open-1",
+            "--store",
+            db_path.to_str().unwrap(),
+            "--json",
+        ]),
+        0,
+    );
+    assert_matches_packet_schema(&inc);
+    assert_eq!(inc["data"]["step"], "repair");
+    assert_eq!(inc["data"]["do_not_push"], true);
+    assert!(
+        inc["data"]["do_not"]
+            .to_string()
+            .contains("leave their branches alone")
+    );
+
+    // Override fields via --input while preserving resolved defaults.
+    let override_file = fixture.0.join("override.json");
+    fs::write(&override_file, r#"{"signature":"overridden sig"}"#).unwrap();
+    let overridden = response(
+        sup(&[
+            "packet",
+            "4791",
+            "--store",
+            db_path.to_str().unwrap(),
+            "--input",
+            override_file.to_str().unwrap(),
+            "--json",
+        ]),
+        0,
+    );
+    assert_eq!(overridden["data"]["step"], "repair");
+    assert_eq!(overridden["data"]["signature"], "overridden sig");
+    assert_eq!(
+        overridden["data"]["revision"],
+        "1111111111111111111111111111111111111111"
+    );
+
+    // Reject stale requested_revision via --input against resolved current_revision.
+    let stale_file = fixture.0.join("stale_override.json");
+    fs::write(
+        &stale_file,
+        r#"{"requested_revision":"0000000000000000000000000000000000000000"}"#,
+    )
+    .unwrap();
+    let stale = response(
+        sup(&[
+            "packet",
+            "4791",
+            "--store",
+            db_path.to_str().unwrap(),
+            "--input",
+            stale_file.to_str().unwrap(),
+            "--json",
+        ]),
+        1,
+    );
+    assert_eq!(stale["ok"], false);
+    assert_eq!(stale["data"]["reason_code"], "revision_replaced");
+    assert_eq!(
+        stale["data"]["requested"],
+        "0000000000000000000000000000000000000000"
+    );
+    assert_eq!(
+        stale["data"]["current"],
+        "1111111111111111111111111111111111111111"
+    );
+
+    // Unknown ID returns clean unknown packet.
+    let missing = response(
+        sup(&[
+            "packet",
+            "9999",
+            "--store",
+            db_path.to_str().unwrap(),
+            "--json",
+        ]),
+        0,
+    );
+    assert_matches_packet_schema(&missing);
+    assert_eq!(missing["data"]["step"], "unknown");
+    assert_eq!(missing["data"]["reason_code"], "data_missing_or_stale");
+}
+
+#[test]
+fn sup_packet_and_mcp_resolve_from_events_log() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let fixture = Fixture::new();
+    let events_path = fixture.0.join("events.jsonl");
+    let db_path = fixture.0.join("mcp.db");
+    fs::write(
+        &events_path,
+        concat!(
+            r#"{"timestamp_ms":1000,"sequence":1,"kind":"main","oid":"base9999","ratchet_broken":false}"#, "\n",
+            r#"{"timestamp_ms":2000,"sequence":2,"kind":"revision","number":4791,"index":0,"oid":"rev9999"}"#, "\n",
+            r#"{"timestamp_ms":3000,"sequence":3,"kind":"pr_check","number":4791,"index":0,"name":"check (linux)","conclusion":"FAILURE","signature":"replay failure","reproduction_command":"cargo test --locked -p forge-server"}"#, "\n",
+        ),
+    )
+    .unwrap();
+
+    let cli_packet = response(
+        sup(&[
+            "packet",
+            "4791",
+            "--events",
+            events_path.to_str().unwrap(),
+            "--json",
+        ]),
+        0,
+    );
+    assert_matches_packet_schema(&cli_packet);
+    assert_eq!(cli_packet["data"]["step"], "repair");
+    assert_eq!(cli_packet["data"]["revision"], "rev9999");
+    assert_eq!(cli_packet["data"]["base"], "base9999");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args([
+            "mcp",
+            "--actor",
+            "bot",
+            "--store",
+            db_path.to_str().unwrap(),
+            "--events",
+            events_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"forge_packet","arguments":{{"change":"4791"}}}}}}"#
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let rpc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rpc["result"]["isError"], false);
+    let envelope: Value =
+        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_matches_packet_schema(&envelope);
+    assert_eq!(envelope["data"]["step"], "repair");
+    assert_eq!(envelope["data"]["revision"], "rev9999");
+    assert_eq!(envelope["data"]["base"], "base9999");
+    assert_eq!(envelope["data"]["signature"], "replay failure");
+}
