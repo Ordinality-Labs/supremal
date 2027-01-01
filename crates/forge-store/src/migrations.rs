@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = CI_EVIDENCE_METADATA_SCHEMA_VERSION;
 
+pub(crate) const CI_EVIDENCE_METADATA_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -708,6 +709,44 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 );
                 INSERT INTO schema_migrations (version) VALUES (22);
                 PRAGMA user_version = 22;",
+            )?;
+            tx.commit()
+        }
+        CI_EVIDENCE_METADATA_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            let existing_columns: std::collections::HashSet<String> = {
+                let mut stmt = tx.prepare("PRAGMA table_info(ci_results)")?;
+                stmt.query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<Result<_, _>>()?
+            };
+            for (column, ddl) in [
+                (
+                    "event_name",
+                    "ALTER TABLE ci_results ADD COLUMN event_name TEXT;",
+                ),
+                (
+                    "workflow_scope",
+                    "ALTER TABLE ci_results ADD COLUMN workflow_scope TEXT;",
+                ),
+                (
+                    "run_id",
+                    "ALTER TABLE ci_results ADD COLUMN run_id INTEGER CHECK (run_id > 0);",
+                ),
+                (
+                    "job_id",
+                    "ALTER TABLE ci_results ADD COLUMN job_id INTEGER CHECK (job_id > 0);",
+                ),
+            ] {
+                if !existing_columns.contains(column) {
+                    tx.execute_batch(ddl)?;
+                }
+            }
+            tx.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ci_results_run_job_attempt
+                    ON ci_results (provider, instance, repository, run_id, job_id, attempt)
+                    WHERE run_id IS NOT NULL AND job_id IS NOT NULL AND attempt IS NOT NULL;
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }

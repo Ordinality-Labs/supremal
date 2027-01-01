@@ -23,15 +23,15 @@ impl TestedCandidate {
         base: Option<&str>,
         object: Option<&CommitObject>,
     ) -> Self {
-        let commit = commit.filter(|oid| is_oid(oid));
+        let commit = commit.and_then(normalize_oid);
         let tree = object
-            .filter(|obj| Some(obj.oid.as_str()) == commit)
+            .filter(|obj| normalize_oid(&obj.oid) == commit)
             .and_then(|obj| obj.tree.as_deref())
-            .filter(|oid| is_oid(oid));
+            .and_then(normalize_oid);
         Self {
-            commit: commit.map(str::to_owned),
-            tree: tree.map(str::to_owned),
-            base: base.filter(|oid| is_oid(oid)).map(str::to_owned),
+            commit,
+            tree,
+            base: base.and_then(normalize_oid),
         }
     }
 
@@ -46,10 +46,14 @@ impl TestedCandidate {
                 workflow_digest: check.workflow_digest,
                 environment: check.environment,
                 reporter: check.reporter,
+                event: check.event,
+                scope: check.scope,
             },
             reporter_trust: check.reporter_trust,
             attempt: check.attempt.filter(|attempt| *attempt > 0),
             conclusion: check.conclusion,
+            run_id: check.run_id.filter(|id| *id > 0),
+            job_id: check.job_id.filter(|id| *id > 0),
         }
     }
 }
@@ -60,13 +64,27 @@ pub struct ReportedCheck {
     pub workflow_digest: Option<String>,
     pub environment: Option<String>,
     pub reporter: Option<String>,
+    pub event: Option<String>,
+    pub scope: Option<String>,
     pub reporter_trust: ReporterTrust,
     pub attempt: Option<u32>,
     pub conclusion: Option<String>,
+    pub run_id: Option<u64>,
+    pub job_id: Option<u64>,
+}
+
+pub(crate) fn normalize_oid(oid: &str) -> Option<String> {
+    let trimmed = oid.trim();
+    if matches!(trimmed.len(), 40 | 64)
+        && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && trimmed.bytes().any(|byte| byte != b'0')
+    {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 pub(crate) fn is_oid(oid: &str) -> bool {
-    matches!(oid.len(), 40 | 64)
-        && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && oid.bytes().any(|byte| byte != b'0')
+    normalize_oid(oid).is_some()
 }

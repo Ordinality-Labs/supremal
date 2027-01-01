@@ -194,6 +194,7 @@ impl GitHubActionsTransport for FakeGitHubActions {
                         planned.unwrap_or_else(|| {
                             VecDeque::from([WorkflowRunSummary {
                                 id: run_id,
+                                path: Some(format!(".github/workflows/{workflow}")),
                                 event: "workflow_dispatch".into(),
                                 head_sha,
                                 status: "queued".into(),
@@ -218,6 +219,7 @@ impl GitHubActionsTransport for FakeGitHubActions {
                     self.runs.lock().unwrap().entry(run_id).or_insert_with(|| {
                         VecDeque::from([WorkflowRunSummary {
                             id: run_id,
+                            path: Some(format!(".github/workflows/{workflow}")),
                             event: "workflow_dispatch".into(),
                             head_sha,
                             status: "queued".into(),
@@ -451,6 +453,7 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
         vec![
             WorkflowRunSummary {
                 id: 9001,
+                path: Some(".github/workflows/check.yml".into()),
                 event: "workflow_dispatch".into(),
                 head_sha: HEAD_SHA.into(),
                 status: "queued".into(),
@@ -462,6 +465,7 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
             },
             WorkflowRunSummary {
                 id: 9001,
+                path: Some(".github/workflows/check.yml".into()),
                 event: "workflow_dispatch".into(),
                 head_sha: HEAD_SHA.into(),
                 status: "in_progress".into(),
@@ -473,6 +477,7 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
             },
             WorkflowRunSummary {
                 id: 9001,
+                path: Some(".github/workflows/check.yml".into()),
                 event: "workflow_dispatch".into(),
                 head_sha: HEAD_SHA.into(),
                 status: "completed".into(),
@@ -543,6 +548,7 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
             "Gitleaks secret scan".into(),
             "Privacy & hygiene guard".into(),
         ],
+        scope: Some("full".into()),
     };
 
     let followed = dispatcher
@@ -574,10 +580,14 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
         base: Some(BASE_SHA.into()),
         check: Some("check (linux)".into()),
         workflow_digest: Some(WORKFLOW_DIGEST.into()),
-        environment: Some("ord-local".into()),
+        environment: Some("ord-local,self-hosted".into()),
         reporter: Some(GITHUB_ACTIONS_REPORTER.into()),
+        event: Some("workflow_dispatch".into()),
+        scope: Some("full".into()),
     };
     assert!(stored[0].compare(&expected_linux).satisfies());
+    assert_eq!(stored[0].run_id, Some(9001));
+    assert_eq!(stored[0].job_id, Some(101));
 }
 
 #[test]
@@ -903,6 +913,7 @@ fn replaying_confirmed_dispatch_preserves_completed_status_and_minutes() {
         9401,
         vec![WorkflowRunSummary {
             id: 9401,
+            path: Some(".github/workflows/check.yml".into()),
             event: "workflow_dispatch".into(),
             head_sha: HEAD_SHA.into(),
             status: "completed".into(),
@@ -934,6 +945,7 @@ fn replaying_confirmed_dispatch_preserves_completed_status_and_minutes() {
         reporter: GITHUB_ACTIONS_REPORTER.into(),
         reporter_trust: ReporterTrust::Trusted,
         required_checks: vec!["check (linux)".into()],
+        scope: Some("full".into()),
     };
     {
         let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
@@ -977,6 +989,7 @@ fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
         9001,
         vec![WorkflowRunSummary {
             id: 9001,
+            path: Some(".github/workflows/check.yml".into()),
             event: "workflow_dispatch".into(),
             head_sha: HEAD_SHA.into(),
             status: "completed".into(),
@@ -1008,6 +1021,7 @@ fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
         reporter: GITHUB_ACTIONS_REPORTER.into(),
         reporter_trust: ReporterTrust::Trusted,
         required_checks: vec!["check (linux)".into()],
+        scope: Some("full".into()),
     };
     {
         let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
@@ -1024,4 +1038,201 @@ fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
         assert_eq!(followed.record.github_run_id, Some(9001));
         assert_eq!(followed.bound_results.len(), 1);
     }
+}
+
+#[test]
+fn follow_and_bind_never_fabricates_environment_or_conclusion_and_downgrades_unverified_runs() {
+    let mut temp = TempStore::new("hardened-binding");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9501)));
+    transport.set_run_progression(
+        9501,
+        vec![WorkflowRunSummary {
+            id: 9501,
+            path: Some(".github/workflows/check.yml".into()),
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 1_000),
+            updated_at_ms: Some(NOW + 20_000),
+        }],
+    );
+    transport.set_jobs(
+        9501,
+        vec![
+            // Skipped job with empty labels and ephemeral runner_name -> environment MUST be None.
+            WorkflowJobSummary {
+                id: 601,
+                name: "skipped-job".into(),
+                status: "completed".into(),
+                conclusion: Some("skipped".into()),
+                runner_name: Some("ephemeral-vm-1".into()),
+                labels: vec![],
+                started_at_ms: None,
+                completed_at_ms: None,
+            },
+            // Job with None conclusion and empty labels -> MUST NOT inherit run conclusion or runner_name.
+            WorkflowJobSummary {
+                id: 602,
+                name: "missing-conclusion".into(),
+                status: "completed".into(),
+                conclusion: None,
+                runner_name: Some("ephemeral-vm-2".into()),
+                labels: vec!["  ".into()],
+                started_at_ms: Some(NOW + 1_000),
+                completed_at_ms: Some(NOW + 5_000),
+            },
+            // Job with unsorted/duplicate labels on a DIFFERENT runner than dispatched -> runner_verified == false.
+            WorkflowJobSummary {
+                id: 603,
+                name: "wrong-runner".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                runner_name: Some("GitHub Actions 9".into()),
+                labels: vec![
+                    "ubuntu-latest".into(),
+                    "linux".into(),
+                    "ubuntu-latest".into(),
+                ],
+                started_at_ms: Some(NOW + 1_000),
+                completed_at_ms: Some(NOW + 10_000),
+            },
+        ],
+    );
+
+    let req = sample_request("dispatch-hardened", Some("grant-dispatch"));
+    // Use an unverified base_sha that is NOT in commit_obj.parents.
+    let unverified_base = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let policy = EvidenceBindingPolicy {
+        workflow_digest: WORKFLOW_DIGEST.into(),
+        base_sha: unverified_base.into(),
+        reporter: GITHUB_ACTIONS_REPORTER.into(),
+        reporter_trust: ReporterTrust::Trusted,
+        required_checks: vec!["wrong-runner".into()],
+        scope: Some("fast".into()),
+    };
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req).unwrap();
+        let followed = dispatcher
+            .follow_and_bind("dispatch-hardened", &policy, 2, NOW + 30_000)
+            .unwrap();
+        assert!(!followed.runner_verified);
+        assert_eq!(followed.bound_results.len(), 3);
+
+        // Skipped job: environment is None, base is None, trust downgraded to Unknown.
+        assert_eq!(followed.bound_results[0].binding.environment, None);
+        assert_eq!(followed.bound_results[0].binding.base, None);
+        assert_eq!(
+            followed.bound_results[0].conclusion.as_deref(),
+            Some("skipped")
+        );
+        assert_eq!(
+            followed.bound_results[0].reporter_trust,
+            ReporterTrust::Unknown
+        );
+
+        // Job with None conclusion: stays None (never inherits run's "success").
+        assert_eq!(followed.bound_results[1].binding.environment, None);
+        assert_eq!(followed.bound_results[1].conclusion, None);
+        assert_eq!(
+            followed.bound_results[1].reporter_trust,
+            ReporterTrust::Unknown
+        );
+
+        // Job with labels: sorted & deduplicated, trust downgraded because runner_verified == false.
+        assert_eq!(
+            followed.bound_results[2].binding.environment.as_deref(),
+            Some("linux,ubuntu-latest")
+        );
+        assert_eq!(
+            followed.bound_results[2].reporter_trust,
+            ReporterTrust::Unknown
+        );
+
+        // Calling follow_and_bind a second time deduplicates (run_id, job_id, attempt) in SQLite.
+        let _ = dispatcher
+            .follow_and_bind("dispatch-hardened", &policy, 2, NOW + 35_000)
+            .unwrap();
+    }
+
+    let stored = temp
+        .store
+        .list_ci_results(CiScope {
+            provider: "github",
+            instance: "github.com",
+            repository: REPO,
+        })
+        .unwrap();
+    assert_eq!(stored.len(), 3);
+}
+
+#[test]
+fn follow_and_bind_downgrades_trust_when_workflow_path_mismatches() {
+    let mut temp = TempStore::new("wrong-workflow-path");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9601)));
+    transport.set_run_progression(
+        9601,
+        vec![WorkflowRunSummary {
+            id: 9601,
+            path: Some(".github/workflows/other.yml".into()),
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 1_000),
+            updated_at_ms: Some(NOW + 20_000),
+        }],
+    );
+    transport.set_jobs(
+        9601,
+        vec![WorkflowJobSummary {
+            id: 701,
+            name: "check (linux)".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            runner_name: Some("ord-local-01".into()),
+            labels: vec!["ord-local".into()],
+            started_at_ms: Some(NOW + 1_000),
+            completed_at_ms: Some(NOW + 20_000),
+        }],
+    );
+
+    let req = sample_request("dispatch-wrong-path", Some("grant-dispatch"));
+    let policy = EvidenceBindingPolicy {
+        workflow_digest: WORKFLOW_DIGEST.into(),
+        base_sha: BASE_SHA.into(),
+        reporter: GITHUB_ACTIONS_REPORTER.into(),
+        reporter_trust: ReporterTrust::Trusted,
+        required_checks: vec!["check (linux)".into()],
+        scope: Some("full".into()),
+    };
+    let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+    dispatcher.dispatch(&req).unwrap();
+    let followed = dispatcher
+        .follow_and_bind("dispatch-wrong-path", &policy, 2, NOW + 25_000)
+        .unwrap();
+    assert!(followed.runner_verified);
+    assert_eq!(
+        followed.bound_results[0].reporter_trust,
+        ReporterTrust::Unknown
+    );
 }

@@ -190,10 +190,14 @@ mod tests {
                 workflow_digest: Some("workflow".into()),
                 environment: Some("linux".into()),
                 reporter: Some("controller".into()),
+                event: Some("pull_request".into()),
+                scope: Some("full".into()),
             },
             reporter_trust: ReporterTrust::Trusted,
             attempt: Some(RESULT.attempt),
             conclusion: Some("success".into()),
+            run_id: Some(1),
+            job_id: Some(1),
         }
     }
 

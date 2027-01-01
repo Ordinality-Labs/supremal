@@ -29,6 +29,8 @@ pub struct CheckBinding {
     pub workflow_digest: Option<String>,
     pub environment: Option<String>,
     pub reporter: Option<String>,
+    pub event: Option<String>,
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -47,6 +49,8 @@ pub struct CiResult {
     pub attempt: Option<u32>,
     /// The reporter's original conclusion, even if unrecognized.
     pub conclusion: Option<String>,
+    pub run_id: Option<u64>,
+    pub job_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +71,8 @@ pub struct RuleMatch {
     pub workflow_digest: Comparison,
     pub environment: Comparison,
     pub reporter: Comparison,
+    pub event: Comparison,
+    pub scope: Comparison,
     pub attempt: Comparison,
     pub conclusion: Comparison,
 }
@@ -81,6 +87,8 @@ impl RuleMatch {
             self.workflow_digest,
             self.environment,
             self.reporter,
+            self.event,
+            self.scope,
             self.attempt,
             self.conclusion,
         ]
@@ -106,6 +114,8 @@ impl CiResult {
                 ReporterTrust::Untrusted => Untrusted,
                 ReporterTrust::Unknown => CannotTell,
             },
+            event: compare(&actual.event, &expected.event),
+            scope: compare(&actual.scope, &expected.scope),
             attempt: if self.attempt.is_some_and(|attempt| attempt > 0) {
                 Applies
             } else {
@@ -146,10 +156,14 @@ mod tests {
                 workflow_digest: Some("workflow".into()),
                 environment: Some("linux".into()),
                 reporter: Some("app:1".into()),
+                event: Some("pull_request".into()),
+                scope: Some("full".into()),
             },
             reporter_trust: ReporterTrust::Trusted,
             attempt: Some(1),
             conclusion: Some("SUCCESS".into()),
+            run_id: Some(100),
+            job_id: Some(200),
         }
     }
 
@@ -165,6 +179,8 @@ mod tests {
             |r: &mut CiResult| r.binding.workflow_digest = None,
             |r: &mut CiResult| r.binding.environment = None,
             |r: &mut CiResult| r.binding.reporter = None,
+            |r: &mut CiResult| r.binding.event = None,
+            |r: &mut CiResult| r.binding.scope = None,
             |r: &mut CiResult| r.reporter_trust = ReporterTrust::Unknown,
             |r: &mut CiResult| r.attempt = None,
             |r: &mut CiResult| r.conclusion = None,
@@ -181,6 +197,24 @@ mod tests {
                 .compare(&CheckBinding::default())
                 .satisfies()
         );
+    }
+
+    #[test]
+    fn event_and_scope_mismatches_are_reported_as_stale() {
+        let result = successful_result();
+        let mut wrong_event = result.binding.clone();
+        wrong_event.event = Some("merge_group".into());
+        let event_cmp = result.compare(&wrong_event);
+        assert_eq!(event_cmp.event, Comparison::Stale);
+        assert_eq!(event_cmp.scope, Comparison::Applies);
+        assert!(!event_cmp.satisfies());
+
+        let mut wrong_scope = result.binding.clone();
+        wrong_scope.scope = Some("fast".into());
+        let scope_cmp = result.compare(&wrong_scope);
+        assert_eq!(scope_cmp.scope, Comparison::Stale);
+        assert_eq!(scope_cmp.event, Comparison::Applies);
+        assert!(!scope_cmp.satisfies());
     }
 
     #[test]

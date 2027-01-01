@@ -2,7 +2,7 @@
 //! CI evidence binding, hard-limit-preserving fallback, and superseded-run cancellation.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::Write;
 use std::process::Stdio;
 
@@ -22,7 +22,7 @@ use crate::TransportError;
 use crate::action::{
     ActionConditions, ActionError, ActionPipeline, ActionRequest, ActionTransport, Dispatch,
 };
-use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate};
+use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate, normalize_oid};
 use crate::github::GhCliTransport;
 
 /// Default GitHub Actions reporter identity (GitHub Actions App ID 15368).
@@ -32,6 +32,7 @@ pub const GITHUB_ACTIONS_REPORTER: &str = "github-app:15368";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowRunSummary {
     pub id: u64,
+    pub path: Option<String>,
     pub event: String,
     pub head_sha: String,
     pub status: String,
@@ -359,13 +360,11 @@ impl GitHubActionsTransport for GhCliActionsTransport {
         run_id: u64,
     ) -> Result<Vec<WorkflowJobSummary>, TransportError> {
         self.require_account(repo)?;
-        let value = self.api_get(&format!(
-            "repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
-        ))?;
-        let jobs = value["jobs"]
-            .as_array()
-            .ok_or_else(|| TransportError::Failed("missing jobs array".into()))?;
-        jobs.iter().map(parse_workflow_job).collect()
+        collect_paginated_run_jobs(|per_page, page| {
+            self.api_get(&format!(
+                "repos/{repo}/actions/runs/{run_id}/jobs?per_page={per_page}&page={page}"
+            ))
+        })
     }
 
     fn get_commit_object(&self, repo: &str, sha: &str) -> Result<CommitObject, TransportError> {
@@ -437,6 +436,7 @@ pub struct EvidenceBindingPolicy {
     pub reporter: String,
     pub reporter_trust: ReporterTrust,
     pub required_checks: Vec<String>,
+    pub scope: Option<String>,
 }
 
 /// Result of following a dispatched run to completion and binding its evidence.
@@ -879,15 +879,47 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         let required_checks =
             verify_required_checks_unchanged(&policy.required_checks, &observed_names);
 
+        let expected_head = normalize_oid(&record.head_sha);
+        let run_head = normalize_oid(&latest_run.head_sha);
+        let head_sha_verified = expected_head.is_some() && run_head == expected_head;
+        let workflow_path_verified =
+            workflow_path_matches(latest_run.path.as_deref(), &record.workflow);
+        let run_verified = head_sha_verified && workflow_path_verified;
+
         let runner_verified = !jobs.is_empty()
             && jobs.iter().any(|job| {
-                job.labels.iter().any(|l| l == &record.runner_label)
-                    || job.runner_name.as_deref() == Some(record.runner_label.as_str())
+                !is_skipped_job(job)
+                    && job
+                        .labels
+                        .iter()
+                        .any(|label| label.trim() == record.runner_label)
             });
 
-        let commit_obj = self
-            .transport
-            .get_commit_object(&record.repository, &latest_run.head_sha)?;
+        let commit_obj = self.transport.get_commit_object(
+            &record.repository,
+            run_head.as_deref().unwrap_or(&latest_run.head_sha),
+        )?;
+        let verified_base = normalize_oid(&policy.base_sha).filter(|base| {
+            normalize_oid(&commit_obj.oid) == run_head
+                && commit_obj
+                    .parents
+                    .iter()
+                    .filter_map(|parent| normalize_oid(parent))
+                    .any(|parent| parent == *base)
+        });
+        let reporter_trust = if runner_verified && run_verified {
+            policy.reporter_trust
+        } else {
+            ReporterTrust::Unknown
+        };
+        let event = Some(latest_run.event.trim().to_owned()).filter(|s| !s.is_empty());
+        let workflow_scope = policy
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
         let scope = CiScope {
             provider: "github",
             instance: self.transport.instance(),
@@ -898,27 +930,21 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         for job in &jobs {
             let candidate = TestedCandidate::resolve(
                 Some(&latest_run.head_sha),
-                Some(&policy.base_sha),
+                verified_base.as_deref(),
                 Some(&commit_obj),
             );
-            let env_label = job
-                .labels
-                .iter()
-                .find(|label| *label == &record.runner_label)
-                .cloned()
-                .or_else(|| job.runner_name.clone())
-                .unwrap_or_else(|| record.runner_label.clone());
             let result = candidate.bind(ReportedCheck {
                 name: Some(job.name.clone()),
                 workflow_digest: Some(policy.workflow_digest.clone()),
-                environment: Some(env_label),
+                environment: job_environment(job),
                 reporter: Some(policy.reporter.clone()),
-                reporter_trust: policy.reporter_trust,
+                event: event.clone(),
+                scope: workflow_scope.clone(),
+                reporter_trust,
                 attempt: Some(latest_run.run_attempt),
-                conclusion: job
-                    .conclusion
-                    .clone()
-                    .or_else(|| latest_run.conclusion.clone()),
+                conclusion: job.conclusion.clone(),
+                run_id: Some(latest_run.id),
+                job_id: Some(job.id),
             });
             self.store.append_ci_result(scope, &result)?;
             bound_results.push(result);
@@ -1264,10 +1290,75 @@ fn validate_workflow(workflow: &str) -> Result<(), TransportError> {
     }
 }
 
+fn collect_paginated_run_jobs<F>(
+    mut fetch_page: F,
+) -> Result<Vec<WorkflowJobSummary>, TransportError>
+where
+    F: FnMut(usize, usize) -> Result<Value, TransportError>,
+{
+    const PER_PAGE: usize = 100;
+    const MAX_PAGES: usize = 50;
+    let mut all_jobs = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let value = fetch_page(PER_PAGE, page)?;
+        let jobs = value["jobs"]
+            .as_array()
+            .ok_or_else(|| TransportError::Failed("missing jobs array".into()))?;
+        let page_count = jobs.len();
+        for item in jobs {
+            all_jobs.push(parse_workflow_job(item)?);
+        }
+        let total_count = value["total_count"].as_u64().map(|n| n as usize);
+        if page_count < PER_PAGE || total_count.is_some_and(|total| all_jobs.len() >= total) {
+            break;
+        }
+    }
+    Ok(all_jobs)
+}
+
+fn workflow_path_matches(run_path: Option<&str>, expected_workflow: &str) -> bool {
+    let Some(path) = run_path.map(str::trim).filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    let normalized = path.strip_prefix("./").unwrap_or(path);
+    normalized == expected_workflow
+        || normalized
+            .strip_prefix(".github/workflows/")
+            .is_some_and(|name| name == expected_workflow)
+}
+
+fn is_skipped_job(job: &WorkflowJobSummary) -> bool {
+    job.conclusion
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("skipped"))
+}
+
+fn job_environment(job: &WorkflowJobSummary) -> Option<String> {
+    if is_skipped_job(job) {
+        return None;
+    }
+    let labels: BTreeSet<&str> = job
+        .labels
+        .iter()
+        .map(|label| label.trim())
+        .filter(|label| !label.is_empty())
+        .collect();
+    if labels.is_empty() {
+        None
+    } else {
+        Some(labels.into_iter().collect::<Vec<_>>().join(","))
+    }
+}
+
 fn parse_workflow_run(value: &Value) -> Result<WorkflowRunSummary, TransportError> {
     let id = value["id"]
         .as_u64()
         .ok_or_else(|| TransportError::Failed("missing workflow run id".into()))?;
+    let path = value["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let event = value["event"].as_str().unwrap_or_default().to_owned();
     let head_sha = value["head_sha"].as_str().unwrap_or_default().to_owned();
     let status = value["status"].as_str().unwrap_or_default().to_owned();
@@ -1281,6 +1372,7 @@ fn parse_workflow_run(value: &Value) -> Result<WorkflowRunSummary, TransportErro
     let updated_at_ms = value["updated_at"].as_str().and_then(parse_iso8601_ms);
     Ok(WorkflowRunSummary {
         id,
+        path,
         event,
         head_sha,
         status,
@@ -1380,4 +1472,79 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_workflow_run_extracts_path() {
+        let payload = json!({
+            "id": 42,
+            "path": ".github/workflows/check.yml",
+            "event": "workflow_dispatch",
+            "head_sha": "1111111111111111111111111111111111111111",
+            "status": "completed",
+            "conclusion": "success",
+            "run_attempt": 2,
+            "created_at": "2026-12-31T00:00:00Z"
+        });
+        let parsed = parse_workflow_run(&payload).unwrap();
+        assert_eq!(parsed.id, 42);
+        assert_eq!(parsed.path.as_deref(), Some(".github/workflows/check.yml"));
+        assert_eq!(parsed.run_attempt, 2);
+
+        let blank_path = json!({
+            "id": 43,
+            "path": "   ",
+            "event": "workflow_dispatch",
+            "head_sha": "1111111111111111111111111111111111111111",
+            "status": "completed"
+        });
+        assert_eq!(parse_workflow_run(&blank_path).unwrap().path, None);
+    }
+
+    #[test]
+    fn collect_paginated_run_jobs_fetches_multiple_pages_until_complete() {
+        let make_jobs = |start: u64, count: usize| -> Vec<Value> {
+            (start..start + count as u64)
+                .map(|id| {
+                    json!({
+                        "id": id,
+                        "name": format!("job-{id}"),
+                        "status": "completed",
+                        "conclusion": "success",
+                        "labels": ["ubuntu-latest"]
+                    })
+                })
+                .collect()
+        };
+
+        let mut pages_seen = Vec::new();
+        let jobs = collect_paginated_run_jobs(|per_page, page| {
+            assert_eq!(per_page, 100);
+            pages_seen.push(page);
+            match page {
+                1 => Ok(json!({ "total_count": 125, "jobs": make_jobs(1, 100) })),
+                2 => Ok(json!({ "total_count": 125, "jobs": make_jobs(101, 25) })),
+                other => panic!("unexpected page {other}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(pages_seen, vec![1, 2]);
+        assert_eq!(jobs.len(), 125);
+        assert_eq!(jobs.first().unwrap().id, 1);
+        assert_eq!(jobs.last().unwrap().id, 125);
+
+        // Exact multiple of 100 stops when total_count is reached.
+        let mut exact_pages = Vec::new();
+        let exact = collect_paginated_run_jobs(|_per_page, page| {
+            exact_pages.push(page);
+            Ok(json!({ "total_count": 100, "jobs": make_jobs(1, 100) }))
+        })
+        .unwrap();
+        assert_eq!(exact_pages, vec![1]);
+        assert_eq!(exact.len(), 100);
+    }
 }

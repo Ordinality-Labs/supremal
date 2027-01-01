@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::account::{AccountIdentity, ForgeProvider};
 use crate::action::Dispatch;
-use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate, is_oid};
+use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate, is_oid, normalize_oid};
 use crate::contract::{
     ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
     ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
@@ -27,6 +27,11 @@ use crate::model::{
     RequestPriority, RevisionRecord, TransportError, TrunkTip,
 };
 
+fn is_all_zero_oid(oid: &str) -> bool {
+    let trimmed = oid.trim();
+    matches!(trimmed.len(), 40 | 64) && trimmed.bytes().all(|byte| byte == b'0')
+}
+
 /// Resolve a GitHub `pull_request` test merge from the run's checkout
 /// SHA and its original event, not the check suite SHA or the current merge ref.
 pub fn resolve_pull_request_test_merge(
@@ -38,28 +43,39 @@ pub fn resolve_pull_request_test_merge(
     let Some(number) = event["number"].as_u64() else {
         return TestedCandidate::default();
     };
-    if checkout_ref != format!("refs/pull/{number}/merge") {
+    if checkout_ref.trim() != format!("refs/pull/{number}/merge") {
         return TestedCandidate::default();
     }
-    let base = event["pull_request"]["base"]["sha"].as_str();
-    let head = event["pull_request"]["head"]["sha"].as_str();
-    if head == Some(checkout_sha) {
+    let Some(checkout) = normalize_oid(checkout_sha) else {
+        return TestedCandidate::default();
+    };
+    let Some(base) = event["pull_request"]["base"]["sha"]
+        .as_str()
+        .and_then(normalize_oid)
+    else {
+        return TestedCandidate::default();
+    };
+    let Some(head) = event["pull_request"]["head"]["sha"]
+        .as_str()
+        .and_then(normalize_oid)
+    else {
+        return TestedCandidate::default();
+    };
+    if head == checkout {
         return TestedCandidate::default();
     }
     let Some(object) = object else {
-        return TestedCandidate::resolve(Some(checkout_sha), None, None);
+        return TestedCandidate::default();
     };
-    if object.oid != checkout_sha {
-        return TestedCandidate::resolve(Some(checkout_sha), None, None);
+    if normalize_oid(&object.oid).as_deref() != Some(checkout.as_str()) {
+        return TestedCandidate::default();
     }
     match object.parents.as_slice() {
-        [] => TestedCandidate::resolve(Some(checkout_sha), None, Some(object)),
         [first, second]
-            if base.is_none_or(|base| base == first)
-                && head.is_none_or(|head| head == second)
-                && is_oid(second) =>
+            if normalize_oid(first).as_deref() == Some(base.as_str())
+                && normalize_oid(second).as_deref() == Some(head.as_str()) =>
         {
-            TestedCandidate::resolve(Some(checkout_sha), Some(first), Some(object))
+            TestedCandidate::resolve(Some(&checkout), Some(&base), Some(object))
         }
         _ => TestedCandidate::default(),
     }
@@ -72,10 +88,83 @@ pub fn resolve_merge_group(
     object: Option<&CommitObject>,
 ) -> TestedCandidate {
     let group = &event["merge_group"];
-    if group["head_sha"].as_str() != Some(checkout_sha) {
+    let Some(checkout) = normalize_oid(checkout_sha) else {
+        return TestedCandidate::default();
+    };
+    let Some(head) = group["head_sha"].as_str().and_then(normalize_oid) else {
+        return TestedCandidate::default();
+    };
+    let Some(base) = group["base_sha"].as_str().and_then(normalize_oid) else {
+        return TestedCandidate::default();
+    };
+    if head != checkout {
         return TestedCandidate::default();
     }
-    TestedCandidate::resolve(Some(checkout_sha), group["base_sha"].as_str(), object)
+    let Some(object) = object else {
+        return TestedCandidate::default();
+    };
+    if normalize_oid(&object.oid).as_deref() != Some(checkout.as_str()) {
+        return TestedCandidate::default();
+    }
+    if object.parents.is_empty()
+        || !object
+            .parents
+            .iter()
+            .filter_map(|parent| normalize_oid(parent))
+            .any(|parent| parent == base)
+    {
+        return TestedCandidate::default();
+    }
+    TestedCandidate::resolve(Some(&checkout), Some(&base), Some(object))
+}
+
+/// Resolve the candidate identified by a GitHub `push` event.
+///
+/// Initial root commits have an all-zero `before` SHA and no parents, so `base`
+/// is left as `None` rather than matching zeros.
+pub fn resolve_push_event(
+    event: &Value,
+    checkout_ref: &str,
+    checkout_sha: &str,
+    object: Option<&CommitObject>,
+) -> TestedCandidate {
+    let expected_ref = checkout_ref.trim();
+    if expected_ref.is_empty() || event["ref"].as_str().map(str::trim) != Some(expected_ref) {
+        return TestedCandidate::default();
+    }
+    let Some(checkout) = normalize_oid(checkout_sha) else {
+        return TestedCandidate::default();
+    };
+    let Some(after) = event["after"].as_str().and_then(normalize_oid) else {
+        return TestedCandidate::default();
+    };
+    if after != checkout {
+        return TestedCandidate::default();
+    }
+    let Some(object) = object else {
+        return TestedCandidate::default();
+    };
+    if normalize_oid(&object.oid).as_deref() != Some(checkout.as_str()) {
+        return TestedCandidate::default();
+    }
+    let Some(raw_before) = event["before"].as_str() else {
+        return TestedCandidate::default();
+    };
+    if is_all_zero_oid(raw_before) {
+        return TestedCandidate::resolve(Some(&checkout), None, Some(object));
+    }
+    let Some(before) = normalize_oid(raw_before) else {
+        return TestedCandidate::default();
+    };
+    if !object
+        .parents
+        .iter()
+        .filter_map(|parent| normalize_oid(parent))
+        .any(|parent| parent == before)
+    {
+        return TestedCandidate::default();
+    }
+    TestedCandidate::resolve(Some(&checkout), Some(&before), Some(object))
 }
 
 /// Verified checkout and metadata for one specific check run. A check run's
@@ -85,6 +174,9 @@ pub struct VerifiedRun<'a> {
     pub checkout_sha: &'a str,
     pub workflow_digest: Option<&'a str>,
     pub environment: Option<&'a str>,
+    pub event: Option<&'a str>,
+    pub scope: Option<&'a str>,
+    pub run_id: Option<u64>,
     pub attempt: Option<u32>,
 }
 
@@ -102,12 +194,13 @@ pub fn bind_check_run(
             && run["id"].as_u64() == Some(proof.check_run_id)
             && is_oid(proof.checkout_sha)
     });
-    let candidate =
-        if verified.is_some_and(|proof| candidate.commit.as_deref() == Some(proof.checkout_sha)) {
-            candidate
-        } else {
-            TestedCandidate::default()
-        };
+    let candidate = if verified.is_some_and(|proof| {
+        candidate.commit.as_deref() == normalize_oid(proof.checkout_sha).as_deref()
+    }) {
+        candidate
+    } else {
+        TestedCandidate::default()
+    };
     candidate.bind(reported_check_run(run, verified, reporter_trust))
 }
 
@@ -129,7 +222,11 @@ fn reported_check_run(
         environment: verified
             .and_then(|proof| proof.environment)
             .map(str::to_owned),
+        event: verified.and_then(|proof| proof.event).map(str::to_owned),
+        scope: verified.and_then(|proof| proof.scope).map(str::to_owned),
         attempt: verified.and_then(|proof| proof.attempt),
+        run_id: verified.and_then(|proof| proof.run_id),
+        job_id: run["id"].as_u64().filter(|id| *id != 0),
         reporter_trust,
     }
 }

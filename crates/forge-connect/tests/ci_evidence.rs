@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use forge_connect::ci_evidence::CommitObject;
 use forge_connect::github::{
     VerifiedRun, bind_check_run, resolve_merge_group, resolve_pull_request_test_merge,
+    resolve_push_event,
 };
 use forge_connect::mergify::resolve_batch_candidate;
 use forge_connect::{
@@ -102,6 +103,9 @@ fn native_check_head_is_not_checkout_proof_and_proof_cannot_cross_runs() {
         checkout_sha: MERGE,
         workflow_digest: Some("sha256:digest"),
         environment: Some("linux-image-v1"),
+        event: Some("merge_group"),
+        scope: Some("full"),
+        run_id: Some(77),
         attempt: Some(2),
     };
     let trusted = ReporterTrust::Trusted;
@@ -222,4 +226,155 @@ fn commit_lookup_checks_the_exact_object_and_reports_missing_data() {
         fetch(json!({"oid": MERGE})),
         FetchOutcome::Partial { .. }
     ));
+}
+
+#[test]
+fn strict_pr_merge_group_and_push_resolvers_reject_missing_parents_and_normalize_oids() {
+    let base_upper = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let base_lower = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let head_upper = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    let head_lower = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let merge_upper = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    let merge_lower = "cccccccccccccccccccccccccccccccccccccccc";
+    let tree_upper = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+    let tree_lower = "dddddddddddddddddddddddddddddddddddddddd";
+    let zeros = "0000000000000000000000000000000000000000";
+
+    // PR test merge: missing base/head or empty parents must be rejected.
+    let missing_base = json!({"number": 6, "pull_request": {"head": {"sha": HEAD}}});
+    let missing_head = json!({"number": 6, "pull_request": {"base": {"sha": BASE}}});
+    let full_pr =
+        json!({"number": 6, "pull_request": {"base": {"sha": BASE}, "head": {"sha": HEAD}}});
+    let no_parents = CommitObject {
+        oid: MERGE.into(),
+        tree: Some(TREE.into()),
+        parents: vec![],
+    };
+    assert_eq!(
+        resolve_pull_request_test_merge(
+            &missing_base,
+            "refs/pull/6/merge",
+            MERGE,
+            Some(&merge_object())
+        ),
+        Default::default()
+    );
+    assert_eq!(
+        resolve_pull_request_test_merge(
+            &missing_head,
+            "refs/pull/6/merge",
+            MERGE,
+            Some(&merge_object())
+        ),
+        Default::default()
+    );
+    assert_eq!(
+        resolve_pull_request_test_merge(&full_pr, "refs/pull/6/merge", MERGE, Some(&no_parents)),
+        Default::default()
+    );
+
+    // Uppercase OIDs normalize cleanly across PR test merge.
+    let upper_pr = json!({
+        "number": 9,
+        "pull_request": {"base": {"sha": base_upper}, "head": {"sha": head_upper}}
+    });
+    let upper_obj = CommitObject {
+        oid: format!("  {merge_upper}  "),
+        tree: Some(tree_upper.into()),
+        parents: vec![base_upper.into(), head_upper.into()],
+    };
+    let pr_cand = resolve_pull_request_test_merge(
+        &upper_pr,
+        "refs/pull/9/merge",
+        merge_upper,
+        Some(&upper_obj),
+    );
+    assert_eq!(pr_cand.commit.as_deref(), Some(merge_lower));
+    assert_eq!(pr_cand.tree.as_deref(), Some(tree_lower));
+    assert_eq!(pr_cand.base.as_deref(), Some(base_lower));
+
+    // Merge group: empty parents or missing base parent must be rejected.
+    let group = json!({"merge_group": {"head_sha": merge_upper, "base_sha": base_upper}});
+    let group_cand = resolve_merge_group(&group, merge_lower, Some(&upper_obj));
+    assert_eq!(group_cand.commit.as_deref(), Some(merge_lower));
+    assert_eq!(group_cand.base.as_deref(), Some(base_lower));
+
+    let empty_parents_group = CommitObject {
+        parents: vec![],
+        ..upper_obj.clone()
+    };
+    let wrong_base_group = CommitObject {
+        parents: vec![head_upper.into()],
+        ..upper_obj.clone()
+    };
+    assert_eq!(
+        resolve_merge_group(&group, merge_lower, Some(&empty_parents_group)),
+        Default::default()
+    );
+    assert_eq!(
+        resolve_merge_group(&group, merge_lower, Some(&wrong_base_group)),
+        Default::default()
+    );
+
+    // Push event: verifies ref, after, and non-zero before parent.
+    let push_event = json!({
+        "ref": "refs/heads/main",
+        "before": base_upper,
+        "after": head_upper,
+    });
+    let push_obj = CommitObject {
+        oid: head_upper.into(),
+        tree: Some(tree_upper.into()),
+        parents: vec![base_lower.into()],
+    };
+    let push_cand = resolve_push_event(&push_event, "refs/heads/main", head_lower, Some(&push_obj));
+    assert_eq!(push_cand.commit.as_deref(), Some(head_lower));
+    assert_eq!(push_cand.tree.as_deref(), Some(tree_lower));
+    assert_eq!(push_cand.base.as_deref(), Some(base_lower));
+
+    // Push event: ref mismatch or unverified before parent rejected.
+    assert_eq!(
+        resolve_push_event(&push_event, "refs/heads/other", head_lower, Some(&push_obj)),
+        Default::default()
+    );
+    let wrong_push_parent = CommitObject {
+        parents: vec![merge_lower.into()],
+        ..push_obj.clone()
+    };
+    assert_eq!(
+        resolve_push_event(
+            &push_event,
+            "refs/heads/main",
+            head_lower,
+            Some(&wrong_push_parent)
+        ),
+        Default::default()
+    );
+
+    // Push event: initial root commit has all-zero before and no parents -> base is None.
+    let root_push = json!({
+        "ref": "refs/heads/main",
+        "before": zeros,
+        "after": head_upper,
+    });
+    let root_obj = CommitObject {
+        oid: head_lower.into(),
+        tree: Some(tree_lower.into()),
+        parents: vec![],
+    };
+    let root_cand = resolve_push_event(&root_push, "refs/heads/main", head_lower, Some(&root_obj));
+    assert_eq!(root_cand.commit.as_deref(), Some(head_lower));
+    assert_eq!(root_cand.tree.as_deref(), Some(tree_lower));
+    assert_eq!(root_cand.base, None);
+
+    // Push event: branch deletion (all-zero after) rejected.
+    let delete_push = json!({
+        "ref": "refs/heads/main",
+        "before": base_lower,
+        "after": zeros,
+    });
+    assert_eq!(
+        resolve_push_event(&delete_push, "refs/heads/main", zeros, Some(&root_obj)),
+        Default::default()
+    );
 }
