@@ -4,7 +4,10 @@ use std::process::ExitCode;
 use forge_core::action::ActorRole;
 use forge_core::claim::Actor;
 use forge_server::why::WhyReplay;
-use forge_server::{claims, mcp::ClaimSession};
+use forge_server::{
+    claims,
+    mcp::{ClaimSession, serve_stdio_with_replay},
+};
 use forge_store::SqliteStore;
 use serde_json::{Map, Value, json};
 
@@ -99,19 +102,43 @@ pub fn run_takeover(args: &TakeoverArgs, global: &GlobalContext) -> ExitCode {
 }
 
 pub fn run_mcp(args: &McpArgs, global: &GlobalContext) -> ExitCode {
-    let actor = actor_from_pair(args.actor.as_deref(), args.human.as_deref());
-    let path = global.store_path();
+    let actor = match (args.actor.as_deref(), args.human.as_deref()) {
+        (_, Some(name)) => Some(Actor {
+            name,
+            role: ActorRole::Human,
+        }),
+        (Some(name), None) => Some(Actor {
+            name,
+            role: ActorRole::Agent,
+        }),
+        (None, None) => None,
+    };
     let result = (|| -> Result<(), claims::RequestError> {
-        let store = SqliteStore::open_claims(&path).map_err(|_| claims::RequestError::Store)?;
-        let session = ClaimSession::new(store, actor);
-        let mut session = if let Some(events) = args.events.as_deref() {
+        if let Some(actor) = actor {
+            let path = global.store_path();
+            let store = SqliteStore::open_claims(&path).map_err(|_| claims::RequestError::Store)?;
+            let session = ClaimSession::new(store, actor);
+            let mut session = if let Some(events) = args.events.as_deref() {
+                session.with_why_replay(
+                    WhyReplay::load(events).map_err(|_| claims::RequestError::Store)?,
+                )
+            } else {
+                session
+            };
             session
-                .with_why_replay(WhyReplay::load(events).map_err(|_| claims::RequestError::Store)?)
-        } else {
-            session
-        };
-        session
-            .serve_stdio(io::stdin().lock(), io::stdout().lock())
+                .serve_stdio(io::stdin().lock(), io::stdout().lock())
+                .map_err(|_| claims::RequestError::Store)?;
+            return Ok(());
+        }
+        if global.explicit_store().is_some() {
+            return Err(claims::RequestError::Usage);
+        }
+        let replay = args
+            .events
+            .as_deref()
+            .map(|path| WhyReplay::load(path).map_err(|_| claims::RequestError::Store))
+            .transpose()?;
+        serve_stdio_with_replay(io::stdin().lock(), io::stdout().lock(), replay.as_ref())
             .map_err(|_| claims::RequestError::Store)?;
         Ok(())
     })();

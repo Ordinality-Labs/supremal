@@ -1452,22 +1452,12 @@ pub struct TakeoverArgs {
 
 #[derive(Args, Debug)]
 pub struct McpArgs {
-    /// Agent actor name
-    #[arg(
-        long,
-        conflicts_with = "human",
-        required_unless_present = "human",
-        value_name = "NAME"
-    )]
+    /// Agent actor name (omit both --actor and --human for read-only MCP mode)
+    #[arg(long, conflicts_with = "human", value_name = "NAME")]
     pub actor: Option<String>,
 
-    /// Human actor name
-    #[arg(
-        long,
-        conflicts_with = "actor",
-        required_unless_present = "actor",
-        value_name = "NAME"
-    )]
+    /// Human actor name (omit both --actor and --human for read-only MCP mode)
+    #[arg(long, conflicts_with = "actor", value_name = "NAME")]
     pub human: Option<String>,
 
     /// Optional recorded events replay path for why queries
