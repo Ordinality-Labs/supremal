@@ -7,7 +7,7 @@ import { Window } from "happy-dom";
 import { options, render } from "preact";
 import { renderToString } from "preact-render-to-string";
 import { App } from "./App";
-import { BidiText } from "./components/BidiText";
+import { BidiText, plainText } from "./components/BidiText";
 import { ViewStatusBanner } from "./components/Notice";
 import { Timestamp } from "./components/Timestamp";
 import { messages, t } from "./messages";
@@ -41,7 +41,11 @@ function flush(): Promise<void> {
   return new Promise((resolveDone) => setTimeout(resolveDone, 10));
 }
 
-function setupDom(tCtx: test.TestContext, initialHash = "#/landing") {
+function setupDom(
+  tCtx: test.TestContext,
+  initialHash = "#/landing",
+  optionsArg: { onLine?: boolean; localStorage?: { getItem(key: string): string | null; setItem(key: string, value: string): void } } = {},
+) {
   const win = new Window({ url: `http://127.0.0.1/${initialHash}` });
   const container = win.document.createElement("div");
   container.id = "app";
@@ -52,7 +56,8 @@ function setupDom(tCtx: test.TestContext, initialHash = "#/landing") {
     document: win.document,
     location: win.location,
     history: win.history,
-    navigator: { onLine: true },
+    navigator: { onLine: optionsArg.onLine ?? true },
+    localStorage: optionsArg.localStorage,
     HTMLElement: win.HTMLElement,
     Node: win.Node,
     Event: win.Event,
@@ -213,12 +218,55 @@ test("untrusted text is escaped in both text and attributes; dates show local ti
   assert.match(trunkHtml, /title="&lt;img src=x onerror=&quot;x&quot;(?:&gt;|>) (?:&#39;|') &amp; 🎉: Pass"/);
   assert.doesNotMatch(trunkHtml, /<img src=x/);
 
-  const local = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(0);
+  const localFormatter = new Intl.DateTimeFormat(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short",
+  });
+  const local = localFormatter.format(0);
+  const tzPart = localFormatter.formatToParts(0).find((part) => part.type === "timeZoneName")?.value;
+  assert.ok(tzPart);
   const age = renderToString(<Timestamp timestamp={0} now={90000} />);
   assert.ok(age.includes(`1m ago · ${local}`));
+  assert.ok(age.includes(tzPart));
+  assert.match(age, /datetime="1970-01-01T00:00:00.000Z"/);
   assert.match(age, /title="1970-01-01T00:00:00.000Z \(UTC\)"/);
   assert.equal(renderToString(<Timestamp timestamp={null} />), "Time unknown");
   assert.equal(renderToString(<Timestamp timestamp={Number.MAX_VALUE} />), "Time unknown");
+});
+
+test("Timestamp renders future clock skew explicitly and omits invalid ISO datetime years", () => {
+  const base = Date.UTC(2027, 0, 1, 12, 0, 0);
+  assert.match(renderToString(<Timestamp timestamp={base + 500} now={base} />), />In 1s · /);
+  assert.match(renderToString(<Timestamp timestamp={base + 45_000} now={base} />), />In 45s · /);
+  assert.match(renderToString(<Timestamp timestamp={base + 5 * 60_000} now={base} />), />In 5m · /);
+  assert.match(renderToString(<Timestamp timestamp={base + 3 * 3600_000} now={base} />), />In 3h · /);
+  assert.match(renderToString(<Timestamp timestamp={base + 2 * 86400_000} now={base} />), />In 2d · /);
+  assert.doesNotMatch(renderToString(<Timestamp timestamp={base + 45_000} now={base} />), /Just now/);
+
+  const year1 = Date.parse("0001-01-01T00:00:00.000Z");
+  const year9999 = Date.parse("9999-12-31T23:59:59.999Z");
+  const year0 = Date.parse("0000-01-01T00:00:00.000Z");
+  const yearNeg = Date.parse("-000001-01-01T00:00:00.000Z");
+  const year10000 = Date.parse("+010000-01-01T00:00:00.000Z");
+
+  assert.match(
+    renderToString(<Timestamp timestamp={year1} now={base} />),
+    /<time datetime="0001-01-01T00:00:00.000Z" title="0001-01-01T00:00:00.000Z \(UTC\)">/,
+  );
+  assert.match(
+    renderToString(<Timestamp timestamp={year9999} now={base} />),
+    /<time datetime="9999-12-31T23:59:59.999Z" title="9999-12-31T23:59:59.999Z \(UTC\)">/,
+  );
+  for (const outOfRange of [year0, yearNeg, year10000]) {
+    const html = renderToString(<Timestamp timestamp={outOfRange} now={base} showUtc />);
+    assert.doesNotMatch(html, /\bdatetime=/);
+    assert.match(html, /^<time title="[^"]+ \(UTC\)">/);
+    assert.match(html, /class="utc"/);
+  }
 });
 
 test("200 changes render in under 1 second p95", (tCtx) => {
@@ -241,8 +289,11 @@ test("bidi controls are visible, escaped and described in RTL and mixed-script t
   const badge = renderToString(<BidiText value={`עברית العربية 工程 <em>${controls}`} />);
   assert.match(badge, /^<bdi dir="auto">עברית العربية 工程 &lt;em(?:&gt;|>)/);
   assert.equal((badge.match(/class="bidi-mark"/g) ?? []).length, 12);
+  assert.doesNotMatch(badge, /aria-label=/);
   for (const [point, name] of [["202E", "RLO"], ["2066", "LRI"], ["200F", "RLM"]]) {
-    assert.ok(badge.includes(`aria-label="Bidirectional control character U+${point} (${name})"`));
+    const description = `Bidirectional control character U+${point} (${name})`;
+    assert.ok(badge.includes(`title="${description}"`));
+    assert.ok(badge.includes(`<span aria-hidden="true">U+${point}</span><span class="sr-only">${description}</span>`));
   }
   const row = { ...landing.groups[0].changes[0], change: "اسم\u202E", account: "שם\u200F", reason: "سبب\u2066" };
   const landingHtml = renderToString(<LandingView data={{ ...landing, groups: [{ bucket: "decide", changes: [row] }] }} />);
@@ -257,6 +308,47 @@ test("bidi controls are visible, escaped and described in RTL and mixed-script t
   }
 });
 
+test("invisible Unicode controls are badged accurately while preserving normal whitespace", () => {
+  const cases: readonly [string, string, string][] = [
+    ["\u200B", "U+200B", "ZWSP"],
+    ["\u200C", "U+200C", "ZWNJ"],
+    ["\u200D", "U+200D", "ZWJ"],
+    ["\u2060", "U+2060", "WJ"],
+    ["\uFEFF", "U+FEFF", "BOM"],
+    ["\u00AD", "U+00AD", "SHY"],
+    ["\u2028", "U+2028", "LS"],
+    ["\u2029", "U+2029", "PS"],
+    ["\u0000", "U+0000", "NUL"],
+    ["\u0007", "U+0007", "C0"],
+    ["\u000B", "U+000B", "VT"],
+    ["\u000C", "U+000C", "FF"],
+    ["\u001B", "U+001B", "ESC"],
+    ["\u007F", "U+007F", "DEL"],
+    ["\u0085", "U+0085", "C1"],
+    ["\u{E0000}", "U+E0000", "TAG"],
+    ["\u{E0001}", "U+E0001", "TAG"],
+    ["\u{E0061}", "U+E0061", "TAG"],
+    ["\u{E007F}", "U+E007F", "TAG"],
+  ];
+  const sample = cases.map(([ch]) => ch).join("");
+  const html = renderToString(<BidiText value={`ok\tline1\nline2\r${sample}`} />);
+  assert.doesNotMatch(html, /aria-label=/);
+  assert.equal((html.match(/class="bidi-mark"/g) ?? []).length, cases.length);
+  assert.ok(html.startsWith('<bdi dir="auto">ok\tline1\nline2\r<span class="bidi-mark"'));
+  assert.equal(plainText("a\tb\nc\rd"), "a\tb\nc\rd");
+  assert.equal(renderToString(<BidiText value={"a\tb\nc\rd"} />), '<bdi dir="auto">a\tb\nc\rd</bdi>');
+  for (const [ch, point, name] of cases) {
+    const description = `Invisible control character ${point} (${name})`;
+    assert.equal(plainText(`x${ch}y`), `x[${description}]y`);
+    assert.ok(html.includes(`title="${description}"`));
+    assert.ok(html.includes(`<span aria-hidden="true">${point}</span><span class="sr-only">${description}</span>`));
+  }
+  const hiddenCommit = { ...trunk.checks[0], history: [{ commit: "0123456789ab\u{E0001}", verdict: "pass" as const, age: 0 }] };
+  const trunkHtml = renderToString(<TrunkView data={{ ...trunk, checks: [hiddenCommit] }} now={now} />);
+  assert.match(trunkHtml, /history-visible.*0123456789ab.*U\+E0001/s);
+  assert.doesNotMatch(trunkHtml, /\u{E0001}/u);
+});
+
 test("UTC remains available when hidden and is shown without double-reading when toggled", () => {
   const local = renderToString(<Timestamp timestamp={0} now={0} showUtc={false} />);
   assert.match(local, /title="1970-01-01T00:00:00.000Z \(UTC\)"/);
@@ -269,7 +361,14 @@ test("UTC remains available when hidden and is shown without double-reading when
 test("recent commit history always displays local time and adds UTC only when enabled", () => {
   const check = { ...trunk.checks[0], history: [{ commit: "abc", verdict: "pass" as const, age: 0 }] };
   const snapshot: TrunkData = { ...trunk, checks: [check] };
-  const local = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(0);
+  const local = new Intl.DateTimeFormat(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short",
+  }).format(0);
   for (const showUtc of [false, true]) {
     const html = renderToString(<TrunkView data={snapshot} now={0} showUtc={showUtc} />);
     const history = html.match(/<li class="history-mark[^]*?<\/li>/)?.[0] ?? "";
@@ -356,14 +455,17 @@ function fireEvent(win: Window, target: { dispatchEvent: (event: never) => boole
 function mountApp(
   tCtx: test.TestContext,
   views: Record<string, unknown> = { landing, trunk },
+  domOptions: { onLine?: boolean; localStorage?: { getItem(key: string): string | null; setItem(key: string, value: string): void } } = {},
 ) {
-  const { win, document, container } = setupDom(tCtx, "#/landing");
+  const { win, document, container } = setupDom(tCtx, "#/landing", domOptions);
   const calls: string[] = [];
   let fail = false;
+  let throwError = false;
 
   const mockFetch = async (url: string | URL) => {
     const href = String(url);
     calls.push(href);
+    if (throwError) throw new Error("connection refused");
     const key = href.startsWith("/api/repos?") ? "repositories" : (href.split("/").at(-1) ?? "");
     return {
       ok: !fail,
@@ -399,8 +501,16 @@ function mountApp(
     rejectNext: () => {
       fail = true;
     },
+    throwNext: () => {
+      throwError = true;
+    },
+    recover: () => {
+      fail = false;
+      throwError = false;
+    },
     allowNext: () => {
       fail = false;
+      throwError = false;
     },
     key,
   };
@@ -427,6 +537,51 @@ test("loading and refreshing announce empty, partial, and offline observations",
   views.landing = { ...landing, data_status: "offline" };
   key(get("landing-tab")!, "r");
   await flush();
+  assert.match(live.textContent ?? "", /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
+});
+
+test("offline host with reachable local API loads cleanly and only shows Offline on local failures", async (tCtx) => {
+  const views: Record<string, unknown> = { landing, trunk };
+  const { win, get, key, rejectNext, throwNext, recover } = mountApp(tCtx, views, { onLine: false });
+  await flush();
+  const live = get("live-announcer")!;
+  const status = get("landing-panel")!.querySelector(".view-status")!;
+  assert.equal(status.innerHTML, "");
+  assert.equal(live.textContent, "Landing observations loaded.");
+
+  fireEvent(win, win, "offline");
+  await flush();
+  assert.equal(status.innerHTML, "");
+  assert.equal(live.textContent, "Landing observations loaded.");
+
+  key(get("landing-tab")!, "r");
+  await flush();
+  assert.equal(status.innerHTML, "");
+  assert.equal(live.textContent, "Landing observations refreshed.");
+
+  rejectNext();
+  key(get("landing-tab")!, "r");
+  await flush();
+  assert.match(status.textContent ?? "", /Offline.*Retry/);
+  assert.match(live.textContent ?? "", /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
+
+  recover();
+  fireEvent(win, win, "online");
+  await flush();
+  assert.equal(status.innerHTML, "");
+  assert.equal(live.textContent, "Landing observations loaded.");
+
+  throwNext();
+  key(get("landing-tab")!, "r");
+  await flush();
+  assert.match(status.textContent ?? "", /Offline.*Retry/);
+  assert.match(live.textContent ?? "", /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
+
+  recover();
+  views.landing = { ...landing, data_status: "offline" };
+  key(get("landing-tab")!, "r");
+  await flush();
+  assert.match(status.textContent ?? "", /Offline.*Retry/);
   assert.match(live.textContent ?? "", /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
 });
 
@@ -597,6 +752,68 @@ test("Reviews is reachable with a keyboard shortcut and announces a missing diff
   assert.equal(document.querySelector(".skip")!.getAttribute("href"), "#reviews-panel");
   assert.equal(calls.at(-1), "/api/v1/views/reviews");
   assert.equal(get("live-announcer")!.textContent, "Reviews observations loaded. No review diff available.");
+});
+
+test("UTC toggle persists across reloads, handles storage errors, and emits view-aware Reviews announcements", async (tCtx) => {
+  const store = new Map<string, string>();
+  const localStorage = {
+    getItem: (key: string) => (store.has(key) ? (store.get(key) ?? null) : null),
+    setItem: (key: string, value: string) => {
+      store.set(key, String(value));
+    },
+  };
+
+  await tCtx.test("persists UTC toggle to localStorage", async (sub) => {
+    const { get, key } = mountApp(sub, { landing, trunk }, { localStorage });
+    await flush();
+    assert.equal(get("utc-toggle")!.getAttribute("aria-pressed"), "false");
+    assert.equal(get("landing-panel")!.querySelector(".utc"), null);
+    key(get("landing-tab")!, "u");
+    await flush();
+    assert.equal(get("utc-toggle")!.getAttribute("aria-pressed"), "true");
+    assert.equal(get("live-announcer")!.textContent, "UTC time shown.");
+    assert.equal(store.get("supremal.showUtc"), "true");
+    assert.ok(get("landing-panel")!.querySelector(".utc"));
+  });
+
+  await tCtx.test("restores UTC toggle on reload and emits view-aware Reviews announcements", async (sub) => {
+    const { get, key } = mountApp(sub, { landing, trunk }, { localStorage });
+    await flush();
+    assert.equal(get("utc-toggle")!.getAttribute("aria-pressed"), "true");
+    assert.ok(get("landing-panel")!.querySelector(".utc"));
+
+    key(get("landing-tab")!, "3");
+    await flush();
+    key(get("reviews-tab")!, "u");
+    await flush();
+    assert.equal(get("utc-toggle")!.getAttribute("aria-pressed"), "false");
+    assert.equal(store.get("supremal.showUtc"), "false");
+    assert.equal(get("live-announcer")!.textContent, "UTC time disabled for views with timestamps.");
+
+    key(get("reviews-tab")!, "u");
+    await flush();
+    assert.equal(get("utc-toggle")!.getAttribute("aria-pressed"), "true");
+    assert.equal(store.get("supremal.showUtc"), "true");
+    assert.equal(get("live-announcer")!.textContent, "UTC time enabled for views with timestamps.");
+  });
+
+  await tCtx.test("tolerates storage errors when reading or writing UTC preference", async (sub) => {
+    const brokenStorage = {
+      getItem(): string | null {
+        throw new Error("blocked");
+      },
+      setItem(): void {
+        throw new Error("blocked");
+      },
+    };
+    const { get, key } = mountApp(sub, { landing, trunk }, { localStorage: brokenStorage });
+    await flush();
+    assert.equal(get("utc-toggle")!.getAttribute("aria-pressed"), "false");
+    key(get("landing-tab")!, "u");
+    await flush();
+    assert.equal(get("utc-toggle")!.getAttribute("aria-pressed"), "true");
+    assert.equal(get("live-announcer")!.textContent, "UTC time shown.");
+  });
 });
 
 test("refresh preserves the Reviews workspace when the comparison has not changed", async (tCtx) => {
@@ -848,15 +1065,63 @@ test("Reviews labels real diff sections and lines, and isolates bidi controls in
   assert.match(container.querySelector(".diff-added")!.textContent ?? "", /^Added line 5:/);
   assert.match(container.querySelector("option")!.textContent ?? "", /ملف\[Bidirectional control character U\+202E \(RLO\)\]/);
   assert.equal(container.querySelector("code bdi")!.getAttribute("dir"), "auto");
+  const marks = Array.from(container.querySelectorAll(".bidi-mark"));
+  const expected = [
+    "Bidirectional control character U+202E (RLO)",
+    "Bidirectional control character U+200F (RLM)",
+    "Bidirectional control character U+2066 (LRI)",
+  ];
+  assert.ok(marks.every((el) => !el.hasAttribute("aria-label")));
   assert.deepEqual(
-    Array.from(container.querySelectorAll(".bidi-mark")).map((el) => el.getAttribute("aria-label")),
-    [
-      "Bidirectional control character U+202E (RLO)",
-      "Bidirectional control character U+200F (RLM)",
-      "Bidirectional control character U+2066 (LRI)",
-    ],
+    marks.map((el) => el.getAttribute("title")),
+    expected,
+  );
+  assert.deepEqual(
+    marks.map((el) => el.querySelector(".sr-only")?.textContent),
+    expected,
   );
   assert.doesNotMatch(container.textContent ?? "", /[\u202E\u200F\u2066]/);
+});
+
+test("Reviews badges zero-width, C0/C1, separator, and astral-plane tag controls without aria-label while preserving whitespace", (tCtx) => {
+  const { container } = setupDom(tCtx);
+  render(
+    <ReviewsView
+      diff={comparison([
+        textFile("file\u200B.rs", [
+          { kind: "added", new_line: 1, text: "\tindented\u0000\u0085\u2028\u{E0001}\n" },
+          { kind: "context", old_line: 1, new_line: 2, text: "plain\ttext\r\n" },
+        ]),
+      ])}
+    />,
+    container,
+  );
+  assert.equal(container.querySelector("option")!.textContent, "file[Invisible control character U+200B (ZWSP)].rs");
+  const marks = Array.from(container.querySelectorAll(".bidi-mark"));
+  const expected: readonly [string, string][] = [
+    ["U+200B", "Invisible control character U+200B (ZWSP)"],
+    ["U+0000", "Invisible control character U+0000 (NUL)"],
+    ["U+0085", "Invisible control character U+0085 (C1)"],
+    ["U+2028", "Invisible control character U+2028 (LS)"],
+    ["U+E0001", "Invisible control character U+E0001 (TAG)"],
+  ];
+  assert.ok(marks.every((el) => !el.hasAttribute("aria-label")));
+  assert.deepEqual(
+    marks.map((el) => el.getAttribute("title")),
+    expected.map(([, desc]) => desc),
+  );
+  assert.deepEqual(
+    marks.map((el) => el.querySelector(".sr-only")?.textContent),
+    expected.map(([, desc]) => desc),
+  );
+  assert.deepEqual(
+    marks.map((el) => el.children[0]?.textContent),
+    expected.map(([point]) => point),
+  );
+  const codes = Array.from(container.querySelectorAll("code"));
+  assert.ok((codes[0].textContent ?? "").includes("\tindented"));
+  assert.equal(codes[1].textContent, "plain\ttext\r\n");
+  assert.doesNotMatch(container.textContent ?? "", /[\u200B\u0000\u0085\u2028\u{E0001}]/u);
 });
 
 test("Reviews announces both sides of unified context and the corresponding split line numbers", async (tCtx) => {

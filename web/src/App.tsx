@@ -76,9 +76,19 @@ function initialViewIndex(): number {
   return Math.max(index, 0);
 }
 
+const UTC_STORAGE_KEY = "supremal.showUtc";
+
+function initialShowUtc(): boolean {
+  try {
+    return globalThis.localStorage?.getItem(UTC_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
 export function App() {
   const [activeIndex, setActiveIndex] = useState<number>(initialViewIndex);
-  const [showUtc, setShowUtc] = useState(false);
+  const [showUtc, setShowUtc] = useState<boolean>(initialShowUtc);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [characterShortcuts, setCharacterShortcuts] = useState(true);
   const [announcement, setAnnouncement] = useState("");
@@ -149,7 +159,7 @@ export function App() {
 
         if (index === activeRef.current) {
           const data = cacheRef.current.get(view.id);
-          const offline = (typeof navigator !== "undefined" && !navigator.onLine) || failuresRef.current.has(view.id);
+          const offline = failuresRef.current.has(view.id);
           const statusData =
             (view.id === "reviews" || view.id === "repositories") && data
               ? ({ data_status: "ready" } satisfies StatusDataLike)
@@ -227,7 +237,16 @@ export function App() {
   const toggleUtc = useCallback(() => {
     setShowUtc((prev) => {
       const next = !prev;
-      setAnnouncement(t(next ? "utcOn" : "utcOff"));
+      try {
+        globalThis.localStorage?.setItem(UTC_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage errors (e.g., private browsing or restricted storage).
+      }
+      if (VIEWS[activeRef.current]?.id === "reviews") {
+        setAnnouncement(t(next ? "utcSavedOn" : "utcSavedOff"));
+      } else {
+        setAnnouncement(t(next ? "utcOn" : "utcOff"));
+      }
       return next;
     });
   }, []);
@@ -284,25 +303,19 @@ export function App() {
       selectView(Math.max(index, 0), false);
     }
 
-    function handleOffline() {
-      bump();
-    }
-
     function handleOnline() {
       void load(activeRef.current);
     }
 
     document.addEventListener("keydown", handleKeyDown);
     window.addEventListener("hashchange", handleHashChange);
-    window.addEventListener("offline", handleOffline);
     window.addEventListener("online", handleOnline);
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("hashchange", handleHashChange);
-      window.removeEventListener("offline", handleOffline);
       window.removeEventListener("online", handleOnline);
     };
-  }, [bump, load, navigate, openPalette, selectView, toggleUtc]);
+  }, [load, navigate, openPalette, selectView, toggleUtc]);
 
   const commands: CommandItem[] = useMemo(() => {
     // Re-evaluate section presence when palette opens or view data updates.
@@ -333,7 +346,6 @@ export function App() {
   }, [activeIndex, load, navigate, paletteOpen, toggleUtc, version]);
 
   const activeView = VIEWS[activeIndex];
-  const isOfflineGlobal = typeof navigator !== "undefined" && !navigator.onLine;
   const now = Date.now();
 
   return (
@@ -410,7 +422,7 @@ export function App() {
             (view.id === "reviews" || view.id === "repositories") && data
               ? ({ data_status: "ready" } satisfies StatusDataLike)
               : (data as StatusDataLike | undefined);
-          const offline = isOfflineGlobal || failuresRef.current.has(view.id);
+          const offline = failuresRef.current.has(view.id);
           const loading = pendingRef.current.has(view.id);
 
           return (

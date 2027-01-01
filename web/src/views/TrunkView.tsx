@@ -1,4 +1,4 @@
-import { BIDI, BidiText, CodeText, MessageText, plainText } from "../components/BidiText";
+import { INVISIBLE_CONTROL, BidiText, CodeText, MessageText, plainText } from "../components/BidiText";
 import { Card } from "../components/Card";
 import { MetadataGrid, type MetadataEntry } from "../components/MetadataGrid";
 import { BreakageStatusBadge, StatusBadge, verdictDescriptor } from "../components/StatusBadge";
@@ -55,7 +55,7 @@ export function TrunkView({ data, now = Date.now(), showUtc = false }: TrunkView
                         const histVerdict = verdictDescriptor(entry.verdict);
                         const verdictText = t(histVerdict.key);
                         const shortCommit =
-                          entry.commit.search(BIDI) < 0
+                          entry.commit.search(INVISIBLE_CONTROL) < 0
                             ? Array.from(entry.commit).slice(0, 12).join("")
                             : entry.commit;
                         return (

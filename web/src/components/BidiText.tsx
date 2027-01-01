@@ -1,8 +1,9 @@
 import type { ComponentChildren } from "preact";
 import { splitMessage, t, type MessageKey } from "../messages";
 
-export const BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
-const BIDI_PARTS = new RegExp(`(${BIDI.source})`);
+export const INVISIBLE_CONTROL =
+  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u061C\u200B-\u200F\u2028-\u202E\u2060\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/gu;
+const INVISIBLE_CONTROL_PARTS = new RegExp(`(${INVISIBLE_CONTROL.source})`, "u");
 
 const BIDI_NAMES: Record<string, string> = {
   "061C": "ALM",
@@ -19,18 +20,57 @@ const BIDI_NAMES: Record<string, string> = {
   "2069": "PDI",
 };
 
+const CONTROL_NAMES: Record<string, string> = {
+  "0000": "NUL",
+  "0008": "BS",
+  "000B": "VT",
+  "000C": "FF",
+  "001B": "ESC",
+  "007F": "DEL",
+  "00AD": "SHY",
+  "200B": "ZWSP",
+  "200C": "ZWNJ",
+  "200D": "ZWJ",
+  "2028": "LS",
+  "2029": "PS",
+  "2060": "WJ",
+  FEFF: "BOM",
+};
+
 export interface BidiInfo {
   point: string;
   name: string;
+  isBidi: boolean;
 }
 
 export function bidiInfo(character: string): BidiInfo {
-  const hex = character.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0");
-  return { point: `U+${hex}`, name: BIDI_NAMES[hex] ?? "BIDI" };
+  const codePoint = character.codePointAt(0) ?? 0;
+  const hex = codePoint.toString(16).toUpperCase().padStart(4, "0");
+  const isBidi = Object.prototype.hasOwnProperty.call(BIDI_NAMES, hex);
+  const name = isBidi
+    ? BIDI_NAMES[hex]
+    : (CONTROL_NAMES[hex] ??
+      (codePoint >= 0xe0000 && codePoint <= 0xe007f
+        ? "TAG"
+        : codePoint <= 0x1f
+          ? "C0"
+          : codePoint >= 0x80 && codePoint <= 0x9f
+            ? "C1"
+            : "control"));
+  return { point: `U+${hex}`, name, isBidi };
+}
+
+export function controlDescription(info: BidiInfo): string {
+  return info.isBidi
+    ? t("bidiControl", { point: info.point, name: info.name })
+    : t("invisibleControl", { point: info.point, name: info.name });
 }
 
 export function plainText(value: unknown): string {
-  return String(value ?? t("unknown")).replace(BIDI, (character) => `[${t("bidiControl", { ...bidiInfo(character) })}]`);
+  return String(value ?? t("unknown")).replace(
+    INVISIBLE_CONTROL,
+    (character) => `[${controlDescription(bidiInfo(character))}]`,
+  );
 }
 
 export interface BidiTextProps {
@@ -39,16 +79,16 @@ export interface BidiTextProps {
 
 export function BidiText({ value }: BidiTextProps) {
   const text = String(value ?? t("unknown"));
-  const parts = text.split(BIDI_PARTS);
+  const parts = text.split(INVISIBLE_CONTROL_PARTS);
   return (
     <bdi dir="auto">
       {parts.map((part, index) => {
         if (!part) return null;
         if (index % 2 === 0) return part;
         const info = bidiInfo(part);
-        const description = t("bidiControl", { ...info });
+        const description = controlDescription(info);
         return (
-          <span key={index} class="bidi-mark" dir="ltr" title={description} aria-label={description}>
+          <span key={index} class="bidi-mark" dir="ltr" title={description}>
             <span aria-hidden="true">{info.point}</span>
             <span class="sr-only">{description}</span>
           </span>
