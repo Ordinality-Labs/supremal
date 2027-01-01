@@ -449,12 +449,13 @@ fn trial_merge_and_commit_in_scratch(
     let code = out.status.code().unwrap_or(-1);
     match code {
         0 => {
-            let mut fields = out.stdout.split(|byte| *byte == 0);
-            let Some(tree_oid) = fields
+            let Some(tree_oid) = out
+                .stdout
+                .split(|byte| *byte == 0)
                 .next()
-                .filter(|s| !s.is_empty())
-                .map(|s| String::from_utf8_lossy(s).trim().to_owned())
-                .filter(|s| !s.is_empty())
+                .filter(|tree| !tree.is_empty())
+                .map(|tree| String::from_utf8_lossy(tree).trim().to_owned())
+                .filter(|tree| !tree.is_empty())
             else {
                 return Err(GitError::CommandFailed {
                     args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],
