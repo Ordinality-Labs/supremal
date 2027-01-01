@@ -5,7 +5,7 @@ use std::process::{Command, Output, Stdio};
 
 use crate::StoreError;
 use crate::roles::{
-    BackendDescriptor, GitDataStore, GitObject, GitObjectKind, Guarantee, StorageRole,
+    BackendDescriptor, GitDataStore, GitObject, GitObjectKind, GitRefUpdate, Guarantee, StorageRole,
 };
 
 pub struct BareGitDataStore(PathBuf);
@@ -88,6 +88,35 @@ impl BareGitDataStore {
         checked(self.command(args).output()?)
     }
 
+    pub(crate) fn run_with_stdin(
+        &self,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<Vec<u8>, StoreError> {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped Git stdin");
+        let (write_result, output_result) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                let result = stdin.write_all(input);
+                drop(stdin);
+                result
+            });
+            let output = child.wait_with_output();
+            let write = writer
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("Git stdin writer thread panicked")));
+            (write, output)
+        });
+        let output = checked(output_result?)?;
+        write_result?;
+        Ok(output)
+    }
+
     pub(crate) fn check_ref(&self, name: &str) -> Result<(), StoreError> {
         if !name.starts_with("refs/")
             || !self
@@ -106,19 +135,10 @@ impl BareGitDataStore {
 
 impl GitDataStore for BareGitDataStore {
     fn write_object(&self, kind: GitObjectKind, bytes: &[u8]) -> Result<String, StoreError> {
-        let mut child = self
-            .command(&["hash-object", "-w", "-t", kind_name(kind), "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let write = child
-            .stdin
-            .take()
-            .expect("piped Git stdin")
-            .write_all(bytes);
-        let output = checked(child.wait_with_output()?)?;
-        write?;
+        let output = self.run_with_stdin(
+            &["hash-object", "-w", "-t", kind_name(kind), "--stdin"],
+            bytes,
+        )?;
         let id = output_str(&output)?.trim_end();
         check_id(id)?;
         let objects = self.0.join("objects");
@@ -139,7 +159,12 @@ impl GitDataStore for BareGitDataStore {
 
     fn read_object(&self, id: &str) -> Result<GitObject, StoreError> {
         check_id(id)?;
-        let output = self.run(&["cat-file", "-t", id])?;
+        let output = self.run(&["cat-file", "-t", id]).map_err(|err| match err {
+            StoreError::Backend { message, .. } if is_git_not_found(&message) => {
+                StoreError::NotFound { message }
+            }
+            other => other,
+        })?;
         let kind = match output_str(&output)?.trim_end() {
             "blob" => GitObjectKind::Blob,
             "tree" => GitObjectKind::Tree,
@@ -170,13 +195,55 @@ impl GitDataStore for BareGitDataStore {
         expected: Option<&str>,
         id: &str,
     ) -> Result<(), StoreError> {
-        let _lock = lock_repository(&self.0)?;
-        self.check_ref(name)?;
-        check_id(id)?;
-        if let Some(expected) = expected {
-            check_id(expected)?;
+        self.update_refs_atomically(&[GitRefUpdate {
+            name: name.to_owned(),
+            expected: expected.map(ToOwned::to_owned),
+            new_id: Some(id.to_owned()),
+        }])
+    }
+
+    fn update_refs_atomically(&self, updates: &[GitRefUpdate]) -> Result<(), StoreError> {
+        if updates.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "expected at least one Git ref update".into(),
+            ));
         }
-        self.run(&["update-ref", "--no-deref", name, id, expected.unwrap_or("")])?;
+        let _lock = lock_repository(&self.0)?;
+        let mut script = Vec::new();
+        script.extend_from_slice(b"start\0");
+        for update in updates {
+            self.check_ref(&update.name)?;
+            if let Some(expected) = update.expected.as_deref() {
+                check_id(expected)?;
+            }
+            match update.new_id.as_deref() {
+                Some(new_id) => {
+                    check_id(new_id)?;
+                    script.extend_from_slice(b"update ");
+                    script.extend_from_slice(update.name.as_bytes());
+                    script.push(0);
+                    script.extend_from_slice(new_id.as_bytes());
+                    script.push(0);
+                    if let Some(expected) = update.expected.as_deref() {
+                        script.extend_from_slice(expected.as_bytes());
+                    } else {
+                        script.resize(script.len() + new_id.len(), b'0');
+                    }
+                    script.push(0);
+                }
+                None => {
+                    script.extend_from_slice(b"delete ");
+                    script.extend_from_slice(update.name.as_bytes());
+                    script.push(0);
+                    if let Some(expected) = update.expected.as_deref() {
+                        script.extend_from_slice(expected.as_bytes());
+                    }
+                    script.push(0);
+                }
+            }
+        }
+        script.extend_from_slice(b"prepare\0commit\0");
+        self.run_with_stdin(&["update-ref", "--no-deref", "--stdin", "-z"], &script)?;
         Ok(())
     }
 
@@ -261,8 +328,41 @@ pub(crate) fn checked(output: Output) -> Result<Vec<u8>, StoreError> {
     if output.status.success() {
         Ok(output.stdout)
     } else {
-        Err(backend(String::from_utf8_lossy(&output.stderr).trim()))
+        Err(map_git_error(
+            String::from_utf8_lossy(&output.stderr).trim(),
+        ))
     }
+}
+
+fn map_git_error(stderr: &str) -> StoreError {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("no space left on device")
+        || lower.contains("enospc")
+        || lower.contains("disk full")
+        || lower.contains("insufficient space")
+    {
+        return StoreError::DiskFull {
+            message: stderr.to_owned(),
+        };
+    }
+    if lower.contains("cannot lock ref")
+        || lower.contains("reference already exists")
+        || lower.contains("but expected")
+        || lower.contains("unable to update local ref")
+    {
+        return StoreError::Conflict {
+            message: stderr.to_owned(),
+        };
+    }
+    backend(stderr)
+}
+
+fn is_git_not_found(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("not a valid object name")
+        || lower.contains("could not get object info")
+        || lower.contains("does not exist")
+        || lower.contains("bad file")
 }
 
 pub(crate) fn backend(message: impl Into<String>) -> StoreError {
@@ -295,5 +395,43 @@ fn kind_name(kind: GitObjectKind) -> &'static str {
         GitObjectKind::Tree => "tree",
         GitObjectKind::Commit => "commit",
         GitObjectKind::Tag => "tag",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_git_stderr_to_typed_store_errors() {
+        assert!(matches!(
+            map_git_error("error: unable to write file: No space left on device"),
+            StoreError::DiskFull { .. }
+        ));
+        assert!(matches!(
+            map_git_error("fatal: write failed (ENOSPC)"),
+            StoreError::DiskFull { .. }
+        ));
+        assert!(matches!(
+            map_git_error(
+                "fatal: prepare: cannot lock ref 'refs/heads/main': is at aaaa but expected bbbb"
+            ),
+            StoreError::Conflict { .. }
+        ));
+        assert!(matches!(
+            map_git_error(
+                "fatal: prepare: cannot lock ref 'refs/tags/v1': reference already exists"
+            ),
+            StoreError::Conflict { .. }
+        ));
+        assert!(matches!(
+            map_git_error("fatal: trying to write ref 'refs/tags/b' with nonexistent object 1111"),
+            StoreError::Backend { ref backend, .. } if backend == "bare-git"
+        ));
+        assert!(is_git_not_found(
+            "fatal: git cat-file: could not get object info"
+        ));
+        assert!(is_git_not_found("fatal: Not a valid object name 1111"));
+        assert!(!is_git_not_found("fatal: permission denied"));
     }
 }

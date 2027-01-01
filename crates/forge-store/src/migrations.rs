@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = ACTION_LOG_CONSTRAINTS_SCHEMA_VERSION;
 
+pub(crate) const ACTION_LOG_CONSTRAINTS_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -711,10 +712,65 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        ACTION_LOG_CONSTRAINTS_SCHEMA_VERSION => migrate_action_log_constraints(conn),
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
     }
+}
+
+fn migrate_action_log_constraints(conn: &mut Connection) -> rusqlite::Result<()> {
+    let fk_enabled: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    if fk_enabled {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    }
+    let result = (|| -> rusqlite::Result<()> {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE action_log_v24 (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                action_id TEXT NOT NULL REFERENCES actions(id),
+                idempotency_key TEXT NOT NULL,
+                event_kind TEXT NOT NULL,
+                state TEXT NOT NULL,
+                initiator TEXT NOT NULL,
+                agent TEXT,
+                executor TEXT NOT NULL,
+                account TEXT NOT NULL,
+                grant_id TEXT,
+                detail TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            INSERT INTO action_log_v24
+                (seq, action_id, idempotency_key, event_kind, state, initiator, agent,
+                 executor, account, grant_id, detail, created_at_ms)
+            SELECT seq, action_id, idempotency_key, event_kind, state, initiator, agent,
+                   executor, account, grant_id, detail, created_at_ms
+            FROM action_log
+            WHERE seq IN (
+                SELECT MIN(seq) FROM action_log
+                GROUP BY action_id, idempotency_key, event_kind, state
+            )
+            ORDER BY seq;
+            DROP TABLE action_log;
+            ALTER TABLE action_log_v24 RENAME TO action_log;
+            CREATE INDEX IF NOT EXISTS idx_action_log_action ON action_log (action_id, seq);
+            CREATE INDEX IF NOT EXISTS idx_action_log_grant_sends ON action_log (grant_id, created_at_ms)
+                WHERE state = 'sending';
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_action_log_unique
+                ON action_log (action_id, idempotency_key, event_kind, state);
+            CREATE TRIGGER IF NOT EXISTS api_action_event AFTER INSERT ON action_log BEGIN
+                INSERT INTO api_events (kind, source_seq) VALUES ('action', NEW.seq);
+            END;
+            INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+            PRAGMA user_version = 24;",
+        )?;
+        tx.commit()
+    })();
+    if fk_enabled {
+        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    }
+    result
 }
 
 fn create_api_events(conn: &Connection) -> rusqlite::Result<()> {
@@ -1211,6 +1267,79 @@ mod tests {
             );
         }
         drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_deduplicates_action_log_and_enforces_constraints() {
+        let db = crate::tests::temp_db("migration-twenty-four");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=HOSTED_REPOS_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO actions
+                (id, idempotency_key, action_class, state, actor, account, grant_id, payload,
+                 outcome, created_at_ms, updated_at_ms)
+             VALUES ('act-1', 'idem-1', 'A1', 'drafted', 'agent', 'acct', NULL, '{}', NULL, 1, 1);
+             INSERT INTO action_log
+                (action_id, idempotency_key, event_kind, state, initiator, agent, executor,
+                 account, grant_id, detail, created_at_ms)
+             VALUES
+                ('act-1', 'idem-1', 'intent', 'drafted', 'person', NULL, 'local', 'acct', NULL, 'first', 1),
+                ('act-1', 'idem-1', 'intent', 'drafted', 'person', NULL, 'local', 'acct', NULL, 'duplicate', 2);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let log = store.list_action_log("act-1").unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].entry.detail, "first");
+
+        // Trigger api_action_event must still fire after table rebuild.
+        let before_events = store.latest_api_event().unwrap();
+        store
+            .append_action_log(&crate::NewActionLogEntry {
+                action_id: "act-1".into(),
+                idempotency_key: "idem-1".into(),
+                event_kind: "previewed".into(),
+                state: "previewed".into(),
+                initiator: "person".into(),
+                agent: None,
+                executor: "local".into(),
+                account: "acct".into(),
+                grant_id: None,
+                detail: "preview".into(),
+                created_at_ms: 3,
+            })
+            .unwrap();
+        assert!(store.latest_api_event().unwrap() > before_events);
+
+        // Duplicate entry now rejected with Conflict.
+        let dup_err = store
+            .append_action_log(&crate::NewActionLogEntry {
+                action_id: "act-1".into(),
+                idempotency_key: "idem-1".into(),
+                event_kind: "previewed".into(),
+                state: "previewed".into(),
+                initiator: "person".into(),
+                agent: None,
+                executor: "local".into(),
+                account: "acct".into(),
+                grant_id: None,
+                detail: "preview-again".into(),
+                created_at_ms: 4,
+            })
+            .unwrap_err();
+        assert!(matches!(dup_err, StoreError::Conflict { .. }));
+
+        drop(store);
         crate::tests::cleanup(&db);
     }
 }

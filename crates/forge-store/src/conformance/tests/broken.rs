@@ -245,6 +245,9 @@ impl GitDataStore for BrokenGit {
         }
         self.inner.update_ref_if_expected(name, expected, id)
     }
+    fn update_refs_atomically(&self, updates: &[GitRefUpdate]) -> Result<(), StoreError> {
+        self.inner.update_refs_atomically(updates)
+    }
 }
 #[test]
 fn every_git_guarantee_has_a_failing_behavioral_control() {

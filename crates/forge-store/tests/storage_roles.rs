@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::sync::Barrier;
 
 use forge_store::roles::{
-    BackendDescriptor, FileDigest, FileStore, GitDataStore, GitObjectKind, Guarantee, RecordsStore,
-    RelationshipEdge, RelationshipStore, SearchDocument, SearchStore, StorageRole,
+    BackendDescriptor, FileDigest, FileStore, GitDataStore, GitObjectKind, GitRefUpdate, Guarantee,
+    RecordsStore, RelationshipEdge, RelationshipStore, SearchDocument, SearchStore, StorageRole,
     validate_backend,
 };
 use forge_store::{
@@ -270,6 +270,134 @@ fn git_cannot_publish_missing_objects_or_overwrite_a_changed_ref() {
         Some(winner.as_str())
     );
     assert_eq!(git.list_refs().unwrap(), [(name.into(), winner)]);
+}
+
+#[test]
+fn git_writes_large_objects_and_updates_or_deletes_refs_atomically() {
+    let root = TestRoot::new("git-atomic");
+    let path = root.0.join("bare.git");
+    let bare = BareGitDataStore::open(&path).unwrap();
+    let git: &dyn GitDataStore = &bare;
+
+    // Missing object maps to NotFound.
+    let missing_oid = "1".repeat(40);
+    assert!(matches!(
+        git.read_object(&missing_oid).unwrap_err(),
+        StoreError::NotFound { .. }
+    ));
+
+    // Large object (>64 KiB OS pipe buffer) writes without deadlocking.
+    let large_payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+    let large_oid = git
+        .write_object(GitObjectKind::Blob, &large_payload)
+        .unwrap();
+    let read_back = git.read_object(&large_oid).unwrap();
+    assert_eq!(read_back.kind, GitObjectKind::Blob);
+    assert_eq!(read_back.bytes, large_payload);
+
+    let alt_oid = git.write_object(GitObjectKind::Blob, b"alternate").unwrap();
+
+    // Empty ref batch and invalid ref names return InvalidInput.
+    assert!(matches!(
+        git.update_refs_atomically(&[]).unwrap_err(),
+        StoreError::InvalidInput(_)
+    ));
+    assert!(matches!(
+        git.update_refs_atomically(&[GitRefUpdate {
+            name: "HEAD".into(),
+            expected: None,
+            new_id: Some(large_oid.clone()),
+        }])
+        .unwrap_err(),
+        StoreError::InvalidInput(_)
+    ));
+
+    // Atomic multi-ref creation succeeds.
+    git.update_refs_atomically(&[
+        GitRefUpdate {
+            name: "refs/tags/one".into(),
+            expected: None,
+            new_id: Some(large_oid.clone()),
+        },
+        GitRefUpdate {
+            name: "refs/tags/two".into(),
+            expected: None,
+            new_id: Some(large_oid.clone()),
+        },
+    ])
+    .unwrap();
+    assert_eq!(
+        git.read_ref("refs/tags/one").unwrap().as_deref(),
+        Some(large_oid.as_str())
+    );
+    assert_eq!(
+        git.read_ref("refs/tags/two").unwrap().as_deref(),
+        Some(large_oid.as_str())
+    );
+
+    // Atomic multi-ref batch with one CAS mismatch returns Conflict and rolls back all refs.
+    let err = git
+        .update_refs_atomically(&[
+            GitRefUpdate {
+                name: "refs/tags/one".into(),
+                expected: Some(large_oid.clone()),
+                new_id: Some(alt_oid.clone()),
+            },
+            GitRefUpdate {
+                name: "refs/tags/two".into(),
+                expected: Some(alt_oid.clone()), // wrong expected OID
+                new_id: Some(alt_oid.clone()),
+            },
+        ])
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Conflict { .. }), "got {err:?}");
+    assert_eq!(
+        git.read_ref("refs/tags/one").unwrap().as_deref(),
+        Some(large_oid.as_str()),
+        "first ref must be rolled back when second ref fails CAS"
+    );
+
+    // Single-ref CAS conflict also maps to Conflict.
+    assert!(matches!(
+        git.update_ref_if_expected("refs/tags/one", Some(&alt_oid), &alt_oid)
+            .unwrap_err(),
+        StoreError::Conflict { .. }
+    ));
+
+    // Ref deletion with wrong expected OID returns Conflict and keeps the ref.
+    assert!(matches!(
+        git.update_refs_atomically(&[GitRefUpdate {
+            name: "refs/tags/two".into(),
+            expected: Some(alt_oid.clone()),
+            new_id: None,
+        }])
+        .unwrap_err(),
+        StoreError::Conflict { .. }
+    ));
+    assert_eq!(
+        git.read_ref("refs/tags/two").unwrap().as_deref(),
+        Some(large_oid.as_str())
+    );
+
+    // Atomic update + deletion succeeds together.
+    git.update_refs_atomically(&[
+        GitRefUpdate {
+            name: "refs/tags/one".into(),
+            expected: Some(large_oid.clone()),
+            new_id: Some(alt_oid.clone()),
+        },
+        GitRefUpdate {
+            name: "refs/tags/two".into(),
+            expected: Some(large_oid),
+            new_id: None,
+        },
+    ])
+    .unwrap();
+    assert_eq!(
+        git.read_ref("refs/tags/one").unwrap().as_deref(),
+        Some(alt_oid.as_str())
+    );
+    assert_eq!(git.read_ref("refs/tags/two").unwrap(), None);
 }
 
 #[test]

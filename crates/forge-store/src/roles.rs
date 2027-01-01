@@ -148,6 +148,14 @@ pub struct GitObject {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRefUpdate {
+    pub name: String,
+    pub expected: Option<String>,
+    /// Target object ID, or `None` to delete the ref.
+    pub new_id: Option<String>,
+}
+
 pub trait GitDataStore {
     fn write_object(&self, kind: GitObjectKind, bytes: &[u8]) -> Result<String, StoreError>;
     fn read_object(&self, id: &str) -> Result<GitObject, StoreError>;
@@ -158,6 +166,7 @@ pub trait GitDataStore {
         expected: Option<&str>,
         id: &str,
     ) -> Result<(), StoreError>;
+    fn update_refs_atomically(&self, updates: &[GitRefUpdate]) -> Result<(), StoreError>;
     fn list_refs(&self) -> Result<Vec<(String, String)>, StoreError>;
 }
 

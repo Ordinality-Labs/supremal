@@ -22,6 +22,14 @@ pub enum StoreError {
     DiskFull {
         message: String,
     },
+    /// A compare-and-set or unique-key conflict occurred.
+    Conflict {
+        message: String,
+    },
+    /// A requested record or object was not found.
+    NotFound {
+        message: String,
+    },
     /// A numbered schema migration failed.
     Migration {
         version: u32,
@@ -67,6 +75,8 @@ impl fmt::Display for StoreError {
             Self::DiskFull { message } => {
                 write!(f, "store cannot write because disk is full: {message}")
             }
+            Self::Conflict { message } => write!(f, "store conflict: {message}"),
+            Self::NotFound { message } => write!(f, "store item not found: {message}"),
             Self::Migration { version, message } => {
                 write!(f, "failed to apply migration v{version}: {message}")
             }

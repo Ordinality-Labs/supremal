@@ -438,10 +438,21 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
             ))),
             Ok(false) => Ok(Some((ActionState::NotSent, "effect absent on read-back"))),
             Err(error) => {
+                let attempt = self
+                    .store
+                    .list_action_log(&request.id)?
+                    .iter()
+                    .filter(|entry| entry.entry.event_kind.starts_with("read_back_failed"))
+                    .count();
+                let kind = if attempt == 0 {
+                    "read_back_failed".to_owned()
+                } else {
+                    format!("read_back_failed:{attempt}")
+                };
                 self.store.append_action_log(&event(
                     request,
                     ActionState::Unconfirmed,
-                    "read_back_failed",
+                    &kind,
                     &error.to_string(),
                     now,
                 ))?;
@@ -468,10 +479,21 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
             | ActionState::Sending => None,
             _ => Some(detail),
         };
+        let attempt = self
+            .store
+            .list_action_log(&request.id)?
+            .iter()
+            .filter(|entry| entry.entry.state == next.as_str())
+            .count();
+        let event_kind = if attempt == 0 {
+            next.as_str().to_owned()
+        } else {
+            format!("{}:retry-{attempt}", next.as_str())
+        };
         self.store.update_action_state(
             previous.as_str(),
             outcome,
-            &event(request, next, next.as_str(), detail, now),
+            &event(request, next, &event_kind, detail, now),
         )?;
         Ok(())
     }

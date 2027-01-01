@@ -35,7 +35,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 pub use automation::{AutomationFence, StopStoreSummary};
 pub use error::StoreError;
@@ -162,6 +162,7 @@ impl SqliteStore {
         // database is never touched (not even WAL headers or backups).
         if path.exists() && std::fs::metadata(&path)?.len() > 0 {
             let probe = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            probe.busy_timeout(Duration::from_secs(5))?;
             let found = migrations::read_user_version(&probe)?;
             if found > CURRENT_SCHEMA_VERSION {
                 return Err(StoreError::SchemaTooNew {
@@ -176,6 +177,7 @@ impl SqliteStore {
             profile.secure_database_files()?;
         }
         let mut conn = Connection::open(&path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
@@ -201,6 +203,7 @@ impl SqliteStore {
         Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
         let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         let found = migrations::read_user_version(&conn)?;
         if found > CURRENT_SCHEMA_VERSION {
             return Err(StoreError::SchemaTooNew {
@@ -253,7 +256,9 @@ impl SqliteStore {
             ));
         }
 
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let latest_digest: Option<String> = tx
             .query_row(
                 "SELECT payload_digest
@@ -373,7 +378,9 @@ impl SqliteStore {
         let observations = self.list_observations()?;
         let last_seq = observations.last().map_or(0, |o| o.seq);
 
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for kind in RecordKind::ALL {
             tx.execute(&format!("DELETE FROM {}", kind.table_name()), [])?;
         }
@@ -405,7 +412,9 @@ impl SqliteStore {
 
     /// Delete every derived view table and metadata without rebuilding.
     pub fn clear_views(&mut self) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for kind in RecordKind::ALL {
             tx.execute(&format!("DELETE FROM {}", kind.table_name()), [])?;
         }
@@ -451,7 +460,9 @@ impl SqliteStore {
         action: &NewAction,
         entry: &NewActionLogEntry,
     ) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         insert_action(&tx, action)?;
         insert_action_log(&tx, entry)?;
         tx.commit()?;
@@ -486,7 +497,9 @@ impl SqliteStore {
         outcome: Option<&str>,
         entry: &NewActionLogEntry,
     ) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         update_action_with_log(&tx, previous_state, outcome, entry)?;
         tx.commit()?;
         Ok(())
@@ -837,6 +850,11 @@ fn update_action_with_log(
 }
 
 fn insert_action_log(conn: &Connection, entry: &NewActionLogEntry) -> Result<(), StoreError> {
+    if entry.action_id.is_empty() || entry.idempotency_key.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "action_log action_id and idempotency_key must not be empty".to_owned(),
+        ));
+    }
     conn.execute(
         "INSERT INTO action_log
             (action_id, idempotency_key, event_kind, state, initiator, agent, executor,
