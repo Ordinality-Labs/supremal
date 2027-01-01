@@ -786,6 +786,7 @@ function start() {
   function commands() {
     const views = tabs.map((tab, index) => ({
       label: t("switchView", { view: t(tab.dataset.view) }),
+      shortcut: String(index + 1),
       run: () => navigate(index),
     }));
     const sections = SECTIONS[active].flatMap(key => {
@@ -796,8 +797,8 @@ function start() {
       }] : [];
     });
     return [...views, ...sections,
-      { label: t("refresh"), run: () => load(active, true) },
-      { label: t("toggleUtc"), run: toggleUtc },
+      { label: t("refresh"), shortcut: "R", run: () => load(active, true) },
+      { label: t("toggleUtc"), shortcut: "U", run: toggleUtc },
     ];
   }
 
@@ -814,13 +815,21 @@ function start() {
   function updateCommands() {
     const filtered = filterCommands(commands(), search.value);
     if (matches.textContent && filtered.length === results.length &&
-        filtered.every((command, index) => command.label === results[index].label)) return;
+        filtered.every((command, index) => command.label === results[index].label && command.shortcut === results[index].shortcut)) return;
     results = filtered;
     list.replaceChildren(...results.map((command, index) => {
       const option = document.createElement("li");
       option.id = `command-option-${index}`;
       option.setAttribute("role", "option");
-      option.textContent = command.label;
+      const label = document.createElement("span");
+      label.textContent = command.label;
+      option.append(label);
+      if (command.shortcut) {
+        const badge = document.createElement("kbd");
+        badge.setAttribute("aria-hidden", "true");
+        badge.textContent = command.shortcut;
+        option.append(badge);
+      }
       option.addEventListener("click", () => execute(index));
       return option;
     }));

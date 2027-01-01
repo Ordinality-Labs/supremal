@@ -35,6 +35,7 @@ code, .history-mark { font-family: var(--font-mono); }
   cursor: pointer;
   min-height: 2.75rem;
 }
+[role="tab"]:hover { background: var(--inset); color: var(--text); }
 [role="tab"][aria-selected="true"] { border-bottom-color: currentColor; color: var(--accent); font-weight: 700; }
 main { padding-block: var(--space-5) var(--space-7); }
 [role="tabpanel"], .diff { min-width: 0; overflow-wrap: anywhere; }
@@ -60,9 +61,9 @@ main { padding-block: var(--space-5) var(--space-7); }
 .status { color: var(--state, var(--neutral)); font-weight: 700; }
 .notice p, .muted { color: var(--muted); }
 .meta { color: var(--muted); font-size: var(--text-small); }
-.retry, .toolbar button, #command-close { border: 1px solid currentColor; border-radius: var(--corner); color: var(--accent); background: var(--surface); padding: var(--space-1) var(--space-3); min-height: 2.75rem; cursor: pointer; }
+.retry, .toolbar button { border: 1px solid currentColor; border-radius: var(--corner); color: var(--accent); background: var(--surface); padding: var(--space-1) var(--space-3); min-height: 2.75rem; cursor: pointer; }
 .retry { margin-top: var(--space-2); }
-.toolbar button[aria-pressed="true"] { box-shadow: inset 0 -.2rem currentColor; }
+#command-close { border: 1px solid var(--border); border-radius: var(--corner); color: var(--muted); background: var(--surface); padding: var(--space-1) var(--space-3); min-height: 2.75rem; cursor: pointer; }
 .overview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: var(--space-4); }
 .fields { display: flex; gap: var(--space-2) var(--space-4); flex-wrap: wrap; margin-block-start: var(--space-2); }
 .fields > div { min-width: 0; }
@@ -102,7 +103,8 @@ dd { margin: 0; }
   overflow-wrap: anywhere;
 }
 #command-palette::backdrop { background: rgb(0 0 0 / 65%); }
-#command-palette label { display: block; margin-block: var(--space-2); }
+#command-palette label { display: flex; align-items: center; gap: var(--space-2); margin-block: var(--space-2); }
+#character-shortcuts { accent-color: var(--accent); margin: 0; }
 #command-search {
   width: 100%;
   min-width: 0;
@@ -116,8 +118,9 @@ dd { margin: 0; }
 }
 #command-matches { color: var(--muted); margin-block-start: var(--space-2); }
 #command-options { max-height: 35vh; margin: var(--space-2) 0; padding: 3px; overflow: auto; list-style: none; }
-#command-options [role="option"] { padding: var(--space-2); min-height: 2.75rem; border: 2px solid transparent; cursor: pointer; }
+#command-options [role="option"] { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-2); min-height: 2.75rem; border: 2px solid transparent; border-radius: var(--corner); cursor: pointer; }
 #command-options [aria-selected="true"] { border-color: var(--accent); background: var(--inset); font-weight: 700; }
+#command-options kbd { font-family: var(--font-mono); font-size: var(--text-small); color: var(--muted); background: var(--surface); border: 1px solid var(--border); border-radius: var(--corner); padding: var(--space-1) var(--space-2); flex-shrink: 0; }
 
 .diff h3, .diff > .diff-lines { margin-block-start: var(--space-2); }
 .diff > .diff-lines { padding: 0; list-style: none; }
@@ -134,9 +137,11 @@ dd { margin: 0; }
 
 .review-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
 .review-controls label, .review-controls select { max-inline-size: 100%; min-inline-size: 0; }
-.review-controls select { font: inherit; }
+.review-controls select { font: inherit; min-height: 2.75rem; padding: var(--space-1) var(--space-3); border: 1px solid var(--border); border-radius: var(--corner); background: var(--surface); color: var(--text); cursor: pointer; }
 .review-controls button, .review-file button { border: 1px solid currentColor; border-radius: var(--corner); color: var(--accent); background: var(--surface); padding: var(--space-1) var(--space-3); min-height: 2.75rem; cursor: pointer; }
-.review-controls [aria-pressed="true"] { background: var(--inset); font-weight: 700; }
+.toolbar button[aria-pressed="true"], .review-controls [aria-pressed="true"] { background: var(--inset); font-weight: 700; box-shadow: inset 0 -.2rem currentColor; }
+.retry:hover, .toolbar button:hover, .review-controls button:hover, .review-file button:hover, .review-controls select:hover, #command-close:hover, #command-options [role="option"]:hover { background: var(--inset); }
+[role="tab"]:active, .retry:active, .toolbar button:active, .review-controls button:active, .review-file button:active, #command-close:active, #command-options [role="option"]:active { background: var(--page); }
 .review-file { min-width: 0; display: grid; justify-items: start; gap: var(--space-2); }
 .review-revisions, .review-path { font-family: var(--font-mono); unicode-bidi: plaintext; }
 .review-badge { color: var(--accent); font-weight: 700; }
@@ -174,17 +179,16 @@ dd { margin: 0; }
 }
 
 @media (prefers-contrast: more) {
-  .card, [role="option"], .bidi-mark, #command-search, #command-palette { border-width: 2px; }
+  .card, [role="option"], .bidi-mark, #command-search, #command-palette, .review-controls select { border-width: 2px; }
   :focus-visible { outline-width: 4px; }
 }
 
 @media (forced-colors: active) {
   :focus-visible { outline-color: Highlight; }
   .skip { color: LinkText; }
-  .card, #command-search, #command-palette { background: Canvas; color: CanvasText; border-color: ButtonBorder; }
-  button, .status, .meta, .bidi-mark, .history-mark, .notice, .diff-line { color: CanvasText; border-color: ButtonBorder; }
-  [role="tab"][aria-selected="true"], .toolbar button[aria-pressed="true"] { color: ButtonText; border-block-end: 3px solid Highlight; }
+  .card, #command-search, #command-palette, .review-controls select { background: Canvas; color: CanvasText; border-color: ButtonBorder; }
+  button, .status, .meta, .bidi-mark, .history-mark, .notice, .diff-line, #command-options kbd { color: CanvasText; border-color: ButtonBorder; }
+  [role="tab"][aria-selected="true"], .toolbar button[aria-pressed="true"], .review-controls [aria-pressed="true"] { color: ButtonText; border-block-end: 3px solid Highlight; }
   #command-options [aria-selected="true"] { border-color: Highlight; }
-  .review-controls [aria-pressed="true"] { border-block-end: 3px solid Highlight; }
   .diff-scroll, .diff-cell { border-color: ButtonBorder; }
 }

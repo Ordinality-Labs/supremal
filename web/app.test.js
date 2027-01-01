@@ -251,9 +251,18 @@ test("view landmarks, section headings, live regions and accessibility styles ar
     }
   }
   assert.match(css, /:focus-visible\s*\{\s*outline:/);
+  assert.match(css, /\.review-controls select\s*\{[^}]*min-height: 2\.75rem[^}]*padding: var\(--space-1\) var\(--space-3\)[^}]*border: 1px solid var\(--border\)[^}]*border-radius: var\(--corner\)[^}]*background: var\(--surface\)[^}]*color: var\(--text\)/);
+  assert.match(css, /\.toolbar button\[aria-pressed="true"\],\s*\.review-controls \[aria-pressed="true"\]\s*\{[^}]*background: var\(--inset\)[^}]*font-weight: 700[^}]*box-shadow: inset 0 -\.2rem currentColor/);
+  assert.match(css, /\[role="tab"\]:hover\s*\{\s*background: var\(--inset\);\s*color: var\(--text\);/);
+  assert.match(css, /\.review-controls select:hover[^}]*background: var\(--inset\)/);
+  assert.match(css, /\[role="tab"\]:active[^}]*#command-options \[role="option"\]:active\s*\{\s*background: var\(--page\);/);
+  assert.match(css, /#command-close\s*\{[^}]*border: 1px solid var\(--border\)[^}]*color: var\(--muted\)/);
+  assert.match(css, /#character-shortcuts\s*\{[^}]*accent-color: var\(--accent\)/);
+  assert.match(css, /#command-options \[role="option"\]\s*\{[^}]*display: flex[^}]*justify-content: space-between/);
+  assert.match(css, /#command-options kbd\s*\{[^}]*font-family: var\(--font-mono\)/);
   assert.match(css, /prefers-reduced-motion: reduce.*animation: none.*transition: none.*scroll-behavior: auto/s);
-  assert.match(css, /prefers-contrast: more.*outline-width: 4px/s);
-  assert.match(css, /forced-colors: active.*outline-color: Highlight.*CanvasText.*ButtonBorder/s);
+  assert.match(css, /prefers-contrast: more.*\.review-controls select.*outline-width: 4px/s);
+  assert.match(css, /forced-colors: active.*outline-color: Highlight.*\.review-controls select.*CanvasText.*ButtonBorder/s);
 });
 
 function keyboardFixture(t, views = { landing, trunk }) {
@@ -261,20 +270,24 @@ function keyboardFixture(t, views = { landing, trunk }) {
   const calls = [];
   let fail = false;
   class Element {
-    constructor(id = "", parent, editable = false) {
+    constructor(id = "", parent, editable = false, tagName = "") {
       this.id = id;
       this.parent = parent;
       this.editable = editable;
+      this.tagName = tagName;
       this.isConnected = true;
       this.children = [];
       this.attributes = new Map();
       this.listeners = new Map();
-      this.textContent = "";
+      this._text = "";
       this.value = "";
       this.checked = true;
       this.innerHTML = "";
       if (id) elements.set(id, this);
     }
+    get textContent() { return this._text + this.children.map(child => child.textContent).join(""); }
+    set textContent(value) { this._text = String(value); this.children = []; }
+    append(...children) { this.children.push(...children); }
     querySelector(selector) { return this.children.find(child => child.selector === selector); }
     contains(target) { return target === this || (!!target?.parent && this.contains(target.parent)); }
     closest(selector) {
@@ -298,7 +311,7 @@ function keyboardFixture(t, views = { landing, trunk }) {
     focus() { document.activeElement = this; }
     showModal() { this.open = true; }
     close() { this.open = false; }
-    replaceChildren(...children) { this.children = children; }
+    replaceChildren(...children) { this._text = ""; this.children = children; }
     scrollIntoView() { this.scrolled = true; }
   }
   const document = new Element();
@@ -344,7 +357,7 @@ function keyboardFixture(t, views = { landing, trunk }) {
   document.querySelector = () => skip;
   document.querySelectorAll = selector => selector === '[role="tab"]' ? tabs : [];
   document.getElementById = id => elements.get(id) ?? null;
-  document.createElement = () => new Element();
+  document.createElement = tag => new Element("", null, false, tag);
   const fetch = async url => {
     calls.push(url);
     const key = url.startsWith("/api/repos?") ? "repositories" : url.split("/").at(-1);
@@ -396,6 +409,26 @@ test("keyboard palette filters commands, tracks selection, traps focus and runs 
   assert.equal(document.activeElement, search);
   assert.equal(matches.textContent, "9 matching commands");
   assert.equal(list.children[0].getAttribute("role"), "option");
+  assert.deepEqual(
+    list.children.map(option => [
+      option.children[0].tagName,
+      option.children[0].textContent,
+      option.children[1]?.tagName ?? null,
+      option.children[1]?.getAttribute("aria-hidden") ?? null,
+      option.children[1]?.textContent ?? null,
+    ]),
+    [
+      ["span", "Open Landing view", "kbd", "true", "1"],
+      ["span", "Open Trunk view", "kbd", "true", "2"],
+      ["span", "Open Reviews view", "kbd", "true", "3"],
+      ["span", "Open Repositories view", "kbd", "true", "4"],
+      ["span", "Go to Trunk state", null, null, null],
+      ["span", "Go to Open incident", null, null, null],
+      ["span", "Go to Changes by next step", null, null, null],
+      ["span", "Refresh current view", "kbd", "true", "R"],
+      ["span", "Toggle UTC time display", "kbd", "true", "U"],
+    ],
+  );
   assert.equal(search.getAttribute("aria-activedescendant"), list.children[0].id);
   key(search, "ArrowDown");
   for (const keyName of ["Home", "End"]) {
@@ -417,6 +450,9 @@ test("keyboard palette filters commands, tracks selection, traps focus and runs 
   assert.equal(document.activeElement, get("command-close"));
   key(get("command-close"), "Tab");
   assert.equal(document.activeElement, search);
+  search.value = "1";
+  search.dispatch("input");
+  assert.equal(matches.textContent, "No matching commands");
   search.value = "unmatched";
   search.dispatch("input");
   assert.equal(matches.textContent, "No matching commands");
