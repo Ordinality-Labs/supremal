@@ -8,16 +8,18 @@ use forge_connect::TransportError;
 use forge_connect::action::Dispatch;
 use forge_connect::ci_evidence::CommitObject;
 use forge_connect::github_actions::{
-    DispatchError, EvidenceBindingPolicy, GITHUB_ACTIONS_REPORTER, GitHubActionsDispatcher,
-    GitHubActionsTransport, WorkflowDispatchRequest, WorkflowJobSummary, WorkflowRunSummary,
-    parse_iso8601_ms,
+    DispatchError, EvidenceBindingPolicy, GITHUB_ACTIONS_BUDGET_PROVIDER, GITHUB_ACTIONS_REPORTER,
+    GitHubActionsDispatcher, GitHubActionsTransport, WorkflowDispatchRequest, WorkflowJobSummary,
+    WorkflowRunSummary, parse_iso8601_ms,
 };
 use forge_core::action::{ActionActors, ActionClass, ActionKind, ActionState, ActorRole, Grant};
+use forge_core::budget::{Cost, Credit, Limits, Period, Scope};
 use forge_core::ci_evidence::{CheckBinding, ReporterTrust};
 use forge_core::routing::{
     Destination, HardLimitViolation, JobRequirements, Network, RunnerDestination, TrustClass,
 };
 use forge_store::SqliteStore;
+use forge_store::budget::{BudgetStore, JobState};
 use forge_store::ci_evidence::CiScope;
 
 const REPO: &str = "Ordinality-Labs/ordinality";
@@ -39,6 +41,20 @@ struct TempStore {
 
 impl TempStore {
     fn new(name: &str) -> Self {
+        let temp = Self::new_without_budget(name);
+        configure_budget(
+            &temp.path,
+            500_000,
+            120,
+            Credit {
+                balance: 0,
+                expires_at_ms: 0,
+            },
+        );
+        temp
+    }
+
+    fn new_without_budget(name: &str) -> Self {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "supremal-gh-dispatch-{name}-{}-{id}.sqlite",
@@ -47,6 +63,32 @@ impl TempStore {
         let store = SqliteStore::open(&path).unwrap();
         Self { path, store }
     }
+}
+
+fn configure_budget(path: &std::path::Path, money: u64, minutes: u64, credit: Credit) {
+    let mut budget = BudgetStore::open(path).unwrap();
+    budget
+        .set_budget(
+            Scope {
+                period: Period::Daily,
+                repository: Some(REPO),
+                provider: Some(GITHUB_ACTIONS_BUDGET_PROVIDER),
+                agent: Some("agent:router"),
+            },
+            Limits {
+                money: Some(money),
+                minutes: Some(minutes),
+            },
+        )
+        .unwrap();
+    budget
+        .set_credit(
+            GITHUB_ACTIONS_BUDGET_PROVIDER,
+            "github:github.com:42",
+            credit,
+            &[],
+        )
+        .unwrap();
 }
 
 impl Drop for TempStore {
@@ -430,6 +472,10 @@ fn sample_request(action_id: &str, grant_id: Option<&str>) -> WorkflowDispatchRe
         grant_id: grant_id.map(str::to_owned),
         now_ms: NOW,
         policy_allowed: true,
+        estimated_minutes: Some(5),
+        quota_minutes: Some(60),
+        price_per_min_micro_usd: Some(6_000),
+        agent: "agent:router".into(),
     }
 }
 
@@ -1024,4 +1070,461 @@ fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
         assert_eq!(followed.record.github_run_id, Some(9001));
         assert_eq!(followed.bound_results.len(), 1);
     }
+}
+
+#[test]
+fn blocks_over_budget_and_unknown_price_runs_without_calling_github() {
+    let mut temp = TempStore::new_without_budget("budget-blocks");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    // Daily budget allows at most 20_000 micro-USD and 10 minutes.
+    configure_budget(
+        &temp.path,
+        20_000,
+        10,
+        Credit {
+            balance: 0,
+            expires_at_ms: 0,
+        },
+    );
+
+    let transport = FakeGitHubActions::new();
+
+    // 1. Over-budget run: 5 min * 6_000 = 30_000 micro-USD > 20_000 limit.
+    let over_req = sample_request("dispatch-over-budget", Some("grant-dispatch"));
+    let err = {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&over_req).unwrap_err()
+    };
+    match err {
+        DispatchError::BudgetApprovalRequired { job_id, reason } => {
+            assert_eq!(job_id, "dispatch-over-budget");
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("exceeded by 10000 USD microdollars")),
+                "unexpected approval reason: {reason:?}"
+            );
+        }
+        other => panic!("expected BudgetApprovalRequired, got {other:?}"),
+    }
+
+    // 2. Unknown-price run: price_per_min_micro_usd = None.
+    let mut unknown_price_req = sample_request("dispatch-unknown-price", Some("grant-dispatch"));
+    unknown_price_req.price_per_min_micro_usd = None;
+    let err = {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&unknown_price_req).unwrap_err()
+    };
+    match err {
+        DispatchError::BudgetApprovalRequired { job_id, reason } => {
+            assert_eq!(job_id, "dispatch-unknown-price");
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("list price is unknown")),
+                "unexpected approval reason: {reason:?}"
+            );
+        }
+        other => panic!("expected BudgetApprovalRequired, got {other:?}"),
+    }
+
+    // Neither run ever called GitHub Actions dispatch_workflow or created an action record.
+    assert!(transport.dispatched_calls.lock().unwrap().is_empty());
+    assert!(
+        temp.store
+            .get_action("dispatch-over-budget")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        temp.store
+            .get_action("dispatch-unknown-price")
+            .unwrap()
+            .is_none()
+    );
+
+    let budget = BudgetStore::open(&temp.path).unwrap();
+    assert_eq!(
+        budget
+            .status("dispatch-over-budget")
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::PendingApproval
+    );
+    assert_eq!(
+        budget
+            .status("dispatch-unknown-price")
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::PendingApproval
+    );
+}
+
+#[test]
+fn approving_pending_job_allows_retry_with_same_action_id_and_denying_blocks_it() {
+    let mut temp = TempStore::new_without_budget("budget-approve-deny");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    configure_budget(
+        &temp.path,
+        20_000,
+        10,
+        Credit {
+            balance: 0,
+            expires_at_ms: 0,
+        },
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9501)));
+
+    // First attempt enters pending_approval (30_000 > 20_000).
+    let req = sample_request("dispatch-approve-me", Some("grant-dispatch"));
+    let mut budget = BudgetStore::open(&temp.path).unwrap();
+    {
+        let mut dispatcher =
+            GitHubActionsDispatcher::with_budget(&mut temp.store, &mut budget, &transport);
+        assert!(matches!(
+            dispatcher.dispatch(&req),
+            Err(DispatchError::BudgetApprovalRequired { .. })
+        ));
+    }
+    assert!(transport.dispatched_calls.lock().unwrap().is_empty());
+
+    // Operator approves the job in BudgetStore; retrying with the same action_id succeeds.
+    let approved = budget
+        .approve("dispatch-approve-me", Limits::default(), || Ok(NOW + 1_000))
+        .unwrap();
+    assert_eq!(approved.state, JobState::Reserved);
+
+    {
+        let mut dispatcher =
+            GitHubActionsDispatcher::with_budget(&mut temp.store, &mut budget, &transport);
+        let outcome = dispatcher.dispatch(&req).unwrap();
+        assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
+        assert_eq!(outcome.run_id, Some(9501));
+        assert_eq!(outcome.record.price_per_min_micro_usd, Some(6_000));
+    }
+    assert_eq!(transport.dispatched_calls.lock().unwrap().len(), 1);
+
+    // Denied job stays blocked on retry.
+    let deny_req = sample_request("dispatch-deny-me", Some("grant-dispatch"));
+    {
+        let mut dispatcher =
+            GitHubActionsDispatcher::with_budget(&mut temp.store, &mut budget, &transport);
+        assert!(matches!(
+            dispatcher.dispatch(&deny_req),
+            Err(DispatchError::BudgetApprovalRequired { .. })
+        ));
+    }
+    budget.deny("dispatch-deny-me").unwrap();
+    {
+        let mut dispatcher =
+            GitHubActionsDispatcher::with_budget(&mut temp.store, &mut budget, &transport);
+        assert!(matches!(
+            dispatcher.dispatch(&deny_req),
+            Err(DispatchError::BudgetDenied { .. })
+        ));
+    }
+    assert_eq!(transport.dispatched_calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn refused_and_not_sent_cancel_budget_while_unconfirmed_keeps_reservation() {
+    let mut temp = TempStore::new("budget-refused-notsent-unconfirmed");
+    create_grant(
+        &mut temp.store,
+        "grant-label-only",
+        vec![ActionKind::AddLabel],
+    );
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+
+    // 1. ActionState::Refused -> cancels budget reservation immediately.
+    let mut req_refused = sample_request("dispatch-budget-refused", Some("grant-label-only"));
+    req_refused.workflow = "refused.yml".into();
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let outcome = dispatcher.dispatch(&req_refused).unwrap();
+        assert_eq!(outcome.action.state, ActionState::Refused.as_str());
+    }
+    let budget = BudgetStore::open(&temp.path).unwrap();
+    assert_eq!(
+        budget
+            .status("dispatch-budget-refused")
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::Canceled
+    );
+
+    // Retrying a canceled job ID returns BudgetCanceled without touching GitHub.
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        assert!(matches!(
+            dispatcher.dispatch(&req_refused),
+            Err(DispatchError::BudgetCanceled { .. })
+        ));
+    }
+
+    // 2. ActionState::NotSent (both attempts fail before reaching host) -> cancels reservation.
+    transport.push_dispatch_behavior(DispatchBehavior::FailBeforeHost);
+    transport.push_dispatch_behavior(DispatchBehavior::FailBeforeHost);
+    let mut req_not_sent = sample_request("dispatch-budget-not-sent", Some("grant-dispatch"));
+    req_not_sent.workflow = "not-sent.yml".into();
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let outcome = dispatcher.dispatch(&req_not_sent).unwrap();
+        assert_eq!(outcome.action.state, ActionState::NotSent.as_str());
+    }
+    assert_eq!(
+        budget
+            .status("dispatch-budget-not-sent")
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::Canceled
+    );
+
+    // 3. ActionState::Unconfirmed -> keeps reservation active in JobState::Reserved.
+    transport.push_dispatch_behavior(DispatchBehavior::DropReplyAfterHostCreated(9601));
+    *transport.fail_list_runs.lock().unwrap() = true;
+    let mut req_unconfirmed = sample_request("dispatch-budget-unconfirmed", Some("grant-dispatch"));
+    req_unconfirmed.workflow = "unconfirmed.yml".into();
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let outcome = dispatcher.dispatch(&req_unconfirmed).unwrap();
+        assert_eq!(outcome.action.state, ActionState::Unconfirmed.as_str());
+    }
+    assert_eq!(
+        budget
+            .status("dispatch-budget-unconfirmed")
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::Reserved
+    );
+}
+
+#[test]
+fn follow_and_bind_settles_exact_minutes_and_cost_idempotently() {
+    let mut temp = TempStore::new_without_budget("budget-follow-settle");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    // Grant 10_000 micro-USD of unexpired credit so we verify both list and net settlement.
+    configure_budget(
+        &temp.path,
+        500_000,
+        120,
+        Credit {
+            balance: 10_000,
+            expires_at_ms: NOW + 1_000_000,
+        },
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9701)));
+    transport.set_run_progression(
+        9701,
+        vec![WorkflowRunSummary {
+            id: 9701,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 5_000),
+            updated_at_ms: Some(NOW + 185_000),
+        }],
+    );
+    // 2 jobs: 90s -> 2 min, 75s -> 2 min => 4 billable minutes * 6_000 = 24_000 micro-USD list.
+    transport.set_jobs(
+        9701,
+        vec![
+            WorkflowJobSummary {
+                id: 701,
+                name: "check (linux)".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                runner_name: Some("ord-local-01".into()),
+                labels: vec!["ord-local".into()],
+                started_at_ms: Some(NOW + 5_000),
+                completed_at_ms: Some(NOW + 95_000),
+            },
+            WorkflowJobSummary {
+                id: 702,
+                name: "lint".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                runner_name: Some("ord-local-01".into()),
+                labels: vec!["ord-local".into()],
+                started_at_ms: Some(NOW + 5_000),
+                completed_at_ms: Some(NOW + 80_000),
+            },
+        ],
+    );
+
+    let req = sample_request("dispatch-settle-idempotent", Some("grant-dispatch"));
+    let policy = EvidenceBindingPolicy {
+        workflow_digest: WORKFLOW_DIGEST.into(),
+        base_sha: BASE_SHA.into(),
+        reporter: GITHUB_ACTIONS_REPORTER.into(),
+        reporter_trust: ReporterTrust::Trusted,
+        required_checks: vec!["check (linux)".into(), "lint".into()],
+    };
+
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req).unwrap();
+
+        let first = dispatcher
+            .follow_and_bind("dispatch-settle-idempotent", &policy, 2, NOW + 200_000)
+            .unwrap();
+        assert_eq!(first.minutes_used, 4);
+
+        let budget = BudgetStore::open(&temp.path).unwrap();
+        let settled = budget
+            .status("dispatch-settle-idempotent")
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.state, JobState::Settled);
+        assert_eq!(
+            settled.actual,
+            Some(Cost {
+                money: 24_000,
+                minutes: 4,
+            })
+        );
+        assert_eq!(settled.actual_net_money, Some(14_000));
+        assert_eq!(
+            budget
+                .credit(GITHUB_ACTIONS_BUDGET_PROVIDER, "github:github.com:42")
+                .unwrap()
+                .unwrap()
+                .balance,
+            0
+        );
+
+        // Re-running follow_and_bind must treat the already-settled job as an idempotent no-op.
+        let second = dispatcher
+            .follow_and_bind("dispatch-settle-idempotent", &policy, 2, NOW + 210_000)
+            .unwrap();
+        assert_eq!(second.minutes_used, 4);
+
+        let settled_again = budget
+            .status("dispatch-settle-idempotent")
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled_again.state, JobState::Settled);
+        assert_eq!(settled_again.actual, settled.actual);
+        assert_eq!(settled_again.actual_net_money, settled.actual_net_money);
+    }
+}
+
+#[test]
+fn cancel_superseded_cancels_unbilled_and_settles_billed_runs() {
+    let mut temp = TempStore::new("budget-cancel-superseded");
+    create_grant(
+        &mut temp.store,
+        "grant-ci",
+        vec![ActionKind::DispatchJob, ActionKind::CancelJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9801)));
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9802)));
+
+    let req_zero = sample_request("dispatch-cancel-zero", Some("grant-ci"));
+    let mut req_billed = sample_request("dispatch-cancel-billed", Some("grant-ci"));
+    req_billed.workflow = "lint.yml".into();
+
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req_zero).unwrap();
+        dispatcher.dispatch(&req_billed).unwrap();
+    }
+
+    // Run 9801: cancelled while queued (0 billable minutes -> BudgetStore::cancel).
+    // Run 9802: ran 65s + 60s = 3 billable minutes -> BudgetStore::settle (3 * 6_000 = 18_000).
+    transport.set_jobs(9801, vec![]);
+    transport.set_jobs(
+        9802,
+        vec![
+            WorkflowJobSummary {
+                id: 801,
+                name: "lint-a".into(),
+                status: "completed".into(),
+                conclusion: Some("cancelled".into()),
+                runner_name: Some("ord-local-01".into()),
+                labels: vec!["ord-local".into()],
+                started_at_ms: Some(NOW + 10_000),
+                completed_at_ms: Some(NOW + 75_000),
+            },
+            WorkflowJobSummary {
+                id: 802,
+                name: "lint-b".into(),
+                status: "completed".into(),
+                conclusion: Some("cancelled".into()),
+                runner_name: Some("ord-local-01".into()),
+                labels: vec!["ord-local".into()],
+                started_at_ms: Some(NOW + 10_000),
+                completed_at_ms: Some(NOW + 70_000),
+            },
+        ],
+    );
+
+    transport
+        .ref_shas
+        .lock()
+        .unwrap()
+        .insert(REF.into(), NEW_SHA.into());
+
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let outcomes = dispatcher
+            .cancel_superseded(
+                REPO,
+                REF,
+                NEW_SHA,
+                &actors(),
+                Some("grant-ci"),
+                NOW + 80_000,
+            )
+            .unwrap();
+        assert_eq!(outcomes.len(), 2);
+    }
+
+    let budget = BudgetStore::open(&temp.path).unwrap();
+    let zero_job = budget.status("dispatch-cancel-zero").unwrap().unwrap();
+    assert_eq!(zero_job.state, JobState::Canceled);
+    assert_eq!(zero_job.actual, None);
+
+    let billed_job = budget.status("dispatch-cancel-billed").unwrap().unwrap();
+    assert_eq!(billed_job.state, JobState::Settled);
+    assert_eq!(
+        billed_job.actual,
+        Some(Cost {
+            money: 18_000,
+            minutes: 3,
+        })
+    );
+    assert_eq!(billed_job.actual_net_money, Some(18_000));
 }

@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = DISPATCH_RUN_PRICE_SCHEMA_VERSION;
 
+pub(crate) const DISPATCH_RUN_PRICE_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -496,6 +497,24 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (23);
                 PRAGMA user_version = 23;",
+            )?;
+            tx.commit()
+        }
+        DISPATCH_RUN_PRICE_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            let has_price_column: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('dispatched_runs') WHERE name = 'price_per_min_micro_usd')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_price_column {
+                tx.execute_batch(
+                    "ALTER TABLE dispatched_runs ADD COLUMN price_per_min_micro_usd INTEGER CHECK (price_per_min_micro_usd >= 0);",
+                )?;
+            }
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                 PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }
