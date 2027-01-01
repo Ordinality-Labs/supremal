@@ -35,4 +35,4 @@ jobs:
           SUP_REPRODUCTION_TEST_IMAGE: supremal-reproduction-test
         run: |
           docker build -t "$SUP_REPRODUCTION_TEST_IMAGE" -f scripts/reproduction/Dockerfile scripts/reproduction
-          cargo nextest run --locked -p forge-cli --test reproduce -E 'test(=live_recorded_failures_and_a_local_pass)' --run-ignored only --no-tests fail
+          cargo nextest run --locked -p forge-cli --test integration -E 'test(=reproduce::live_recorded_failures_and_a_local_pass)' --run-ignored only --no-tests fail

@@ -76,7 +76,7 @@ Run the live acceptance cases with a local Docker daemon:
 
 ```sh
 docker build -t supremal-reproduction-test -f scripts/reproduction/Dockerfile .
-SUP_REPRODUCTION_TEST_IMAGE=supremal-reproduction-test cargo test -p forge-cli --test reproduce live_recorded_failures_and_a_local_pass -- --ignored --nocapture
+SUP_REPRODUCTION_TEST_IMAGE=supremal-reproduction-test cargo test -p forge-cli --test integration reproduce::live_recorded_failures_and_a_local_pass -- --ignored --nocapture
 ```
 
 The regular test suite also checks real synthetic ratchet, Python unittest, and

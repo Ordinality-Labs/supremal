@@ -48,13 +48,14 @@ With Bash, Docker using Linux containers, curl, and cargo-nextest installed:
 
 ```sh
 bash scripts/forgejo_gitea_test_env.sh both -- \
-  cargo nextest run --locked -p forge-connect --test forgejo_connector \
-  --no-tests fail --run-ignored only
+  cargo nextest run --locked -p forge-connect --test integration \
+  -E 'test(forgejo_connector::)' --no-tests fail --run-ignored only
 ```
 
 On Windows, run from Git Bash (not WSL unless Docker is integrated there).
-To test one provider, replace `both` with `forgejo` or `gitea` and append
-`-E 'test(live_forgejo)'` or `-E 'test(live_gitea)'`, respectively.
+To test one provider, replace `both` with `forgejo` or `gitea` and narrow
+`-E 'test(forgejo_connector::)'` to `-E 'test(forgejo_connector::live_forgejo)'`
+or `-E 'test(forgejo_connector::live_gitea)'`, respectively.
 
 The script starts Forgejo 10 and/or Gitea 1.23 on dynamically allocated
 loopback ports, creates a disposable admin and the private initialized repository

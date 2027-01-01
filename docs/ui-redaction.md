@@ -20,7 +20,7 @@ text. Existing authentication, CSP and snapshot round-trip tests still apply.
 
 ```sh
 cargo test --locked -p forge-server web::
-cargo test --locked -p forge-cli --test web
+cargo test --locked -p forge-cli --test integration web::
 ```
 
 This addresses a concrete privacy defect found during bounded ORD-48

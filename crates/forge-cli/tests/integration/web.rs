@@ -31,7 +31,7 @@ fn ui_json_reports_both_snapshot_views() {
     assert!(output.status.success());
     let view: Value = serde_json::from_slice(&output.stdout).unwrap();
     let expected: Value =
-        serde_json::from_str(include_str!("../../../fixtures/ui-view.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../fixtures/ui-view.json")).unwrap();
     assert_eq!(view["data"], expected);
 }
 
@@ -39,7 +39,7 @@ fn ui_json_reports_both_snapshot_views() {
 fn ui_json_redacts_decoded_snapshot_credentials_and_keeps_the_source() {
     let secret = concat!("ghp_", "seededCliUiCredential0123456789");
     let mut snapshot: Value =
-        serde_json::from_str(include_str!("../../../fixtures/ui-view.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../fixtures/ui-view.json")).unwrap();
     snapshot["landing"]["groups"][0]["changes"][0]["reason"] = secret.into();
     snapshot["diff"] = serde_json::json!({
         "base_rev": "base", "head_rev": "head", "files": [],

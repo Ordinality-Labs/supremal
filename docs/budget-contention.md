@@ -26,7 +26,7 @@ this does not guarantee admission under sustained overload.
 
 ```sh
 cargo test --locked -p forge-store budget::tests::
-cargo test --locked -p forge-cli --test budget
+cargo test --locked -p forge-cli --test integration budget::
 ```
 
 The original 50-request test and its assertions are unchanged: exactly ten

@@ -34,9 +34,9 @@ fn envelope(output: &Output) -> Value {
 
 #[test]
 fn replays_labelled_batch_logs_with_recorded_check_outcomes() {
-    let events = include_bytes!("../../../fixtures/ordinality-2026-12-28/events.jsonl.gz");
+    let events = include_bytes!("../../../../fixtures/ordinality-2026-12-28/events.jsonl.gz");
     let batches =
-        include_bytes!("../../../fixtures/ordinality-2026-12-28/failed_batch_logs.json.gz");
+        include_bytes!("../../../../fixtures/ordinality-2026-12-28/failed_batch_logs.json.gz");
     let batches: Vec<Value> = serde_json::from_reader(GzDecoder::new(&batches[..])).unwrap();
     let labels: BTreeMap<_, _> = batches
         .iter()

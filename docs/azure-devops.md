@@ -53,8 +53,8 @@ at the open PR's number:
 
 ```sh
 AZURE_DEVOPS_TEST_REPOSITORY='org/project/repo' AZURE_DEVOPS_TEST_PR=42 \
-  cargo test --locked -p forge-connect --test azure_devops_connector \
-  live_azure_devops_pr_lifecycle -- --ignored --nocapture
+  cargo test --locked -p forge-connect --test integration \
+  azure_devops_connector::live_azure_devops_pr_lifecycle -- --ignored --nocapture
 ```
 
 After the test reports that it saw the active PR, push another revision. Add

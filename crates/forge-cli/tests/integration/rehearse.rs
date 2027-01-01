@@ -232,7 +232,7 @@ fn run_with_mock_ord(repo: &Repo, scenario: &str, args: &[&str], exit_code: i32)
         .expect("python3 or python is required for Ordinality rehearsal tests");
     fs::write(
         repo.0.join("mock_ord.py"),
-        include_str!("../../forge-git/tests/mock_ord.py"),
+        include_str!("../../../forge-git/tests/mock_ord.py"),
     )
     .unwrap();
     #[cfg(windows)]

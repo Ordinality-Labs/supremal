@@ -27,7 +27,7 @@ and non-disclosure of a damaged artifact.
 
 ```sh
 cargo test --locked -p forge-store
-cargo test --locked -p forge-cli --test export_restore_cli
+cargo test --locked -p forge-cli --test integration export_restore_cli::
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo build --locked --workspace

@@ -315,7 +315,7 @@ fn process_exit_at_each_send_boundary_recovers_without_duplicate_effects() {
         let request = request("interrupted", ActionKind::AddLabel);
         install(&mut db.open(), &host);
         let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "interrupted_action_worker"])
+            .args(["--exact", "action_pipeline::interrupted_action_worker"])
             .env("SUP_ACTION_TEST_DB", &db.0)
             .env("SUP_ACTION_TEST_POINT", point)
             .output()
@@ -356,7 +356,7 @@ fn stop_reads_back_a_send_interrupted_before_its_reply() {
         let db = Database::new();
         install(&mut db.open(), &Host::default());
         let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "interrupted_action_worker"])
+            .args(["--exact", "action_pipeline::interrupted_action_worker"])
             .env("SUP_ACTION_TEST_DB", &db.0)
             .env("SUP_ACTION_TEST_POINT", point)
             .output()

@@ -81,9 +81,9 @@ null derived flags. Configuration commands are parsed but never run.
 ## Verification and remaining scope
 
 ```sh
-cargo test --locked -p forge-git --test browse
+cargo test --locked -p forge-git --test integration browse::
 cargo test --locked -p forge-git browse::
-cargo test --locked -p forge-cli --test browse
+cargo test --locked -p forge-cli --test integration browse::
 ```
 
 Tests exercise the actual CLI and real ordinary/bare Git objects, immutable

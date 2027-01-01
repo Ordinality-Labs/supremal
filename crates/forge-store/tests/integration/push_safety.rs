@@ -718,7 +718,7 @@ fn crash_fixture(fixture: &Fixture, checkpoint: &str, accepted: bool, recorded: 
     fs::write(fixture.root.join("next"), &fixture.next).unwrap();
     fs::write(fixture.root.join("input.pack"), &fixture.pack).unwrap();
     let result = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "crash_child"])
+        .args(["--exact", "push_safety::crash_child"])
         .env("SUP_PUSH_CRASH_ROOT", &fixture.root)
         .env("SUP_PUSH_CRASH_AT", checkpoint)
         .output()

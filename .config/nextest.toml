@@ -2,7 +2,7 @@
 slow-timeout = { period = "5s", terminate-after = 2, grace-period = "0s" }
 
 [[profile.default.overrides]]
-filter = 'package(forge-cli) & binary(reproduce)'
+filter = 'package(forge-cli) & binary(integration) & test(reproduce::)'
 slow-timeout = { period = "15s", terminate-after = 4, grace-period = "0s" }
 
 [[profile.default.overrides]]
@@ -15,7 +15,7 @@ slow-timeout = { period = "15s", terminate-after = 4, grace-period = "0s" }
 
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = 'package(forge-store) & (test(=tests::thousand_writes_remain_durable_and_intact) | test(migrations::tests::) | binary(push_safety))'
+filter = 'package(forge-store) & (test(=tests::thousand_writes_remain_durable_and_intact) | test(migrations::tests::) | (binary(integration) & test(push_safety::)))'
 slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
 
 [[profile.default.overrides]]
@@ -25,7 +25,7 @@ slow-timeout = { period = "5s", terminate-after = 12, grace-period = "0s" }
 
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = 'package(forge-connect) & (binary(action_pipeline) | binary(github_actions_dispatch))'
+filter = 'package(forge-connect) & binary(integration) & (test(action_pipeline::) | test(github_actions_dispatch::))'
 slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
 
 [[profile.default.overrides]]
@@ -34,19 +34,19 @@ filter = 'package(forge-connect) & test(github::profile_tests::)'
 slow-timeout = { period = "5s", terminate-after = 4, grace-period = "0s" }
 
 [[profile.default.overrides]]
-filter = 'package(forge-git) & binary(sandbox) & test(local_container_)'
+filter = 'package(forge-git) & binary(integration) & test(sandbox::local_container_)'
 slow-timeout = { period = "15s", terminate-after = 4, grace-period = "0s" }
 
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = 'package(forge-cli) & binary(mirror)'
+filter = 'package(forge-cli) & binary(integration) & test(mirror::)'
 slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
 
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = 'package(forge-git) & binary(batch_rehearsal)'
+filter = 'package(forge-git) & binary(integration) & test(batch_rehearsal::)'
 slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
 
 [[profile.default.overrides]]
-filter = 'package(forge-connect) & binary(forgejo_connector) & test(live_)'
+filter = 'package(forge-connect) & binary(integration) & test(forgejo_connector::live_)'
 slow-timeout = { period = "15s", terminate-after = 4, grace-period = "0s" }

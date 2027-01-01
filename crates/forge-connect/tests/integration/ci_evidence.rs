@@ -137,7 +137,7 @@ fn native_check_head_is_not_checkout_proof_and_proof_cannot_cross_runs() {
 #[test]
 fn replay_fifty_recorded_rejected_mergify_batches() {
     let records: Value = serde_json::from_str(include_str!(
-        "../../../fixtures/ordinality-2026-12-28/rejected-ci-trees.json"
+        "../../../../fixtures/ordinality-2026-12-28/rejected-ci-trees.json"
     ))
     .unwrap();
     let mut batches = BTreeSet::new();

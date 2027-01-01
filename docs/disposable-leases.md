@@ -24,7 +24,7 @@ integration tests verify actual Git worktrees and remain unchanged.
 
 ```sh
 cargo test --locked -p forge-git lease_tests
-cargo test --locked -p forge-git --test managed_mirror
+cargo test --locked -p forge-git --test integration managed_mirror::
 cargo test --locked --workspace
 cargo nextest run --locked --workspace --no-tests fail
 cargo run -p forge-cli -- --version --json

@@ -184,7 +184,7 @@ fn local_container_isolates_candidate_code() {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "local_container_isolates_candidate_code",
+                "sandbox::local_container_isolates_candidate_code",
                 "--nocapture",
             ])
             .env(SEED, "synthetic-sandbox-test-secret")

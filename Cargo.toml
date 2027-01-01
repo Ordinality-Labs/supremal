@@ -17,3 +17,12 @@ repository = "https://github.com/Ordinality-Labs/supremal"
 
 [workspace.lints.clippy]
 disallowed_methods = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"

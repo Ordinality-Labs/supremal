@@ -822,7 +822,7 @@ fn next_json_completes_under_200ms() {
     );
 }
 
-const NEXT_SCHEMA_JSON: &str = include_str!("../../../docs/schemas/next.schema.json");
+const NEXT_SCHEMA_JSON: &str = include_str!("../../../../docs/schemas/next.schema.json");
 
 fn load_next_schema() -> serde_json::Value {
     serde_json::from_str(NEXT_SCHEMA_JSON).expect("parse docs/schemas/next.schema.json")
