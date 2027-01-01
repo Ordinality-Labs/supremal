@@ -9,12 +9,55 @@
     "ok": { "type": "boolean" },
     "data": {
       "type": "object",
-      "required": ["health", "host_gate", "checks", "reason"],
+      "required": [
+        "health",
+        "host_gate",
+        "checks",
+        "reason",
+        "data_status",
+        "missing_sources",
+        "exposure"
+      ],
       "properties": {
         "health": { "enum": ["working", "broken", "unknown"] },
         "host_gate": { "enum": ["green", "red", "unknown"] },
         "checks": { "type": "array" },
-        "reason": { "type": "string" }
+        "reason": { "type": "string" },
+        "data_status": { "enum": ["ready", "empty", "partial", "offline"] },
+        "missing_sources": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "exposure": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["check", "skipped_paths", "reason", "source", "age"],
+            "properties": {
+              "check": { "type": "string" },
+              "account": { "type": ["string", "null"] },
+              "repository": { "type": ["string", "null"] },
+              "skipped_paths": {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              "static_paths": {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              "observed_skipped_paths": {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              "reason": { "type": "string" },
+              "source": { "type": "string" },
+              "age": { "type": ["integer", "null"] },
+              "observed_skips": { "type": ["integer", "null"] },
+              "observed_runs": { "type": ["integer", "null"] },
+              "skip_rate": { "type": ["string", "null"] }
+            }
+          }
+        }
       }
     }
   }

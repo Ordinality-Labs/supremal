@@ -11,7 +11,7 @@ use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAG
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let mut args = args.iter();
-    let (mut port, mut input, mut store, mut json) = (None, None, None, false);
+    let (mut port, mut input, mut repo, mut store, mut json) = (None, None, None, None, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--port" if port.is_none() => {
@@ -23,6 +23,15 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             "--input" if input.is_none() => {
                 input = args.next().filter(|value| !value.starts_with('-'));
                 if input.is_none() {
+                    return usage();
+                }
+            }
+            "--repo" if repo.is_none() => {
+                repo = args
+                    .next()
+                    .filter(|value| !value.starts_with('-'))
+                    .map(PathBuf::from);
+                if repo.is_none() {
                     return usage();
                 }
             }
@@ -53,6 +62,16 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             }
             Err(_) => return input_error(json, "invalid snapshot JSON", EXIT_FAILED),
         }
+    } else if let Some(repo_root) = repo {
+        match forge_server::exposure::analyze_repo_offline(&repo_root) {
+            Ok(trunk) => Views {
+                trunk,
+                ..Views::default()
+            },
+            Err(_) => {
+                return input_error(json, "cannot analyze repository workflows", EXIT_UNREADABLE);
+            }
+        }
     } else {
         Views::default()
     };
@@ -80,7 +99,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("Usage: sup ui [--port PORT] [--input FILE] [--store PATH] [--json]");
+    eprintln!("Usage: sup ui [--port PORT] [--input FILE] [--repo PATH] [--store PATH] [--json]");
     ExitCode::from(EXIT_USAGE)
 }
 

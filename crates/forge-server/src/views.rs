@@ -11,11 +11,66 @@ pub fn envelope(command: &str, ok: bool, data: Value) -> Value {
 }
 
 pub fn trunk() -> Value {
+    trunk_for_repo(None)
+}
+
+/// Analyze trunk exposure for `repo_path` (or the discovered current repository)
+/// and render the `sup trunk --json` envelope from the resulting [`crate::web::TrunkView`].
+pub fn trunk_for_repo(repo_path: Option<&std::path::Path>) -> Value {
+    trunk_from_view(&trunk_view_for_repo(repo_path))
+}
+
+/// Build a [`crate::web::TrunkView`] for `repo_path` (or the discovered current repository).
+pub fn trunk_view_for_repo(repo_path: Option<&std::path::Path>) -> crate::web::TrunkView {
+    let resolved_root = match repo_path {
+        Some(path) => Some(path.to_path_buf()),
+        None => std::env::current_dir()
+            .ok()
+            .and_then(|cwd| crate::exposure::discover_repo_root(&cwd)),
+    };
+    match resolved_root {
+        Some(root) => match crate::exposure::analyze_repo_offline(&root) {
+            Ok(view) => view,
+            Err(_) => crate::web::TrunkView {
+                data_status: crate::web::DataStatus::Partial,
+                missing_sources: vec![
+                    "workflows".to_owned(),
+                    "rulesets".to_owned(),
+                    "historical_checks".to_owned(),
+                ],
+                ..crate::web::TrunkView::default()
+            },
+        },
+        None => crate::web::TrunkView {
+            data_status: crate::web::DataStatus::Partial,
+            missing_sources: vec!["rulesets".to_owned(), "historical_checks".to_owned()],
+            ..crate::web::TrunkView::default()
+        },
+    }
+}
+
+/// Build the `sup trunk --json` envelope from the same derived [`crate::web::TrunkView`]
+/// state rendered by the web UI.
+pub fn trunk_from_view(view: &crate::web::TrunkView) -> Value {
+    let rendered = view.to_json();
+    let reason = if view.checks.is_empty() && view.exposure.is_empty() {
+        "no_observations"
+    } else if view.checks.is_empty() {
+        "no_trunk_verdicts_static_exposure_analyzed"
+    } else {
+        "evaluated"
+    };
     envelope(
         "trunk",
         true,
         json!({
-            "health": "unknown", "host_gate": "unknown", "checks": [], "reason": "no_observations"
+            "health": "unknown",
+            "host_gate": "unknown",
+            "checks": rendered["checks"],
+            "reason": reason,
+            "data_status": rendered["data_status"],
+            "missing_sources": rendered["missing_sources"],
+            "exposure": rendered["exposure"],
         }),
     )
 }

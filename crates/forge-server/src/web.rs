@@ -146,8 +146,14 @@ pub struct ExposureView {
     pub account: Option<String>,
     pub repository: Option<String>,
     pub skipped_paths: Vec<String>,
+    pub static_paths: Vec<String>,
+    pub observed_skipped_paths: Vec<String>,
     pub reason: String,
+    pub source: Option<String>,
     pub age: Option<i64>,
+    pub observed_skips: Option<usize>,
+    pub observed_runs: Option<usize>,
+    pub skip_rate: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -207,6 +213,40 @@ const fn verdict_name(verdict: CheckVerdict) -> &'static str {
     }
 }
 
+impl ExposureView {
+    pub fn to_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("check".into(), json!(self.check));
+        obj.insert("account".into(), json!(self.account));
+        obj.insert("repository".into(), json!(self.repository));
+        obj.insert("skipped_paths".into(), json!(self.skipped_paths));
+        if !self.static_paths.is_empty() {
+            obj.insert("static_paths".into(), json!(self.static_paths));
+        }
+        if !self.observed_skipped_paths.is_empty() {
+            obj.insert(
+                "observed_skipped_paths".into(),
+                json!(self.observed_skipped_paths),
+            );
+        }
+        obj.insert("reason".into(), json!(self.reason));
+        if let Some(source) = &self.source {
+            obj.insert("source".into(), json!(source));
+        }
+        obj.insert("age".into(), json!(self.age));
+        if let Some(observed_skips) = self.observed_skips {
+            obj.insert("observed_skips".into(), json!(observed_skips));
+        }
+        if let Some(observed_runs) = self.observed_runs {
+            obj.insert("observed_runs".into(), json!(observed_runs));
+        }
+        if let Some(skip_rate) = &self.skip_rate {
+            obj.insert("skip_rate".into(), json!(skip_rate));
+        }
+        Value::Object(obj)
+    }
+}
+
 impl TrunkView {
     pub fn to_json(&self) -> Value {
         let checks: Vec<_> = self
@@ -229,10 +269,7 @@ impl TrunkView {
             "batch": breakage.batch, "batch_ran_check": breakage.batch_ran_check,
             "repairing_change": breakage.repairing_change, "status": breakage.status, "age": breakage.age,
         })).collect();
-        let exposure: Vec<_> = self.exposure.iter().map(|entry| json!({
-                "check": entry.check, "account": entry.account, "repository": entry.repository,
-                "skipped_paths": entry.skipped_paths, "reason": entry.reason, "age": entry.age,
-        })).collect();
+        let exposure: Vec<_> = self.exposure.iter().map(ExposureView::to_json).collect();
         redaction::redacted(json!({
             "data_status": self.data_status.as_str(), "missing_sources": self.missing_sources,
             "checks": checks, "breakages": breakages, "exposure": exposure,

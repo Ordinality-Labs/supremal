@@ -139,6 +139,7 @@ fn main() -> ExitCode {
     let mut json = false;
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
+    let mut repo_path: Option<&str> = None;
     let mut input = None;
     let mut events = None;
     let mut html = None;
@@ -178,6 +179,17 @@ fn main() -> ExitCode {
             }
             "--input" if command == "suggest" => return suggest::usage(),
             "--input" if command == "rehearse" => return rehearse::usage(),
+            "--repo" if command == "trunk" => {
+                let Some(path) = rest.get(i + 1).filter(|path| !path.starts_with('-')) else {
+                    eprintln!("Missing value for --repo");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                if repo_path.replace(path.as_str()).is_some() {
+                    eprintln!("Duplicate --repo flag");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                i += 1;
+            }
             "--fail-on" => {
                 if command != "trunk" {
                     eprintln!("--fail-on is only supported by trunk");
@@ -234,7 +246,7 @@ fn main() -> ExitCode {
 
     match command {
         "init" => cmd_init(json),
-        "trunk" => cmd_trunk(json, fail_on_broken),
+        "trunk" => cmd_trunk(json, fail_on_broken, repo_path),
         "next" => cmd_next(json, limit),
         "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
         "why" => cmd_why(json, &positional),
@@ -297,14 +309,42 @@ fn cmd_init(json: bool) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
-fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
-    let response = views::trunk();
+fn cmd_trunk(json: bool, fail_on_broken: bool, repo_path: Option<&str>) -> ExitCode {
+    let view = views::trunk_view_for_repo(repo_path.map(std::path::Path::new));
+    let response = views::trunk_from_view(&view);
     let health = response["data"]["health"].as_str().expect("trunk health");
     let host_gate = response["data"]["host_gate"].as_str().expect("host gate");
     if json {
         println!("{response}");
     } else {
-        println!("Trunk: {health} (host gate: {host_gate}, reason: no observations yet)");
+        println!(
+            "Trunk: {health} (host gate: {host_gate}, reason: {})",
+            response["data"]["reason"].as_str().unwrap_or("unknown")
+        );
+        if !view.missing_sources.is_empty() {
+            println!("  missing sources: {}", view.missing_sources.join(", "));
+        }
+        if view.exposure.is_empty() {
+            println!("  exposure: none detected");
+        } else {
+            println!("  exposure ({} checks):", view.exposure.len());
+            for entry in &view.exposure {
+                let source = entry.source.as_deref().unwrap_or("unknown");
+                println!(
+                    "    - {} [source: {}] — {}",
+                    entry.check, source, entry.reason
+                );
+                if !entry.static_paths.is_empty() {
+                    println!("      static paths: {}", entry.static_paths.join(", "));
+                }
+                if !entry.observed_skipped_paths.is_empty() {
+                    println!(
+                        "      observed skipped paths: {}",
+                        entry.observed_skipped_paths.join(", ")
+                    );
+                }
+            }
+        }
     }
     ExitCode::from(if fail_on_broken && health == "broken" {
         EXIT_FAILED
