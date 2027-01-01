@@ -1,0 +1,187 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup refresh",
+  "type": "object",
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "refresh" },
+    "ok": { "type": "boolean" },
+    "data": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["status", "reason", "counts"],
+          "properties": {
+            "status": { "const": "avoided" },
+            "reason": {
+              "enum": [
+                "incident_open",
+                "not_near_landing",
+                "clean_text_merge",
+                "conflict_not_established"
+              ]
+            },
+            "counts": { "$ref": "#/$defs/counts" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "status",
+            "reason",
+            "trunk",
+            "head",
+            "do_not_push",
+            "paths_truncated",
+            "untrusted_conflict_paths",
+            "counts"
+          ],
+          "properties": {
+            "status": { "const": "agent_packet" },
+            "reason": { "const": "source_conflict" },
+            "trunk": { "$ref": "#/$defs/oid" },
+            "head": { "$ref": "#/$defs/oid" },
+            "do_not_push": { "const": true },
+            "paths_truncated": { "type": "boolean" },
+            "untrusted_conflict_paths": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "counts": { "$ref": "#/$defs/counts" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["status", "reason", "trunk", "head", "candidate", "checks", "counts"],
+          "properties": {
+            "status": { "const": "rehearsed" },
+            "reason": { "const": "derived_conflict" },
+            "trunk": { "$ref": "#/$defs/oid" },
+            "head": { "$ref": "#/$defs/oid" },
+            "candidate": { "$ref": "#/$defs/oid" },
+            "checks": { "type": "string", "minLength": 1 },
+            "whole_tree_checks": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "counts": { "$ref": "#/$defs/counts" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "status",
+            "reason",
+            "trunk",
+            "head",
+            "candidate",
+            "checks",
+            "repository",
+            "pull",
+            "branch",
+            "action_id",
+            "action_state",
+            "counts"
+          ],
+          "properties": {
+            "status": { "const": "pushed" },
+            "reason": { "const": "derived_conflict" },
+            "trunk": { "$ref": "#/$defs/oid" },
+            "head": { "$ref": "#/$defs/oid" },
+            "candidate": { "$ref": "#/$defs/oid" },
+            "checks": { "type": "string", "minLength": 1 },
+            "whole_tree_checks": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "repository": { "type": "string", "minLength": 3 },
+            "pull": { "type": "integer", "minimum": 1 },
+            "branch": { "type": "string", "pattern": "^refs/heads/.+$" },
+            "action_id": { "type": "string", "minLength": 1 },
+            "action_state": { "const": "confirmed" },
+            "counts": { "$ref": "#/$defs/counts" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["status", "reason", "counts"],
+          "properties": {
+            "status": { "const": "blocked" },
+            "reason": {
+              "enum": [
+                "rehearsal_did_not_pass",
+                "action_refused",
+                "action_superseded",
+                "action_not_sent",
+                "action_unconfirmed"
+              ]
+            },
+            "action_id": { "type": "string", "minLength": 1 },
+            "action_state": { "type": "string", "minLength": 1 },
+            "detail": { "type": "string" },
+            "counts": { "$ref": "#/$defs/counts" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["status", "reason", "detail", "counts"],
+          "properties": {
+            "status": { "const": "error" },
+            "reason": {
+              "enum": [
+                "preparation_failed",
+                "invalid_checks_config",
+                "store_failed",
+                "push_failed"
+              ]
+            },
+            "detail": { "type": "string" },
+            "counts": { "$ref": "#/$defs/counts" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "count": { "type": "integer", "minimum": 0 },
+    "oid": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+    "counts": {
+      "type": "object",
+      "required": [
+        "avoided",
+        "avoided_incident_open",
+        "avoided_not_near_landing",
+        "avoided_clean_text_merge",
+        "avoided_conflict_not_established",
+        "made",
+        "made_rehearsed",
+        "made_pushed",
+        "agent_packet",
+        "blocked",
+        "total"
+      ],
+      "properties": {
+        "avoided": { "$ref": "#/$defs/count" },
+        "avoided_incident_open": { "$ref": "#/$defs/count" },
+        "avoided_not_near_landing": { "$ref": "#/$defs/count" },
+        "avoided_clean_text_merge": { "$ref": "#/$defs/count" },
+        "avoided_conflict_not_established": { "$ref": "#/$defs/count" },
+        "made": { "$ref": "#/$defs/count" },
+        "made_rehearsed": { "$ref": "#/$defs/count" },
+        "made_pushed": { "$ref": "#/$defs/count" },
+        "agent_packet": { "$ref": "#/$defs/count" },
+        "blocked": { "$ref": "#/$defs/count" },
+        "total": { "$ref": "#/$defs/count" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -686,3 +686,281 @@ fn branch_push_requires_a_grant_and_supersedes_when_the_head_moves() {
     assert_eq!(execute(&mut store, &host, &req), ActionState::Confirmed);
     assert_eq!(host.sends.get(), 1);
 }
+
+fn prepare_derived_refresh(root: &std::path::Path) -> forge_git::refresh::RehearsedRefresh {
+    use forge_core::refresh::RefreshContext;
+    use forge_git::ManagedMirror;
+    use forge_git::refresh::RefreshPreparation;
+
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let python = ["python3", "python"]
+        .into_iter()
+        .find(|prog| {
+            Command::new(prog)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        })
+        .expect("python3 or python is required");
+    git(&["init", "-b", "main"]);
+    let base: String = (0..1000).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(repo.join("large.txt"), &base).unwrap();
+    std::fs::write(
+        repo.join("check.py"),
+        r#"
+import json, pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+data = json.loads((tree / sys.argv[2]).read_text())
+limit = data["max_lines"]
+counts = {p.name: len(p.read_text().splitlines()) for p in tree.glob("*.txt")}
+assert data["allowlist"] == {p: n for p, n in counts.items() if n > limit}, data
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".supremal.json"),
+        serde_json::json!({
+            "derived_files": [{
+                "path": "scripts/file-size-ratchet-baseline.json",
+                "rule": "add_differences",
+                "format": "file_size_ratchet",
+                "check": [python, "{tool}/check.py", "{tree}", "{path}"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.join("scripts")).unwrap();
+    let write_baseline = |lines: usize| {
+        std::fs::write(
+            repo.join("scripts/file-size-ratchet-baseline.json"),
+            serde_json::json!({
+                "max_lines": 800,
+                "allowlist": { "large.txt": lines },
+                "test_allowlist": {},
+                "inline_test_allowlist": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_baseline(1000);
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+
+    git(&["switch", "-c", "feature"]);
+    std::fs::write(repo.join("large.txt"), format!("a\nb\n{base}")).unwrap();
+    write_baseline(1002);
+    git(&["add", "."]);
+    git(&["commit", "-m", "feature"]);
+    let head = git(&["rev-parse", "HEAD"]);
+
+    git(&["switch", "main"]);
+    std::fs::write(repo.join("large.txt"), format!("{base}c\n")).unwrap();
+    write_baseline(1001);
+    git(&["add", "."]);
+    git(&["commit", "-m", "trunk"]);
+    let trunk = git(&["rev-parse", "HEAD"]);
+
+    let mirror =
+        ManagedMirror::ensure_from_local(root.join("data"), "refresh-test", &repo).expect("mirror");
+    let context = RefreshContext {
+        near_landing: true,
+        incident_open: false,
+    };
+    match mirror.prepare_refresh(&trunk, &head, context, &[]).unwrap() {
+        RefreshPreparation::Ready(rehearsal) => rehearsal,
+        other => panic!("expected Ready rehearsal, got {other:?}"),
+    }
+}
+
+#[test]
+fn github_refresh_enforces_target_eligibility_preview_validation_and_read_back() {
+    use forge_connect::GhCliTransport;
+    use forge_connect::action::GitHubRefresh;
+    use forge_core::account::AccountId;
+    use forge_store::profile::Profile;
+    use serde_json::json;
+
+    let db = Database::new();
+    std::fs::create_dir_all(&db.0).unwrap();
+    let rehearsal = prepare_derived_refresh(&db.0);
+    let profile = Profile::new(&db.0, "refresh-test").unwrap();
+    let account = AccountId::new("github", "github.com", "42").unwrap();
+
+    // Constructor rejects malformed repo, zero pull, non-refs/heads branch, and invalid ref.
+    let make = |repo: &str, pull: u64, branch: &str| {
+        let transport = GhCliTransport::new(profile.clone(), account.clone()).unwrap();
+        GitHubRefresh::new(transport, repo, pull, branch, &rehearsal)
+    };
+    assert!(make("not-a-repo", 7, "refs/heads/feature").is_err());
+    assert!(make("org/repo", 0, "refs/heads/feature").is_err());
+    assert!(make("org/repo", 7, "feature").is_err());
+    assert!(make("org/repo", 7, "refs/heads/bad..ref").is_err());
+
+    let refresh = make("org/repo", 7, "refs/heads/feature").unwrap();
+
+    // Target eligibility checks.
+    let valid_pull = json!({
+        "state": "open",
+        "head": {
+            "ref": "feature",
+            "sha": rehearsal.head(),
+            "repo": { "full_name": "Org/Repo" }
+        },
+        "base": {
+            "ref": "main",
+            "sha": rehearsal.trunk(),
+            "repo": { "full_name": "org/repo", "default_branch": "main" }
+        }
+    });
+    assert!(refresh.eligible_target(&valid_pull));
+
+    let mut fork_pull = valid_pull.clone();
+    fork_pull["head"]["repo"]["full_name"] = json!("contributor/repo");
+    assert!(!refresh.eligible_target(&fork_pull));
+
+    let mut closed_pull = valid_pull.clone();
+    closed_pull["state"] = json!("closed");
+    assert!(!refresh.eligible_target(&closed_pull));
+
+    let mut wrong_ref = valid_pull.clone();
+    wrong_ref["head"]["ref"] = json!("other-branch");
+    assert!(!refresh.eligible_target(&wrong_ref));
+
+    let mut base_eq_head = valid_pull.clone();
+    base_eq_head["base"]["ref"] = json!("feature");
+    assert!(!refresh.eligible_target(&base_eq_head));
+
+    let mut default_branch = valid_pull.clone();
+    default_branch["base"]["repo"]["default_branch"] = json!("feature");
+    assert!(!refresh.eligible_target(&default_branch));
+
+    let mut stale_base = valid_pull.clone();
+    stale_base["base"]["sha"] = json!("0000000000000000000000000000000000000000");
+    assert!(!refresh.eligible_target(&stale_base));
+
+    // Preview validation accepts exact preview and rejects any mismatch.
+    let valid_preview = refresh.preview("idem-1");
+    assert!(refresh.validate_preview(&valid_preview).is_ok());
+
+    let mut bad_rev = valid_preview.clone();
+    bad_rev.expected_revision = "deadbeef".to_owned();
+    assert!(refresh.validate_preview(&bad_rev).is_err());
+
+    let mut bad_effect = valid_preview.clone();
+    bad_effect.effect = "tampered".to_owned();
+    assert!(refresh.validate_preview(&bad_effect).is_err());
+
+    let mut bad_account = valid_preview.clone();
+    bad_account.account = "github:github.com:99".to_owned();
+    assert!(refresh.validate_preview(&bad_account).is_err());
+
+    let mut empty_key = valid_preview.clone();
+    empty_key.idempotency_key.clear();
+    assert!(refresh.validate_preview(&empty_key).is_err());
+
+    // Read-back verification (effect_applied).
+    assert!(!refresh.effect_applied(&valid_pull).unwrap());
+    let mut applied_pull = valid_pull.clone();
+    applied_pull["head"]["sha"] = json!(rehearsal.candidate());
+    assert!(refresh.effect_applied(&applied_pull).unwrap());
+    assert!(refresh.effect_applied(&fork_pull).is_err());
+    assert!(refresh.effect_applied(&wrong_ref).is_err());
+    let mut missing_sha = valid_pull.clone();
+    missing_sha["head"]["sha"] = json!(null);
+    assert!(refresh.effect_applied(&missing_sha).is_err());
+}
+
+#[test]
+fn github_refresh_execute_rejects_mismatched_preview_wrong_store_and_missing_grant() {
+    use forge_connect::GhCliTransport;
+    use forge_connect::action::GitHubRefresh;
+    use forge_core::account::AccountId;
+    use forge_store::profile::Profile;
+
+    let db = Database::new();
+    std::fs::create_dir_all(&db.0).unwrap();
+    let rehearsal = prepare_derived_refresh(&db.0);
+    let profile = Profile::new(&db.0, "exec-test").unwrap();
+    let account = AccountId::new("github", "github.com", "42").unwrap();
+    let transport = GhCliTransport::new(profile.clone(), account.clone()).unwrap();
+    let refresh =
+        GitHubRefresh::new(transport, "org/repo", 7, "refs/heads/feature", &rehearsal).unwrap();
+
+    let make_req = |id: &str, preview: ActionPreview, grant_id: Option<&str>| ActionRequest {
+        id: id.to_owned(),
+        preview,
+        actors: ActionActors {
+            initiator: "person".to_owned(),
+            agent: Some("agent".to_owned()),
+            executor: "local-process".to_owned(),
+            account: account.to_string(),
+        },
+        grant_id: grant_id.map(str::to_owned),
+        approval: None,
+    };
+
+    // 1. Store outside profile is rejected.
+    let mut external_store = db.open();
+    let req = make_req("ext-store", refresh.preview("ext-store"), None);
+    assert!(matches!(
+        refresh.execute(&mut external_store, &req, conditions),
+        Err(ActionError::Transport(_))
+    ));
+
+    // 2. Mismatched preview is rejected before recording anything in the profile store.
+    let mut profile_store = SqliteStore::open(profile.database()).unwrap();
+    let mut bad_preview = refresh.preview("bad-preview");
+    bad_preview.expected_revision = "wrong-sha".to_owned();
+    let bad_req = make_req("bad-preview", bad_preview, None);
+    assert!(matches!(
+        refresh.execute(&mut profile_store, &bad_req, conditions),
+        Err(ActionError::Transport(_))
+    ));
+    assert!(profile_store.get_action("bad-preview").unwrap().is_none());
+
+    // 3. Valid preview without an A2 PushBranch grant is refused and logged in SqliteStore.
+    let no_grant_req = make_req("no-grant-push", refresh.preview("no-grant-push"), None);
+    let record = refresh
+        .execute(&mut profile_store, &no_grant_req, conditions)
+        .unwrap();
+    assert_eq!(record.state, "refused");
+    let log = profile_store.list_action_log("no-grant-push").unwrap();
+    assert_eq!(
+        log.iter()
+            .map(|e| e.entry.state.as_str())
+            .collect::<Vec<_>>(),
+        ["drafted", "previewed", "refused"]
+    );
+
+    // 4. An A1 AddLabel grant is insufficient for A2 PushBranch and is refused.
+    ActionPipeline::new(&mut profile_store, &Host::default())
+        .create_grant(&grant(vec![ActionKind::AddLabel]), NOW)
+        .unwrap();
+    let wrong_grant_req = make_req(
+        "wrong-grant-push",
+        refresh.preview("wrong-grant-push"),
+        Some("grant"),
+    );
+    let record = refresh
+        .execute(&mut profile_store, &wrong_grant_req, conditions)
+        .unwrap();
+    assert_eq!(record.state, "refused");
+}

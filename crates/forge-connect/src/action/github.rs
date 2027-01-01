@@ -78,7 +78,7 @@ impl<'a> GitHubRefresh<'a> {
         ActionPipeline::new(store, &RefreshTransport(self)).execute(request, conditions)
     }
 
-    fn validate_preview(&self, preview: &ActionPreview) -> Result<(), TransportError> {
+    pub fn validate_preview(&self, preview: &ActionPreview) -> Result<(), TransportError> {
         if preview.is_complete() && preview == &self.preview(&preview.idempotency_key) {
             Ok(())
         } else {
@@ -95,7 +95,7 @@ impl<'a> GitHubRefresh<'a> {
         )
     }
 
-    fn eligible_target(&self, pull: &Value) -> bool {
+    pub fn eligible_target(&self, pull: &Value) -> bool {
         let repo_matches = |actual: &Value| {
             actual
                 .as_str()
@@ -108,6 +108,20 @@ impl<'a> GitHubRefresh<'a> {
             && pull["head"]["ref"] != pull["base"]["ref"]
             && pull["head"]["ref"] != pull["base"]["repo"]["default_branch"]
             && pull["base"]["sha"].as_str() == Some(self.rehearsal.trunk())
+    }
+
+    pub fn effect_applied(&self, pull: &Value) -> Result<bool, TransportError> {
+        if pull["head"]["ref"].as_str() != self.branch.strip_prefix("refs/heads/")
+            || !pull["head"]["repo"]["full_name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&self.target.repository))
+        {
+            return Err(failed("unable to verify the rehearsed branch"));
+        }
+        Ok(pull["head"]["sha"]
+            .as_str()
+            .ok_or_else(|| failed("missing pull head"))?
+            == self.rehearsal.candidate())
     }
 }
 
@@ -143,17 +157,7 @@ impl ActionTransport for RefreshTransport<'_> {
     fn read_effect_applied(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
         self.validate_preview(preview)?;
         let pull = self.pull()?;
-        if pull["head"]["ref"].as_str() != self.branch.strip_prefix("refs/heads/")
-            || !pull["head"]["repo"]["full_name"]
-                .as_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&self.target.repository))
-        {
-            return Err(failed("unable to verify the rehearsed branch"));
-        }
-        Ok(pull["head"]["sha"]
-            .as_str()
-            .ok_or_else(|| failed("missing pull head"))?
-            == self.rehearsal.candidate())
+        self.effect_applied(&pull)
     }
 
     fn send(
