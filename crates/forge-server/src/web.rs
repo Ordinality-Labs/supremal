@@ -718,10 +718,12 @@ impl WebServer {
                 })
             }
             "/api/diff" => {
-                let etag = self.review.as_ref().map_or_else(
-                    || Cow::Borrowed(self.empty_review_etag.as_str()),
-                    |store| Cow::Owned(format!("\"{}-full\"", store.etag_stem())),
-                );
+                let etag = self
+                    .review
+                    .as_ref()
+                    .map_or(Cow::Borrowed(self.empty_review_etag.as_str()), |store| {
+                        Cow::Owned(format!("\"{}-full\"", store.etag_stem()))
+                    });
                 Self::cached_json(request, etag, || match &self.review {
                     Some(store) => Cow::Owned(store.assemble_full_diff()),
                     None => Cow::Borrowed("null"),
