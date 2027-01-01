@@ -18,6 +18,7 @@ pub use open_rehearsal::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -577,6 +578,14 @@ pub struct TrialMergeGuard {
     result: TrialMergeResult,
     mirror_dir: PathBuf,
     scratch: ScratchGuard,
+}
+
+impl Deref for TrialMergeGuard {
+    type Target = TrialMergeResult;
+
+    fn deref(&self) -> &Self::Target {
+        &self.result
+    }
 }
 
 impl TrialMergeGuard {
