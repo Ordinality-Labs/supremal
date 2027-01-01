@@ -216,3 +216,84 @@ fn sup_mcp_uses_session_identity_and_shares_cli_claims() {
     assert_eq!(data(6)["released"], true);
     assert_eq!(store.run("claims", &[], 0), json!({"claims":[]}));
 }
+
+#[test]
+fn sup_mcp_events_fails_fast_when_missing_and_loads_lazily_on_forge_why() {
+    let store = TestStore::new("mcp-events");
+
+    // Missing --events file still fails fast at startup.
+    let missing = store
+        .command("mcp")
+        .args(["--actor", "bot", "--events", "missing-events.jsonl"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(74), "{missing:?}");
+
+    // Valid --events file initializes and answers forge_why.
+    let valid_path = store.0.join("events.jsonl");
+    std::fs::write(
+        &valid_path,
+        r#"{"kind":"pr_landed","number":42,"timestamp_ms":1,"sequence":0}"#,
+    )
+    .unwrap();
+    let mut proc = store
+        .command("mcp")
+        .args(["--actor", "bot", "--events", valid_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = proc.stdin.take().unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize"}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"forge_why","arguments":{{"change":"42"}}}}}}"#
+        )
+        .unwrap();
+    }
+    let out = proc.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[1]["result"]["isError"], false);
+    assert!(
+        lines[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(r#""reason_code":"landed""#)
+    );
+
+    // Corrupt --events file starts up and initializes, then fails as a tool error on forge_why.
+    let corrupt_path = store.0.join("corrupt.jsonl");
+    std::fs::write(&corrupt_path, "not json\n").unwrap();
+    let mut proc = store
+        .command("mcp")
+        .args(["--actor", "bot", "--events", corrupt_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = proc.stdin.take().unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize"}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"forge_why","arguments":{{"change":"42"}}}}}}"#
+        )
+        .unwrap();
+    }
+    let out = proc.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[1]["result"]["isError"], true);
+}

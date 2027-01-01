@@ -7,7 +7,10 @@ use forge_core::claim::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::{SqliteStore, StoreError, automation::is_stopped};
+use crate::{
+    SqliteStore, StoreError,
+    automation::{is_stopped_with_marker, marker},
+};
 
 pub struct ClaimStore(Connection, PathBuf);
 
@@ -43,25 +46,27 @@ impl SqliteStore {
     pub fn open_claims(path: impl AsRef<Path>) -> Result<ClaimStore, StoreError> {
         Self::descriptor().validate()?;
         let path = path.as_ref();
-        Ok(ClaimStore(Self::open_transactional(path)?, path.to_owned()))
+        let conn = Self::open_transactional(path)?;
+        Ok(ClaimStore(conn, marker(path)))
     }
 }
 
 impl ClaimStore {
     fn write(&mut self) -> Result<Transaction<'_>, ClaimError> {
-        let path = &self.1;
-        let check = |conn: &Connection| {
-            if is_stopped(conn, path).map_err(ClaimError::Store)? {
-                Err(ClaimError::Store(StoreError::AutomationStopped))
-            } else {
-                Ok(())
-            }
-        };
-        check(&self.0)?;
+        if self
+            .1
+            .try_exists()
+            .map_err(StoreError::from)
+            .map_err(ClaimError::Store)?
+        {
+            return Err(ClaimError::Store(StoreError::AutomationStopped));
+        }
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        check(&tx)?;
+        if is_stopped_with_marker(&tx, &self.1).map_err(ClaimError::Store)? {
+            return Err(ClaimError::Store(StoreError::AutomationStopped));
+        }
         Ok(tx)
     }
 
@@ -267,7 +272,7 @@ impl ClaimStore {
     }
 
     pub fn list_claims(&self, now_ms: i64) -> Result<Vec<Claim>, StoreError> {
-        if is_stopped(&self.0, &self.1)? {
+        if is_stopped_with_marker(&self.0, &self.1)? {
             return Ok(Vec::new());
         }
         let mut stmt = self.0.prepare(&format!(
@@ -642,5 +647,45 @@ mod tests {
         ));
         store.release(owner, held[0].id, || 1).unwrap();
         assert!(store.claim(owner, &fourth, &id, 10, || 1).is_ok());
+    }
+
+    #[test]
+    fn open_claims_uses_normal_synchronous_wal_and_caches_canonical_stop_marker() {
+        let temp = TestDb::new("claim-pragma-marker");
+        let non_canonical = temp
+            .0
+            .parent()
+            .unwrap()
+            .join(".")
+            .join(temp.0.file_name().unwrap());
+        let mut store = SqliteStore::open_claims(&non_canonical).unwrap();
+
+        let journal_mode: String = store
+            .0
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        let synchronous: i64 = store
+            .0
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        let foreign_keys: i64 = store
+            .0
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(synchronous, 1); // NORMAL
+        assert_eq!(foreign_keys, 1);
+
+        let owner = agent("a");
+        let work = work(Scope::Incident, "1");
+        let id = issue(&mut store, owner, &work, 1);
+        SqliteStore::stop_at_path(&temp.0, 5, "oncall", "test")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            store.claim(owner, &work, &id, 10, || 6),
+            Err(ClaimError::Store(StoreError::AutomationStopped))
+        ));
+        assert!(store.list_claims(6).unwrap().is_empty());
     }
 }

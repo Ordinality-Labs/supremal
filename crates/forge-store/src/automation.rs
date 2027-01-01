@@ -30,7 +30,7 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn marker(path: &Path) -> PathBuf {
+pub(crate) fn marker(path: &Path) -> PathBuf {
     sidecar(path, ".stopped")
 }
 
@@ -160,13 +160,20 @@ pub(crate) fn claim_is_current(
         )?)
 }
 
-pub(crate) fn is_stopped(conn: &Connection, path: &Path) -> Result<bool, StoreError> {
-    Ok(marker(path).try_exists()?
+pub(crate) fn is_stopped_with_marker(
+    conn: &Connection,
+    marker_path: &Path,
+) -> Result<bool, StoreError> {
+    Ok(marker_path.try_exists()?
         || conn.query_row(
             "SELECT stopped FROM automation_state WHERE singleton = 1",
             [],
             |row| row.get(0),
         )?)
+}
+
+pub(crate) fn is_stopped(conn: &Connection, path: &Path) -> Result<bool, StoreError> {
+    is_stopped_with_marker(conn, &marker(path))
 }
 
 impl SqliteStore {

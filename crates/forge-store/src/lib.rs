@@ -120,7 +120,7 @@ impl SqliteStore {
                 conn.busy_timeout(timeout)?;
                 let found = migrations::read_user_version(&conn)?;
                 if found == CURRENT_SCHEMA_VERSION {
-                    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
+                    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
                     return Ok(conn);
                 }
                 if found > CURRENT_SCHEMA_VERSION {
@@ -178,7 +178,7 @@ impl SqliteStore {
         let mut conn = Connection::open(&path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
+             PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;",
         )?;
         migrations::migrate(&mut conn, &path)?;

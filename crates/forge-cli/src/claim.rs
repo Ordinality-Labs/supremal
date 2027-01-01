@@ -1,10 +1,10 @@
+use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
 use forge_core::action::ActorRole;
 use forge_core::claim::Actor;
-use forge_server::why::WhyReplay;
 use forge_server::{claims, mcp::ClaimSession};
 use forge_store::SqliteStore;
 use serde_json::{Map, Value};
@@ -109,7 +109,12 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
     if command == "mcp" {
         let session = ClaimSession::new(store, actor);
         let mut session = if let Some(path) = events {
-            session.with_why_replay(WhyReplay::load(Path::new(path)).map_err(|_| Store)?)
+            let path = Path::new(path);
+            let file = File::open(path).map_err(|_| Store)?;
+            if file.metadata().map_err(|_| Store)?.is_dir() {
+                return Err(Store);
+            }
+            session.with_why_replay_path(path)
         } else {
             session
         };

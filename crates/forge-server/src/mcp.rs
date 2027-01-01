@@ -6,6 +6,7 @@
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 
 use forge_core::claim::Actor;
 use forge_core::packet::redact_secrets;
@@ -155,12 +156,18 @@ pub fn serve_stdio<R: BufRead, W: Write>(reader: R, writer: W) -> std::io::Resul
     serve_lines(reader, writer, handle_jsonrpc_line)
 }
 
+enum WhyReplaySource {
+    None,
+    Unloaded(PathBuf),
+    Loaded(WhyReplay),
+}
+
 /// Stateful MCP session. The host binds the actor before accepting requests;
 /// neither actor identity nor role can be supplied by tool arguments.
 pub struct ClaimSession<'a> {
     store: ClaimStore,
     actor: Actor<'a>,
-    why_replay: Option<WhyReplay>,
+    why_replay: WhyReplaySource,
 }
 
 impl<'a> ClaimSession<'a> {
@@ -168,13 +175,31 @@ impl<'a> ClaimSession<'a> {
         Self {
             store,
             actor,
-            why_replay: None,
+            why_replay: WhyReplaySource::None,
         }
     }
 
     pub fn with_why_replay(mut self, replay: WhyReplay) -> Self {
-        self.why_replay = Some(replay);
+        self.why_replay = WhyReplaySource::Loaded(replay);
         self
+    }
+
+    pub fn with_why_replay_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.why_replay = WhyReplaySource::Unloaded(path.into());
+        self
+    }
+
+    fn resolve_why_replay(&mut self) -> Result<Option<&WhyReplay>, String> {
+        if let WhyReplaySource::Unloaded(path) = &self.why_replay {
+            let replay =
+                WhyReplay::load(path).map_err(|err| format!("failed to load events: {err}"))?;
+            self.why_replay = WhyReplaySource::Loaded(replay);
+        }
+        match &self.why_replay {
+            WhyReplaySource::None => Ok(None),
+            WhyReplaySource::Loaded(replay) => Ok(Some(replay)),
+            WhyReplaySource::Unloaded(_) => unreachable!(),
+        }
     }
 
     pub fn handle_jsonrpc_line(&mut self, line: &str) -> Option<String> {
@@ -234,7 +259,12 @@ impl<'a> ClaimSession<'a> {
                     let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
                     (envelope.to_string(), !ok)
                 } else {
-                    match dispatch_with_replay(name, line, self.why_replay.as_ref()) {
+                    let replay = if name == "forge_why" {
+                        self.resolve_why_replay()
+                    } else {
+                        Ok(None)
+                    };
+                    match replay.and_then(|replay| dispatch_with_replay(name, line, replay)) {
                         Ok(data) => (data, false),
                         Err(error) => (error, true),
                     }
@@ -896,5 +926,98 @@ mod tests {
         assert!(packet.contains(r#""revision":null"#));
         assert!(packet.contains(r#""source":"change_id","truncated":true,"text":"pr-""#));
         assert!(!packet.contains("BAD"));
+    }
+
+    #[test]
+    fn lazy_events_path_loads_once_on_first_forge_why_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("claims.db");
+        let events = dir.path().join("events.jsonl");
+        std::fs::write(
+            &events,
+            r#"{"kind":"pr_landed","number":42,"timestamp_ms":1,"sequence":0}"#,
+        )
+        .unwrap();
+        let store = forge_store::SqliteStore::open_claims(&db).unwrap();
+        let actor = Actor {
+            name: "bot",
+            role: forge_core::action::ActorRole::Agent,
+        };
+        let mut session = ClaimSession::new(store, actor).with_why_replay_path(&events);
+
+        // Non-why calls must not load the replay.
+        let init = session
+            .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#)
+            .unwrap();
+        assert!(init.contains(MCP_PROTOCOL_VERSION));
+        assert!(matches!(session.why_replay, WhyReplaySource::Unloaded(_)));
+
+        let trunk = session
+            .handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"forge_trunk","arguments":{}}}"#,
+            )
+            .unwrap();
+        assert!(trunk.contains(r#""isError":false"#));
+        assert!(matches!(session.why_replay, WhyReplaySource::Unloaded(_)));
+
+        // First forge_why loads and caches the replay.
+        let why_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"forge_why","arguments":{"change":"42"}}}"#;
+        let first = session.handle_jsonrpc_line(why_req).unwrap();
+        let parsed: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(parsed["result"]["isError"], false);
+        assert!(
+            parsed["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(r#""reason_code":"landed""#)
+        );
+        assert!(matches!(session.why_replay, WhyReplaySource::Loaded(_)));
+
+        // Removing the file proves subsequent forge_why calls use the cached replay.
+        std::fs::remove_file(&events).unwrap();
+        let second = session.handle_jsonrpc_line(why_req).unwrap();
+        let parsed: Value = serde_json::from_str(&second).unwrap();
+        assert_eq!(parsed["result"]["isError"], false);
+        assert!(
+            parsed["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(r#""reason_code":"landed""#)
+        );
+    }
+
+    #[test]
+    fn lazy_events_path_defers_parse_errors_to_forge_why_tool_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("claims.db");
+        let events = dir.path().join("corrupt.jsonl");
+        std::fs::write(&events, "not valid json\n").unwrap();
+        let store = forge_store::SqliteStore::open_claims(&db).unwrap();
+        let actor = Actor {
+            name: "bot",
+            role: forge_core::action::ActorRole::Agent,
+        };
+        let mut session = ClaimSession::new(store, actor).with_why_replay_path(&events);
+
+        // Initialize succeeds without parsing the corrupt file.
+        let init = session
+            .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#)
+            .unwrap();
+        assert!(init.contains(MCP_PROTOCOL_VERSION));
+
+        // forge_why surfaces the parse error as an MCP tool error.
+        let why = session
+            .handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"forge_why","arguments":{"change":"42"}}}"#,
+            )
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&why).unwrap();
+        assert_eq!(parsed["result"]["isError"], true);
+        assert!(
+            parsed["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("invalid event at line 1")
+        );
     }
 }

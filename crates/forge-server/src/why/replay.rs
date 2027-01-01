@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
@@ -8,8 +9,7 @@ use forge_core::why::{
     ChangeEvidence, ChangeExplanation, RevisionFact, RevisionObservation, StateSpan, TimedState,
     TimelineEntry, TimelineKind, explain_change,
 };
-use serde::de::DeserializeOwned;
-use serde_json::{Map, Value};
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 
 use super::{host_url, safe_link};
 
@@ -48,38 +48,208 @@ struct Event {
     url: Option<String>,
 }
 
+impl<'de> Deserialize<'de> for Event {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        enum Field {
+            TimestampMs,
+            Sequence,
+            Kind,
+            Number,
+            Index,
+            Oid,
+            Head,
+            Members,
+            Name,
+            Detail,
+            Conclusion,
+            StartedAt,
+            CompletedAt,
+            ChecksComplete,
+            Paths,
+            RatchetFiles,
+            Tried,
+            BreakerAt,
+            RatchetBroken,
+            LandingPr,
+            TrunkPasses,
+            ReviewRequired,
+            Url,
+            DetailsUrl,
+            DetailsUrlCamel,
+            Ignore,
+        }
+
+        impl<'de> Deserialize<'de> for Field {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                struct FieldVisitor;
+
+                impl Visitor<'_> for FieldVisitor {
+                    type Value = Field;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        formatter.write_str("event field name")
+                    }
+
+                    fn visit_str<E>(self, value: &str) -> Result<Field, E>
+                    where
+                        E: de::Error,
+                    {
+                        Ok(match value {
+                            "timestamp_ms" => Field::TimestampMs,
+                            "sequence" => Field::Sequence,
+                            "kind" => Field::Kind,
+                            "number" => Field::Number,
+                            "index" => Field::Index,
+                            "oid" => Field::Oid,
+                            "head" => Field::Head,
+                            "members" => Field::Members,
+                            "name" => Field::Name,
+                            "detail" => Field::Detail,
+                            "conclusion" => Field::Conclusion,
+                            "started_at" => Field::StartedAt,
+                            "completed_at" => Field::CompletedAt,
+                            "checks_complete" => Field::ChecksComplete,
+                            "paths" => Field::Paths,
+                            "ratchet_files" => Field::RatchetFiles,
+                            "tried" => Field::Tried,
+                            "breaker_at" => Field::BreakerAt,
+                            "ratchet_broken" => Field::RatchetBroken,
+                            "landing_pr" => Field::LandingPr,
+                            "trunk_passes" => Field::TrunkPasses,
+                            "review_required" => Field::ReviewRequired,
+                            "url" => Field::Url,
+                            "details_url" => Field::DetailsUrl,
+                            "detailsUrl" => Field::DetailsUrlCamel,
+                            _ => Field::Ignore,
+                        })
+                    }
+                }
+
+                deserializer.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        struct EventVisitor;
+
+        impl<'de> Visitor<'de> for EventVisitor {
+            type Value = Event;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an event JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Event, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut timestamp_ms = None;
+                let mut sequence = None;
+                let mut kind = None;
+                let mut number = None;
+                let mut index = None;
+                let mut oid = None;
+                let mut head = None;
+                let mut members = Vec::new();
+                let mut name = None;
+                let mut detail = None;
+                let mut conclusion = None;
+                let mut started_at = None;
+                let mut completed_at = None;
+                let mut checks_complete = None;
+                let mut paths = Vec::new();
+                let mut ratchet_files = Vec::new();
+                let mut tried = None;
+                let mut breaker_at = None;
+                let mut ratchet_broken = None;
+                let mut landing_pr = None;
+                let mut trunk_passes = None;
+                let mut review_required = None;
+                let mut url = None;
+                let mut details_url = None;
+                let mut details_url_camel = None;
+
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::TimestampMs => timestamp_ms = Some(map.next_value()?),
+                        Field::Sequence => sequence = Some(map.next_value()?),
+                        Field::Kind => kind = Some(map.next_value()?),
+                        Field::Number => number = map.next_value()?,
+                        Field::Index => index = map.next_value()?,
+                        Field::Oid => oid = map.next_value()?,
+                        Field::Head => head = map.next_value()?,
+                        Field::Members => {
+                            members = map.next_value::<Option<Vec<u64>>>()?.unwrap_or_default();
+                        }
+                        Field::Name => name = map.next_value()?,
+                        Field::Detail => detail = map.next_value()?,
+                        Field::Conclusion => conclusion = map.next_value()?,
+                        Field::StartedAt => started_at = map.next_value()?,
+                        Field::CompletedAt => completed_at = map.next_value()?,
+                        Field::ChecksComplete => checks_complete = map.next_value()?,
+                        Field::Paths => {
+                            paths = map.next_value::<Option<Vec<String>>>()?.unwrap_or_default();
+                        }
+                        Field::RatchetFiles => {
+                            ratchet_files =
+                                map.next_value::<Option<Vec<String>>>()?.unwrap_or_default();
+                        }
+                        Field::Tried => tried = map.next_value()?,
+                        Field::BreakerAt => breaker_at = map.next_value()?,
+                        Field::RatchetBroken => ratchet_broken = map.next_value()?,
+                        Field::LandingPr => landing_pr = map.next_value()?,
+                        Field::TrunkPasses => trunk_passes = map.next_value()?,
+                        Field::ReviewRequired => review_required = map.next_value()?,
+                        Field::Url => url = map.next_value()?,
+                        Field::DetailsUrl => details_url = map.next_value()?,
+                        Field::DetailsUrlCamel => details_url_camel = map.next_value()?,
+                        Field::Ignore => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                Ok(Event {
+                    timestamp_ms: timestamp_ms
+                        .ok_or_else(|| de::Error::missing_field("timestamp_ms"))?,
+                    sequence: sequence.ok_or_else(|| de::Error::missing_field("sequence"))?,
+                    kind: kind.ok_or_else(|| de::Error::missing_field("kind"))?,
+                    number,
+                    index,
+                    oid,
+                    head,
+                    members,
+                    name,
+                    detail,
+                    conclusion,
+                    started_at,
+                    completed_at,
+                    checks_complete,
+                    paths,
+                    ratchet_files,
+                    tried,
+                    breaker_at,
+                    ratchet_broken,
+                    landing_pr,
+                    trunk_passes,
+                    review_required,
+                    url: url.or(details_url).or(details_url_camel),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(EventVisitor)
+    }
+}
+
 impl Event {
     fn read(line: &[u8]) -> serde_json::Result<Self> {
-        let mut record: Map<String, Value> = serde_json::from_slice(line)?;
-        let url = ["url", "details_url", "detailsUrl"]
-            .into_iter()
-            .find_map(|name| record.remove(name))
-            .unwrap_or_default();
-        Ok(Self {
-            timestamp_ms: field(&mut record, "timestamp_ms")?,
-            sequence: field(&mut record, "sequence")?,
-            kind: field(&mut record, "kind")?,
-            number: field(&mut record, "number")?,
-            index: field(&mut record, "index")?,
-            oid: field(&mut record, "oid")?,
-            head: field(&mut record, "head")?,
-            members: field::<Option<_>>(&mut record, "members")?.unwrap_or_default(),
-            name: field(&mut record, "name")?,
-            detail: field(&mut record, "detail")?,
-            conclusion: field(&mut record, "conclusion")?,
-            started_at: field(&mut record, "started_at")?,
-            completed_at: field(&mut record, "completed_at")?,
-            checks_complete: field(&mut record, "checks_complete")?,
-            paths: field::<Option<_>>(&mut record, "paths")?.unwrap_or_default(),
-            ratchet_files: field::<Option<_>>(&mut record, "ratchet_files")?.unwrap_or_default(),
-            tried: field(&mut record, "tried")?,
-            breaker_at: field(&mut record, "breaker_at")?,
-            ratchet_broken: field(&mut record, "ratchet_broken")?,
-            landing_pr: field(&mut record, "landing_pr")?,
-            trunk_passes: field(&mut record, "trunk_passes")?,
-            review_required: field(&mut record, "review_required")?,
-            url: serde_json::from_value(url)?,
-        })
+        serde_json::from_slice(line)
     }
 
     fn order(&self) -> (u64, u64) {
@@ -102,13 +272,6 @@ impl Event {
             url: self.url.as_deref().and_then(safe_link),
         }
     }
-}
-
-fn field<T: DeserializeOwned>(
-    record: &mut Map<String, Value>,
-    name: &str,
-) -> serde_json::Result<T> {
-    serde_json::from_value(record.remove(name).unwrap_or_default())
 }
 
 /// Indexed, immutable replay. The last record is the replay clock, not wall time.
@@ -597,4 +760,57 @@ fn check_entry(event: &Event) -> TimelineEntry {
         event.name.clone().unwrap_or_else(|| "Unnamed check".into()),
         event.conclusion.clone().unwrap_or_else(|| "unknown".into()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_read_preserves_url_alias_precedence() {
+        let all = Event::read(
+            br#"{"timestamp_ms":1,"sequence":0,"kind":"pr_check","detailsUrl":"https://c","details_url":"https://b","url":"https://a"}"#,
+        )
+        .unwrap();
+        assert_eq!(all.url.as_deref(), Some("https://a"));
+
+        let details = Event::read(
+            br#"{"timestamp_ms":1,"sequence":0,"kind":"pr_check","detailsUrl":"https://c","details_url":"https://b"}"#,
+        )
+        .unwrap();
+        assert_eq!(details.url.as_deref(), Some("https://b"));
+
+        let camel = Event::read(
+            br#"{"timestamp_ms":1,"sequence":0,"kind":"pr_check","detailsUrl":"https://c"}"#,
+        )
+        .unwrap();
+        assert_eq!(camel.url.as_deref(), Some("https://c"));
+
+        let null_url = Event::read(
+            br#"{"timestamp_ms":1,"sequence":0,"kind":"pr_check","url":null,"details_url":"https://b"}"#,
+        )
+        .unwrap();
+        assert_eq!(null_url.url.as_deref(), Some("https://b"));
+    }
+
+    #[test]
+    fn event_read_treats_explicit_null_vectors_as_empty_and_ignores_unknown_fields() {
+        let event = Event::read(
+            br#"{"timestamp_ms":10,"sequence":2,"kind":"conflict_replay","members":null,"paths":null,"ratchet_files":null,"extra":{"nested":[1,2,3]},"ignored":"value"}"#,
+        )
+        .unwrap();
+        assert!(event.members.is_empty());
+        assert!(event.paths.is_empty());
+        assert!(event.ratchet_files.is_empty());
+        assert_eq!(event.timestamp_ms, 10);
+        assert_eq!(event.sequence, 2);
+        assert_eq!(event.kind, "conflict_replay");
+    }
+
+    #[test]
+    fn event_read_requires_timestamp_sequence_and_kind() {
+        assert!(Event::read(br#"{"sequence":0,"kind":"main"}"#).is_err());
+        assert!(Event::read(br#"{"timestamp_ms":1,"kind":"main"}"#).is_err());
+        assert!(Event::read(br#"{"timestamp_ms":1,"sequence":0}"#).is_err());
+    }
 }
