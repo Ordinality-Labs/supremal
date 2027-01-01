@@ -15,7 +15,9 @@ mod filesystem;
 mod git_data;
 pub mod hosted_repo;
 pub mod migrations;
+pub mod mirror;
 pub mod profile;
+pub mod push;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;
@@ -24,6 +26,7 @@ pub mod review;
 pub mod roles;
 pub mod runner;
 pub mod runner_report;
+mod sha256;
 mod sqlite_roles;
 mod storage_config;
 

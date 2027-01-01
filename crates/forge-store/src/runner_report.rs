@@ -110,6 +110,13 @@ mod tests {
             .execute_batch(
                 "DROP TABLE IF EXISTS hosted_repo_redirects;
               DROP TABLE IF EXISTS hosted_repos;
+              DROP TABLE IF EXISTS mirror_remote_refs;
+              DROP TABLE IF EXISTS mirror_retained_commits;
+              DROP TABLE IF EXISTS repository_mirrors;
+              DROP TABLE IF EXISTS push_outbox;
+              DROP TABLE IF EXISTS push_record_refs;
+              DROP TABLE IF EXISTS push_records;
+              DROP TABLE IF EXISTS repo_refs;
               DROP TABLE IF EXISTS rate_budgets;
               DROP TABLE runner_report_deliveries;
               DELETE FROM schema_migrations WHERE version > 18;

@@ -217,7 +217,7 @@ The first user is one maintainer directing many agents on Ordinality. The next i
 | R14.4 | Never split a batch to look for a cause that is already on the trunk. | F7 | A replay runs no split while an incident is open. |
 | R14.5 | Isolate a failing change without blaming the others. | F7 | Innocent changes keep their place. |
 | R14.6 | Avoid starving any change. | F7 | The oldest eligible change lands within a set number of rounds. |
-| R14.7 | Run in shadow first. | F7 | Its decisions are compared with the current queue for 14 days. |
+| R14.7 | Verify shadow decisions before enabling landing. | F7 | Bounded representative replay compares its decisions with the current queue, including failures and recovery, without making production changes. |
 
 ### R15. Collaboration and delivery
 
@@ -299,18 +299,20 @@ The first user is one maintainer directing many agents on Ordinality. The next i
 
 ## 5. Phases
 
-Each phase is useful by itself. A task starts as soon as its own blockers are done. A phase is finished when its exit gate passes, and a gate waits for the gates of the phases it needs.
+Each phase is useful by itself. A task starts as soon as its own functional prerequisites are available; a whole phase need not finish first. Verification uses bounded, reproducible scenarios and reports its limits. Independent development continues while checks run.
 
-| Phase | What you get | Exit gate | Needs |
+**Owner decision, January 1, 2027:** the ORD-20 seven-day trial is cancelled. There are no fixed-duration trials, minimum activity counts, or user-feedback waits for development or merging. The checks below establish specific behavior; they do not impose calendar or volume gates. Unverified behavior stays unverified. Required current-head checks, repository rules, security review and explicit authorization for actual production actions still apply. Cancellation is not a passed live trial.
+
+| Phase | What you get | Bounded verification | Functional prerequisites |
 | -- | -- | -- | -- |
 | **F0 Baseline** | Ordinality stops breaking its own trunk. The Supremal repository, test data and baseline exist. | A change that breaks the ratchet fails its own batch. The baseline report runs from one command. | Nothing |
-| **F1 Trunk health** | A read-only tool that says whether the trunk works, what broke it, and what each change should do next. | It passes the recorded window, then runs live on Ordinality for 7 days with no missed breakage and at most one false incident. | F0 |
-| **F2 Rehearsal and safe actions** | Conflicts and whole-tree failures are found before they land. Supremal can pause the queue, prioritise a fix and hand agents exact work. | No unauthorized or duplicate write in fault tests. Time to verified landing is compared with the baseline over 14 days. | F1 |
-| **F3 Workbench** | A local web app with several accounts, reviews, GitLab, Forgejo, Azure DevOps and Jujutsu. | Daniel uses it for 14 days as the main view of Ordinality, with two accounts and two forges connected. | F1 |
-| **F4 CI evidence and routing** | Results are tied to exactly what they tested. Jobs can go to the best available runner. | A simulation beats today's placement on landing time or cost, then 100 real jobs run with no lost or wrongly accepted result. | F1, F2 |
+| **F1 Trunk health** | A read-only tool that says whether the trunk works, what broke it, and what each change should do next. | Recorded-window and representative entry-point checks cover working, broken and unknown states, attribution and recovery. Record misses and false incidents; do not infer live accuracy from mocks. | F0 |
+| **F2 Rehearsal and safe actions** | Conflicts and whole-tree failures are found before they land. Supremal can pause the queue, prioritise a fix and hand agents exact work. | No unauthorized, duplicate or wrong-account write in fault tests. Compare landing time with the baseline using available representative observations and publish the result and limits. | F1 |
+| **F3 Workbench** | A local web app with several accounts, reviews, GitLab, Forgejo, Azure DevOps and Jujutsu. | Representative workflows with two accounts and two forges answer the first-screen questions correctly, prevent wrong-account actions and record remaining usability gaps. Collect feedback when available. | F1 |
+| **F4 CI evidence and routing** | Results are tied to exactly what they tested. Jobs can go to the best available runner. | Bounded representative routing and fault scenarios verify placement, result identity, lost replies, retries and recovery, with no lost or wrongly accepted result. Record cost and landing-time comparisons and limits. | F1, F2 |
 | **F5 Portable storage** | Choose your own databases and file storage, and leave whenever you like. | The exit drill passes: every credit-funded service off, everything restored on one machine. | F1 |
-| **F6 Repository hosting** | Supremal can hold repositories itself. | One private repository has Supremal as its only writable copy for 30 days, with two independent restores. | F3, F5 |
-| **F7 Native review and landing** | Reviews and a merge queue that need no other forge. | 14 days in shadow beside the current queue: no unsafe landing, and no worse time to verified landing. | F2, F6 |
+| **F6 Repository hosting** | Supremal can hold repositories itself. | Bounded private-repository exercises verify one writable authority, isolation, abrupt-stop recovery and two independent restores with matching inventories. | F3, F5 |
+| **F7 Native review and landing** | Reviews and a merge queue that need no other forge. | Bounded shadow replay covers representative queue states, failure attribution, policy changes and recovery: no unsafe landing. Report landing-time comparison and limits before enabling production actions. | F2, F6 |
 | **F8 Collaboration and delivery** | Issues, search, releases, packages, webhooks and extensions. | One Ordinality release is built, published and traced through Supremal from start to finish. | F6 |
 | **F9 Team and release** | Other people can use it safely. | Independent security review passed, restore drill passed, licence settled. | F7, F8 |
 
@@ -332,11 +334,11 @@ Work proceeds on the default. **The first five need Daniel**; the rest are adopt
 | ID | Question | Default in this spec | Needed before |
 | -- | -- | -- | -- |
 | D1 | Create a separate public repository, `Ordinality-Labs/supremal`? | **Decided December 30, 2026: yes, a separate public repository,** `Ordinality-Labs/supremal`**.** | F1 |
-| D2 | What counts as success? | Median under 60 minutes from first passing checks to merge, at 80 or more landings a day. It was 203 minutes in the recorded window. | F2 exit |
+| D2 | What counts as success? | Target median under 60 minutes from first passing checks to merge at representative high volume (the original reference was 80 landings a day). It was 203 minutes in the recorded window. Compare available evidence and disclose volume limits; no minimum activity count delays development or merging. | F2 comparison |
 | D3 | What may Supremal do on Ordinality's repository by itself? | Nothing until granted. Suggested first grant: pause and resume the queue, and prioritise a trunk fix. | F2 |
 | D4 | Do Ordinality's existing Jira issues move to Linear too? | **Decided December 30, 2026: no.** Only Supremal is tracked in Linear for now. | Any time |
 | D5 | Under what licence? | **Decided December 30, 2026: open-core model.** Apache-2.0 for the single-machine core; paid team/hosted features. | Distribution |
-| D6 | Who controls merging on Ordinality? | Mergify, until F7 has run in shadow. | F7 |
+| D6 | Who controls merging on Ordinality? | Mergify. Any change needs bounded F7 shadow verification and explicit authorization for that production action. | F7 |
 | D7 | Which forges come after GitHub? | GitLab, then Forgejo, then Azure DevOps. | F3 |
 | D8 | Which database comes after SQLite? | MongoDB Atlas, then PostgreSQL. CognoDB holds relationships that can be rebuilt. | F5 |
 | D9 | Which languages? | Rust for the program, TypeScript with Preact for the web app. Reopen if the diff view misses its budget. | F3 |
@@ -363,4 +365,4 @@ Work proceeds on the default. **The first five need Daniel**; the rest are adopt
 | SEC, PRIV | R18 |
 | OPS, REC | R20, R12.6 to R12.8 |
 | BIZ, QA | D5, R21 |
-| TEST | [Evidence document](evidence.md) and the exit gates in section 5 |
+| TEST | [Evidence document](evidence.md) and bounded verification in section 5 |
