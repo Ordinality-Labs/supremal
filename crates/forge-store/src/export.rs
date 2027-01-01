@@ -32,6 +32,7 @@ pub const EXPORT_FORMAT_VERSION: &str = "supremal.export.v1";
 struct TableSpec {
     name: &'static str,
     columns: &'static [&'static str],
+    redacted_columns: &'static [&'static str],
     order_by: &'static str,
     autoincrement_col: Option<&'static str>,
 }
@@ -55,12 +56,14 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "payload_digest",
             "payload",
         ],
+        redacted_columns: &["payload"],
         order_by: "seq",
         autoincrement_col: Some("seq"),
     },
     TableSpec {
         name: "view_meta",
         columns: &["singleton", "view_version", "last_observation_seq"],
+        redacted_columns: &[],
         order_by: "singleton",
         autoincrement_col: None,
     },
@@ -79,6 +82,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "created_at_ms",
             "updated_at_ms",
         ],
+        redacted_columns: &["payload", "outcome"],
         order_by: "id",
         autoincrement_col: None,
     },
@@ -96,6 +100,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "issued_by",
             "created_at_ms",
         ],
+        redacted_columns: &[],
         order_by: "id",
         autoincrement_col: None,
     },
@@ -115,84 +120,98 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "detail",
             "created_at_ms",
         ],
+        redacted_columns: &["detail"],
         order_by: "seq",
         autoincrement_col: Some("seq"),
     },
     TableSpec {
         name: "view_repositories",
         columns: &["id", "source_seq", "payload"],
+        redacted_columns: &["payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_changes",
         columns: &["id", "source_seq", "payload"],
+        redacted_columns: &["payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_revisions",
         columns: &["id", "source_seq", "payload"],
+        redacted_columns: &["payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_proposals",
         columns: &["id", "source_seq", "payload"],
+        redacted_columns: &["payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_candidates",
         columns: &["id", "source_seq", "payload"],
+        redacted_columns: &["payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_checks",
         columns: &["id", "source_seq", "payload"],
+        redacted_columns: &["payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_verdicts",
         columns: &["id", "source_seq", "payload"],
+        redacted_columns: &["payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_attempts",
         columns: &["id", "source_seq", "payload"],
+        redacted_columns: &["payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_incidents",
         columns: &["id", "source_seq", "payload"],
+        redacted_columns: &["payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_landings",
         columns: &["id", "source_seq", "payload"],
+        redacted_columns: &["payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_grants",
         columns: &["id", "source_seq", "payload"],
+        redacted_columns: &["payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_claims",
         columns: &["id", "source_seq", "payload"],
+        redacted_columns: &["payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "queue_pauses",
         columns: &["repository", "deadline_ms", "reason", "host_paused_at"],
+        redacted_columns: &["reason"],
         order_by: "repository",
         autoincrement_col: None,
     },
@@ -210,6 +229,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "max_attempts",
             "attempts_used",
         ],
+        redacted_columns: &[],
         order_by: "id",
         autoincrement_col: None,
     },
@@ -226,12 +246,14 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "expires_at_ms",
             "heartbeat_at_ms",
         ],
+        redacted_columns: &[],
         order_by: "id",
         autoincrement_col: Some("id"),
     },
     TableSpec {
         name: "incident_attempts",
         columns: &["repository", "target", "attempts"],
+        redacted_columns: &[],
         order_by: "repository, target",
         autoincrement_col: None,
     },
@@ -245,6 +267,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "human",
             "at_ms",
         ],
+        redacted_columns: &[],
         order_by: "seq",
         autoincrement_col: None,
     },
@@ -259,18 +282,21 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "generation",
             "claim_seq",
         ],
+        redacted_columns: &["reason"],
         order_by: "singleton",
         autoincrement_col: None,
     },
     TableSpec {
         name: "profile_accounts",
         columns: &["id", "provider", "instance", "active"],
+        redacted_columns: &[],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "repository_bindings",
         columns: &["provider", "instance", "repository", "account"],
+        redacted_columns: &[],
         order_by: "provider, instance, repository",
         autoincrement_col: None,
     },
@@ -290,18 +316,21 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "created_at_ms",
             "updated_at_ms",
         ],
+        redacted_columns: &["status_message"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "review_items",
         columns: &["provider", "instance", "account", "id", "payload"],
+        redacted_columns: &["payload"],
         order_by: "provider, instance, account, id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "review_drafts",
         columns: &["id", "payload"],
+        redacted_columns: &["payload"],
         order_by: "id",
         autoincrement_col: None,
     },
@@ -323,12 +352,14 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "attempt",
             "conclusion",
         ],
+        redacted_columns: &[],
         order_by: "seq",
         autoincrement_col: Some("seq"),
     },
     TableSpec {
         name: "check_input_declarations",
         columns: &["check_name", "declaration", "history", "reuse_enabled"],
+        redacted_columns: &["declaration", "history"],
         order_by: "check_name",
         autoincrement_col: None,
     },
@@ -342,12 +373,14 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "target_tree",
             "matched_inputs",
         ],
+        redacted_columns: &["matched_inputs"],
         order_by: "seq",
         autoincrement_col: Some("seq"),
     },
     TableSpec {
         name: "api_events",
         columns: &["seq", "kind", "source_seq"],
+        redacted_columns: &[],
         order_by: "seq",
         autoincrement_col: Some("seq"),
     },
@@ -371,6 +404,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "created_at_ms",
             "updated_at_ms",
         ],
+        redacted_columns: &[],
         order_by: "id",
         autoincrement_col: None,
     },
@@ -385,12 +419,14 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "money",
             "minutes",
         ],
+        redacted_columns: &[],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "spending_credits",
         columns: &["provider", "account", "balance", "expires_at_ms"],
+        redacted_columns: &[],
         order_by: "provider, account",
         autoincrement_col: None,
     },
@@ -416,12 +452,14 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "actual_minutes",
             "actual_net",
         ],
+        redacted_columns: &["reason"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "runners",
         columns: &["id", "status", "trust_class", "capabilities"],
+        redacted_columns: &[],
         order_by: "id",
         autoincrement_col: None,
     },
@@ -441,12 +479,14 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "expires_at_ms",
             "result",
         ],
+        redacted_columns: &["policy", "result"],
         order_by: "seq",
         autoincrement_col: None,
     },
     TableSpec {
         name: "runner_job_logs",
         columns: &["seq", "job_id", "fence", "stream", "text"],
+        redacted_columns: &["text"],
         order_by: "seq",
         autoincrement_col: None,
     },
@@ -460,6 +500,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "delivered",
             "last_error",
         ],
+        redacted_columns: &["last_error"],
         order_by: "stream_id, attempt",
         autoincrement_col: None,
     },
@@ -478,30 +519,35 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "reset_at_raw",
             "updated_at_ms",
         ],
+        redacted_columns: &[],
         order_by: "provider, instance, account",
         autoincrement_col: None,
     },
     TableSpec {
         name: "repo_refs",
         columns: &["repository", "name", "oid"],
+        redacted_columns: &[],
         order_by: "repository, name",
         autoincrement_col: None,
     },
     TableSpec {
         name: "push_records",
         columns: &["id", "repository", "actor", "accepted", "git_pid"],
+        redacted_columns: &[],
         order_by: "id",
         autoincrement_col: Some("id"),
     },
     TableSpec {
         name: "push_record_refs",
         columns: &["push_id", "name", "old_oid", "new_oid"],
+        redacted_columns: &[],
         order_by: "push_id, name",
         autoincrement_col: None,
     },
     TableSpec {
         name: "push_outbox",
         columns: &["push_id", "kind"],
+        redacted_columns: &[],
         order_by: "push_id, kind",
         autoincrement_col: None,
     },
@@ -524,6 +570,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "created_at_ms",
             "updated_at_ms",
         ],
+        redacted_columns: &["stopped_reason", "lag_reason"],
         order_by: "repo_id",
         autoincrement_col: None,
     },
@@ -539,12 +586,14 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "retained_at_ms",
             "expires_at_ms",
         ],
+        redacted_columns: &[],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "mirror_remote_refs",
         columns: &["repo_id", "ref_name", "last_known_oid"],
+        redacted_columns: &[],
         order_by: "repo_id, ref_name",
         autoincrement_col: None,
     },
@@ -566,6 +615,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "purge_after_ms",
             "restore_state",
         ],
+        redacted_columns: &["description"],
         order_by: "id",
         autoincrement_col: None,
     },
@@ -578,6 +628,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "repo_id",
             "created_at_ms",
         ],
+        redacted_columns: &[],
         order_by: "owner_canonical, canonical_name",
         autoincrement_col: None,
     },
@@ -2310,7 +2361,15 @@ fn export_table_jsonl(
             let val = if spec.name == "repository_mirrors" && *col == "local_path" {
                 json!(mirror_repository_name(&row.get::<_, String>(0)?))
             } else {
-                sql_ref_to_json(row.get_ref(idx)?)?
+                let raw = sql_ref_to_json(row.get_ref(idx)?)?;
+                if spec.redacted_columns.contains(col) {
+                    match raw {
+                        Value::String(text) => Value::String(redact_exported_text(&text)),
+                        other => other,
+                    }
+                } else {
+                    raw
+                }
             };
             obj.insert((*col).to_owned(), val);
         }
@@ -2441,6 +2500,46 @@ fn import_table_jsonl(
     }
 
     Ok(count)
+}
+
+fn redact_exported_text(text: &str) -> String {
+    if let Ok(mut parsed) = serde_json::from_str::<Value>(text) {
+        if redact_json_value(&mut parsed) {
+            return serde_json::to_string(&parsed)
+                .unwrap_or_else(|_| forge_core::packet::redact_secrets(text));
+        }
+        return text.to_owned();
+    }
+    forge_core::packet::redact_secrets(text)
+}
+
+fn redact_json_value(value: &mut Value) -> bool {
+    match value {
+        Value::String(s) => {
+            let scrubbed = forge_core::packet::redact_secrets(s);
+            if scrubbed != *s {
+                *s = scrubbed;
+                true
+            } else {
+                false
+            }
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= redact_json_value(item);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for item in map.values_mut() {
+                changed |= redact_json_value(item);
+            }
+            changed
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
 }
 
 fn sql_ref_to_json(value: ValueRef<'_>) -> Result<Value, StoreError> {
@@ -3352,5 +3451,109 @@ mod tests {
             validate_artifact_subpath("runner_artifacts/job/attempt/blob", "job/attempt/blob")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn redacted_columns_exist_in_table_specs() {
+        for spec in EXPORT_TABLES {
+            for col in spec.redacted_columns {
+                assert!(
+                    spec.columns.contains(col),
+                    "table {} lists unknown redacted column {col}",
+                    spec.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn redact_exported_text_preserves_valid_json_for_truncated_pem() {
+        let pem = format!("-----{} RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA", "BEGIN");
+        let payload = json!({
+            "note": format!("leaked key: {pem}"),
+            "nested": ["ok", pem],
+            "count": 2
+        })
+        .to_string();
+
+        let redacted = redact_exported_text(&payload);
+        let parsed: Value =
+            serde_json::from_str(&redacted).expect("redacted JSON payload must remain parseable");
+        assert_eq!(parsed["note"], "leaked key: [REDACTED]");
+        assert_eq!(parsed["nested"][0], "ok");
+        assert_eq!(parsed["nested"][1], "[REDACTED]");
+        assert_eq!(parsed["count"], 2);
+    }
+
+    #[test]
+    fn export_table_jsonl_redacts_runner_job_logs_text_fixture() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE runner_job_logs (
+                seq INTEGER PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                fence INTEGER NOT NULL,
+                stream TEXT NOT NULL CHECK (stream IN ('stdout', 'stderr')),
+                text TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+
+        let gh_tok = format!("{}{}", "ghp_", "RunnerLogFixtureToken0123456789abcd");
+        let gl_tok = format!("{}{}", "glpat-", "RunnerLogGitLab0123456789");
+        let bearer_tok = format!("{} {}", "Bearer", "runner.fixture.token.987654");
+
+        conn.execute(
+            "INSERT INTO runner_job_logs (seq, job_id, fence, stream, text) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![1, "job-1", 1, "stdout", format!("clone failed with {gh_tok} and {bearer_tok}")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runner_job_logs (seq, job_id, fence, stream, text) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                2,
+                "job-1",
+                1,
+                "stderr",
+                json!({ "line": format!("token={gl_tok}") }).to_string(),
+            ],
+        )
+        .unwrap();
+
+        let spec = TableSpec {
+            name: "runner_job_logs",
+            columns: &["seq", "job_id", "fence", "stream", "text"],
+            redacted_columns: &["text"],
+            order_by: "seq",
+            autoincrement_col: Some("seq"),
+        };
+
+        let dest = std::env::temp_dir().join(format!(
+            "sup-runner-job-logs-redaction-{}.jsonl",
+            std::process::id()
+        ));
+        let count = export_table_jsonl(&conn, &spec, &dest).unwrap();
+        assert_eq!(count, 2);
+
+        let contents = fs::read_to_string(&dest).unwrap();
+        let _ = fs::remove_file(&dest);
+
+        assert!(!contents.contains(&gh_tok));
+        assert!(!contents.contains(&gl_tok));
+        assert!(!contents.contains(&bearer_tok));
+
+        let lines: Vec<Value> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["job_id"], "job-1");
+        assert_eq!(
+            lines[0]["text"],
+            "clone failed with [REDACTED] and [REDACTED]"
+        );
+        let parsed_json_line: Value =
+            serde_json::from_str(lines[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_json_line["line"], "token=[REDACTED]");
     }
 }
