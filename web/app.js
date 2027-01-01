@@ -290,7 +290,11 @@ function diffPath(file, format) {
   return { old: format(file.old_path), path: format(file.path), similarity: file.similarity ?? 0 };
 }
 
+const REVIEW_CLEANUPS = new WeakMap();
+
 function renderReviews(root, diff) {
+  REVIEW_CLEANUPS.get(root)?.();
+  REVIEW_CLEANUPS.delete(root);
   root.replaceChildren();
   if (!diff) {
     node(root, "p", "muted", t("noReviewDiff"));
@@ -351,13 +355,20 @@ function renderReviews(root, diff) {
   body.setAttribute("aria-labelledby", "reviewFile-heading");
   if (outdated) root.append(outdated);
   let mode = "unified";
+  let cleanupRows = null;
   const expanded = new Set();
+  REVIEW_CLEANUPS.set(root, () => {
+    cleanupRows?.();
+    cleanupRows = null;
+  });
   for (const button of [unified, split]) button.type = "button";
   unified.onclick = () => { mode = "unified"; paintFile(); };
   split.onclick = () => { mode = "split"; paintFile(); };
   fileSelect.onchange = paintFile;
 
   function paintFile() {
+    cleanupRows?.();
+    cleanupRows = null;
     unified.setAttribute("aria-pressed", String(mode === "unified"));
     split.setAttribute("aria-pressed", String(mode === "split"));
     const file = files[Number(fileSelect.value)] ?? files[0];
@@ -392,7 +403,7 @@ function renderReviews(root, diff) {
       const deletions = file.deletions ?? 0;
       node(body, "p", "", t("diffSummary", { additions, deletions }));
       const rows = reviewRows(file, mode, comments.get(file.path));
-      if (rows.length) windowRows(body, rows, mode);
+      if (rows.length) cleanupRows = windowRows(body, rows, mode);
       else node(body, "p", "muted", t("noTextChanges"));
     }
   }
@@ -473,61 +484,318 @@ function reviewRows(file, mode, comments) {
   return rows;
 }
 
+const NON_ASCII = /[^\x20-\x7E]/;
+
+function estimateTextChars(value) {
+  const text = String(value ?? "");
+  if (!NON_ASCII.test(text)) return text.length;
+  let width = text.length;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7e) width += 1;
+  }
+  if (text.search(BIDI) >= 0) {
+    for (const _ of text.matchAll(BIDI)) width += 8;
+  }
+  return width;
+}
+
+function estimateViewportChars(rows, mode) {
+  let maxFull = 0;
+  let maxSide = 0;
+  for (const row of rows) {
+    if ("header" in row) {
+      const width = estimateTextChars(row.header) + 4;
+      if (width > maxFull) maxFull = width;
+    } else if (row.comment) {
+      const width = estimateTextChars(row.anchor) + estimateTextChars(row.comment.author ?? t("reviewer")) +
+        estimateTextChars(row.comment.body ?? "") + 8;
+      if (width > maxFull) maxFull = width;
+    } else {
+      for (const entry of row.pair) {
+        if (!entry) continue;
+        const markExtra = entry.group_id == null ? 3 : 16;
+        const eofExtra = entry.no_newline_at_eof ? 28 : 0;
+        const width = 12 + markExtra + eofExtra + estimateTextChars(entry.text ?? "");
+        if (width > maxSide) maxSide = width;
+      }
+    }
+  }
+  return mode === "split" ? maxSide : Math.max(maxFull, maxSide);
+}
+
+function setIsolatedText(container, bdi, plainSpan, state, value) {
+  const text = String(value ?? t("unknown"));
+  if (text.search(BIDI) < 0) {
+    if (state.hasBidi) {
+      bdi.replaceChildren(plainSpan);
+      container.replaceChildren(bdi);
+      state.hasBidi = false;
+    }
+    if (state.text !== text) {
+      plainSpan.textContent = text;
+      state.text = text;
+    }
+  } else {
+    container.replaceChildren();
+    isolated(text)(container);
+    state.hasBidi = true;
+    state.text = null;
+  }
+}
+
+function createCellSlot(doc) {
+  const cell = doc.createElement("div");
+  cell.className = "diff-cell";
+  const sr = doc.createElement("span");
+  sr.className = "sr-only";
+  const num = doc.createElement("span");
+  num.className = "diff-number";
+  num.setAttribute("aria-hidden", "true");
+  const mark = doc.createElement("span");
+  mark.className = "diff-mark";
+  const codeEl = doc.createElement("code");
+  const bdi = doc.createElement("bdi");
+  bdi.setAttribute("dir", "auto");
+  const plainSpan = doc.createElement("span");
+  bdi.append(plainSpan);
+  codeEl.append(bdi);
+  const eof = doc.createElement("span");
+  eof.className = "diff-mark";
+  eof.textContent = t("noNewline");
+  cell.append(sr, num, codeEl);
+  return {
+    cell, sr, num, mark, codeEl, bdi, plainSpan, eof,
+    empty: false,
+    className: "diff-cell",
+    srText: "",
+    numText: "",
+    hasMark: false,
+    markText: "",
+    markHidden: false,
+    hasEof: false,
+    codeState: { hasBidi: false, text: "" },
+  };
+}
+
+function updateCellSlot(slot, entry, mode, side) {
+  if (!entry) {
+    if (!slot.empty) {
+      slot.cell.replaceChildren();
+      slot.cell.setAttribute("aria-hidden", "true");
+      slot.empty = true;
+      slot.hasMark = false;
+      slot.hasEof = false;
+    }
+    if (slot.className !== "diff-cell") {
+      slot.cell.className = "diff-cell";
+      slot.className = "diff-cell";
+    }
+    return;
+  }
+  const marker = LINE_LABELS.get(entry.kind);
+  const nextClass = marker ? `diff-cell diff-${entry.kind}` : "diff-cell";
+  if (slot.className !== nextClass) {
+    slot.cell.className = nextClass;
+    slot.className = nextClass;
+  }
+  const lineNumber = mode === "split" && side === 0 ? entry.old_line : entry.new_line ?? entry.old_line;
+  const lineLabel = mode === "unified" && entry.kind === "context" &&
+      entry.old_line != null && entry.new_line != null
+    ? t("contextBothLines", { old: entry.old_line, new: entry.new_line })
+    : t(marker?.[1] ?? "contextLine", { number: lineNumber ?? "" });
+  const nextSr = `${lineLabel}: `;
+  if (slot.srText !== nextSr) {
+    slot.sr.textContent = nextSr;
+    slot.srText = nextSr;
+  }
+  const number = mode === "split" ? (side === 0 ? entry.old_line : entry.new_line)
+    : `${entry.old_line ?? ""} ${entry.new_line ?? ""}`;
+  const nextNum = String(number ?? "");
+  if (slot.numText !== nextNum) {
+    slot.num.textContent = nextNum;
+    slot.numText = nextNum;
+  }
+  const hasMark = Boolean(marker);
+  if (hasMark) {
+    const label = ["+", "−"].includes(marker[0]) ? marker[0] : t(marker[0]);
+    const nextMarkText = entry.group_id == null ? label : t("moveGroup", { label, group: entry.group_id });
+    if (slot.markText !== nextMarkText) {
+      slot.mark.textContent = nextMarkText;
+      slot.markText = nextMarkText;
+    }
+    const nextMarkHidden = entry.group_id == null;
+    if (slot.markHidden !== nextMarkHidden) {
+      if (nextMarkHidden) slot.mark.setAttribute("aria-hidden", "true");
+      else slot.mark.removeAttribute?.("aria-hidden");
+      slot.markHidden = nextMarkHidden;
+    }
+  }
+  const hasEof = Boolean(entry.no_newline_at_eof);
+  if (slot.empty || slot.hasMark !== hasMark || slot.hasEof !== hasEof) {
+    if (slot.empty) {
+      slot.cell.removeAttribute?.("aria-hidden");
+      slot.empty = false;
+    }
+    const children = [slot.sr, slot.num];
+    if (hasMark) children.push(slot.mark);
+    children.push(slot.codeEl);
+    if (hasEof) children.push(slot.eof);
+    slot.cell.replaceChildren(...children);
+    slot.hasMark = hasMark;
+    slot.hasEof = hasEof;
+  }
+  setIsolatedText(slot.codeEl, slot.bdi, slot.plainSpan, slot.codeState, entry.text ?? "");
+}
+
+function createRowSlot(doc, cellCount) {
+  const el = doc.createElement("div");
+  el.className = "diff-row diff-lines";
+  const cells = Array.from({ length: cellCount }, () => createCellSlot(doc));
+  el.append(...cells.map(c => c.cell));
+  return {
+    el,
+    cells,
+    heading: null,
+    headingBdi: null,
+    headingSpan: null,
+    headingState: { hasBidi: false, text: null },
+    kind: "line",
+    rowIndex: -1,
+    offset: "",
+  };
+}
+
+function updateRowSlot(slot, doc, row, rowIndex, mode) {
+  const nextOffset = `translateY(${rowIndex * ROW_HEIGHT}px)`;
+  if (slot.offset !== nextOffset) {
+    slot.el.style.transform = nextOffset;
+    slot.offset = nextOffset;
+  }
+  if ("header" in row) {
+    if (slot.kind !== "header") {
+      if (!slot.heading) {
+        slot.heading = doc.createElement("h3");
+        slot.headingBdi = doc.createElement("bdi");
+        slot.headingBdi.setAttribute("dir", "auto");
+        slot.headingSpan = doc.createElement("span");
+        slot.headingBdi.append(slot.headingSpan);
+        slot.heading.append(slot.headingBdi);
+      }
+      slot.el.className = "diff-row diff-heading";
+      slot.el.replaceChildren(slot.heading);
+      slot.kind = "header";
+    }
+    setIsolatedText(slot.heading, slot.headingBdi, slot.headingSpan, slot.headingState, row.header);
+  } else if (row.comment) {
+    if (slot.kind !== "comment") {
+      slot.el.className = "diff-row review-comment";
+      slot.kind = "comment";
+    }
+    slot.el.replaceChildren();
+    appendMessage(slot.el, "anchoredComment", {
+      anchor: row.anchor, comment: parent => appendComment(parent, row.comment),
+    });
+  } else {
+    if (slot.kind !== "line") {
+      slot.el.className = "diff-row diff-lines";
+      slot.el.replaceChildren(...slot.cells.map(c => c.cell));
+      slot.kind = "line";
+    }
+    for (let side = 0; side < slot.cells.length; side++) {
+      updateCellSlot(slot.cells[side], row.pair[side], mode, side);
+    }
+  }
+  slot.rowIndex = rowIndex;
+}
+
 function windowRows(parent, rows, mode) {
+  if (!rows.length) return () => {};
+  const doc = parent.ownerDocument;
   const scroller = node(parent, "div", "diff-scroll");
   scroller.tabIndex = 0;
   scroller.setAttribute("role", "region");
   scroller.setAttribute("aria-label", t("diffRows"));
-  const before = node(scroller, "div", "");
-  const mounted = node(scroller, "div", mode === "split" ? "diff-split" : "");
-  const after = node(scroller, "div", "");
+  const mounted = node(scroller, "div", mode === "split" ? "diff-viewport diff-split" : "diff-viewport");
+  mounted.style.height = `${rows.length * ROW_HEIGHT}px`;
+  const minChars = estimateViewportChars(rows, mode);
+  if (mode !== "split" && minChars > 0) mounted.style.width = `max(100%, ${minChars}ch)`;
+  let hscroll = null;
+  let onHScroll = null;
+  let hFrameId = null;
+  if (mode === "split" && minChars > 0) {
+    hscroll = node(parent, "div", "diff-hscroll");
+    hscroll.setAttribute("aria-hidden", "true");
+    const spacer = node(hscroll, "div", "diff-hscroll-spacer");
+    spacer.style.width = `max(100%, ${minChars}ch)`;
+  }
+  const viewportHeight = scroller.clientHeight || 0;
+  const maxPool = viewportHeight > 0
+    ? Math.min(WINDOW_SIZE, Math.ceil(viewportHeight / ROW_HEIGHT) + OVERSCAN * 2)
+    : Math.min(WINDOW_SIZE, 80);
+  const poolSize = Math.min(rows.length, maxPool);
+  const cellCount = mode === "split" ? 2 : 1;
+  const pool = Array.from({ length: poolSize }, () => createRowSlot(doc, cellCount));
+  const initialFragment = doc.createDocumentFragment();
+  for (const slot of pool) initialFragment.append(slot.el);
+  mounted.append(initialFragment);
   let start = -1;
   function update() {
-    const next = Math.max(0, Math.min(rows.length - 1, Math.floor(scroller.scrollTop / ROW_HEIGHT) - OVERSCAN));
+    const maxStart = Math.max(0, rows.length - poolSize);
+    const next = Math.max(0, Math.min(maxStart, Math.floor(scroller.scrollTop / ROW_HEIGHT) - OVERSCAN));
     if (next === start) return;
     start = next;
-    const end = Math.min(rows.length, start + WINDOW_SIZE);
-    before.style.height = `${start * ROW_HEIGHT}px`;
-    after.style.height = `${(rows.length - end) * ROW_HEIGHT}px`;
-    const window = parent.ownerDocument.createDocumentFragment();
+    const end = start + poolSize;
     for (let i = start; i < end; i++) {
-      const row = rows[i];
-      if ("header" in row) isolated(row.header)(node(window, "h3", "diff-row diff-heading"));
-      else if (row.comment) appendMessage(node(window, "div", "diff-row review-comment"), "anchoredComment", {
-        anchor: row.anchor, comment: parent => appendComment(parent, row.comment),
-      });
-      else {
-        const line = node(window, "div", "diff-row diff-lines");
-        for (const [side, entry] of row.pair.entries()) {
-          const marker = LINE_LABELS.get(entry?.kind);
-          const cell = node(line, "div", marker ? `diff-cell diff-${entry.kind}` : "diff-cell");
-          if (!entry) {
-            cell.setAttribute("aria-hidden", "true");
-            continue;
-          }
-          const lineNumber = mode === "split" && side === 0 ? entry.old_line : entry.new_line ?? entry.old_line;
-          const lineLabel = mode === "unified" && entry.kind === "context" &&
-              entry.old_line != null && entry.new_line != null
-            ? t("contextBothLines", { old: entry.old_line, new: entry.new_line })
-            : t(marker?.[1] ?? "contextLine", { number: lineNumber ?? "" });
-          node(cell, "span", "sr-only", `${lineLabel}: `);
-          const number = mode === "split" ? (side === 0 ? entry.old_line : entry.new_line)
-            : `${entry.old_line ?? ""} ${entry.new_line ?? ""}`;
-          node(cell, "span", "diff-number", number ?? "").setAttribute("aria-hidden", "true");
-          if (marker) {
-            const label = ["+", "−"].includes(marker[0]) ? marker[0] : t(marker[0]);
-            const mark = node(cell, "span", "diff-mark", entry.group_id == null ? label : t("moveGroup", { label, group: entry.group_id }));
-            if (entry.group_id == null) mark.setAttribute("aria-hidden", "true");
-          }
-          isolated(entry.text ?? "")(node(cell, "code", ""));
-          if (entry.no_newline_at_eof) node(cell, "span", "diff-mark", t("noNewline"));
-        }
-      }
+      const slot = pool[i % poolSize];
+      if (slot.rowIndex === i) continue;
+      updateRowSlot(slot, doc, rows[i], i, mode);
     }
-    mounted.replaceChildren(window);
   }
-  scroller.addEventListener("scroll", update, { passive: true });
+  const scheduleFrame = typeof requestAnimationFrame === "function" ? requestAnimationFrame : null;
+  const cancelFrame = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : null;
+  let frameId = null;
+  function onScroll() {
+    if (!scheduleFrame) {
+      update();
+      return;
+    }
+    if (frameId !== null) return;
+    frameId = scheduleFrame(() => {
+      frameId = null;
+      update();
+    });
+  }
+  scroller.addEventListener("scroll", onScroll, { passive: true });
+  if (hscroll) {
+    const syncHScroll = () => {
+      mounted.style.setProperty?.("--diff-scroll-x", `${hscroll.scrollLeft}px`);
+    };
+    onHScroll = () => {
+      if (!scheduleFrame) {
+        syncHScroll();
+        return;
+      }
+      if (hFrameId !== null) return;
+      hFrameId = scheduleFrame(() => {
+        hFrameId = null;
+        syncHScroll();
+      });
+    };
+    hscroll.addEventListener("scroll", onHScroll, { passive: true });
+  }
   update();
+  return function cleanup() {
+    scroller.removeEventListener?.("scroll", onScroll);
+    if (hscroll && onHScroll) hscroll.removeEventListener?.("scroll", onHScroll);
+    if (frameId !== null && cancelFrame) {
+      cancelFrame(frameId);
+      frameId = null;
+    }
+    if (hFrameId !== null && cancelFrame) {
+      cancelFrame(hFrameId);
+      hFrameId = null;
+    }
+  };
 }
 
 const REPO_STATES = { active: "repoStateActive", archived: "repoStateArchived", deleted: "repoStateDeleted" };

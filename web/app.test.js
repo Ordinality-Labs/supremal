@@ -560,9 +560,11 @@ class Element {
   set innerHTML(_) { assert.fail("Reviews must not parse HTML"); }
   insertAdjacentHTML() { assert.fail("Reviews must not parse HTML"); }
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  removeAttribute(name) { this.attributes.delete(name); }
   set src(value) { this.setAttribute("src", value); }
   get src() { return this.attributes.get("src"); }
   addEventListener(name, callback) { this.listeners.set(name, callback); }
+  removeEventListener(name, callback) { if (this.listeners.get(name) === callback) this.listeners.delete(name); }
   querySelector(tag) { return nodes(this, el => el.tagName === tag)[0]; }
   focus() { dom.activeElement = this; }
 }
@@ -763,4 +765,116 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     t.diagnostic(`${name} DOM projection p95: ${p95.toFixed(1)} ms`);
     assert.ok(p95 < 1000);
   }
+});
+
+test("Reviews recycles mounted diff row nodes in place across scroll steps and mixed row kinds", () => {
+  const lines = Array.from({ length: 300 }, (_, i) => {
+    if (i % 40 === 0) return { kind: "removed", old_line: i + 1, text: `old ${i + 1}\u202E`, no_newline_at_eof: i === 280 };
+    if (i % 40 === 1) return { kind: "added", new_line: i + 1, text: `new ${i + 1}` };
+    return { kind: "context", old_line: i + 1, new_line: i + 1, text: `ctx ${i + 1}` };
+  });
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([textFile("recycle.rs", lines)], {
+    comments: [
+      { author: "Alice", body: "early note", placement: { kind: "current", path: "recycle.rs", line: 2, side: "new" } },
+      { author: "Bob", body: "deep note", placement: { kind: "current", path: "recycle.rs", line: 202, side: "new" } },
+    ],
+  }));
+  const scroller = withClass(root, "diff-scroll")[0];
+  const initialRows = withClass(root, "diff-row");
+  assert.ok(initialRows.length > 0 && initialRows.length <= 80);
+  assert.match(scroller.textContent, /early note/);
+  assert.match(scroller.textContent, /U\+202E/);
+
+  scroller.scrollTop = 200 * 28;
+  scroller.listeners.get("scroll")();
+  const scrolledRows = withClass(root, "diff-row");
+  assert.equal(scrolledRows.length, initialRows.length);
+  for (let i = 0; i < initialRows.length; i++) {
+    assert.equal(scrolledRows[i], initialRows[i], `row slot ${i} should be reused in place`);
+  }
+  assert.match(scroller.textContent, /deep note/);
+  assert.doesNotMatch(scroller.textContent, /early note/);
+  assert.doesNotMatch(scroller.textContent, /[\u202E]/);
+
+  // Switch to Split mode and verify recycling across empty cells as well.
+  button(root, "Split").onclick();
+  const splitScroller = withClass(root, "diff-scroll")[0];
+  const splitRows = withClass(root, "diff-row");
+  splitScroller.scrollTop = 180 * 28;
+  splitScroller.listeners.get("scroll")();
+  const splitScrolledRows = withClass(root, "diff-row");
+  assert.equal(splitScrolledRows.length, splitRows.length);
+  for (let i = 0; i < splitRows.length; i++) {
+    assert.equal(splitScrolledRows[i], splitRows[i], `split row slot ${i} should be reused in place`);
+  }
+  assert.match(splitScroller.textContent, /deep note/);
+});
+
+test("Reviews throttles scroll updates with requestAnimationFrame and cleans up on view transitions", t => {
+  const scheduled = new Map();
+  let nextId = 1;
+  const canceled = [];
+  const prevRaf = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
+  const prevCancel = Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame");
+  Object.defineProperty(globalThis, "requestAnimationFrame", {
+    value: cb => { const id = nextId++; scheduled.set(id, cb); return id; },
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "cancelAnimationFrame", {
+    value: id => { canceled.push(id); scheduled.delete(id); },
+    configurable: true,
+  });
+  t.after(() => {
+    if (prevRaf) Object.defineProperty(globalThis, "requestAnimationFrame", prevRaf);
+    else delete globalThis.requestAnimationFrame;
+    if (prevCancel) Object.defineProperty(globalThis, "cancelAnimationFrame", prevCancel);
+    else delete globalThis.cancelAnimationFrame;
+  });
+
+  const lines = Array.from({ length: 400 }, (_, i) => ({ kind: "added", new_line: i + 1, text: `row-${i + 1}` }));
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([
+    textFile("first.rs", lines),
+    textFile("second.rs", lines, { collapsed_by_default: true }),
+  ]));
+  const scroller = withClass(root, "diff-scroll")[0];
+  const initialRows = withClass(root, "diff-row");
+
+  // Multiple scroll events before rAF fires should coalesce into one frame callback.
+  scroller.scrollTop = 100 * 28;
+  scroller.listeners.get("scroll")();
+  scroller.scrollTop = 250 * 28;
+  scroller.listeners.get("scroll")();
+  assert.equal(scheduled.size, 1);
+  assert.doesNotMatch(scroller.textContent, /row-260/);
+
+  const [[frameId, callback]] = [...scheduled.entries()];
+  scheduled.delete(frameId);
+  callback();
+  assert.match(scroller.textContent, /row-260/);
+  assert.deepEqual(withClass(root, "diff-row"), initialRows);
+
+  // Pending rAF and scroll listener are cleaned up when switching modes or files.
+  scroller.scrollTop = 300 * 28;
+  scroller.listeners.get("scroll")();
+  assert.equal(scheduled.size, 1);
+  button(root, "Split").onclick();
+  assert.equal(scheduled.size, 0);
+  assert.equal(canceled.length, 1);
+  assert.equal(scroller.listeners.has("scroll"), false);
+
+  // Switching to a collapsed derived file cleans up the split scroller listener too.
+  const splitScroller = withClass(root, "diff-scroll")[0];
+  assert.equal(splitScroller.listeners.has("scroll"), true);
+  selectFile(root, 1);
+  assert.equal(splitScroller.listeners.has("scroll"), false);
+});
+
+test("diff stylesheet removes per-cell horizontal scrollbars and applies CSS containment", () => {
+  const cellCodeRule = css.match(/\.diff-cell code\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.ok(cellCodeRule, "expected .diff-cell code rule");
+  assert.doesNotMatch(cellCodeRule, /overflow-x:\s*(auto|scroll)/);
+  assert.match(css, /\.diff-viewport\s*\{[^}]*contain:\s*[^;}]*layout[^;}]*style/);
+  assert.match(css, /\.diff-row\s*\{[^}]*contain:\s*[^;}]*layout[^;}]*style/);
 });

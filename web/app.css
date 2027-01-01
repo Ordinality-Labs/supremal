@@ -143,14 +143,20 @@ dd { margin: 0; }
 .review-image { margin: 0; }
 .review-image img { display: block; max-inline-size: 100%; max-block-size: 24rem; }
 .diff-scroll { min-inline-size: 0; inline-size: 100%; block-size: min(55vh, 32rem); overflow: auto; overflow-anchor: none; border: 1px solid var(--border); }
-.diff-row { height: 28px; line-height: 28px; white-space: pre; }
-.diff-heading, .diff-row.review-comment { overflow: auto hidden; scrollbar-width: thin; white-space: pre; }
+.diff-viewport { position: relative; min-inline-size: 100%; contain: layout style paint; }
+.diff-viewport.diff-split { inline-size: 100%; }
+.diff-hscroll { inline-size: 100%; overflow-x: auto; overflow-y: hidden; }
+.diff-hscroll-spacer { block-size: 1px; }
+.diff-row { position: absolute; inset-block-start: 0; inset-inline-start: 0; inline-size: 100%; height: 28px; line-height: 28px; white-space: pre; contain: layout style paint; }
+.diff-heading, .diff-row.review-comment { white-space: pre; }
 .diff-heading, .review-comment { background: var(--inset); padding-inline: var(--space-2); unicode-bidi: plaintext; }
 .review-comment:not(.diff-row) { white-space: pre-wrap; }
 .diff-lines { display: grid; grid-template-columns: minmax(0, 1fr); }
 .diff-split .diff-lines { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.diff-cell { display: flex; gap: var(--space-1); overflow: hidden; }
-.diff-cell code { min-inline-size: 0; overflow-x: auto; scrollbar-width: thin; unicode-bidi: plaintext; }
+.diff-cell { display: flex; gap: var(--space-1); min-inline-size: 0; }
+.diff-cell code { min-inline-size: 0; unicode-bidi: plaintext; }
+.diff-split .diff-cell code { flex: 1 1 0; overflow: clip; }
+.diff-split .diff-cell code > bdi { display: inline-block; transform: translateX(calc(-1 * var(--diff-scroll-x, 0px))); }
 .diff-number { color: var(--muted); min-inline-size: 4rem; text-align: end; font-family: var(--font-mono); }
 .diff-mark { font-weight: 700; }
 .diff-added, .diff-moved_to { border-inline-start: 3px solid var(--positive); padding-inline-start: 2px; }
