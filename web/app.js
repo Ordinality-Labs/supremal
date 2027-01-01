@@ -96,7 +96,11 @@ function notice(key, glyph, tone, detail, retry = false) {
   return `<div class="notice state-${tone}">${label([key, glyph, tone])}<p>${detail}</p>${retry ? `<button type="button" class="retry">${t("retry")}</button>` : ""}</div>`;
 }
 
-function viewStatus(data, { offline = false, loading = false } = {}, formatSource = safeText) {
+function viewStatus(data, { auth = false, offline = false, loading = false } = {}, formatSource = safeText) {
+  if (auth) {
+    const lastKnown = data && data.data_status !== "empty";
+    return ["sessionExpired", "×", "negative", t(lastKnown ? "sessionExpiredCached" : "sessionExpiredEmpty"), false];
+  }
   if (offline || data?.data_status === "offline") {
     const lastKnown = data && data.data_status !== "empty";
     return ["offline", "×", "negative", t(lastKnown ? "offlineCached" : "offlineEmpty"), true];
@@ -603,7 +607,7 @@ function start() {
   const paletteFocus = [search, characterShortcuts, closeButton];
   const cache = new Map();
   const pending = new Map();
-  const failures = new Set();
+  const failures = new Map();
   const renderers = [renderLanding, renderTrunk];
   const repoIndex = tabs.findIndex(tab => tab.dataset.view === "repositories");
   let repositoryRequestPending = false;
@@ -628,8 +632,10 @@ function start() {
     const retryWasFocused = oldRetry && document.activeElement === oldRetry;
     const reviews = tabs[active].dataset.view === "reviews";
     const repositories = active === repoIndex;
+    const failure = failures.get(active);
     const markup = renderStatus((reviews || repositories) && data ? { data_status: "ready" } : data, {
-      offline: !navigator.onLine || failures.has(active),
+      auth: failure === "auth",
+      offline: failure === "offline",
       loading: pending.has(active),
     });
     if (status.innerHTML !== markup) status.innerHTML = markup;
@@ -663,7 +669,7 @@ function start() {
       const url = index === repoIndex ? "/api/repos?include_deleted=true" : `/api/v1/views/${tabs[index].dataset.view}`;
       const response = await fetch(url, { cache: "no-store" });
       if (!response.ok) {
-        failures.add(index);
+        failures.set(index, response.status === 401 || response.status === 403 ? "auth" : "offline");
         return;
       }
       const data = await response.json();
@@ -676,17 +682,19 @@ function start() {
       } else cache.set(index, index === repoIndex ? { ...data.data, data_status: "ready" } : data);
       failures.delete(index);
     } catch {
-      failures.add(index);
+      failures.set(index, "offline");
     } finally {
       pending.delete(index);
       done.resolve();
       if (index === active) {
         paint();
         const data = cache.get(index);
-        const offline = !navigator.onLine || failures.has(index);
-        const status = viewStatus(data, { offline }, plainText);
+        const failure = failures.get(index);
+        const auth = failure === "auth";
+        const offline = failure === "offline";
+        const status = viewStatus(data, { auth, offline }, plainText);
         const view = t(tabs[index].dataset.view);
-        const complete = t(offline || data?.data_status === "offline"
+        const complete = t(auth || offline || data?.data_status === "offline"
           ? (refresh ? "viewRefreshFailed" : "viewLoadFailed")
           : (refresh ? "viewRefreshed" : "viewLoaded"), { view });
         if (status) {
@@ -918,7 +926,6 @@ function start() {
     panels[active].focus();
   });
   window.addEventListener("hashchange", fromHash);
-  window.addEventListener("offline", paint);
   window.addEventListener("online", () => load(active));
   fromHash();
 }

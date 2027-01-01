@@ -256,10 +256,11 @@ test("view landmarks, section headings, live regions and accessibility styles ar
   assert.match(css, /forced-colors: active.*outline-color: Highlight.*CanvasText.*ButtonBorder/s);
 });
 
-function keyboardFixture(t, views = { landing, trunk }) {
+function keyboardFixture(t, views = { landing, trunk }, { onLine = true } = {}) {
   const elements = new Map();
   const calls = [];
   let fail = false;
+  let nextStatus = 200;
   class Element {
     constructor(id = "", parent, editable = false) {
       this.id = id;
@@ -348,9 +349,10 @@ function keyboardFixture(t, views = { landing, trunk }) {
   const fetch = async url => {
     calls.push(url);
     const key = url.startsWith("/api/repos?") ? "repositories" : url.split("/").at(-1);
-    return { ok: !fail, json: async () => structuredClone(views[key] ?? null) };
+    const status = fail ? 503 : nextStatus;
+    return { ok: status >= 200 && status < 300, status, json: async () => structuredClone(views[key] ?? null) };
   };
-  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine: true }, fetch })) {
+  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine }, fetch })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
@@ -358,9 +360,10 @@ function keyboardFixture(t, views = { landing, trunk }) {
   tabs[0].focus();
   start();
   return {
-    get: document.getElementById, document, skip, calls, location,
+    get: document.getElementById, document, window, skip, calls, location,
     makeEditable: () => new Element("", document, true),
     rejectNext: () => { fail = true; },
+    setStatus: code => { fail = false; nextStatus = code; },
     settle: () => new Promise(resolve => setImmediate(resolve)),
     key: (target, key, options) => target.dispatch("keydown", { key, ...options }),
   };
@@ -380,6 +383,65 @@ test("loading and refreshing announce empty, partial, and offline observations",
   key(get("landing-tab"), "r");
   await settle();
   assert.match(live.textContent, /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
+});
+
+test("HTTP 401 and 403 show session-expired notices without Retry and clear on 200 OK", async t => {
+  assert.match(renderStatus(landing, { auth: true }), /state-negative.*×<\/span> Session expired.*last-known observations.*sup ui/s);
+  assert.doesNotMatch(renderStatus(landing, { auth: true }), /class="retry"|Retry/);
+  assert.match(renderStatus(undefined, { auth: true }), /state-negative.*×<\/span> Session expired.*sup ui/s);
+  assert.doesNotMatch(renderStatus(undefined, { auth: true }), /class="retry"|Retry/);
+  assert.match(renderStatus({ data_status: "empty" }, { auth: true }), /state-negative.*×<\/span> Session expired.*sup ui/s);
+
+  for (const code of [401, 403]) {
+    const { get, key, setStatus, settle } = keyboardFixture(t);
+    const panel = get("landing-panel");
+    const status = panel.querySelector(".view-status");
+    const content = panel.querySelector(".content");
+    const live = get("live-announcer");
+    await settle();
+    assert.equal(status.innerHTML, "");
+    assert.match(content.innerHTML, /INC-42/);
+
+    setStatus(code);
+    key(get("landing-tab"), "r");
+    await settle();
+    assert.match(status.innerHTML, /state-negative.*Session expired.*last-known observations.*sup ui/s);
+    assert.doesNotMatch(status.innerHTML, /class="retry"|Retry/);
+    assert.match(content.innerHTML, /INC-42/);
+    assert.match(live.textContent, /Could not refresh Landing observations\. Session expired\./);
+
+    setStatus(200);
+    key(get("landing-tab"), "r");
+    await settle();
+    assert.equal(status.innerHTML, "");
+    assert.equal(live.textContent, "Landing observations refreshed.");
+  }
+});
+
+test("loopback UI stays online when navigator.onLine is false and ignores window offline events", async t => {
+  const { get, window, settle } = keyboardFixture(t, { landing, trunk }, { onLine: false });
+  const panel = get("landing-panel");
+  const status = panel.querySelector(".view-status");
+  const content = panel.querySelector(".content");
+  const live = get("live-announcer");
+  await settle();
+  assert.equal(status.innerHTML, "");
+  assert.match(content.innerHTML, /INC-42/);
+  assert.equal(live.textContent, "Landing observations loaded.");
+  assert.equal(window.listeners.has("offline"), false);
+  window.dispatch("offline");
+  assert.equal(status.innerHTML, "");
+});
+
+test("CSS bounds .change timestamp column for UTC mode and scopes overflow-wrap: anywhere", () => {
+  assert.match(css, /\.change\s*\{[^}]*grid-template-columns:\s*minmax\(8rem,\s*1fr\)\s+minmax\(10rem,\s*2fr\)\s+minmax\(10rem,\s*14rem\)/);
+  assert.doesNotMatch(css, /\.change\s*\{[^}]*minmax\(10rem,\s*auto\)/);
+  assert.match(css, /\.change\s*>\s*div\s*\{[^}]*min-width:\s*0/);
+  assert.match(css, /\.change\s+\.utc[^{]*\{[^}]*display:\s*block/);
+  assert.match(css, /@media\s*\(max-width:\s*42rem\)\s*\{[^}]*\.change\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);/s);
+  assert.match(css, /\[role="tabpanel"\],\s*\.diff\s*\{[^}]*overflow-wrap:\s*break-word/);
+  assert.doesNotMatch(css, /\[role="tabpanel"\][^{]*\{[^}]*overflow-wrap:\s*anywhere/);
+  assert.match(css, /code,\s*\.history-mark,\s*\.review-path,\s*\.review-revisions,\s*\.diff-line code\s*\{\s*overflow-wrap:\s*anywhere;\s*\}/);
 });
 
 test("keyboard palette filters commands, tracks selection, traps focus and runs the selected action", async t => {
