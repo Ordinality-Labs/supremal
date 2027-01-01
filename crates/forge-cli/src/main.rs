@@ -5,6 +5,7 @@ use forge_server::views::{self, redact_secrets};
 use forge_store::{SqliteStore, StorageConfig};
 
 mod auth;
+mod browse;
 mod budget;
 mod claim;
 mod classify;
@@ -17,6 +18,7 @@ mod profile;
 mod refresh;
 mod rehearsal;
 mod rehearse;
+mod repo;
 mod reproduce;
 mod result;
 mod review;
@@ -56,6 +58,7 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "auth" => return auth::run(&args[1..]),
+        "browse" => return browse::run(&args[1..]),
         "budget" => return budget::run(&args[1..]),
         "classify" => return classify::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
@@ -64,6 +67,7 @@ fn main() -> ExitCode {
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
         "result" => return result::run(&args[1..]),
+        "repo" => return repo::run(&args[1..]),
         "reproduce" => return reproduce::run(&args[1..]),
         "reviews" => return review::run(&args[1..]),
         "route-sim" => return routing::run(&args[1..]),

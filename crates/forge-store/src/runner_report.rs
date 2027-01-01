@@ -108,7 +108,9 @@ mod tests {
         let old = SqliteStore::open(&db).unwrap();
         old.conn
             .execute_batch(
-                "DROP TABLE IF EXISTS mirror_remote_refs;
+                "DROP TABLE IF EXISTS hosted_repo_redirects;
+              DROP TABLE IF EXISTS hosted_repos;
+              DROP TABLE IF EXISTS mirror_remote_refs;
               DROP TABLE IF EXISTS mirror_retained_commits;
               DROP TABLE IF EXISTS repository_mirrors;
               DROP TABLE IF EXISTS push_outbox;
