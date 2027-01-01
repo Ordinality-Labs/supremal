@@ -216,3 +216,52 @@ fn sup_mcp_uses_session_identity_and_shares_cli_claims() {
     assert_eq!(data(6)["released"], true);
     assert_eq!(store.run("claims", &[], 0), json!({"claims":[]}));
 }
+
+#[test]
+fn sup_claims_reads_missing_readonly_and_writer_locked_databases() {
+    let store = TestStore::new("readonly");
+    let db = store.0.join("claims.db");
+
+    assert_eq!(store.run("claims", &[], 0), json!({"claims": []}));
+    assert!(!db.exists());
+
+    store.run("delegate", ISSUE, 0);
+    let claim = store.run("claim", CLAIM, 0);
+
+    let writer = forge_store::SqliteStore::open(&db).unwrap();
+    assert_eq!(store.run("claims", &[], 0)["claims"], json!([claim]));
+    drop(writer);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = std::fs::metadata(&db).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&db, perms).unwrap();
+    }
+    assert_eq!(store.run("claims", &[], 0)["claims"], json!([claim]));
+    for suffix in ["", "-wal", "-shm"] {
+        let mut candidate = db.as_os_str().to_os_string();
+        candidate.push(suffix);
+        let candidate = PathBuf::from(candidate);
+        if candidate.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+            #[cfg(not(unix))]
+            {
+                let mut perms = std::fs::metadata(&candidate).unwrap().permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                std::fs::set_permissions(&candidate, perms).unwrap();
+            }
+        }
+    }
+}

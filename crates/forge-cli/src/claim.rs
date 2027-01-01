@@ -104,8 +104,22 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
     if values.len() != claims::arguments(command).len() {
         return Err(Usage);
     }
-    let mut store =
-        SqliteStore::open_claims(store.unwrap_or(DEFAULT_STORE_PATH)).map_err(|_| Store)?;
+    let store_path = Path::new(store.unwrap_or(DEFAULT_STORE_PATH));
+    if command == "claims" {
+        if !store_path.try_exists().map_err(|_| Store)? {
+            return Ok(Some(serde_json::json!({"claims": []})));
+        }
+        let mut store = SqliteStore::open_claims_readonly(store_path).map_err(|_| Store)?;
+        return claims::dispatch(
+            &mut store,
+            actor,
+            command,
+            &Value::Object(values),
+            claims::now_ms,
+        )
+        .map(Some);
+    }
+    let mut store = SqliteStore::open_claims(store_path).map_err(|_| Store)?;
     if command == "mcp" {
         let session = ClaimSession::new(store, actor);
         let mut session = if let Some(path) = events {
