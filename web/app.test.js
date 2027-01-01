@@ -719,7 +719,7 @@ test("Reviews labels real diff sections and lines, and isolates bidi controls in
   assert.doesNotMatch(root.textContent, /[\u202E\u200F\u2066]/);
 });
 
-test("Reviews announces both sides of unified context and the corresponding split line numbers", () => {
+test("Reviews announces unified context and deduplicates split context rows", () => {
   const root = dom.createElement("main");
   renderReviews(root, comparison([textFile("context.rs", [
     { kind: "context", old_line: 3, new_line: 5, text: "retained" },
@@ -729,7 +729,166 @@ test("Reviews announces both sides of unified context and the corresponding spli
   assert.deepEqual(labels(), ["Context, old line 3, new line 5: ", "Context line 6: "]);
   assert.ok(withClass(root, "diff-number").every(el => el.attributes.get("aria-hidden") === "true"));
   button(root, "Split").onclick();
-  assert.deepEqual(labels().slice(0, 2), ["Context line 3: ", "Context line 5: "]);
+  assert.deepEqual(labels(), ["Context, old line 3, new line 5: ", "Context line 6: "]);
+  const splitCodeRows = withClass(root, "diff-lines");
+  assert.equal(splitCodeRows.length, 2);
+  for (const row of splitCodeRows) {
+    assert.equal(row.children.length, 2);
+    assert.equal(row.children[0].attributes.get("role"), "gridcell");
+    assert.equal(row.children[0].attributes.get("aria-hidden"), undefined);
+    assert.equal(row.children[1].attributes.get("aria-hidden"), "true");
+    assert.equal(row.children[1].querySelector("code").textContent, row.children[0].querySelector("code").textContent);
+  }
+});
+
+test("Reviews exposes ARIA grid semantics with persistent column headers in unified and split modes", () => {
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([textFile("grid.rs", [
+    { kind: "removed", old_line: 1, text: "old" },
+    { kind: "added", new_line: 1, text: "new" },
+  ])], {
+    comments: [{ author: "Ada", body: "looks good", placement: { kind: "current", path: "grid.rs", line: 1, side: "new" } }],
+  }));
+  const grid = withClass(root, "diff-scroll")[0];
+  assert.equal(grid.attributes.get("role"), "grid");
+  assert.equal(grid.attributes.get("aria-rowcount"), "5");
+  assert.equal(grid.attributes.get("aria-colcount"), "1");
+  const header = withClass(root, "diff-header")[0];
+  assert.equal(header.attributes.get("role"), "row");
+  assert.equal(header.attributes.get("aria-rowindex"), "1");
+  assert.deepEqual(header.children.map(el => [el.attributes.get("role"), el.attributes.get("aria-colindex"), el.textContent]), [
+    ["columnheader", "1", "Diff"],
+  ]);
+  const rows = withClass(root, "diff-row");
+  assert.deepEqual(rows.map(el => [el.attributes.get("role"), el.attributes.get("aria-rowindex")]), [
+    ["row", "2"], ["row", "3"], ["row", "4"], ["row", "5"],
+  ]);
+  for (const row of rows) {
+    const cell = nodes(row, el => el.attributes.get("role") === "gridcell")[0];
+    assert.ok(cell);
+    assert.equal(cell.attributes.get("aria-colindex"), "1");
+  }
+  button(root, "Split").onclick();
+  const splitGrid = withClass(root, "diff-scroll")[0];
+  assert.equal(splitGrid.attributes.get("role"), "grid");
+  assert.equal(splitGrid.attributes.get("aria-rowcount"), "4");
+  assert.equal(splitGrid.attributes.get("aria-colcount"), "2");
+  const splitHeader = withClass(root, "diff-header")[0];
+  assert.deepEqual(splitHeader.children.map(el => [el.attributes.get("role"), el.attributes.get("aria-colindex"), el.textContent]), [
+    ["columnheader", "1", "Old"],
+    ["columnheader", "2", "New"],
+  ]);
+  const splitLineRow = withClass(root, "diff-lines")[0];
+  assert.equal(splitLineRow.attributes.get("aria-rowindex"), "3");
+  assert.deepEqual(splitLineRow.children.map(el => [el.attributes.get("role"), el.attributes.get("aria-colindex")]), [
+    ["gridcell", "1"], ["gridcell", "2"],
+  ]);
+  const splitPress = k => splitGrid.listeners.get("keydown")({ key: k, preventDefault() {} });
+  splitLineRow.children[0].focus();
+  splitGrid.listeners.get("focusin")({ target: splitLineRow.children[0] });
+  assert.equal(dom.activeElement, splitLineRow.children[0]);
+  splitPress("ArrowRight");
+  assert.equal(dom.activeElement, splitLineRow.children[1]);
+  assert.equal(splitLineRow.children[1].tabIndex, 0);
+  assert.equal(splitLineRow.children[0].tabIndex, -1);
+  splitPress("ArrowLeft");
+  assert.equal(dom.activeElement, splitLineRow.children[0]);
+  assert.equal(splitLineRow.children[0].tabIndex, 0);
+  assert.equal(splitLineRow.children[1].tabIndex, -1);
+});
+
+test("Reviews consolidates move-group speech and separates EOF notices with punctuation and whitespace", () => {
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([textFile("moves.rs", [
+    { kind: "moved_from", old_line: 3, text: "before", group_id: 7 },
+    { kind: "moved_to", new_line: 5, text: "after", group_id: 7, no_newline_at_eof: true },
+  ])]));
+  const fromCell = withClass(root, "diff-moved_from")[0];
+  const toCell = withClass(root, "diff-moved_to")[0];
+  assert.deepEqual(withClass(fromCell, "sr-only").map(el => el.textContent), ["Moved from line 3, group 7: "]);
+  assert.deepEqual(withClass(toCell, "sr-only").map(el => el.textContent), ["Moved to line 5, group 7: ", ". "]);
+  assert.equal(withClass(fromCell, "diff-mark")[0].attributes.get("aria-hidden"), "true");
+  assert.equal(withClass(toCell, "diff-mark")[0].attributes.get("aria-hidden"), "true");
+  assert.match(toCell.textContent, /after\. No newline at end of file$/);
+});
+
+test("Reviews supports roving keyboard paging, hunk jumps, live announcements, and focus preservation on 10,000 lines", async t => {
+  const hunk1Lines = Array.from({ length: 5000 }, (_, i) => ({ kind: "added", new_line: i + 1, text: `first ${i + 1}` }));
+  const hunk2Lines = Array.from({ length: 5000 }, (_, i) => ({ kind: "removed", old_line: i + 1, text: `second ${i + 1}` }));
+  const largeDiff = comparison([{
+    path: "huge.rs",
+    file_kind: "text",
+    hunks: [
+      { header: "@@ -0,0 +1,5000 @@", lines: hunk1Lines },
+      { header: "@@ -1,5000 +5001,0 @@", lines: hunk2Lines },
+    ],
+  }]);
+  const views = { landing, trunk, reviews: largeDiff };
+  const { get, key, settle } = keyboardFixture(t, views);
+  const content = get("reviews-panel").querySelector(".content");
+  const root = { get children() { return content.children; }, className: "" };
+  const live = get("live-announcer");
+  key(get("landing-tab"), "3");
+  await settle();
+
+  const scroller = withClass(root, "diff-scroll")[0];
+  const gridCells = () => nodes(scroller, el => el.attributes.get("role") === "gridcell");
+  const press = k => scroller.listeners.get("keydown")({ key: k, preventDefault() {} });
+
+  assert.equal(scroller.attributes.get("aria-rowcount"), "10003");
+  assert.equal(gridCells().filter(c => c.tabIndex === 0).length, 1);
+  gridCells()[0].focus();
+  assert.equal(dom.activeElement.attributes.get("data-row-index"), "0");
+
+  press("ArrowDown");
+  assert.equal(dom.activeElement.attributes.get("data-row-index"), "1");
+  press("PageDown");
+  assert.equal(dom.activeElement.attributes.get("data-row-index"), "21");
+  press("PageUp");
+  assert.equal(dom.activeElement.attributes.get("data-row-index"), "1");
+
+  button(root, "Next window").onclick();
+  assert.equal(dom.activeElement.attributes.get("data-row-index"), "120");
+  assert.match(live.textContent, /Showing rows \d+ to \d+ of 10002\./);
+  assert.equal(gridCells().filter(c => c.tabIndex === 0).length, 1);
+
+  button(root, "Previous window").onclick();
+  assert.equal(dom.activeElement.attributes.get("data-row-index"), "0");
+  assert.match(live.textContent, /Showing rows 1 to 120 of 10002\./);
+
+  button(root, "Next hunk").onclick();
+  assert.equal(dom.activeElement.attributes.get("data-row-index"), "5001");
+  assert.equal(dom.activeElement.textContent, "@@ -1,5000 +5001,0 @@");
+  assert.equal(live.textContent, "Hunk 2 of 2, row 5002 of 10002.");
+
+  button(root, "Previous hunk").onclick();
+  assert.equal(dom.activeElement.attributes.get("data-row-index"), "0");
+  assert.equal(live.textContent, "Hunk 1 of 2, row 1 of 10002.");
+
+  press("End");
+  assert.equal(dom.activeElement.attributes.get("data-row-index"), "10001");
+  assert.match(dom.activeElement.textContent, /second 5000/);
+
+  // Focus is preserved across scroll-triggered window replacement
+  scroller.scrollTop = 3000 * 28;
+  scroller.listeners.get("scroll")();
+  assert.ok(gridCells().includes(dom.activeElement));
+  assert.equal(dom.activeElement.tabIndex, 0);
+
+  press("Home");
+  assert.equal(dom.activeElement.attributes.get("data-row-index"), "0");
+  assert.equal(dom.activeElement.textContent, "@@ -0,0 +1,5000 @@");
+
+  // Split mode supports ArrowLeft / ArrowRight across columns
+  button(root, "Split").onclick();
+  const splitScroller = withClass(root, "diff-scroll")[0];
+  const splitPress = k => splitScroller.listeners.get("keydown")({ key: k, preventDefault() {} });
+  const splitCells = () => nodes(splitScroller, el => el.attributes.get("role") === "gridcell");
+  splitCells()[0].focus();
+  splitPress("ArrowDown");
+  assert.equal(dom.activeElement.attributes.get("aria-colindex"), "2");
+  splitPress("ArrowLeft");
+  assert.equal(dom.activeElement.attributes.get("aria-colindex"), "2");
 });
 
 test("500 files and 10,000 lines mount bounded windows in under one second p95", t => {

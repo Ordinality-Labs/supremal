@@ -240,10 +240,12 @@ function filterCommands(commands, value) {
 const ROW_HEIGHT = 28;
 const WINDOW_SIZE = 120;
 const OVERSCAN = 12;
+const PAGE_STEP = 20;
 const RASTER_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif"]);
 const LINE_LABELS = new Map([
   ["added", ["+", "addedLine"]], ["removed", ["−", "removedLine"]],
-  ["moved_from", ["movedFrom", "movedFromLine"]], ["moved_to", ["movedTo", "movedToLine"]],
+  ["moved_from", ["movedFrom", "movedFromLine", "movedFromGroupLine"]],
+  ["moved_to", ["movedTo", "movedToLine", "movedToGroupLine"]],
 ]);
 
 function node(parent, tag, className, text) {
@@ -258,7 +260,12 @@ function isolated(value) {
   return typeof value === "function" ? value : parent => {
     const bdi = node(parent, "bdi", "");
     bdi.setAttribute("dir", "auto");
-    for (const [index, part] of String(value ?? t("unknown")).split(BIDI_PARTS).entries()) {
+    const text = String(value ?? t("unknown"));
+    if (text.search(BIDI) < 0) {
+      bdi.textContent = text;
+      return;
+    }
+    for (const [index, part] of text.split(BIDI_PARTS).entries()) {
       if (!part) continue;
       if (index % 2 === 0) node(bdi, "span", "", part);
       else {
@@ -473,31 +480,182 @@ function reviewRows(file, mode, comments) {
   return rows;
 }
 
+function announceLive(doc, message) {
+  const announcer = doc?.getElementById?.("live-announcer")
+    ?? (typeof document !== "undefined" ? document.getElementById?.("live-announcer") : null);
+  if (announcer) announcer.textContent = message;
+}
+
+function isSplitContextRow(row, mode) {
+  return mode === "split" && row?.pair?.[0]?.kind === "context" && row?.pair?.[1]?.kind === "context";
+}
+
 function windowRows(parent, rows, mode) {
-  const scroller = node(parent, "div", "diff-scroll");
-  scroller.tabIndex = 0;
-  scroller.setAttribute("role", "region");
+  const doc = parent.ownerDocument;
+  const colCount = mode === "split" ? 2 : 1;
+  const hunkIndices = [];
+  for (let i = 0; i < rows.length; i++) {
+    if ("header" in rows[i]) hunkIndices.push(i);
+  }
+
+  const nav = node(parent, "div", "review-controls diff-nav");
+  nav.setAttribute("role", "group");
+  nav.setAttribute("aria-label", t("diffNavigation"));
+  const prevWindow = node(nav, "button", "", t("previousWindow"));
+  const nextWindow = node(nav, "button", "", t("nextWindow"));
+  const prevHunk = node(nav, "button", "", t("previousHunk"));
+  const nextHunk = node(nav, "button", "", t("nextHunk"));
+  for (const button of [prevWindow, nextWindow, prevHunk, nextHunk]) button.type = "button";
+
+  const scroller = node(parent, "div", mode === "split" ? "diff-scroll diff-split" : "diff-scroll");
+  scroller.setAttribute("role", "grid");
   scroller.setAttribute("aria-label", t("diffRows"));
+  scroller.setAttribute("aria-rowcount", String(rows.length + 1));
+  scroller.setAttribute("aria-colcount", String(colCount));
+
+  const headerRow = node(scroller, "div", "diff-header");
+  headerRow.setAttribute("role", "row");
+  headerRow.setAttribute("aria-rowindex", "1");
+  const headerKeys = mode === "split" ? ["oldColumn", "newColumn"] : ["diffColumn"];
+  for (const [col, key] of headerKeys.entries()) {
+    const colHeader = node(headerRow, "div", "diff-colheader", t(key));
+    colHeader.setAttribute("role", "columnheader");
+    colHeader.setAttribute("aria-colindex", String(col + 1));
+  }
+
   const before = node(scroller, "div", "");
-  const mounted = node(scroller, "div", mode === "split" ? "diff-split" : "");
+  before.setAttribute("aria-hidden", "true");
+  before.setAttribute("role", "presentation");
+  const mounted = node(scroller, "div", "");
+  mounted.setAttribute("role", "rowgroup");
   const after = node(scroller, "div", "");
+  after.setAttribute("aria-hidden", "true");
+  after.setAttribute("role", "presentation");
+
   let start = -1;
-  function update() {
+  let end = 0;
+  let activeRow = 0;
+  let activeCol = 0;
+  let cellMap = new Map();
+  let activeCell = null;
+
+  function focusableCols(rowIndex) {
+    const row = rows[rowIndex];
+    if (!row || "header" in row || row.comment || mode !== "split" || isSplitContextRow(row, mode)) return [0];
+    const cols = [];
+    if (row.pair[0]) cols.push(0);
+    if (row.pair[1]) cols.push(1);
+    return cols.length ? cols : [0];
+  }
+
+  function resolveCol(rowIndex, preferredCol) {
+    const cols = focusableCols(rowIndex);
+    return cols.includes(preferredCol) ? preferredCol : cols[0];
+  }
+
+  function findAdjacentHunk(direction) {
+    if (direction < 0) {
+      for (let i = hunkIndices.length - 1; i >= 0; i--) {
+        if (hunkIndices[i] < activeRow) return { row: hunkIndices[i], index: i };
+      }
+      return null;
+    }
+    for (let i = 0; i < hunkIndices.length; i++) {
+      if (hunkIndices[i] > activeRow) return { row: hunkIndices[i], index: i };
+    }
+    return null;
+  }
+
+  function syncNavButtons() {
+    prevWindow.disabled = start <= 0;
+    nextWindow.disabled = end >= rows.length;
+    prevHunk.disabled = findAdjacentHunk(-1) === null;
+    nextHunk.disabled = findAdjacentHunk(1) === null;
+  }
+
+  function setActiveCell(rowIndex, colIndex, shouldFocus = false) {
+    activeRow = Math.max(0, Math.min(rows.length - 1, rowIndex));
+    activeCol = resolveCol(activeRow, colIndex);
+    const nextCell = cellMap.get(`${activeRow}:${activeCol}`);
+    if (activeCell && activeCell !== nextCell) activeCell.tabIndex = -1;
+    if (nextCell) {
+      nextCell.tabIndex = 0;
+      activeCell = nextCell;
+      if (shouldFocus) {
+        nextCell.focus();
+        if (typeof nextCell.scrollIntoView === "function") nextCell.scrollIntoView({ block: "nearest" });
+      }
+    }
+    syncNavButtons();
+  }
+
+  function hasGridFocus() {
+    const focused = doc.activeElement;
+    if (!focused) return false;
+    if (typeof mounted.contains === "function") return mounted.contains(focused);
+    for (const cell of cellMap.values()) {
+      if (cell === focused) return true;
+    }
+    return false;
+  }
+
+  function update({ forceFocus = false, announceWindow = false } = {}) {
     const next = Math.max(0, Math.min(rows.length - 1, Math.floor(scroller.scrollTop / ROW_HEIGHT) - OVERSCAN));
-    if (next === start) return;
+    if (next === start) {
+      if (forceFocus && activeCell) activeCell.focus();
+      return false;
+    }
+    const restoreFocus = forceFocus || hasGridFocus();
     start = next;
-    const end = Math.min(rows.length, start + WINDOW_SIZE);
+    end = Math.min(rows.length, start + WINDOW_SIZE);
+    if (activeRow < start || activeRow >= end) {
+      activeRow = Math.max(start, Math.min(end - 1, activeRow));
+    }
+    activeCol = resolveCol(activeRow, activeCol);
+
     before.style.height = `${start * ROW_HEIGHT}px`;
     after.style.height = `${(rows.length - end) * ROW_HEIGHT}px`;
-    const window = parent.ownerDocument.createDocumentFragment();
+    const window = doc.createDocumentFragment();
+    const nextCells = new Map();
+    let nextActiveCell = null;
+
+    function registerCell(cell, rowIndex, colIndex) {
+      cell.setAttribute("role", "gridcell");
+      cell.setAttribute("aria-colindex", String(colIndex + 1));
+      const isActive = rowIndex === activeRow && colIndex === activeCol;
+      cell.tabIndex = isActive ? 0 : -1;
+      cell.setAttribute("data-row-index", String(rowIndex));
+      cell.setAttribute("data-col-index", String(colIndex));
+      nextCells.set(`${rowIndex}:${colIndex}`, cell);
+      if (isActive) nextActiveCell = cell;
+    }
+
     for (let i = start; i < end; i++) {
       const row = rows[i];
-      if ("header" in row) isolated(row.header)(node(window, "h3", "diff-row diff-heading"));
-      else if (row.comment) appendMessage(node(window, "div", "diff-row review-comment"), "anchoredComment", {
-        anchor: row.anchor, comment: parent => appendComment(parent, row.comment),
-      });
-      else {
+      const rowIndex = String(i + 2);
+      if ("header" in row) {
+        const headingRow = node(window, "div", "diff-row diff-heading");
+        headingRow.setAttribute("role", "row");
+        headingRow.setAttribute("aria-rowindex", rowIndex);
+        const headingCell = node(headingRow, "h3", "diff-heading-cell");
+        if (colCount > 1) headingCell.setAttribute("aria-colspan", String(colCount));
+        registerCell(headingCell, i, 0);
+        isolated(row.header)(headingCell);
+      } else if (row.comment) {
+        const commentRow = node(window, "div", "diff-row review-comment");
+        commentRow.setAttribute("role", "row");
+        commentRow.setAttribute("aria-rowindex", rowIndex);
+        const commentCell = node(commentRow, "div", "diff-comment-cell");
+        if (colCount > 1) commentCell.setAttribute("aria-colspan", String(colCount));
+        registerCell(commentCell, i, 0);
+        appendMessage(commentCell, "anchoredComment", {
+          anchor: row.anchor, comment: target => appendComment(target, row.comment),
+        });
+      } else {
         const line = node(window, "div", "diff-row diff-lines");
+        line.setAttribute("role", "row");
+        line.setAttribute("aria-rowindex", rowIndex);
+        const splitContext = isSplitContextRow(row, mode);
         for (const [side, entry] of row.pair.entries()) {
           const marker = LINE_LABELS.get(entry?.kind);
           const cell = node(line, "div", marker ? `diff-cell diff-${entry.kind}` : "diff-cell");
@@ -505,28 +663,159 @@ function windowRows(parent, rows, mode) {
             cell.setAttribute("aria-hidden", "true");
             continue;
           }
-          const lineNumber = mode === "split" && side === 0 ? entry.old_line : entry.new_line ?? entry.old_line;
-          const lineLabel = mode === "unified" && entry.kind === "context" &&
-              entry.old_line != null && entry.new_line != null
-            ? t("contextBothLines", { old: entry.old_line, new: entry.new_line })
-            : t(marker?.[1] ?? "contextLine", { number: lineNumber ?? "" });
-          node(cell, "span", "sr-only", `${lineLabel}: `);
+          const mirroredContext = splitContext && side === 1;
+          if (mirroredContext) {
+            cell.setAttribute("aria-hidden", "true");
+          } else {
+            registerCell(cell, i, side);
+            const oldLine = entry.old_line ?? (splitContext ? row.pair[1]?.old_line : undefined);
+            const newLine = entry.new_line ?? (splitContext ? row.pair[1]?.new_line : undefined);
+            const lineNumber = mode === "split" && side === 0 ? (oldLine ?? newLine) : (newLine ?? oldLine);
+            let lineLabel;
+            if ((mode === "unified" || splitContext) && entry.kind === "context" &&
+                oldLine != null && newLine != null) {
+              lineLabel = t("contextBothLines", { old: oldLine, new: newLine });
+            } else if (marker?.[2] && entry.group_id != null) {
+              lineLabel = t(marker[2], { number: lineNumber ?? "", group: entry.group_id });
+            } else {
+              lineLabel = t(marker?.[1] ?? "contextLine", { number: lineNumber ?? "" });
+            }
+            node(cell, "span", "sr-only", `${lineLabel}: `);
+          }
           const number = mode === "split" ? (side === 0 ? entry.old_line : entry.new_line)
             : `${entry.old_line ?? ""} ${entry.new_line ?? ""}`;
           node(cell, "span", "diff-number", number ?? "").setAttribute("aria-hidden", "true");
           if (marker) {
             const label = ["+", "−"].includes(marker[0]) ? marker[0] : t(marker[0]);
             const mark = node(cell, "span", "diff-mark", entry.group_id == null ? label : t("moveGroup", { label, group: entry.group_id }));
-            if (entry.group_id == null) mark.setAttribute("aria-hidden", "true");
+            mark.setAttribute("aria-hidden", "true");
           }
           isolated(entry.text ?? "")(node(cell, "code", ""));
-          if (entry.no_newline_at_eof) node(cell, "span", "diff-mark", t("noNewline"));
+          if (entry.no_newline_at_eof) {
+            if (!mirroredContext) node(cell, "span", "sr-only", ". ");
+            node(cell, "span", "diff-mark", t("noNewline"));
+          }
         }
       }
     }
     mounted.replaceChildren(window);
+    cellMap = nextCells;
+    activeCell = nextActiveCell;
+    syncNavButtons();
+    if (restoreFocus && activeCell) activeCell.focus();
+    if (announceWindow) {
+      announceLive(doc, t("diffWindowStatus", { start: start + 1, end, total: rows.length }));
+    }
+    return true;
   }
-  scroller.addEventListener("scroll", update, { passive: true });
+
+  function moveTo(targetRow, targetCol, { focus = true, announceWindow = true } = {}) {
+    const clampedRow = Math.max(0, Math.min(rows.length - 1, targetRow));
+    const resolvedCol = resolveCol(clampedRow, targetCol);
+    activeRow = clampedRow;
+    activeCol = resolvedCol;
+    if (clampedRow < start || clampedRow >= end) {
+      const targetScrollRow = clampedRow >= rows.length - 1
+        ? Math.max(0, rows.length - WINDOW_SIZE + OVERSCAN)
+        : clampedRow;
+      scroller.scrollTop = targetScrollRow * ROW_HEIGHT;
+      const shifted = update({ forceFocus: focus, announceWindow });
+      if (!shifted) setActiveCell(clampedRow, resolvedCol, focus);
+    } else {
+      setActiveCell(clampedRow, resolvedCol, focus);
+    }
+  }
+
+  prevWindow.onclick = () => {
+    const targetRow = Math.max(0, start - WINDOW_SIZE);
+    activeRow = targetRow;
+    activeCol = resolveCol(targetRow, activeCol);
+    scroller.scrollTop = targetRow * ROW_HEIGHT;
+    const shifted = update({ forceFocus: true, announceWindow: true });
+    if (!shifted) setActiveCell(targetRow, activeCol, true);
+  };
+
+  nextWindow.onclick = () => {
+    const targetRow = Math.min(rows.length - 1, end);
+    activeRow = targetRow;
+    activeCol = resolveCol(targetRow, activeCol);
+    scroller.scrollTop = targetRow * ROW_HEIGHT;
+    const shifted = update({ forceFocus: true, announceWindow: true });
+    if (!shifted) setActiveCell(targetRow, activeCol, true);
+  };
+
+  function jumpHunk(direction) {
+    const target = findAdjacentHunk(direction);
+    if (!target) return;
+    moveTo(target.row, 0, { focus: true, announceWindow: false });
+    announceLive(doc, t("diffHunkStatus", {
+      current: target.index + 1, total: hunkIndices.length, row: target.row + 1, rows: rows.length,
+    }));
+  }
+
+  prevHunk.onclick = () => jumpHunk(-1);
+  nextHunk.onclick = () => jumpHunk(1);
+
+  scroller.addEventListener("focusin", event => {
+    const rowAttr = event.target?.getAttribute?.("data-row-index") ?? event.target?.attributes?.get?.("data-row-index");
+    const colAttr = event.target?.getAttribute?.("data-col-index") ?? event.target?.attributes?.get?.("data-col-index");
+    if (rowAttr != null && colAttr != null) {
+      setActiveCell(Number(rowAttr), Number(colAttr), false);
+    }
+  });
+
+  scroller.addEventListener("keydown", event => {
+    if (event.isComposing || event.altKey || event.metaKey) return;
+    if (event.ctrlKey && event.key !== "Home" && event.key !== "End") return;
+    const cols = focusableCols(activeRow);
+    const colPos = Math.max(0, cols.indexOf(activeCol));
+    if (event.key === "ArrowDown") {
+      event.preventDefault?.();
+      moveTo(activeRow + 1, activeCol);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault?.();
+      moveTo(activeRow - 1, activeCol);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault?.();
+      if (colPos + 1 < cols.length) moveTo(activeRow, cols[colPos + 1]);
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault?.();
+      if (colPos > 0) moveTo(activeRow, cols[colPos - 1]);
+    } else if (event.key === "PageDown") {
+      event.preventDefault?.();
+      const nextRow = Math.min(rows.length - 1, activeRow + PAGE_STEP);
+      if (nextRow < start || nextRow >= end) {
+        moveTo(nextRow, activeCol);
+      } else {
+        activeRow = nextRow;
+        activeCol = resolveCol(nextRow, activeCol);
+        scroller.scrollTop = nextRow * ROW_HEIGHT;
+        const shifted = update({ forceFocus: true, announceWindow: true });
+        if (!shifted) setActiveCell(nextRow, activeCol, true);
+      }
+    } else if (event.key === "PageUp") {
+      event.preventDefault?.();
+      const prevRow = Math.max(0, activeRow - PAGE_STEP);
+      if (prevRow < start || prevRow >= end) {
+        moveTo(prevRow, activeCol);
+      } else {
+        activeRow = prevRow;
+        activeCol = resolveCol(prevRow, activeCol);
+        scroller.scrollTop = prevRow * ROW_HEIGHT;
+        const shifted = update({ forceFocus: true, announceWindow: true });
+        if (!shifted) setActiveCell(prevRow, activeCol, true);
+      }
+    } else if (event.key === "Home") {
+      event.preventDefault?.();
+      moveTo(0, 0);
+    } else if (event.key === "End") {
+      event.preventDefault?.();
+      const lastCols = focusableCols(rows.length - 1);
+      moveTo(rows.length - 1, lastCols[lastCols.length - 1]);
+    }
+  });
+
+  scroller.addEventListener("scroll", () => update(), { passive: true });
   update();
 }
 
