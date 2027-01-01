@@ -95,6 +95,60 @@ fn github_actions_require_a_profile_and_permanent_account_id() {
 }
 
 #[test]
+fn hosted_repo_reads_allow_session_actor_names_with_spaces() {
+    use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
+    use forge_store::hosted_repo::NewHostedRepo;
+
+    let db = Database::new();
+    let profile = forge_store::profile::Profile::new(db.0.parent().unwrap(), "work").unwrap();
+    let server = Server::bind_with_actions(
+        "127.0.0.1:0".parse().unwrap(),
+        profile.database(),
+        ActionIdentity {
+            actor: "Alice Smith".into(),
+            account: "GitHub:GitHub.com:42".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(get(&server, "/v1/repos")["data"]["items"], json!([]));
+
+    let mut store = SqliteStore::open(profile.database()).unwrap();
+    for (name, visibility) in [
+        ("Public", RepoVisibility::Public),
+        ("Private", RepoVisibility::Private),
+    ] {
+        store
+            .create_hosted_repo(
+                "alice",
+                NewHostedRepo {
+                    owner: "alice",
+                    name,
+                    visibility,
+                    description: "",
+                },
+                RepoLimits::default(),
+                claims::now_ms(),
+            )
+            .unwrap();
+    }
+    drop(store);
+
+    let list = get(&server, "/v1/repos");
+    assert_eq!(list["data"]["actor"], "Alice Smith");
+    assert_eq!(list["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"]["items"][0]["name"], "Public");
+    assert_eq!(
+        get(&server, "/v1/repos/alice/Public")["data"]["repo"]["name"],
+        "Public"
+    );
+    let (status, _, _) = request(
+        &server,
+        &format!("{}\r\n", head(&server, "GET", "/v1/repos/alice/Private")),
+    );
+    assert_eq!(status, 404);
+}
+
+#[test]
 fn nonblocking_accepted_socket_waits_for_the_rest_of_a_request() {
     let db = Database::new();
     let server = db.bind();
@@ -217,7 +271,11 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
     assert_eq!(get(&server, "/api/v1/openapi.json"), spec);
     for (path, path_item) in spec["paths"].as_object().unwrap() {
         for method in path_item.as_object().unwrap().keys() {
-            let path = path.replace("{change}", "pr-42");
+            let path = path
+                .replace("{change}", "pr-42")
+                .replace("{owner}", "local")
+                .replace("{name}", "missing")
+                .replace("{id}", "00000000000000000000000000000000");
             let path = if path.ends_with("/events") {
                 format!("{path}?once=1")
             } else {
@@ -232,6 +290,8 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
                 match (method.as_str(), path.as_str()) {
                     ("post", "/api/v1/actions") | ("delete", "/api/v1/reviews/drafts") => 400,
                     ("post", "/api/v1/reviews/drafts") => 415,
+                    ("post", "/v1/repos" | "/v1/repos/local/missing/rename") => 415,
+                    (_, path) if path.starts_with("/v1/repos/") => 404,
                     _ => 200,
                 },
                 "{method} {path}: {body}"
@@ -252,6 +312,138 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
             expected
         );
     }
+}
+
+#[test]
+fn hosted_repository_lifecycle_and_private_lookup() {
+    use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
+    use forge_store::hosted_repo::NewHostedRepo;
+
+    let db = Database::new();
+    let server = db.bind();
+    let call = |method: &str, path: &str, actor: &str, data: Option<Value>| {
+        let head = format!(
+            "{}X-Supremal-Actor: {actor}\r\n",
+            head(&server, method, path)
+        );
+        let message = if let Some(body) = data {
+            let body = body.to_string();
+            format!(
+                "{head}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            format!("{head}\r\n")
+        };
+        let (status, _, body) = request(&server, &message);
+        (status, serde_json::from_str::<Value>(&body).unwrap())
+    };
+    assert_eq!(get(&server, "/v1/repos")["data"]["items"], json!([]));
+    SqliteStore::open(&db.0)
+        .unwrap()
+        .create_hosted_repo(
+            "alice",
+            NewHostedRepo {
+                owner: "alice",
+                name: "Alpha",
+                visibility: RepoVisibility::Private,
+                description: "",
+            },
+            RepoLimits::default(),
+            claims::now_ms(),
+        )
+        .unwrap();
+    let missing = call("GET", "/v1/repos/alice/missing", "alice", None);
+    assert_eq!(missing.0, 404);
+    assert_eq!(call("GET", "/v1/repos/alice/Alpha", "alice", None), missing);
+    assert_eq!(
+        call("GET", "/v1/repos/alice/Alpha?actor=alice", "alice", None),
+        missing
+    );
+    assert_eq!(
+        call("POST", "/v1/repos/alice/Alpha/archive", "alice", None),
+        missing
+    );
+    assert_eq!(
+        call(
+            "POST",
+            "/v1/repos",
+            "alice",
+            Some(json!({"owner":"alice", "name":"Other"}))
+        ),
+        missing
+    );
+    let (status, created) = call("POST", "/v1/repos", "alice", Some(json!({"name":"Alpha"})));
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["data"]["owner"], "local");
+    assert_eq!(created["data"]["visibility"], "private");
+    assert_eq!(
+        call(
+            "POST",
+            "/v1/repos/local/Alpha/rename",
+            "alice",
+            Some(json!({"new_name":"Beta"}))
+        )
+        .0,
+        200
+    );
+    assert_eq!(call("GET", "/v1/repos/alice/Alpha", "bob", None), missing);
+    let (_, alias) = call("GET", "/v1/repos/local/Alpha?actor=alice", "bob", None);
+    assert_eq!(alias["data"]["redirected_from"], "Alpha");
+    for (action, state) in [("archive", "archived"), ("unarchive", "active")] {
+        let (code, value) = call(
+            "POST",
+            &format!("/api/v1/repos/local/Beta/{action}"),
+            "alice",
+            None,
+        );
+        assert_eq!(code, 200, "{value}");
+        assert_eq!(value["data"]["state"], state);
+    }
+    let (_, deleted) = call("DELETE", "/v1/repos/local/Beta", "alice", None);
+    assert_eq!(deleted["data"]["state"], "deleted");
+    assert_eq!(
+        call("GET", "/v1/repos?include_deleted=true", "bob", None).1["data"]["items"],
+        json!([deleted["data"]])
+    );
+    assert_eq!(
+        call("GET", "/v1/repos?include_deleted=true", "alice", None).1["data"]["items"],
+        json!([deleted["data"]])
+    );
+    assert_eq!(
+        call("POST", "/v1/repos/local/Beta/restore", "alice", None).0,
+        200
+    );
+    assert_eq!(call("DELETE", "/v1/repos/local/Beta", "alice", None).0, 200);
+    let path = format!(
+        "/v1/repos/id/{}/restore",
+        created["data"]["id"].as_str().unwrap()
+    );
+    let (status, restored) = call("POST", &path, "alice", Some(json!({"new_name": "Gamma"})));
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(restored["data"]["id"], created["data"]["id"]);
+    assert_eq!(restored["data"]["name"], "Gamma");
+    assert_eq!(
+        call(
+            "POST",
+            "/v1/repos",
+            "alice",
+            Some(json!({"name": "CON.txt"}))
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        call(
+            "POST",
+            "/v1/repos",
+            "alice",
+            Some(json!({"name":"Public", "visibility":"public"}))
+        )
+        .0,
+        201
+    );
+    assert_eq!(call("GET", "/v1/repos/local/Public", "bob", None).0, 200);
 }
 
 #[test]

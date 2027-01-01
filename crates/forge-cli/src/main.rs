@@ -21,6 +21,7 @@ mod profile;
 mod refresh;
 mod rehearsal;
 mod rehearse;
+mod repo;
 mod reproduce;
 mod result;
 mod review;
@@ -69,6 +70,7 @@ fn main() -> ExitCode {
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
         "result" => return result::run(&args[1..]),
+        "repo" => return repo::run(&args[1..]),
         "reproduce" => return reproduce::run(&args[1..]),
         "reviews" => return review::run(&args[1..]),
         "route-sim" => return routing::run(&args[1..]),
