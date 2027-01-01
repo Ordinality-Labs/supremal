@@ -69,6 +69,10 @@ function plainText(value) {
   return String(value ?? t("unknown")).replace(INVISIBLE_CONTROL, character => `[${controlDescription(bidiInfo(character))}]`);
 }
 
+function isolatedPlainText(value) {
+  return `\u2068${plainText(value)}\u2069`;
+}
+
 function safeText(value) {
   const html = escapeHtml(value).replace(INVISIBLE_CONTROL, character => {
     const info = bidiInfo(character);
@@ -382,8 +386,8 @@ function renderReviews(root, diff, options = {}) {
   const fileSelect = node(fileLabel, "select", "");
   fileSelect.setAttribute("aria-label", t("fileLabel").trim());
   for (const [index, { file }] of entries.entries()) {
-    const option = node(fileSelect, "option", "", file.old_path ? t("renamedPath", diffPath(file, plainText)) : plainText(file.path));
-    option.setAttribute("dir", "auto");
+    const option = node(fileSelect, "option", "", file.old_path ? t("renamedPath", diffPath(file, isolatedPlainText)) : plainText(file.path));
+    if (!file.old_path) option.setAttribute("dir", "auto");
     option.value = String(index);
   }
   const body = node(root, "section", "card review-file");
@@ -450,9 +454,12 @@ function renderReviews(root, diff, options = {}) {
     if (file.file_kind === "binary") {
       binaryFallback(body, file.byte_size);
     } else if (file.file_kind === "image") {
-      const sides = [[t("beforeImage"), file.image_old], [t("afterImage"), file.image_new]].filter(([, blob]) => blob != null);
+      const sides = [
+        [t("beforeImage"), t("beforeImageAlt", { path: plainText(file.old_path || file.path) }), file.image_old],
+        [t("afterImage"), t("afterImageAlt", { path: plainText(file.path) }), file.image_new],
+      ].filter(([, , blob]) => blob != null);
       if (!sides.length) binaryFallback(body, file.byte_size);
-      for (const [label, blob] of sides) renderImage(body, label, blob, file.byte_size);
+      for (const [label, alt, blob] of sides) renderImage(body, label, alt, blob, file.byte_size);
     } else {
       const additions = file.additions ?? 0;
       const deletions = file.deletions ?? 0;
@@ -476,7 +483,7 @@ function binaryFallback(parent, bytes) {
   node(parent, "p", "muted", t("binaryPreview", { bytes: Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : 0 }));
 }
 
-function renderImage(parent, label, blob, bytes) {
+function renderImage(parent, label, alt, blob, bytes) {
   if (blob.truncated || !RASTER_MIMES.has(blob.mime) || typeof blob.data_base64 !== "string"
       || !blob.data_base64 || blob.data_base64.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(blob.data_base64)) {
     binaryFallback(parent, blob.byte_size ?? bytes);
@@ -484,7 +491,7 @@ function renderImage(parent, label, blob, bytes) {
   }
   const figure = node(parent, "figure", "review-image");
   const img = node(figure, "img", "");
-  img.alt = label;
+  img.alt = alt;
   img.src = `data:${blob.mime};base64,${blob.data_base64}`;
   node(figure, "figcaption", "", label);
 }

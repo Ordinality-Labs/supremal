@@ -63,6 +63,8 @@ const messages = Object.freeze({
   expand: "Expand",
   beforeImage: "Before",
   afterImage: "After",
+  beforeImageAlt: "Before: {path}",
+  afterImageAlt: "After: {path}",
   noTextChanges: "No text changes.",
   loadingDiff: "Loading diff…",
   diffLoadFailed: "Could not load file diff.",
