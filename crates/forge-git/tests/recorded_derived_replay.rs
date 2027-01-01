@@ -154,7 +154,13 @@ fn fixture_events() -> Vec<Value> {
     let reader = BufReader::new(GzDecoder::new(file));
     reader
         .lines()
-        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .filter_map(|line| {
+            let line = line.unwrap();
+            if !line.contains("\"conflict_replay\"") && !line.contains("\"pairwise_conflict\"") {
+                return None;
+            }
+            Some(serde_json::from_str::<Value>(&line).unwrap())
+        })
         .collect()
 }
 
@@ -174,8 +180,79 @@ fn lines_file(count: usize, prefix: &str) -> String {
         .collect::<String>()
 }
 
+fn baseline_conflict_replays(events: &[Value]) -> Vec<&Value> {
+    events
+        .iter()
+        .filter(|e| e["kind"].as_str() == Some("conflict_replay") && string_paths(e) == [BASELINE])
+        .collect()
+}
+
+fn replay_git_managed_mirror_slice(start: usize, end: usize) {
+    let events = fixture_events();
+    let baseline_replays = baseline_conflict_replays(&events);
+    assert_eq!(baseline_replays.len(), 13);
+
+    let repo = ReplayRepo::new();
+    repo.write("check.py", CHECK);
+    repo.write_ratchet_config(None);
+    let base_text = lines_file(900, "base");
+    repo.write("ratchet.txt", &base_text);
+    repo.write_baseline(&BTreeMap::from([("ratchet.txt".into(), 900)]));
+    let trunk_oid = repo.commit("base trunk with ratchet config");
+
+    let mut pairs = Vec::with_capacity(end - start);
+    for (offset, event) in baseline_replays[start..end].iter().enumerate() {
+        let idx = start + offset;
+        let pr = event["number"].as_u64().unwrap();
+        let breaker = event["breaker_pr"].as_u64().unwrap();
+        let pr_delta = (idx % 3) + 1;
+        let breaker_delta = 1;
+
+        let pr_branch = format!("replay-{idx}-pr-{pr}");
+        let breaker_branch = format!("replay-{idx}-breaker-{breaker}");
+        repo.git(&["switch", "-c", &pr_branch, "main"]);
+        let pr_prefix: String = (0..pr_delta).map(|i| format!("pr-{pr}-{i}\n")).collect();
+        repo.write("ratchet.txt", format!("{pr_prefix}{base_text}"));
+        repo.write_baseline(&BTreeMap::from([("ratchet.txt".into(), 900 + pr_delta)]));
+        repo.commit(&format!("PR #{pr}"));
+
+        repo.git(&["switch", "-c", &breaker_branch, "main"]);
+        repo.write("ratchet.txt", format!("{base_text}breaker-{breaker}\n"));
+        repo.write_baseline(&BTreeMap::from([(
+            "ratchet.txt".into(),
+            900 + breaker_delta,
+        )]));
+        repo.commit(&format!("Breaker PR #{breaker}"));
+
+        pairs.push((pr_branch, breaker_branch, pr_delta + breaker_delta));
+    }
+
+    repo.git(&["switch", "main"]);
+    let mirror = repo.mirror();
+    let refs_before = mirror_refs(&mirror);
+    for (pr_branch, breaker_branch, total_delta) in &pairs {
+        let forward = mirror
+            .resolve_derived_files(&trunk_oid, &[pr_branch.as_str(), breaker_branch.as_str()])
+            .unwrap()
+            .expect("derived patch expected");
+        let reverse = mirror
+            .resolve_derived_files(&trunk_oid, &[breaker_branch.as_str(), pr_branch.as_str()])
+            .unwrap()
+            .expect("derived patch expected");
+        assert_eq!(forward, reverse);
+        assert_eq!(forward.trunk, trunk_oid);
+        assert_eq!(forward.paths, vec![BASELINE]);
+        let expected_cap = format!("\"ratchet.txt\": {}", 900 + total_delta);
+        assert!(
+            String::from_utf8_lossy(&forward.patch).contains(&expected_cap),
+            "patch missing {expected_cap}"
+        );
+        assert_eq!(mirror_refs(&mirror), refs_before);
+    }
+}
+
 #[test]
-fn replays_all_recorded_baseline_only_conflicts_through_derived_and_rehearsal() {
+fn replays_all_recorded_pairwise_conflicts_through_rehearsal() {
     let events = fixture_events();
 
     let mut conflict_replays = Vec::new();
@@ -191,11 +268,7 @@ fn replays_all_recorded_baseline_only_conflicts_through_derived_and_rehearsal() 
     assert_eq!(conflict_replays.len(), 96);
     assert_eq!(pairwise_conflicts.len(), 315);
 
-    let baseline_replays: Vec<&Value> = conflict_replays
-        .iter()
-        .copied()
-        .filter(|e| string_paths(e) == [BASELINE])
-        .collect();
+    let baseline_replays = baseline_conflict_replays(&events);
     let baseline_prs: Vec<u64> = baseline_replays
         .iter()
         .map(|e| e["number"].as_u64().unwrap())
@@ -212,9 +285,9 @@ fn replays_all_recorded_baseline_only_conflicts_through_derived_and_rehearsal() 
         .collect();
     assert_eq!(baseline_pairs.len(), 157);
 
-    // 1. Load .supremal.json from a pinned trusted trunk commit via load_derived_config
-    //    and feed all 315 recorded pairwise_conflict edges through RehearsalConfig::from_derived_config
-    //    + advise_rehearsal.
+    // Load .supremal.json from a pinned trusted trunk commit via load_derived_config
+    // and feed all 315 recorded pairwise_conflict edges through RehearsalConfig::from_derived_config
+    // + advise_rehearsal.
     let repo = ReplayRepo::new();
     repo.write("check.py", CHECK);
     repo.write_ratchet_config(None);
@@ -282,16 +355,18 @@ fn replays_all_recorded_baseline_only_conflicts_through_derived_and_rehearsal() 
         assert_eq!(suggestion.paths, vec![BASELINE]);
         assert_eq!(suggestion.rules, vec!["add_differences"]);
     }
+}
 
-    // 2. Replay all 13 recorded baseline-only conflict_replay events through forge_core::derived
-    //    and Git-backed ManagedMirror::resolve_derived_files.
-    for (idx, event) in baseline_replays.iter().enumerate() {
-        let pr = event["number"].as_u64().unwrap();
-        let breaker = event["breaker_pr"].as_u64().unwrap();
+#[test]
+fn replays_all_recorded_baseline_conflict_replays_through_derived_core() {
+    let events = fixture_events();
+    let baseline_replays = baseline_conflict_replays(&events);
+    assert_eq!(baseline_replays.len(), 13);
+
+    for (idx, _event) in baseline_replays.iter().enumerate() {
         let pr_delta = (idx % 3) + 1;
         let breaker_delta = 1;
 
-        // Verify pure forge_core::derived math.
         let trunk_table = NumericTable::from([("ratchet.txt", 900_u64)]);
         let pr_head_table = NumericTable::from([("ratchet.txt", 900 + pr_delta as u64)]);
         let breaker_head_table = NumericTable::from([("ratchet.txt", 900 + breaker_delta as u64)]);
@@ -317,7 +392,6 @@ fn replays_all_recorded_baseline_only_conflicts_through_derived_and_rehearsal() 
         assert_eq!(reverse_budget, expected_budget);
         assert_eq!(check_looseness(&forward_budget, &expected_budget), Ok(()));
 
-        // Verify refusal when a proposed cap loosens beyond the budget.
         let looser =
             NumericTable::from([("ratchet.txt", 900 + (pr_delta + breaker_delta) as u64 + 1)]);
         assert_eq!(
@@ -328,47 +402,37 @@ fn replays_all_recorded_baseline_only_conflicts_through_derived_and_rehearsal() 
                 proposed: 900 + (pr_delta + breaker_delta) as u64 + 1,
             }])
         );
-
-        // Verify Git-backed ManagedMirror::resolve_derived_files for this recorded (pr, breaker) pair.
-        let pr_branch = format!("replay-{idx}-pr-{pr}");
-        let breaker_branch = format!("replay-{idx}-breaker-{breaker}");
-        repo.git(&["switch", "-c", &pr_branch, "main"]);
-        let pr_prefix: String = (0..pr_delta).map(|i| format!("pr-{pr}-{i}\n")).collect();
-        repo.write("ratchet.txt", format!("{pr_prefix}{base_text}"));
-        repo.write_baseline(&BTreeMap::from([("ratchet.txt".into(), 900 + pr_delta)]));
-        repo.commit(&format!("PR #{pr}"));
-
-        repo.git(&["switch", "-c", &breaker_branch, "main"]);
-        repo.write("ratchet.txt", format!("{base_text}breaker-{breaker}\n"));
-        repo.write_baseline(&BTreeMap::from([(
-            "ratchet.txt".into(),
-            900 + breaker_delta,
-        )]));
-        repo.commit(&format!("Breaker PR #{breaker}"));
-
-        repo.git(&["switch", "main"]);
-        let mirror = repo.mirror();
-        let refs_before = mirror_refs(&mirror);
-        let forward = mirror
-            .resolve_derived_files(&trunk_oid, &[&pr_branch, &breaker_branch])
-            .unwrap()
-            .expect("derived patch expected");
-        let reverse = mirror
-            .resolve_derived_files(&trunk_oid, &[&breaker_branch, &pr_branch])
-            .unwrap()
-            .expect("derived patch expected");
-        assert_eq!(forward, reverse);
-        assert_eq!(forward.trunk, trunk_oid);
-        assert_eq!(forward.paths, vec![BASELINE]);
-        let expected_cap = format!("\"ratchet.txt\": {}", 900 + pr_delta + breaker_delta);
-        assert!(
-            String::from_utf8_lossy(&forward.patch).contains(&expected_cap),
-            "patch missing {expected_cap}"
-        );
-        assert_eq!(mirror_refs(&mirror), refs_before);
     }
+}
 
-    // 3. Verify Git-backed refusal when a regenerate rule loosens a cap beyond budget.
+#[test]
+fn replays_recorded_baseline_conflicts_batch_1_through_managed_mirror() {
+    replay_git_managed_mirror_slice(0, 3);
+}
+
+#[test]
+fn replays_recorded_baseline_conflicts_batch_2_through_managed_mirror() {
+    replay_git_managed_mirror_slice(3, 6);
+}
+
+#[test]
+fn replays_recorded_baseline_conflicts_batch_3_through_managed_mirror() {
+    replay_git_managed_mirror_slice(6, 9);
+}
+
+#[test]
+fn replays_recorded_baseline_conflicts_batch_4_through_managed_mirror() {
+    replay_git_managed_mirror_slice(9, 11);
+}
+
+#[test]
+fn replays_recorded_baseline_conflicts_batch_5_through_managed_mirror() {
+    replay_git_managed_mirror_slice(11, 13);
+}
+
+#[test]
+fn refuses_looser_cap_during_recorded_derived_replay() {
+    let base_text = lines_file(900, "base");
     let refuse_repo = ReplayRepo::new();
     refuse_repo.write("check.py", CHECK);
     refuse_repo.write(

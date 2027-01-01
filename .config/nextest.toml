@@ -48,5 +48,10 @@ filter = 'package(forge-git) & binary(batch_rehearsal)'
 slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
 
 [[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'package(forge-git) & binary(recorded_derived_replay)'
+slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
+
+[[profile.default.overrides]]
 filter = 'package(forge-connect) & binary(forgejo_connector) & test(live_)'
 slow-timeout = { period = "15s", terminate-after = 4, grace-period = "0s" }
