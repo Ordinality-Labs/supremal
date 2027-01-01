@@ -100,6 +100,9 @@ pub struct BackupState {
     pub schedule: Option<BackupSchedule>,
     pub last_backup_at_ms: Option<i64>,
     pub last_backup_path: Option<PathBuf>,
+    pub last_backup_ok: Option<bool>,
+    pub last_backup_error: Option<String>,
+    pub last_backup_attempt_at_ms: Option<i64>,
     pub last_tested_restore_at_ms: Option<i64>,
     pub last_tested_restore_ok: Option<bool>,
     pub last_tested_restore_bundle: Option<PathBuf>,
@@ -154,6 +157,16 @@ impl BackupState {
         let data_root = normalize_root(data_root);
         fs::create_dir_all(data_root)?;
         let _lock = BackupStateLock::acquire(data_root)?;
+        Self::update_unlocked(data_root, mutate)
+    }
+
+    /// Re-read `backup.json`, apply `mutate`, and save atomically.
+    ///
+    /// Caller must already hold [`BackupStateLock`] for `data_root`.
+    fn update_unlocked<F>(data_root: &Path, mutate: F) -> Result<Self, StoreError>
+    where
+        F: FnOnce(&mut Self),
+    {
         let mut state = Self::load_or_default(data_root)?;
         mutate(&mut state);
         state.save(data_root)?;
@@ -189,6 +202,10 @@ impl BackupState {
             "last_backup_at_ms": self.last_backup_at_ms,
             "last_backup_at": self.last_backup_at_ms.map(format_utc_timestamp),
             "last_backup_path": self.last_backup_path.as_ref().map(|p| p.display().to_string()),
+            "last_backup_ok": self.last_backup_ok,
+            "last_backup_error": self.last_backup_error,
+            "last_backup_attempt_at_ms": self.last_backup_attempt_at_ms,
+            "last_backup_attempt_at": self.last_backup_attempt_at_ms.map(format_utc_timestamp),
             "next_due_at_ms": next_due,
             "next_due_at": next_due.map(format_utc_timestamp),
             "last_tested_restore_at_ms": self.last_tested_restore_at_ms,
@@ -229,6 +246,12 @@ impl BackupState {
             schedule,
             last_backup_at_ms: opt_i64("last_backup_at_ms"),
             last_backup_path: opt_path("last_backup_path"),
+            last_backup_ok: obj.get("last_backup_ok").and_then(Value::as_bool),
+            last_backup_error: obj
+                .get("last_backup_error")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            last_backup_attempt_at_ms: opt_i64("last_backup_attempt_at_ms"),
             last_tested_restore_at_ms: opt_i64("last_tested_restore_at_ms"),
             last_tested_restore_ok: obj.get("last_tested_restore_ok").and_then(Value::as_bool),
             last_tested_restore_bundle: opt_path("last_tested_restore_bundle"),
@@ -325,7 +348,12 @@ pub fn run_scheduled_backup(
     force: bool,
     destination_override: Option<&Path>,
 ) -> Result<BackupRunReport, StoreError> {
-    let state = BackupState::load_or_default(&source.data_root)?;
+    let data_root = normalize_root(&source.data_root);
+    fs::create_dir_all(data_root)?;
+    let _lock = BackupStateLock::acquire(data_root)?;
+
+    let state = BackupState::load_or_default(data_root)?;
+    let is_ad_hoc = destination_override.is_some();
     let destination = if let Some(dest) = destination_override {
         std::path::absolute(dest)?
     } else if let Some(schedule) = &state.schedule {
@@ -336,7 +364,7 @@ pub fn run_scheduled_backup(
         ));
     };
 
-    if !force && destination_override.is_none() && !state.is_due(now_ms) {
+    if !force && !is_ad_hoc && !state.is_due(now_ms) {
         return Ok(BackupRunReport {
             ran: false,
             reason: "backup is not due yet".into(),
@@ -347,31 +375,72 @@ pub fn run_scheduled_backup(
         });
     }
 
-    fs::create_dir_all(&destination)?;
-    let tag = store_backup_tag(&source.data_root)?;
-    let bundle_path = unique_backup_dir(&destination, &tag, now_ms)?;
-    let manifest = export_bundle(
+    let record_failure = |err: &StoreError| {
+        if !is_ad_hoc {
+            let msg = err.to_string();
+            let _ = BackupState::update_unlocked(data_root, |latest| {
+                latest.last_backup_attempt_at_ms = Some(now_ms);
+                latest.last_backup_ok = Some(false);
+                latest.last_backup_error = Some(msg);
+            });
+        }
+    };
+
+    if let Err(err) = fs::create_dir_all(&destination) {
+        let store_err = StoreError::from(err);
+        record_failure(&store_err);
+        return Err(store_err);
+    }
+    let tag = match store_backup_tag(data_root) {
+        Ok(tag) => tag,
+        Err(err) => {
+            record_failure(&err);
+            return Err(err);
+        }
+    };
+    let bundle_path = match unique_backup_dir(&destination, &tag, now_ms) {
+        Ok(path) => path,
+        Err(err) => {
+            record_failure(&err);
+            return Err(err);
+        }
+    };
+    let manifest = match export_bundle(
         source,
         &bundle_path,
         ExportOptions {
             exported_at_ms: now_ms,
         },
-    )?;
+    ) {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&bundle_path);
+            record_failure(&err);
+            return Err(err);
+        }
+    };
 
-    let updated = BackupState::update_atomic(&source.data_root, |latest| {
-        latest.last_backup_at_ms = Some(now_ms);
-        latest.last_backup_path = Some(bundle_path.clone());
-    })?;
-
-    let pruned = if let Some(retain) = updated
-        .schedule
-        .as_ref()
-        .filter(|s| s.destination == destination)
-        .and_then(|s| s.retain)
-    {
-        prune_old_backups(&destination, &tag, retain)?
+    let (updated, pruned) = if is_ad_hoc {
+        (state, 0)
     } else {
-        0
+        let updated = BackupState::update_unlocked(data_root, |latest| {
+            latest.last_backup_at_ms = Some(now_ms);
+            latest.last_backup_path = Some(bundle_path.clone());
+            latest.last_backup_attempt_at_ms = Some(now_ms);
+            latest.last_backup_ok = Some(true);
+            latest.last_backup_error = None;
+        })?;
+        let pruned = if let Some(retain) = updated
+            .schedule
+            .as_ref()
+            .filter(|s| s.destination == destination)
+            .and_then(|s| s.retain)
+        {
+            prune_old_backups(&destination, &tag, retain)?
+        } else {
+            0
+        };
+        (updated, pruned)
     };
 
     Ok(BackupRunReport {

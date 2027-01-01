@@ -9,7 +9,7 @@
     "ok": { "type": "boolean" },
     "data": {
       "type": "object",
-      "required": ["telemetry", "endpoints_contacted", "findings", "storage"],
+      "required": ["telemetry", "endpoints_contacted", "findings", "storage", "backup"],
       "properties": {
         "telemetry": { "const": false },
         "endpoints_contacted": { "type": "array" },
@@ -32,6 +32,9 @@
             "type": "object",
             "required": ["check", "status", "value", "next_step"]
           }
+        },
+        "backup": {
+          "type": ["object", "null"]
         }
       }
     }

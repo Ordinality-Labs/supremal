@@ -818,3 +818,216 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+fn backup_backoff_progresses_exponentially_caps_and_resets() {
+    let base = Instant::now();
+    let mut backoff = BackupBackoff::default();
+    assert!(backoff.can_attempt_at(base));
+
+    // With a 24h schedule interval, cap is 1 hour (3600s).
+    let d1 = backoff.record_failure_at(base, Some(86_400));
+    assert_eq!(d1, Duration::from_secs(30));
+    assert!(!backoff.can_attempt_at(base + Duration::from_secs(29)));
+    assert!(backoff.can_attempt_at(base + Duration::from_secs(30)));
+
+    assert_eq!(
+        backoff.record_failure_at(base, Some(86_400)),
+        Duration::from_secs(60)
+    );
+    assert_eq!(
+        backoff.record_failure_at(base, Some(86_400)),
+        Duration::from_secs(120)
+    );
+    for _ in 0..10 {
+        let d = backoff.record_failure_at(base, Some(86_400));
+        assert!(d <= Duration::from_secs(3600));
+    }
+    assert_eq!(
+        backoff.record_failure_at(base, Some(86_400)),
+        Duration::from_secs(3600)
+    );
+
+    // Reset on success.
+    backoff.record_success();
+    assert!(backoff.can_attempt_at(base));
+    assert_eq!(backoff.consecutive_failures, 0);
+
+    // With a shorter schedule interval (90s), backoff caps at 90s.
+    assert_eq!(
+        backoff.record_failure_at(base, Some(90)),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        backoff.record_failure_at(base, Some(90)),
+        Duration::from_secs(60)
+    );
+    assert_eq!(
+        backoff.record_failure_at(base, Some(90)),
+        Duration::from_secs(90)
+    );
+}
+
+#[test]
+fn backup_worker_guard_resets_flag_and_records_failure_on_panic() {
+    let running = Arc::new(AtomicBool::new(true));
+    let backoff = Arc::new(Mutex::new(BackupBackoff::default()));
+    let guard = BackupWorkerGuard::new(Arc::clone(&running), Arc::clone(&backoff), Some(3600));
+
+    let handle = thread::spawn(move || {
+        let _guard = guard;
+        panic!("simulated backup worker panic");
+    });
+    assert!(handle.join().is_err());
+
+    assert!(!running.load(Ordering::Acquire));
+    let state = backoff.lock().unwrap();
+    assert_eq!(state.consecutive_failures, 1);
+    assert!(state.next_retry_at.is_some());
+}
+
+#[test]
+fn doctor_reports_corrupt_failed_overdue_and_stale_backups_and_matches_schema() {
+    use forge_store::backup::{BackupSchedule, BackupState};
+
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../../docs/schemas/doctor.schema.json")).unwrap();
+    let data_props = schema["properties"]["data"]["properties"]
+        .as_object()
+        .unwrap();
+    let backup_types = data_props["backup"]["type"].as_array().unwrap();
+    assert!(backup_types.contains(&json!("object")));
+    assert!(backup_types.contains(&json!("null")));
+
+    let storage = StorageConfig::local_defaults();
+    let now_ms = 1_700_000_000_000i64;
+
+    // 1. No backup configured: ok == true, data.backup is null.
+    let unconfigured = views::doctor(Ok(Vec::new()), Ok(&storage), Ok(None), now_ms);
+    assert_eq!(unconfigured["ok"], true);
+    assert!(unconfigured["data"]["backup"].is_null());
+
+    // 2. Corrupt backup.json: ok == false, backups finding status == error.
+    let corrupt = views::doctor(
+        Ok(Vec::new()),
+        Ok(&storage),
+        Err(forge_store::StoreError::InvalidInput(
+            "invalid backup.json".into(),
+        )),
+        now_ms,
+    );
+    assert_eq!(corrupt["ok"], false);
+    assert!(corrupt["data"]["backup"].is_null());
+    assert!(
+        corrupt["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "backups" && f["status"] == "error")
+    );
+
+    // 3. Failed backup: ok == false, backups finding status == error.
+    let failed_state = BackupState {
+        schedule: Some(BackupSchedule {
+            interval_secs: 3600,
+            destination: PathBuf::from("/tmp/backups"),
+            retain: Some(3),
+            configured_at_ms: now_ms - 10_000,
+        }),
+        last_backup_ok: Some(false),
+        last_backup_error: Some("disk full".into()),
+        last_backup_attempt_at_ms: Some(now_ms - 1000),
+        ..BackupState::default()
+    };
+    let failed = views::doctor(Ok(Vec::new()), Ok(&storage), Ok(Some(failed_state)), now_ms);
+    assert_eq!(failed["ok"], false);
+    assert!(failed["data"]["backup"].is_object());
+    let backup_finding = failed["data"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["check"] == "backups")
+        .unwrap();
+    assert_eq!(backup_finding["status"], "error");
+    assert!(
+        backup_finding["value"]
+            .as_str()
+            .unwrap()
+            .contains("disk full")
+    );
+
+    // 4. Overdue backup and tested restore older than last backup emit warnings.
+    let overdue_and_stale = BackupState {
+        schedule: Some(BackupSchedule {
+            interval_secs: 3600,
+            destination: PathBuf::from("/tmp/backups"),
+            retain: Some(3),
+            configured_at_ms: now_ms - 20_000_000,
+        }),
+        last_backup_at_ms: Some(now_ms - 7_200_000),
+        last_backup_path: Some(PathBuf::from("/tmp/backups/b1")),
+        last_backup_ok: Some(true),
+        last_backup_attempt_at_ms: Some(now_ms - 7_200_000),
+        last_tested_restore_at_ms: Some(now_ms - 10_000_000),
+        last_tested_restore_ok: Some(true),
+        ..BackupState::default()
+    };
+    let overdue_resp = views::doctor(
+        Ok(Vec::new()),
+        Ok(&storage),
+        Ok(Some(overdue_and_stale)),
+        now_ms,
+    );
+    assert_eq!(overdue_resp["ok"], true);
+    let findings = overdue_resp["data"]["findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["check"] == "backup_overdue" && f["status"] == "warning")
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["check"] == "backup_restore_freshness" && f["status"] == "warning")
+    );
+
+    // 5. Tested restore older than 30 days threshold emits freshness warning.
+    let old_ts = now_ms - views::RESTORE_FRESHNESS_THRESHOLD_MS - 1000;
+    let old_restore = BackupState {
+        schedule: Some(BackupSchedule {
+            interval_secs: 86_400 * 60,
+            destination: PathBuf::from("/tmp/backups"),
+            retain: Some(3),
+            configured_at_ms: old_ts,
+        }),
+        last_backup_at_ms: Some(old_ts),
+        last_backup_ok: Some(true),
+        last_tested_restore_at_ms: Some(old_ts),
+        last_tested_restore_ok: Some(true),
+        ..BackupState::default()
+    };
+    let old_resp = views::doctor(Ok(Vec::new()), Ok(&storage), Ok(Some(old_restore)), now_ms);
+    assert_eq!(old_resp["ok"], true);
+    assert!(
+        old_resp["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "backup_restore_freshness" && f["status"] == "warning")
+    );
+
+    // 6. End-to-end HTTP /api/v1/doctor returns ok: false when backup.json is corrupt.
+    let db = Database::new();
+    std::fs::write(db.0.parent().unwrap().join("backup.json"), "{corrupt").unwrap();
+    let server = db.bind();
+    let http_doctor = get(&server, "/api/v1/doctor");
+    assert_eq!(http_doctor["ok"], false);
+    assert!(
+        http_doctor["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "backups" && f["status"] == "error")
+    );
+    server.shutdown().unwrap();
+}

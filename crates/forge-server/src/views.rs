@@ -55,10 +55,14 @@ pub fn incidents() -> Value {
     )
 }
 
+/// Maximum age of a tested restore before `doctor` emits a freshness warning (30 days).
+pub const RESTORE_FRESHNESS_THRESHOLD_MS: i64 = 30 * 86_400 * 1000;
+
 pub fn doctor(
     warnings: Result<Vec<String>, StoreError>,
     config: Result<&StorageConfig, &StoreError>,
     backup: Result<Option<BackupState>, StoreError>,
+    now_ms: i64,
 ) -> Value {
     let mut findings = vec![
         json!({"check":"stalled_reads","status":"ok","value":"0","next_step":"none"}),
@@ -80,7 +84,7 @@ pub fn doctor(
             "value":redact_secrets(&warning),"next_step":next_step
         })
     }));
-    let ok = config.is_ok();
+    let config_ok = config.is_ok();
     let storage: Vec<_> = match config {
         Ok(config) => config.role_statuses().into_iter().map(|status| {
             let authority = if status.authoritative { "authoritative" } else { "rebuildable" };
@@ -102,8 +106,9 @@ pub fn doctor(
             Vec::new()
         }
     };
-    let backup_json = match backup {
+    let (backup_ok, backup_json) = match backup {
         Ok(Some(state)) => {
+            let last_backup_failed = state.last_backup_ok == Some(false);
             let tested = match (
                 state.last_tested_restore_at_ms,
                 state.last_tested_restore_ok,
@@ -124,21 +129,71 @@ pub fn doctor(
                 Some(ts) => format!("last backup: {}", format_utc_timestamp(ts)),
                 None => "last backup: never".to_owned(),
             };
-            let (status, next_step) = match state.last_tested_restore_ok {
-                Some(true) => ("ok", "none"),
-                Some(false) => (
-                    "warning",
-                    "investigate backup and run sup backup test-restore",
-                ),
-                None => ("warning", "run sup backup test-restore to verify a restore"),
+            let (status, value, next_step) = if last_backup_failed {
+                let err_detail = state
+                    .last_backup_error
+                    .as_deref()
+                    .map(redact_secrets)
+                    .unwrap_or_else(|| "unknown error".to_owned());
+                (
+                    "error",
+                    format!("{sched}, {last}, last backup failed: {err_detail}, {tested}"),
+                    "investigate backup failure and run sup backup run --force",
+                )
+            } else {
+                let (status, next_step) = match state.last_tested_restore_ok {
+                    Some(true) => ("ok", "none"),
+                    Some(false) => (
+                        "warning",
+                        "investigate backup and run sup backup test-restore",
+                    ),
+                    None => ("warning", "run sup backup test-restore to verify a restore"),
+                };
+                (status, format!("{sched}, {last}, {tested}"), next_step)
             };
             findings.push(json!({
                 "check": "backups",
                 "status": status,
-                "value": format!("{sched}, {last}, {tested}"),
+                "value": value,
                 "next_step": next_step,
             }));
-            state.to_json_value()
+            if let Some(next_due) = state.next_due_at_ms()
+                && now_ms > next_due
+            {
+                findings.push(json!({
+                    "check": "backup_overdue",
+                    "status": "warning",
+                    "value": format!("scheduled backup overdue since {}", format_utc_timestamp(next_due)),
+                    "next_step": "run sup backup run or check sup serve",
+                }));
+            }
+            if let Some(tested_at) = state.last_tested_restore_at_ms {
+                if let Some(last_backup) = state.last_backup_at_ms
+                    && tested_at < last_backup
+                {
+                    findings.push(json!({
+                        "check": "backup_restore_freshness",
+                        "status": "warning",
+                        "value": format!(
+                            "last tested restore ({}) is older than last backup ({})",
+                            format_utc_timestamp(tested_at),
+                            format_utc_timestamp(last_backup)
+                        ),
+                        "next_step": "run sup backup test-restore to verify the latest backup",
+                    }));
+                } else if now_ms.saturating_sub(tested_at) > RESTORE_FRESHNESS_THRESHOLD_MS {
+                    findings.push(json!({
+                        "check": "backup_restore_freshness",
+                        "status": "warning",
+                        "value": format!(
+                            "last tested restore ({}) is older than 30 days",
+                            format_utc_timestamp(tested_at)
+                        ),
+                        "next_step": "run sup backup test-restore to verify a recent restore",
+                    }));
+                }
+            }
+            (!last_backup_failed, state.to_json_value())
         }
         Ok(None) => {
             findings.push(json!({
@@ -147,7 +202,7 @@ pub fn doctor(
                 "value": "not configured, last tested restore: never",
                 "next_step": "run sup backup schedule --interval 24h --destination <dir>",
             }));
-            Value::Null
+            (true, Value::Null)
         }
         Err(err) => {
             findings.push(json!({
@@ -156,9 +211,10 @@ pub fn doctor(
                 "value": redact_secrets(&err.to_string()),
                 "next_step": "check backup.json in the Supremal data directory",
             }));
-            Value::Null
+            (false, Value::Null)
         }
     };
+    let ok = config_ok && backup_ok;
     envelope(
         "doctor",
         ok,

@@ -1,6 +1,8 @@
 use std::env;
+use std::path::Path;
 use std::process::ExitCode;
 
+use forge_server::claims::now_ms;
 use forge_server::views::{self, redact_secrets};
 use forge_store::{SqliteStore, StorageConfig};
 
@@ -142,6 +144,7 @@ fn main() -> ExitCode {
     let mut input = None;
     let mut events = None;
     let mut html = None;
+    let mut db: Option<&str> = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
@@ -178,6 +181,21 @@ fn main() -> ExitCode {
             }
             "--input" if command == "suggest" => return suggest::usage(),
             "--input" if command == "rehearse" => return rehearse::usage(),
+            "--db" if command == "doctor" && db.is_none() => {
+                let Some(path) = rest
+                    .get(i + 1)
+                    .filter(|path| !path.is_empty() && !path.starts_with('-'))
+                else {
+                    eprintln!("Usage: {NAME} doctor [--db <path>] [--json]");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                db = Some(path.as_str());
+                i += 1;
+            }
+            "--db" if command == "doctor" => {
+                eprintln!("Usage: {NAME} doctor [--db <path>] [--json]");
+                return ExitCode::from(EXIT_USAGE);
+            }
             "--fail-on" => {
                 if command != "trunk" {
                     eprintln!("--fail-on is only supported by trunk");
@@ -239,7 +257,7 @@ fn main() -> ExitCode {
         "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
         "why" => cmd_why(json, &positional),
         "incident" => cmd_incident(json),
-        "doctor" => cmd_doctor(json),
+        "doctor" => cmd_doctor(json, db.map(Path::new)),
         "rehearse" if positional.is_empty() => rehearse::run(json, input),
         "rehearse" => rehearse::usage(),
         "suggest" if positional == ["order"] => suggest::run(json, input),
@@ -370,11 +388,22 @@ fn cmd_incident(json: bool) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
-fn cmd_doctor(json: bool) -> ExitCode {
-    let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
+fn cmd_doctor(json: bool, db: Option<&Path>) -> ExitCode {
+    let db_path = db
+        .map(Path::to_path_buf)
+        .or_else(SqliteStore::configured_path);
+    let data_root = StorageConfig::data_root(db_path.as_deref());
     let config = StorageConfig::load(&data_root);
     let backup = forge_store::backup::BackupState::load_optional(&data_root);
-    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
+    let warnings = match db {
+        Some(path) => match path.try_exists() {
+            Ok(true) => SqliteStore::open_readonly(path).and_then(|s| s.queue_pause_warnings()),
+            Ok(false) => Ok(Vec::new()),
+            Err(err) => Err(err.into()),
+        },
+        None => forge_store::queue_pause_warnings(),
+    };
+    let response = views::doctor(warnings, config.as_ref(), backup, now_ms());
     if json {
         println!("{response}");
     } else {

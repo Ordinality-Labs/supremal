@@ -10,8 +10,8 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,8 @@ pub use contract::openapi_document;
 
 const POLL: Duration = Duration::from_millis(50);
 const BACKUP_POLL: Duration = Duration::from_secs(5);
+const BACKUP_BACKOFF_INITIAL: Duration = Duration::from_secs(30);
+const BACKUP_BACKOFF_MAX: Duration = Duration::from_secs(3600);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 32;
 const MAX_PAGE: usize = 100;
@@ -139,19 +141,114 @@ impl Drop for Server {
     }
 }
 
+#[derive(Debug, Default)]
+struct BackupBackoff {
+    consecutive_failures: u32,
+    next_retry_at: Option<Instant>,
+}
+
+impl BackupBackoff {
+    fn can_attempt_at(&self, now: Instant) -> bool {
+        self.next_retry_at.is_none_or(|retry_at| now >= retry_at)
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+    }
+
+    fn record_failure_at(&mut self, now: Instant, schedule_interval_secs: Option<u64>) -> Duration {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay = compute_backup_backoff(self.consecutive_failures, schedule_interval_secs);
+        self.next_retry_at = Some(now + delay);
+        delay
+    }
+}
+
+fn compute_backup_backoff(
+    consecutive_failures: u32,
+    schedule_interval_secs: Option<u64>,
+) -> Duration {
+    if consecutive_failures == 0 {
+        return Duration::ZERO;
+    }
+    let shift = (consecutive_failures - 1).min(16);
+    let delay = BACKUP_BACKOFF_INITIAL.saturating_mul(1u32 << shift);
+    let cap = schedule_interval_secs
+        .map(Duration::from_secs)
+        .map_or(BACKUP_BACKOFF_MAX, |interval| {
+            interval.min(BACKUP_BACKOFF_MAX)
+        });
+    delay.min(cap)
+}
+
+struct BackupWorkerGuard {
+    running: Arc<AtomicBool>,
+    backoff: Arc<Mutex<BackupBackoff>>,
+    schedule_interval_secs: Option<u64>,
+    outcome_recorded: bool,
+}
+
+impl BackupWorkerGuard {
+    fn new(
+        running: Arc<AtomicBool>,
+        backoff: Arc<Mutex<BackupBackoff>>,
+        schedule_interval_secs: Option<u64>,
+    ) -> Self {
+        Self {
+            running,
+            backoff,
+            schedule_interval_secs,
+            outcome_recorded: false,
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.outcome_recorded = true;
+        if let Ok(mut guard) = self.backoff.lock() {
+            guard.record_success();
+        }
+    }
+
+    fn record_failure(&mut self) {
+        self.outcome_recorded = true;
+        if let Ok(mut guard) = self.backoff.lock() {
+            guard.record_failure_at(Instant::now(), self.schedule_interval_secs);
+        }
+    }
+}
+
+impl Drop for BackupWorkerGuard {
+    fn drop(&mut self) {
+        if !self.outcome_recorded
+            && let Ok(mut guard) = self.backoff.lock()
+        {
+            guard.record_failure_at(Instant::now(), self.schedule_interval_secs);
+        }
+        self.running.store(false, Ordering::Release);
+    }
+}
+
 fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let backup_running = Arc::new(AtomicBool::new(false));
+    let backup_backoff = Arc::new(Mutex::new(BackupBackoff::default()));
     let mut last_backup_check: Option<Instant> = None;
     let result = loop {
         workers.retain(|worker| !worker.is_finished());
         if state.stop.load(Ordering::Relaxed) {
             break Ok(());
         }
-        if !backup_running.load(Ordering::Relaxed)
+        let now = Instant::now();
+        let can_attempt_backup = backup_backoff
+            .lock()
+            .map(|guard| guard.can_attempt_at(now))
+            .unwrap_or(true);
+        if !backup_running.load(Ordering::Acquire)
+            && can_attempt_backup
             && last_backup_check.is_none_or(|t| t.elapsed() >= BACKUP_POLL)
         {
-            last_backup_check = Some(Instant::now());
+            last_backup_check = Some(now);
             let data_root = StorageConfig::data_root(Some(&state.db));
             if let Ok(Some(backup_state)) =
                 forge_store::backup::BackupState::load_optional(&data_root)
@@ -161,20 +258,26 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
                     .is_ok()
             {
                 let db = state.db.clone();
-                let flag = Arc::clone(&backup_running);
+                let schedule_interval_secs =
+                    backup_state.schedule.as_ref().map(|s| s.interval_secs);
+                let mut guard = BackupWorkerGuard::new(
+                    Arc::clone(&backup_running),
+                    Arc::clone(&backup_backoff),
+                    schedule_interval_secs,
+                );
                 if let Ok(worker) = thread::Builder::new().spawn(move || {
                     let source = forge_store::export::ExportSource::with_database(data_root, db);
-                    let _ = forge_store::backup::run_scheduled_backup(
+                    match forge_store::backup::run_scheduled_backup(
                         &source,
                         claims::now_ms(),
                         false,
                         None,
-                    );
-                    flag.store(false, Ordering::Release);
+                    ) {
+                        Ok(_) => guard.record_success(),
+                        Err(_) => guard.record_failure(),
+                    }
                 }) {
                     workers.push(worker);
-                } else {
-                    backup_running.store(false, Ordering::Release);
                 }
             }
         }
@@ -321,6 +424,7 @@ fn reply(
             forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
                 &state.db,
             ))),
+            claims::now_ms(),
         ),
         Landing => views::landing_report(),
         OpenApi => openapi_document(),

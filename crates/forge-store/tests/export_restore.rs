@@ -562,3 +562,155 @@ fn scheduled_backups_retention_and_tested_restore_tracking() {
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&backups);
 }
+
+#[test]
+fn backup_state_deserializes_legacy_schema_v1_without_new_fields() {
+    let legacy = r#"{
+        "schema_version": 1,
+        "schedule": {
+            "interval_secs": 3600,
+            "destination": "/tmp/backups",
+            "retain": 3,
+            "configured_at_ms": 1700000000000
+        },
+        "last_backup_at_ms": 1700000001000,
+        "last_backup_path": "/tmp/backups/backup-abc-1700000001000",
+        "last_tested_restore_at_ms": 1700000002000,
+        "last_tested_restore_ok": true,
+        "last_tested_restore_bundle": "/tmp/backups/backup-abc-1700000001000",
+        "last_tested_restore_error": null
+    }"#;
+    let state = BackupState::from_json_str(legacy).unwrap();
+    assert_eq!(state.last_backup_at_ms, Some(1_700_000_001_000));
+    assert_eq!(state.last_backup_ok, None);
+    assert_eq!(state.last_backup_error, None);
+    assert_eq!(state.last_backup_attempt_at_ms, None);
+}
+
+#[test]
+fn failed_scheduled_backup_persists_error_cleans_up_staging_and_recovers() {
+    let src = temp_dir("backup-fail-src");
+    let backups = temp_dir("backup-fail-dest");
+    let (_, file_digest) = seed_reference_workload(&src);
+    let source = ExportSource::from_data_root(&src);
+
+    configure_backup_schedule(&src, 3600, &backups, Some(2), 1_700_000_000_000).unwrap();
+
+    // Corrupt a content-addressed file so export_bundle fails mid-export after creating bundle_path.
+    let file_path = src.join("files").join(&file_digest);
+    let original = fs::read(&file_path).unwrap();
+    fs::write(&file_path, b"corrupted-content").unwrap();
+
+    let err = run_scheduled_backup(&source, 1_700_000_010_000, false, None).unwrap_err();
+    assert!(
+        err.to_string().contains(&file_digest),
+        "unexpected error: {err}"
+    );
+
+    // Incomplete backup directory must be removed from destination.
+    let remaining: Vec<_> = fs::read_dir(&backups)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        remaining.is_empty(),
+        "expected incomplete backup dir to be cleaned up, found {remaining:?}"
+    );
+
+    // Failure state must be persisted in backup.json.
+    let failed_state = BackupState::load_optional(&src).unwrap().unwrap();
+    assert_eq!(failed_state.last_backup_ok, Some(false));
+    assert_eq!(
+        failed_state.last_backup_attempt_at_ms,
+        Some(1_700_000_010_000)
+    );
+    assert!(
+        failed_state
+            .last_backup_error
+            .as_deref()
+            .is_some_and(|e| e.contains(&file_digest))
+    );
+    assert_eq!(failed_state.last_backup_at_ms, None);
+
+    // Restore original file and re-run: error must clear and last_backup_ok must become true.
+    fs::write(&file_path, original).unwrap();
+    let recovered = run_scheduled_backup(&source, 1_700_000_020_000, false, None).unwrap();
+    assert!(recovered.ran);
+    assert_eq!(recovered.state.last_backup_ok, Some(true));
+    assert_eq!(recovered.state.last_backup_error, None);
+    assert_eq!(
+        recovered.state.last_backup_attempt_at_ms,
+        Some(1_700_000_020_000)
+    );
+    assert_eq!(recovered.state.last_backup_at_ms, Some(1_700_000_020_000));
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&backups);
+}
+
+#[test]
+fn ad_hoc_backup_with_destination_override_does_not_mutate_schedule_state() {
+    let src = temp_dir("backup-adhoc-src");
+    let scheduled_dest = temp_dir("backup-adhoc-sched");
+    let adhoc_dest = temp_dir("backup-adhoc-override");
+    let _ = seed_reference_workload(&src);
+    let source = ExportSource::from_data_root(&src);
+
+    configure_backup_schedule(&src, 3600, &scheduled_dest, Some(2), 1_700_000_000_000).unwrap();
+    let first = run_scheduled_backup(&source, 1_700_000_000_000, false, None).unwrap();
+    assert!(first.ran);
+    let scheduled_path = first.bundle_path.clone().unwrap();
+
+    // Ad-hoc backup to a different destination must succeed without overwriting backup.json state.
+    let adhoc = run_scheduled_backup(&source, 1_700_000_100_000, true, Some(&adhoc_dest)).unwrap();
+    assert!(adhoc.ran);
+    assert!(adhoc.bundle_path.as_ref().unwrap().starts_with(&adhoc_dest));
+
+    let persisted = BackupState::load_optional(&src).unwrap().unwrap();
+    assert_eq!(persisted.last_backup_at_ms, Some(1_700_000_000_000));
+    assert_eq!(
+        persisted.last_backup_path.as_deref(),
+        Some(scheduled_path.as_path())
+    );
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&scheduled_dest);
+    let _ = fs::remove_dir_all(&adhoc_dest);
+}
+
+#[test]
+fn concurrent_scheduled_backups_serialize_under_backup_state_lock() {
+    let src = temp_dir("backup-lock-src");
+    let backups = temp_dir("backup-lock-dest");
+    let _ = seed_reference_workload(&src);
+
+    configure_backup_schedule(&src, 3600, &backups, Some(5), 1_700_000_000_000).unwrap();
+
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let src_clone = src.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let source = ExportSource::from_data_root(&src_clone);
+            barrier.wait();
+            run_scheduled_backup(&source, 1_700_000_000_000, false, None).unwrap()
+        }));
+    }
+
+    let reports: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let ran_count = reports.iter().filter(|r| r.ran).count();
+    assert_eq!(
+        ran_count, 1,
+        "only one concurrent scheduled backup should run"
+    );
+
+    let backup_dirs: Vec<_> = fs::read_dir(&backups)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(backup_dirs.len(), 1);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&backups);
+}

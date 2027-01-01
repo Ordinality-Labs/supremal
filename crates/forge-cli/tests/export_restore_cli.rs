@@ -228,3 +228,149 @@ fn cli_export_restore_backup_and_doctor_workflow() {
     let _ = fs::remove_dir_all(&backups);
     let _ = fs::remove_dir_all(&bad_dst);
 }
+
+#[test]
+fn cli_backup_and_doctor_accept_db_flag_and_enforce_restore_and_adhoc_rules() {
+    let src = temp_dir("cli-flags-src");
+    let backups = temp_dir("cli-flags-backups");
+    let adhoc_backups = temp_dir("cli-flags-adhoc");
+    let target = temp_dir("cli-flags-target");
+
+    let db_path = src.join("supremal.db");
+    drop(SqliteStore::open(&db_path).unwrap());
+
+    // 1. `sup backup schedule --db <db_path>`
+    let out = Command::new(sup_bin())
+        .args(["backup", "schedule", "--interval", "24h", "--destination"])
+        .arg(&backups)
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--json")
+        .env_remove("SUP_STORE_PATH")
+        .env_remove("SUP_DATA_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "backup schedule --db failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(src.join("backup.json").is_file());
+
+    // 2. `sup backup run --db <db_path>`
+    let out = Command::new(sup_bin())
+        .args(["backup", "run", "--db"])
+        .arg(&db_path)
+        .arg("--json")
+        .env_remove("SUP_STORE_PATH")
+        .env_remove("SUP_DATA_DIR")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let scheduled_run: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(scheduled_run["data"]["ran"], true);
+    let scheduled_bundle = scheduled_run["data"]["bundle_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let scheduled_ts = scheduled_run["data"]["state"]["last_backup_at_ms"]
+        .as_i64()
+        .unwrap();
+
+    // 3. Ad-hoc `sup backup run --destination <adhoc>` must NOT mutate backup.json schedule state.
+    let out = Command::new(sup_bin())
+        .args(["backup", "run", "--db"])
+        .arg(&db_path)
+        .arg("--destination")
+        .arg(&adhoc_backups)
+        .arg("--json")
+        .env_remove("SUP_STORE_PATH")
+        .env_remove("SUP_DATA_DIR")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let adhoc_run: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(adhoc_run["data"]["ran"], true);
+    assert_ne!(
+        adhoc_run["data"]["bundle_path"].as_str().unwrap(),
+        scheduled_bundle
+    );
+
+    // 4. `sup backup status --db <db_path>` still points to the scheduled backup.
+    let out = Command::new(sup_bin())
+        .args(["backup", "status", "--db"])
+        .arg(&db_path)
+        .arg("--json")
+        .env_remove("SUP_STORE_PATH")
+        .env_remove("SUP_DATA_DIR")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let status_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status_json["data"]["last_backup_at_ms"], scheduled_ts);
+    assert_eq!(status_json["data"]["last_backup_path"], scheduled_bundle);
+
+    // 5. `sup backup test-restore --db <db_path>`
+    let out = Command::new(sup_bin())
+        .args(["backup", "test-restore", "--db"])
+        .arg(&db_path)
+        .arg("--json")
+        .env_remove("SUP_STORE_PATH")
+        .env_remove("SUP_DATA_DIR")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let test_restore: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(test_restore["ok"], true);
+
+    // 6. `sup doctor --db <db_path> --json` succeeds with ok: true.
+    let out = Command::new(sup_bin())
+        .args(["doctor", "--db"])
+        .arg(&db_path)
+        .arg("--json")
+        .env_remove("SUP_STORE_PATH")
+        .env_remove("SUP_DATA_DIR")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let doctor_ok: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doctor_ok["ok"], true);
+    assert!(doctor_ok["data"]["backup"].is_object());
+
+    // 7. `sup restore --bundle <dir> --verify-only --target <dir>` is rejected with EXIT_USAGE (64).
+    let out = Command::new(sup_bin())
+        .args(["restore", "--bundle"])
+        .arg(&scheduled_bundle)
+        .arg("--verify-only")
+        .arg("--target")
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(64));
+
+    // 8. Corrupt backup.json causes `sup doctor --db <db_path> --json` to fail with ok: false.
+    fs::write(src.join("backup.json"), "{not valid json").unwrap();
+    let out = Command::new(sup_bin())
+        .args(["doctor", "--db"])
+        .arg(&db_path)
+        .arg("--json")
+        .env_remove("SUP_STORE_PATH")
+        .env_remove("SUP_DATA_DIR")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let doctor_bad: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doctor_bad["ok"], false);
+    assert!(
+        doctor_bad["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "backups" && f["status"] == "error")
+    );
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&backups);
+    let _ = fs::remove_dir_all(&adhoc_backups);
+    let _ = fs::remove_dir_all(&target);
+}
