@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
 use serde_json::{Value, json};
 
+mod redaction;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -172,7 +173,7 @@ impl LandingView {
                 "reason": change.reason, "age": change.age,
             }));
         }
-        json!({
+        redaction::redacted(json!({
             "data_status": self.data_status.as_str(),
             "missing_sources": self.missing_sources,
             "trunk": self.trunk.as_ref().map(|trunk| json!({
@@ -192,7 +193,7 @@ impl LandingView {
             "groups": groups.map(|(bucket, changes)| json!({
                 "bucket": bucket.as_str(), "count": changes.len(), "changes": changes,
             })),
-        })
+        }))
     }
 }
 
@@ -230,10 +231,10 @@ impl TrunkView {
                 "check": entry.check, "account": entry.account, "repository": entry.repository,
                 "skipped_paths": entry.skipped_paths, "reason": entry.reason, "age": entry.age,
         })).collect();
-        json!({
+        redaction::redacted(json!({
             "data_status": self.data_status.as_str(), "missing_sources": self.missing_sources,
             "checks": checks, "breakages": breakages, "exposure": exposure,
-        })
+        }))
     }
 }
 
@@ -243,7 +244,7 @@ impl Views {
         if let Some(diff) = &self.diff {
             value["diff"] = diff.clone();
         }
-        value
+        redaction::redacted(value)
     }
 }
 
@@ -268,6 +269,7 @@ impl WebServer {
         let origin = format!("http://{host}");
         let session_token = token::generate()?;
         let session_cookie_name = format!("sup_session_{}", address.port());
+        let payload = views.to_json();
         Ok(Self {
             listener,
             port: address.port(),
@@ -275,13 +277,10 @@ impl WebServer {
             origin,
             session_token,
             session_cookie_name,
-            landing: views.landing.to_json().to_string(),
-            trunk: views.trunk.to_json().to_string(),
-            diff: views
-                .diff
-                .as_ref()
-                .map_or_else(|| "null".into(), Value::to_string),
-            views: views.to_json().to_string(),
+            landing: payload["landing"].to_string(),
+            trunk: payload["trunk"].to_string(),
+            diff: payload["diff"].to_string(),
+            views: payload.to_string(),
         })
     }
 

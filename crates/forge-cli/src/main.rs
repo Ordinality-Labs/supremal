@@ -12,11 +12,13 @@ mod classify;
 mod diff;
 mod export;
 mod fixture;
+mod mirror;
 mod packet;
 mod profile;
 mod refresh;
 mod rehearsal;
 mod rehearse;
+mod reproduce;
 mod result;
 mod review;
 mod routing;
@@ -62,10 +64,12 @@ fn main() -> ExitCode {
         "budget" => return budget::run(&args[1..]),
         "classify" => return classify::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
+        "mirror" => return mirror::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
         "result" => return result::run(&args[1..]),
+        "reproduce" => return reproduce::run(&args[1..]),
         "reviews" => return review::run(&args[1..]),
         "route-sim" => return routing::run(&args[1..]),
         "runner" => return runner::run(&args[1..]),
@@ -440,6 +444,7 @@ fn cmd_next(json: bool, limit: Option<usize>, store_path: Option<&str>) -> ExitC
             "repairs_open_incident": state.repairs_open_incident,
             "incident_open": state.incident_open,
             "evidence_age_ms": decision.evidence_age_ms,
+            "evidence": rehearsal::evidence_json(decision.evidence),
         }));
         text_lines.push(format!(
             "  {} (PR #{} @ {}): {} [{}] actor={} do_not_push={} — {}",

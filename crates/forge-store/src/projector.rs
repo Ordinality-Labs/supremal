@@ -49,11 +49,11 @@ impl ProjectedChange {
 
     /// Build a [`ChangeState`] with `incident_open` and `repairs_open_incident`
     /// derived from `incidents` and the current trunk tip and PR head SHAs.
-    pub fn to_change_state(
+    pub fn to_change_state<'a>(
         &self,
-        incidents: &[Incident],
+        incidents: &'a [Incident],
         current_trunk_tip_sha: &str,
-    ) -> ChangeState {
+    ) -> ChangeState<'a> {
         let trunk_tip = if current_trunk_tip_sha.is_empty() {
             self.trunk_tip_sha.as_str()
         } else {
@@ -69,6 +69,7 @@ impl ProjectedChange {
             conflicts_with_change_ahead: self.conflicts_with_change_ahead,
             queued: self.queued,
             evidence_age_ms: self.evidence_age_ms,
+            ..ChangeState::EMPTY
         };
         apply_incident_state(base, incidents, self.pr_number, &self.head_sha, trunk_tip)
     }

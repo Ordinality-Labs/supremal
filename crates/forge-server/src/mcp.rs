@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use forge_core::claim::Actor;
 use forge_core::incident::Incident;
-use forge_core::next_step::decide_next_step;
+use forge_core::next_step::{NextStepEvidence, decide_next_step};
 use forge_core::packet::{redact_secrets, redact_secrets as redact_log_secrets};
 use forge_core::rehearsal::{
     ConflictEdge, ConflictGraph, DEFAULT_HEAD_LIMIT, DEFAULT_SMALL_CHANGE_THRESHOLD,
@@ -282,6 +282,7 @@ fn dispatch_next(request_json: &str, store_path: Option<&Path>) -> Result<String
             "repairs_open_incident": state.repairs_open_incident,
             "incident_open": state.incident_open,
             "evidence_age_ms": decision.evidence_age_ms,
+            "evidence": evidence_to_mcp_json(decision.evidence),
         }));
     }
 
@@ -298,6 +299,61 @@ fn dispatch_next(request_json: &str, store_path: Option<&Path>) -> Result<String
         }
     })
     .to_string())
+}
+
+fn evidence_to_mcp_json(evidence: NextStepEvidence<'_>) -> Value {
+    match evidence {
+        NextStepEvidence::MissingOrStale { source, since } => json!({
+            "kind": "missing_or_stale",
+            "source": source.map(redact_log_secrets),
+            "since": since.map(redact_log_secrets),
+        }),
+        NextStepEvidence::OwnCheckFailed {
+            job,
+            failure,
+            repro_command,
+        } => json!({
+            "kind": "own_check_failed",
+            "job": job.map(redact_log_secrets),
+            "failure": failure.map(redact_log_secrets),
+            "repro_command": repro_command.map(redact_log_secrets),
+        }),
+        NextStepEvidence::ConflictsWithTrunk { paths, landing } => json!({
+            "kind": "conflicts_with_trunk",
+            "paths": paths.iter().map(|p| redact_log_secrets(p)).collect::<Vec<_>>(),
+            "landing": landing.map(redact_log_secrets),
+        }),
+        NextStepEvidence::RepairsOpenIncident { incident_id } => json!({
+            "kind": "repairs_open_incident",
+            "incident_id": incident_id.map(redact_log_secrets),
+        }),
+        NextStepEvidence::OpenIncident { incident_id } => json!({
+            "kind": "open_incident",
+            "incident_id": incident_id.map(redact_log_secrets),
+        }),
+        NextStepEvidence::NeedsDecision { decision_owner } => json!({
+            "kind": "needs_decision",
+            "decision_owner": decision_owner.map(redact_log_secrets),
+        }),
+        NextStepEvidence::QueuedSiblingConflict {
+            blocking_change,
+            paths,
+            repair_needed_when,
+        } => json!({
+            "kind": "queued_sibling_conflict",
+            "blocking_change": blocking_change.map(redact_log_secrets),
+            "paths": paths.iter().map(|p| redact_log_secrets(p)).collect::<Vec<_>>(),
+            "repair_needed_when": repair_needed_when.map(redact_log_secrets),
+        }),
+        NextStepEvidence::QueuedOrRunning {
+            queue_position,
+            normal_duration_ms,
+        } => json!({
+            "kind": "queued_or_running",
+            "queue_position": queue_position,
+            "normal_duration_ms": normal_duration_ms,
+        }),
+    }
 }
 
 fn incident_to_mcp_json(inc: &Incident) -> Value {
