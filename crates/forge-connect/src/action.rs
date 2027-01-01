@@ -8,12 +8,14 @@ use std::process::{Child, ExitStatus};
 use std::time::Duration;
 
 use forge_core::action::{
-    ActionActors, ActionClass, ActionDenial, ActionKind, ActionPreview, ActionState, ActorRole,
-    Authorization, AuthorizationCheck, Grant, GrantError, HumanApproval, authorize_and_recheck,
-    validate_grant_create, validate_grant_renew, validate_grant_widen,
+    ActionActors, ActionClass, ActionDenial, ActionKind, ActionPreview, ActionState, ActionTarget,
+    ActorRole, Authorization, AuthorizationCheck, Grant, GrantError, HumanApproval,
+    authorize_and_recheck, validate_grant_create, validate_grant_renew, validate_grant_widen,
+    validate_human_approval,
 };
 use forge_store::{
-    ActionRecord, GrantRecord, NewAction, NewActionLogEntry, SqliteStore, StoreError,
+    ActionApproval, ActionRecord, GrantRecord, NewAction, NewActionLogEntry, SqliteStore,
+    StoreError, sha256_hex,
 };
 
 use crate::TransportError;
@@ -224,7 +226,9 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
         Ok(self.store.save_grant_for_generation(&record, generation)?)
     }
 
-    pub fn execute(
+    /// Persist an action intent and transition it to `Previewed` without
+    /// authorizing or invoking `transport.send`.
+    pub fn preview(
         &mut self,
         request: &ActionRequest,
         mut conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
@@ -235,7 +239,7 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
         }
         let preview = &request.preview;
         let payload = intent_payload(request);
-        let mut state = if let Some(existing) = self
+        let state = if let Some(existing) = self
             .store
             .get_action_by_idempotency_key(&preview.idempotency_key)?
         {
@@ -244,8 +248,12 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
                     "idempotency key belongs to a different intent",
                 ));
             }
-            ActionState::parse(&existing.state)
-                .ok_or(ActionError::Invalid("unknown stored action state"))?
+            let existing_state = ActionState::parse(&existing.state)
+                .ok_or(ActionError::Invalid("unknown stored action state"))?;
+            if existing_state != ActionState::Drafted {
+                return Ok(existing);
+            }
+            existing_state
         } else {
             let now = conditions(preview)?.now_ms;
             if self.store.is_automation_stopped()?
@@ -263,7 +271,7 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
                     actor: request.actors.requesting_actor().to_owned(),
                     account: request.actors.account.clone(),
                     grant_id: request.grant_id.clone(),
-                    payload: payload.clone(),
+                    payload,
                     outcome: None,
                     created_at_ms: now,
                     updated_at_ms: now,
@@ -273,6 +281,151 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
             ActionState::Drafted
         };
 
+        if state == ActionState::Drafted
+            && !self.store.is_automation_stopped()?
+            && self.store.automation_generation()? == generation
+        {
+            let now = conditions(preview)?.now_ms;
+            self.transition(
+                request,
+                ActionState::Drafted,
+                ActionState::Previewed,
+                "preview recorded",
+                now,
+            )?;
+        }
+
+        self.store
+            .get_action(&request.id)?
+            .ok_or(ActionError::Invalid("missing action"))
+    }
+
+    /// Authorize a `Previewed` action and transition it to `Approved` (persisting
+    /// human approval metadata atomically when supplied) or `Refused`.
+    pub fn approve(
+        &mut self,
+        request: &ActionRequest,
+        approval: Option<&HumanApproval>,
+        mut conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
+    ) -> Result<ActionRecord, ActionError> {
+        let generation = self.store.automation_generation()?;
+        if self.store.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped.into());
+        }
+        let preview = &request.preview;
+        let existing = self
+            .store
+            .get_action_by_idempotency_key(&preview.idempotency_key)?
+            .ok_or(ActionError::Invalid(
+                "action must be previewed before approval",
+            ))?;
+        if !request.matches_record(&existing) {
+            return Err(ActionError::Invalid(
+                "idempotency key belongs to a different intent",
+            ));
+        }
+        let state = ActionState::parse(&existing.state)
+            .ok_or(ActionError::Invalid("unknown stored action state"))?;
+        if state != ActionState::Previewed {
+            return Err(ActionError::Invalid("action is not in previewed state"));
+        }
+
+        let live = conditions(preview)?;
+        if self.store.is_automation_stopped()? || self.store.automation_generation()? != generation
+        {
+            return self
+                .store
+                .get_action(&request.id)?
+                .ok_or(ActionError::Invalid("missing action"));
+        }
+
+        let effective_approval = approval.or(request.approval.as_ref());
+        let authorization = if let Some(human_approval) = effective_approval
+            && !validate_human_approval(human_approval, preview, live.now_ms)
+        {
+            Authorization::Refused(ActionDenial::HumanApproval)
+        } else {
+            self.authorize_with_approval(request, effective_approval, &live, None)?
+        };
+
+        match authorization {
+            Authorization::Allowed => {
+                if let Some(human_approval) = effective_approval {
+                    let persisted = ActionApproval {
+                        approver: human_approval.approver.clone(),
+                        role: human_approval.approver_role.as_str().to_owned(),
+                        approved_at_ms: human_approval.approved_at_ms,
+                        expires_at_ms: human_approval.expires_at_ms,
+                        preview_digest: preview_digest(&human_approval.preview),
+                    };
+                    let log = event(
+                        request,
+                        ActionState::Approved,
+                        ActionState::Approved.as_str(),
+                        "authorization recorded",
+                        live.now_ms,
+                    );
+                    self.store.record_action_approval(&persisted, &log)?;
+                } else {
+                    self.transition(
+                        request,
+                        ActionState::Previewed,
+                        ActionState::Approved,
+                        "authorization recorded",
+                        live.now_ms,
+                    )?;
+                }
+            }
+            Authorization::Refused(reason) => {
+                self.transition(
+                    request,
+                    ActionState::Previewed,
+                    ActionState::Refused,
+                    reason.reason(),
+                    live.now_ms,
+                )?;
+            }
+            Authorization::Superseded(_) => unreachable!(),
+        }
+
+        self.store
+            .get_action(&request.id)?
+            .ok_or(ActionError::Invalid("missing action"))
+    }
+
+    /// Recheck live conditions, revision, grant, and approval expiry for an
+    /// `Approved` (or in-flight/recoverable) action and dispatch it via transport.
+    pub fn send(
+        &mut self,
+        request: &ActionRequest,
+        mut conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
+    ) -> Result<ActionRecord, ActionError> {
+        let generation = self.store.automation_generation()?;
+        if self.store.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped.into());
+        }
+        let preview = &request.preview;
+        let existing = self
+            .store
+            .get_action_by_idempotency_key(&preview.idempotency_key)?
+            .ok_or(ActionError::Invalid(
+                "action must be approved before sending",
+            ))?;
+        if !request.matches_record(&existing) {
+            return Err(ActionError::Invalid(
+                "idempotency key belongs to a different intent",
+            ));
+        }
+        let mut state = ActionState::parse(&existing.state)
+            .ok_or(ActionError::Invalid("unknown stored action state"))?;
+        if matches!(state, ActionState::Drafted | ActionState::Previewed) {
+            return Err(ActionError::Invalid(
+                "action must be approved before sending",
+            ));
+        }
+        let stored_approval = approval_from_record(&existing, preview);
+        let effective_approval = stored_approval.as_ref().or(request.approval.as_ref());
+
         loop {
             if self.store.is_automation_stopped()?
                 || self.store.automation_generation()? != generation
@@ -280,27 +433,6 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
                 break;
             }
             let (next, detail, now) = match state {
-                ActionState::Drafted => (
-                    ActionState::Previewed,
-                    "preview recorded".to_owned(),
-                    conditions(preview)?.now_ms,
-                ),
-                ActionState::Previewed => {
-                    let live = conditions(preview)?;
-                    match self.authorize(request, &live, None)? {
-                        Authorization::Allowed => (
-                            ActionState::Approved,
-                            "authorization recorded".to_owned(),
-                            live.now_ms,
-                        ),
-                        Authorization::Refused(reason) => (
-                            ActionState::Refused,
-                            reason.reason().to_owned(),
-                            live.now_ms,
-                        ),
-                        Authorization::Superseded(_) => unreachable!(),
-                    }
-                }
                 ActionState::Approved | ActionState::NotSent => {
                     if state == ActionState::NotSent && !self.can_retry(request)? {
                         break;
@@ -319,7 +451,12 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
                         .transport
                         .read_revision(&preview.target.repository, &preview.target.subject)?;
                     let live = conditions(preview)?;
-                    match self.authorize(request, &live, Some(&revision))? {
+                    match self.authorize_with_approval(
+                        request,
+                        effective_approval,
+                        &live,
+                        Some(&revision),
+                    )? {
                         Authorization::Allowed => {
                             self.transition(
                                 request,
@@ -367,6 +504,7 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
                     }
                 }
                 ActionState::Confirmed | ActionState::Superseded | ActionState::Refused => break,
+                ActionState::Drafted | ActionState::Previewed => unreachable!(),
             };
             self.transition(request, state, next, &detail, now)?;
             state = next;
@@ -377,9 +515,48 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
             .ok_or(ActionError::Invalid("missing action"))
     }
 
-    fn authorize(
+    /// Convenience wrapper running `preview`, `approve`, and `send` in sequence.
+    pub fn execute(
+        &mut self,
+        request: &ActionRequest,
+        mut conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
+    ) -> Result<ActionRecord, ActionError> {
+        let generation = self.store.automation_generation()?;
+        let record = self.preview(request, &mut conditions)?;
+        if self.store.is_automation_stopped()? || self.store.automation_generation()? != generation
+        {
+            return Ok(record);
+        }
+        let state = ActionState::parse(&record.state)
+            .ok_or(ActionError::Invalid("unknown stored action state"))?;
+        let record = if state == ActionState::Previewed {
+            self.approve(request, request.approval.as_ref(), &mut conditions)?
+        } else {
+            record
+        };
+        if self.store.is_automation_stopped()? || self.store.automation_generation()? != generation
+        {
+            return Ok(record);
+        }
+        let state = ActionState::parse(&record.state)
+            .ok_or(ActionError::Invalid("unknown stored action state"))?;
+        if matches!(
+            state,
+            ActionState::Approved
+                | ActionState::NotSent
+                | ActionState::Sending
+                | ActionState::Unconfirmed
+        ) {
+            self.send(request, &mut conditions)
+        } else {
+            Ok(record)
+        }
+    }
+
+    fn authorize_with_approval(
         &self,
         request: &ActionRequest,
+        approval: Option<&HumanApproval>,
         conditions: &ActionConditions,
         revision: Option<&str>,
     ) -> Result<Authorization, ActionError> {
@@ -404,7 +581,7 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
                 preview: &request.preview,
                 actors: &request.actors,
                 grant: grant.as_ref(),
-                approval: request.approval.as_ref(),
+                approval,
                 now_ms: conditions.now_ms,
                 recent_grant_actions,
                 permission_allowed: conditions.permission_allowed,
@@ -477,6 +654,95 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
     }
 }
 
+/// Compute a deterministic SHA-256 hex digest of an [`ActionPreview`].
+pub fn preview_digest(preview: &ActionPreview) -> String {
+    let canonical = serde_json::json!({
+        "account": preview.account,
+        "repository": preview.target.repository,
+        "subject": preview.target.subject,
+        "expected_revision": preview.expected_revision,
+        "effect": preview.effect,
+        "cost": preview.cost,
+        "action_class": preview.action_class.as_str(),
+        "action_kind": preview.action_kind.as_str(),
+        "idempotency_key": preview.idempotency_key,
+    })
+    .to_string();
+    sha256_hex(canonical.as_bytes())
+}
+
+/// Reconstruct an [`ActionRequest`] from a persisted [`ActionRecord`].
+pub fn action_request_from_record(record: &ActionRecord) -> Result<ActionRequest, ActionError> {
+    let payload: serde_json::Value = serde_json::from_str(&record.payload)
+        .map_err(|_| ActionError::Invalid("corrupt stored action payload"))?;
+    let str_field = |key: &str| {
+        payload
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or(ActionError::Invalid(
+                "missing field in stored action payload",
+            ))
+    };
+    let action_kind = ActionKind::parse(&str_field("kind")?)
+        .ok_or(ActionError::Invalid("unknown stored action kind"))?;
+    let action_class = ActionClass::parse(&str_field("class")?)
+        .ok_or(ActionError::Invalid("unknown stored action class"))?;
+    let agent = match payload.get("agent") {
+        Some(serde_json::Value::String(value)) => Some(value.clone()),
+        Some(serde_json::Value::Null) | None => None,
+        _ => {
+            return Err(ActionError::Invalid(
+                "invalid agent in stored action payload",
+            ));
+        }
+    };
+    let preview = ActionPreview {
+        account: str_field("account")?,
+        target: ActionTarget {
+            repository: str_field("repository")?,
+            subject: str_field("subject")?,
+        },
+        expected_revision: str_field("expected_revision")?,
+        effect: str_field("effect")?,
+        cost: str_field("cost")?,
+        action_class,
+        action_kind,
+        idempotency_key: record.idempotency_key.clone(),
+    };
+    let actors = ActionActors {
+        initiator: str_field("initiator")?,
+        agent,
+        executor: str_field("executor")?,
+        account: str_field("actor_account")?,
+    };
+    Ok(ActionRequest {
+        id: record.id.clone(),
+        preview,
+        actors,
+        grant_id: record.grant_id.clone(),
+        approval: None,
+    })
+}
+
+fn approval_from_record(record: &ActionRecord, preview: &ActionPreview) -> Option<HumanApproval> {
+    let approver = record.approval_approver.as_ref()?;
+    let role = ActorRole::parse(record.approval_role.as_deref()?)?;
+    let approved_at_ms = record.approved_at_ms?;
+    let expires_at_ms = record.approval_expires_at_ms?;
+    let digest = record.approval_preview_digest.as_deref()?;
+    if digest != preview_digest(preview) {
+        return None;
+    }
+    Some(HumanApproval {
+        approver: approver.clone(),
+        approver_role: role,
+        approved_at_ms,
+        expires_at_ms,
+        preview: preview.clone(),
+    })
+}
+
 fn intent_payload(request: &ActionRequest) -> String {
     let preview = &request.preview;
     serde_json::json!({
@@ -486,10 +752,6 @@ fn intent_payload(request: &ActionRequest) -> String {
         "account": preview.account, "actor_account": request.actors.account,
         "initiator": request.actors.initiator, "agent": request.actors.agent,
         "executor": request.actors.executor,
-        "approval": request.approval.as_ref().map(|approval| serde_json::json!({
-            "approver": approval.approver, "at_ms": approval.approved_at_ms,
-            "human": approval.approver_role == ActorRole::Human, "same_preview": approval.preview == *preview,
-        })),
     }).to_string()
 }
 

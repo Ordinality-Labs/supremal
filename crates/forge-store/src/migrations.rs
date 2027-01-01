@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = ACTION_APPROVAL_SCHEMA_VERSION;
 
+pub(crate) const ACTION_APPROVAL_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -496,6 +497,32 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (23);
                 PRAGMA user_version = 23;",
+            )?;
+            tx.commit()
+        }
+        ACTION_APPROVAL_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            let existing_columns: Vec<String> = {
+                let mut stmt = tx.prepare("PRAGMA table_info(actions)")?;
+                stmt.query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for (column, col_type) in [
+                ("approval_approver", "TEXT"),
+                ("approval_role", "TEXT"),
+                ("approved_at_ms", "INTEGER"),
+                ("approval_expires_at_ms", "INTEGER"),
+                ("approval_preview_digest", "TEXT"),
+            ] {
+                if !existing_columns.iter().any(|existing| existing == column) {
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE actions ADD COLUMN {column} {col_type};"
+                    ))?;
+                }
+            }
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }
@@ -1212,5 +1239,73 @@ mod tests {
         }
         drop((store, backup));
         crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_action_approval_preserves_v5_and_v23_action_ledger_and_creates_backups() {
+        // Test upgrading from v5 -> CURRENT_SCHEMA_VERSION (creates .bak-v5).
+        let db_v5 = crate::tests::temp_db("migration-v5-approval");
+        let mut conn = Connection::open(&db_v5).unwrap();
+        for version in 1..=5 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO actions (id, idempotency_key, action_class, state, actor, account, grant_id, payload, outcome, created_at_ms, updated_at_ms)
+             VALUES ('act-v5', 'key-v5', 'A3', 'previewed', 'alice', 'acct', 'g-1', '{}', NULL, 10, 11);
+             INSERT INTO action_grants VALUES ('g-1', 'alice', 'org/repo', 'A3', 'merge', 999, 5, 1000, 'alice', 1);
+             INSERT INTO action_log (action_id, idempotency_key, event_kind, state, initiator, agent, executor, account, grant_id, detail, created_at_ms)
+             VALUES ('act-v5', 'key-v5', 'previewed', 'previewed', 'alice', NULL, 'sup', 'acct', 'g-1', 'preview recorded', 11);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db_v5).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup_v5 = Connection::open(backup_path_for(&db_v5, 5)).unwrap();
+        assert_eq!(read_user_version(&backup_v5).unwrap(), 5);
+        let action = store.get_action("act-v5").unwrap().unwrap();
+        assert_eq!(action.state, "previewed");
+        assert!(action.approval_approver.is_none());
+        assert!(action.approval_role.is_none());
+        assert!(action.approved_at_ms.is_none());
+        assert!(action.approval_expires_at_ms.is_none());
+        assert!(action.approval_preview_digest.is_none());
+        assert_eq!(store.get_grant("g-1").unwrap().unwrap().actor, "alice");
+        assert_eq!(store.list_action_log("act-v5").unwrap().len(), 1);
+        drop((store, backup_v5));
+        crate::tests::cleanup(&db_v5);
+
+        // Test upgrading from v23 -> v24 (creates .bak-v23).
+        let db_v23 = crate::tests::temp_db("migration-v23-approval");
+        let mut conn = Connection::open(&db_v23).unwrap();
+        for version in 1..=23 {
+            if version == 10 {
+                migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db_v23).unwrap())
+                    .unwrap();
+            } else {
+                apply_migration(&mut conn, version).unwrap();
+            }
+        }
+        conn.execute_batch(
+            "INSERT INTO actions (id, idempotency_key, action_class, state, actor, account, grant_id, payload, outcome, created_at_ms, updated_at_ms)
+             VALUES ('act-v23', 'key-v23', 'A3', 'previewed', 'alice', 'acct', 'g-23', '{}', NULL, 20, 21);
+             INSERT INTO action_grants VALUES ('g-23', 'alice', 'org/repo', 'A3', 'merge', 999, 5, 1000, 'alice', 2);
+             INSERT INTO action_log (action_id, idempotency_key, event_kind, state, initiator, agent, executor, account, grant_id, detail, created_at_ms)
+             VALUES ('act-v23', 'key-v23', 'previewed', 'previewed', 'alice', NULL, 'sup', 'acct', 'g-23', 'preview recorded', 21);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db_v23).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup_v23 = Connection::open(backup_path_for(&db_v23, 23)).unwrap();
+        assert_eq!(read_user_version(&backup_v23).unwrap(), 23);
+        let action = store.get_action("act-v23").unwrap().unwrap();
+        assert_eq!(action.state, "previewed");
+        assert!(action.approval_approver.is_none());
+        assert_eq!(store.get_grant("g-23").unwrap().unwrap().actor, "alice");
+        assert_eq!(store.list_action_log("act-v23").unwrap().len(), 1);
+        drop((store, backup_v23));
+        crate::tests::cleanup(&db_v23);
     }
 }

@@ -207,8 +207,10 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "INSERT INTO actions VALUES ('action', 'key', 'A1', 'sending', 'operator',
-              'account', NULL, '{}', NULL, 1, 1);
+                "INSERT INTO actions (id, idempotency_key, action_class, state, actor, account,
+                  grant_id, payload, outcome, created_at_ms, updated_at_ms)
+              VALUES ('action', 'key', 'A1', 'sending', 'operator',
+                  'account', NULL, '{}', NULL, 1, 1);
              CREATE TRIGGER fail_pause_update BEFORE UPDATE ON queue_pauses
              BEGIN SELECT RAISE(ABORT, 'pause update failed'); END;",
             )

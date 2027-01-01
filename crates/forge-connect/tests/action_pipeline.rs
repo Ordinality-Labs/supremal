@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use forge_connect::TransportError;
 use forge_connect::action::{
     ActionConditions, ActionError, ActionPipeline, ActionRequest, ActionTransport, AddLabelAction,
-    Dispatch, GitHubSubject,
+    Dispatch, GitHubSubject, action_request_from_record, preview_digest,
 };
 use forge_core::action::{
     ActionActors, ActionKind, ActionPreview, ActionState, ActorRole, Grant, GrantError,
@@ -633,6 +633,7 @@ fn every_a3_action_requires_approval_of_its_exact_preview_by_a_person() {
                 approver: "person".to_owned(),
                 approver_role: role,
                 approved_at_ms: NOW,
+                expires_at_ms: NOW + 60,
                 preview: approved,
             });
             assert_eq!(execute(&mut store, &host, &req), ActionState::Refused);
@@ -644,6 +645,7 @@ fn every_a3_action_requires_approval_of_its_exact_preview_by_a_person() {
         approver: "person".to_owned(),
         approver_role: ActorRole::Human,
         approved_at_ms: NOW,
+        expires_at_ms: NOW + 60,
         preview: req.preview.clone(),
     });
     assert_eq!(execute(&mut store, &host, &req), ActionState::Confirmed);
@@ -685,4 +687,144 @@ fn branch_push_requires_a_grant_and_supersedes_when_the_head_moves() {
     let req = request("rehearsed-push", ActionKind::PushBranch);
     assert_eq!(execute(&mut store, &host, &req), ActionState::Confirmed);
     assert_eq!(host.sends.get(), 1);
+}
+
+#[test]
+fn a3_out_of_band_preview_approve_and_send_succeeds_without_idempotency_mismatch() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    ActionPipeline::new(&mut store, &host)
+        .create_grant(&grant(vec![ActionKind::Merge]), NOW)
+        .unwrap();
+
+    // Stage 1: preview persists in Previewed state without refusing or sending.
+    let req = request("oob-merge", ActionKind::Merge);
+    let previewed = ActionPipeline::new(&mut store, &host)
+        .preview(&req, conditions)
+        .unwrap();
+    assert_eq!(previewed.state, "previewed");
+    assert!(previewed.approval_approver.is_none());
+    assert_eq!(host.sends.get(), 0);
+
+    // Reconstruct the request from the persisted record (simulating a separate operator session).
+    let loaded = action_request_from_record(&previewed).unwrap();
+    assert!(loaded.matches_record(&previewed));
+
+    // Stage 2: human approves the exact preview with a future expiry.
+    let approval = HumanApproval {
+        approver: "person".to_owned(),
+        approver_role: ActorRole::Human,
+        approved_at_ms: NOW + 1,
+        expires_at_ms: NOW + 15,
+        preview: loaded.preview.clone(),
+    };
+    let approved = ActionPipeline::new(&mut store, &host)
+        .approve(&loaded, Some(&approval), |preview| {
+            let mut c = conditions(preview)?;
+            c.now_ms = NOW + 2;
+            Ok(c)
+        })
+        .unwrap();
+    assert_eq!(approved.state, "approved");
+    assert_eq!(approved.approval_approver.as_deref(), Some("person"));
+    assert_eq!(approved.approval_role.as_deref(), Some("human"));
+    assert_eq!(approved.approved_at_ms, Some(NOW + 1));
+    assert_eq!(approved.approval_expires_at_ms, Some(NOW + 15));
+    assert_eq!(
+        approved.approval_preview_digest.as_deref(),
+        Some(preview_digest(&loaded.preview).as_str())
+    );
+    assert_eq!(host.sends.get(), 0);
+
+    // Stage 3: send rechecks live conditions, revision, grant, and persisted approval expiry.
+    let sent = ActionPipeline::new(&mut store, &host)
+        .send(&loaded, |preview| {
+            let mut c = conditions(preview)?;
+            c.now_ms = NOW + 10;
+            Ok(c)
+        })
+        .unwrap();
+    assert_eq!(sent.state, "confirmed");
+    assert_eq!(host.sends.get(), 1);
+}
+
+#[test]
+fn approve_refuses_agent_role_mismatched_preview_and_expired_approval() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    ActionPipeline::new(&mut store, &host)
+        .create_grant(&grant(vec![ActionKind::Merge]), NOW)
+        .unwrap();
+
+    for (case, role, mismatch_preview, expires_at_ms) in [
+        ("agent-role", ActorRole::Agent, false, NOW + 15),
+        ("mismatched-preview", ActorRole::Human, true, NOW + 15),
+        ("expired-at-boundary", ActorRole::Human, false, NOW),
+        ("expired-in-past", ActorRole::Human, false, NOW - 1),
+    ] {
+        let req = request(case, ActionKind::Merge);
+        let previewed = ActionPipeline::new(&mut store, &host)
+            .preview(&req, conditions)
+            .unwrap();
+        assert_eq!(previewed.state, "previewed", "{case}");
+
+        let mut approved_preview = req.preview.clone();
+        if mismatch_preview {
+            approved_preview.effect = "tampered effect".to_owned();
+        }
+        let approval = HumanApproval {
+            approver: "person".to_owned(),
+            approver_role: role,
+            approved_at_ms: NOW,
+            expires_at_ms,
+            preview: approved_preview,
+        };
+        let refused = ActionPipeline::new(&mut store, &host)
+            .approve(&req, Some(&approval), conditions)
+            .unwrap();
+        assert_eq!(refused.state, "refused", "{case}");
+        assert!(refused.approval_approver.is_none(), "{case}");
+    }
+    assert_eq!(host.sends.get(), 0);
+}
+
+#[test]
+fn send_supersedes_when_human_approval_expires_before_dispatch() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    ActionPipeline::new(&mut store, &host)
+        .create_grant(&grant(vec![ActionKind::Merge]), NOW)
+        .unwrap();
+
+    let req = request("expiring-merge", ActionKind::Merge);
+    let previewed = ActionPipeline::new(&mut store, &host)
+        .preview(&req, conditions)
+        .unwrap();
+    assert_eq!(previewed.state, "previewed");
+
+    let approval = HumanApproval {
+        approver: "person".to_owned(),
+        approver_role: ActorRole::Human,
+        approved_at_ms: NOW,
+        expires_at_ms: NOW + 10,
+        preview: req.preview.clone(),
+    };
+    let approved = ActionPipeline::new(&mut store, &host)
+        .approve(&req, Some(&approval), conditions)
+        .unwrap();
+    assert_eq!(approved.state, "approved");
+
+    // Advance time past approval expiry (while grant at NOW + 20 is still valid).
+    let superseded = ActionPipeline::new(&mut store, &host)
+        .send(&req, |preview| {
+            let mut c = conditions(preview)?;
+            c.now_ms = NOW + 10;
+            Ok(c)
+        })
+        .unwrap();
+    assert_eq!(superseded.state, "superseded");
+    assert_eq!(host.sends.get(), 0);
 }

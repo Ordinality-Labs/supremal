@@ -44,8 +44,9 @@ pub use git_data::BareGitDataStore;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
 pub use records::{
-    ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
-    Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,
+    ActionApproval, ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction,
+    NewActionLogEntry, Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta,
+    sha256_hex,
 };
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
@@ -492,6 +493,52 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Atomically transition a `previewed` action to `approved`, persist approval
+    /// metadata, and append the corresponding `action_log` entry in one transaction.
+    pub fn record_action_approval(
+        &mut self,
+        approval: &ActionApproval,
+        entry: &NewActionLogEntry,
+    ) -> Result<(), StoreError> {
+        if entry.state != "approved" {
+            return Err(StoreError::InvalidInput(
+                "record_action_approval requires approved state".to_owned(),
+            ));
+        }
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE actions
+                SET state = ?1,
+                    outcome = NULL,
+                    updated_at_ms = ?2,
+                    approval_approver = ?3,
+                    approval_role = ?4,
+                    approved_at_ms = ?5,
+                    approval_expires_at_ms = ?6,
+                    approval_preview_digest = ?7
+              WHERE id = ?8 AND idempotency_key = ?9 AND state = 'previewed'",
+            params![
+                entry.state,
+                entry.created_at_ms,
+                approval.approver,
+                approval.role,
+                approval.approved_at_ms,
+                approval.expires_at_ms,
+                approval.preview_digest,
+                entry.action_id,
+                entry.idempotency_key,
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::InvalidInput(
+                "action state or identity does not match".to_owned(),
+            ));
+        }
+        insert_action_log(&tx, entry)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// List all actions ordered by creation time and ID.
     pub fn list_actions(&self) -> Result<Vec<ActionRecord>, StoreError> {
         let mut stmt = self
@@ -730,7 +777,8 @@ impl SqliteStore {
 
 const ACTION_SELECT: &str =
     "SELECT id, idempotency_key, action_class, state, actor, account, grant_id, payload,
-            outcome, created_at_ms, updated_at_ms FROM actions";
+            outcome, created_at_ms, updated_at_ms, approval_approver, approval_role,
+            approved_at_ms, approval_expires_at_ms, approval_preview_digest FROM actions";
 
 const GRANT_SELECT: &str =
     "SELECT id, actor, repository, max_class, kinds, expires_at_ms, rate_limit_count,
@@ -764,6 +812,11 @@ fn action_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActionRecord> {
         outcome: row.get(8)?,
         created_at_ms: row.get(9)?,
         updated_at_ms: row.get(10)?,
+        approval_approver: row.get(11)?,
+        approval_role: row.get(12)?,
+        approved_at_ms: row.get(13)?,
+        approval_expires_at_ms: row.get(14)?,
+        approval_preview_digest: row.get(15)?,
     })
 }
 
@@ -1375,6 +1428,71 @@ mod tests {
         assert!(reader.integrity_check().unwrap());
 
         drop(reader);
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn record_action_approval_atomically_transitions_previewed_to_approved() {
+        let db = temp_db("record-action-approval");
+        let mut store = SqliteStore::open(&db).unwrap();
+        store
+            .record_action(&NewAction {
+                id: "act-approve".to_owned(),
+                idempotency_key: "key-approve".to_owned(),
+                action_class: "A3".to_owned(),
+                state: "previewed".to_owned(),
+                actor: "alice".to_owned(),
+                account: "acct-1".to_owned(),
+                grant_id: Some("grant-1".to_owned()),
+                payload: "{}".to_owned(),
+                outcome: None,
+                created_at_ms: 100,
+                updated_at_ms: 101,
+            })
+            .unwrap();
+
+        let approval = ActionApproval {
+            approver: "bob".to_owned(),
+            role: "human".to_owned(),
+            approved_at_ms: 110,
+            expires_at_ms: 210,
+            preview_digest: "deadbeef".to_owned(),
+        };
+        let entry = NewActionLogEntry {
+            action_id: "act-approve".to_owned(),
+            idempotency_key: "key-approve".to_owned(),
+            event_kind: "approved".to_owned(),
+            state: "approved".to_owned(),
+            initiator: "alice".to_owned(),
+            agent: None,
+            executor: "sup".to_owned(),
+            account: "acct-1".to_owned(),
+            grant_id: Some("grant-1".to_owned()),
+            detail: "authorization recorded".to_owned(),
+            created_at_ms: 110,
+        };
+
+        store.record_action_approval(&approval, &entry).unwrap();
+
+        let updated = store.get_action("act-approve").unwrap().unwrap();
+        assert_eq!(updated.state, "approved");
+        assert_eq!(updated.updated_at_ms, 110);
+        assert_eq!(updated.approval_approver.as_deref(), Some("bob"));
+        assert_eq!(updated.approval_role.as_deref(), Some("human"));
+        assert_eq!(updated.approved_at_ms, Some(110));
+        assert_eq!(updated.approval_expires_at_ms, Some(210));
+        assert_eq!(updated.approval_preview_digest.as_deref(), Some("deadbeef"));
+
+        let log = store.list_action_log("act-approve").unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].entry.state, "approved");
+
+        // Re-approving an already approved action must fail and not append another log entry.
+        let err = store.record_action_approval(&approval, &entry).unwrap_err();
+        assert!(matches!(err, StoreError::InvalidInput(_)));
+        assert_eq!(store.list_action_log("act-approve").unwrap().len(), 1);
+
         drop(store);
         cleanup(&db);
     }

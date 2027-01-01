@@ -161,6 +161,21 @@ pub struct ActionRecord {
     pub outcome: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    pub approval_approver: Option<String>,
+    pub approval_role: Option<String>,
+    pub approved_at_ms: Option<i64>,
+    pub approval_expires_at_ms: Option<i64>,
+    pub approval_preview_digest: Option<String>,
+}
+
+/// Human approval metadata persisted when transitioning an action from `previewed` to `approved`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionApproval {
+    pub approver: String,
+    pub role: String,
+    pub approved_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub preview_digest: String,
 }
 
 /// Persisted per-account API rate-budget state.

@@ -69,11 +69,13 @@ impl ActionKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActorRole {
-    Human,
-    Agent,
-    RepositoryText,
+named_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ActorRole {
+        Human => "human",
+        Agent => "agent",
+        RepositoryText => "repository_text",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,7 +191,20 @@ pub struct HumanApproval {
     pub approver: String,
     pub approver_role: ActorRole,
     pub approved_at_ms: i64,
+    pub expires_at_ms: i64,
     pub preview: ActionPreview,
+}
+
+pub fn validate_human_approval(
+    approval: &HumanApproval,
+    preview: &ActionPreview,
+    now_ms: i64,
+) -> bool {
+    approval.approver_role == ActorRole::Human
+        && !approval.approver.trim().is_empty()
+        && approval.approved_at_ms <= now_ms
+        && approval.expires_at_ms > now_ms
+        && approval.preview == *preview
 }
 
 named_enum! {
@@ -282,12 +297,9 @@ pub fn authorize_and_recheck(
     {
         Some(ActionDenial::Identity)
     } else if preview.action_class == ActionClass::A3
-        && !check.approval.is_some_and(|approval| {
-            approval.approver_role == ActorRole::Human
-                && !approval.approver.trim().is_empty()
-                && approval.approved_at_ms <= check.now_ms
-                && approval.preview == *preview
-        })
+        && !check
+            .approval
+            .is_some_and(|approval| validate_human_approval(approval, preview, check.now_ms))
     {
         Some(ActionDenial::HumanApproval)
     } else if preview.action_class != ActionClass::A0 {
@@ -320,5 +332,125 @@ pub fn authorize_and_recheck(
         Some(reason) if current_revision.is_some() => Authorization::Superseded(reason),
         Some(reason) => Authorization::Refused(reason),
         None => Authorization::Allowed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::{borrow::ToOwned, vec};
+
+    fn sample_preview() -> ActionPreview {
+        ActionPreview {
+            account: "acct".to_owned(),
+            target: ActionTarget {
+                repository: "org/repo".to_owned(),
+                subject: "pull/7".to_owned(),
+            },
+            expected_revision: "rev-1".to_owned(),
+            effect: "merge pull/7".to_owned(),
+            cost: "irreversible".to_owned(),
+            action_class: ActionClass::A3,
+            action_kind: ActionKind::Merge,
+            idempotency_key: "merge-7".to_owned(),
+        }
+    }
+
+    fn sample_actors() -> ActionActors {
+        ActionActors {
+            initiator: "alice".to_owned(),
+            agent: None,
+            executor: "sup".to_owned(),
+            account: "acct".to_owned(),
+        }
+    }
+
+    fn sample_grant() -> Grant {
+        Grant {
+            id: "grant-1".to_owned(),
+            actor: "alice".to_owned(),
+            repository: "org/repo".to_owned(),
+            max_class: ActionClass::A3,
+            kinds: vec![ActionKind::Merge],
+            expires_at_ms: 500,
+            rate_limit_count: 5,
+            rate_limit_window_ms: 1000,
+            issued_by: "alice".to_owned(),
+            issued_by_role: ActorRole::Human,
+        }
+    }
+
+    fn sample_approval(
+        preview: &ActionPreview,
+        approved_at_ms: i64,
+        expires_at_ms: i64,
+    ) -> HumanApproval {
+        HumanApproval {
+            approver: "alice".to_owned(),
+            approver_role: ActorRole::Human,
+            approved_at_ms,
+            expires_at_ms,
+            preview: preview.clone(),
+        }
+    }
+
+    #[test]
+    fn authorize_and_recheck_enforces_human_approval_expiry() {
+        let preview = sample_preview();
+        let actors = sample_actors();
+        let grant = sample_grant();
+        let approval = sample_approval(&preview, 100, 200);
+
+        let check_at = |now_ms| AuthorizationCheck {
+            automation_stopped: false,
+            preview: &preview,
+            actors: &actors,
+            grant: Some(&grant),
+            approval: Some(&approval),
+            now_ms,
+            recent_grant_actions: 0,
+            permission_allowed: true,
+            policy_allowed: true,
+        };
+
+        assert_eq!(
+            authorize_and_recheck(&check_at(150), None),
+            Authorization::Allowed
+        );
+        assert_eq!(
+            authorize_and_recheck(&check_at(150), Some("rev-1")),
+            Authorization::Allowed
+        );
+        // At exact expiry boundary (expires_at_ms == now_ms), approval is expired.
+        assert_eq!(
+            authorize_and_recheck(&check_at(200), None),
+            Authorization::Refused(ActionDenial::HumanApproval)
+        );
+        assert_eq!(
+            authorize_and_recheck(&check_at(200), Some("rev-1")),
+            Authorization::Superseded(ActionDenial::HumanApproval)
+        );
+        // After expiry.
+        assert_eq!(
+            authorize_and_recheck(&check_at(250), Some("rev-1")),
+            Authorization::Superseded(ActionDenial::HumanApproval)
+        );
+        // Before approved_at_ms.
+        assert_eq!(
+            authorize_and_recheck(&check_at(99), None),
+            Authorization::Refused(ActionDenial::HumanApproval)
+        );
+    }
+
+    #[test]
+    fn actor_role_round_trips_as_str_and_parse() {
+        for role in [
+            ActorRole::Human,
+            ActorRole::Agent,
+            ActorRole::RepositoryText,
+        ] {
+            assert_eq!(ActorRole::parse(role.as_str()), Some(role));
+        }
+        assert_eq!(ActorRole::parse("unknown"), None);
     }
 }
