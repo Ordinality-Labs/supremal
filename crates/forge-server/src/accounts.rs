@@ -397,6 +397,7 @@ mod tests {
             "supremal-server-{label}-{}-{id}",
             std::process::id()
         ));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("forge.db")
     }
@@ -535,7 +536,7 @@ mod tests {
         jobs.spawn_job(&work, "poll-work", move |cancel| {
             started_bg.wait();
             while !cancel.is_cancelled() {
-                std::hint::spin_loop();
+                std::thread::yield_now();
             }
         })
         .unwrap();

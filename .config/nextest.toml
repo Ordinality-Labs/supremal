@@ -11,7 +11,7 @@ slow-timeout = { period = "10s", terminate-after = 3, grace-period = "0s" }
 
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = 'package(forge-store) & (test(=tests::thousand_writes_remain_durable_and_intact) | test(migrations::tests::) | binary(push_safety))'
+filter = 'package(forge-store) & (test(=tests::thousand_writes_remain_durable_and_intact) | test(migrations::tests::) | test(migration) | test(upgrades_) | test(migrates_) | binary(push_safety))'
 slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
 
 [[profile.default.overrides]]
@@ -30,12 +30,17 @@ slow-timeout = { period = "15s", terminate-after = 4, grace-period = "0s" }
 
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = 'package(forge-cli) & binary(mirror)'
+filter = 'package(forge-cli) & (binary(mirror) | (binary(cli) & test(=account_disconnect_subcommand_updates_store_and_emits_text_and_json)))'
 slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
 
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = 'package(forge-git) & binary(batch_rehearsal)'
+filter = 'package(forge-git) & (binary(batch_rehearsal) | binary(mirror))'
+slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
+
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'package(forge-server) & binary(git_http)'
 slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
 
 [[profile.default.overrides]]
