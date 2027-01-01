@@ -474,3 +474,284 @@ fn rehearsal_distinguishes_clean_incomplete_and_errors() {
     }
     run(&repo.0.join("absent"), "rehearse", &[], 74);
 }
+
+fn python_bin() -> &'static str {
+    ["python3", "python"]
+        .into_iter()
+        .find(|program| {
+            Command::new(program)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        })
+        .expect("python3 or python is required for batch CLI tests")
+}
+
+fn setup_batch_ratchet_repo() -> Repo {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.0.join("scripts")).unwrap();
+    fs::write(
+        repo.0.join("scripts/check_ratchet.py"),
+        r#"import pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+limit = int((tree / "baseline.txt").read_text().strip())
+total = 0
+for name in ("a.txt", "b.txt"):
+    p = tree / name
+    if p.exists():
+        total += len(p.read_text().splitlines())
+if total > limit:
+    print(f"ratchet exceeded: {total} > {limit}", file=sys.stderr)
+    sys.exit(1)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join(".supremal.toml"),
+        format!(
+            r#"[[trunk_check]]
+name = "file-size-ratchet"
+run = ["{}", "{{tool}}/scripts/check_ratchet.py"]
+subject = "{{tree}}"
+class = "whole-tree"
+timeout = "15s"
+checker_paths = ["scripts/check_ratchet.py"]
+"#,
+            python_bin()
+        ),
+    )
+    .unwrap();
+    fs::write(repo.0.join("baseline.txt"), "4\n").unwrap();
+    fs::write(repo.0.join("a.txt"), "a1\n").unwrap();
+    fs::write(repo.0.join("b.txt"), "b1\n").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "configure trunk check"]);
+    repo
+}
+
+#[test]
+fn batch_rehearsal_cli_runs_trunk_checks_persists_state_and_reports_first_breakage() {
+    let repo = setup_batch_ratchet_repo();
+
+    // pr-101 passes alone (a.txt = 3 lines, b.txt = 1 line -> 4 <= 4).
+    repo.git(&["checkout", "-b", "pr-101", "main"]);
+    fs::write(repo.0.join("a.txt"), "a1\na2\na3\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "-m", "pr 101"]);
+
+    // pr-102 passes alone (a.txt = 1 line, b.txt = 3 lines -> 4 <= 4),
+    // and also tries to tamper with .supremal.toml (must be ignored because config comes only from trusted trunk).
+    repo.git(&["checkout", "-b", "pr-102", "main"]);
+    fs::write(repo.0.join("b.txt"), "b1\nb2\nb3\n").unwrap();
+    fs::write(repo.0.join(".supremal.toml"), "").unwrap();
+    repo.git(&["add", "b.txt", ".supremal.toml"]);
+    repo.git(&["commit", "-m", "pr 102"]);
+    repo.git(&["checkout", "main"]);
+
+    let db = repo.0.join("batch.db");
+    let db_str = db.to_str().unwrap();
+
+    // Single passing head returns exit 0, ok: true, first_breakage: null.
+    let pass_out = repo.run(
+        "rehearse",
+        &["--batch", "--head", "pr-101", "--db", db_str, "--json"],
+        0,
+    );
+    let pass_data = json(&pass_out, "rehearse", true);
+    assert_eq!(pass_data["status"], "clean_text_merge");
+    assert_eq!(pass_data["batch"]["complete"], true);
+    assert_eq!(pass_data["batch"]["covered_members"], 1);
+    assert_eq!(pass_data["batch"]["total_members"], 1);
+    assert!(pass_data["batch"]["first_breakage"].is_null());
+    assert_eq!(
+        pass_data["batch"]["steps"][0]["status"],
+        "clean_text_merge_and_checks_passed"
+    );
+
+    // Combined [pr-101, pr-102] fails file-size-ratchet (6 > 4) on step 1 and records contradiction.
+    let fail_out = repo.run(
+        "rehearse",
+        &[
+            "--batch", "--head", "pr-101", "--head", "pr-102", "--db", db_str, "--json",
+        ],
+        1,
+    );
+    let fail_data = json(&fail_out, "rehearse", false);
+    assert_eq!(fail_data["status"], "check_failed");
+    assert_eq!(fail_data["batch"]["complete"], true);
+    assert_eq!(fail_data["batch"]["covered_members"], 2);
+    assert_eq!(fail_data["batch"]["total_members"], 2);
+    assert_eq!(fail_data["batch"]["first_breakage"]["position"], 1);
+    assert_eq!(fail_data["batch"]["first_breakage"]["change_id"], 102);
+    assert_eq!(fail_data["batch"]["first_breakage"]["head"], "pr-102");
+    assert_eq!(
+        fail_data["batch"]["first_breakage"]["kind"]["type"],
+        "check_failed"
+    );
+    assert_eq!(
+        fail_data["batch"]["first_breakage"]["kind"]["check"],
+        "file-size-ratchet"
+    );
+    assert!(
+        fail_data["batch"]["first_breakage"]["kind"]["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("ratchet exceeded: 6 > 4")
+    );
+
+    // Human-readable output includes batch summary and first breakage.
+    let text = String::from_utf8(
+        repo.run(
+            "rehearse",
+            &["--batch", "--head", "pr-101", "--head", "pr-102"],
+            1,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert!(text.contains("Batch rehearsal: covered 2/2 members (complete: true)."));
+    assert!(text.contains("First breakage: step 1 (pr-102) check 'file-size-ratchet' failed"));
+
+    // Verify SQLite persisted both the batch rehearsals and the contradiction evidence.
+    let store = forge_store::SqliteStore::open_readonly(&db).unwrap();
+    let reports = store.list_batch_rehearsals(10).unwrap();
+    assert_eq!(reports.len(), 2);
+    assert!(reports[0].report.is_flagged());
+    let cls = store
+        .get_check_classification("file-size-ratchet")
+        .unwrap()
+        .expect("contradiction must be persisted");
+    assert_eq!(cls.class, forge_core::check_class::CheckClass::WholeTree);
+    assert_eq!(cls.evidence.len(), 1);
+    assert_eq!(cls.evidence[0].change_a, 101);
+    assert_eq!(cls.evidence[0].change_b, 102);
+}
+
+#[test]
+fn batch_rehearsal_marks_checker_edits_and_tree_exec_incomplete() {
+    let repo = setup_batch_ratchet_repo();
+    repo.git(&["checkout", "-b", "edits-checker", "main"]);
+    fs::write(
+        repo.0.join("scripts/check_ratchet.py"),
+        "import sys\nsys.exit(0)\n",
+    )
+    .unwrap();
+    repo.git(&["add", "scripts/check_ratchet.py"]);
+    repo.git(&["commit", "-m", "edit checker"]);
+    repo.git(&["checkout", "main"]);
+
+    let out = repo.run(
+        "rehearse",
+        &["--batch", "--head", "edits-checker", "--json"],
+        2,
+    );
+    let data = json(&out, "rehearse", false);
+    assert_eq!(data["status"], "incomplete");
+    assert_eq!(data["batch"]["complete"], false);
+    assert_eq!(
+        data["batch"]["steps"][0]["checks"][0]["verdict"],
+        "not_evaluated"
+    );
+    assert_eq!(
+        data["batch"]["steps"][0]["checks"][0]["reason"],
+        "checker_modified_by_change"
+    );
+
+    // Also test a config that executes code from {tree} without a sandbox.
+    let unsafe_repo = Repo::new();
+    fs::create_dir_all(unsafe_repo.0.join("scripts")).unwrap();
+    fs::write(
+        unsafe_repo.0.join(".supremal.toml"),
+        "[[trunk_check]]\nname = \"tree-exec\"\nrun = [\"{tree}/scripts/run.sh\"]\nclass = \"whole-tree\"\n",
+    )
+    .unwrap();
+    unsafe_repo.git(&["add", "."]);
+    unsafe_repo.git(&["commit", "-m", "unsafe check"]);
+    unsafe_repo.branch("change-1", "hello\n");
+    unsafe_repo.git(&["checkout", "main"]);
+
+    let out = unsafe_repo.run("rehearse", &["--batch", "--head", "change-1", "--json"], 2);
+    let data = json(&out, "rehearse", false);
+    assert_eq!(data["status"], "incomplete");
+    assert_eq!(data["batch"]["complete"], false);
+    assert_eq!(
+        data["batch"]["steps"][0]["checks"][0]["verdict"],
+        "not_evaluated"
+    );
+    assert_eq!(
+        data["batch"]["steps"][0]["checks"][0]["reason"],
+        "sandbox_unavailable"
+    );
+}
+
+#[test]
+fn refresh_executes_configured_trunk_checks_and_blocks_on_failure() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.0.join("scripts")).unwrap();
+    fs::write(
+        repo.0.join("scripts/check_derived.py"),
+        "import sys\nsys.exit(0)\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join("scripts/check_trunk.py"),
+        r#"import pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+if (tree / "forbidden.txt").exists():
+    print("forbidden file present", file=sys.stderr)
+    sys.exit(1)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join(".supremal.json"),
+        format!(
+            r#"{{"derived_files":[{{"path":"counts.json","rule":"add_differences","check":["{}","{{tool}}/scripts/check_derived.py","{{tree}}"]}}]}}"#,
+            python_bin()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join(".supremal.toml"),
+        format!(
+            r#"[[trunk_check]]
+name = "forbid-file"
+run = ["{}", "{{tool}}/scripts/check_trunk.py"]
+subject = "{{tree}}"
+class = "whole-tree"
+timeout = "15s"
+"#,
+            python_bin()
+        ),
+    )
+    .unwrap();
+    fs::write(repo.0.join("counts.json"), "{\"a\": 1}\n").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base with derived rule and trunk check"]);
+
+    // Branch updates counts.json AND introduces forbidden.txt.
+    repo.git(&["checkout", "-b", "breaking-refresh", "main"]);
+    fs::write(repo.0.join("counts.json"), "{\"a\": 2}\n").unwrap();
+    fs::write(repo.0.join("forbidden.txt"), "nope\n").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "branch change"]);
+
+    // Trunk also updates counts.json so refresh is needed (derived conflict).
+    repo.git(&["checkout", "main"]);
+    fs::write(repo.0.join("counts.json"), "{\"a\": 3}\n").unwrap();
+    repo.git(&["add", "counts.json"]);
+    repo.git(&["commit", "-m", "trunk update"]);
+
+    let data_dir = repo.0.join("refresh-data");
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .arg("refresh")
+        .arg(&repo.0)
+        .arg(&data_dir)
+        .args(["main", "breaking-refresh", "near", "no-incident"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let data = json(&out, "refresh", false);
+    assert_eq!(data["status"], "blocked");
+    assert_eq!(data["reason"], "rehearsal_did_not_pass");
+}

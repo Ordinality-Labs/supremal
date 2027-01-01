@@ -1,10 +1,18 @@
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use forge_core::batch_rehearsal::{
+    BatchRehearsalReport, BreakageKind, CandidateCheckOutcome, CandidateMergeOutcome,
+    CandidateStatus, CandidateStepResult, FirstBreakage,
+};
+use forge_core::check_class::{ClassSource, ClassTransition, PairCheckObservation};
 use forge_core::next_step::{Actor, ChangeState, NextStep, NextStepEvidence, decide_next_step};
+use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 use forge_core::vcs::{
     DisagreementKind, GitBackendLoss, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
     UnsupportedOperation, compare_rehearsal_outcomes, describe_git_backend_losses, track_changes,
@@ -13,11 +21,13 @@ use forge_git::jujutsu::JujutsuAdapter;
 use forge_git::ordinality::OrdinalityAdapter;
 use forge_git::vcs::{VcsAdapter, VcsError, detect_adapter, pair_verdict};
 use forge_git::{
-    CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
-    safe_git_command,
+    CacheKey, Comparison, ManagedMirror, MergeKind, QueuedHead, Rehearsal, RehearsalCache,
+    RehearsalLimits, TrialMergeResult, safe_git_command,
 };
 use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
 use serde_json::{Value, json};
+
+static NEXT_BATCH_MIRROR: AtomicU64 = AtomicU64::new(0);
 
 use crate::{
     EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
@@ -32,6 +42,7 @@ struct Options<'a> {
     limits: RehearsalLimits,
     db: Option<PathBuf>,
     landing_order: bool,
+    batch: bool,
     output_limit: Option<usize>,
 }
 
@@ -45,6 +56,7 @@ impl<'a> Options<'a> {
             limits: RehearsalLimits::default(),
             db: None,
             landing_order: false,
+            batch: false,
             output_limit: None,
         };
         let mut args = args.iter().map(String::as_str);
@@ -52,6 +64,7 @@ impl<'a> Options<'a> {
             match arg {
                 "--json" => options.json = true,
                 "--landing-order" if command == "rehearse" => options.landing_order = true,
+                "--batch" if command == "rehearse" => options.batch = true,
                 "--repo" | "--trunk" | "--head" | "--db" | "--max-heads" | "--timeout-secs"
                 | "--limit" => {
                     let value = args
@@ -167,17 +180,24 @@ fn run_local(
         Ok(report) => report,
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
-    if let Some(cache) = cache
-        && let Err(error) = cache.flush()
-    {
-        return failure(command, options.json, EXIT_FAILED, &error.to_string());
-    }
+    let mut store = match cache.map(PersistentCache::flush).transpose() {
+        Ok(store) => store,
+        Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
+    };
     if command == "next" {
         return output_next(&options, &heads, &labels, &report, backend.as_ref());
     }
     let ord = match ord_rehearsal(options.repo, &trunk, &heads, &report, ord, remaining()) {
         Ok(ord) => ord,
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
+    };
+    let batch = if options.batch {
+        match run_batch_rehearsal(git_repo, &trunk, &heads, &labels, store.as_mut()) {
+            Ok(batch) => Some(batch),
+            Err(error) => return failure(command, options.json, EXIT_FAILED, &error),
+        }
+    } else {
+        None
     };
     output_rehearsal(
         options.json,
@@ -186,6 +206,7 @@ fn run_local(
         &report,
         ord.as_ref(),
         backend.as_ref(),
+        batch.as_ref(),
     )
 }
 
@@ -424,9 +445,12 @@ fn output_rehearsal(
     report: &Rehearsal,
     ord: Option<&OrdRehearsal>,
     jj: Option<&JujutsuGitBackend>,
+    batch: Option<&BatchRun>,
 ) -> ExitCode {
     let coverage = &report.coverage;
-    let complete = coverage.complete() && ord.is_none_or(|ord| ord.complete);
+    let complete = coverage.complete()
+        && ord.is_none_or(|ord| ord.complete)
+        && batch.is_none_or(|batch| batch.report.complete);
     let conflicts = report
         .trunk
         .iter()
@@ -439,8 +463,14 @@ fn output_rehearsal(
             .any(|pair| matches!(pair.outcome, RehearsalOutcome::Conflict { .. }))
     });
     let disagreements = ord.is_some_and(|ord| !ord.disagreements.is_empty());
+    let batch_flagged = batch.is_some_and(|batch| batch.report.is_flagged());
     let (status, description) = if !complete {
         ("incomplete", "incomplete")
+    } else if let Some(fb) = batch.and_then(|b| b.report.first_breakage.as_ref()) {
+        match fb.kind {
+            BreakageKind::CheckFailed { .. } => ("check_failed", "batch check failed"),
+            BreakageKind::MergeConflict { .. } => ("conflicts", "batch merge conflict"),
+        }
     } else if conflicts == 0 && ord_conflicts {
         (
             "conflicts",
@@ -453,6 +483,7 @@ fn output_rehearsal(
     } else {
         ("clean_text_merge", "clean text merge")
     };
+    let ok = complete && !batch_flagged;
     if json {
         let mut data = json!({
             "status": status,
@@ -473,6 +504,9 @@ fn output_rehearsal(
                 "only_in_landing_order": landing.only_in_landing_order,
                 "only_in_direct": landing.only_in_direct,
             });
+        }
+        if let Some(batch) = batch {
+            data["batch"] = batch_json(batch);
         }
         if let Some(ord) = ord {
             if let Some(reason) = ord.incomplete_reason {
@@ -509,7 +543,7 @@ fn output_rehearsal(
         if let Some(jj) = jj {
             data["jujutsu_git_backend"] = jj.json();
         }
-        emit_json("rehearse", complete, &data.to_string());
+        emit_json("rehearse", ok, &data.to_string());
     } else {
         if let Some(jj) = jj {
             jj.print();
@@ -547,6 +581,9 @@ fn output_rehearsal(
                 landing.only_in_direct
             );
         }
+        if let Some(batch) = batch {
+            print_batch(batch);
+        }
         if let Some(ord) = ord {
             if let Some(reason) = ord.incomplete_reason {
                 println!("{reason}.");
@@ -571,7 +608,378 @@ fn output_rehearsal(
             }
         }
     }
-    ExitCode::from(if complete { EXIT_OK } else { EXIT_INCOMPLETE })
+    ExitCode::from(if !complete {
+        EXIT_INCOMPLETE
+    } else if batch_flagged {
+        EXIT_FAILED
+    } else {
+        EXIT_OK
+    })
+}
+
+struct BatchRun {
+    report: BatchRehearsalReport,
+    head_labels: HashMap<u64, String>,
+    demoted_checks: Vec<String>,
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn parse_change_id(label: &str) -> Option<u64> {
+    if let Ok(id) = label.parse::<u64>() {
+        return Some(id);
+    }
+    let digits = label
+        .rsplit(|c: char| !c.is_ascii_digit())
+        .next()
+        .filter(|s| !s.is_empty())?;
+    digits.parse::<u64>().ok()
+}
+
+fn run_batch_rehearsal(
+    git_repo: &Path,
+    trunk: &str,
+    heads: &[String],
+    labels: &Labels,
+    store: Option<&mut SqliteStore>,
+) -> Result<BatchRun, String> {
+    let temp_id = NEXT_BATCH_MIRROR.fetch_add(1, Ordering::Relaxed);
+    let temp_root = std::env::temp_dir().join(format!(
+        "sup-batch-rehearsal-{}-{temp_id}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&temp_root).map_err(|err| err.to_string())?;
+    let _guard = TempDirGuard(temp_root.clone());
+
+    let mirror = ManagedMirror::ensure_from_local(&temp_root, "batch", git_repo)
+        .map_err(|e| e.to_string())?;
+    let mut checks = mirror
+        .load_trunk_checks(trunk)
+        .map_err(|err| err.to_string())?;
+
+    let mut demoted_checks = Vec::new();
+    if let Some(store) = store.as_deref() {
+        let classifications = store
+            .list_check_classifications()
+            .map_err(|err| err.to_string())?;
+        let by_name: HashMap<_, _> = classifications
+            .into_iter()
+            .map(|c| (c.name.clone(), c))
+            .collect();
+        for check in &mut checks {
+            if let Some(persisted) = by_name.get(&check.spec.name) {
+                check.spec.class = persisted.class;
+                if matches!(persisted.source, ClassSource::Contradiction(_)) {
+                    demoted_checks.push(check.spec.name.clone());
+                }
+            }
+        }
+    }
+
+    let mut queue = Vec::with_capacity(heads.len());
+    let mut head_labels = HashMap::with_capacity(heads.len());
+    let mut next_fallback: u64 = 1;
+    for oid in heads {
+        let label = labels.get(oid).cloned().unwrap_or_else(|| oid.clone());
+        let change_id = match parse_change_id(&label) {
+            Some(id) if id > 0 && !head_labels.contains_key(&id) => id,
+            _ => {
+                while head_labels.contains_key(&next_fallback) {
+                    next_fallback += 1;
+                }
+                let id = next_fallback;
+                next_fallback += 1;
+                id
+            }
+        };
+        head_labels.insert(change_id, label);
+        queue.push(QueuedHead {
+            change_id,
+            revision: oid.clone(),
+        });
+    }
+
+    let report = mirror
+        .rehearse_next_batch(trunk, &queue, &checks)
+        .map_err(|err| err.to_string())?;
+
+    if let Some(store) = store {
+        let now_ms = cache_timestamp_ms().map_err(|err| err.to_string())?;
+        store
+            .save_batch_rehearsal(&report, now_ms)
+            .map_err(|err| err.to_string())?;
+
+        // Detect pass-apart, fail-together observations when a multi-member
+        // candidate fails a check that passed on the immediately preceding prefix.
+        if report.steps.len() >= 2 {
+            let checks_by_name: HashMap<&str, &forge_git::TrunkCheckCommand> =
+                checks.iter().map(|c| (c.spec.name.as_str(), c)).collect();
+            for step in &report.steps[1..] {
+                let prev = &report.steps[step.position - 1];
+                for outcome in &step.checks {
+                    if outcome.verdict != CheckVerdict::Fail {
+                        continue;
+                    }
+                    let prev_passed = prev
+                        .checks
+                        .iter()
+                        .any(|c| c.check == outcome.check && c.verdict == CheckVerdict::Pass);
+                    if !prev_passed {
+                        continue;
+                    }
+                    let Some(cmd) = checks_by_name.get(outcome.check.as_str()) else {
+                        continue;
+                    };
+                    let solo_head = &queue[step.position];
+                    let solo = mirror
+                        .rehearse_next_batch(
+                            trunk,
+                            std::slice::from_ref(solo_head),
+                            std::slice::from_ref(*cmd),
+                        )
+                        .map_err(|err| err.to_string())?;
+                    let solo_verdict = solo
+                        .steps
+                        .first()
+                        .and_then(|s| s.checks.first())
+                        .map_or(CheckVerdict::NotEvaluated, |c| c.verdict);
+                    if solo_verdict == CheckVerdict::Pass {
+                        let detail = outcome.diagnostic.clone().unwrap_or_else(|| {
+                            format!("{} failed on combined candidate", outcome.check)
+                        });
+                        let (_, transition) = store
+                            .record_check_pair_observation(
+                                &outcome.check,
+                                PairCheckObservation {
+                                    change_a: prev.added_change,
+                                    change_b: step.added_change,
+                                    batch_id: None,
+                                    a_alone: CheckVerdict::Pass,
+                                    b_alone: CheckVerdict::Pass,
+                                    combined: CheckVerdict::Fail,
+                                    detail,
+                                },
+                                now_ms,
+                            )
+                            .map_err(|err| err.to_string())?;
+                        if matches!(
+                            transition,
+                            ClassTransition::DemotedToWholeTree
+                                | ClassTransition::ConfirmedWholeTree
+                        ) && !demoted_checks.contains(&outcome.check)
+                        {
+                            demoted_checks.push(outcome.check.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(BatchRun {
+        report,
+        head_labels,
+        demoted_checks,
+    })
+}
+
+fn batch_verdict_str(verdict: CheckVerdict) -> &'static str {
+    match verdict {
+        CheckVerdict::Pass => "pass",
+        CheckVerdict::Fail => "fail",
+        CheckVerdict::NotEvaluated => "not_evaluated",
+    }
+}
+
+fn batch_reason_str(reason: NotEvaluatedReason) -> &'static str {
+    match reason {
+        NotEvaluatedReason::Skipped => "skipped",
+        NotEvaluatedReason::Neutral => "neutral",
+        NotEvaluatedReason::Cancelled => "cancelled",
+        NotEvaluatedReason::Absent => "absent",
+        NotEvaluatedReason::TimedOut => "timed_out",
+        NotEvaluatedReason::MemoryLimit => "memory_limit",
+        NotEvaluatedReason::DiskLimit => "disk_limit",
+        NotEvaluatedReason::ProcessLimit => "process_limit",
+        NotEvaluatedReason::NetworkBlocked => "network_blocked",
+        NotEvaluatedReason::SandboxUnavailable => "sandbox_unavailable",
+        NotEvaluatedReason::CheckerModifiedByChange => "checker_modified_by_change",
+        NotEvaluatedReason::InputsChanged => "inputs_changed",
+        NotEvaluatedReason::UntrustedReporter => "untrusted_reporter",
+    }
+}
+
+fn batch_check_json(outcome: &CandidateCheckOutcome) -> Value {
+    json!({
+        "check": outcome.check,
+        "class": outcome.class.as_str(),
+        "verdict": batch_verdict_str(outcome.verdict),
+        "reason": outcome.reason.map(batch_reason_str),
+        "used_trusted_trunk_tool": outcome.used_trusted_trunk_tool,
+        "ran_in_sandbox": outcome.ran_in_sandbox,
+        "diagnostic": outcome.diagnostic.as_deref().map(redact_secrets),
+    })
+}
+
+fn batch_step_json(step: &CandidateStepResult, head_labels: &HashMap<u64, String>) -> Value {
+    let merge = match &step.merge {
+        CandidateMergeOutcome::CleanTextMerge { tree_oid } => json!({
+            "status": "clean_text_merge",
+            "tree_oid": tree_oid,
+            "paths": [],
+        }),
+        CandidateMergeOutcome::Conflict { paths } => json!({
+            "status": "conflict",
+            "tree_oid": Value::Null,
+            "paths": paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
+        }),
+    };
+    let status = match &step.status {
+        CandidateStatus::CleanTextMergeAndChecksPassed => "clean_text_merge_and_checks_passed",
+        CandidateStatus::MergeConflict => "merge_conflict",
+        CandidateStatus::CheckFailed { .. } => "check_failed",
+        CandidateStatus::Incomplete { .. } => "incomplete",
+    };
+    let head = head_labels
+        .get(&step.added_change)
+        .cloned()
+        .unwrap_or_else(|| step.added_change.to_string());
+    json!({
+        "position": step.position,
+        "added_change": step.added_change,
+        "included_changes": step.included_changes,
+        "head": head,
+        "merge": merge,
+        "checks": step.checks.iter().map(batch_check_json).collect::<Vec<_>>(),
+        "status": status,
+    })
+}
+
+fn first_breakage_json(fb: &FirstBreakage, head_labels: &HashMap<u64, String>) -> Value {
+    let head = head_labels
+        .get(&fb.change_id)
+        .cloned()
+        .unwrap_or_else(|| fb.change_id.to_string());
+    let kind = match &fb.kind {
+        BreakageKind::MergeConflict { paths } => json!({
+            "type": "merge_conflict",
+            "paths": paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
+        }),
+        BreakageKind::CheckFailed { check, diagnostic } => json!({
+            "type": "check_failed",
+            "check": check,
+            "diagnostic": diagnostic.as_deref().map(redact_secrets),
+        }),
+    };
+    json!({
+        "position": fb.position,
+        "change_id": fb.change_id,
+        "head": head,
+        "kind": kind,
+    })
+}
+
+fn batch_json(batch: &BatchRun) -> Value {
+    let report = &batch.report;
+    let mut obj = json!({
+        "steps": report
+            .steps
+            .iter()
+            .map(|step| batch_step_json(step, &batch.head_labels))
+            .collect::<Vec<_>>(),
+        "first_breakage": report
+            .first_breakage
+            .as_ref()
+            .map(|fb| first_breakage_json(fb, &batch.head_labels)),
+        "covered_members": report.covered_members,
+        "total_members": report.total_members,
+        "complete": report.complete,
+    });
+    if !batch.demoted_checks.is_empty() {
+        obj["demoted_checks"] = json!(batch.demoted_checks);
+    }
+    obj
+}
+
+fn print_batch(batch: &BatchRun) {
+    let report = &batch.report;
+    println!(
+        "Batch rehearsal: covered {}/{} members (complete: {}).",
+        report.covered_members, report.total_members, report.complete
+    );
+    if !batch.demoted_checks.is_empty() {
+        println!(
+            "  Demoted to whole-tree: {}",
+            batch.demoted_checks.join(", ")
+        );
+    }
+    for step in &report.steps {
+        let head = batch
+            .head_labels
+            .get(&step.added_change)
+            .map(String::as_str)
+            .unwrap_or("unknown");
+        let status = match &step.status {
+            CandidateStatus::CleanTextMergeAndChecksPassed => "pass".to_owned(),
+            CandidateStatus::MergeConflict => "merge_conflict".to_owned(),
+            CandidateStatus::CheckFailed { failing_checks } => {
+                format!("check_failed ({})", failing_checks.join(", "))
+            }
+            CandidateStatus::Incomplete { unevaluated_checks } => {
+                format!("incomplete ({})", unevaluated_checks.join(", "))
+            }
+        };
+        println!("  Step {} ({}): {}", step.position, head, status);
+        for check in &step.checks {
+            let reason = check
+                .reason
+                .map(|r| format!(" [{}]", batch_reason_str(r)))
+                .unwrap_or_default();
+            let diag = check
+                .diagnostic
+                .as_deref()
+                .map(|d| format!(": {}", redact_secrets(d)))
+                .unwrap_or_default();
+            println!(
+                "    {}: {}{}{}",
+                check.check,
+                batch_verdict_str(check.verdict),
+                reason,
+                diag
+            );
+        }
+    }
+    if let Some(fb) = &report.first_breakage {
+        let head = batch
+            .head_labels
+            .get(&fb.change_id)
+            .map(String::as_str)
+            .unwrap_or("unknown");
+        match &fb.kind {
+            BreakageKind::MergeConflict { paths } => println!(
+                "First breakage: step {} ({}) merge conflict ({}).",
+                fb.position,
+                head,
+                redact_secrets(&paths.join(", "))
+            ),
+            BreakageKind::CheckFailed { check, diagnostic } => {
+                let diag = diagnostic
+                    .as_deref()
+                    .map(|d| format!(" ({})", redact_secrets(d)))
+                    .unwrap_or_default();
+                println!(
+                    "First breakage: step {} ({}) check '{}' failed{}.",
+                    fb.position, head, check, diag
+                );
+            }
+        }
+    }
 }
 
 fn disagreement_code(kind: DisagreementKind) -> &'static str {
@@ -842,22 +1250,22 @@ impl PersistentCache {
         }
     }
 
-    fn flush(mut self) -> Result<(), forge_store::StoreError> {
-        if self.pending.is_empty() {
-            return Ok(());
+    fn flush(mut self) -> Result<SqliteStore, forge_store::StoreError> {
+        if !self.pending.is_empty() {
+            let pending = self.pending;
+            self.store.put_rehearsal_batch(pending.iter().map(|entry| {
+                (
+                    store_key(CacheKey {
+                        kind: entry.kind,
+                        left_commit: &entry.left,
+                        right_commit: &entry.right,
+                        attributes: &entry.attributes,
+                    }),
+                    &entry.result,
+                )
+            }))?;
         }
-        let pending = self.pending;
-        self.store.put_rehearsal_batch(pending.iter().map(|entry| {
-            (
-                store_key(CacheKey {
-                    kind: entry.kind,
-                    left_commit: &entry.left,
-                    right_commit: &entry.right,
-                    attributes: &entry.attributes,
-                }),
-                &entry.result,
-            )
-        }))
+        Ok(self.store)
     }
 }
 
@@ -1017,6 +1425,7 @@ mod tests {
             },
             db: None,
             landing_order: false,
+            batch: false,
             output_limit: None,
         }
     }

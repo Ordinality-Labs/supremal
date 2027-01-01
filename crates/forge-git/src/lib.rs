@@ -26,8 +26,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub mod refresh;
 pub mod rehearsal;
 pub mod sandbox;
+pub mod trunk_check;
 pub mod vcs;
 pub use rehearsal::{QueuedHead, TrunkCheckCommand};
+pub use trunk_check::TrunkCheckConfigError;
 
 pub(crate) static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 const LAST_REFRESHED_FILE: &str = "supremal-last-refreshed-at-ms";

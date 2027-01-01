@@ -115,6 +115,15 @@ impl From<std::io::Error> for DerivedMergeError {
     }
 }
 
+impl From<crate::TrunkCheckConfigError> for DerivedMergeError {
+    fn from(error: crate::TrunkCheckConfigError) -> Self {
+        match error {
+            crate::TrunkCheckConfigError::Git(err) => Self::Git(err),
+            other => Self::InvalidConfig(other.to_string()),
+        }
+    }
+}
+
 type Result<T> = std::result::Result<T, DerivedMergeError>;
 
 impl ManagedMirror {

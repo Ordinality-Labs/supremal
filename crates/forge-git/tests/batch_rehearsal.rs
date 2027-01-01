@@ -572,3 +572,176 @@ fn grandchild_holding_output_pipe_does_not_hang_past_timeout() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn replays_mergify_breaking_batches_fixture_on_real_git_trees() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let batches_path = manifest_dir.join("../../fixtures/mergify/breaking_batches.json");
+    let expected_path = manifest_dir.join("../../fixtures/ordinality-2026-12-28/expected.json");
+
+    let batches: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&batches_path).unwrap()).unwrap();
+    let expected: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&expected_path).unwrap()).unwrap();
+
+    let breakages = expected["breakages"].as_array().unwrap();
+    let batch_list = batches.as_array().unwrap();
+    assert_eq!(batch_list.len(), 3);
+
+    let expected_culprits: [(u64, u64); 3] = [(4631, 4568), (5011, 4884), (5178, 4851)];
+
+    for (batch, (expected_batch_num, expected_culprit)) in
+        batch_list.iter().zip(expected_culprits.iter())
+    {
+        let batch_num = batch["number"].as_u64().unwrap();
+        assert_eq!(batch_num, *expected_batch_num);
+        let members: Vec<u64> = batch["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert!(
+            members.contains(expected_culprit),
+            "batch #{batch_num} fixture must contain expected culprit #{expected_culprit}"
+        );
+
+        let breakage_meta = breakages
+            .iter()
+            .find(|b| b["landing_pr"].as_u64() == Some(*expected_culprit))
+            .expect("matching breakage entry in expected.json");
+        let offending_files: Vec<&str> = breakage_meta["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(!offending_files.is_empty());
+
+        let root = temp_dir(&format!("mergify-replay-{batch_num}"));
+        let source = root.join("source");
+        let data = root.join("data");
+        fs::create_dir_all(&source).unwrap();
+
+        git_ok(&source, &["init", "-b", "main"]);
+        git_ok(&source, &["config", "user.name", "Test"]);
+        git_ok(&source, &["config", "user.email", "test@example.invalid"]);
+
+        // Write trusted-trunk .supremal.toml, baseline, and file-size-ratchet checker.
+        fs::create_dir_all(source.join("scripts")).unwrap();
+        fs::write(
+            source.join(".supremal.toml"),
+            format!(
+                r#"[[trunk_check]]
+name = "file-size-ratchet"
+run = ["{}", "{{tool}}/scripts/check-file-size-ratchet.py", "--check-slack"]
+subject = "{{tree}}"
+class = "whole-tree"
+timeout = "15s"
+checker_paths = ["scripts/check-file-size-ratchet.py"]
+"#,
+                python_exe()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            source.join("scripts/check-file-size-ratchet.py"),
+            r#"import json, pathlib, sys
+args = [a for a in sys.argv[1:] if not a.startswith("-")]
+tree = pathlib.Path(args[0])
+baseline = json.loads((tree / "scripts" / "file-size-ratchet-baseline.json").read_text())
+max_lines = baseline["max_lines"]
+allowlist = baseline["allowlist"]
+for rel, cap in allowlist.items():
+    p = tree / rel
+    if p.exists():
+        lines = len(p.read_text().splitlines())
+        if lines > cap:
+            print(f"over-baseline: {rel} has {lines} lines (cap {cap})", file=sys.stderr)
+            sys.exit(1)
+for p in tree.rglob("*"):
+    if p.is_file() and ".git" not in p.parts:
+        rel = p.relative_to(tree).as_posix()
+        if rel not in allowlist and rel.startswith(("docs/", "scripts/")):
+            lines = len(p.read_text().splitlines())
+            if lines > max_lines:
+                print(f"over-baseline: {rel} has {lines} lines (max {max_lines})", file=sys.stderr)
+                sys.exit(1)
+"#,
+        )
+        .unwrap();
+        let mut allowlist = serde_json::Map::new();
+        for file in &offending_files {
+            allowlist.insert((*file).to_owned(), serde_json::json!(5));
+            let full = source.join(file);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, "line 1\nline 2\n").unwrap();
+        }
+        let baseline = serde_json::json!({
+            "max_lines": 50,
+            "allowlist": allowlist,
+        });
+        fs::write(
+            source.join("scripts/file-size-ratchet-baseline.json"),
+            serde_json::to_string_pretty(&baseline).unwrap(),
+        )
+        .unwrap();
+
+        git_ok(&source, &["add", "."]);
+        git_ok(&source, &["commit", "-m", "trusted trunk"]);
+        let trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+
+        let mut queue = Vec::with_capacity(members.len());
+        for &pr in &members {
+            let branch = format!("pr-{pr}");
+            git_ok(&source, &["checkout", "-b", &branch, &trunk]);
+            if pr == *expected_culprit {
+                // Culprit exceeds the baseline cap on its recorded file(s).
+                let target = source.join(offending_files[0]);
+                fs::write(target, "1\n2\n3\n4\n5\n6\n7\n8\n").unwrap();
+            } else {
+                // Non-culprit touches an unrelated file well within limits.
+                fs::write(source.join(format!("notes-{pr}.txt")), "ok\n").unwrap();
+            }
+            git_ok(&source, &["add", "."]);
+            git_ok(&source, &["commit", "-m", &format!("PR #{pr}")]);
+            let oid = git_ok(&source, &["rev-parse", "HEAD"]);
+            queue.push(QueuedHead {
+                change_id: pr,
+                revision: oid,
+            });
+        }
+        git_ok(&source, &["checkout", "main"]);
+
+        let mirror = ManagedMirror::ensure_from_local(&data, "mergify", &source).unwrap();
+        let checks = mirror.load_trunk_checks(&trunk).unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].spec.name, "file-size-ratchet");
+
+        let report = mirror.rehearse_next_batch(&trunk, &queue, &checks).unwrap();
+        assert!(
+            report.complete,
+            "batch #{batch_num} rehearsal must be complete"
+        );
+        assert!(report.is_flagged(), "batch #{batch_num} must be flagged");
+        let fb = report.first_breakage.as_ref().unwrap();
+        assert_eq!(
+            fb.change_id, *expected_culprit,
+            "batch #{batch_num} must flag PR #{expected_culprit}"
+        );
+        match &fb.kind {
+            BreakageKind::CheckFailed { check, diagnostic } => {
+                assert_eq!(check, "file-size-ratchet");
+                assert!(
+                    diagnostic.as_deref().is_some_and(
+                        |d| d.contains("over-baseline") && d.contains(offending_files[0])
+                    ),
+                    "unexpected diagnostic for batch #{batch_num}: {diagnostic:?}"
+                );
+            }
+            other => panic!("expected CheckFailed for batch #{batch_num}, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

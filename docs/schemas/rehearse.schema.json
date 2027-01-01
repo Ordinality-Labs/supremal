@@ -13,7 +13,7 @@
           "type": "object",
           "required": ["status", "trunk_commit", "coverage", "trunk", "pairs"],
           "properties": {
-            "status": { "enum": ["clean_text_merge", "conflicts", "incomplete"] },
+            "status": { "enum": ["clean_text_merge", "conflicts", "check_failed", "incomplete"] },
             "trunk_commit": { "$ref": "#/$defs/oid" },
             "coverage": {
               "type": "object",
@@ -38,6 +38,23 @@
                 "landing_order_conflicts": { "$ref": "#/$defs/count" },
                 "only_in_landing_order": { "$ref": "#/$defs/count" },
                 "only_in_direct": { "$ref": "#/$defs/count" }
+              }
+            },
+            "batch": {
+              "type": "object",
+              "required": ["steps", "first_breakage", "covered_members", "total_members", "complete"],
+              "properties": {
+                "steps": { "type": "array", "items": { "$ref": "#/$defs/batch_step" } },
+                "first_breakage": {
+                  "anyOf": [
+                    { "$ref": "#/$defs/first_breakage" },
+                    { "type": "null" }
+                  ]
+                },
+                "covered_members": { "$ref": "#/$defs/count" },
+                "total_members": { "$ref": "#/$defs/count" },
+                "complete": { "type": "boolean" },
+                "demoted_checks": { "type": "array", "items": { "type": "string" } }
               }
             }
           }
@@ -64,6 +81,59 @@
         "clean": { "type": "boolean" },
         "tree_oid": { "anyOf": [{ "$ref": "#/$defs/oid" }, { "type": "null" }] },
         "conflict_paths": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "batch_check_outcome": {
+      "type": "object",
+      "required": ["check", "class", "verdict", "reason", "used_trusted_trunk_tool", "ran_in_sandbox", "diagnostic"],
+      "properties": {
+        "check": { "type": "string" },
+        "class": { "enum": ["local", "composable", "whole-tree", "external"] },
+        "verdict": { "enum": ["pass", "fail", "not_evaluated"] },
+        "reason": { "type": ["string", "null"] },
+        "used_trusted_trunk_tool": { "type": "boolean" },
+        "ran_in_sandbox": { "type": "boolean" },
+        "diagnostic": { "type": ["string", "null"] }
+      }
+    },
+    "batch_step": {
+      "type": "object",
+      "required": ["position", "added_change", "included_changes", "head", "merge", "checks", "status"],
+      "properties": {
+        "position": { "$ref": "#/$defs/count" },
+        "added_change": { "$ref": "#/$defs/count" },
+        "included_changes": { "type": "array", "items": { "$ref": "#/$defs/count" } },
+        "head": { "type": "string" },
+        "merge": {
+          "type": "object",
+          "required": ["status"],
+          "properties": {
+            "status": { "enum": ["clean_text_merge", "conflict"] },
+            "tree_oid": { "anyOf": [{ "$ref": "#/$defs/oid" }, { "type": "null" }] },
+            "paths": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "checks": { "type": "array", "items": { "$ref": "#/$defs/batch_check_outcome" } },
+        "status": { "enum": ["clean_text_merge_and_checks_passed", "merge_conflict", "check_failed", "incomplete"] }
+      }
+    },
+    "first_breakage": {
+      "type": "object",
+      "required": ["position", "change_id", "head", "kind"],
+      "properties": {
+        "position": { "$ref": "#/$defs/count" },
+        "change_id": { "$ref": "#/$defs/count" },
+        "head": { "type": "string" },
+        "kind": {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": { "enum": ["merge_conflict", "check_failed"] },
+            "paths": { "type": "array", "items": { "type": "string" } },
+            "check": { "type": "string" },
+            "diagnostic": { "type": ["string", "null"] }
+          }
+        }
       }
     }
   }

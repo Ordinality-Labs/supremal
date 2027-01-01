@@ -23,7 +23,8 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         let mirror = ManagedMirror::ensure_from_local(data_dir, "refresh", repo)?;
         if context.near_landing && !context.incident_open {
             let revisions = resolve_commits(Path::new(repo), &[trunk, head])?;
-            mirror.prepare_refresh(&revisions[0], &revisions[1], context, &[])
+            let checks = mirror.load_trunk_checks(&revisions[0])?;
+            mirror.prepare_refresh(&revisions[0], &revisions[1], context, &checks)
         } else {
             mirror.prepare_refresh(trunk, head, context, &[])
         }

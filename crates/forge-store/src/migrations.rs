@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = BATCH_REHEARSAL_SCHEMA_VERSION;
 
+pub const BATCH_REHEARSAL_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -711,6 +712,47 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        BATCH_REHEARSAL_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS check_classifications (
+                    check_name TEXT PRIMARY KEY,
+                    class TEXT NOT NULL CHECK (class IN ('local', 'composable', 'whole-tree', 'external')),
+                    source_kind TEXT NOT NULL CHECK (source_kind IN ('default', 'owner_decision', 'contradiction')),
+                    source_owner TEXT,
+                    source_reason TEXT,
+                    source_contradiction_id INTEGER,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS check_contradictions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    check_name TEXT NOT NULL REFERENCES check_classifications(check_name) ON DELETE CASCADE,
+                    change_a INTEGER NOT NULL,
+                    change_b INTEGER NOT NULL,
+                    batch_id INTEGER,
+                    detail TEXT NOT NULL,
+                    recorded_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_check_contradictions_check
+                    ON check_contradictions (check_name, id);
+                CREATE TABLE IF NOT EXISTS batch_rehearsals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trunk_commit TEXT NOT NULL,
+                    covered_members INTEGER NOT NULL,
+                    total_members INTEGER NOT NULL,
+                    complete INTEGER NOT NULL CHECK (complete IN (0, 1)),
+                    flagged INTEGER NOT NULL CHECK (flagged IN (0, 1)),
+                    first_breakage_json TEXT,
+                    steps_json TEXT NOT NULL,
+                    recorded_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_batch_rehearsals_trunk
+                    ON batch_rehearsals (trunk_commit, id DESC);
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -1090,7 +1132,10 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "DROP TABLE IF EXISTS mirror_remote_refs;
+                "DROP TABLE IF EXISTS batch_rehearsals;
+             DROP TABLE IF EXISTS check_contradictions;
+             DROP TABLE IF EXISTS check_classifications;
+             DROP TABLE IF EXISTS mirror_remote_refs;
              DROP TABLE IF EXISTS mirror_retained_commits;
              DROP TABLE IF EXISTS repository_mirrors;
              DROP TABLE IF EXISTS push_outbox;
@@ -1212,5 +1257,143 @@ mod tests {
         }
         drop((store, backup));
         crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_upgrades_v5_and_v23_with_backups_and_round_trips_records() {
+        use forge_core::batch_rehearsal::{
+            BatchRehearsalReport, BreakageKind, CandidateCheckOutcome, CandidateMergeOutcome,
+            CandidateStatus, CandidateStepResult, FirstBreakage,
+        };
+        use forge_core::check_class::{
+            CheckClass, CheckClassification, ClassChangeActor, PairCheckObservation,
+        };
+        use forge_core::trunk::CheckVerdict;
+
+        // 1. Upgrade from v5 creates .bak-v5, preserves v5 rows, and round-trips v24 records.
+        let db = crate::tests::temp_db("migration-v5-to-v24");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=5 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO action_grants VALUES ('grant-v5', 'bot', 'org/repo', 'A1', '[]', 9, 1, 1, 'human', 0);
+             INSERT INTO queue_pauses VALUES ('org/repo', 456, 'incident', NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup = Connection::open(backup_path_for(&db, 5)).unwrap();
+        assert_eq!(read_user_version(&backup).unwrap(), 5);
+        assert_eq!(store.list_grants().unwrap().len(), 1);
+        assert_eq!(
+            store.queue_pause("org/repo").unwrap().unwrap().deadline_ms,
+            456
+        );
+
+        let mut cls = CheckClassification::new("file-size-ratchet");
+        cls.relax(
+            CheckClass::Composable,
+            ClassChangeActor::Owner,
+            "daniel",
+            "trial",
+        )
+        .unwrap();
+        cls.record_pair_observation(PairCheckObservation {
+            change_a: 4918,
+            change_b: 4884,
+            batch_id: Some(5011),
+            a_alone: CheckVerdict::Pass,
+            b_alone: CheckVerdict::Pass,
+            combined: CheckVerdict::Fail,
+            detail: String::from("failed ratchet together"),
+        });
+        store.save_check_classification(&cls, 1000).unwrap();
+
+        let report = BatchRehearsalReport {
+            trunk_commit: "a".repeat(40),
+            steps: vec![CandidateStepResult {
+                position: 0,
+                added_change: 4568,
+                included_changes: vec![4568],
+                merge: CandidateMergeOutcome::CleanTextMerge {
+                    tree_oid: "b".repeat(40),
+                },
+                checks: vec![CandidateCheckOutcome {
+                    check: String::from("file-size-ratchet"),
+                    class: CheckClass::WholeTree,
+                    verdict: CheckVerdict::Fail,
+                    reason: None,
+                    used_trusted_trunk_tool: true,
+                    ran_in_sandbox: false,
+                    diagnostic: Some(String::from("over baseline")),
+                }],
+                status: CandidateStatus::CheckFailed {
+                    failing_checks: vec![String::from("file-size-ratchet")],
+                },
+            }],
+            first_breakage: Some(FirstBreakage {
+                position: 0,
+                change_id: 4568,
+                kind: BreakageKind::CheckFailed {
+                    check: String::from("file-size-ratchet"),
+                    diagnostic: Some(String::from("over baseline")),
+                },
+            }),
+            covered_members: 1,
+            total_members: 1,
+            complete: true,
+        };
+        let report_id = store.save_batch_rehearsal(&report, 2000).unwrap();
+        drop(store);
+
+        let reopened = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(
+            reopened
+                .get_check_classification("file-size-ratchet")
+                .unwrap(),
+            Some(cls)
+        );
+        assert_eq!(
+            reopened.get_batch_rehearsal(report_id).unwrap(),
+            Some(report)
+        );
+        drop((reopened, backup));
+        crate::tests::cleanup(&db);
+
+        // 2. Upgrade from v23 creates .bak-v23 and preserves existing rows.
+        let db23 = crate::tests::temp_db("migration-v23-to-v24");
+        let store = crate::SqliteStore::open(&db23).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE IF EXISTS batch_rehearsals;
+                 DROP TABLE IF EXISTS check_contradictions;
+                 DROP TABLE IF EXISTS check_classifications;
+                 DELETE FROM schema_migrations WHERE version > 23;
+                 PRAGMA user_version = 23;
+                 INSERT INTO queue_pauses VALUES ('org/v23', 789, 'hold', NULL);",
+            )
+            .unwrap();
+        drop(store);
+
+        let upgraded = crate::SqliteStore::open(&db23).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup23 = Connection::open(backup_path_for(&db23, 23)).unwrap();
+        assert_eq!(read_user_version(&backup23).unwrap(), 23);
+        assert_eq!(
+            upgraded
+                .queue_pause("org/v23")
+                .unwrap()
+                .unwrap()
+                .deadline_ms,
+            789
+        );
+        assert!(upgraded.list_check_classifications().unwrap().is_empty());
+        assert!(upgraded.list_batch_rehearsals(10).unwrap().is_empty());
+        drop((upgraded, backup23));
+        crate::tests::cleanup(&db23);
     }
 }
