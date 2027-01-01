@@ -572,3 +572,357 @@ fn grandchild_holding_output_pipe_does_not_hang_past_timeout() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+fn init_plain_repo(dir: &Path) {
+    git_ok(dir, &["init", "-b", "main"]);
+    git_ok(dir, &["config", "user.name", "Test"]);
+    git_ok(dir, &["config", "user.email", "test@example.invalid"]);
+}
+
+#[test]
+fn honors_committed_trunk_merge_union_and_binary_attributes() {
+    let root = temp_dir("committed-gitattributes");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    init_plain_repo(&source);
+    fs::write(
+        source.join(".gitattributes"),
+        "union.txt merge=union\n*.bin binary\n",
+    )
+    .unwrap();
+    fs::write(source.join("union.txt"), "base\n").unwrap();
+    fs::write(
+        source.join("data.bin"),
+        "line1\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "trunk with gitattributes"]);
+    let trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Two branches that both append to union.txt at the same location.
+    git_ok(&source, &["checkout", "-b", "union-1", &trunk]);
+    fs::write(source.join("union.txt"), "base\nfrom-pr-1\n").unwrap();
+    git_ok(&source, &["add", "union.txt"]);
+    git_ok(&source, &["commit", "-m", "union pr 1"]);
+    let union_1 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "union-2", &trunk]);
+    fs::write(source.join("union.txt"), "base\nfrom-pr-2\n").unwrap();
+    git_ok(&source, &["add", "union.txt"]);
+    git_ok(&source, &["commit", "-m", "union pr 2"]);
+    let union_2 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Two branches that edit non-overlapping lines of data.bin. Without
+    // `*.bin binary`, Git textually merges them cleanly; with it, they conflict.
+    git_ok(&source, &["checkout", "-b", "bin-1", &trunk]);
+    fs::write(
+        source.join("data.bin"),
+        "top-1\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+    git_ok(&source, &["add", "data.bin"]);
+    git_ok(&source, &["commit", "-m", "bin pr 1"]);
+    let bin_1 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "bin-2", &trunk]);
+    fs::write(
+        source.join("data.bin"),
+        "line1\nline2\nline3\nline4\nbottom-2\n",
+    )
+    .unwrap();
+    git_ok(&source, &["add", "data.bin"]);
+    git_ok(&source, &["commit", "-m", "bin pr 2"]);
+    let bin_2 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "main"]);
+    let mirror = ManagedMirror::ensure_from_local(&data, "attrs", &source).unwrap();
+
+    // 1. Committed merge=union produces a clean merge in both rehearse_next_batch and trial_merge.
+    let union_check = TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("verify-union"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        },
+        program: String::from(python_exe()),
+        args: vec![
+            String::from("-c"),
+            String::from(
+                "import pathlib, sys; text = (pathlib.Path(sys.argv[1]) / 'union.txt').read_text(); \
+                 assert '<<<<<<<' not in text and 'from-pr-1' in text, text",
+            ),
+            String::from("{tree}"),
+        ],
+        checker_paths: Vec::new(),
+        timeout: Duration::from_secs(15),
+        sandbox: None,
+    };
+    let union_report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 1,
+                    revision: union_1.clone(),
+                },
+                QueuedHead {
+                    change_id: 2,
+                    revision: union_2.clone(),
+                },
+            ],
+            &[union_check],
+        )
+        .unwrap();
+    assert!(
+        !union_report.is_flagged(),
+        "expected merge=union to merge cleanly, got: {union_report:?}"
+    );
+    assert_eq!(
+        union_report.steps[1].status,
+        CandidateStatus::CleanTextMergeAndChecksPassed
+    );
+
+    let union_trial = mirror.trial_merge(&union_1, &union_2).unwrap();
+    assert!(
+        union_trial.clean,
+        "expected trial_merge to honor merge=union, got: {union_trial:?}"
+    );
+    assert!(union_trial.conflict_paths.is_empty());
+
+    // 2. Committed `*.bin binary` forces a conflict in both rehearse_next_batch and trial_merge.
+    let bin_report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 3,
+                    revision: bin_1.clone(),
+                },
+                QueuedHead {
+                    change_id: 4,
+                    revision: bin_2.clone(),
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+    assert!(bin_report.is_flagged());
+    assert_eq!(bin_report.steps[1].status, CandidateStatus::MergeConflict);
+    assert_eq!(
+        bin_report.first_breakage.as_ref().unwrap().kind,
+        BreakageKind::MergeConflict {
+            paths: vec![String::from("data.bin")]
+        }
+    );
+
+    let bin_trial = mirror.trial_merge(&bin_1, &bin_2).unwrap();
+    assert!(
+        !bin_trial.clean,
+        "expected trial_merge to honor *.bin binary, got: {bin_trial:?}"
+    );
+    assert_eq!(bin_trial.conflict_paths, vec![String::from("data.bin")]);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn batch_rehearsal_ignores_unmerged_gitattributes_in_queued_commits() {
+    let root = temp_dir("unmerged-gitattributes");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    init_plain_repo(&source);
+    fs::write(source.join("shared.txt"), "base\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "trunk without gitattributes"]);
+    let trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Queued PR 1 attempts to introduce merge=union for shared.txt.
+    git_ok(&source, &["checkout", "-b", "pr-attrs", &trunk]);
+    fs::write(source.join(".gitattributes"), "shared.txt merge=union\n").unwrap();
+    git_ok(&source, &["add", ".gitattributes"]);
+    git_ok(&source, &["commit", "-m", "unmerged gitattributes"]);
+    let pr_attrs = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Queued PR 2 and PR 3 make conflicting edits to shared.txt.
+    git_ok(&source, &["checkout", "-b", "pr-a", &trunk]);
+    fs::write(source.join("shared.txt"), "base\nfrom-a\n").unwrap();
+    git_ok(&source, &["add", "shared.txt"]);
+    git_ok(&source, &["commit", "-m", "edit a"]);
+    let pr_a = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "pr-b", &trunk]);
+    fs::write(source.join("shared.txt"), "base\nfrom-b\n").unwrap();
+    git_ok(&source, &["add", "shared.txt"]);
+    git_ok(&source, &["commit", "-m", "edit b"]);
+    let pr_b = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "main"]);
+    let mirror = ManagedMirror::ensure_from_local(&data, "unmerged-attrs", &source).unwrap();
+
+    let report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 1,
+                    revision: pr_attrs,
+                },
+                QueuedHead {
+                    change_id: 2,
+                    revision: pr_a,
+                },
+                QueuedHead {
+                    change_id: 3,
+                    revision: pr_b,
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+
+    assert!(report.is_flagged());
+    assert_eq!(report.steps.len(), 3);
+    assert_eq!(report.steps[2].status, CandidateStatus::MergeConflict);
+    assert_eq!(
+        report.first_breakage.as_ref().unwrap().kind,
+        BreakageKind::MergeConflict {
+            paths: vec![String::from("shared.txt")]
+        }
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+#[ignore = "spawned by ignores_inherited_git_attr_source_env_in_rehearsal_and_trial_merge"]
+fn inherited_git_attr_source_child_process() {
+    let root = PathBuf::from(std::env::var("SUPREMAL_ATTR_ISO_ROOT").unwrap());
+    let trunk = std::env::var("SUPREMAL_ATTR_ISO_TRUNK").unwrap();
+    let pr_a = std::env::var("SUPREMAL_ATTR_ISO_PR_A").unwrap();
+    let pr_b = std::env::var("SUPREMAL_ATTR_ISO_PR_B").unwrap();
+    let attr_commit = std::env::var("SUPREMAL_ATTR_ISO_ATTR_COMMIT").unwrap();
+
+    assert_eq!(
+        std::env::var("GIT_ATTR_SOURCE").as_deref(),
+        Ok(attr_commit.as_str()),
+        "child process must inherit ambient GIT_ATTR_SOURCE"
+    );
+
+    let source = root.join("source");
+    let data = root.join("data");
+    let mirror = ManagedMirror::ensure_from_local(&data, "attr-iso", &source).unwrap();
+
+    // safe_git_command itself must clear inherited GIT_ATTR_SOURCE.
+    let attr_out = forge_git::safe_git_command(
+        Some(mirror.mirror_dir()),
+        &["check-attr", "merge", "--", "shared.txt"],
+        None,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(attr_out.status.success());
+    let attr_stdout = String::from_utf8_lossy(&attr_out.stdout);
+    assert!(
+        attr_stdout.contains("unspecified"),
+        "safe_git_command leaked ambient GIT_ATTR_SOURCE: {attr_stdout}"
+    );
+
+    // rehearse_next_batch must pin GIT_ATTR_SOURCE to trunk and ignore ambient GIT_ATTR_SOURCE.
+    let report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 1,
+                    revision: pr_a.clone(),
+                },
+                QueuedHead {
+                    change_id: 2,
+                    revision: pr_b.clone(),
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+    assert!(report.is_flagged());
+    assert_eq!(report.steps[1].status, CandidateStatus::MergeConflict);
+    assert_eq!(
+        report.first_breakage.as_ref().unwrap().kind,
+        BreakageKind::MergeConflict {
+            paths: vec![String::from("shared.txt")]
+        }
+    );
+
+    // trial_merge must pin GIT_ATTR_SOURCE to base and ignore ambient GIT_ATTR_SOURCE.
+    let trial = mirror.trial_merge(&pr_a, &pr_b).unwrap();
+    assert!(
+        !trial.clean,
+        "trial_merge leaked ambient GIT_ATTR_SOURCE: {trial:?}"
+    );
+    assert_eq!(trial.conflict_paths, vec![String::from("shared.txt")]);
+}
+
+#[test]
+fn ignores_inherited_git_attr_source_env_in_rehearsal_and_trial_merge() {
+    let root = temp_dir("inherited-git-attr-source");
+    let source = root.join("source");
+    fs::create_dir_all(&source).unwrap();
+
+    init_plain_repo(&source);
+    fs::write(source.join("shared.txt"), "base\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "trunk without gitattributes"]);
+    let trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Untrusted commit introducing merge=union that will be injected via ambient GIT_ATTR_SOURCE.
+    git_ok(&source, &["checkout", "-b", "ambient-attrs", &trunk]);
+    fs::write(source.join(".gitattributes"), "shared.txt merge=union\n").unwrap();
+    git_ok(&source, &["add", ".gitattributes"]);
+    git_ok(&source, &["commit", "-m", "ambient union rule"]);
+    let attr_commit = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "pr-a", &trunk]);
+    fs::write(source.join("shared.txt"), "base\nfrom-a\n").unwrap();
+    git_ok(&source, &["add", "shared.txt"]);
+    git_ok(&source, &["commit", "-m", "edit a"]);
+    let pr_a = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "pr-b", &trunk]);
+    fs::write(source.join("shared.txt"), "base\nfrom-b\n").unwrap();
+    git_ok(&source, &["add", "shared.txt"]);
+    git_ok(&source, &["commit", "-m", "edit b"]);
+    let pr_b = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "main"]);
+
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "inherited_git_attr_source_child_process",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("GIT_ATTR_SOURCE", &attr_commit)
+        .env("SUPREMAL_ATTR_ISO_ROOT", &root)
+        .env("SUPREMAL_ATTR_ISO_TRUNK", &trunk)
+        .env("SUPREMAL_ATTR_ISO_PR_A", &pr_a)
+        .env("SUPREMAL_ATTR_ISO_PR_B", &pr_b)
+        .env("SUPREMAL_ATTR_ISO_ATTR_COMMIT", &attr_commit)
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "inherited GIT_ATTR_SOURCE child process failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr),
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

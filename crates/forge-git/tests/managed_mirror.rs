@@ -1405,6 +1405,11 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
         Some(&Some("1".to_owned()))
     );
     assert_eq!(
+        anon_envs.get("GIT_ATTR_NOSYSTEM"),
+        Some(&Some("1".to_owned()))
+    );
+    assert_eq!(anon_envs.get("GIT_ATTR_SOURCE"), Some(&None));
+    assert_eq!(
         anon_envs.get("GIT_TERMINAL_PROMPT"),
         Some(&Some("0".to_owned()))
     );
@@ -1447,6 +1452,11 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
         gh_default_envs.get("GIT_CONFIG_NOSYSTEM"),
         Some(&Some("1".to_owned()))
     );
+    assert_eq!(
+        gh_default_envs.get("GIT_ATTR_NOSYSTEM"),
+        Some(&Some("1".to_owned()))
+    );
+    assert_eq!(gh_default_envs.get("GIT_ATTR_SOURCE"), Some(&None));
     assert!(gh_default_envs.contains_key("GIT_CONFIG_GLOBAL"));
     assert!(!gh_default_envs.contains_key("GH_CONFIG_DIR"));
     assert_eq!(gh_default_envs.get("GIT_ASKPASS"), Some(&None));

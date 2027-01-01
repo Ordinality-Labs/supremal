@@ -199,7 +199,7 @@ impl ManagedMirror {
         let mut previous = trunk.clone();
         let mut tree = String::new();
         for (index, (_, head)) in changes.iter().enumerate() {
-            let merge = git.merge(&previous, head, &config)?;
+            let merge = git.merge(&previous, head, &trunk, &config)?;
             affected.extend(merge.conflicts);
             tree = merge.tree;
             if index + 1 < changes.len() {
@@ -453,7 +453,13 @@ impl CandidateGit<'_> {
         ])
     }
 
-    fn merge(&self, previous: &str, head: &str, config: &Config) -> Result<Merge> {
+    fn merge(
+        &self,
+        previous: &str,
+        head: &str,
+        attribute_source: &str,
+        config: &Config,
+    ) -> Result<Merge> {
         let args = [
             "merge-tree",
             "--write-tree",
@@ -462,7 +468,10 @@ impl CandidateGit<'_> {
             previous,
             head,
         ];
-        let output = self.command(None, &args).output()?;
+        let output = self
+            .command(None, &args)
+            .env("GIT_ATTR_SOURCE", attribute_source)
+            .output()?;
         if !matches!(output.status.code(), Some(0 | 1)) {
             return Err(git_failure(&args, &output));
         }

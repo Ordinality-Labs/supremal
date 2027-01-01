@@ -122,6 +122,7 @@ impl ManagedMirror {
                 &scratch_objects,
                 &mirror_objects,
                 &trunk_oid,
+                &trunk_oid,
                 &tool_dir,
             )?;
         }
@@ -147,6 +148,7 @@ impl ManagedMirror {
                     &self.mirror_dir,
                     &scratch_objects,
                     &mirror_objects,
+                    &trunk_oid,
                     base_commit,
                     &member.revision,
                 ) {
@@ -190,6 +192,7 @@ impl ManagedMirror {
                         &self.mirror_dir,
                         &scratch_objects,
                         &mirror_objects,
+                        &trunk_oid,
                         candidate_commit,
                         &dir,
                     ) {
@@ -298,10 +301,11 @@ fn trial_merge_and_commit_in_scratch(
     mirror_dir: &Path,
     scratch_objects: &Path,
     mirror_objects: &Path,
+    attribute_source: &str,
     base: &str,
     head: &str,
 ) -> Result<CandidateMergeOutcome, GitError> {
-    let out = run_git(
+    let out = safe_git_command(
         Some(mirror_dir),
         &[
             "merge-tree",
@@ -313,7 +317,9 @@ fn trial_merge_and_commit_in_scratch(
         ],
         Some((scratch_objects, mirror_objects)),
         false,
-    )?;
+    )
+    .env("GIT_ATTR_SOURCE", attribute_source)
+    .output()?;
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let code = out.status.code().unwrap_or(-1);
@@ -391,6 +397,7 @@ fn materialize_tree(
     mirror_dir: &Path,
     scratch_objects: &Path,
     mirror_objects: &Path,
+    attribute_source: &str,
     tree_ish: &str,
     dest_dir: &Path,
 ) -> Result<(), GitError> {
@@ -427,7 +434,8 @@ fn materialize_tree(
     checkout
         .env("GIT_DIR", mirror_dir)
         .env("GIT_WORK_TREE", dest_dir)
-        .env("GIT_INDEX_FILE", &index_file);
+        .env("GIT_INDEX_FILE", &index_file)
+        .env("GIT_ATTR_SOURCE", attribute_source);
     let checkout_out = checkout.output()?;
     let _ = fs::remove_file(&index_file);
 

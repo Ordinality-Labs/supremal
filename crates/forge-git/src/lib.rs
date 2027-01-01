@@ -350,7 +350,7 @@ impl ManagedMirror {
         };
 
         let objects_dir = self.mirror_dir.join("objects");
-        let out = run_git(
+        let out = safe_git_command(
             Some(&self.mirror_dir),
             &[
                 "merge-tree",
@@ -363,7 +363,9 @@ impl ManagedMirror {
             ],
             Some((&scratch, &objects_dir)),
             false,
-        )?;
+        )
+        .env("GIT_ATTR_SOURCE", base)
+        .output()?;
 
         match out.status.code() {
             Some(code @ (0 | 1)) => {
@@ -719,7 +721,9 @@ pub fn safe_git_command_with_auth(
 
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.env("GIT_CONFIG_GLOBAL", null_device());
+    cmd.env("GIT_ATTR_NOSYSTEM", "1");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env_remove("GIT_ATTR_SOURCE");
     cmd.env_remove("GIT_DIR");
     cmd.env_remove("GIT_WORK_TREE");
 
