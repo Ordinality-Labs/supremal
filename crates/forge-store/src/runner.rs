@@ -3,13 +3,18 @@
 mod blobs;
 pub mod wire;
 
+use forge_core::ci_evidence::{CheckBinding, CiResult, ReporterTrust};
+use forge_core::routing::TrustClass;
 use forge_core::runner::{
-    HashedBlobRef, JobLease, JobResultSubmission, JobSpec, JobStatus, LogChunk, RunnerError,
-    RunnerRecord, RunnerStatus, expired_job_status, lease_deadline, lease_eligible, validate_lease,
+    CacheLookupOutcome, DEFAULT_MAX_ATTEMPTS, HashedBlobRef, JobBinding, JobLease, JobOutcome,
+    JobResultSubmission, JobSpec, JobStatus, LogChunk, RunnerError, RunnerRecord, RunnerStatus,
+    check_budget, expired_job_status, lease_deadline, lease_eligible, next_job_status,
+    validate_lease,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 pub use self::blobs::IsolatedBlobStore;
+use crate::records::sha256_hex;
 use crate::{SqliteStore, StoreError};
 
 #[derive(Debug)]
@@ -60,6 +65,8 @@ pub struct RunnerJob {
     pub current_fence: u64,
     pub lease: Option<JobLease>,
     pub result: Option<JobResultSubmission>,
+    pub spent_cost_micro_usd: u64,
+    pub ci_result_seq: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +74,17 @@ pub struct LeaseClaim<'a> {
     pub job_id: &'a str,
     pub runner_id: &'a str,
     pub fence: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedEvidenceQuery<'a> {
+    pub job_id: Option<&'a str>,
+    pub repository: &'a str,
+    pub commit: &'a str,
+    pub tree: &'a str,
+    pub check: &'a str,
+    pub attempt: u32,
+    pub trust_class: TrustClass,
 }
 
 impl<'a> From<&'a JobLease> for LeaseClaim<'a> {
@@ -82,23 +100,83 @@ impl<'a> From<&'a JobLease> for LeaseClaim<'a> {
 type Result<T> = std::result::Result<T, RunnerStoreError>;
 
 impl SqliteStore {
-    pub fn register_runner(&mut self, mut runner: RunnerRecord) -> Result<RunnerRecord> {
+    pub fn register_runner(&mut self, runner: RunnerRecord) -> Result<RunnerRecord> {
+        let (record, _token) = self.register_runner_with_credential(runner)?;
+        Ok(record)
+    }
+
+    pub fn register_runner_with_credential(
+        &mut self,
+        mut runner: RunnerRecord,
+    ) -> Result<(RunnerRecord, String)> {
         if runner.id.is_empty() || !valid_constraints(&runner.capabilities) {
             return Err(RunnerError::IneligibleRunner.into());
         }
         runner.status = RunnerStatus::Pending;
+        let token = generate_runner_token()?;
+        let digest = sha256_hex(token.as_bytes());
+        runner.credential_digest = Some(digest.clone());
         let inserted = self.conn.execute(
-            "INSERT INTO runners (id, status, trust_class, capabilities) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO runners (id, status, trust_class, capabilities, credential_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (id) DO NOTHING",
             params![
                 runner.id,
                 wire::runner_status(runner.status),
                 wire::trust(runner.trust_class),
-                wire::constraints(&runner.capabilities).to_string()
+                wire::constraints(&runner.capabilities).to_string(),
+                digest,
             ],
         )?;
         if inserted == 0 {
             return Err(RunnerError::DuplicateRunner.into());
+        }
+        Ok((runner, token))
+    }
+
+    pub fn authenticate_runner(&self, id: &str, token: &str) -> Result<RunnerRecord> {
+        if token.is_empty() {
+            return Err(RunnerError::Unauthorized.into());
+        }
+        let runner = get_runner(&self.conn, id)?.ok_or(RunnerError::Unauthorized)?;
+        if runner.status == RunnerStatus::Revoked {
+            return Err(RunnerError::Unauthorized.into());
+        }
+        let expected = runner
+            .credential_digest
+            .as_deref()
+            .ok_or(RunnerError::Unauthorized)?;
+        let actual = sha256_hex(token.as_bytes());
+        if !constant_time_eq(expected.as_bytes(), actual.as_bytes()) {
+            return Err(RunnerError::Unauthorized.into());
+        }
+        Ok(runner)
+    }
+
+    pub fn authenticate_runner_token(&self, token: &str) -> Result<RunnerRecord> {
+        if token.is_empty() {
+            return Err(RunnerError::Unauthorized.into());
+        }
+        let digest = sha256_hex(token.as_bytes());
+        let runner = self
+            .conn
+            .query_row(
+                "SELECT id, status, trust_class, capabilities, credential_hash
+                 FROM runners WHERE credential_hash = ?1",
+                [&digest],
+                read_runner,
+            )
+            .optional()?
+            .ok_or(RunnerError::Unauthorized)?;
+        if runner.status == RunnerStatus::Revoked {
+            return Err(RunnerError::Unauthorized.into());
+        }
+        let expected = runner
+            .credential_digest
+            .as_deref()
+            .ok_or(RunnerError::Unauthorized)?;
+        if !constant_time_eq(expected.as_bytes(), digest.as_bytes()) {
+            return Err(RunnerError::Unauthorized.into());
         }
         Ok(runner)
     }
@@ -121,12 +199,18 @@ impl SqliteStore {
         if !runner.status.permits_transition(next) {
             return Err(RunnerError::InvalidTransition.into());
         }
-        tx.execute(
-            "UPDATE runners SET status = ?1 WHERE id = ?2",
-            (wire::runner_status(next), id),
-        )?;
         if next == RunnerStatus::Revoked {
+            tx.execute(
+                "UPDATE runners SET status = ?1, credential_hash = NULL WHERE id = ?2",
+                (wire::runner_status(next), id),
+            )?;
             expire_leases(&tx, "runner_id = ?1", [id])?;
+            runner.credential_digest = None;
+        } else {
+            tx.execute(
+                "UPDATE runners SET status = ?1 WHERE id = ?2",
+                (wire::runner_status(next), id),
+            )?;
         }
         tx.commit()?;
         runner.status = next;
@@ -138,32 +222,52 @@ impl SqliteStore {
     }
 
     pub fn list_runners(&self) -> Result<Vec<RunnerRecord>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, status, trust_class, capabilities FROM runners ORDER BY id")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, status, trust_class, capabilities, credential_hash FROM runners ORDER BY id",
+        )?;
         Ok(stmt
             .query_map([], read_runner)?
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn enqueue_runner_job(&mut self, spec: JobSpec) -> Result<RunnerJob> {
+    pub fn enqueue_runner_job(&mut self, mut spec: JobSpec) -> Result<RunnerJob> {
         let policy = &spec.policy.effective;
+        if spec.max_attempts == 0 {
+            spec.max_attempts = DEFAULT_MAX_ATTEMPTS;
+        }
         if spec.id.is_empty()
             || spec.repository.is_empty()
             || policy.checks.is_empty()
             || policy.checks.iter().any(String::is_empty)
             || !valid_constraints(&policy.runner)
             || policy.budget.max_duration_secs == 0
+            || policy.budget.max_cost_micro_usd == 0
             || !spec.has_required_publish_trust()
-            || (policy.trust_class == forge_core::routing::TrustClass::Untrusted
-                && !policy.secrets.is_empty())
+            || !spec.binding.is_complete()
+            || (policy.trust_class == TrustClass::Untrusted && !policy.secrets.is_empty())
         {
             return Err(RunnerError::InvalidJob.into());
         }
+        let max_attempts = i64::try_from(spec.max_attempts).map_err(|_| RunnerError::InvalidJob)?;
+        let binding_json = wire::binding(&spec.binding).to_string();
+        let command_json = spec
+            .command
+            .as_ref()
+            .map(|cmd| wire::command(cmd).to_string());
         let inserted = self.conn.execute(
-            "INSERT INTO runner_jobs (id, repository, policy, publishes, protected_approved, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'queued') ON CONFLICT (id) DO NOTHING",
-            params![spec.id, spec.repository, wire::resolved_policy(&spec.policy).to_string(), spec.publishes, spec.protected_approved],
+            "INSERT INTO runner_jobs
+             (id, repository, policy, publishes, protected_approved, status, binding, command, max_attempts, spent_cost_micro_usd)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, 0) ON CONFLICT (id) DO NOTHING",
+            params![
+                spec.id,
+                spec.repository,
+                wire::resolved_policy(&spec.policy).to_string(),
+                spec.publishes,
+                spec.protected_approved,
+                binding_json,
+                command_json,
+                max_attempts,
+            ],
         )?;
         if inserted == 0 {
             return Err(RunnerError::DuplicateJob.into());
@@ -174,6 +278,8 @@ impl SqliteStore {
             current_fence: 0,
             lease: None,
             result: None,
+            spent_cost_micro_usd: 0,
+            ci_result_seq: None,
         })
     }
 
@@ -212,7 +318,10 @@ impl SqliteStore {
             let mut candidate = None;
             while let Some(row) = rows.next()? {
                 let job = read_job(row)?;
-                if lease_eligible(&runner, &job.spec) {
+                if lease_eligible(&runner, &job.spec)
+                    && job.spent_cost_micro_usd
+                        < job.spec.policy.effective.budget.max_cost_micro_usd
+                {
                     candidate = Some(job);
                     break;
                 }
@@ -262,8 +371,49 @@ impl SqliteStore {
         now_ms: u64,
         duration_ms: u64,
     ) -> Result<JobLease> {
+        self.renew_runner_lease_with_spend(claim, now_ms, duration_ms, None)
+    }
+
+    pub fn renew_runner_lease_with_spend(
+        &mut self,
+        claim: LeaseClaim<'_>,
+        now_ms: u64,
+        duration_ms: u64,
+        spent_cost_micro_usd: Option<u64>,
+    ) -> Result<JobLease> {
         let tx = self.conn.transaction()?;
         let (job, mut lease) = active_lease(&tx, claim, now_ms)?;
+        let total_spend = spent_cost_micro_usd
+            .map(|spend| spend.max(job.spent_cost_micro_usd))
+            .unwrap_or(job.spent_cost_micro_usd);
+        let elapsed_ms = now_ms.saturating_sub(lease.leased_at_ms);
+        if check_budget(job.spec.policy.effective.budget, elapsed_ms, total_spend).is_err() {
+            let quota_result = JobResultSubmission {
+                outcome: JobOutcome::Quota,
+                artifacts: Vec::new(),
+                spent_cost_micro_usd: total_spend,
+            };
+            let status = if job.spec.publishes {
+                JobStatus::Uncertain
+            } else {
+                JobStatus::Failed
+            };
+            let ci_seq = record_ci_evidence(&tx, &job, &lease, &quota_result)?;
+            tx.execute(
+                "UPDATE runner_jobs SET status = ?1, result = ?2, spent_cost_micro_usd = ?3,
+                        ci_result_seq = ?4, runner_id = NULL, leased_at_ms = NULL, expires_at_ms = NULL
+                 WHERE id = ?5",
+                params![
+                    wire::job_status(status),
+                    wire::result(&quota_result).to_string(),
+                    sql_ms(total_spend)?,
+                    ci_seq,
+                    claim.job_id,
+                ],
+            )?;
+            tx.commit()?;
+            return Err(RunnerError::BudgetExceeded.into());
+        }
         let expires = lease_deadline(
             lease.leased_at_ms,
             now_ms,
@@ -272,8 +422,12 @@ impl SqliteStore {
         )?;
         lease.expires_at_ms = lease.expires_at_ms.max(expires);
         tx.execute(
-            "UPDATE runner_jobs SET expires_at_ms = ?1 WHERE id = ?2",
-            (sql_ms(lease.expires_at_ms)?, claim.job_id),
+            "UPDATE runner_jobs SET expires_at_ms = ?1, spent_cost_micro_usd = ?2 WHERE id = ?3",
+            (
+                sql_ms(lease.expires_at_ms)?,
+                sql_ms(total_spend)?,
+                claim.job_id,
+            ),
         )?;
         tx.commit()?;
         Ok(lease)
@@ -325,7 +479,8 @@ impl SqliteStore {
         {
             return Ok(None);
         }
-        let blobs = IsolatedBlobStore::new(self.runner_blob_root(), &job.spec, job.current_fence);
+        let blobs =
+            IsolatedBlobStore::new_readonly(self.runner_blob_root(), &job.spec, job.current_fence);
         Ok(Some(blobs.read_artifact(artifact)?))
     }
 
@@ -333,32 +488,46 @@ impl SqliteStore {
         &mut self,
         claim: LeaseClaim<'_>,
         now_ms: u64,
-        result: JobResultSubmission,
+        mut result: JobResultSubmission,
     ) -> Result<RunnerJob> {
-        use forge_core::runner::JobOutcome;
         let root = self.runner_blob_root();
         let tx = self.conn.transaction()?;
         let (mut job, lease) = active_lease(&tx, claim, now_ms)?;
-        let blobs = IsolatedBlobStore::new(root, &job.spec, lease.fence);
+        let blobs = IsolatedBlobStore::new_readonly(root, &job.spec, lease.fence);
         for artifact in &result.artifacts {
             blobs.read_artifact(artifact)?;
         }
-        job.status = match result.outcome {
-            JobOutcome::Passed => JobStatus::Completed,
-            JobOutcome::Failed => JobStatus::Failed,
-            _ if job.spec.publishes => JobStatus::Uncertain,
-            _ => JobStatus::Failed,
-        };
+        let total_spend = result.spent_cost_micro_usd.max(job.spent_cost_micro_usd);
+        result.spent_cost_micro_usd = total_spend;
+        let elapsed_ms = now_ms.saturating_sub(lease.leased_at_ms);
+        let budget = job.spec.policy.effective.budget;
+        let budget_exhausted = check_budget(budget, elapsed_ms, total_spend).is_err();
+        if result.outcome == JobOutcome::Passed && budget_exhausted {
+            return Err(RunnerError::BudgetExceeded.into());
+        }
+        job.status = next_job_status(
+            result.outcome,
+            job.spec.publishes,
+            lease.fence,
+            job.spec.max_attempts,
+            budget_exhausted,
+        );
+        let ci_result_seq = record_ci_evidence(&tx, &job, &lease, &result)?;
         tx.execute(
-            "UPDATE runner_jobs SET status = ?1, result = ?2, runner_id = NULL,
-                    leased_at_ms = NULL, expires_at_ms = NULL WHERE id = ?3",
+            "UPDATE runner_jobs SET status = ?1, result = ?2, spent_cost_micro_usd = ?3,
+                    ci_result_seq = ?4, runner_id = NULL, leased_at_ms = NULL, expires_at_ms = NULL
+             WHERE id = ?5",
             params![
                 wire::job_status(job.status),
                 wire::result(&result).to_string(),
-                claim.job_id
+                sql_ms(total_spend)?,
+                ci_result_seq,
+                claim.job_id,
             ],
         )?;
         tx.commit()?;
+        job.spent_cost_micro_usd = total_spend;
+        job.ci_result_seq = ci_result_seq;
         job.result = Some(result);
         Ok(job)
     }
@@ -374,12 +543,118 @@ impl SqliteStore {
                 StoreError::InvalidInput("runner blobs require a writer store".into()).into(),
             );
         }
-        let (job, lease) = active_lease(&self.conn, claim, now_ms)?;
-        Ok(IsolatedBlobStore::new(
+        let (job, _lease) = active_lease(&self.conn, claim, now_ms)?;
+        Ok(IsolatedBlobStore::new_leased(
             self.runner_blob_root(),
+            &self.conn,
             &job.spec,
-            lease.fence,
+            claim,
+            now_ms,
         ))
+    }
+
+    pub fn put_runner_cache(
+        &mut self,
+        claim: LeaseClaim<'_>,
+        now_ms: u64,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let blobs = self.runner_blobs(claim, now_ms)?;
+        blobs.put_cache_at(key, bytes, now_ms)
+    }
+
+    pub fn lookup_runner_cache(
+        &self,
+        claim: LeaseClaim<'_>,
+        now_ms: u64,
+        key: &str,
+    ) -> Result<CacheLookupOutcome> {
+        let blobs = self.runner_blobs(claim, now_ms)?;
+        blobs.lookup_cache(key)
+    }
+
+    /// Look up a verified finished runner job and its trusted `ci_results` evidence.
+    pub fn find_verified_runner_evidence(
+        &self,
+        query: VerifiedEvidenceQuery<'_>,
+    ) -> Result<Option<(RunnerJob, CiResult)>> {
+        let jobs: Vec<RunnerJob> = if let Some(id) = query.job_id {
+            match get_job(&self.conn, id)? {
+                Some(job) => vec![job],
+                None => return Ok(None),
+            }
+        } else {
+            self.list_runner_jobs()?
+        };
+        for job in jobs {
+            if !matches!(job.status, JobStatus::Completed | JobStatus::Failed) {
+                continue;
+            }
+            if job.spec.repository != query.repository
+                || job.spec.policy.effective.trust_class != query.trust_class
+                || job.current_fence != u64::from(query.attempt)
+                || job.spec.binding.commit != query.commit
+                || job.spec.binding.tree != query.tree
+                || !job
+                    .spec
+                    .policy
+                    .effective
+                    .checks
+                    .iter()
+                    .any(|c| c == query.check)
+            {
+                continue;
+            }
+            let provider = job.spec.binding.provider.as_deref().unwrap_or("supremal");
+            let instance = job.spec.binding.instance.as_deref().unwrap_or("local");
+            let evidence = self
+                .conn
+                .query_row(
+                    "SELECT tree_oid, commit_oid, base_oid, check_name, workflow_digest, environment,
+                            reporter, reporter_trust, attempt, conclusion
+                     FROM ci_results
+                     WHERE provider = ?1 AND instance = ?2 AND repository = ?3
+                       AND commit_oid = ?4 AND tree_oid = ?5 AND check_name = ?6
+                       AND attempt = ?7 AND reporter_trust = 'trusted'
+                     ORDER BY seq DESC LIMIT 1",
+                    params![
+                        provider,
+                        instance,
+                        query.repository,
+                        query.commit,
+                        query.tree,
+                        query.check,
+                        query.attempt
+                    ],
+                    |row| {
+                        let reporter_trust = match row.get::<_, String>(7)?.as_str() {
+                            "trusted" => ReporterTrust::Trusted,
+                            "untrusted" => ReporterTrust::Untrusted,
+                            _ => ReporterTrust::Unknown,
+                        };
+                        Ok(CiResult {
+                            binding: CheckBinding {
+                                tree: row.get(0)?,
+                                commit: row.get(1)?,
+                                base: row.get(2)?,
+                                check: row.get(3)?,
+                                workflow_digest: row.get(4)?,
+                                environment: row.get(5)?,
+                                reporter: row.get(6)?,
+                            },
+                            reporter_trust,
+                            attempt: row.get(8)?,
+                            conclusion: row.get(9)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(evidence) = evidence {
+                return Ok(Some((job, evidence)));
+            }
+        }
+        Ok(None)
     }
 
     fn runner_blob_root(&self) -> std::path::PathBuf {
@@ -440,7 +715,7 @@ fn expire_leases(conn: &Connection, predicate: &str, args: impl rusqlite::Params
     Ok(())
 }
 
-fn active_lease(
+pub(super) fn active_lease(
     conn: &Connection,
     claim: LeaseClaim<'_>,
     now_ms: u64,
@@ -458,8 +733,88 @@ fn active_lease(
     Ok((job, lease))
 }
 
+fn record_ci_evidence(
+    conn: &Connection,
+    job: &RunnerJob,
+    lease: &JobLease,
+    result: &JobResultSubmission,
+) -> Result<Option<i64>> {
+    if !job.spec.binding.is_complete() {
+        return Ok(None);
+    }
+    let provider = job.spec.binding.provider.as_deref().unwrap_or("supremal");
+    let instance = job.spec.binding.instance.as_deref().unwrap_or("local");
+    let conclusion = match result.outcome {
+        JobOutcome::Passed => "success",
+        JobOutcome::Failed => "failure",
+        JobOutcome::Canceled => "cancelled",
+        JobOutcome::Quota => "quota",
+        JobOutcome::Infrastructure => "infrastructure",
+    };
+    let attempt = u32::try_from(lease.fence).map_err(|_| RunnerError::StaleFence)?;
+    let reporter = format!("supremal-runner:{}", lease.runner_id);
+    let mut last_seq = None;
+    for check in &job.spec.policy.effective.checks {
+        conn.execute(
+            "INSERT INTO ci_results
+             (provider, instance, repository, tree_oid, commit_oid, base_oid, check_name,
+              workflow_digest, environment, reporter, reporter_trust, attempt, conclusion)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'trusted', ?11, ?12)",
+            params![
+                provider,
+                instance,
+                job.spec.repository,
+                job.spec.binding.tree,
+                job.spec.binding.commit,
+                job.spec.binding.base,
+                check,
+                job.spec.binding.workflow_digest,
+                job.spec.binding.environment,
+                reporter,
+                attempt,
+                conclusion,
+            ],
+        )?;
+        last_seq = Some(conn.last_insert_rowid());
+    }
+    Ok(last_seq)
+}
+
+fn generate_runner_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut file = std::fs::File::open("/dev/urandom")?;
+        file.read_exact(&mut bytes)?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        for chunk in bytes.chunks_exact_mut(8) {
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write_u32(std::process::id());
+            chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+        }
+    }
+    Ok(sha256_hex(&bytes))
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 const SELECT_JOBS: &str = "SELECT id, repository, policy, publishes, protected_approved, status,
-    current_fence, runner_id, leased_at_ms, expires_at_ms, result FROM runner_jobs";
+    current_fence, runner_id, leased_at_ms, expires_at_ms, result, binding, command,
+    max_attempts, spent_cost_micro_usd, ci_result_seq FROM runner_jobs";
 
 fn get_job(conn: &Connection, id: &str) -> Result<Option<RunnerJob>> {
     Ok(conn
@@ -470,7 +825,7 @@ fn get_job(conn: &Connection, id: &str) -> Result<Option<RunnerJob>> {
 fn get_runner(conn: &Connection, id: &str) -> Result<Option<RunnerRecord>> {
     Ok(conn
         .query_row(
-            "SELECT id, status, trust_class, capabilities FROM runners WHERE id = ?1",
+            "SELECT id, status, trust_class, capabilities, credential_hash FROM runners WHERE id = ?1",
             [id],
             read_runner,
         )
@@ -485,6 +840,7 @@ fn read_runner(row: &Row<'_>) -> rusqlite::Result<RunnerRecord> {
         capabilities: parse_text(row, 3, |raw| {
             wire::parse_constraints(&serde_json::from_str(raw).ok()?)
         })?,
+        credential_digest: row.get(4)?,
     })
 }
 
@@ -509,6 +865,23 @@ fn read_job(row: &Row<'_>) -> rusqlite::Result<RunnerJob> {
             wire::parse_result(&serde_json::from_str(raw).ok()?)
         })?)
     };
+    let binding = if row.get_ref(11)?.data_type() == rusqlite::types::Type::Null {
+        JobBinding::default()
+    } else {
+        parse_text(row, 11, |raw| {
+            wire::parse_binding(&serde_json::from_str(raw).ok()?)
+        })?
+    };
+    let command = if row.get_ref(12)?.data_type() == rusqlite::types::Type::Null {
+        None
+    } else {
+        Some(parse_text(row, 12, |raw| {
+            wire::parse_command(&serde_json::from_str(raw).ok()?)
+        })?)
+    };
+    let max_attempts = unsigned_integer(row, 13)?;
+    let spent_cost_micro_usd = unsigned_integer(row, 14)?;
+    let ci_result_seq: Option<i64> = row.get(15)?;
     Ok(RunnerJob {
         spec: JobSpec {
             id,
@@ -518,11 +891,16 @@ fn read_job(row: &Row<'_>) -> rusqlite::Result<RunnerJob> {
             })?,
             publishes: row.get(3)?,
             protected_approved: row.get(4)?,
+            binding,
+            command,
+            max_attempts,
         },
         status: parse_text(row, 5, wire::parse_job_status)?,
         current_fence,
         lease,
         result,
+        spent_cost_micro_usd,
+        ci_result_seq,
     })
 }
 

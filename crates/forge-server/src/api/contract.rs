@@ -26,12 +26,16 @@ pub(super) enum Route<'a> {
     Events,
     OpenApi,
     Repos(crate::hosted_repo::Route<'a>),
+    Runner(crate::runner_api::Route<'a>),
 }
 
 pub(super) fn route<'a>(method: &str, path: &'a str) -> Result<Route<'a>> {
     use Route::*;
     if let Some(route) = crate::hosted_repo::route(method, path) {
         return route.map(Repos);
+    }
+    if let Some(route) = crate::runner_api::route(method, path) {
+        return route.map(Runner);
     }
     let route = match path {
         "/api/v1/trunk" => Trunk,

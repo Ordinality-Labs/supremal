@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = RUNNER_TRUST_LOOP_SCHEMA_VERSION;
 
+pub const RUNNER_TRUST_LOOP_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -464,6 +465,32 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        RUNNER_TRUST_LOOP_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            add_column_if_missing(&tx, "runners", "credential_hash", "TEXT")?;
+            add_column_if_missing(&tx, "runner_jobs", "binding", "TEXT")?;
+            add_column_if_missing(&tx, "runner_jobs", "command", "TEXT")?;
+            add_column_if_missing(
+                &tx,
+                "runner_jobs",
+                "max_attempts",
+                "INTEGER NOT NULL DEFAULT 3",
+            )?;
+            add_column_if_missing(
+                &tx,
+                "runner_jobs",
+                "spent_cost_micro_usd",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            add_column_if_missing(&tx, "runner_jobs", "ci_result_seq", "INTEGER")?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS runners_credential_hash ON runners (credential_hash)
+                    WHERE credential_hash IS NOT NULL;
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
+            )?;
+            tx.commit()
+        }
         HOSTED_REPOS_SCHEMA_VERSION => {
             let tx = conn.transaction()?;
             tx.execute_batch(
@@ -735,6 +762,26 @@ fn create_api_events(conn: &Connection) -> rusqlite::Result<()> {
             INSERT INTO api_events (kind, source_seq) VALUES ('action', NEW.seq);
         END;",
     )
+}
+
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|name| name == column);
+    if !exists {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+        ))?;
+    }
+    Ok(())
 }
 
 fn create_action_ledger(conn: &Connection) -> Result<(), rusqlite::Error> {

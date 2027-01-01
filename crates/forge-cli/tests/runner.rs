@@ -50,10 +50,9 @@ fn lifecycle_fork_policy_and_fenced_runner_commands() {
     assert_eq!(run(&["list"]), json!([]));
     assert_eq!(run(&["status"]), json!([]));
     assert_eq!(run(&["status", "missing"]), Value::Null);
-    assert_eq!(
-        run(&["register", "r", "untrusted", "linux", "x86_64", "cargo"])["status"],
-        "pending"
-    );
+    let registered = run(&["register", "r", "untrusted", "linux", "x86_64", "cargo"]);
+    assert_eq!(registered["status"], "pending");
+    assert!(registered["token"].as_str().is_some_and(|t| t.len() == 64));
     assert_eq!(run(&["list"])[0]["id"], "r");
     assert_eq!(
         fixture.run(&["lease", "r", "300000"], 1)["error"],
@@ -65,6 +64,13 @@ fn lifecycle_fork_policy_and_fenced_runner_commands() {
         "trunk.json",
         json!({
             "id": "job", "repository": "owner/repo", "is_fork": true,
+            "binding": {
+                "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "base": "cccccccccccccccccccccccccccccccccccccccc",
+                "workflow_digest": "sha256:cli-test",
+                "environment": "linux/x86_64"
+            },
             "policy": {
                 "checks": ["build"], "trust_class": "trusted", "secrets": ["build-token"],
                 "runner": {"platform": "linux", "arch": "x86_64", "tools": ["cargo"]},
@@ -144,6 +150,13 @@ fn status_expires_build_leases_and_marks_expired_publishes_uncertain() {
         run(&["approve", id]);
         fixture.write_json("trunk.json", json!({
             "id": id, "repository": "owner/repo", "publishes": publishes, "protected_approved": publishes,
+            "binding": {
+                "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "base": "cccccccccccccccccccccccccccccccccccccccc",
+                "workflow_digest": "sha256:cli-expire",
+                "environment": "linux/x86_64"
+            },
             "policy": {
                 "checks": ["build"], "trust_class": trust,
                 "runner": {"platform": "linux", "arch": "x86_64"},

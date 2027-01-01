@@ -212,11 +212,15 @@ fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let handled: Result<io::Result<()>> = (|| {
         let (request, buffered) = Request::head(&mut stream)?;
-        check_access(&request, state)?;
         let (path, query) = request
             .target
             .split_once('?')
             .unwrap_or((&request.target, ""));
+        if crate::runner_api::is_runner_path(path) {
+            check_origin(&request, state)?;
+        } else {
+            check_access(&request, state)?;
+        }
         let route = contract::route(&request.method, path)?;
         let params = http::Query::parse(query)?;
         if route == contract::Route::Events {
@@ -251,7 +255,7 @@ fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
     }
 }
 
-fn check_access(request: &Request, state: &State) -> Result<()> {
+fn check_origin(request: &Request, state: &State) -> Result<()> {
     if request.header("host") != Some(&state.host)
         || request
             .header("origin")
@@ -267,6 +271,11 @@ fn check_access(request: &Request, state: &State) -> Result<()> {
             "request is not from the loopback origin",
         ));
     }
+    Ok(())
+}
+
+fn check_access(request: &Request, state: &State) -> Result<()> {
+    check_origin(request, state)?;
     let token = request
         .header("authorization")
         .and_then(|value| value.strip_prefix("Bearer "));
@@ -297,6 +306,11 @@ fn reply(
             .map_or("local", actions::Actions::actor);
         return crate::hosted_repo::reply(route, &state.db, actor, request, params, || {
             request.body(stream, buffered)
+        });
+    }
+    if let Runner(route) = route {
+        return crate::runner_api::reply(route, &state.db, request, params, |limit| {
+            request.body_with_limit(stream, buffered, limit)
         });
     }
     let page = match route {
@@ -392,7 +406,7 @@ fn reply(
             views::envelope("actions", true, page.expect("actions page").apply(items))
         }
         SubmitAction => return actions::submit(state, request, stream, buffered),
-        Events | Repos(_) => unreachable!(),
+        Events | Repos(_) | Runner(_) => unreachable!(),
     };
     Ok((200, value))
 }

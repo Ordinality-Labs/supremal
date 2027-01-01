@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -198,7 +198,12 @@ fn unique_name() -> String {
     format!("supremal-sandbox-{}-{id}", std::process::id())
 }
 
-fn bind_arg(runtime: SandboxRuntime, source: &Path, target: &str) -> Option<String> {
+fn bind_arg_mode(
+    runtime: SandboxRuntime,
+    source: &Path,
+    target: &str,
+    readonly: bool,
+) -> Option<String> {
     let source = std::path::absolute(source).ok()?;
     let source = source.to_str()?;
     // Container --mount uses a CSV-like grammar.
@@ -210,9 +215,14 @@ fn bind_arg(runtime: SandboxRuntime, source: &Path, target: &str) -> Option<Stri
         SandboxRuntime::Podman => ",relabel=shared",
         SandboxRuntime::Auto | SandboxRuntime::Disabled => return None,
     };
+    let ro = if readonly { ",readonly" } else { "" };
     Some(format!(
-        "type=bind,source={source},target={target},readonly{mount_option}"
+        "type=bind,source={source},target={target}{ro}{mount_option}"
     ))
+}
+
+fn bind_arg(runtime: SandboxRuntime, source: &Path, target: &str) -> Option<String> {
+    bind_arg_mode(runtime, source, target, true)
 }
 
 fn build_container_args(
@@ -281,6 +291,267 @@ fn build_container_args(
     ]);
     args.extend(check.args.iter().map(|arg| substitute(arg)));
     Some(args)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerContainerSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub workspace: PathBuf,
+    pub allow_network: bool,
+    pub allow_secrets: bool,
+    pub env: Vec<(String, String)>,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunnerContainerOutcome {
+    Passed,
+    Failed(u8),
+    TimedOut,
+    Canceled,
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerContainerOutput {
+    pub outcome: RunnerContainerOutcome,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub fn build_runner_container_args(
+    runtime: SandboxRuntime,
+    limits: SandboxLimits,
+    name: &str,
+    image_id: &str,
+    spec: &RunnerContainerSpec,
+) -> Option<Vec<String>> {
+    if spec.program.is_empty()
+        || limits.memory_bytes == 0
+        || limits.disk_bytes == 0
+        || limits.processes == 0
+    {
+        return None;
+    }
+    let mut args = vec![
+        String::from("create"),
+        String::from("--pull=never"),
+        String::from("--ipc=none"),
+        String::from("--read-only"),
+        String::from("--no-healthcheck"),
+        String::from("--cap-drop=ALL"),
+        String::from("--security-opt=no-new-privileges:true"),
+        String::from("--user=65534:65534"),
+        String::from("--workdir=/workspace"),
+        String::from("--env=HOME=/tmp"),
+        String::from("--env=TMPDIR=/tmp"),
+    ];
+    if !spec.allow_network {
+        args.push(String::from("--network=none"));
+    }
+    if runtime == SandboxRuntime::Podman {
+        args.extend(
+            [
+                "--http-proxy=false",
+                "--env-host=false",
+                "--read-only-tmpfs=false",
+            ]
+            .map(String::from),
+        );
+    }
+    if spec.allow_secrets {
+        for (key, value) in &spec.env {
+            if key.is_empty() || key.contains(['=', '\0', '\r', '\n']) {
+                return None;
+            }
+            args.push(format!("--env={key}={value}"));
+        }
+    }
+    args.extend([
+        format!("--name={name}"),
+        format!("--memory={}", limits.memory_bytes),
+        format!("--memory-swap={}", limits.memory_bytes),
+        format!("--pids-limit={}", limits.processes),
+        format!(
+            "--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777,size={}",
+            limits.disk_bytes
+        ),
+        format!(
+            "--mount={}",
+            bind_arg_mode(runtime, &spec.workspace, "/workspace", false)?
+        ),
+        format!("--entrypoint={}", spec.program),
+        String::from("--"),
+        image_id.to_owned(),
+    ]);
+    args.extend(spec.args.iter().cloned());
+    Some(args)
+}
+
+/// Execute a runner job inside a fresh isolated container with cooperative cancellation.
+pub fn run_runner_container(
+    config: &SandboxConfig,
+    spec: &RunnerContainerSpec,
+    cancel: &AtomicBool,
+) -> RunnerContainerOutput {
+    let unavailable = |msg: &str| RunnerContainerOutput {
+        outcome: RunnerContainerOutcome::Unavailable(msg.to_owned()),
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+    let Some(engine) = local_engine(config.runtime) else {
+        return unavailable("no supported local container runtime");
+    };
+    let Some(image_id) = engine.image_id(&config.image) else {
+        return unavailable("sandbox needs a local Linux image with no declared volumes");
+    };
+    let name = unique_name();
+    let Some(args) =
+        build_runner_container_args(engine.kind, config.limits, &name, &image_id, spec)
+    else {
+        return unavailable("invalid runner container command, limits, or mounts");
+    };
+    let id = match run_cli(engine.command().args(args), CREATE_TIMEOUT) {
+        Ok(id) => id.trim().to_owned(),
+        Err(error) => {
+            let _ = engine.control(&["rm", "-f", &name]);
+            return match error {
+                CliError::Timeout => unavailable("container creation timed out"),
+                CliError::Exit(status) => {
+                    unavailable(&format!("container creation failed: {status}"))
+                }
+                CliError::Failed => unavailable("could not invoke container creation"),
+            };
+        }
+    };
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let _ = engine.control(&["rm", "-f", &name]);
+        return unavailable("container creation returned no container ID");
+    }
+
+    let output = run_attached_container(&engine, &id, spec.timeout, cancel);
+    let _ = engine.control(&["rm", "-f", &id]);
+    output
+}
+
+fn run_attached_container(
+    engine: &Engine,
+    id: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> RunnerContainerOutput {
+    let started = Instant::now();
+    let mut child = match engine
+        .command()
+        .args(["start", "-a", id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => {
+            return RunnerContainerOutput {
+                outcome: RunnerContainerOutcome::Unavailable(
+                    "could not start runner container".into(),
+                ),
+                stdout: String::new(),
+                stderr: String::new(),
+            };
+        }
+    };
+
+    let mut out_pipe = child.stdout.take().expect("stdout piped");
+    let mut err_pipe = child.stderr.take().expect("stderr piped");
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.by_ref().take(256 * 1024).read_to_end(&mut buf);
+        let _ = std::io::copy(&mut out_pipe, &mut std::io::sink());
+        let _ = out_tx.send(String::from_utf8_lossy(&buf).into_owned());
+    });
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_pipe.by_ref().take(256 * 1024).read_to_end(&mut buf);
+        let _ = std::io::copy(&mut err_pipe, &mut std::io::sink());
+        let _ = err_tx.send(String::from_utf8_lossy(&buf).into_owned());
+    });
+
+    let mut aborted: Option<RunnerContainerOutcome> = None;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = engine.control(&["kill", id]);
+            let _ = child.kill();
+            let _ = child.wait();
+            aborted = Some(RunnerContainerOutcome::Canceled);
+            break;
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            let _ = engine.control(&["kill", id]);
+            let _ = child.kill();
+            let _ = child.wait();
+            aborted = Some(RunnerContainerOutcome::TimedOut);
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => thread::park_timeout(remaining.min(Duration::from_millis(20))),
+            Err(_) => {
+                let _ = engine.control(&["kill", id]);
+                let _ = child.kill();
+                let _ = child.wait();
+                aborted = Some(RunnerContainerOutcome::Unavailable(
+                    "failed waiting for runner container".into(),
+                ));
+                break;
+            }
+        }
+    }
+
+    let stdout = out_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
+    let stderr = err_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
+    if let Some(outcome) = aborted {
+        return RunnerContainerOutput {
+            outcome,
+            stdout,
+            stderr,
+        };
+    }
+
+    let Some(state) = engine.control(&[
+        "inspect",
+        "--format",
+        "{{.State.ExitCode}} {{.State.OOMKilled}}",
+        id,
+    ]) else {
+        return RunnerContainerOutput {
+            outcome: RunnerContainerOutcome::Unavailable(
+                "could not inspect finished runner container".into(),
+            ),
+            stdout,
+            stderr,
+        };
+    };
+    let outcome = match state.split_once(' ') {
+        Some((_, "true")) => RunnerContainerOutcome::TimedOut,
+        Some(("0", "false")) => RunnerContainerOutcome::Passed,
+        Some((code, "false")) if code.parse::<u8>().is_ok() => {
+            RunnerContainerOutcome::Failed(code.parse().unwrap_or(1))
+        }
+        _ => RunnerContainerOutcome::Unavailable("unexpected container exit state".into()),
+    };
+    RunnerContainerOutput {
+        outcome,
+        stdout,
+        stderr,
+    }
 }
 
 /// Evaluate a check inside a fresh container, or report why it could not run.
@@ -666,5 +937,58 @@ mod tests {
             }
         }
         assert_eq!(probe_sandbox_runtime(SandboxRuntime::Disabled), None);
+    }
+
+    #[test]
+    fn runner_container_args_enforce_untrusted_network_and_zero_secrets() {
+        let limits = SandboxLimits {
+            memory_bytes: 256 * 1024 * 1024,
+            disk_bytes: 64 * 1024 * 1024,
+            processes: 32,
+        };
+        let untrusted = RunnerContainerSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo ok".into()],
+            workspace: PathBuf::from("ws"),
+            allow_network: false,
+            allow_secrets: false,
+            env: vec![("DEPLOY_TOKEN".into(), "value-should-not-appear".into())],
+            timeout: Duration::from_secs(30),
+        };
+        let args = build_runner_container_args(
+            SandboxRuntime::Docker,
+            limits,
+            "runner-job-1",
+            "sha256:0000",
+            &untrusted,
+        )
+        .unwrap();
+        assert!(args.iter().any(|a| a == "--network=none"));
+        assert!(args.iter().any(|a| a == "--cap-drop=ALL"));
+        assert!(
+            args.iter()
+                .any(|a| a == "--security-opt=no-new-privileges:true")
+        );
+        assert!(args.iter().all(|a| !a.contains("DEPLOY_TOKEN")));
+
+        let trusted = RunnerContainerSpec {
+            allow_network: true,
+            allow_secrets: true,
+            ..untrusted
+        };
+        let trusted_args = build_runner_container_args(
+            SandboxRuntime::Docker,
+            limits,
+            "runner-job-2",
+            "sha256:0000",
+            &trusted,
+        )
+        .unwrap();
+        assert!(trusted_args.iter().all(|a| a != "--network=none"));
+        assert!(
+            trusted_args
+                .iter()
+                .any(|a| a == "--env=DEPLOY_TOKEN=value-should-not-appear")
+        );
     }
 }

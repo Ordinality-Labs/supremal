@@ -28,6 +28,8 @@ pub struct RunnerRecord {
     pub status: RunnerStatus,
     pub trust_class: TrustClass,
     pub capabilities: RunnerConstraints,
+    /// SHA-256 hex digest of the runner's issued bearer credential, cleared on revocation.
+    pub credential_digest: Option<String>,
 }
 
 impl RunnerStatus {
@@ -148,6 +150,40 @@ impl JobIsolationSpec {
             log_namespace: namespace,
         }
     }
+
+    pub fn fenced_cache_namespace(&self, fence: u64) -> String {
+        format!("{}:{fence}", self.cache_namespace)
+    }
+}
+
+pub const DEFAULT_MAX_ATTEMPTS: u64 = 3;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobBinding {
+    pub provider: Option<String>,
+    pub instance: Option<String>,
+    pub commit: String,
+    pub tree: String,
+    pub base: String,
+    pub workflow_digest: String,
+    pub environment: String,
+}
+
+impl JobBinding {
+    pub fn is_complete(&self) -> bool {
+        !self.commit.trim().is_empty()
+            && !self.tree.trim().is_empty()
+            && !self.base.trim().is_empty()
+            && !self.workflow_digest.trim().is_empty()
+            && !self.environment.trim().is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobCommand {
+    pub image: String,
+    pub program: String,
+    pub args: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,6 +202,9 @@ pub struct JobSpec {
     pub policy: ResolvedJobPolicy,
     pub publishes: bool,
     pub protected_approved: bool,
+    pub binding: JobBinding,
+    pub command: Option<JobCommand>,
+    pub max_attempts: u64,
 }
 
 impl JobSpec {
@@ -223,6 +262,7 @@ pub struct HashedBlobRef {
 pub struct JobResultSubmission {
     pub outcome: JobOutcome,
     pub artifacts: Vec<HashedBlobRef>,
+    pub spent_cost_micro_usd: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,6 +288,8 @@ pub enum RunnerError {
     InvalidDuration,
     InvalidJob,
     InvalidBlob,
+    Unauthorized,
+    BudgetExceeded,
 }
 
 impl fmt::Display for RunnerError {
@@ -267,17 +309,60 @@ impl fmt::Display for RunnerError {
             Self::InvalidDuration => "invalid lease duration",
             Self::InvalidJob => "invalid job policy or identity",
             Self::InvalidBlob => "blob hash or size does not match",
+            Self::Unauthorized => "invalid or revoked runner credentials",
+            Self::BudgetExceeded => "job exceeded duration or cost budget",
         })
     }
 }
 
 impl core::error::Error for RunnerError {}
 
+pub fn check_budget(
+    budget: JobBudget,
+    elapsed_ms: u64,
+    spent_micro_usd: u64,
+) -> Result<(), RunnerError> {
+    if budget.max_duration_secs == 0 || budget.max_cost_micro_usd == 0 {
+        return Err(RunnerError::BudgetExceeded);
+    }
+    let max_duration_ms = budget.max_duration_secs.saturating_mul(1_000);
+    if elapsed_ms > max_duration_ms || spent_micro_usd > budget.max_cost_micro_usd {
+        return Err(RunnerError::BudgetExceeded);
+    }
+    Ok(())
+}
+
+pub fn next_job_status(
+    outcome: JobOutcome,
+    publishes: bool,
+    fence: u64,
+    max_attempts: u64,
+    budget_exhausted: bool,
+) -> JobStatus {
+    match outcome {
+        JobOutcome::Passed => JobStatus::Completed,
+        JobOutcome::Failed => JobStatus::Failed,
+        JobOutcome::Infrastructure | JobOutcome::Quota | JobOutcome::Canceled => {
+            if publishes {
+                JobStatus::Uncertain
+            } else if outcome == JobOutcome::Quota && budget_exhausted {
+                JobStatus::Failed
+            } else if fence < max_attempts.max(1) {
+                JobStatus::Queued
+            } else {
+                JobStatus::Failed
+            }
+        }
+    }
+}
+
 pub fn lease_eligible(runner: &RunnerRecord, job: &JobSpec) -> bool {
     let policy = &job.policy.effective;
     runner.status == RunnerStatus::Approved
         && runner.trust_class == policy.trust_class
         && job.has_required_publish_trust()
+        && policy.budget.max_duration_secs > 0
+        && policy.budget.max_cost_micro_usd > 0
         && runner.capabilities.platform == policy.runner.platform
         && runner.capabilities.arch == policy.runner.arch
         && policy
@@ -422,12 +507,24 @@ mod tests {
             publishes: true,
             protected_approved: false,
             policy: resolve_job_policy(&trunk, &ChangeRequest::default(), false),
+            binding: JobBinding {
+                provider: Some("supremal".into()),
+                instance: Some("local".into()),
+                commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                base: "cccccccccccccccccccccccccccccccccccccccc".into(),
+                workflow_digest: "sha256:wf".into(),
+                environment: "linux/x86_64".into(),
+            },
+            command: None,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
         };
         let mut runner = RunnerRecord {
             id: "r".into(),
             status: RunnerStatus::Approved,
             trust_class: TrustClass::Protected,
             capabilities: trunk.runner.clone(),
+            credential_digest: None,
         };
         assert!(!lease_eligible(&runner, &job));
         assert!(job.isolation().requires_approval);
@@ -468,6 +565,7 @@ mod tests {
             status: Draining,
             trust_class: TrustClass::Protected,
             capabilities: trunk().runner,
+            credential_digest: None,
         };
         let lease = JobLease {
             job_id: "j".into(),
@@ -521,5 +619,61 @@ mod tests {
         assert!(!verify_blob_digest(&reference, &"e".repeat(64), 1));
         reference.sha256.clear();
         assert!(!verify_blob_digest(&reference, "", 1));
+    }
+
+    #[test]
+    fn budget_and_typed_outcome_transitions_enforce_guardrails() {
+        let budget = JobBudget {
+            max_duration_secs: 10,
+            max_cost_micro_usd: 500,
+        };
+        assert_eq!(check_budget(budget, 10_000, 500), Ok(()));
+        assert_eq!(
+            check_budget(budget, 10_001, 500),
+            Err(RunnerError::BudgetExceeded)
+        );
+        assert_eq!(
+            check_budget(budget, 5_000, 501),
+            Err(RunnerError::BudgetExceeded)
+        );
+        assert_eq!(
+            check_budget(
+                JobBudget {
+                    max_duration_secs: 10,
+                    max_cost_micro_usd: 0
+                },
+                0,
+                0
+            ),
+            Err(RunnerError::BudgetExceeded)
+        );
+
+        assert_eq!(
+            next_job_status(JobOutcome::Infrastructure, false, 1, 3, false),
+            JobStatus::Queued
+        );
+        assert_eq!(
+            next_job_status(JobOutcome::Canceled, false, 2, 3, false),
+            JobStatus::Queued
+        );
+        assert_eq!(
+            next_job_status(JobOutcome::Quota, false, 1, 3, false),
+            JobStatus::Queued
+        );
+        assert_eq!(
+            next_job_status(JobOutcome::Quota, false, 1, 3, true),
+            JobStatus::Failed
+        );
+        assert_eq!(
+            next_job_status(JobOutcome::Infrastructure, false, 3, 3, false),
+            JobStatus::Failed
+        );
+        assert_eq!(
+            next_job_status(JobOutcome::Infrastructure, true, 1, 3, false),
+            JobStatus::Uncertain
+        );
+
+        let iso = JobIsolationSpec::for_trust_class(TrustClass::Untrusted, "repo", "job");
+        assert_ne!(iso.fenced_cache_namespace(1), iso.fenced_cache_namespace(2));
     }
 }

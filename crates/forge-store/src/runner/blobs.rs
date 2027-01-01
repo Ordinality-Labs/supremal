@@ -1,15 +1,15 @@
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use forge_core::runner::{
     CacheLookupOutcome, HashedBlobRef, JobSpec, RunnerError, verify_blob_digest,
 };
+use rusqlite::Connection;
 
-use super::Result;
-use crate::{SqliteStore, records::sha256_hex};
+use super::{LeaseClaim, Result, active_lease};
+use crate::records::sha256_hex;
 
 /// A job-scoped handle for the trusted coordinator. Mount only the fresh
 /// workspace in the job's isolation environment, never this store's root.
@@ -18,19 +18,49 @@ pub struct IsolatedBlobStore<'lease> {
     job: String,
     attempt: String,
     cache_scope: String,
-    _store: PhantomData<&'lease SqliteStore>,
+    conn: Option<&'lease Connection>,
+    job_id: String,
+    runner_id: String,
+    fence: u64,
+    checked_at_ms: u64,
 }
 
-impl IsolatedBlobStore<'_> {
-    pub(super) fn new(root: PathBuf, job: &JobSpec, fence: u64) -> Self {
+impl<'lease> IsolatedBlobStore<'lease> {
+    pub(super) fn new_readonly(root: PathBuf, job: &JobSpec, fence: u64) -> Self {
         let isolation = job.isolation();
-        let job = sha256_hex(isolation.workspace_namespace.as_bytes());
+        let job_hash = sha256_hex(isolation.workspace_namespace.as_bytes());
         Self {
             root,
-            attempt: format!("{job}-{fence}"),
-            job,
-            cache_scope: sha256_hex(isolation.cache_namespace.as_bytes()),
-            _store: PhantomData,
+            attempt: format!("{job_hash}-{fence}"),
+            job: job_hash,
+            cache_scope: sha256_hex(isolation.fenced_cache_namespace(fence).as_bytes()),
+            conn: None,
+            job_id: job.id.clone(),
+            runner_id: String::new(),
+            fence,
+            checked_at_ms: 0,
+        }
+    }
+
+    pub(super) fn new_leased(
+        root: PathBuf,
+        conn: &'lease Connection,
+        job: &JobSpec,
+        claim: LeaseClaim<'_>,
+        now_ms: u64,
+    ) -> Self {
+        let isolation = job.isolation();
+        let job_hash = sha256_hex(isolation.workspace_namespace.as_bytes());
+        Self {
+            root,
+            attempt: format!("{job_hash}-{}", claim.fence),
+            job: job_hash,
+            cache_scope: sha256_hex(isolation.fenced_cache_namespace(claim.fence).as_bytes()),
+            conn: Some(conn),
+            job_id: claim.job_id.to_owned(),
+            runner_id: claim.runner_id.to_owned(),
+            fence: claim.fence,
+            checked_at_ms: now_ms,
         }
     }
 
@@ -43,6 +73,20 @@ impl IsolatedBlobStore<'_> {
     }
 
     pub fn put_cache(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.put_cache_at(key, bytes, self.checked_at_ms)
+    }
+
+    pub fn put_cache_at(&self, key: &str, bytes: &[u8], now_ms: u64) -> Result<()> {
+        let conn = self.conn.ok_or(RunnerError::InactiveLease)?;
+        active_lease(
+            conn,
+            LeaseClaim {
+                job_id: &self.job_id,
+                runner_id: &self.runner_id,
+                fence: self.fence,
+            },
+            now_ms,
+        )?;
         let path = self.cache_path(key);
         let digest = sha256_hex(bytes);
         atomic_write(&path, &[digest.as_bytes(), bytes])

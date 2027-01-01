@@ -2,12 +2,14 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use forge_core::ci_evidence::ReporterTrust;
 use forge_core::routing::TrustClass;
 use forge_core::runner::{
-    CacheLookupOutcome, ChangeRequest, HashedBlobRef, JobBudget, JobLease, JobOutcome,
-    JobResultSubmission, JobSpec, JobStatus, LogChunk, LogStream, RunnerConstraints, RunnerError,
-    RunnerRecord, RunnerStatus, TrunkPolicy, resolve_job_policy,
+    CacheLookupOutcome, ChangeRequest, DEFAULT_MAX_ATTEMPTS, HashedBlobRef, JobBinding, JobBudget,
+    JobLease, JobOutcome, JobResultSubmission, JobSpec, JobStatus, LogChunk, LogStream,
+    RunnerConstraints, RunnerError, RunnerRecord, RunnerStatus, TrunkPolicy, resolve_job_policy,
 };
+use forge_store::ci_evidence::CiScope;
 use forge_store::runner::{LeaseClaim, RunnerStoreError};
 use forge_store::{SqliteStore, sha256_hex};
 
@@ -61,12 +63,25 @@ fn runner(store: &mut SqliteStore, id: &str, trust: TrustClass) {
         status: RunnerStatus::Approved,
         trust_class: trust,
         capabilities: constraints(),
+        credential_digest: None,
     };
     assert_eq!(
         store.register_runner(runner).unwrap().status,
         RunnerStatus::Pending
     );
     store.approve_runner(id).unwrap();
+}
+
+fn binding() -> JobBinding {
+    JobBinding {
+        provider: Some("supremal".into()),
+        instance: Some("local".into()),
+        commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        base: "cccccccccccccccccccccccccccccccccccccccc".into(),
+        workflow_digest: "sha256:workflow-1".into(),
+        environment: "linux/x86_64".into(),
+    }
 }
 
 fn job(id: &str, publishes: bool) -> JobSpec {
@@ -84,6 +99,9 @@ fn job(id: &str, publishes: bool) -> JobSpec {
             &ChangeRequest::default(),
             false,
         ),
+        binding: binding(),
+        command: None,
+        max_attempts: DEFAULT_MAX_ATTEMPTS,
     }
 }
 
@@ -107,6 +125,7 @@ fn pass(artifacts: Vec<HashedBlobRef>) -> JobResultSubmission {
     JobResultSubmission {
         outcome: JobOutcome::Passed,
         artifacts,
+        spent_cost_micro_usd: 0,
     }
 }
 
@@ -297,6 +316,7 @@ fn jobs_cannot_read_one_anothers_workspace_cache_logs_or_artifacts() {
             JobResultSubmission {
                 outcome: JobOutcome::Failed,
                 artifacts: vec![],
+                spent_cost_micro_usd: 0,
             },
         )
         .unwrap();
@@ -503,5 +523,150 @@ fn corrupt_cache_is_removed_and_recomputation_produces_the_same_result() {
     assert!(matches!(
         store.submit_runner_result((&lease).into(), 2, pass(vec![reference])),
         Err(RunnerStoreError::Domain(RunnerError::InvalidBlob))
+    ));
+}
+
+#[test]
+fn credentials_fenced_cache_budget_ci_evidence_and_retries_close_trust_loop() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+
+    // 1. Runner credential issuance and immediate invalidation on revocation
+    let (rec, token) = store
+        .register_runner_with_credential(RunnerRecord {
+            id: "auth-runner".into(),
+            status: RunnerStatus::Pending,
+            trust_class: TrustClass::Untrusted,
+            capabilities: constraints(),
+            credential_digest: None,
+        })
+        .unwrap();
+    assert!(rec.credential_digest.is_some());
+    assert_eq!(
+        store.authenticate_runner_token(&token).unwrap().id,
+        "auth-runner"
+    );
+    assert!(matches!(
+        store.authenticate_runner_token("wrong-token"),
+        Err(RunnerStoreError::Domain(RunnerError::Unauthorized))
+    ));
+    store.approve_runner("auth-runner").unwrap();
+
+    // 2. Enqueue requires complete revision binding
+    let mut incomplete = job("incomplete", false);
+    incomplete.binding.workflow_digest.clear();
+    assert!(matches!(
+        store.enqueue_runner_job(incomplete),
+        Err(RunnerStoreError::Domain(RunnerError::InvalidJob))
+    ));
+
+    // 3. Passing result atomically inserts trusted ci_results row with all binding fields
+    store.enqueue_runner_job(job("verified", false)).unwrap();
+    let active = lease(&mut store, "auth-runner", 100);
+    let blobs = store.runner_blobs((&active).into(), 100).unwrap();
+    blobs.put_cache_at("k1", b"v1", 101).unwrap();
+    // Expired timestamp must be rejected by put_cache_at before touching disk
+    assert!(matches!(
+        blobs.put_cache_at("k2", b"v2", 110),
+        Err(RunnerStoreError::Domain(RunnerError::ExpiredLease))
+    ));
+    drop(blobs);
+    let completed = store
+        .submit_runner_result((&active).into(), 105, pass(vec![]))
+        .unwrap();
+    assert_eq!(completed.status, JobStatus::Completed);
+    assert!(completed.ci_result_seq.is_some());
+    let ci_rows = store
+        .list_ci_results(CiScope {
+            provider: "supremal",
+            instance: "local",
+            repository: "owner/repo",
+        })
+        .unwrap();
+    assert_eq!(ci_rows.len(), 1);
+    assert_eq!(ci_rows[0].reporter_trust, ReporterTrust::Trusted);
+    assert_eq!(ci_rows[0].attempt, Some(1));
+    assert_eq!(ci_rows[0].conclusion.as_deref(), Some("success"));
+    assert_eq!(
+        ci_rows[0].binding.commit.as_deref(),
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    assert_eq!(
+        ci_rows[0].binding.tree.as_deref(),
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    );
+    assert_eq!(
+        ci_rows[0].binding.base.as_deref(),
+        Some("cccccccccccccccccccccccccccccccccccccccc")
+    );
+    assert_eq!(ci_rows[0].binding.check.as_deref(), Some("test"));
+    assert_eq!(
+        ci_rows[0].binding.workflow_digest.as_deref(),
+        Some("sha256:workflow-1")
+    );
+    assert_eq!(
+        ci_rows[0].binding.environment.as_deref(),
+        Some("linux/x86_64")
+    );
+
+    // 4. Non-publishing infrastructure failure re-queues up to max_attempts, then fails
+    let mut retry_job = job("retry-infra", false);
+    retry_job.max_attempts = 2;
+    store.enqueue_runner_job(retry_job).unwrap();
+    let attempt1 = lease(&mut store, "auth-runner", 200);
+    let after1 = store
+        .submit_runner_result(
+            (&attempt1).into(),
+            205,
+            JobResultSubmission {
+                outcome: JobOutcome::Infrastructure,
+                artifacts: vec![],
+                spent_cost_micro_usd: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(after1.status, JobStatus::Queued);
+    assert_eq!(
+        after1.result.as_ref().unwrap().outcome,
+        JobOutcome::Infrastructure
+    );
+    let attempt2 = lease(&mut store, "auth-runner", 206);
+    assert_eq!(attempt2.fence, 2);
+    // Cache from fence 1 is isolated from fence 2
+    assert_eq!(
+        store
+            .lookup_runner_cache((&attempt2).into(), 207, "k1")
+            .unwrap(),
+        CacheLookupOutcome::Miss
+    );
+    let after2 = store
+        .submit_runner_result(
+            (&attempt2).into(),
+            208,
+            JobResultSubmission {
+                outcome: JobOutcome::Infrastructure,
+                artifacts: vec![],
+                spent_cost_micro_usd: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(after2.status, JobStatus::Failed);
+
+    // 5. Budget overrun on renewal stops job with Quota outcome
+    store.enqueue_runner_job(job("over-budget", false)).unwrap();
+    let budget_lease = lease(&mut store, "auth-runner", 300);
+    assert!(matches!(
+        store.renew_runner_lease_with_spend((&budget_lease).into(), 305, 10, Some(99)),
+        Err(RunnerStoreError::Domain(RunnerError::BudgetExceeded))
+    ));
+    let stopped = store.get_runner_job("over-budget").unwrap().unwrap();
+    assert_eq!(stopped.status, JobStatus::Failed);
+    assert_eq!(stopped.result.as_ref().unwrap().outcome, JobOutcome::Quota);
+
+    // 6. Revocation invalidates credentials immediately
+    store.revoke_runner("auth-runner").unwrap();
+    assert!(matches!(
+        store.authenticate_runner_token(&token),
+        Err(RunnerStoreError::Domain(RunnerError::Unauthorized))
     ));
 }

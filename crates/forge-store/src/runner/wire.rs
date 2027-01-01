@@ -2,9 +2,9 @@
 
 use forge_core::routing::TrustClass;
 use forge_core::runner::{
-    ChangeRequest, HashedBlobRef, IgnoredOverride, JobBudget, JobLease, JobOutcome,
-    JobResultSubmission, JobStatus, LogStream, ResolvedJobPolicy, RunnerConstraints, RunnerRecord,
-    RunnerStatus, TrunkPolicy,
+    ChangeRequest, HashedBlobRef, IgnoredOverride, JobBinding, JobBudget, JobCommand, JobLease,
+    JobOutcome, JobResultSubmission, JobStatus, LogStream, ResolvedJobPolicy, RunnerConstraints,
+    RunnerRecord, RunnerStatus, TrunkPolicy,
 };
 use serde_json::{Value, json};
 
@@ -135,9 +135,57 @@ pub(super) fn parse_resolved_policy(value: &Value) -> Option<ResolvedJobPolicy> 
     })
 }
 
+pub fn binding(value: &JobBinding) -> Value {
+    json!({
+        "provider": value.provider,
+        "instance": value.instance,
+        "commit": value.commit,
+        "tree": value.tree,
+        "base": value.base,
+        "workflow_digest": value.workflow_digest,
+        "environment": value.environment,
+    })
+}
+
+pub fn parse_binding(value: &Value) -> Option<JobBinding> {
+    let opt_str = |field: &str| match value.get(field) {
+        None | Some(Value::Null) => Some(None),
+        Some(v) => Some(Some(v.as_str()?.into())),
+    };
+    Some(JobBinding {
+        provider: opt_str("provider")?,
+        instance: opt_str("instance")?,
+        commit: value.get("commit")?.as_str()?.into(),
+        tree: value.get("tree")?.as_str()?.into(),
+        base: value.get("base")?.as_str()?.into(),
+        workflow_digest: value.get("workflow_digest")?.as_str()?.into(),
+        environment: value.get("environment")?.as_str()?.into(),
+    })
+}
+
+pub fn command(value: &JobCommand) -> Value {
+    json!({
+        "image": value.image,
+        "program": value.program,
+        "args": value.args,
+    })
+}
+
+pub fn parse_command(value: &Value) -> Option<JobCommand> {
+    Some(JobCommand {
+        image: value.get("image")?.as_str()?.into(),
+        program: value.get("program")?.as_str()?.into(),
+        args: optional(value, "args", strings)?.unwrap_or_default(),
+    })
+}
+
 pub fn result(value: &JobResultSubmission) -> Value {
     let artifacts = value.artifacts.iter().map(artifact).collect::<Vec<_>>();
-    json!({"outcome": outcome(value.outcome), "artifacts": artifacts})
+    json!({
+        "outcome": outcome(value.outcome),
+        "artifacts": artifacts,
+        "spent_cost_micro_usd": value.spent_cost_micro_usd,
+    })
 }
 
 pub fn artifact(blob: &HashedBlobRef) -> Value {
@@ -159,16 +207,19 @@ pub fn parse_result(value: &Value) -> Option<JobResultSubmission> {
             .collect::<Option<Vec<_>>>()
     })?
     .unwrap_or_default();
+    let spent_cost_micro_usd = optional(value, "spent_cost_micro_usd", Value::as_u64)?.unwrap_or(0);
     Some(JobResultSubmission {
         outcome: parse_outcome(value.get("outcome")?.as_str()?)?,
         artifacts,
+        spent_cost_micro_usd,
     })
 }
 
 pub fn runner(value: &RunnerRecord) -> Value {
     json!({
         "id": value.id, "status": runner_status(value.status),
-        "trust_class": trust(value.trust_class), "capabilities": constraints(&value.capabilities)
+        "trust_class": trust(value.trust_class), "capabilities": constraints(&value.capabilities),
+        "has_credential": value.credential_digest.is_some(),
     })
 }
 
@@ -190,6 +241,11 @@ pub fn job(value: &RunnerJob) -> Value {
         "id": value.spec.id, "repository": value.spec.repository, "status": job_status(value.status),
         "current_fence": value.current_fence, "lease": value.lease.as_ref().map(lease),
         "publishes": value.spec.publishes, "protected_approved": value.spec.protected_approved,
+        "max_attempts": value.spec.max_attempts,
+        "spent_cost_micro_usd": value.spent_cost_micro_usd,
+        "ci_result_seq": value.ci_result_seq,
+        "binding": binding(&value.spec.binding),
+        "command": value.spec.command.as_ref().map(command),
         "policy": resolved_policy(&value.spec.policy), "result": value.result.as_ref().map(result),
         "isolation": {
             "kind": kind, "allow_secrets": isolation.allow_secrets,

@@ -7,7 +7,9 @@ use std::process::{Command, ExitCode};
 use forge_connect::runner_report::{
     Authorization, CurlTransport, Destination, Host, Outcome, publish,
 };
+use forge_core::ci_evidence::CheckBinding;
 use forge_core::routing::TrustClass;
+use forge_core::runner::JobStatus;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
@@ -140,11 +142,58 @@ fn report(
         Host::GitLab => Authorization::GitLabToken(&token),
         Host::Forgejo => Authorization::ForgejoToken(&token),
     };
-    let store = match store_override {
+    let store_path = match store_override {
         Some(path) => path,
         None => field(&target, "store")?,
     };
-    let mut store = SqliteStore::open(store)?;
+    let mut store = SqliteStore::open(store_path)?;
+    let job_id = target
+        .get("job_id")
+        .or_else(|| result.get("job_id"))
+        .and_then(Value::as_str);
+    let check_name = field(&target, "check")?;
+    let repository_name = field(&target, "repository")?;
+    let (verified_job, evidence) = store
+        .find_verified_runner_evidence(forge_store::runner::VerifiedEvidenceQuery {
+            job_id,
+            repository: repository_name,
+            commit: field(&result, "commit")?,
+            tree: field(&result, "tree")?,
+            check: check_name,
+            attempt,
+            trust_class,
+        })?
+        .ok_or("no verified runner job and trusted CI evidence found in store")?;
+    let expected_binding = CheckBinding {
+        tree: Some(verified_job.spec.binding.tree.clone()),
+        commit: Some(verified_job.spec.binding.commit.clone()),
+        base: Some(verified_job.spec.binding.base.clone()),
+        check: Some(check_name.to_owned()),
+        workflow_digest: Some(verified_job.spec.binding.workflow_digest.clone()),
+        environment: Some(verified_job.spec.binding.environment.clone()),
+        reporter: evidence.binding.reporter.clone(),
+    };
+    match conclusion {
+        Conclusion::Success => {
+            if verified_job.status != JobStatus::Completed
+                || !report.satisfies(&evidence, &expected_binding, trust_class)
+            {
+                return Err(
+                    "stored CI evidence does not satisfy runner report policy requirements".into(),
+                );
+            }
+        }
+        Conclusion::Failure | Conclusion::Cancelled => {
+            if verified_job.status != JobStatus::Failed
+                || evidence.conclusion.as_deref() != Some(conclusion.as_str())
+                || evidence.binding != expected_binding
+            {
+                return Err(
+                    "stored CI evidence does not match reported non-passing outcome".into(),
+                );
+            }
+        }
+    }
     Ok(publish(
         &mut store,
         &mut CurlTransport,

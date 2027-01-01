@@ -6,6 +6,8 @@ pub mod git_http;
 pub mod hosted_repo;
 pub mod mcp;
 pub mod packet;
+pub mod runner_api;
+pub mod runner_client;
 pub mod service;
 pub mod views;
 pub mod web;

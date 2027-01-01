@@ -3,8 +3,8 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_core::runner::{
-    HashedBlobRef, JobResultSubmission, JobSpec, LogChunk, RunnerRecord, RunnerStatus,
-    resolve_job_policy,
+    DEFAULT_MAX_ATTEMPTS, HashedBlobRef, JobResultSubmission, JobSpec, LogChunk, RunnerRecord,
+    RunnerStatus, resolve_job_policy,
 };
 use forge_store::runner::{LeaseClaim, RunnerStoreError, wire};
 use forge_store::{SqliteStore, sha256_hex};
@@ -21,6 +21,7 @@ const USAGE: &str = "Usage: sup runner <command> [--store PATH] [--json]
   log RUNNER JOB FENCE stdout|stderr TEXT
   result RUNNER JOB FENCE OUTCOME [ARTIFACT_FILE...]
   status [JOB]
+  worker --server URL (--token TOKEN | --token-env VAR) [--image IMAGE] [--once]
   report TARGET_JSON RESULT_JSON";
 
 enum Error {
@@ -41,10 +42,13 @@ pub fn run(args: &[String]) -> ExitCode {
         .iter()
         .take_while(|arg| *arg != "--")
         .any(|arg| arg == "--json");
-    if let Some((command, args)) = args.split_first()
-        && command == "report"
-    {
-        return crate::runner_report::run(parse_options(args), json);
+    if let Some((command, args)) = args.split_first() {
+        if command == "report" {
+            return crate::runner_report::run(parse_options(args), json);
+        }
+        if command == "worker" {
+            return crate::runner_worker::run(args, json);
+        }
     }
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         println!("{USAGE}");
@@ -123,8 +127,12 @@ fn execute(args: &[String]) -> Result<Value, Error> {
                     arch: (*arch).into(),
                     tools: tools.iter().map(|tool| (*tool).into()).collect(),
                 },
+                credential_digest: None,
             };
-            Ok(wire::runner(&open()?.register_runner(runner)?))
+            let (registered, token) = open()?.register_runner_with_credential(runner)?;
+            let mut out = wire::runner(&registered);
+            out["token"] = Value::String(token);
+            Ok(out)
         }
         ("approve" | "drain" | "revoke", [id]) => {
             let mut store = open()?;
@@ -194,7 +202,11 @@ fn execute(args: &[String]) -> Result<Value, Error> {
             Ok(wire::job(&store.submit_runner_result(
                 claim,
                 now_ms()?,
-                JobResultSubmission { outcome, artifacts },
+                JobResultSubmission {
+                    outcome,
+                    artifacts,
+                    spent_cost_micro_usd: 0,
+                },
             )?))
         }
         ("status", []) => {
@@ -240,12 +252,28 @@ fn enqueue(
     } else {
         Default::default()
     };
+    let binding = if let Some(raw_binding) = input.get("binding") {
+        wire::parse_binding(raw_binding).ok_or_else(invalid)?
+    } else {
+        wire::parse_binding(&input).ok_or_else(invalid)?
+    };
+    let command = match input.get("command") {
+        None | Some(Value::Null) => None,
+        Some(raw) => Some(wire::parse_command(raw).ok_or_else(invalid)?),
+    };
+    let max_attempts = match input.get("max_attempts") {
+        None | Some(Value::Null) => DEFAULT_MAX_ATTEMPTS,
+        Some(raw) => raw.as_u64().filter(|&n| n > 0).ok_or_else(invalid)?,
+    };
     let spec = JobSpec {
         id: field("id")?,
         repository: field("repository")?,
         policy: resolve_job_policy(&trunk, &change, flag("is_fork")?),
         publishes: flag("publishes")?,
         protected_approved: flag("protected_approved")?,
+        binding,
+        command,
+        max_attempts,
     };
     Ok(wire::job(&store.enqueue_runner_job(spec)?))
 }

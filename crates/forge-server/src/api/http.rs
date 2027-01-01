@@ -124,7 +124,16 @@ impl Request {
         self.headers.get(key).map(String::as_str)
     }
 
-    pub fn body(&self, stream: &mut TcpStream, mut buffered: Vec<u8>) -> Result<Value> {
+    pub fn body(&self, stream: &mut TcpStream, buffered: Vec<u8>) -> Result<Value> {
+        self.body_with_limit(stream, buffered, MAX_BODY)
+    }
+
+    pub fn body_with_limit(
+        &self,
+        stream: &mut TcpStream,
+        mut buffered: Vec<u8>,
+        max_body: usize,
+    ) -> Result<Value> {
         if self
             .header("content-type")
             .and_then(|t| t.split(';').next())
@@ -140,7 +149,7 @@ impl Request {
             .header("content-length")
             .ok_or_else(|| Fault::bad_request("missing Content-Length"))?;
         let count = sequence(count)?;
-        if count > MAX_BODY as i64 {
+        if count > max_body as i64 {
             return Err(Fault::new(
                 413,
                 "body_too_large",
