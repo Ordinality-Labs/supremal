@@ -908,11 +908,10 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn start_queue_request_scrubs_sslkeylogfile_from_spawned_curl() {
         use std::os::unix::fs::PermissionsExt;
