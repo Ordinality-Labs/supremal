@@ -1024,8 +1024,10 @@ pub const fn reason_str(reason: NotEvaluatedReason) -> &'static str {
         NotEvaluatedReason::NetworkBlocked => "network_blocked",
         NotEvaluatedReason::SandboxUnavailable => "sandbox_unavailable",
         NotEvaluatedReason::CheckerModifiedByChange => "checker_modified_by_change",
+        NotEvaluatedReason::UntrustedTool => "untrusted_tool",
         NotEvaluatedReason::InputsChanged => "inputs_changed",
         NotEvaluatedReason::UntrustedReporter => "untrusted_reporter",
+        NotEvaluatedReason::UnknownConclusion => "unknown_conclusion",
     }
 }
 
@@ -1042,8 +1044,10 @@ fn parse_reason(raw: &str) -> Option<NotEvaluatedReason> {
         "network_blocked" => NotEvaluatedReason::NetworkBlocked,
         "sandbox_unavailable" => NotEvaluatedReason::SandboxUnavailable,
         "checker_modified_by_change" => NotEvaluatedReason::CheckerModifiedByChange,
+        "untrusted_tool" => NotEvaluatedReason::UntrustedTool,
         "inputs_changed" => NotEvaluatedReason::InputsChanged,
         "untrusted_reporter" => NotEvaluatedReason::UntrustedReporter,
+        "unknown_conclusion" => NotEvaluatedReason::UnknownConclusion,
         _ => return None,
     })
 }
