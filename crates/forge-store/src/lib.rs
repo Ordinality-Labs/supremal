@@ -35,6 +35,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use forge_core::packet::redact_secrets;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub use automation::{AutomationFence, StopStoreSummary};
@@ -270,6 +271,7 @@ impl SqliteStore {
             return Ok(None);
         }
 
+        let payload = redact_secrets(&obs.payload);
         tx.execute(
             "INSERT INTO observations
                 (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
@@ -282,7 +284,7 @@ impl SqliteStore {
                 obs.observed_at_ms,
                 obs.occurred_at_ms,
                 obs.payload_digest,
-                obs.payload,
+                payload,
             ],
         )?;
         let seq = tx.last_insert_rowid();
@@ -788,6 +790,8 @@ fn insert_action(conn: &Connection, action: &NewAction) -> Result<(), StoreError
             "action id and idempotency_key must not be empty".to_owned(),
         ));
     }
+    let payload = redact_secrets(&action.payload);
+    let outcome = action.outcome.as_deref().map(redact_secrets);
     conn.execute(
         "INSERT INTO actions
             (id, idempotency_key, action_class, state, actor, account, grant_id, payload,
@@ -801,8 +805,8 @@ fn insert_action(conn: &Connection, action: &NewAction) -> Result<(), StoreError
             action.actor,
             action.account,
             action.grant_id,
-            action.payload,
-            action.outcome,
+            payload,
+            outcome,
             action.created_at_ms,
             action.updated_at_ms
         ],
@@ -816,6 +820,7 @@ fn update_action_with_log(
     outcome: Option<&str>,
     entry: &NewActionLogEntry,
 ) -> Result<(), StoreError> {
+    let outcome = outcome.map(redact_secrets);
     let changed = conn.execute(
         "UPDATE actions SET state = ?1, outcome = ?2, updated_at_ms = ?3
           WHERE id = ?4 AND idempotency_key = ?5 AND state = ?6",
@@ -837,6 +842,7 @@ fn update_action_with_log(
 }
 
 fn insert_action_log(conn: &Connection, entry: &NewActionLogEntry) -> Result<(), StoreError> {
+    let detail = redact_secrets(&entry.detail);
     conn.execute(
         "INSERT INTO action_log
             (action_id, idempotency_key, event_kind, state, initiator, agent, executor,
@@ -852,7 +858,7 @@ fn insert_action_log(conn: &Connection, entry: &NewActionLogEntry) -> Result<(),
             entry.executor,
             entry.account,
             entry.grant_id,
-            entry.detail,
+            detail,
             entry.created_at_ms
         ],
     )?;
