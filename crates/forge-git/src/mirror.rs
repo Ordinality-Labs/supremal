@@ -93,7 +93,7 @@ pub fn init_bare_mirror(path: &Path) -> Result<(), MirrorError> {
     let path = absolute
         .to_str()
         .ok_or_else(|| MirrorError::new("mirror path is not UTF-8"))?;
-    checked(None, &["init", "--bare", "--", path], false)?;
+    checked(None, &["init", "--bare", "--template=", "--", path], false)?;
     Ok(())
 }
 
@@ -481,7 +481,9 @@ fn push_refs(
         "--recurse-submodules=no",
     ];
     if Path::new(remote).is_absolute() || remote.starts_with("file://") {
-        args.push("--receive-pack=unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM; exec git-receive-pack");
+        args.push(
+            "--receive-pack=unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT; exec git-receive-pack",
+        );
     }
     args.extend(leases.iter().map(String::as_str));
     args.extend(["--", remote]);
