@@ -733,6 +733,8 @@ pub fn safe_git_command_with_auth(
         "-c",
         "core.fsmonitor=false",
         "-c",
+        "core.alternateRefsCommand=",
+        "-c",
         "core.untrackedCache=false",
         "-c",
         "core.autocrlf=false",
