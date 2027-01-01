@@ -3,10 +3,11 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use forge_core::action::ActorRole;
-use forge_core::claim::Actor;
+use forge_core::claim::{Actor, Refusal};
 use forge_server::why::WhyReplay;
 use forge_server::{claims, mcp::ClaimSession};
 use forge_store::SqliteStore;
+use forge_store::claim::ClaimError;
 use serde_json::{Map, Value};
 
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
@@ -63,8 +64,14 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
             }
             "--actor" | "--human" if actor.is_none() && command != "claims" => {
                 let role = match (arg.as_str(), command) {
-                    ("--human", "delegate" | "takeover" | "heartbeat" | "release" | "mcp") => {
-                        ActorRole::Human
+                    (
+                        "--human",
+                        "decide" | "delegate" | "takeover" | "heartbeat" | "release" | "mcp",
+                    ) => ActorRole::Human,
+                    ("--actor", "decide") => {
+                        return Err(claims::RequestError::Claim(ClaimError::Refused(
+                            Refusal::HumanRequired,
+                        )));
                     }
                     ("--actor", "claim" | "heartbeat" | "release" | "mcp") => ActorRole::Agent,
                     _ => return Err(Usage),

@@ -216,3 +216,195 @@ fn sup_mcp_uses_session_identity_and_shares_cli_claims() {
     assert_eq!(data(6)["released"], true);
     assert_eq!(store.run("claims", &[], 0), json!({"claims":[]}));
 }
+
+#[test]
+fn sup_decide_unblocks_incident_for_humans_and_refuses_agents_via_cli_and_mcp() {
+    let store = TestStore::new("decide");
+    let issue = &[
+        "--human",
+        "oncall",
+        "--agent",
+        "bot",
+        "--scope",
+        "incident",
+        "--repository",
+        "org/repo",
+        "--target",
+        "inc-1",
+        "--delegation-id",
+        "d-decide",
+        "--ttl-ms",
+        "3600000",
+        "--max-attempts",
+        "5",
+    ];
+    let claim = &[
+        "--actor",
+        "bot",
+        "--scope",
+        "incident",
+        "--repository",
+        "org/repo",
+        "--target",
+        "inc-1",
+        "--delegation-id",
+        "d-decide",
+        "--ttl-ms",
+        "300000",
+    ];
+    store.run("delegate", issue, 0);
+
+    for _ in 0..2 {
+        let id = store.run("claim", claim, 0)["claim_id"].to_string();
+        store.run("release", &["--actor", "bot", "--claim-id", &id], 0);
+    }
+    assert_eq!(
+        store.run("claim", claim, 1),
+        json!({"reason_code":"incident_attempt_limit","decision_required":true})
+    );
+
+    // Agent CLI decide must fail with human_required and not unblock the incident.
+    assert_eq!(
+        store.run(
+            "decide",
+            &[
+                "--actor",
+                "bot",
+                "--repository",
+                "org/repo",
+                "--target",
+                "inc-1",
+                "--extra-attempts",
+                "1",
+                "--reason",
+                "self-approve",
+            ],
+            1,
+        )["reason_code"],
+        "human_required"
+    );
+    assert_eq!(
+        store.run("claim", claim, 1)["reason_code"],
+        "incident_attempt_limit"
+    );
+
+    // Agent MCP forge_decide must fail with human_required and write no decision row.
+    let mut agent_mcp = store
+        .command("mcp")
+        .args(["--actor", "bot"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = agent_mcp.stdin.take().unwrap();
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{
+                "name":"forge_decide",
+                "arguments":{
+                    "repository":"org/repo","target":"inc-1",
+                    "extra_attempts":1,"reason":"agent bypass"
+                }
+            }
+        }),
+    ] {
+        writeln!(stdin, "{request}").unwrap();
+    }
+    drop(stdin);
+    let out = agent_mcp.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        lines[0]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "forge_decide")
+    );
+    let agent_envelope: Value =
+        serde_json::from_str(lines[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(agent_envelope["ok"], false);
+    assert_eq!(agent_envelope["data"]["reason_code"], "human_required");
+
+    // Human CLI decide with mixed-case repo unblocks exactly 1 extra attempt.
+    let decision = store.run(
+        "decide",
+        &[
+            "--human",
+            "oncall",
+            "--repository",
+            "Org/Repo",
+            "--target",
+            "inc-1",
+            "--extra-attempts",
+            "1",
+            "--reason",
+            "fixed flaky test",
+        ],
+        0,
+    );
+    assert_eq!(decision["repository"], "org/repo");
+    assert_eq!(decision["target"], "inc-1");
+    assert_eq!(decision["human"], "oncall");
+    assert_eq!(decision["extra_attempts"], 1);
+    assert_eq!(decision["reason"], "fixed flaky test");
+    assert_eq!(decision["attempts"], 2);
+    assert_eq!(decision["max_attempts"], 3);
+
+    let third = store.run("claim", claim, 0)["claim_id"].to_string();
+    store.run("release", &["--actor", "bot", "--claim-id", &third], 0);
+    assert_eq!(
+        store.run("claim", claim, 1),
+        json!({"reason_code":"incident_attempt_limit","decision_required":true})
+    );
+
+    // Human MCP forge_decide grants 1 more attempt cumulatively.
+    let mut human_mcp = store
+        .command("mcp")
+        .args(["--human", "oncall"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = human_mcp.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{
+                "name":"forge_decide",
+                "arguments":{
+                    "repository":"ORG/REPO","target":"inc-1",
+                    "extra_attempts":1,"reason":"second review"
+                }
+            }
+        })
+    )
+    .unwrap();
+    drop(stdin);
+    let out = human_mcp.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let resp: Value = serde_json::from_str(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let human_envelope: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(human_envelope["ok"], true);
+    assert_eq!(human_envelope["data"]["attempts"], 3);
+    assert_eq!(human_envelope["data"]["max_attempts"], 4);
+
+    let fourth = store.run("claim", claim, 0)["claim_id"].to_string();
+    store.run("release", &["--actor", "bot", "--claim-id", &fourth], 0);
+}

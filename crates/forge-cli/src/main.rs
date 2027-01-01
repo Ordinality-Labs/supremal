@@ -111,7 +111,7 @@ fn main() -> ExitCode {
     }
     if matches!(
         command,
-        "claim" | "claims" | "delegate" | "heartbeat" | "release" | "takeover" | "mcp"
+        "claim" | "claims" | "decide" | "delegate" | "heartbeat" | "release" | "takeover" | "mcp"
     ) {
         return claim::run(command, rest);
     }

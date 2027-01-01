@@ -182,17 +182,22 @@ pub fn authorize_agent(
     Ok(delegation.expires_at_ms)
 }
 
+pub const fn effective_incident_attempt_limit(extra_attempts: u32) -> u32 {
+    DEFAULT_MAX_ATTEMPTS_PER_INCIDENT.saturating_add(extra_attempts)
+}
+
 pub fn check_claim_limits(
     scope: Scope,
     held: bool,
     active_repairs: u32,
     incident_attempts: u32,
+    max_incident_attempts: u32,
 ) -> Result<(), Refusal> {
     if held {
         return Err(Refusal::Held);
     }
     if scope == Scope::Incident {
-        if incident_attempts >= DEFAULT_MAX_ATTEMPTS_PER_INCIDENT {
+        if incident_attempts >= max_incident_attempts {
             return Err(Refusal::IncidentAttemptLimit);
         }
         if active_repairs >= DEFAULT_MAX_CONCURRENT_REPAIRS {
@@ -208,18 +213,65 @@ mod tests {
 
     #[test]
     fn incident_limits_do_not_apply_to_advisory_changes() {
-        assert_eq!(check_claim_limits(Scope::Change, false, 3, 2), Ok(()));
         assert_eq!(
-            check_claim_limits(Scope::Incident, true, 0, 0),
+            check_claim_limits(
+                Scope::Change,
+                false,
+                3,
+                2,
+                DEFAULT_MAX_ATTEMPTS_PER_INCIDENT
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_claim_limits(
+                Scope::Incident,
+                true,
+                0,
+                0,
+                DEFAULT_MAX_ATTEMPTS_PER_INCIDENT
+            ),
             Err(Refusal::Held)
         );
         assert_eq!(
-            check_claim_limits(Scope::Incident, false, 3, 0),
+            check_claim_limits(
+                Scope::Incident,
+                false,
+                3,
+                0,
+                DEFAULT_MAX_ATTEMPTS_PER_INCIDENT
+            ),
             Err(Refusal::ConcurrentRepairLimit)
         );
-        let reason = check_claim_limits(Scope::Incident, false, 3, 2).unwrap_err();
+        let reason = check_claim_limits(
+            Scope::Incident,
+            false,
+            3,
+            2,
+            DEFAULT_MAX_ATTEMPTS_PER_INCIDENT,
+        )
+        .unwrap_err();
         assert_eq!(reason, Refusal::IncidentAttemptLimit);
         assert!(reason.decision_required());
+    }
+
+    #[test]
+    fn incident_attempt_limit_honors_granted_extra_attempts() {
+        let limit = effective_incident_attempt_limit(2);
+        assert_eq!(limit, 4);
+        assert_eq!(
+            check_claim_limits(Scope::Incident, false, 0, 2, limit),
+            Ok(())
+        );
+        assert_eq!(
+            check_claim_limits(Scope::Incident, false, 0, 3, limit),
+            Ok(())
+        );
+        assert_eq!(
+            check_claim_limits(Scope::Incident, false, 0, 4, limit),
+            Err(Refusal::IncidentAttemptLimit)
+        );
+        assert_eq!(effective_incident_attempt_limit(u32::MAX), u32::MAX);
     }
 
     #[test]

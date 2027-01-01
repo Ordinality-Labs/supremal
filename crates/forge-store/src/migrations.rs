@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = INCIDENT_DECISIONS_SCHEMA_VERSION;
 
+pub const INCIDENT_DECISIONS_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -496,6 +497,25 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (23);
                 PRAGMA user_version = 23;",
+            )?;
+            tx.commit()
+        }
+        INCIDENT_DECISIONS_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS incident_decisions (
+                    seq INTEGER PRIMARY KEY,
+                    repository TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    human TEXT NOT NULL,
+                    extra_attempts INTEGER NOT NULL CHECK (extra_attempts > 0),
+                    reason TEXT NOT NULL,
+                    at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_incident_decisions_incident
+                    ON incident_decisions (repository, target, seq);
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }
@@ -1211,6 +1231,47 @@ mod tests {
             );
         }
         drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_preserves_claims_and_attempts_and_backs_up_v23() {
+        let db = crate::tests::temp_db("migration-incident-decisions");
+        let store = crate::SqliteStore::open(&db).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE IF EXISTS incident_decisions;
+                 DELETE FROM schema_migrations WHERE version > 23;
+                 PRAGMA user_version = 23;
+                 INSERT INTO delegations (id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms, max_attempts, attempts_used)
+                 VALUES ('d1', 'bot', 'incident', 'org/repo', 'inc-1', 'oncall', 0, 1000, 3, 2);
+                 INSERT INTO claims (scope, repository, target, owner, owner_role, delegation_id, expires_at_ms, heartbeat_at_ms)
+                 VALUES ('incident', 'org/repo', 'inc-1', 'bot', 'agent', 'd1', 500, 100);
+                 INSERT INTO incident_attempts (repository, target, attempts)
+                 VALUES ('org/repo', 'inc-1', 2);",
+            )
+            .unwrap();
+        drop(store);
+
+        let claims = crate::SqliteStore::open_claims(&db).unwrap();
+        let backup = Connection::open(backup_path_for(&db, HOSTED_REPOS_SCHEMA_VERSION)).unwrap();
+        assert_eq!(
+            read_user_version(&backup).unwrap(),
+            HOSTED_REPOS_SCHEMA_VERSION
+        );
+        let active = claims.list_claims(100).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].work.repository, "org/repo");
+        assert_eq!(active[0].work.target, "inc-1");
+        let summary = claims.list_incident_decisions("org/repo", "inc-1").unwrap();
+        assert_eq!(summary.attempts, 2);
+        assert_eq!(summary.max_attempts, 2);
+        assert!(summary.decisions.is_empty());
+
+        let reader = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(reader.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        drop((claims, reader, backup));
         crate::tests::cleanup(&db);
     }
 }

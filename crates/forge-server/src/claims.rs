@@ -1,6 +1,6 @@
 use forge_core::action::ActorRole;
 use forge_core::claim::{Actor, Claim, Delegation, Scope, Work};
-use forge_store::claim::{ClaimError, ClaimStore, DelegationRecord};
+use forge_store::claim::{ClaimError, ClaimStore, DelegationRecord, IncidentDecision};
 use serde_json::{Value, json};
 
 pub const TOOLS: &[(&str, &str)] = &[
@@ -11,6 +11,10 @@ pub const TOOLS: &[(&str, &str)] = &[
     (
         "takeover",
         "Replace the owner of an active claim (human only)",
+    ),
+    (
+        "decide",
+        "Record a human decision granting extra incident attempts (human only)",
     ),
 ];
 
@@ -34,6 +38,12 @@ pub fn arguments(command: &str) -> &[(&str, &str)] {
         ],
         "heartbeat" | "takeover" => &[("claim_id", "integer"), ("ttl_ms", "integer")],
         "release" => &[("claim_id", "integer")],
+        "decide" => &[
+            ("repository", "string"),
+            ("target", "string"),
+            ("extra_attempts", "integer"),
+            ("reason", "string"),
+        ],
         _ => &[],
     }
 }
@@ -163,6 +173,27 @@ pub fn dispatch(
             integer("ttl_ms")?,
             clock,
         )?)),
+        "decide" => {
+            let extra_attempts = integer("extra_attempts")?
+                .try_into()
+                .map_err(|_| RequestError::Usage)?;
+            let decision = store.record_incident_decision(
+                actor,
+                text("repository")?,
+                text("target")?,
+                extra_attempts,
+                text("reason")?,
+                clock,
+            )?;
+            let summary = store
+                .list_incident_decisions(&decision.repository, &decision.target)
+                .map_err(|_| RequestError::Store)?;
+            Ok(decision_json(
+                decision,
+                summary.attempts,
+                summary.max_attempts,
+            ))
+        }
         _ => Err(RequestError::Usage),
     }
 }
@@ -194,5 +225,19 @@ fn delegation_json(record: DelegationRecord) -> Value {
         "expires_at_ms":delegation.expires_at_ms,
         "max_attempts":delegation.max_attempts,
         "attempts_used":record.attempts_used
+    })
+}
+
+fn decision_json(decision: IncidentDecision, attempts: u32, max_attempts: u32) -> Value {
+    json!({
+        "seq":decision.seq,
+        "repository":decision.repository,
+        "target":decision.target,
+        "human":decision.human,
+        "extra_attempts":decision.extra_attempts,
+        "reason":decision.reason,
+        "at_ms":decision.at_ms,
+        "attempts":attempts,
+        "max_attempts":max_attempts
     })
 }
