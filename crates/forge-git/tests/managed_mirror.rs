@@ -227,6 +227,27 @@ fn rehearsal_uses_committed_merge_attributes_without_a_checkout() {
 }
 
 #[test]
+fn landing_order_ignores_unmerged_merge_attributes() {
+    let dir = temp_dir("rehearsal-landing-order-attributes");
+    let trunk = init_repo(&dir);
+    let rules = edit_from(&dir, &trunk, ".gitattributes", "hello.txt merge=union\n");
+    let a = edit_from(&dir, &trunk, "hello.txt", "a\n");
+    let b = edit_from(&dir, &trunk, "hello.txt", "b\n");
+    let heads = [rules, a, b];
+    let rehearsal = rehearse(&dir, &trunk, &heads, RehearsalLimits::default(), None, true).unwrap();
+    assert!(rehearsal.coverage.complete());
+    assert_eq!(
+        rehearsal.landing_order.unwrap(),
+        LandingComparison {
+            direct_conflicts: 1,
+            landing_order_conflicts: 1,
+            ..Default::default()
+        }
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn rehearsal_reports_empty_limited_and_failed_runs() {
     let dir = temp_dir("rehearsal-limits");
     let trunk = init_repo(&dir);

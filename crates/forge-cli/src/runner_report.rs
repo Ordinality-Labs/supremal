@@ -9,6 +9,7 @@ use forge_connect::runner_report::{
 };
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
+use forge_git::safe_git_command;
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
@@ -155,7 +156,7 @@ fn report(
 }
 
 fn resolve(repository: &Path, revision: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let output = forge_git::safe_git_command(
+    let output = safe_git_command(
         Some(repository),
         &[
             "--no-replace-objects",
@@ -167,6 +168,8 @@ fn resolve(repository: &Path, revision: &str) -> Result<String, Box<dyn std::err
         None,
         false,
     )
+    .env("GIT_NO_LAZY_FETCH", "1")
+    .env("GIT_OPTIONAL_LOCKS", "0")
     .output()?;
     if !output.status.success() {
         return Err("could not resolve the current Git revision or tree".into());
