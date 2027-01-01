@@ -5,6 +5,51 @@ fn snapshot() -> Value {
 }
 
 #[test]
+fn every_snapshot_route_redacts_credentials_before_serving_json() {
+    let secret = concat!("ghp_", "seededUiSnapshotCredential0123456789");
+    let mut input = snapshot();
+    input["landing"]["groups"][0]["changes"][0]["reason"] = json!(secret);
+    input["trunk"]["checks"][0]["history"][0]["commit"] = json!(secret);
+    input["diff"] = json!({
+        "base_rev": "base", "head_rev": "head",
+        "files": [{"path": secret, "hunks": [{"lines": [{"text": secret}]}]}],
+        "comments": [{"body": format!("Bearer {secret}")}],
+        "metadata": {secret: "retained metadata"},
+    });
+    let views = Views::from_json(&input).unwrap();
+    for value in [
+        views.to_json(),
+        views.landing.to_json(),
+        views.trunk.to_json(),
+    ] {
+        let rendered = value.to_string();
+        assert!(!rendered.contains(secret));
+        assert!(rendered.contains("[REDACTED]"));
+    }
+    let server = WebServer::bind(0, &views).unwrap();
+    let auth = format!("Authorization: Bearer {}\r\n", server.session_token());
+    for path in [
+        "/api/v1/views/landing",
+        "/api/v1/views/trunk",
+        "/api/v1/views/reviews",
+        "/api/diff",
+        "/api/views",
+    ] {
+        let response = request(&server, path, &auth);
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(!response.contains(secret), "{path}");
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let value: Value = serde_json::from_str(body).unwrap();
+        assert!(value.to_string().contains("[REDACTED]"), "{path}");
+    }
+    // Serialization must not destroy the operator's source snapshot.
+    assert_eq!(
+        input["landing"]["groups"][0]["changes"][0]["reason"],
+        secret
+    );
+}
+
+#[test]
 fn embedded_assets_are_local() {
     for asset in [INDEX, TOKENS, CSS, MESSAGES, SCRIPT] {
         assert!(!asset.trim().is_empty());

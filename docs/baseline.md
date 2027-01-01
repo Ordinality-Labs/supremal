@@ -1,6 +1,6 @@
 # Baseline: time to verified landing (ORD-7)
 
-**Pre-fix baseline recorded December 30, 2026** from `fixtures/ordinality-2026-12-28` (`Ordinality-Labs/ordinality` at `628e9a62e`), before the ratchet repair in [ORD-2](https://linear.app/ordinality/issue/ORD-2/stop-ordinalitys-main-from-breaking-its-own-file-size-ratchet) has been in place for a week.
+**Pre-fix baseline recorded December 30, 2026** from `fixtures/ordinality-2026-12-28` (`Ordinality-Labs/ordinality` at `628e9a62e`), before the ratchet repair in [ORD-2](https://linear.app/ordinality/issue/ORD-2/stop-ordinalitys-main-from-breaking-its-own-file-size-ratchet).
 
 ## Run the report
 
@@ -50,6 +50,12 @@ The checked-in fixture records merged PRs only (`open: 0`, `closed_unmerged: 0`)
 - **Target:** median < 60.0m from first passing checks to merge at >= 80.0 landings/day.
 - **Pre-fix actual:** median 203.1m at 111.4 landings/day -> **FAIL** (volume met, time target missed by 143.1m).
 
+These are descriptive performance targets, not an activity-volume or calendar
+gate. Use available representative evidence and disclose its limits. The
+January 1, 2027 owner decision in [Requirements](requirements.md#5-phases)
+allows independent implementation and merging without waiting for elapsed
+time, intervention counts or feedback.
+
 ## Design section 19 baselines
 
 | Operation | Budget (p95) | Status / baseline |
@@ -73,5 +79,5 @@ The checked-in fixture records merged PRs only (`open: 0`, `closed_unmerged: 0`)
 
 ## Remaining for ORD-7
 
-1. **Five real interventions (Daniel):** record minutes spent and what had to be looked up for each.
-2. **Post-fix run:** re-run `scripts/baseline_report.py` after ORD-2 has been in place for a week.
+1. **Intervention evidence:** record minutes spent and what had to be looked up when representative interventions are available. Missing human feedback remains unmeasured and does not block independent development.
+2. **Post-fix comparison:** re-run `scripts/baseline_report.py` using available representative post-fix observations. Publish the window, volume and limits; no waiting period is required.

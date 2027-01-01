@@ -37,6 +37,13 @@ The measurement counts affected heads and skips conflicted merges. For local
 queue guidance, pass the heads to `sup next --head <first> --head <second>`
 in queue order.
 
+## Reproduce a failed job
+
+`sup reproduce JOB --input job.json --repo PATH --image IMAGE` prepares the
+recorded tree and lists environment differences. Add `--run` to execute in a
+fresh local container. See [job reproduction](docs/reproduce.md) for the recording
+format, secret placeholders, and result meanings.
+
 ## Build and test
 
 Use a stable Rust toolchain with `rustfmt` and `clippy` installed. CI uses
