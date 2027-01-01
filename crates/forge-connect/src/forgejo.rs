@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::github::outcome_from_transport;
 use crate::model::{
-    CheckEntry, FetchOutcome, ProposalRecord, RevisionRecord, TransportError, TrunkTip,
+    CheckEntry, CheckKind, FetchOutcome, ProposalRecord, RevisionRecord, TransportError, TrunkTip,
     merge_revisions,
 };
 
@@ -285,13 +285,15 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         let tip = self.read(&path).and_then(|(v, _)| {
             let commit = &v["commit"];
             let oid = field(commit, "id").ok_or(ReadError::Invalid("branch commit"))?;
+            let committed_at = field(commit, "timestamp");
             Ok(TrunkTip {
                 account: None,
                 branch: branch.to_owned(),
                 oid,
-                committed_at: field(commit, "timestamp"),
+                committed_at,
                 checks: Vec::new(),
                 checks_complete: false,
+                raw_provider: v,
             })
         });
         let mut tip = match tip {
@@ -951,6 +953,7 @@ fn proposal(v: &Value) -> Option<ProposalRecord> {
         checks: Vec::new(),
         checks_complete: false,
         revisions: Vec::new(),
+        raw_provider: v.clone(),
     })
 }
 
@@ -981,12 +984,17 @@ fn extend_revisions(
 
 fn check(v: &Value) -> Option<CheckEntry> {
     Some(CheckEntry {
+        kind: CheckKind::StatusContext,
         name: field(v, "context")?,
         title: field(v, "description"),
+        description: field(v, "description"),
+        target_url: field(v, "target_url"),
         status: Some(field(v, "status")?),
         conclusion: None,
+        created_at: field(v, "created_at"),
         started_at: field(v, "created_at"),
         completed_at: None,
+        raw_provider: v.clone(),
     })
 }
 

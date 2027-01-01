@@ -2,13 +2,14 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use forge_connect::{
-    CheckEntry, DEFAULT_BACKGROUND_REMOTE_FLOOR, DEFAULT_FOREGROUND_REMOTE_FLOOR,
+    CheckEntry, CheckKind, DEFAULT_BACKGROUND_REMOTE_FLOOR, DEFAULT_FOREGROUND_REMOTE_FLOOR,
     DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector, GraphQlTransport,
     OPEN_CHANGES_POLL_INTERVAL_MS, REMOTE_LOW_THRESHOLD, RateBudget, RateBudgetKey,
     RateBudgetState, RateBudgetStore, RateLimitSnapshot, RequestPriority, RevisionRecord,
     TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, parse_rfc3339_ms, stale_from_cache,
     with_offline_fallback,
 };
+use serde_json::{Value, json};
 
 struct MockTransport {
     responses: VecDeque<Result<String, TransportError>>,
@@ -395,12 +396,17 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
         committed_at: Some("2026-12-30T01:00:00Z".to_owned()),
         replaced_by: None,
         checks: vec![CheckEntry {
+            kind: CheckKind::CheckRun,
             name: "check (linux)".to_owned(),
             title: None,
+            description: None,
+            target_url: None,
             status: Some("COMPLETED".to_owned()),
             conclusion: Some("FAILURE".to_owned()),
+            created_at: None,
             started_at: None,
             completed_at: None,
+            raw_provider: Value::Null,
         }],
         checks_complete: true,
     }];
@@ -412,12 +418,17 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
             committed_at: Some("2026-12-30T01:05:00Z".to_owned()),
             replaced_by: None,
             checks: vec![CheckEntry {
+                kind: CheckKind::CheckRun,
                 name: "check (linux)".to_owned(),
                 title: None,
+                description: None,
+                target_url: None,
                 status: Some("COMPLETED".to_owned()),
                 conclusion: Some("SUCCESS".to_owned()),
+                created_at: None,
                 started_at: None,
                 completed_at: None,
+                raw_provider: Value::Null,
             }],
             checks_complete: true,
         },
@@ -1172,4 +1183,135 @@ fn steady_state_background_polling_stays_above_reserve_floors() {
     assert_eq!(budget.remaining_budget(), 640);
     assert!(budget.can_spend_for(1, RequestPriority::Background, 3_540_000));
     assert!(budget.can_spend_for(1, RequestPriority::History, 3_540_000));
+}
+
+#[test]
+fn status_context_preserves_native_fields_and_raw_provider_json() {
+    let status_node = json!({
+        "__typename": "StatusContext",
+        "context": "ci/external-gate",
+        "state": "SUCCESS",
+        "targetUrl": "https://ci.example/runs/42",
+        "description": "External gate passed",
+        "createdAt": "2026-12-31T01:02:03Z",
+        "futureProviderField": "keep-verbatim"
+    });
+    let check_run_node = json!({
+        "__typename": "CheckRun",
+        "name": "build",
+        "title": "Build passed",
+        "status": "COMPLETED",
+        "conclusion": "SUCCESS",
+        "startedAt": "2026-12-31T01:00:00Z",
+        "completedAt": "2026-12-31T01:01:00Z",
+        "extraCheckRunField": 99
+    });
+    let pr_node = json!({
+        "id": "PR_kwDO_test",
+        "number": 77,
+        "title": "Preserve raw provider JSON",
+        "state": "OPEN",
+        "url": "https://github.com/Ordinality-Labs/supremal/pull/77",
+        "baseRefName": "main",
+        "updatedAt": "2026-12-31T01:05:00Z",
+        "customVendorTag": "v2",
+        "commits": {
+            "nodes": [{
+                "commit": {
+                    "oid": "abcdef123456",
+                    "committedDate": "2026-12-31T01:00:00Z",
+                    "statusCheckRollup": {
+                        "contexts": {
+                            "pageInfo": {"hasNextPage": false, "endCursor": null},
+                            "nodes": [check_run_node, status_node]
+                        }
+                    }
+                }
+            }]
+        }
+    });
+    let prs_response = json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4999, "limit": 5000, "resetAt": "2026-12-31T02:00:00Z"},
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [pr_node]
+                }
+            }
+        }
+    });
+    let trunk_target = json!({
+        "oid": "fedcba654321",
+        "committedDate": "2026-12-31T01:00:00Z",
+        "extraTrunkField": true,
+        "statusCheckRollup": {
+            "contexts": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": [status_node]
+            }
+        }
+    });
+    let trunk_response = json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4998, "limit": 5000, "resetAt": "2026-12-31T02:00:00Z"},
+            "repository": {
+                "ref": {
+                    "target": trunk_target
+                }
+            }
+        }
+    });
+
+    let transport = MockTransport::from_responses([
+        Ok(prs_response.to_string()),
+        Ok(trunk_response.to_string()),
+    ]);
+    let mut connector = GitHubConnector::new(transport, RateBudget::default_at(0));
+
+    let FetchOutcome::Complete { value: prs, .. } =
+        connector.fetch_open_changes("Ordinality-Labs", "supremal", 1_000)
+    else {
+        panic!("expected Complete open changes");
+    };
+    assert_eq!(prs.len(), 1);
+    let pr = &prs[0];
+    assert_eq!(pr.raw_provider, pr_node);
+    assert_eq!(pr.raw_provider["customVendorTag"], "v2");
+    assert_eq!(pr.checks.len(), 2);
+
+    assert_eq!(pr.checks[0].kind, CheckKind::CheckRun);
+    assert_eq!(pr.checks[0].raw_provider, check_run_node);
+
+    let sc = &pr.checks[1];
+    assert_eq!(sc.kind, CheckKind::StatusContext);
+    assert_eq!(sc.name, "ci/external-gate");
+    assert_eq!(sc.status.as_deref(), Some("SUCCESS"));
+    assert_eq!(sc.conclusion, None);
+    assert_eq!(sc.target_url.as_deref(), Some("https://ci.example/runs/42"));
+    assert_eq!(sc.description.as_deref(), Some("External gate passed"));
+    assert_eq!(sc.created_at.as_deref(), Some("2026-12-31T01:02:03Z"));
+    assert_eq!(sc.raw_provider, status_node);
+    assert_eq!(sc.raw_provider["futureProviderField"], "keep-verbatim");
+
+    let FetchOutcome::Complete { value: tip, .. } =
+        connector.fetch_trunk_tip("Ordinality-Labs", "supremal", "main", 2_000)
+    else {
+        panic!("expected Complete trunk tip");
+    };
+    assert_eq!(tip.raw_provider, trunk_target);
+    assert_eq!(tip.raw_provider["extraTrunkField"], true);
+    assert_eq!(tip.checks.len(), 1);
+    assert_eq!(tip.checks[0].kind, CheckKind::StatusContext);
+    assert_eq!(tip.checks[0].raw_provider, status_node);
+
+    let transport = connector.into_inner();
+    assert!(
+        transport.queries[0]
+            .contains("StatusContext{context state targetUrl description createdAt}")
+    );
+    assert!(
+        transport.queries[1]
+            .contains("StatusContext{context state targetUrl description createdAt}")
+    );
 }

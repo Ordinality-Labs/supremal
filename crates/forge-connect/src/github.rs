@@ -23,8 +23,8 @@ use crate::contract::{
 };
 use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
 use crate::model::{
-    CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
-    RequestPriority, RevisionRecord, TransportError, TrunkTip,
+    CheckEntry, CheckKind, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget,
+    RateLimitSnapshot, RequestPriority, RevisionRecord, TransportError, TrunkTip,
 };
 
 /// Resolve a GitHub `pull_request` test merge from the run's checkout
@@ -1108,6 +1108,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         let mut checks = Vec::new();
         let mut oid: Option<String> = None;
         let mut committed_at: Option<String> = None;
+        let mut raw_provider = Value::Null;
         let mut complete = true;
         let mut partial_reason: Option<String> = None;
 
@@ -1122,6 +1123,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                             committed_at,
                             checks,
                             checks_complete: false,
+                            raw_provider,
                         },
                         reason: self.budget_denied_message(priority, Some("trunk check pages")),
                         fetched_at_ms: now_ms,
@@ -1192,6 +1194,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             if oid.is_none() {
                 oid = target["oid"].as_str().map(ToOwned::to_owned);
                 committed_at = target["committedDate"].as_str().map(ToOwned::to_owned);
+                raw_provider = target.clone();
             }
 
             let contexts = &target["statusCheckRollup"]["contexts"];
@@ -1227,6 +1230,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             committed_at,
             checks,
             checks_complete: complete,
+            raw_provider,
         };
         if complete {
             FetchOutcome::Complete {
@@ -2248,6 +2252,15 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) {
         let Some(name) = name else {
             continue;
         };
+        let kind = match node.get("__typename").and_then(Value::as_str) {
+            Some("CheckRun") => CheckKind::CheckRun,
+            Some("StatusContext") => CheckKind::StatusContext,
+            Some(other) => CheckKind::Unknown(other.to_owned()),
+            None if node.get("context").is_some() && node.get("name").is_none() => {
+                CheckKind::StatusContext
+            }
+            None => CheckKind::CheckRun,
+        };
         let status = node
             .get("status")
             .or_else(|| node.get("state"))
@@ -2258,13 +2271,26 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
         out.push(CheckEntry {
+            kind,
             name: name.to_owned(),
             title: node
                 .get("title")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            description: node
+                .get("description")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            target_url: node
+                .get("targetUrl")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
             status,
             conclusion,
+            created_at: node
+                .get("createdAt")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
             started_at: node
                 .get("startedAt")
                 .and_then(Value::as_str)
@@ -2273,6 +2299,7 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) {
                 .get("completedAt")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            raw_provider: node.clone(),
         });
     }
 }
@@ -2358,6 +2385,7 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         checks,
         checks_complete,
         revisions,
+        raw_provider: node.clone(),
     })
 }
 
@@ -2372,7 +2400,7 @@ fn escape_gql(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name title status conclusion startedAt completedAt} ... on StatusContext{context state}}";
+const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name title status conclusion startedAt completedAt} ... on StatusContext{context state targetUrl description createdAt}}";
 
 fn trunk_query(owner: &str, repo: &str, branch: &str) -> String {
     format!(

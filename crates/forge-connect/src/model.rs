@@ -3,6 +3,7 @@
 use std::fmt;
 
 use forge_core::account::AccountId;
+use serde_json::Value;
 
 /// Default hourly GraphQL point budget (20% of GitHub's 5,000 pts/hr).
 pub const DEFAULT_HOURLY_BUDGET: u32 = 1_000;
@@ -617,18 +618,42 @@ impl RateBudget {
     }
 }
 
-/// Raw-preserving check run or status context from GitHub.
+/// Discriminator for the provider-native check object backing a [`CheckEntry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckKind {
+    CheckRun,
+    StatusContext,
+    Unknown(String),
+}
+
+impl CheckKind {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::CheckRun => "CheckRun",
+            Self::StatusContext => "StatusContext",
+            Self::Unknown(raw) => raw.as_str(),
+        }
+    }
+}
+
+/// Raw-preserving check run or status context from a forge provider.
 ///
-/// Unfamiliar `status` and `conclusion` strings are kept verbatim so future
-/// GitHub statuses are stored and displayed without dropping or guessing.
+/// Unfamiliar `status` and `conclusion` strings are kept verbatim alongside
+/// the raw provider JSON payload so future provider statuses are stored and
+/// displayed without dropping or guessing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckEntry {
+    pub kind: CheckKind,
     pub name: String,
     pub title: Option<String>,
+    pub description: Option<String>,
+    pub target_url: Option<String>,
     pub status: Option<String>,
     pub conclusion: Option<String>,
+    pub created_at: Option<String>,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+    pub raw_provider: Value,
 }
 
 /// A single revision (commit) of a proposal. Replaced revisions are kept with
@@ -673,6 +698,7 @@ pub struct ProposalRecord {
     pub checks: Vec<CheckEntry>,
     pub checks_complete: bool,
     pub revisions: Vec<RevisionRecord>,
+    pub raw_provider: Value,
 }
 
 /// Trunk tip snapshot.
@@ -684,6 +710,7 @@ pub struct TrunkTip {
     pub committed_at: Option<String>,
     pub checks: Vec<CheckEntry>,
     pub checks_complete: bool,
+    pub raw_provider: Value,
 }
 
 /// Error returned by a GraphQL transport.

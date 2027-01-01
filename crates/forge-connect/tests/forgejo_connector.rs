@@ -430,12 +430,17 @@ fn revisions_keep_force_pushed_heads_and_distinguish_ancestors() {
         committed_at: None,
         replaced_by: None,
         checks: vec![forge_connect::CheckEntry {
+            kind: forge_connect::CheckKind::StatusContext,
             name: "old check".to_owned(),
             title: None,
+            description: None,
+            target_url: None,
             status: Some("success".to_owned()),
             conclusion: None,
+            created_at: None,
             started_at: None,
             completed_at: None,
+            raw_provider: Value::Null,
         }],
         checks_complete: true,
     };
@@ -871,4 +876,68 @@ fn fixture_post(
         response.body
     );
     serde_json::from_str(&response.body).expect("fixture JSON")
+}
+
+#[test]
+fn forgejo_models_preserve_raw_provider_json() {
+    let mut http = MockTransport::default();
+    let branch_json = json!({
+        "name": "main",
+        "commit": {"id": "trunk-sha", "timestamp": "2026-12-30T01:00:00Z"},
+        "extra_branch_field": "kept"
+    });
+    let status_json = json!({
+        "context": "ci/build",
+        "status": "success",
+        "description": "all green",
+        "target_url": "https://ci.example/1",
+        "created_at": "2026-12-30T01:01:00Z",
+        "extra_status_field": true
+    });
+    let pr_json = json!({
+        "id": 99,
+        "number": 7,
+        "title": "Forgejo PR",
+        "state": "open",
+        "html_url": "https://forgejo.example/owner/repo/pulls/7",
+        "head": {"sha": "head-sha"},
+        "base": {"ref": "main"},
+        "updated_at": "2026-12-30T01:02:00Z",
+        "extra_pr_field": 42
+    });
+    http.get(format!("{REPO}/branches/main"), branch_json.clone(), None);
+    http.page(
+        &format!("{REPO}/commits/trunk-sha/status"),
+        1,
+        json!([status_json.clone()]),
+        1,
+    );
+    http.get(format!("{REPO}/pulls/7"), pr_json.clone(), None);
+    http.page(
+        &format!("{REPO}/commits/head-sha/status"),
+        1,
+        json!([status_json.clone()]),
+        1,
+    );
+
+    let mut connector = connect(http, true);
+    let tip = complete(connector.get_trunk_tip(OWNER, NAME, "main", NOW));
+    assert_eq!(tip.raw_provider, branch_json);
+    assert_eq!(tip.checks.len(), 1);
+    assert_eq!(tip.checks[0].kind, forge_connect::CheckKind::StatusContext);
+    assert_eq!(tip.checks[0].description.as_deref(), Some("all green"));
+    assert_eq!(
+        tip.checks[0].target_url.as_deref(),
+        Some("https://ci.example/1")
+    );
+    assert_eq!(
+        tip.checks[0].created_at.as_deref(),
+        Some("2026-12-30T01:01:00Z")
+    );
+    assert_eq!(tip.checks[0].raw_provider, status_json);
+
+    let pr = complete(connector.get_pull_request(OWNER, NAME, 7, NOW));
+    assert_eq!(pr.raw_provider, pr_json);
+    assert_eq!(pr.checks.len(), 1);
+    assert_eq!(pr.checks[0].raw_provider, status_json);
 }

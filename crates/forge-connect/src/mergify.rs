@@ -18,7 +18,7 @@ use crate::contract::{
     ListChangedRequest, RecordRef, denied_read, repository_parts, unsupported_action,
     valid_identifier,
 };
-use crate::model::{CheckEntry, FetchOutcome, TransportError};
+use crate::model::{CheckEntry, CheckKind, FetchOutcome, TransportError};
 
 /// Pinned `Mergify-Version` header value sent on every live API request.
 pub const DEFAULT_MERGIFY_API_VERSION: &str = "2026-11-16";
@@ -59,6 +59,7 @@ pub enum BatchOutcome {
     Passed,
     Failed,
     Pending,
+    Missing,
     Unknown(String),
 }
 
@@ -68,6 +69,7 @@ impl BatchOutcome {
             Self::Passed => "passed",
             Self::Failed => "failed",
             Self::Pending => "pending",
+            Self::Missing => "missing",
             Self::Unknown(raw) => raw.as_str(),
         }
     }
@@ -85,9 +87,11 @@ pub struct QueueBatchRecord {
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
     pub outcome: BatchOutcome,
+    pub status_detail: Option<String>,
     pub jobs_ran: Vec<String>,
     pub jobs_failed: Vec<String>,
     pub jobs_skipped: Vec<String>,
+    pub raw_provider: Value,
 }
 
 /// One change's attempt through the merge queue.
@@ -99,6 +103,7 @@ pub struct QueueAttemptRecord {
     /// Mergify's stated reason, stored verbatim (including unknown reasons).
     pub reason_raw: String,
     pub batch_number: Option<u64>,
+    pub raw_provider: Value,
 }
 
 /// Live state returned by `GET /v1/repos/{owner}/{repo}/merge-queue/status`.
@@ -107,6 +112,8 @@ pub struct LiveQueueStatus {
     pub paused: bool,
     pub api_version: String,
     pub batches: Vec<QueueBatchRecord>,
+    pub raw_provider: Value,
+    pub parse_warnings: Vec<String>,
 }
 
 /// Combined live + history queue snapshot.
@@ -390,10 +397,18 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
             Err(reason) => return denied_read(reason, now_ms),
         };
         match parse_live_status_json(&raw, &self.api_version) {
-            Ok(status) => FetchOutcome::Complete {
+            Ok(status) if status.parse_warnings.is_empty() => FetchOutcome::Complete {
                 value: status,
                 fetched_at_ms: now_ms,
             },
+            Ok(status) => {
+                let reason = status.parse_warnings.join("; ");
+                FetchOutcome::Partial {
+                    value: status,
+                    reason,
+                    fetched_at_ms: now_ms,
+                }
+            }
             Err(reason) => denied_read(reason, now_ms),
         }
     }
@@ -757,15 +772,30 @@ pub fn classify_batch_jobs(
         if check.name.starts_with("Mergify") {
             continue;
         }
-        match check.conclusion.as_deref() {
-            Some("SKIPPED") => skipped.push(check.name.clone()),
-            Some("SUCCESS") | Some("NEUTRAL") => ran.push(check.name.clone()),
-            Some(c) if FAILURE_CONCLUSIONS.contains(&c) => {
-                ran.push(check.name.clone());
-                failed.push(check.name.clone());
-            }
-            None => has_pending = true,
-            Some(_) => ran.push(check.name.clone()),
+        match check.kind {
+            CheckKind::StatusContext => match check.status.as_deref() {
+                Some(s) if s.eq_ignore_ascii_case("SUCCESS") => ran.push(check.name.clone()),
+                Some(s) if s.eq_ignore_ascii_case("FAILURE") || s.eq_ignore_ascii_case("ERROR") => {
+                    ran.push(check.name.clone());
+                    failed.push(check.name.clone());
+                }
+                Some(s)
+                    if s.eq_ignore_ascii_case("PENDING") || s.eq_ignore_ascii_case("EXPECTED") =>
+                {
+                    has_pending = true;
+                }
+                None | Some(_) => has_pending = true,
+            },
+            CheckKind::CheckRun | CheckKind::Unknown(_) => match check.conclusion.as_deref() {
+                Some("SKIPPED") => skipped.push(check.name.clone()),
+                Some("SUCCESS") | Some("NEUTRAL") => ran.push(check.name.clone()),
+                Some(c) if FAILURE_CONCLUSIONS.contains(&c) => {
+                    ran.push(check.name.clone());
+                    failed.push(check.name.clone());
+                }
+                None => has_pending = true,
+                Some(_) => ran.push(check.name.clone()),
+            },
         }
     }
 
@@ -801,6 +831,7 @@ pub fn parse_attempt_from_check(
         left_at: check.completed_at.clone(),
         reason_raw,
         batch_number,
+        raw_provider: check.raw_provider.clone(),
     })
 }
 
@@ -817,6 +848,9 @@ pub fn summarize_dequeue_reasons(attempts: &[QueueAttemptRecord]) -> BTreeMap<St
 pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueStatus, String> {
     let root: Value =
         serde_json::from_str(raw).map_err(|e| format!("invalid Mergify status JSON: {e}"))?;
+    if !root.is_object() {
+        return Err("invalid Mergify status response: expected an object".to_owned());
+    }
     let paused = root
         .get("pause")
         .and_then(|p| p.get("paused"))
@@ -825,66 +859,95 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
         .unwrap_or(false);
 
     let mut batches = Vec::new();
-    if let Some(items) = root.get("batches").and_then(Value::as_array) {
-        for item in items {
-            let number = item
-                .get("id")
-                .and_then(Value::as_u64)
-                .or_else(|| item.get("number").and_then(Value::as_u64));
-            let id = item
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let parents = item["parent_ids"].as_array().into_iter().flatten();
-            let stacked_on = parents.clone().filter_map(Value::as_u64).collect();
-            let parent_ids = parents
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect();
-            let members = item
-                .get("pull_requests")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| p.get("number").and_then(Value::as_u64))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let base_commit = item
-                .get("base_sha")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let status = &item["status"];
-            let status_raw = status
-                .as_str()
-                .or_else(|| status["code"].as_str())
-                .unwrap_or("pending");
-            let outcome = match status_raw {
-                "passed" | "merged" | "success" => BatchOutcome::Passed,
-                "failed" | "failure" => BatchOutcome::Failed,
-                "pending" | "queued" | "running" => BatchOutcome::Pending,
-                other => BatchOutcome::Unknown(other.to_owned()),
-            };
-            batches.push(QueueBatchRecord {
-                number,
-                id,
-                members,
-                base_commit,
-                stacked_on,
-                parent_ids,
-                started_at: item
-                    .get("started_at")
+    let mut parse_warnings = Vec::new();
+    if let Some(batches_val) = root.get("batches") {
+        if let Some(items) = batches_val.as_array() {
+            for (idx, item) in items.iter().enumerate() {
+                if !item.is_object() {
+                    parse_warnings.push(format!("skipped non-object batch entry at index {idx}"));
+                    continue;
+                }
+                let number = item
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .or_else(|| item.get("number").and_then(Value::as_u64));
+                let id = item
+                    .get("id")
                     .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                ended_at: item
-                    .get("ended_at")
+                    .map(ToOwned::to_owned);
+                let parents = item["parent_ids"].as_array().into_iter().flatten();
+                let stacked_on = parents.clone().filter_map(Value::as_u64).collect();
+                let parent_ids = parents
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect();
+                let mut members = Vec::new();
+                if let Some(prs_val) = item.get("pull_requests") {
+                    if let Some(arr) = prs_val.as_array() {
+                        for (pr_idx, pr) in arr.iter().enumerate() {
+                            if !pr.is_object() {
+                                parse_warnings.push(format!(
+                                    "skipped non-object pull_request entry at batch {idx} index {pr_idx}"
+                                ));
+                                continue;
+                            }
+                            if let Some(pr_num) = pr.get("number").and_then(Value::as_u64) {
+                                members.push(pr_num);
+                            }
+                        }
+                    } else if !prs_val.is_null() {
+                        parse_warnings.push(format!(
+                            "ignored non-array pull_requests field on batch at index {idx}"
+                        ));
+                    }
+                }
+                let base_commit = item
+                    .get("base_sha")
                     .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                outcome,
-                jobs_ran: Vec::new(),
-                jobs_failed: Vec::new(),
-                jobs_skipped: Vec::new(),
-            });
+                    .map(ToOwned::to_owned);
+                let status_val = item.get("status");
+                let status_raw = status_val
+                    .and_then(|s| s.as_str().or_else(|| s.get("code").and_then(Value::as_str)))
+                    .filter(|s| !s.is_empty());
+                let status_detail = status_val
+                    .and_then(|s| s.get("detail"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let outcome = match status_raw {
+                    Some("passed" | "merged" | "success") => BatchOutcome::Passed,
+                    Some("failed" | "failure") => BatchOutcome::Failed,
+                    Some("pending" | "queued" | "running") => BatchOutcome::Pending,
+                    Some(other) => BatchOutcome::Unknown(other.to_owned()),
+                    None => {
+                        parse_warnings.push(format!("missing status on batch at index {idx}"));
+                        BatchOutcome::Missing
+                    }
+                };
+                batches.push(QueueBatchRecord {
+                    number,
+                    id,
+                    members,
+                    base_commit,
+                    stacked_on,
+                    parent_ids,
+                    started_at: item
+                        .get("started_at")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    ended_at: item
+                        .get("ended_at")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    outcome,
+                    status_detail,
+                    jobs_ran: Vec::new(),
+                    jobs_failed: Vec::new(),
+                    jobs_skipped: Vec::new(),
+                    raw_provider: item.clone(),
+                });
+            }
+        } else if !batches_val.is_null() {
+            parse_warnings.push("ignored non-array batches field".to_owned());
         }
     }
 
@@ -892,5 +955,7 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
         paused,
         api_version: api_version.to_owned(),
         batches,
+        raw_provider: root,
+        parse_warnings,
     })
 }

@@ -16,8 +16,8 @@ use crate::contract::{
 };
 use crate::github::outcome_from_transport;
 use crate::{
-    CheckEntry, FetchOutcome, ProposalRecord, QueueAttemptRecord, RevisionRecord, TransportError,
-    TrunkTip, merge_revisions,
+    CheckEntry, CheckKind, FetchOutcome, ProposalRecord, QueueAttemptRecord, RevisionRecord,
+    TransportError, TrunkTip, merge_revisions,
 };
 
 pub use http::{CurlGitLabTransport, GitLabHttpResponse, GitLabHttpTransport};
@@ -401,14 +401,16 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
         let checks = latest_pipelines(&pipelines, false, None, &mut issues)
             .remove(oid)
             .unwrap_or_default();
+        let committed_at = owned_field(&value["commit"], "committed_date");
         finish(
             TrunkTip {
                 account: self.account.as_deref().and_then(AccountId::parse),
                 branch: branch.into(),
                 oid: oid.into(),
-                committed_at: owned_field(&value["commit"], "committed_date"),
+                committed_at,
                 checks,
                 checks_complete: issues.is_empty(),
+                raw_provider: value,
             },
             issues,
             now_ms,
@@ -980,6 +982,7 @@ fn proposal(raw: &Value) -> Option<ProposalRecord> {
         checks: Vec::new(),
         checks_complete: false,
         revisions: Vec::new(),
+        raw_provider: raw.clone(),
     })
 }
 
@@ -1053,12 +1056,17 @@ fn check(raw: &Value, fallback_name: Option<&str>) -> Option<CheckEntry> {
         conclusion
     };
     Some(CheckEntry {
+        kind: CheckKind::CheckRun,
         name: name.into(),
         title: None,
+        description: None,
+        target_url: owned_field(raw, "web_url"),
         status: Some(status.into()),
         conclusion: conclusion.map(str::to_owned),
+        created_at: owned_field(raw, "created_at"),
         started_at: owned_field(raw, "started_at"),
         completed_at: owned_field(raw, "finished_at"),
+        raw_provider: raw.clone(),
     })
 }
 
@@ -1072,6 +1080,7 @@ fn train_attempt(raw_provider: Value) -> Option<GitLabTrainAttempt> {
         left_at: owned_field(&raw_provider, "merged_at"),
         reason_raw: field(&raw_provider, "status")?.into(),
         batch_number: raw_provider["id"].as_u64(),
+        raw_provider: raw_provider.clone(),
     };
     Some(GitLabTrainAttempt {
         attempt,

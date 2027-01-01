@@ -574,3 +574,38 @@ fn canonical_project_casing_does_not_indicate_a_move() {
         assert_eq!(record.transferred_from.as_deref(), transferred);
     }
 }
+
+#[test]
+fn gitlab_models_preserve_raw_provider_json() {
+    let mut script = Script::new(HOSTED);
+    script.change("opened", "candidate", "success", true);
+    script.trunk("success");
+    let train = json!({
+        "id": 555,
+        "status": "fresh",
+        "merge_request": {"iid": 8},
+        "pipeline": {"id": 22},
+        "created_at": "2026-12-30T01:02:00Z",
+        "merged_at": null,
+        "extra_train_field": "kept"
+    });
+    script.project(Some(true));
+    script.page("/merge_trains?scope=active", json!([train.clone()]));
+    script.page("/merge_trains?scope=complete", json!([]));
+
+    let mut connector = script.connector();
+    let mr = complete(connector.read_merge_request(&scope(HOSTED), 8, NOW));
+    assert_eq!(mr.proposal.raw_provider, mr.raw_provider);
+    assert_eq!(mr.proposal.raw_provider["iid"], 8);
+    assert!(!mr.proposal.checks.is_empty());
+    assert!(mr.proposal.checks[0].raw_provider.is_object());
+
+    let tip = complete(connector.read_trunk_tip(&scope(HOSTED), "main", NOW));
+    assert!(tip.raw_provider.is_object());
+    assert_eq!(tip.raw_provider["commit"]["id"], "main-sha");
+
+    let trains = complete(connector.list_merge_trains(&scope(HOSTED), NOW));
+    assert_eq!(trains.len(), 1);
+    assert_eq!(trains[0].attempt.raw_provider, train);
+    assert_eq!(trains[0].attempt.raw_provider["extra_train_field"], "kept");
+}

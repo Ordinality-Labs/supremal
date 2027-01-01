@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
 use forge_connect::{
-    BatchOutcome, CheckEntry, DEFAULT_MERGIFY_API_VERSION, FetchOutcome, MERGIFY_CHECK_NAME,
-    MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, TransportError,
+    BatchOutcome, CheckEntry, CheckKind, DEFAULT_MERGIFY_API_VERSION, FetchOutcome,
+    MERGIFY_CHECK_NAME, MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, TransportError,
     classify_batch_jobs, parse_attempt_from_check, parse_batch_members_and_stack,
     parse_live_status_json, summarize_dequeue_reasons,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 struct MockMergify {
     expected_url: String,
@@ -96,8 +96,8 @@ fn live_batches_classify_status_codes_and_preserve_unknown_codes() {
     let status = parse_live_status_json(&raw.to_string(), DEFAULT_MERGIFY_API_VERSION).unwrap();
     let outcomes: Vec<_> = status
         .batches
-        .into_iter()
-        .map(|batch| batch.outcome)
+        .iter()
+        .map(|batch| batch.outcome.clone())
         .collect();
     assert_eq!(
         outcomes,
@@ -106,9 +106,11 @@ fn live_batches_classify_status_codes_and_preserve_unknown_codes() {
             BatchOutcome::Failed,
             BatchOutcome::Pending,
             BatchOutcome::Unknown("future_queue_state".to_owned()),
-            BatchOutcome::Pending,
+            BatchOutcome::Missing,
         ]
     );
+    assert_eq!(status.parse_warnings.len(), 1);
+    assert!(status.parse_warnings[0].contains("missing status"));
 }
 
 #[test]
@@ -141,12 +143,17 @@ fn breaking_batches_show_linux_static_and_automation_skipped() {
             .unwrap()
             .iter()
             .map(|c| CheckEntry {
+                kind: CheckKind::CheckRun,
                 name: c["name"].as_str().unwrap().to_owned(),
                 title: None,
+                description: None,
+                target_url: None,
                 status: Some("COMPLETED".to_owned()),
                 conclusion: c["conclusion"].as_str().map(ToOwned::to_owned),
+                created_at: None,
                 started_at: None,
                 completed_at: None,
+                raw_provider: c.clone(),
             })
             .collect();
         let (_ran, failed, skipped, outcome) = classify_batch_jobs(&checks);
@@ -160,12 +167,17 @@ fn breaking_batches_show_linux_static_and_automation_skipped() {
 #[test]
 fn cancelled_jobs_count_as_run_but_not_as_batch_failures() {
     let check = |name: &str, conclusion: &str| CheckEntry {
+        kind: CheckKind::CheckRun,
         name: name.to_owned(),
         title: None,
+        description: None,
+        target_url: None,
         status: Some("COMPLETED".to_owned()),
         conclusion: Some(conclusion.to_owned()),
+        created_at: None,
         started_at: None,
         completed_at: None,
+        raw_provider: Value::Null,
     };
     let cancelled = check("cancelled", "CANCELLED");
     let (ran, failed, _, outcome) =
@@ -187,25 +199,39 @@ fn parses_batch_members_and_stack_and_preserves_unknown_dequeue_reasons() {
     assert_eq!(members, vec![4568, 4493]);
     assert_eq!(stacked, vec![4600]);
 
+    let check_raw = json!({
+        "__typename": "CheckRun",
+        "name": MERGIFY_CHECK_NAME,
+        "title": "Pull request manually updated",
+        "status": "COMPLETED",
+        "conclusion": "NEUTRAL"
+    });
     let manual = parse_attempt_from_check(
         4568,
         &CheckEntry {
+            kind: CheckKind::CheckRun,
             name: MERGIFY_CHECK_NAME.to_owned(),
             title: Some("Pull request manually updated".to_owned()),
+            description: None,
+            target_url: None,
             status: Some("COMPLETED".to_owned()),
             conclusion: Some("NEUTRAL".to_owned()),
+            created_at: None,
             started_at: Some("2026-12-30T01:00:00Z".to_owned()),
             completed_at: Some("2026-12-30T01:10:00Z".to_owned()),
+            raw_provider: check_raw.clone(),
         },
         Some(4631),
     )
     .unwrap();
+    assert_eq!(manual.raw_provider, check_raw);
     let custom = QueueAttemptRecord {
         pr_number: 5000,
         entered_at: None,
         left_at: None,
         reason_raw: "custom vendor reason from future Mergify".to_owned(),
         batch_number: None,
+        raw_provider: Value::Null,
     };
     let counts = summarize_dequeue_reasons(&[manual, custom]);
     assert_eq!(counts.get("Pull request manually updated"), Some(&1));
@@ -221,4 +247,131 @@ fn recorded_window_reference_has_941_batches_and_659_failed() {
         serde_json::from_str(&fixture("ordinality-2026-12-28", "expected.json")).unwrap();
     assert_eq!(expected["queue"]["batches"].as_u64(), Some(941));
     assert_eq!(expected["queue"]["failed"].as_u64(), Some(659));
+}
+
+#[test]
+fn classify_batch_jobs_evaluates_status_context_native_states() {
+    let status_ctx = |name: &str, state: &str| CheckEntry {
+        kind: CheckKind::StatusContext,
+        name: name.to_owned(),
+        title: None,
+        description: Some(format!("{name} status")),
+        target_url: Some("https://ci.example/status".to_owned()),
+        status: Some(state.to_owned()),
+        conclusion: None,
+        created_at: Some("2026-12-31T00:00:00Z".to_owned()),
+        started_at: None,
+        completed_at: None,
+        raw_provider: json!({"__typename": "StatusContext", "context": name, "state": state}),
+    };
+    let check_run = |name: &str, conclusion: Option<&str>| CheckEntry {
+        kind: CheckKind::CheckRun,
+        name: name.to_owned(),
+        title: None,
+        description: None,
+        target_url: None,
+        status: Some(if conclusion.is_some() {
+            "COMPLETED".to_owned()
+        } else {
+            "IN_PROGRESS".to_owned()
+        }),
+        conclusion: conclusion.map(ToOwned::to_owned),
+        created_at: None,
+        started_at: None,
+        completed_at: None,
+        raw_provider: Value::Null,
+    };
+
+    let (ran, failed, skipped, outcome) = classify_batch_jobs(&[
+        check_run("unit", Some("SUCCESS")),
+        status_ctx("ci/lint", "SUCCESS"),
+    ]);
+    assert_eq!(ran, vec!["unit", "ci/lint"]);
+    assert!(failed.is_empty());
+    assert!(skipped.is_empty());
+    assert_eq!(outcome, BatchOutcome::Passed);
+
+    for fail_state in ["FAILURE", "ERROR"] {
+        let (ran, failed, _, outcome) = classify_batch_jobs(&[
+            check_run("unit", Some("SUCCESS")),
+            status_ctx("ci/gate", fail_state),
+        ]);
+        assert_eq!(ran, vec!["unit", "ci/gate"]);
+        assert_eq!(failed, vec!["ci/gate"]);
+        assert_eq!(outcome, BatchOutcome::Failed);
+    }
+
+    for wait_state in ["PENDING", "EXPECTED"] {
+        let (ran, failed, _, outcome) = classify_batch_jobs(&[
+            check_run("unit", Some("SUCCESS")),
+            status_ctx("ci/wait", wait_state),
+        ]);
+        assert_eq!(ran, vec!["unit"]);
+        assert!(failed.is_empty());
+        assert_eq!(outcome, BatchOutcome::Pending);
+    }
+}
+
+#[test]
+fn live_status_preserves_raw_provider_status_detail_and_reports_partial_on_loss() {
+    let payload = json!({
+        "paused": false,
+        "extra_root_field": "kept",
+        "batches": [
+            {
+                "id": 101,
+                "status": {
+                    "code": "failed",
+                    "detail": "Checks timed out after 30m",
+                    "extra_status_field": true
+                },
+                "pull_requests": [
+                    {"number": 12},
+                    "malformed-pr-entry"
+                ]
+            },
+            "malformed-batch-entry",
+            {
+                "id": 102,
+                "pull_requests": [{"number": 13}]
+            }
+        ]
+    });
+
+    let mut connector = MergifyConnector::with_transport(MockMergify {
+        expected_url:
+            "https://api.mergify.com/v1/repos/Ordinality-Labs/supremal/merge-queue/status"
+                .to_owned(),
+        response: payload.to_string(),
+        seen_version: None,
+    });
+
+    let FetchOutcome::Partial { value, reason, .. } =
+        connector.fetch_live_status("Ordinality-Labs", "supremal", 2_000)
+    else {
+        panic!("expected Partial outcome when malformed entries or missing status occur");
+    };
+
+    assert_eq!(value.raw_provider, payload);
+    assert_eq!(value.raw_provider["extra_root_field"], "kept");
+    assert_eq!(value.batches.len(), 2);
+
+    assert_eq!(value.batches[0].number, Some(101));
+    assert_eq!(value.batches[0].members, vec![12]);
+    assert_eq!(value.batches[0].outcome, BatchOutcome::Failed);
+    assert_eq!(
+        value.batches[0].status_detail.as_deref(),
+        Some("Checks timed out after 30m")
+    );
+    assert_eq!(value.batches[0].raw_provider, payload["batches"][0]);
+
+    assert_eq!(value.batches[1].number, Some(102));
+    assert_eq!(value.batches[1].outcome, BatchOutcome::Missing);
+    assert_eq!(value.batches[1].status_detail, None);
+    assert_eq!(value.batches[1].raw_provider, payload["batches"][2]);
+
+    assert_eq!(value.parse_warnings.len(), 3);
+    assert!(reason.contains("non-object pull_request"));
+    assert!(reason.contains("non-object batch"));
+    assert!(reason.contains("missing status"));
 }
