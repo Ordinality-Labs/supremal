@@ -87,12 +87,8 @@ impl FilesystemFileStore {
     }
 }
 
-impl FilesystemFileStore {
-    pub(crate) fn put_traced(
-        &self,
-        bytes: &[u8],
-        mut checkpoint: impl FnMut(crate::WriteBoundary) -> Result<(), StoreError>,
-    ) -> Result<FileDigest, StoreError> {
+impl FileStore for FilesystemFileStore {
+    fn put_once(&self, bytes: &[u8]) -> Result<FileDigest, StoreError> {
         let digest: FileDigest = sha256_hex(bytes).parse()?;
         let target = self.path(&digest);
         if !target.try_exists()? {
@@ -100,7 +96,6 @@ impl FilesystemFileStore {
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
-            checkpoint(crate::WriteBoundary::Prepared)?;
             match fs::hard_link(&staged.0, &target) {
                 Ok(()) => (),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
@@ -115,14 +110,7 @@ impl FilesystemFileStore {
         }
         #[cfg(unix)]
         File::open(&self.0)?.sync_all()?;
-        checkpoint(crate::WriteBoundary::Durable)?;
         Ok(digest)
-    }
-}
-
-impl FileStore for FilesystemFileStore {
-    fn put_once(&self, bytes: &[u8]) -> Result<FileDigest, StoreError> {
-        self.put_traced(bytes, |_| Ok(()))
     }
 
     fn get(&self, digest: &FileDigest) -> Result<Vec<u8>, StoreError> {

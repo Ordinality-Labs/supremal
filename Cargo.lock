@@ -181,6 +181,7 @@ dependencies = [
  "forge-core",
  "forge-git",
  "forge-store",
+ "forge-store-conformance",
  "keyring",
  "regex",
  "serde_json",
@@ -223,6 +224,16 @@ version = "0.1.0"
 dependencies = [
  "forge-core",
  "forge-git",
+ "forge-store-conformance",
+ "rusqlite",
+ "serde_json",
+]
+
+[[package]]
+name = "forge-store-conformance"
+version = "0.1.0"
+dependencies = [
+ "forge-store",
  "rusqlite",
  "serde_json",
 ]

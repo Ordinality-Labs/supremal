@@ -7,7 +7,6 @@ pub mod backup;
 pub mod budget;
 pub mod ci_evidence;
 pub mod claim;
-pub mod conformance;
 mod credentials;
 pub mod dispatch;
 pub mod error;
@@ -50,12 +49,6 @@ pub use records::{
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
 pub use storage_config::{RoleStatus, StorageConfig};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WriteBoundary {
-    Prepared,
-    Durable,
-}
 
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
 struct WriterLock {
@@ -234,14 +227,6 @@ impl SqliteStore {
         &mut self,
         obs: &ObservationInput,
     ) -> Result<Option<i64>, StoreError> {
-        self.append_traced(obs, |_| Ok(()))
-    }
-
-    pub(crate) fn append_traced(
-        &mut self,
-        obs: &ObservationInput,
-        mut checkpoint: impl FnMut(WriteBoundary) -> Result<(), StoreError>,
-    ) -> Result<Option<i64>, StoreError> {
         if obs.provider.is_empty()
             || obs.instance.is_empty()
             || obs.account.is_empty()
@@ -286,9 +271,7 @@ impl SqliteStore {
             ],
         )?;
         let seq = tx.last_insert_rowid();
-        checkpoint(WriteBoundary::Prepared)?;
         tx.commit()?;
-        checkpoint(WriteBoundary::Durable)?;
         Ok(Some(seq))
     }
 

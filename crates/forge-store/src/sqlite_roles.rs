@@ -117,18 +117,6 @@ impl RecordsStore for SqliteStore {
         next: &ViewMeta,
         records: &[DerivedRecord],
     ) -> Result<bool, StoreError> {
-        self.commit_traced(expected, next, records, |_| Ok(()))
-    }
-}
-
-impl SqliteStore {
-    pub(crate) fn commit_traced(
-        &mut self,
-        expected: Option<&ViewMeta>,
-        next: &ViewMeta,
-        records: &[DerivedRecord],
-        mut checkpoint: impl FnMut(crate::WriteBoundary) -> Result<(), StoreError>,
-    ) -> Result<bool, StoreError> {
         if expected == Some(next) {
             return Err(StoreError::InvalidInput(
                 "a derived commit must change the view revision".into(),
@@ -153,9 +141,7 @@ impl SqliteStore {
                  last_observation_seq = excluded.last_observation_seq",
             params![next.view_version, next.last_observation_seq],
         )?;
-        checkpoint(crate::WriteBoundary::Prepared)?;
         tx.commit()?;
-        checkpoint(crate::WriteBoundary::Durable)?;
         Ok(true)
     }
 }

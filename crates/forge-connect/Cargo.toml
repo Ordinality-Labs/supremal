@@ -18,5 +18,8 @@ keyring = { version = "=3.6.3", features = ["windows-native"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "=3.6.3", features = ["apple-native"] }
 
+[dev-dependencies]
+forge-store-conformance = { path = "../forge-store-conformance" }
+
 [lints]
 workspace = true

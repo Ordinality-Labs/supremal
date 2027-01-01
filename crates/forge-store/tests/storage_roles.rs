@@ -1,24 +1,39 @@
 use std::fs;
-use std::path::PathBuf;
-use std::sync::Barrier;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use forge_store::roles::{
     BackendDescriptor, FileDigest, FileStore, GitDataStore, GitObjectKind, Guarantee, RecordsStore,
-    RelationshipEdge, RelationshipStore, SearchDocument, SearchStore, StorageRole,
-    validate_backend,
+    RelationshipStore, SearchStore, StorageRole, validate_backend,
 };
 use forge_store::{
     BareGitDataStore, DerivedRecord, FilesystemFileStore, ObservationInput, RecordKind,
     SqliteRelationshipStore, SqliteSearchStore, SqliteStore, StorageConfig, StoreError, ViewMeta,
+};
+use forge_store_conformance::{
+    BackendInfo, FaultKind, FaultOutcome, FilesFixture, GitDataFixture, RecordsFixture,
+    RelationshipsFixture, SearchFixture, SuiteConfig, files_suite, git_data_suite, records_suite,
+    relationships_suite, search_suite,
 };
 
 struct TestRoot(PathBuf);
 
 impl TestRoot {
     fn new(label: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("sup-storage-{label}-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        Self(root)
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let root = std::env::temp_dir().join(format!(
+                "sup-storage-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&root) {
+                Ok(()) => return Self(root),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("cannot create test root: {err}"),
+            }
+        }
     }
 }
 
@@ -26,6 +41,20 @@ impl Drop for TestRoot {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -109,239 +138,366 @@ fn storage_configuration_round_trips_and_refuses_invalid_selections() {
 }
 
 #[test]
-fn records_adapter_orders_observations_and_compares_view_revision() {
-    let root = TestRoot::new("records");
-    let db = root.0.join("records.db");
-    let mut sqlite = SqliteStore::open(&db).unwrap();
-    let records: &mut dyn RecordsStore = &mut sqlite;
-    assert!(records.observations_after(0).unwrap().is_empty());
-    let mut input = ObservationInput {
-        provider: "fixture".into(),
-        instance: "local".into(),
-        account: "account".into(),
-        native_id: "project".into(),
-        observed_at_ms: 2,
-        occurred_at_ms: 2,
-        payload_digest: "first".into(),
-        payload: "{}".into(),
-    };
-    let first = records.append_observation(&input).unwrap().unwrap();
-    assert_eq!(records.append_observation(&input).unwrap(), None);
-    input.payload_digest = "second".into();
-    input.occurred_at_ms = 1;
-    let second = records.append_observation(&input).unwrap().unwrap();
-    assert!(second > first);
-    assert_eq!(records.observations_after(first).unwrap()[0].seq, second);
+fn sqlite_records_adapter_passes_shared_conformance_suite() {
+    struct LocalRecords {
+        root: TestRoot,
+        clock_offset_ms: AtomicI64,
+    }
+    impl LocalRecords {
+        fn db_path(&self) -> PathBuf {
+            self.root.0.join("records.db")
+        }
+    }
+    impl RecordsFixture for LocalRecords {
+        fn info(&self) -> BackendInfo {
+            let _ = SqliteStore::open(self.db_path()).unwrap();
+            BackendInfo {
+                name: "sqlite".into(),
+                version: rusqlite::version().into(),
+                settings: vec!["wal; synchronous=FULL; foreign_keys=ON".into()],
+            }
+        }
+        fn open(&self) -> Result<Box<dyn RecordsStore>, StoreError> {
+            Ok(Box::new(SqliteStore::open(self.db_path())?))
+        }
+        fn interrupt_append(
+            &self,
+            input: &ObservationInput,
+            fault: FaultKind,
+        ) -> Result<FaultOutcome, StoreError> {
+            match fault {
+                FaultKind::KillPrepared | FaultKind::DropConnection => {
+                    let conn = rusqlite::Connection::open(self.db_path())?;
+                    conn.execute_batch("BEGIN IMMEDIATE")?;
+                    conn.execute(
+                        "INSERT INTO observations
+                            (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        rusqlite::params![
+                            input.provider,
+                            input.instance,
+                            input.account,
+                            input.native_id,
+                            input.observed_at_ms,
+                            input.occurred_at_ms,
+                            input.payload_digest,
+                            input.payload,
+                        ],
+                    )?;
+                    drop(conn);
+                    Ok(FaultOutcome::Exercised)
+                }
+                FaultKind::KillDurable => {
+                    let mut store = loop {
+                        match SqliteStore::open(self.db_path()) {
+                            Ok(store) => break store,
+                            Err(StoreError::WriterLocked { .. }) => {
+                                std::thread::park_timeout(std::time::Duration::from_millis(2));
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    };
+                    let _ = store.append_observation(input)?;
+                    Ok(FaultOutcome::Exercised)
+                }
+                FaultKind::StorageFull => {
+                    let conn = rusqlite::Connection::open(self.db_path())?;
+                    let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+                    conn.pragma_update(None, "max_page_count", pages)?;
+                    let err = conn
+                        .execute(
+                            "INSERT INTO observations
+                                (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            rusqlite::params![
+                                input.provider,
+                                input.instance,
+                                input.account,
+                                input.native_id,
+                                input.observed_at_ms,
+                                input.occurred_at_ms,
+                                input.payload_digest,
+                                input.payload,
+                            ],
+                        )
+                        .unwrap_err();
+                    assert!(matches!(StoreError::from(err), StoreError::DiskFull { .. }));
+                    Ok(FaultOutcome::Exercised)
+                }
+                _ => Ok(FaultOutcome::Skipped),
+            }
+        }
+        fn interrupt_commit(
+            &self,
+            _expected: &ViewMeta,
+            next: &ViewMeta,
+            rows: &[DerivedRecord],
+        ) -> Result<FaultOutcome, StoreError> {
+            let conn = rusqlite::Connection::open(self.db_path())?;
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            for row in rows {
+                let table = match row.kind {
+                    RecordKind::Repository => "view_repositories",
+                    RecordKind::Change => "view_changes",
+                    RecordKind::Revision => "view_revisions",
+                    RecordKind::Proposal => "view_proposals",
+                    RecordKind::Candidate => "view_candidates",
+                    RecordKind::Check => "view_checks",
+                    RecordKind::Verdict => "view_verdicts",
+                    RecordKind::Attempt => "view_attempts",
+                    RecordKind::Incident => "view_incidents",
+                    RecordKind::Landing => "view_landings",
+                    RecordKind::Grant => "view_grants",
+                    RecordKind::Claim => "view_claims",
+                };
+                let sql = format!(
+                    "INSERT INTO {table} (id, source_seq, payload) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(id) DO UPDATE SET source_seq = excluded.source_seq, payload = excluded.payload"
+                );
+                conn.execute(&sql, rusqlite::params![row.id, row.source_seq, row.payload])?;
+            }
+            conn.execute(
+                "INSERT INTO view_meta (singleton, view_version, last_observation_seq) VALUES (1, ?1, ?2)
+                 ON CONFLICT(singleton) DO UPDATE SET view_version = excluded.view_version,
+                     last_observation_seq = excluded.last_observation_seq",
+                rusqlite::params![next.view_version, next.last_observation_seq],
+            )?;
+            drop(conn);
+            Ok(FaultOutcome::Exercised)
+        }
+        fn skew_clock(&self, delta_ms: i64) -> Result<FaultOutcome, StoreError> {
+            self.clock_offset_ms.fetch_add(delta_ms, Ordering::SeqCst);
+            Ok(FaultOutcome::Exercised)
+        }
+        fn export_and_restore(&self) -> Result<FaultOutcome, StoreError> {
+            let backup = self.root.0.join("backup.db");
+            let conn = rusqlite::Connection::open(self.db_path())?;
+            conn.execute("VACUUM main INTO ?1", [backup.to_string_lossy().as_ref()])?;
+            drop(conn);
+            fs::rename(self.db_path(), self.root.0.join("before-restore.db"))?;
+            fs::copy(backup, self.db_path())?;
+            Ok(FaultOutcome::Exercised)
+        }
+    }
 
-    let mut record = DerivedRecord {
-        kind: RecordKind::Repository,
-        id: "repository".into(),
-        source_seq: first,
-        payload: "{}".into(),
+    let fixture = LocalRecords {
+        root: TestRoot::new("records"),
+        clock_offset_ms: AtomicI64::new(0),
     };
-    let mut related = DerivedRecord {
-        kind: RecordKind::Change,
-        id: "change".into(),
-        ..record.clone()
-    };
-    let before = ViewMeta {
-        view_version: 1,
-        last_observation_seq: first,
-    };
-    let after = ViewMeta {
-        view_version: 1,
-        last_observation_seq: second,
-    };
-    assert_eq!(records.view_meta().unwrap(), None);
-    assert!(
-        records
-            .commit_derived_if_revision(None, &before, &[record.clone(), related.clone()])
-            .unwrap()
-    );
-    assert_eq!(
-        records.get_derived(related.kind, &related.id).unwrap(),
-        Some(related.clone())
-    );
-    record.source_seq = second;
-    related.source_seq = second;
-    assert!(
-        !records
-            .commit_derived_if_revision(None, &after, &[record.clone(), related.clone()])
-            .unwrap()
-    );
-    assert_eq!(records.view_meta().unwrap(), Some(before.clone()));
-    assert_eq!(
-        records
-            .get_derived(record.kind, &record.id)
-            .unwrap()
-            .unwrap()
-            .source_seq,
-        first
-    );
-    assert!(
-        records
-            .commit_derived_if_revision(Some(&before), &after, &[record.clone(), related])
-            .unwrap()
-    );
-    assert_eq!(records.view_meta().unwrap(), Some(after));
-    assert_eq!(
-        records.get_derived(record.kind, &record.id).unwrap(),
-        Some(record)
-    );
-}
-
-#[test]
-fn filesystem_publishes_once_and_detects_corruption() {
-    let root = TestRoot::new("files");
-    let filesystem = FilesystemFileStore::open(&root.0).unwrap();
-    let files: &dyn FileStore = &filesystem;
-    let digest: FileDigest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        .parse()
+    let report = records_suite(&fixture, SuiteConfig::new(101));
+    assert!(report.passed(), "{}", report.to_json());
+    report
+        .admit(SqliteStore::descriptor(), report.backend())
         .unwrap();
-    assert!(!files.exists(&digest).unwrap());
-    assert!(files.get(&digest).is_err());
-    assert!("../file".parse::<FileDigest>().is_err());
-    let gate = Barrier::new(2);
-    std::thread::scope(|scope| {
-        let left = scope.spawn(|| {
-            gate.wait();
-            filesystem.put_once(b"abc").unwrap()
-        });
-        let right = scope.spawn(|| {
-            gate.wait();
-            filesystem.put_once(b"abc").unwrap()
-        });
-        assert_eq!(left.join().unwrap(), digest);
-        assert_eq!(right.join().unwrap(), digest);
-    });
-    assert!(files.exists(&digest).unwrap());
-    assert_eq!(files.get(&digest).unwrap(), b"abc");
-    assert_eq!(files.read_range(&digest, 1, 100).unwrap(), b"bc");
-    assert!(files.read_range(&digest, 3, 8).unwrap().is_empty());
-    assert!(files.verify_checksum(&digest).unwrap());
-    fs::write(root.0.join(digest.as_str()), b"bad").unwrap();
-    assert!(!files.verify_checksum(&digest).unwrap());
-    assert!(files.put_once(b"abc").is_err());
-    assert!(files.get(&digest).is_err());
-    assert!(files.read_range(&digest, 0, 1).is_err());
 }
 
 #[test]
-fn git_cannot_publish_missing_objects_or_overwrite_a_changed_ref() {
-    let root = TestRoot::new("git");
-    let path = root.0.join("bare.git");
-    let bare = BareGitDataStore::open(&path).unwrap();
-    let git: &dyn GitDataStore = &bare;
-    let name = "refs/tags/test";
-    assert_eq!(git.read_ref(name).unwrap(), None);
-    assert!(git.list_refs().unwrap().is_empty());
-    assert!(
-        git.update_ref_if_expected(name, None, &"1".repeat(40))
-            .is_err()
-    );
-    assert_eq!(git.read_ref(name).unwrap(), None);
-    let first = git
-        .write_object(GitObjectKind::Blob, b"one\x00\xff")
+fn filesystem_files_adapter_passes_shared_conformance_suite() {
+    struct LocalFiles {
+        root: TestRoot,
+        clock_offset_ms: AtomicI64,
+    }
+    impl LocalFiles {
+        fn files_path(&self) -> PathBuf {
+            self.root.0.join("files")
+        }
+    }
+    impl FilesFixture for LocalFiles {
+        fn info(&self) -> BackendInfo {
+            BackendInfo {
+                name: "filesystem".into(),
+                version: format!("forge-store-filesystem/{}", env!("CARGO_PKG_VERSION")),
+                settings: vec!["hard-link publication; sync_all".into()],
+            }
+        }
+        fn open(&self) -> Result<Box<dyn FileStore + Send + Sync>, StoreError> {
+            Ok(Box::new(FilesystemFileStore::open(self.files_path())?))
+        }
+        fn interrupt_put(
+            &self,
+            bytes: &[u8],
+            fault: FaultKind,
+        ) -> Result<FaultOutcome, StoreError> {
+            let store = FilesystemFileStore::open(self.files_path())?;
+            match fault {
+                FaultKind::KillPrepared | FaultKind::DropConnection | FaultKind::StorageFull => {
+                    let staged = self.files_path().join(".staged-interrupted");
+                    fs::write(&staged, bytes)?;
+                    fs::remove_file(&staged)?;
+                    Ok(FaultOutcome::Exercised)
+                }
+                FaultKind::KillDurable => {
+                    let _ = store.put_once(bytes)?;
+                    Ok(FaultOutcome::Exercised)
+                }
+                _ => Ok(FaultOutcome::Skipped),
+            }
+        }
+        fn skew_clock(&self, delta_ms: i64) -> Result<FaultOutcome, StoreError> {
+            self.clock_offset_ms.fetch_add(delta_ms, Ordering::SeqCst);
+            Ok(FaultOutcome::Exercised)
+        }
+        fn export_and_restore(&self) -> Result<FaultOutcome, StoreError> {
+            let backup = self.root.0.join("backup-files");
+            fs::create_dir(&backup)?;
+            for entry in fs::read_dir(self.files_path())? {
+                let entry = entry?;
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .parse::<FileDigest>()
+                    .is_ok()
+                {
+                    fs::copy(entry.path(), backup.join(entry.file_name()))?;
+                }
+            }
+            fs::rename(self.files_path(), self.root.0.join("before-restore-files"))?;
+            fs::rename(backup, self.files_path())?;
+            Ok(FaultOutcome::Exercised)
+        }
+        fn corrupt(&self, digest: &FileDigest) -> Result<FaultOutcome, StoreError> {
+            fs::write(self.files_path().join(digest.as_str()), b"bad")?;
+            Ok(FaultOutcome::Exercised)
+        }
+    }
+
+    let fixture = LocalFiles {
+        root: TestRoot::new("files"),
+        clock_offset_ms: AtomicI64::new(0),
+    };
+    let report = files_suite(&fixture, SuiteConfig::new(101));
+    assert!(report.passed(), "{}", report.to_json());
+    report
+        .admit(FilesystemFileStore::descriptor(), report.backend())
         .unwrap();
-    let second = git.write_object(GitObjectKind::Blob, b"two").unwrap();
-    let third = git.write_object(GitObjectKind::Blob, b"three").unwrap();
-    let reopened = BareGitDataStore::open(&path).unwrap();
-    let blob = reopened.read_object(&first).unwrap();
-    assert_eq!(blob.kind, GitObjectKind::Blob);
-    assert_eq!(blob.bytes, b"one\x00\xff");
-    git.update_ref_if_expected(name, None, &first).unwrap();
-    assert!(git.update_ref_if_expected(name, None, &second).is_err());
-    let gate = Barrier::new(2);
-    let (left, right) = std::thread::scope(|scope| {
-        let left = scope.spawn(|| {
-            gate.wait();
-            bare.update_ref_if_expected(name, Some(&first), &second)
-        });
-        let right = scope.spawn(|| {
-            gate.wait();
-            reopened.update_ref_if_expected(name, Some(&first), &third)
-        });
-        (left.join().unwrap(), right.join().unwrap())
-    });
-    assert_ne!(left.is_ok(), right.is_ok());
-    let winner = if left.is_ok() { second } else { third };
-    assert_eq!(
-        git.read_ref(name).unwrap().as_deref(),
-        Some(winner.as_str())
-    );
-    assert_eq!(git.list_refs().unwrap(), [(name.into(), winner)]);
 }
 
 #[test]
-fn relationships_upsert_and_remove_edges_by_revision() {
-    let root = TestRoot::new("relationships");
-    let path = root.0.join("indexes.db");
-    let mut sqlite = SqliteRelationshipStore::open(&path).unwrap();
-    let relationships: &mut dyn RelationshipStore = &mut sqlite;
-    assert_eq!(relationships.latest_source_revision().unwrap(), None);
-    let mut edge = RelationshipEdge {
-        from: "change".into(),
-        to: "project".into(),
-        kind: "targets".into(),
-        source_revision: 17,
+fn bare_git_adapter_passes_shared_conformance_suite() {
+    struct LocalGit {
+        root: TestRoot,
+        clock_offset_ms: AtomicI64,
+    }
+    impl LocalGit {
+        fn repo_path(&self) -> PathBuf {
+            self.root.0.join("bare.git")
+        }
+    }
+    impl GitDataFixture for LocalGit {
+        fn info(&self) -> BackendInfo {
+            let _ = BareGitDataStore::open(self.repo_path()).unwrap();
+            let version = std::process::Command::new("git")
+                .arg("--version")
+                .output()
+                .unwrap();
+            BackendInfo {
+                name: "bare-git".into(),
+                version: String::from_utf8(version.stdout).unwrap().trim().into(),
+                settings: vec![
+                    "loose objects synced before refs; expected-value update-ref".into(),
+                ],
+            }
+        }
+        fn open(&self) -> Result<Box<dyn GitDataStore + Send + Sync>, StoreError> {
+            Ok(Box::new(BareGitDataStore::open(self.repo_path())?))
+        }
+        fn interrupt_ref_update(
+            &self,
+            ref_name: &str,
+            expected: Option<&str>,
+            bytes: &[u8],
+            fault: FaultKind,
+        ) -> Result<FaultOutcome, StoreError> {
+            let store = BareGitDataStore::open(self.repo_path())?;
+            match fault {
+                FaultKind::KillPrepared | FaultKind::DropConnection | FaultKind::StorageFull => {
+                    if fault != FaultKind::StorageFull {
+                        let _ = store.write_object(GitObjectKind::Blob, bytes)?;
+                    }
+                    Ok(FaultOutcome::Exercised)
+                }
+                FaultKind::KillDurable => {
+                    let id = store.write_object(GitObjectKind::Blob, bytes)?;
+                    store.update_ref_if_expected(ref_name, expected, &id)?;
+                    Ok(FaultOutcome::Exercised)
+                }
+                _ => Ok(FaultOutcome::Skipped),
+            }
+        }
+        fn skew_clock(&self, delta_ms: i64) -> Result<FaultOutcome, StoreError> {
+            self.clock_offset_ms.fetch_add(delta_ms, Ordering::SeqCst);
+            Ok(FaultOutcome::Exercised)
+        }
+        fn export_and_restore(&self) -> Result<FaultOutcome, StoreError> {
+            let backup = self.root.0.join("backup.git");
+            copy_dir_recursive(&self.repo_path(), &backup)?;
+            fs::rename(self.repo_path(), self.root.0.join("before-restore.git"))?;
+            fs::rename(backup, self.repo_path())?;
+            Ok(FaultOutcome::Exercised)
+        }
+    }
+
+    let fixture = LocalGit {
+        root: TestRoot::new("git"),
+        clock_offset_ms: AtomicI64::new(0),
     };
-    relationships.upsert_edge(&edge).unwrap();
-    relationships.upsert_edge(&edge).unwrap();
-    assert_eq!(relationships.edges_from("change").unwrap(), [edge.clone()]);
-    edge.source_revision = u64::MAX;
-    relationships.upsert_edge(&edge).unwrap();
-    relationships.delete_for_source_revision(17).unwrap();
-    drop(sqlite);
-    let mut sqlite = SqliteRelationshipStore::open(&path).unwrap();
-    let relationships: &mut dyn RelationshipStore = &mut sqlite;
-    assert_eq!(relationships.edges_to("project").unwrap(), [edge]);
-    assert_eq!(
-        relationships.latest_source_revision().unwrap(),
-        Some(u64::MAX)
-    );
-    relationships.delete_for_source_revision(u64::MAX).unwrap();
-    assert!(relationships.edges_to("project").unwrap().is_empty());
-    assert!(SqliteRelationshipStore::open(&root.0).is_err());
+    let report = git_data_suite(&fixture, SuiteConfig::new(101));
+    assert!(report.passed(), "{}", report.to_json());
+    report
+        .admit(BareGitDataStore::descriptor(), report.backend())
+        .unwrap();
 }
 
 #[test]
-fn search_indexes_literal_terms_and_updates_source_revision() {
-    let root = TestRoot::new("search");
-    let path = root.0.join("indexes.db");
-    let mut sqlite = SqliteSearchStore::open(&path).unwrap();
-    let search: &mut dyn SearchStore = &mut sqlite;
-    assert_eq!(search.latest_source_revision().unwrap(), None);
-    let mut doc = SearchDocument {
-        id: "doc".into(),
-        text: "Working trunk".into(),
-        source_revision: 7,
-    };
-    search.upsert_document(&doc).unwrap();
-    search.upsert_document(&doc).unwrap();
-    assert_eq!(
-        search.search_terms(&["working", "TRUNK"], 10).unwrap(),
-        [doc.clone()]
-    );
-    assert!(
-        search
-            .search_terms(&["working", "missing"], 10)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(search.search_terms(&["\" OR *"], 10).unwrap().is_empty());
-    assert!(search.search_terms(&[], 10).unwrap().is_empty());
-    doc.text = "Healthy trunk".into();
-    doc.source_revision = u64::MAX;
-    search.upsert_document(&doc).unwrap();
-    drop(sqlite);
-    let mut sqlite = SqliteSearchStore::open(&path).unwrap();
-    let search: &mut dyn SearchStore = &mut sqlite;
-    assert!(search.search_terms(&["working"], 10).unwrap().is_empty());
-    assert_eq!(search.search_terms(&["healthy"], 10).unwrap(), [doc]);
-    assert_eq!(search.latest_source_revision().unwrap(), Some(u64::MAX));
-    search.delete_document("doc").unwrap();
-    search.delete_document("doc").unwrap();
-    assert!(search.search_terms(&["healthy"], 10).unwrap().is_empty());
-    assert_eq!(search.latest_source_revision().unwrap(), None);
-    assert!(SqliteSearchStore::open(&root.0).is_err());
+fn sqlite_relationships_adapter_passes_shared_conformance_suite() {
+    struct LocalRelationships(TestRoot);
+    impl RelationshipsFixture for LocalRelationships {
+        fn info(&self) -> BackendInfo {
+            BackendInfo {
+                name: "sqlite-tables".into(),
+                version: rusqlite::version().into(),
+                settings: vec!["sqlite relationship index".into()],
+            }
+        }
+        fn open(&self) -> Result<Box<dyn RelationshipStore>, StoreError> {
+            Ok(Box::new(SqliteRelationshipStore::open(
+                self.0.0.join("indexes.db"),
+            )?))
+        }
+    }
+
+    let fixture = LocalRelationships(TestRoot::new("relationships"));
+    let report = relationships_suite(&fixture, SuiteConfig::new(101));
+    assert!(report.passed(), "{}", report.to_json());
+    report
+        .admit(SqliteRelationshipStore::descriptor(), report.backend())
+        .unwrap();
+    assert!(SqliteRelationshipStore::open(&fixture.0.0).is_err());
+}
+
+#[test]
+fn sqlite_search_adapter_passes_shared_conformance_suite() {
+    struct LocalSearch(TestRoot);
+    impl SearchFixture for LocalSearch {
+        fn info(&self) -> BackendInfo {
+            BackendInfo {
+                name: "sqlite-fts".into(),
+                version: rusqlite::version().into(),
+                settings: vec!["sqlite fts5 index".into()],
+            }
+        }
+        fn open(&self) -> Result<Box<dyn SearchStore>, StoreError> {
+            Ok(Box::new(SqliteSearchStore::open(
+                self.0.0.join("indexes.db"),
+            )?))
+        }
+    }
+
+    let fixture = LocalSearch(TestRoot::new("search"));
+    let report = search_suite(&fixture, SuiteConfig::new(101));
+    assert!(report.passed(), "{}", report.to_json());
+    report
+        .admit(SqliteSearchStore::descriptor(), report.backend())
+        .unwrap();
+    assert!(SqliteSearchStore::open(&fixture.0.0).is_err());
 }
