@@ -585,3 +585,544 @@ fn chunked_gzip_rpc_bounds_wire_and_decompressed_requests() {
         );
     }
 }
+
+fn parse_http_response(raw: &str) -> (&str, std::collections::BTreeMap<String, String>, &str) {
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("missing HTTP header terminator: {raw:?}"));
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().expect("status line");
+    let mut headers = std::collections::BTreeMap::new();
+    for line in lines {
+        let (name, value) = line
+            .split_once(": ")
+            .unwrap_or_else(|| panic!("malformed header line: {line:?}"));
+        headers.insert(name.to_ascii_lowercase(), value.to_owned());
+    }
+    (status_line, headers, body)
+}
+
+fn assert_plain_text_refusal<'a>(
+    raw: &'a str,
+    expected_status: u16,
+    expected_code: &str,
+) -> (std::collections::BTreeMap<String, String>, &'a str) {
+    let (status_line, headers, body) = parse_http_response(raw);
+    assert!(
+        status_line.starts_with(&format!("HTTP/1.1 {expected_status} ")),
+        "expected status {expected_status}, got {status_line:?}\nbody: {body}"
+    );
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("text/plain; charset=utf-8"),
+        "headers: {headers:?}"
+    );
+    assert_eq!(
+        headers.get("cache-control").map(String::as_str),
+        Some("no-store"),
+        "headers: {headers:?}"
+    );
+    assert_eq!(
+        headers.get("content-length").map(String::as_str),
+        Some(body.len().to_string().as_str()),
+        "Content-Length mismatch for body {body:?}"
+    );
+    assert!(!body.is_empty());
+    assert!(
+        body.contains(&format!("error: {expected_code}\n")),
+        "expected error code {expected_code} in body:\n{body}"
+    );
+    assert!(body.contains("cause: "), "missing cause in body:\n{body}");
+    assert!(
+        body.contains("next: "),
+        "missing next step in body:\n{body}"
+    );
+    (headers, body)
+}
+
+#[test]
+fn refusal_bodies_distinguish_auth_and_receive_pack_causes_without_leaking_secrets() {
+    let temp = Temp::new();
+    init(&temp.0, "sha1");
+    let repo = temp.0.join("repo.git");
+    checked(git(&repo).args(["config", "http.receivepack", "false"]));
+
+    let expired_secret = "secret-expired-tok";
+    let wrong_repo_secret = "secret-wrong-repo-tok";
+    let readonly_secret = "secret-readonly-tok";
+    let write_secret = "secret-write-tok";
+    let bad_secret = "secret-unknown-tok";
+    let basic_bad = STANDARD.encode(format!("person:{bad_secret}"));
+
+    let mut configuration = config(
+        &temp.0,
+        json!([
+            token("tok-expired", "person", "repo", expired_secret, "read", 1),
+            token(
+                "tok-other",
+                "person",
+                "other",
+                wrong_repo_secret,
+                "read",
+                u64::MAX
+            ),
+            token(
+                "tok-ro",
+                "reader",
+                "repo",
+                readonly_secret,
+                "read",
+                u64::MAX
+            ),
+            token("tok-rw", "writer", "repo", write_secret, "write", u64::MAX),
+        ]),
+    );
+    let log_path = temp.0.join("refusals.jsonl");
+    configuration.access_log = Some(jsonl_access_log(&log_path).unwrap());
+    let server = GitHttpServer::bind(configuration).unwrap();
+
+    // 401 pre-auth: missing, bad bearer, bad basic, and nonexistent repo must be generic & identical
+    let unauth_existing = get(&server, "/repo.git/info/refs?service=git-upload-pack", "");
+    let unauth_missing = get(
+        &server,
+        "/does-not-exist.git/info/refs?service=git-upload-pack",
+        "",
+    );
+    let unauth_bad_basic = get(
+        &server,
+        "/repo.git/info/refs?service=git-upload-pack",
+        &format!("Authorization: Basic {basic_bad}\r\n"),
+    );
+    let (h1, b1) = assert_plain_text_refusal(&unauth_existing, 401, "auth_required");
+    let (_, b2) = assert_plain_text_refusal(&unauth_missing, 401, "auth_required");
+    let (_, b3) = assert_plain_text_refusal(&unauth_bad_basic, 401, "auth_required");
+    assert_eq!(
+        h1.get("www-authenticate").map(String::as_str),
+        Some("Basic realm=\"Supremal Git\"")
+    );
+    assert_eq!(b1, b2);
+    assert_eq!(b1, b3);
+
+    // 403 distinct auth & policy refusals
+    let expired_resp = get(
+        &server,
+        "/repo.git/info/refs?service=git-upload-pack",
+        &format!("Authorization: Bearer {expired_secret}\r\n"),
+    );
+    let (_, expired_body) = assert_plain_text_refusal(&expired_resp, 403, "token_expired");
+    assert!(
+        expired_body.contains("age: expired "),
+        "missing expiry age:\n{expired_body}"
+    );
+
+    let wrong_repo_resp = get(
+        &server,
+        "/repo.git/info/refs?service=git-upload-pack",
+        &format!("Authorization: Bearer {wrong_repo_secret}\r\n"),
+    );
+    let (_, wrong_repo_body) =
+        assert_plain_text_refusal(&wrong_repo_resp, 403, "forbidden_repository");
+    assert!(wrong_repo_body.contains("other") && wrong_repo_body.contains("repo"));
+
+    let readonly_resp = get(
+        &server,
+        "/repo.git/info/refs?service=git-receive-pack",
+        &format!("Authorization: Bearer {readonly_secret}\r\n"),
+    );
+    let (_, readonly_body) = assert_plain_text_refusal(&readonly_resp, 403, "forbidden_action");
+    assert!(readonly_body.contains("read"));
+
+    let policy_resp = get(
+        &server,
+        "/repo.git/info/refs?service=git-receive-pack",
+        &format!("Authorization: Bearer {write_secret}\r\n"),
+    );
+    let (_, policy_body) = assert_plain_text_refusal(&policy_resp, 403, "receive_pack_disabled");
+    assert!(policy_body.contains("http.receivepack"));
+
+    // All four 403 bodies must be distinct and leak zero secrets
+    let all_bodies = [
+        b1,
+        b3,
+        expired_body,
+        wrong_repo_body,
+        readonly_body,
+        policy_body,
+    ];
+    for (i, left) in [expired_body, wrong_repo_body, readonly_body, policy_body]
+        .iter()
+        .enumerate()
+    {
+        for (j, right) in [expired_body, wrong_repo_body, readonly_body, policy_body]
+            .iter()
+            .enumerate()
+        {
+            if i != j {
+                assert_ne!(left, right);
+            }
+        }
+    }
+
+    server.shutdown().unwrap();
+    let log = fs::read_to_string(&log_path).unwrap();
+    for secret in [
+        expired_secret,
+        wrong_repo_secret,
+        readonly_secret,
+        write_secret,
+        bad_secret,
+        &basic_bad,
+    ] {
+        assert!(!log.contains(secret), "secret leaked into access log");
+        for body in all_bodies {
+            assert!(!body.contains(secret), "secret leaked into HTTP body");
+        }
+    }
+
+    let entries: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for code in [
+        "auth_required",
+        "token_expired",
+        "forbidden_repository",
+        "forbidden_action",
+        "receive_pack_disabled",
+    ] {
+        assert!(
+            entries.iter().any(|entry| {
+                entry["outcome"] == "rejected"
+                    && entry["error_code"] == code
+                    && entry["error_detail"]
+                        .as_str()
+                        .is_some_and(|detail| !detail.is_empty())
+            }),
+            "missing JSONL log entry for error_code={code}: {entries:?}"
+        );
+    }
+}
+
+#[test]
+fn refusal_bodies_report_limits_framing_headers_and_staging_capacity() {
+    let temp = Temp::new();
+    init(&temp.0, "sha1");
+    let mut configuration = config(
+        &temp.0,
+        json!([
+            token("r1", "user-one", "repo", "test-u1", "read", u64::MAX),
+            token("r2", "user-two", "repo", "test-u2", "read", u64::MAX),
+            token(
+                "missing",
+                "user-missing",
+                "missing",
+                "test-missing",
+                "read",
+                u64::MAX
+            ),
+        ]),
+    );
+    configuration.limits.max_concurrent_per_user = 1;
+    configuration.limits.max_request_body_bytes = 128;
+    configuration.limits.max_transfer_duration_ms = 2500;
+    let log_path = temp.0.join("limits.jsonl");
+    configuration.access_log = Some(jsonl_access_log(&log_path).unwrap());
+    let server = GitHttpServer::bind(configuration).unwrap();
+
+    // 404 route not found & repository not found (no host path leakage)
+    let route_404 = get(&server, "/not-a-git-route", "");
+    assert_plain_text_refusal(&route_404, 404, "route_not_found");
+    let repo_404 = get(
+        &server,
+        "/missing.git/info/refs?service=git-upload-pack",
+        "Authorization: Bearer test-missing\r\n",
+    );
+    let (_, repo_404_body) = assert_plain_text_refusal(&repo_404, 404, "repository_not_found");
+    assert!(!repo_404_body.contains(&temp.0.to_string_lossy().to_string()));
+
+    let auth = "Authorization: Bearer test-u1\r\n";
+
+    // 400 malformed Git-Protocol & duplicate header
+    let bad_proto = String::from_utf8(exchange(
+        &server,
+        format!(
+            "GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: test\r\n{auth}Git-Protocol: version=99\r\n\r\n"
+        )
+        .as_bytes(),
+    ))
+    .unwrap();
+    assert_plain_text_refusal(&bad_proto, 400, "bad_request_git_protocol");
+
+    let dup_hdr = String::from_utf8(exchange(
+        &server,
+        b"GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+    ))
+    .unwrap();
+    assert_plain_text_refusal(&dup_hdr, 400, "bad_request_duplicate_header");
+
+    // 411 missing Content-Length / Transfer-Encoding
+    let no_len = String::from_utf8(exchange(
+        &server,
+        format!(
+            "POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: test\r\n{auth}Content-Type: application/x-git-upload-pack-request\r\n\r\n"
+        )
+        .as_bytes(),
+    ))
+    .unwrap();
+    assert_plain_text_refusal(&no_len, 411, "length_required");
+
+    // 413 body too large (Content-Length)
+    let too_large = String::from_utf8(exchange(
+        &server,
+        format!(
+            "POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: test\r\n{auth}Content-Type: application/x-git-upload-pack-request\r\nContent-Length: 200\r\n\r\n"
+        )
+        .as_bytes(),
+    ))
+    .unwrap();
+    let (_, too_large_body) = assert_plain_text_refusal(&too_large, 413, "body_too_large");
+    assert!(too_large_body.contains("128"));
+
+    // 415 unsupported Content-Type and Content-Encoding
+    let bad_ct = String::from_utf8(exchange(
+        &server,
+        format!(
+            "POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: test\r\n{auth}Content-Type: application/json\r\nContent-Length: 0\r\n\r\n"
+        )
+        .as_bytes(),
+    ))
+    .unwrap();
+    assert_plain_text_refusal(&bad_ct, 415, "unsupported_media_type");
+
+    let bad_ce = String::from_utf8(exchange(
+        &server,
+        format!(
+            "POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: test\r\n{auth}Content-Type: application/x-git-upload-pack-request\r\nContent-Encoding: br\r\nContent-Length: 0\r\n\r\n"
+        )
+        .as_bytes(),
+    ))
+    .unwrap();
+    assert_plain_text_refusal(&bad_ce, 415, "unsupported_content_encoding");
+
+    // 417 unsupported Expect
+    let bad_expect = String::from_utf8(exchange(
+        &server,
+        format!(
+            "POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: test\r\n{auth}Content-Type: application/x-git-upload-pack-request\r\nExpect: something-else\r\nContent-Length: 0\r\n\r\n"
+        )
+        .as_bytes(),
+    ))
+    .unwrap();
+    assert_plain_text_refusal(&bad_expect, 417, "expectation_failed");
+
+    // 431 too many headers and oversized headers
+    let mut many_headers =
+        String::from("GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: test\r\n");
+    for idx in 0..50 {
+        many_headers.push_str(&format!("X-H-{idx}: val\r\n"));
+    }
+    many_headers.push_str("\r\n");
+    let too_many = String::from_utf8(exchange(&server, many_headers.as_bytes())).unwrap();
+    assert_plain_text_refusal(&too_many, 431, "too_many_headers");
+
+    let huge_headers = format!(
+        "GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: test\r\nX-Pad: {}\r\n\r\n",
+        "a".repeat(17 * 1024)
+    );
+    let oversized = String::from_utf8(exchange(&server, huge_headers.as_bytes())).unwrap();
+    assert_plain_text_refusal(&oversized, 431, "headers_too_large");
+
+    // Hold a connection for user-one that stages 100 bytes out of 128 shared budget and waits
+    let mut held = BufReader::new(connect(&server));
+    held.get_mut()
+        .write_all(
+            format!(
+                "POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: test\r\n{auth}Content-Type: application/x-git-upload-pack-request\r\nExpect: 100-continue\r\nContent-Length: 101\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut interim = String::new();
+    held.read_line(&mut interim).unwrap();
+    assert_eq!(interim, "HTTP/1.1 100 Continue\r\n");
+    // Send 100 of 101 bytes so server reserves 100 bytes of shared staging and blocks waiting for byte 101
+    held.get_mut().write_all(&[b'x'; 100]).unwrap();
+    held.get_mut().flush().unwrap();
+
+    // 429 concurrency limit for user-one with Retry-After
+    let limited = get(&server, "/repo.git/info/refs?service=git-upload-pack", auth);
+    let (h429, b429) = assert_plain_text_refusal(&limited, 429, "concurrency_limit_exceeded");
+    assert!(
+        h429.contains_key("retry-after"),
+        "missing Retry-After on 429"
+    );
+    assert!(b429.contains("1 concurrent"));
+
+    // 503 shared staging capacity exceeded for user-two with Retry-After
+    let mut staging_req = b"POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer test-u2\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Length: 64\r\n\r\n".to_vec();
+    staging_req.extend([b'y'; 64]);
+    let staging_resp = String::from_utf8(exchange(&server, &staging_req)).unwrap();
+    let (h503, b503) = assert_plain_text_refusal(&staging_resp, 503, "staging_capacity_exceeded");
+    assert!(
+        h503.contains_key("retry-after"),
+        "missing Retry-After on 503"
+    );
+    assert!(b503.contains("128"));
+
+    drop(held);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn git_subprocess_stderr_is_logged_and_hidden_from_http_500_bodies() {
+    let temp = Temp::new();
+    init(&temp.0, "sha1");
+    let repo = temp.0.join("repo.git");
+    checked(git(&repo).args(["config", "http.receivepack", "not-a-bool"]));
+
+    let mut configuration = config(
+        &temp.0,
+        json!([token(
+            "writer",
+            "writer",
+            "repo",
+            "test-stderr",
+            "write",
+            u64::MAX
+        )]),
+    );
+    let log_path = temp.0.join("stderr.jsonl");
+    configuration.access_log = Some(jsonl_access_log(&log_path).unwrap());
+    let server = GitHttpServer::bind(configuration).unwrap();
+
+    // Trigger git config failure (invalid boolean value for http.receivepack)
+    let auth = "Authorization: Bearer test-stderr\r\n";
+    let config_err = get(
+        &server,
+        "/repo.git/info/refs?service=git-receive-pack",
+        auth,
+    );
+    let (_, config_body) =
+        assert_plain_text_refusal(&config_err, 500, "receive_pack_config_failed");
+    assert!(!config_body.contains("not-a-bool"));
+    assert!(!config_body.contains("fatal:"));
+    assert!(!config_body.contains(&temp.0.to_string_lossy().to_string()));
+
+    // Corrupt repo config so git upload-pack fails on stderr with no stdout
+    fs::write(repo.join("config"), "[broken\n").unwrap();
+    let upload_err = get(&server, "/repo.git/info/refs?service=git-upload-pack", auth);
+    let (_, upload_body) = assert_plain_text_refusal(&upload_err, 500, "git_output_failed");
+    assert!(!upload_body.contains("bad config"));
+    assert!(!upload_body.contains("fatal:"));
+    assert!(!upload_body.contains(&temp.0.to_string_lossy().to_string()));
+
+    server.shutdown().unwrap();
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(!log.contains("test-stderr"));
+    let entries: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        entries.iter().any(|entry| {
+            entry["status"] == 500
+                && entry["outcome"] == "rejected"
+                && entry["error_code"] == "receive_pack_config_failed"
+                && entry["error_detail"].as_str().is_some_and(|detail| {
+                    detail.contains("not-a-bool") || detail.contains("boolean")
+                })
+        }),
+        "expected git config stderr in JSONL log: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|entry| {
+            entry["status"] == 500
+                && entry["outcome"] == "rejected"
+                && entry["error_code"] == "git_output_failed"
+                && entry["error_detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("bad config"))
+        }),
+        "expected git upload-pack stderr in JSONL log: {entries:?}"
+    );
+}
+
+#[test]
+fn tls_handshake_failure_logs_error_code_and_detail() {
+    let temp = Temp::new();
+    init(&temp.0, "sha1");
+    let mut configuration = config(&temp.0, json!([]));
+    configuration.tls = Some(generate_tls(&temp.0));
+    let log_path = temp.0.join("tls.jsonl");
+    configuration.access_log = Some(jsonl_access_log(&log_path).unwrap());
+    let server = GitHttpServer::bind(configuration).unwrap();
+
+    let mut conn = connect(&server);
+    let _ = conn.write_all(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n");
+    let mut sink = Vec::new();
+    let _ = conn.read_to_end(&mut sink);
+    drop(conn);
+
+    server.shutdown().unwrap();
+    let log = fs::read_to_string(&log_path).unwrap();
+    let entries: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        entries.iter().any(|entry| {
+            entry["outcome"] == "tls_failed"
+                && entry["error_code"] == "tls_handshake_failed"
+                && entry["error_detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("Git TLS handshake failed"))
+        }),
+        "expected tls_failed entry with error_code and error_detail: {entries:?}"
+    );
+}
+
+#[test]
+fn timeout_refusal_returns_408_plain_text_and_logs_cause() {
+    let temp = Temp::new();
+    init(&temp.0, "sha1");
+    let mut configuration = config(
+        &temp.0,
+        json!([token(
+            "reader",
+            "reader",
+            "repo",
+            "test-timeout",
+            "read",
+            u64::MAX
+        )]),
+    );
+    configuration.limits.io_timeout_ms = 200;
+    let log_path = temp.0.join("timeout.jsonl");
+    configuration.access_log = Some(jsonl_access_log(&log_path).unwrap());
+    let server = GitHttpServer::bind(configuration).unwrap();
+
+    let mut conn = connect(&server);
+    conn.write_all(b"GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: test\r\n")
+        .unwrap();
+    let mut response = String::new();
+    conn.read_to_string(&mut response).unwrap();
+    assert_plain_text_refusal(&response, 408, "request_timeout");
+
+    server.shutdown().unwrap();
+    let log = fs::read_to_string(&log_path).unwrap();
+    let entries: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        entries.iter().any(|entry| {
+            entry["status"] == 408
+                && entry["outcome"] == "rejected"
+                && entry["error_code"] == "request_timeout"
+                && entry["error_detail"]
+                    .as_str()
+                    .is_some_and(|detail| !detail.is_empty())
+        }),
+        "expected 408 timeout entry with error_code and error_detail: {entries:?}"
+    );
+}

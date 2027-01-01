@@ -138,6 +138,8 @@ pub struct GitAccessLogEntry<'a> {
     pub bytes_out: u64,
     pub duration_ms: u64,
     pub outcome: &'static str,
+    pub error_code: Option<&'a str>,
+    pub error_detail: Option<&'a str>,
 }
 
 #[cfg(test)]

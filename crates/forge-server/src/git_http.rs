@@ -15,7 +15,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ctutils::CtEq;
 use forge_core::git_http::{
-    GitAccessLogEntry, GitAccessToken, GitAction, GitHttpRoute, GitTransferLimits,
+    GitAccessLogEntry, GitAccessToken, GitAction, GitAuthError, GitHttpRoute, GitTransferLimits,
     authorize_git_request, parse_git_http_route, validate_repo_path,
 };
 use native_tls::{Identity, Protocol, TlsAcceptor};
@@ -26,6 +26,8 @@ use self::http::{Fault, RESPONSE_OVERHEAD, RESPONSE_PAYLOAD, RESPONSE_PREFIX, Re
 const MAX_CONNECTIONS: usize = 64;
 const MAX_PRE_AUTH_CONNECTIONS: usize = 16;
 const POLL: Duration = Duration::from_millis(5);
+const MAX_STDERR_BYTES: usize = 4 * 1024;
+const RETRY_AFTER_SECS: u64 = 5;
 
 pub struct TlsConfig(TlsAcceptor);
 
@@ -194,7 +196,7 @@ pub fn jsonl_access_log(path: impl AsRef<Path>) -> io::Result<AccessLogger> {
 pub fn jsonl_access_writer(writer: impl Write + Send + 'static) -> AccessLogger {
     let writer = Mutex::new(writer);
     Arc::new(move |entry| {
-        let line = json!({
+        let mut line = json!({
             "timestamp_ms": entry.timestamp_ms,
             "remote_addr": entry.remote_addr,
             "user": entry.user,
@@ -208,6 +210,12 @@ pub fn jsonl_access_writer(writer: impl Write + Send + 'static) -> AccessLogger 
             "duration_ms": entry.duration_ms,
             "outcome": entry.outcome,
         });
+        if let Some(code) = entry.error_code {
+            line["error_code"] = Value::String(code.to_owned());
+        }
+        if let Some(detail) = entry.error_detail {
+            line["error_detail"] = Value::String(detail.to_owned());
+        }
         if writeln!(writer.lock().unwrap(), "{line}").is_err() {
             eprintln!("sup serve: could not write Git access log");
         }
@@ -362,8 +370,21 @@ impl<'a> UserTransfer<'a> {
     fn acquire(state: &'a State, user: &'a str) -> http::Result<Self> {
         let mut users = state.users.lock().unwrap();
         let count = users.entry(user.to_owned()).or_default();
-        if *count >= state.config.limits.max_concurrent_per_user {
-            return Err(Fault(429));
+        let limit = state.config.limits.max_concurrent_per_user;
+        if *count >= limit {
+            return Err(Fault::new(
+                429,
+                "concurrency_limit_exceeded",
+                format!(
+                    "User already has {limit} concurrent Git transfer(s), which is the maximum allowed."
+                ),
+                "Wait for an active Git transfer to finish, retry later, or raise --max-concurrent-per-user.",
+            )
+            .with_source("user_transfer_quota")
+            .with_retry_after(RETRY_AFTER_SECS)
+            .with_detail(format!(
+                "user '{user}' reached max_concurrent_per_user limit ({limit})"
+            )));
         }
         *count += 1;
         Ok(Self {
@@ -387,6 +408,7 @@ impl Drop for UserTransfer<'_> {
 #[derive(Default)]
 struct Transfer {
     child: Mutex<Option<Child>>,
+    stderr: Mutex<Option<JoinHandle<String>>>,
     cancelled: AtomicBool,
 }
 
@@ -401,40 +423,103 @@ impl Transfer {
     fn start(&self, mut command: Command) -> http::Result<std::process::ChildStdout> {
         let mut slot = self.child.lock().unwrap();
         if self.cancelled.load(Ordering::Relaxed) {
-            return Err(Fault(408));
+            return Err(Fault::new(
+                408,
+                "transfer_cancelled",
+                "Transfer exceeded the maximum transfer duration or was cancelled by server shutdown.",
+                "Retry the Git operation or increase --transfer-timeout-secs on the server.",
+            )
+            .with_source("transfer_deadline"));
         }
-        let mut child = command.spawn().map_err(|_| Fault(500))?;
+        let mut child = command.spawn().map_err(|error| {
+            Fault::new(
+                500,
+                "git_spawn_failed",
+                "Server failed to start the Git subprocess.",
+                "Retry the request or inspect the server access log and Git installation.",
+            )
+            .with_source("git_subprocess")
+            .with_detail(format!("failed to spawn git subprocess: {error}"))
+        })?;
         let stdout = child.stdout.take().expect("Git stdout is piped");
+        let stderr = child.stderr.take().expect("Git stderr is piped");
+        let stderr_thread = match thread::Builder::new()
+            .name("sup-git-stderr".into())
+            .spawn(move || drain_bounded_stderr(stderr, MAX_STDERR_BYTES))
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Fault::new(
+                    500,
+                    "git_stderr_reader_failed",
+                    "Server failed to start the Git diagnostic reader.",
+                    "Retry the request or inspect the server access log.",
+                )
+                .with_source("git_subprocess")
+                .with_detail(format!("failed to spawn git stderr reader: {error}")));
+            }
+        };
         *slot = Some(child);
+        *self.stderr.lock().unwrap() = Some(stderr_thread);
         Ok(stdout)
     }
 
-    fn finish(&self) -> http::Result<()> {
-        if self.wait()?.success() {
+    fn finish(&self, service: &str) -> http::Result<()> {
+        let (status, stderr) = self.wait()?;
+        if status.success() {
             Ok(())
         } else {
-            Err(Fault(500))
+            Err(git_subprocess_fault(
+                service,
+                status,
+                &stderr,
+                "git_subprocess_failed",
+                "Git subprocess exited with an error.",
+            ))
         }
     }
 
-    fn wait(&self) -> http::Result<ExitStatus> {
-        loop {
+    fn wait(&self) -> http::Result<(ExitStatus, String)> {
+        let status = loop {
             {
                 let mut child = self.child.lock().unwrap();
-                if let Some(status) = child.as_mut().unwrap().try_wait().map_err(|_| Fault(500))? {
+                if let Some(status) = child.as_mut().unwrap().try_wait().map_err(|error| {
+                    Fault::new(
+                        500,
+                        "git_wait_failed",
+                        "Server failed while waiting for the Git subprocess.",
+                        "Inspect the server access log and retry the request.",
+                    )
+                    .with_source("git_subprocess")
+                    .with_detail(format!("failed waiting on git subprocess: {error}"))
+                })? {
                     child.take();
-                    return Ok(status);
+                    break status;
                 }
             }
             thread::park_timeout(POLL);
-        }
+        };
+        let stderr = self.take_stderr();
+        Ok((status, stderr))
     }
 
-    fn reap(&self) {
+    fn take_stderr(&self) -> String {
+        self.stderr
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default()
+    }
+
+    fn reap(&self) -> String {
         self.cancel();
         if let Some(mut child) = self.child.lock().unwrap().take() {
             let _ = child.wait();
         }
+        self.take_stderr()
     }
 }
 
@@ -451,7 +536,23 @@ impl StagingReservation<'_> {
             let next = used
                 .checked_add(bytes)
                 .filter(|&next| next <= self.limit)
-                .ok_or(Fault(503))?;
+                .ok_or_else(|| {
+                    Fault::new(
+                        503,
+                        "staging_capacity_exceeded",
+                        format!(
+                            "Shared server request staging capacity ({} bytes) is full.",
+                            self.limit
+                        ),
+                        "Wait for concurrent uploads to finish and retry the Git request.",
+                    )
+                    .with_source("staging_budget")
+                    .with_retry_after(RETRY_AFTER_SECS)
+                    .with_detail(format!(
+                        "shared staging budget exhausted ({used} + {bytes} > {} bytes)",
+                        self.limit
+                    ))
+                })?;
             match self
                 .total
                 .compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed)
@@ -485,13 +586,36 @@ fn staging_reservations_share_a_limit_and_release_on_drop() {
     let mut second = reservation();
     first.reserve(80).unwrap();
     second.reserve(48).unwrap();
-    assert!(matches!(second.reserve(1), Err(Fault(503))));
+    let err = second.reserve(1).unwrap_err();
+    assert_eq!(err.status, 503);
+    assert_eq!(err.code, "staging_capacity_exceeded");
+    assert!(err.retry_after_secs.is_some());
     drop(reservation());
-    assert!(matches!(second.reserve(1), Err(Fault(503))));
+    let err = second.reserve(1).unwrap_err();
+    assert_eq!(err.status, 503);
     drop(first);
     second.reserve(80).unwrap();
     drop(second);
     assert_eq!(total.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn drain_bounded_stderr_caps_and_drains_verbose_output() {
+    let verbose = "e".repeat(MAX_STDERR_BYTES + 2048);
+    let captured = drain_bounded_stderr(verbose.as_bytes(), MAX_STDERR_BYTES);
+    assert!(captured.ends_with("...[truncated]"));
+    assert!(captured.len() <= MAX_STDERR_BYTES + "...[truncated]".len());
+}
+
+#[cfg(test)]
+#[test]
+fn format_age_ms_formats_human_readable_durations() {
+    assert_eq!(format_age_ms(0), "0s");
+    assert_eq!(format_age_ms(45_000), "45s");
+    assert_eq!(format_age_ms(125_000), "2m 5s");
+    assert_eq!(format_age_ms(3_660_000), "1h 1m");
+    assert_eq!(format_age_ms(90_000_000), "1d 1h");
 }
 
 fn serve(socket: TcpStream, peer: SocketAddr, state: &State, permit: PreAuthPermit) {
@@ -510,7 +634,11 @@ fn serve(socket: TcpStream, peer: SocketAddr, state: &State, permit: PreAuthPerm
         bytes_out: 0,
         duration_ms: 0,
         outcome: "connection_closed",
+        error_code: None,
+        error_detail: None,
     };
+    let mut error_code: Option<&'static str> = None;
+    let mut error_detail: Option<String> = None;
     let timeout = Duration::from_millis(state.config.limits.io_timeout_ms);
     let mut staging = StagingReservation {
         total: &state.staged_bytes,
@@ -518,65 +646,93 @@ fn serve(socket: TcpStream, peer: SocketAddr, state: &State, permit: PreAuthPerm
         reserved: 0,
     };
     let transfer = Transfer::default();
-    if let Ok(interrupt) = socket.try_clone() {
-        let duration = Duration::from_millis(state.config.limits.max_transfer_duration_ms);
-        let (done, wait) = mpsc::channel::<()>();
-        thread::scope(|scope| {
-            let transfer = &transfer;
-            scope.spawn(move || {
-                loop {
-                    let remaining = duration.saturating_sub(start.elapsed());
-                    if remaining.is_zero() || state.stop.load(Ordering::Relaxed) {
-                        let _ = interrupt.shutdown(Shutdown::Both);
-                        transfer.cancel();
-                        break;
+    match socket.try_clone() {
+        Ok(interrupt) => {
+            let duration = Duration::from_millis(state.config.limits.max_transfer_duration_ms);
+            let (done, wait) = mpsc::channel::<()>();
+            thread::scope(|scope| {
+                let transfer = &transfer;
+                scope.spawn(move || {
+                    loop {
+                        let remaining = duration.saturating_sub(start.elapsed());
+                        if remaining.is_zero() || state.stop.load(Ordering::Relaxed) {
+                            let _ = interrupt.shutdown(Shutdown::Both);
+                            transfer.cancel();
+                            break;
+                        }
+                        if wait.recv_timeout(remaining.min(Duration::from_millis(100)))
+                            != Err(mpsc::RecvTimeoutError::Timeout)
+                        {
+                            break;
+                        }
                     }
-                    if wait.recv_timeout(remaining.min(Duration::from_millis(100)))
-                        != Err(mpsc::RecvTimeoutError::Timeout)
-                    {
-                        break;
+                });
+                match Stream::open(socket, state.config.tls.as_ref(), start, duration, timeout) {
+                    Ok(mut stream) => {
+                        let result = handle(
+                            &mut stream,
+                            state,
+                            transfer,
+                            &mut entry,
+                            permit,
+                            &mut staging,
+                        );
+                        if let Err(fault) = result {
+                            if entry.status == 0 {
+                                entry.status = fault.status;
+                                let _ = stream.error(&fault);
+                            }
+                            entry.outcome = if entry.status == 200 {
+                                "interrupted"
+                            } else {
+                                "rejected"
+                            };
+                            error_code = Some(fault.code);
+                            error_detail = Some(sanitize_log_detail(&fault.log_detail()));
+                        } else {
+                            entry.outcome = "served";
+                        }
+                        stream.close();
+                    }
+                    Err(error) => {
+                        entry.outcome = "tls_failed";
+                        error_code = Some("tls_handshake_failed");
+                        error_detail = Some(sanitize_log_detail(&error.to_string()));
                     }
                 }
+                drop(done);
             });
-            if let Ok(mut stream) =
-                Stream::open(socket, state.config.tls.as_ref(), start, duration, timeout)
-            {
-                let result = handle(
-                    &mut stream,
-                    state,
-                    transfer,
-                    &mut entry,
-                    permit,
-                    &mut staging,
-                );
-                if let Err(Fault(status)) = result {
-                    if entry.status == 0 {
-                        entry.status = status;
-                        let _ = stream.error(status);
-                    }
-                    entry.outcome = if entry.status == 200 {
-                        "interrupted"
-                    } else {
-                        "rejected"
-                    };
-                } else {
-                    entry.outcome = "served";
+            if transfer.cancelled.load(Ordering::Relaxed) {
+                if entry.status == 0 {
+                    entry.status = 408;
                 }
-                stream.close();
-            } else {
-                entry.outcome = "tls_failed";
+                entry.outcome = "cancelled";
+                if error_code.is_none() {
+                    error_code = Some("transfer_cancelled");
+                }
+                if error_detail.is_none() {
+                    error_detail = Some(if state.stop.load(Ordering::Relaxed) {
+                        "transfer cancelled due to server shutdown".to_owned()
+                    } else {
+                        format!(
+                            "transfer exceeded max_transfer_duration_ms ({} ms)",
+                            state.config.limits.max_transfer_duration_ms
+                        )
+                    });
+                }
             }
-            drop(done);
-        });
-        if transfer.cancelled.load(Ordering::Relaxed) {
-            if entry.status == 0 {
-                entry.status = 408;
-            }
-            entry.outcome = "cancelled";
+            let _ = transfer.reap();
         }
-        transfer.reap();
+        Err(error) => {
+            error_code = Some("connection_init_failed");
+            error_detail = Some(sanitize_log_detail(&format!(
+                "failed to clone client socket: {error}"
+            )));
+        }
     }
     drop(staging);
+    entry.error_code = error_code;
+    entry.error_detail = error_detail.as_deref();
     entry.duration_ms = millis(start.elapsed());
     if let Some(log) = &state.config.access_log {
         log(&entry);
@@ -593,7 +749,15 @@ fn handle<'a>(
 ) -> http::Result<()> {
     let mut buffered = BufReader::new(&mut *stream);
     let request = Request::read(&mut buffered)?;
-    let route = parse_git_http_route(&request.method, &request.target).ok_or(Fault(404))?;
+    let route = parse_git_http_route(&request.method, &request.target).ok_or_else(|| {
+        Fault::new(
+            404,
+            "route_not_found",
+            "Request does not match a supported Smart HTTP Git endpoint.",
+            "Use a valid Smart HTTP Git URL such as /<repo>.git/info/refs?service=git-upload-pack.",
+        )
+        .with_source("request_target")
+    })?;
     let (repo, action) = route.scope();
     let advertise = matches!(route, GitHttpRoute::InfoRefs { .. });
     entry.service = Some(action.service());
@@ -613,13 +777,15 @@ fn handle<'a>(
         .config
         .tokens
         .authenticate(request.header("authorization"))
-        .ok_or(Fault(401))?;
+        .ok_or_else(auth_required_fault)?;
     let scope = token.scope();
     entry.user = Some(scope.user);
     if scope.repo == repo {
         entry.repo = Some(scope.repo);
     }
-    authorize_git_request(Some(&scope), repo, action, now_ms()).map_err(|_| Fault(403))?;
+    let now = now_ms();
+    authorize_git_request(Some(&scope), repo, action, now)
+        .map_err(|error| auth_error_fault(error, &scope, repo, now))?;
     buffered.get_mut().authenticated().map_err(Fault::io)?;
     drop(permit);
     let _permit = UserTransfer::acquire(state, scope.user)?;
@@ -638,17 +804,44 @@ fn handle<'a>(
                 .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
                 .map_err(Fault::io)?;
         }
-        let mut input = tempfile::tempfile().map_err(|_| Fault(500))?;
+        let mut input = tempfile::tempfile().map_err(|error| {
+            Fault::new(
+                500,
+                "staging_io_error",
+                "Server failed to stage the Git request body.",
+                "Retry the request or inspect the server access log and disk space.",
+            )
+            .with_source("staging_storage")
+            .with_detail(format!("failed to create staging tempfile: {error}"))
+        })?;
         body.copy(
             &mut buffered,
             limits.max_request_body_bytes,
             &mut entry.bytes_in,
             |bytes| {
                 staging.reserve(bytes.len() as u64)?;
-                input.write_all(bytes).map_err(|_| Fault(500))
+                input.write_all(bytes).map_err(|error| {
+                    Fault::new(
+                        500,
+                        "staging_io_error",
+                        "Server failed to stage the Git request body.",
+                        "Retry the request or inspect the server access log and disk space.",
+                    )
+                    .with_source("staging_storage")
+                    .with_detail(format!("failed writing staging tempfile: {error}"))
+                })
             },
         )?;
-        input.rewind().map_err(|_| Fault(500))?;
+        input.rewind().map_err(|error| {
+            Fault::new(
+                500,
+                "staging_io_error",
+                "Server failed to rewind the staged Git request body.",
+                "Retry the request or inspect the server access log.",
+            )
+            .with_source("staging_storage")
+            .with_detail(format!("failed rewinding staging tempfile: {error}"))
+        })?;
         command.stdin(Stdio::from(input));
         if action == GitAction::Write {
             check_receive_pack(&path, transfer)?;
@@ -657,14 +850,22 @@ fn handle<'a>(
     let mut stdout = transfer.start(command)?;
     let mut frame = [0; RESPONSE_PAYLOAD + RESPONSE_OVERHEAD];
     let payload = RESPONSE_PREFIX..RESPONSE_PREFIX + RESPONSE_PAYLOAD;
-    let first = stdout
-        .read(&mut frame[payload.clone()])
-        .map_err(|_| Fault(500))?;
+    let first = stdout.read(&mut frame[payload.clone()]).map_err(|error| {
+        let stderr = transfer.reap();
+        git_output_fault(action.service(), error, &stderr)
+    })?;
     if first == 0 && advertise {
-        return Err(Fault(500));
+        let (status, stderr) = transfer.wait()?;
+        return Err(git_subprocess_fault(
+            action.service(),
+            status,
+            &stderr,
+            "git_output_failed",
+            "Git subprocess produced no ref advertisement output.",
+        ));
     }
     if first == 0 {
-        transfer.finish()?;
+        transfer.finish(action.service())?;
         stream.success(action, advertise)?;
         entry.status = 200;
         return stream.end_chunks();
@@ -679,12 +880,75 @@ fn handle<'a>(
     let mut count = first;
     while count != 0 {
         stream.response_chunk(&mut frame, count, &mut entry.bytes_out)?;
-        count = stdout
-            .read(&mut frame[payload.clone()])
-            .map_err(|_| Fault(500))?;
+        count = stdout.read(&mut frame[payload.clone()]).map_err(|error| {
+            let stderr = transfer.reap();
+            git_output_fault(action.service(), error, &stderr)
+        })?;
     }
-    transfer.finish()?;
+    transfer.finish(action.service())?;
     stream.end_chunks()
+}
+
+fn auth_required_fault() -> Fault {
+    Fault::new(
+        401,
+        "auth_required",
+        "Authentication is required for Git HTTP access, or the provided credentials are invalid.",
+        "Provide a valid Git access token using HTTP Basic or Bearer authentication.",
+    )
+    .with_source("authorization")
+    .with_detail("missing or unrecognized Authorization credentials")
+}
+
+fn auth_error_fault(
+    error: GitAuthError,
+    scope: &GitAccessToken<'_>,
+    repo: &str,
+    now_ms: u64,
+) -> Fault {
+    match error {
+        GitAuthError::Unauthorized => auth_required_fault(),
+        GitAuthError::Expired => {
+            let age = format_age_ms(now_ms.saturating_sub(scope.expires_at_ms));
+            Fault::new(
+                403,
+                "token_expired",
+                "Git access token has expired.",
+                "Issue a new Git access token with a future expiration and retry.",
+            )
+            .with_source(format!("token '{}'", scope.id))
+            .with_age(format!("expired {age} ago"))
+            .with_detail(format!(
+                "token '{}' expired {age} ago (expires_at_ms={})",
+                scope.id, scope.expires_at_ms
+            ))
+        }
+        GitAuthError::ForbiddenRepository => Fault::new(
+            403,
+            "forbidden_repository",
+            format!(
+                "Git access token is scoped to '{}' and cannot access '{}'.",
+                scope.repo, repo
+            ),
+            "Use a token scoped to the target repository or verify the remote URL.",
+        )
+        .with_source(format!("token '{}'", scope.id))
+        .with_detail(format!(
+            "token '{}' scoped to '{}' cannot access '{}'",
+            scope.id, scope.repo, repo
+        )),
+        GitAuthError::ForbiddenAction => Fault::new(
+            403,
+            "forbidden_action",
+            "Git access token only allows read access; write access (git-receive-pack) is forbidden.",
+            "Use a token with allowed_action set to 'write' to push to this repository.",
+        )
+        .with_source(format!("token '{}'", scope.id))
+        .with_detail(format!(
+            "token '{}' allows read only; denied write for '{}'",
+            scope.id, repo
+        )),
+    }
 }
 
 fn repository(root: &Path, repo: &str) -> http::Result<PathBuf> {
@@ -694,7 +958,14 @@ fn repository(root: &Path, repo: &str) -> http::Result<PathBuf> {
         || !path.join("objects").is_dir()
         || !path.join("refs").is_dir()
     {
-        return Err(Fault(404));
+        return Err(Fault::new(
+            404,
+            "repository_not_found",
+            format!("Git repository '{repo}' was not found on this server."),
+            "Verify the repository path or initialize a bare Git repository on the server.",
+        )
+        .with_source("repository_store")
+        .with_detail(format!("bare Git repository '{repo}' not found or invalid")));
     }
     Ok(path)
 }
@@ -719,7 +990,7 @@ fn repository_git(path: &Path) -> Command {
         .current_dir(path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     git
 }
 
@@ -735,14 +1006,149 @@ fn check_receive_pack(path: &Path, transfer: &Transfer) -> http::Result<()> {
     ]);
     let stdout = transfer.start(command)?;
     let mut value = String::new();
-    stdout
-        .take(8)
-        .read_to_string(&mut value)
-        .map_err(|_| Fault(500))?;
-    match (transfer.wait()?.code(), value.trim()) {
+    stdout.take(8).read_to_string(&mut value).map_err(|error| {
+        let stderr = transfer.reap();
+        git_output_fault("git config", error, &stderr)
+    })?;
+    let (status, stderr) = transfer.wait()?;
+    match (status.code(), value.trim()) {
         (Some(0), "true") | (Some(1), "") => Ok(()),
-        (Some(0), "false") => Err(Fault(403)),
-        _ => Err(Fault(500)),
+        (Some(0), "false") => Err(Fault::new(
+            403,
+            "receive_pack_disabled",
+            "Pushes are disabled for this repository by its Git configuration (http.receivepack=false).",
+            "Enable http.receivepack in the repository configuration on the server or push to a writable repository.",
+        )
+        .with_source("git config http.receivepack")
+        .with_detail("repository git config http.receivepack is false")),
+        _ => Err(git_subprocess_fault(
+            "git config http.receivepack",
+            status,
+            &stderr,
+            "receive_pack_config_failed",
+            "Server could not read repository http.receivepack configuration.",
+        )),
+    }
+}
+
+fn git_subprocess_fault(
+    command: &str,
+    status: ExitStatus,
+    stderr: &str,
+    code: &'static str,
+    cause: &'static str,
+) -> Fault {
+    let status_text = format_exit_status(status);
+    let detail = if stderr.is_empty() {
+        format!("{command} failed ({status_text})")
+    } else {
+        format!("{command} failed ({status_text}): {stderr}")
+    };
+    Fault::new(
+        500,
+        code,
+        cause,
+        "Inspect the server access log for Git stderr diagnostics and verify the repository state.",
+    )
+    .with_source("git_subprocess")
+    .with_detail(detail)
+}
+
+fn git_output_fault(command: &str, error: io::Error, stderr: &str) -> Fault {
+    let detail = if stderr.is_empty() {
+        format!("failed reading stdout from {command}: {error}")
+    } else {
+        format!("failed reading stdout from {command}: {error}; stderr: {stderr}")
+    };
+    Fault::new(
+        500,
+        "git_output_failed",
+        "Git subprocess produced unreadable output.",
+        "Inspect the server access log for Git stderr diagnostics and verify the repository state.",
+    )
+    .with_source("git_subprocess")
+    .with_detail(detail)
+}
+
+fn drain_bounded_stderr(mut stderr: impl Read, limit: usize) -> String {
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 1024];
+    loop {
+        match stderr.read(&mut buf) {
+            Ok(0) => break,
+            Ok(count) => {
+                if captured.len() < limit {
+                    let take = (limit - captured.len()).min(count);
+                    captured.extend_from_slice(&buf[..take]);
+                    if take < count {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let mut text = String::from_utf8_lossy(&captured).trim().to_owned();
+    if truncated && !text.is_empty() {
+        text.push_str("...[truncated]");
+    }
+    text
+}
+
+fn sanitize_log_detail(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= MAX_STDERR_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = MAX_STDERR_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = trimmed[..end].to_owned();
+    out.push_str("...[truncated]");
+    out
+}
+
+fn format_exit_status(status: ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("exit code {code}"),
+        None => "terminated by signal".to_owned(),
+    }
+}
+
+fn format_age_ms(age_ms: u64) -> String {
+    let secs = age_ms / 1000;
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        let rem = secs % 60;
+        return if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        };
+    }
+    let hours = mins / 60;
+    if hours < 24 {
+        let rem = mins % 60;
+        return if rem == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {rem}m")
+        };
+    }
+    let days = hours / 24;
+    let rem = hours % 24;
+    if rem == 0 {
+        format!("{days}d")
+    } else {
+        format!("{days}d {rem}h")
     }
 }
 

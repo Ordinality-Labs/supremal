@@ -11,21 +11,133 @@ use super::TlsConfig;
 
 pub(super) type Result<T> = std::result::Result<T, Fault>;
 const MAX_HEAD: usize = 16 * 1024;
+const MAX_HEADERS: usize = 48;
 const MAX_CHUNK_LINE: usize = 1024;
 const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(3);
+const DEFAULT_RETRY_AFTER_SECS: u64 = 5;
 pub(super) const RESPONSE_PAYLOAD: usize = 64 * 1024;
 pub(super) const RESPONSE_OVERHEAD: usize = 9;
 pub(super) const RESPONSE_PREFIX: usize = 7;
 
 #[derive(Debug)]
-pub(super) struct Fault(pub u16);
+pub(super) struct Fault(Box<FaultDetails>);
+
+#[derive(Debug)]
+pub(super) struct FaultDetails {
+    pub status: u16,
+    pub code: &'static str,
+    pub cause: String,
+    pub source: Option<String>,
+    pub age: Option<String>,
+    pub next_step: String,
+    pub detail: Option<String>,
+    pub retry_after_secs: Option<u64>,
+}
+
+impl std::ops::Deref for Fault {
+    type Target = FaultDetails;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 impl Fault {
+    pub fn new(
+        status: u16,
+        code: &'static str,
+        cause: impl Into<String>,
+        next_step: impl Into<String>,
+    ) -> Self {
+        Self(Box::new(FaultDetails {
+            status,
+            code,
+            cause: cause.into(),
+            source: None,
+            age: None,
+            next_step: next_step.into(),
+            detail: None,
+            retry_after_secs: None,
+        }))
+    }
+
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.0.source = Some(source.into());
+        self
+    }
+
+    pub fn with_age(mut self, age: impl Into<String>) -> Self {
+        self.0.age = Some(age.into());
+        self
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.0.detail = Some(detail.into());
+        self
+    }
+
+    pub fn with_retry_after(mut self, secs: u64) -> Self {
+        self.0.retry_after_secs = Some(secs);
+        self
+    }
+
     pub fn io(error: io::Error) -> Self {
-        Self(match error.kind() {
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => 408,
-            _ => 400,
-        })
+        match error.kind() {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Self::new(
+                408,
+                "request_timeout",
+                "Request exceeded the server I/O or transfer timeout.",
+                "Retry the Git operation or increase --transfer-timeout-secs on the server.",
+            )
+            .with_source("transfer_deadline")
+            .with_detail(format!("I/O timeout ({:?}): {error}", error.kind())),
+            io::ErrorKind::InvalidData => {
+                let message = error.to_string();
+                let (code, cause) = if message.contains("chunked") {
+                    (
+                        "bad_request_chunked_encoding",
+                        "Malformed chunked Transfer-Encoding in Git request body.",
+                    )
+                } else {
+                    (
+                        "bad_request_body",
+                        "Git request body has invalid framing or compression.",
+                    )
+                };
+                Self::new(
+                    400,
+                    code,
+                    cause,
+                    "Verify the HTTP request body encoding and retry the Git command.",
+                )
+                .with_source("request_body")
+                .with_detail(format!("invalid request data: {message}"))
+            }
+            kind => Self::new(
+                400,
+                "bad_request_io",
+                "Connection or request stream failed while reading or writing HTTP data.",
+                "Check network connectivity and retry the Git command.",
+            )
+            .with_source("http_transport")
+            .with_detail(format!("I/O error ({kind:?}): {error}")),
+        }
+    }
+
+    pub fn render_body(&self) -> String {
+        let mut body = format!("error: {}\ncause: {}\n", self.code, self.cause);
+        if let Some(source) = &self.source {
+            body.push_str(&format!("source: {source}\n"));
+        }
+        if let Some(age) = &self.age {
+            body.push_str(&format!("age: {age}\n"));
+        }
+        body.push_str(&format!("next: {}\n", self.next_step));
+        body
+    }
+
+    pub fn log_detail(&self) -> String {
+        self.detail.clone().unwrap_or_else(|| self.cause.clone())
     }
 }
 
@@ -59,7 +171,15 @@ impl Stream {
                 .accept(socket)
                 .map(Box::new)
                 .map(Self::Tls)
-                .map_err(|_| io::Error::other("Git TLS handshake failed")),
+                .map_err(|error| {
+                    let detail = match error {
+                        native_tls::HandshakeError::Failure(err) => err.to_string(),
+                        native_tls::HandshakeError::WouldBlock(_) => {
+                            "handshake timed out or would block".to_owned()
+                        }
+                    };
+                    io::Error::other(format!("Git TLS handshake failed: {detail}"))
+                }),
             None => Ok(Self::Plain(socket)),
         }
     }
@@ -96,28 +216,40 @@ impl Stream {
         self.write_all(head.as_bytes()).map_err(Fault::io)
     }
 
-    pub fn error(&mut self, status: u16) -> io::Result<()> {
-        let (reason, auth) = match status {
-            400 => ("Bad Request", ""),
-            401 => (
-                "Unauthorized",
-                "WWW-Authenticate: Basic realm=\"Supremal Git\"\r\n",
-            ),
-            403 => ("Forbidden", ""),
-            404 => ("Not Found", ""),
-            408 => ("Request Timeout", ""),
-            411 => ("Length Required", ""),
-            413 => ("Content Too Large", ""),
-            415 => ("Unsupported Media Type", ""),
-            417 => ("Expectation Failed", ""),
-            429 => ("Too Many Requests", ""),
-            431 => ("Request Header Fields Too Large", ""),
-            503 => ("Service Unavailable", ""),
-            _ => ("Internal Server Error", ""),
+    pub fn error(&mut self, fault: &Fault) -> io::Result<()> {
+        let reason = match fault.status {
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            408 => "Request Timeout",
+            411 => "Length Required",
+            413 => "Content Too Large",
+            415 => "Unsupported Media Type",
+            417 => "Expectation Failed",
+            429 => "Too Many Requests",
+            431 => "Request Header Fields Too Large",
+            503 => "Service Unavailable",
+            _ => "Internal Server Error",
         };
+        let auth = if fault.status == 401 {
+            "WWW-Authenticate: Basic realm=\"Supremal Git\"\r\n"
+        } else {
+            ""
+        };
+        let retry_after = match fault.status {
+            429 | 503 => format!(
+                "Retry-After: {}\r\n",
+                fault.retry_after_secs.unwrap_or(DEFAULT_RETRY_AFTER_SECS)
+            ),
+            _ => String::new(),
+        };
+        let body = fault.render_body();
         write!(
             self,
-            "HTTP/1.1 {status} {reason}\r\nConnection: close\r\nCache-Control: no-store\r\n{auth}Content-Length: 0\r\n\r\n"
+            "HTTP/1.1 {} {reason}\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: text/plain; charset=utf-8\r\n{auth}{retry_after}Content-Length: {}\r\n\r\n{body}",
+            fault.status,
+            body.len()
         )
     }
 
@@ -144,6 +276,7 @@ impl Stream {
     }
 }
 
+#[derive(Debug)]
 pub(super) struct DeadlineSocket {
     socket: TcpStream,
     start: Instant,
@@ -231,27 +364,75 @@ impl Request {
                 .read_until(b'\n', &mut head)
                 .map_err(Fault::io)?;
             if count == 0 {
-                return Err(Fault(if remaining == 0 { 431 } else { 400 }));
+                return Err(if remaining == 0 {
+                    Fault::new(
+                        431,
+                        "headers_too_large",
+                        format!(
+                            "HTTP request headers exceed the server limit of {MAX_HEAD} bytes."
+                        ),
+                        "Reduce the size of HTTP request headers and retry.",
+                    )
+                    .with_source("request_headers")
+                } else {
+                    Fault::new(
+                        400,
+                        "bad_request_incomplete",
+                        "HTTP request headers ended unexpectedly before CRLF CRLF.",
+                        "Send a complete HTTP/1.1 request with CRLF-terminated headers.",
+                    )
+                    .with_source("request_headers")
+                });
             }
             if head.ends_with(b"\r\n\r\n") {
                 break;
             }
         }
-        let mut headers = [httparse::EMPTY_HEADER; 48];
+        let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut request = httparse::Request::new(&mut headers);
         match request.parse(&head) {
             Ok(httparse::Status::Complete(end)) if end == head.len() => {}
-            Err(httparse::Error::TooManyHeaders) => return Err(Fault(431)),
-            _ => return Err(Fault(400)),
+            Err(httparse::Error::TooManyHeaders) => {
+                return Err(Fault::new(
+                    431,
+                    "too_many_headers",
+                    format!("HTTP request exceeds the server limit of {MAX_HEADERS} headers."),
+                    format!(
+                        "Reduce the number of HTTP request headers to {MAX_HEADERS} or fewer and retry."
+                    ),
+                )
+                .with_source("request_headers"));
+            }
+            _ => {
+                return Err(Fault::new(
+                    400,
+                    "bad_request_malformed",
+                    "HTTP request line or headers are malformed.",
+                    "Verify the HTTP/1.1 request syntax and retry with a standard Git client.",
+                )
+                .with_source("request_headers"));
+            }
         }
         let mut fields = BTreeMap::new();
         for header in request.headers {
-            let value = std::str::from_utf8(header.value).map_err(|_| Fault(400))?;
-            if fields
-                .insert(header.name.to_ascii_lowercase(), value.to_owned())
-                .is_some()
-            {
-                return Err(Fault(400));
+            let value = std::str::from_utf8(header.value).map_err(|_| {
+                Fault::new(
+                    400,
+                    "bad_request_header_encoding",
+                    "HTTP request contains a non-UTF-8 header value.",
+                    "Send valid UTF-8 HTTP headers and retry.",
+                )
+                .with_source("request_headers")
+            })?;
+            let name = header.name.to_ascii_lowercase();
+            if fields.insert(name.clone(), value.to_owned()).is_some() {
+                return Err(Fault::new(
+                    400,
+                    "bad_request_duplicate_header",
+                    format!("Duplicate HTTP header '{name}' is not allowed."),
+                    "Remove duplicate headers from the request and retry.",
+                )
+                .with_source("request_headers"));
             }
         }
         Ok(Self {
@@ -268,7 +449,13 @@ impl Request {
     pub fn protocol(&self) -> Result<Option<&str>> {
         match self.header("git-protocol") {
             protocol @ (None | Some("version=0" | "version=1" | "version=2")) => Ok(protocol),
-            _ => Err(Fault(400)),
+            _ => Err(Fault::new(
+                400,
+                "bad_request_git_protocol",
+                "Unsupported Git-Protocol header value; expected version=0, version=1, or version=2.",
+                "Configure Git to use protocol.version 0, 1, or 2 and retry.",
+            )
+            .with_source("Git-Protocol")),
         }
     }
 
@@ -277,37 +464,112 @@ impl Request {
             .header("content-length")
             .map(|value| {
                 if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return Err(Fault(400));
+                    return Err(Fault::new(
+                        400,
+                        "bad_request_content_length",
+                        "Content-Length header must be a non-negative decimal integer.",
+                        "Send a valid numeric Content-Length header and retry.",
+                    )
+                    .with_source("Content-Length"));
                 }
-                value.parse::<u64>().map_err(|_| Fault(413))
+                value.parse::<u64>().map_err(|_| {
+                    Fault::new(
+                        413,
+                        "body_too_large",
+                        format!(
+                            "Request Content-Length exceeds the server limit of {max_bytes} bytes."
+                        ),
+                        "Reduce the push or request size, or raise the server request body limit.",
+                    )
+                    .with_source("Content-Length")
+                })
             })
             .transpose()?;
         let framing = match (length, self.header("transfer-encoding")) {
-            (Some(_), Some(_)) => return Err(Fault(400)),
+            (Some(_), Some(_)) => {
+                return Err(Fault::new(
+                    400,
+                    "bad_request_conflicting_framing",
+                    "Request cannot specify both Content-Length and Transfer-Encoding headers.",
+                    "Send either Content-Length or Transfer-Encoding: chunked, not both.",
+                )
+                .with_source("request_framing"));
+            }
             (None, Some(encoding)) if !advertise && encoding.eq_ignore_ascii_case("chunked") => {
                 Framing::Chunked
             }
             (Some(0) | None, None) if advertise => Framing::Length(0),
-            (Some(length), None) if length > max_bytes => return Err(Fault(413)),
+            (Some(length), None) if length > max_bytes => {
+                return Err(Fault::new(
+                    413,
+                    "body_too_large",
+                    format!(
+                        "Request body size ({length} bytes) exceeds the server limit of {max_bytes} bytes."
+                    ),
+                    "Reduce the push or request size, or raise the server request body limit.",
+                )
+                .with_source("Content-Length"));
+            }
             (Some(length), None) if !advertise => Framing::Length(length),
-            (None, None) => return Err(Fault(411)),
-            _ => return Err(Fault(400)),
+            (None, None) => {
+                return Err(Fault::new(
+                    411,
+                    "length_required",
+                    "Git RPC POST requests require either a Content-Length header or Transfer-Encoding: chunked.",
+                    "Add a Content-Length header or use Transfer-Encoding: chunked and retry.",
+                )
+                .with_source("request_framing"));
+            }
+            _ => {
+                let cause = if advertise {
+                    "Info/refs discovery requests must not include a request body or Transfer-Encoding."
+                } else {
+                    "Unsupported Transfer-Encoding; only 'chunked' is supported for Git RPC requests."
+                };
+                return Err(Fault::new(
+                    400,
+                    "bad_request_framing",
+                    cause,
+                    "Use Content-Length or Transfer-Encoding: chunked for POST RPC requests and no body for GET discovery.",
+                )
+                .with_source("request_framing"));
+            }
         };
-        if !advertise
-            && self.header("content-type")
-                != Some(&format!("application/x-{}-request", action.service()))
-        {
-            return Err(Fault(415));
+        let expected_content_type = format!("application/x-{}-request", action.service());
+        if !advertise && self.header("content-type") != Some(expected_content_type.as_str()) {
+            return Err(Fault::new(
+                415,
+                "unsupported_media_type",
+                format!("Unsupported Content-Type; expected '{expected_content_type}'."),
+                format!("Set Content-Type to '{expected_content_type}' and retry."),
+            )
+            .with_source("Content-Type"));
         }
         let gzip = match self.header("content-encoding") {
             None => false,
             Some(value) if !advertise && value.eq_ignore_ascii_case("gzip") => true,
-            _ => return Err(Fault(415)),
+            _ => {
+                return Err(Fault::new(
+                    415,
+                    "unsupported_content_encoding",
+                    "Unsupported Content-Encoding; only 'gzip' is supported for Git RPC POST requests.",
+                    "Send an uncompressed body or use Content-Encoding: gzip on POST RPC requests.",
+                )
+                .with_source("Content-Encoding"));
+            }
         };
         let expect_continue = match self.header("expect") {
             None => false,
             Some(value) if !advertise && value.eq_ignore_ascii_case("100-continue") => true,
-            _ => return Err(Fault(417)),
+            _ => {
+                return Err(Fault::new(
+                    417,
+                    "expectation_failed",
+                    "Unsupported Expect header; only '100-continue' is supported on Git RPC POST requests.",
+                    "Remove the Expect header or send 'Expect: 100-continue' on POST requests only.",
+                )
+                .with_source("Expect"));
+            }
         };
         Ok(Body {
             framing,
@@ -359,14 +621,33 @@ impl Body {
                     .get_ref()
                     .is_some_and(|cause| cause.is::<BodyTooLarge>())
                 {
-                    Fault(413)
+                    Fault::new(
+                        413,
+                        "body_too_large",
+                        format!(
+                            "Chunked request body exceeds the server limit of {max_bytes} bytes."
+                        ),
+                        "Reduce the push or request size, or raise the server request body limit.",
+                    )
+                    .with_source("request_body")
                 } else {
                     Fault::io(error)
                 }
             })?;
             *received += count as u64;
             if *received > max_bytes {
-                return Err(Fault(413));
+                let kind = if self.gzip {
+                    "Decompressed request body"
+                } else {
+                    "Request body"
+                };
+                return Err(Fault::new(
+                    413,
+                    "body_too_large",
+                    format!("{kind} exceeds the server limit of {max_bytes} bytes."),
+                    "Reduce the push or request size, or raise the server request body limit.",
+                )
+                .with_source("request_body"));
             }
             if count == 0 {
                 return Ok(());
