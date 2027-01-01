@@ -708,74 +708,81 @@ fn lost_reply_recovers_from_unconfirmed_to_confirmed_using_reconstructed_refresh
     assert_eq!(sending_count, 1);
 }
 
-#[test]
-fn subprocess_crash_during_sending_recovers_before_and_after_push() {
-    for mode in ["before_push", "after_push"] {
-        let fixture = RefreshFixture::new(&format!("crash-{mode}"));
-        let mut store = fixture.open_store();
-        fixture.install_grant(&mut store);
-        drop(store);
+fn assert_subprocess_crash_during_sending_recovers(mode: &str) {
+    let fixture = RefreshFixture::new(&format!("crash-{mode}"));
+    let mut store = fixture.open_store();
+    fixture.install_grant(&mut store);
+    drop(store);
 
-        let worker_config = json!({
-            "root": fixture.root.to_string_lossy(),
-            "bare_remote": fixture.bare_remote.to_string_lossy(),
-            "gh_wrapper": fixture.gh_wrapper.to_string_lossy(),
-            "head": fixture.head,
-            "trunk": fixture.trunk,
-            "candidate": fixture.rehearsal.candidate(),
-            "mirror": fixture.rehearsal.mirror().to_string_lossy(),
-            "anchor_ref": fixture.rehearsal.anchor_ref(),
-            "mode": mode,
-        });
-        let config_path = fixture.root.join("crash-worker.json");
-        fs::write(&config_path, serde_json::to_vec(&worker_config).unwrap()).unwrap();
+    let worker_config = json!({
+        "root": fixture.root.to_string_lossy(),
+        "bare_remote": fixture.bare_remote.to_string_lossy(),
+        "gh_wrapper": fixture.gh_wrapper.to_string_lossy(),
+        "head": fixture.head,
+        "trunk": fixture.trunk,
+        "candidate": fixture.rehearsal.candidate(),
+        "mirror": fixture.rehearsal.mirror().to_string_lossy(),
+        "anchor_ref": fixture.rehearsal.anchor_ref(),
+        "mode": mode,
+    });
+    let config_path = fixture.root.join("crash-worker.json");
+    fs::write(&config_path, serde_json::to_vec(&worker_config).unwrap()).unwrap();
 
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "action::github::refresh_tests::refresh_crash_worker",
-            ])
-            .env("SUP_REFRESH_CRASH_CONFIG", &config_path)
-            .output()
-            .unwrap();
-        assert_eq!(
-            child.status.code(),
-            Some(73),
-            "{mode}: stdout={} stderr={}",
-            String::from_utf8_lossy(&child.stdout),
-            String::from_utf8_lossy(&child.stderr)
-        );
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "action::github::refresh_tests::refresh_crash_worker",
+        ])
+        .env("SUP_REFRESH_CRASH_CONFIG", &config_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(73),
+        "{mode}: stdout={} stderr={}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
 
-        let mut store = fixture.open_store();
-        let persisted = store.get_action("refresh-crash").unwrap().unwrap();
-        assert_eq!(persisted.state, ActionState::Sending.as_str(), "{mode}");
-        assert!(fixture.mirror_has_anchor(), "{mode}");
-        if mode == "before_push" {
-            assert_eq!(fixture.bare_branch_sha(), fixture.head);
-        } else {
-            assert_eq!(fixture.bare_branch_sha(), fixture.rehearsal.candidate());
-        }
-
-        // Fresh recovery in a new GitHubRefresh reconstructed solely from SqliteStore.
-        let recovered_request = ActionRequest::from_record(&persisted).unwrap();
-        let recovered_refresh = GitHubRefresh::from_record(fixture.transport(), &persisted)
-            .unwrap()
-            .with_remote_url(fixture.bare_remote.to_string_lossy().into_owned());
-        let confirmed = recovered_refresh
-            .execute(&mut store, &recovered_request, ok_conditions)
-            .unwrap();
-        assert_eq!(confirmed.state, ActionState::Confirmed.as_str(), "{mode}");
+    let mut store = fixture.open_store();
+    let persisted = store.get_action("refresh-crash").unwrap().unwrap();
+    assert_eq!(persisted.state, ActionState::Sending.as_str(), "{mode}");
+    assert!(fixture.mirror_has_anchor(), "{mode}");
+    if mode == "before_push" {
+        assert_eq!(fixture.bare_branch_sha(), fixture.head);
+    } else {
         assert_eq!(fixture.bare_branch_sha(), fixture.rehearsal.candidate());
-        assert!(!fixture.mirror_has_anchor(), "{mode}");
-
-        let log = store.list_action_log("refresh-crash").unwrap();
-        let sending_count = log
-            .iter()
-            .filter(|entry| entry.entry.state == ActionState::Sending.as_str())
-            .count();
-        let expected_sends = if mode == "before_push" { 2 } else { 1 };
-        assert_eq!(sending_count, expected_sends, "{mode}");
     }
+
+    // Fresh recovery in a new GitHubRefresh reconstructed solely from SqliteStore.
+    let recovered_request = ActionRequest::from_record(&persisted).unwrap();
+    let recovered_refresh = GitHubRefresh::from_record(fixture.transport(), &persisted)
+        .unwrap()
+        .with_remote_url(fixture.bare_remote.to_string_lossy().into_owned());
+    let confirmed = recovered_refresh
+        .execute(&mut store, &recovered_request, ok_conditions)
+        .unwrap();
+    assert_eq!(confirmed.state, ActionState::Confirmed.as_str(), "{mode}");
+    assert_eq!(fixture.bare_branch_sha(), fixture.rehearsal.candidate());
+    assert!(!fixture.mirror_has_anchor(), "{mode}");
+
+    let log = store.list_action_log("refresh-crash").unwrap();
+    let sending_count = log
+        .iter()
+        .filter(|entry| entry.entry.state == ActionState::Sending.as_str())
+        .count();
+    let expected_sends = if mode == "before_push" { 2 } else { 1 };
+    assert_eq!(sending_count, expected_sends, "{mode}");
+}
+
+#[test]
+fn subprocess_crash_during_sending_recovers_before_push() {
+    assert_subprocess_crash_during_sending_recovers("before_push");
+}
+
+#[test]
+fn subprocess_crash_during_sending_recovers_after_push() {
+    assert_subprocess_crash_during_sending_recovers("after_push");
 }
 
 #[test]
