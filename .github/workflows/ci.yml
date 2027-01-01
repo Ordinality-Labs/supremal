@@ -89,6 +89,9 @@ jobs:
       - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: nextest@0.9.152
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: forgejo-gitea
       - name: Run live connector lifecycles
         run: |
           bash scripts/forgejo_gitea_test_env.sh both -- \

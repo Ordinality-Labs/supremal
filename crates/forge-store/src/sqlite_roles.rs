@@ -360,7 +360,7 @@ mod tests {
     #[test]
     fn failed_derived_commit_rolls_back_all_records_and_metadata() {
         let path = crate::tests::temp_db("derived-rollback");
-        let mut store = SqliteStore::open(&path).unwrap();
+        let mut store = SqliteStore::open_for_test(&path).unwrap();
         store
             .conn
             .execute_batch(
