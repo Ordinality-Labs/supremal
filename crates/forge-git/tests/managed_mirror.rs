@@ -227,6 +227,27 @@ fn rehearsal_uses_committed_merge_attributes_without_a_checkout() {
 }
 
 #[test]
+fn landing_order_ignores_unmerged_merge_attributes() {
+    let dir = temp_dir("rehearsal-landing-order-attributes");
+    let trunk = init_repo(&dir);
+    let rules = edit_from(&dir, &trunk, ".gitattributes", "hello.txt merge=union\n");
+    let a = edit_from(&dir, &trunk, "hello.txt", "a\n");
+    let b = edit_from(&dir, &trunk, "hello.txt", "b\n");
+    let heads = [rules, a, b];
+    let rehearsal = rehearse(&dir, &trunk, &heads, RehearsalLimits::default(), None, true).unwrap();
+    assert!(rehearsal.coverage.complete());
+    assert_eq!(
+        rehearsal.landing_order.unwrap(),
+        LandingComparison {
+            direct_conflicts: 1,
+            landing_order_conflicts: 1,
+            ..Default::default()
+        }
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn rehearsal_reports_empty_limited_and_failed_runs() {
     let dir = temp_dir("rehearsal-limits");
     let trunk = init_repo(&dir);
@@ -425,36 +446,9 @@ fn rehearsal_timeout_terminates_workers_promptly_and_caches_completed_pairs() {
 }
 
 #[test]
-fn landing_order_reloads_gitattributes_when_landed_head_changes_rules() {
-    // Case 1: Root .gitattributes added by head 1 enables merge=union for later heads.
-    let dir = temp_dir("landing-attrs-add");
-    let trunk = init_repo(&dir);
-    let add_union = edit_from(&dir, &trunk, ".gitattributes", "hello.txt merge=union\n");
-    let edit_a = edit_from(&dir, &trunk, "hello.txt", "line-a\n");
-    let edit_b = edit_from(&dir, &trunk, "hello.txt", "line-b\n");
-    let report = rehearse(
-        &dir,
-        &trunk,
-        &[add_union, edit_a, edit_b],
-        RehearsalLimits::default(),
-        None,
-        true,
-    )
-    .unwrap();
-    assert!(report.coverage.complete());
-    assert_eq!(
-        report.landing_order.unwrap(),
-        LandingComparison {
-            direct_conflicts: 1,
-            landing_order_conflicts: 0,
-            only_in_landing_order: 0,
-            only_in_direct: 1,
-        }
-    );
-    fs::remove_dir_all(dir).unwrap();
-
-    // Case 2: Nested sub/.gitattributes disabled by head 1 causes a landing-order-only conflict.
-    let dir = temp_dir("landing-attrs-nested-remove");
+fn landing_order_keeps_trusted_trunk_gitattributes_when_landed_head_edits_nested_rules() {
+    // Nested sub/.gitattributes modified by head 1 must not override trusted trunk attributes.
+    let dir = temp_dir("landing-attrs-nested-pinned");
     let base = init_repo(&dir);
     git_ok(&dir, &["checkout", "--detach", &base]);
     fs::create_dir_all(dir.join("sub")).unwrap();
@@ -481,8 +475,8 @@ fn landing_order_reloads_gitattributes_when_landed_head_changes_rules() {
         report.landing_order.unwrap(),
         LandingComparison {
             direct_conflicts: 0,
-            landing_order_conflicts: 1,
-            only_in_landing_order: 1,
+            landing_order_conflicts: 0,
+            only_in_landing_order: 0,
             only_in_direct: 0,
         }
     );

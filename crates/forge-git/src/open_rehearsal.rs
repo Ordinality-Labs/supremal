@@ -758,79 +758,6 @@ impl Repository {
             .collect::<Vec<_>>()
             .join("\n"))
     }
-
-    fn heads_differing_in_attributes<'a>(
-        &self,
-        trunk: &str,
-        heads: &[&'a str],
-    ) -> Result<HashSet<&'a str>, GitError> {
-        const ARGS: &[&str] = &[
-            "diff-tree",
-            "--stdin",
-            "-r",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            "--",
-            ".gitattributes",
-            "*/.gitattributes",
-        ];
-        if heads.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let mut input = String::with_capacity(heads.len() * (trunk.len() * 2 + 2));
-        for &head in heads {
-            input.push_str(head);
-            input.push(' ');
-            input.push_str(trunk);
-            input.push('\n');
-        }
-        let mut child = self
-            .command(ARGS)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let writer = thread::spawn(move || stdin.write_all(input.as_bytes()));
-        let out = child.wait_with_output();
-        writer.join().expect("Git stdin writer panicked")?;
-        let out = checked_output(ARGS, out?)?;
-        let head_set: HashSet<&'a str> = heads.iter().copied().collect();
-        let mut differing = HashSet::new();
-        for token in out.split(|&b| b == 0) {
-            if is_oid(token)
-                && let Ok(oid) = std::str::from_utf8(token)
-                && let Some(&head) = head_set.get(oid)
-            {
-                differing.insert(head);
-            }
-        }
-        Ok(differing)
-    }
-
-    fn attributes_changed_between(&self, old_base: &str, new_base: &str) -> Result<bool, GitError> {
-        let args = [
-            "diff-tree",
-            "--quiet",
-            "-r",
-            "--no-renames",
-            old_base,
-            new_base,
-            "--",
-            ".gitattributes",
-            "*/.gitattributes",
-        ];
-        let out = self.command(&args).output()?;
-        match out.status.code() {
-            Some(0) => Ok(false),
-            Some(1) => Ok(true),
-            _ => Err(command_error(
-                &args,
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            )),
-        }
-    }
 }
 
 struct PersistentMergeTree {
@@ -1252,34 +1179,13 @@ fn landing_order(
         let later = indices[pair.left_commit.as_str()].max(indices[pair.right_commit.as_str()]);
         direct[later] = true;
     }
-    let heads_with_attr_diff = repo.heads_differing_in_attributes(trunk, heads)?;
-    if budget.remaining().is_none() {
-        return Ok(None);
-    }
-
     let mut counts = LandingComparison::default();
     let mut base = trunk.to_owned();
-    let mut base_attrs_diverged = false;
-    let mut attr_source_dirty = false;
-    let mut merger = Some(PersistentMergeTree::spawn(repo, &base)?);
+    let mut merger = PersistentMergeTree::spawn(repo, trunk)?;
     let mut committer = FastImportCommitter::spawn(repo)?;
 
-    for (position, (&head, direct_conflict)) in heads.iter().zip(direct).enumerate() {
-        if attr_source_dirty {
-            if let Some(old_merger) = merger.take() {
-                old_merger.finish()?;
-            }
-            if budget.remaining().is_none() {
-                return Ok(None);
-            }
-            merger = Some(PersistentMergeTree::spawn(repo, &base)?);
-            attr_source_dirty = false;
-        }
-        let Some(result) = merger
-            .as_mut()
-            .expect("persistent merge-tree active")
-            .merge_one(&base, head, budget)?
-        else {
+    for (&head, direct_conflict) in heads.iter().zip(direct) {
+        let Some(result) = merger.merge_one(&base, head, budget)? else {
             return Ok(None);
         };
         counts.direct_conflicts += usize::from(direct_conflict);
@@ -1292,22 +1198,12 @@ fn landing_order(
                 return Ok(None);
             };
             base = new_base;
-            let has_more_heads = position + 1 < heads.len();
-            if has_more_heads
-                && (base_attrs_diverged || heads_with_attr_diff.contains(head))
-                && repo.attributes_changed_between(&old_base, &base)?
-            {
-                base_attrs_diverged = true;
-                attr_source_dirty = true;
-            }
         }
         if budget.remaining().is_none() {
             return Ok(None);
         }
     }
-    if let Some(merger) = merger {
-        merger.finish()?;
-    }
+    merger.finish()?;
     committer.finish()?;
     Ok(Some(counts))
 }
