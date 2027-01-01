@@ -120,8 +120,23 @@ pub fn validate_backend(
 
 pub trait RecordsStore {
     fn append_observation(&mut self, input: &ObservationInput) -> Result<Option<i64>, StoreError>;
+    fn append_observations(
+        &mut self,
+        inputs: &[ObservationInput],
+    ) -> Result<Vec<Option<i64>>, StoreError> {
+        inputs
+            .iter()
+            .map(|input| self.append_observation(input))
+            .collect()
+    }
     fn observations_after(&self, after: i64) -> Result<Vec<Observation>, StoreError>;
     fn upsert_view(&mut self, record: &DerivedRecord) -> Result<(), StoreError>;
+    fn upsert_views(&mut self, records: &[DerivedRecord]) -> Result<(), StoreError> {
+        for record in records {
+            self.upsert_view(record)?;
+        }
+        Ok(())
+    }
     fn view_meta(&self) -> Result<Option<ViewMeta>, StoreError>;
     fn get_derived(&self, kind: RecordKind, id: &str) -> Result<Option<DerivedRecord>, StoreError>;
     fn record_action(&mut self, action: &NewAction) -> Result<(), StoreError>;
@@ -209,6 +224,12 @@ pub struct RelationshipEdge {
 
 pub trait RelationshipStore {
     fn upsert_edge(&mut self, edge: &RelationshipEdge) -> Result<(), StoreError>;
+    fn upsert_edges(&mut self, edges: &[RelationshipEdge]) -> Result<(), StoreError> {
+        for edge in edges {
+            self.upsert_edge(edge)?;
+        }
+        Ok(())
+    }
     fn edges_from(&self, id: &str) -> Result<Vec<RelationshipEdge>, StoreError>;
     fn edges_to(&self, id: &str) -> Result<Vec<RelationshipEdge>, StoreError>;
     fn delete_for_source_revision(&mut self, revision: u64) -> Result<(), StoreError>;
@@ -224,6 +245,12 @@ pub struct SearchDocument {
 
 pub trait SearchStore {
     fn upsert_document(&mut self, doc: &SearchDocument) -> Result<(), StoreError>;
+    fn upsert_documents(&mut self, docs: &[SearchDocument]) -> Result<(), StoreError> {
+        for doc in docs {
+            self.upsert_document(doc)?;
+        }
+        Ok(())
+    }
     fn search_terms(&self, terms: &[&str], limit: u32) -> Result<Vec<SearchDocument>, StoreError>;
     fn delete_document(&mut self, id: &str) -> Result<(), StoreError>;
     fn latest_source_revision(&self) -> Result<Option<u64>, StoreError>;

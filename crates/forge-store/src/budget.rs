@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use forge_core::budget::{
     Comparison, Cost, Credit, DAY_MS, Estimate, Limits, Reason, Scope, Usage, approval_reasons,
 };
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior, params,
+    params_from_iter,
+};
 
 use crate::{SqliteStore, StoreError};
 
@@ -402,39 +405,78 @@ fn budgets(conn: &Connection) -> Result<Vec<Budget>, StoreError> {
         .collect::<Result<_, _>>()?)
 }
 
+pub(crate) fn build_budget_usage_sql(
+    has_day: bool,
+    has_repository: bool,
+    has_provider: bool,
+    has_agent: bool,
+) -> String {
+    let mut sql = String::from(
+        "SELECT
+            COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(actual_money, reserved_money) ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN state = 'settled' THEN COALESCE(actual_minutes, reserved_minutes) ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN state = 'reserved' THEN COALESCE(actual_money, reserved_money) ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN state = 'reserved' THEN COALESCE(actual_minutes, reserved_minutes) ELSE 0 END), 0)
+         FROM spending_jobs
+         WHERE state IN ('reserved', 'settled')",
+    );
+    let mut idx = 1;
+    if has_day {
+        sql.push_str(&format!(" AND day = ?{idx}"));
+        idx += 1;
+    }
+    if has_repository {
+        sql.push_str(&format!(" AND repository = ?{idx}"));
+        idx += 1;
+    }
+    if has_provider {
+        sql.push_str(&format!(" AND provider = ?{idx}"));
+        idx += 1;
+    }
+    if has_agent {
+        sql.push_str(&format!(" AND agent = ?{idx}"));
+    }
+    sql
+}
+
 fn budget_usage(conn: &Connection, budget: Budget, day: i64) -> Result<BudgetUsage, StoreError> {
     let day = match budget.period {
         Period::AllTime => None,
         Period::Daily => Some(day),
         Period::Day(day) => Some(day),
     };
-    let mut stmt = conn.prepare(
-        "SELECT state = 'reserved', COALESCE(actual_money, reserved_money),
-                COALESCE(actual_minutes, reserved_minutes)
-         FROM spending_jobs WHERE state IN ('reserved', 'settled')
-           AND (?1 IS NULL OR day = ?1)
-           AND (?2 IS NULL OR repository = ?2)
-           AND (?3 IS NULL OR provider = ?3)
-           AND (?4 IS NULL OR agent = ?4)",
-    )?;
-    let mut rows = stmt.query(params![
-        day,
-        budget.repository,
-        budget.provider,
-        budget.agent
-    ])?;
-    let (mut spent, mut reserved) = (Usage::default(), Usage::default());
-    while let Some(row) = rows.next()? {
-        let usage = if row.get(0)? {
-            &mut reserved
-        } else {
-            &mut spent
-        };
-        usage.add(Cost {
-            money: required_amount(row, 1)?,
-            minutes: required_amount(row, 2)?,
-        });
+    let sql = build_budget_usage_sql(
+        day.is_some(),
+        budget.repository.is_some(),
+        budget.provider.is_some(),
+        budget.agent.is_some(),
+    );
+    let mut bind: Vec<&dyn ToSql> = Vec::with_capacity(4);
+    if let Some(ref day) = day {
+        bind.push(day);
     }
+    if let Some(ref repository) = budget.repository {
+        bind.push(repository);
+    }
+    if let Some(ref provider) = budget.provider {
+        bind.push(provider);
+    }
+    if let Some(ref agent) = budget.agent {
+        bind.push(agent);
+    }
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let (spent, reserved) = stmt.query_row(params_from_iter(bind), |row| {
+        Ok((
+            Usage {
+                money: required_amount(row, 0)?.into(),
+                minutes: required_amount(row, 1)?.into(),
+            },
+            Usage {
+                money: required_amount(row, 2)?.into(),
+                minutes: required_amount(row, 3)?.into(),
+            },
+        ))
+    })?;
     Ok(BudgetUsage {
         budget,
         spent,

@@ -48,19 +48,56 @@ impl SqliteStore {
     }
 }
 
+const UPSERT_EDGE_SQL: &str =
+    "INSERT INTO relationship_edges (source, target, kind, revision) VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(source, target, kind) DO UPDATE SET revision = excluded.revision";
+
+const UPSERT_SEARCH_DOC_SQL: &str = "INSERT INTO search_documents (id, revision) VALUES (?1, ?2)
+     ON CONFLICT(id) DO UPDATE SET revision = excluded.revision RETURNING rowid";
+
+const UPSERT_SEARCH_TERM_SQL: &str =
+    "INSERT OR REPLACE INTO search_terms (rowid, body) VALUES (?1, ?2)";
+
 pub(super) fn upsert_derived(conn: &Connection, record: &DerivedRecord) -> Result<(), StoreError> {
     let sql = format!(
         "INSERT INTO {} (id, source_seq, payload) VALUES (?1, ?2, ?3)
          ON CONFLICT(id) DO UPDATE SET source_seq = excluded.source_seq, payload = excluded.payload",
         record.kind.table_name()
     );
-    conn.execute(&sql, params![record.id, record.source_seq, record.payload])?;
+    let mut stmt = conn.prepare_cached(&sql)?;
+    stmt.execute(params![record.id, record.source_seq, record.payload])?;
     Ok(())
+}
+
+impl SqliteStore {
+    /// Upsert a batch of derived view records in a single SQLite transaction.
+    pub fn upsert_views(&mut self, records: &[DerivedRecord]) -> Result<(), StoreError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        for record in records {
+            if record.kind != RecordKind::Claim
+                || automation::claim_is_current(&tx, &self.path, record.source_seq)?
+            {
+                upsert_derived(&tx, record)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 impl RecordsStore for SqliteStore {
     fn append_observation(&mut self, input: &ObservationInput) -> Result<Option<i64>, StoreError> {
         SqliteStore::append_observation(self, input)
+    }
+
+    fn append_observations(
+        &mut self,
+        inputs: &[ObservationInput],
+    ) -> Result<Vec<Option<i64>>, StoreError> {
+        SqliteStore::append_observations(self, inputs)
     }
 
     fn observations_after(&self, after: i64) -> Result<Vec<Observation>, StoreError> {
@@ -76,6 +113,10 @@ impl RecordsStore for SqliteStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    fn upsert_views(&mut self, records: &[DerivedRecord]) -> Result<(), StoreError> {
+        SqliteStore::upsert_views(self, records)
     }
 
     fn view_meta(&self) -> Result<Option<ViewMeta>, StoreError> {
@@ -181,6 +222,8 @@ impl SqliteRelationshipStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::descriptor().validate()?;
         let conn = Connection::open(path)?;
+        crate::configure_writable_connection(&conn)
+            .map_err(|err| index_error(Self::descriptor(), err))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS relationship_edges (
                 source TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL,
@@ -190,6 +233,26 @@ impl SqliteRelationshipStore {
              CREATE INDEX IF NOT EXISTS relationship_edges_revision ON relationship_edges (revision);",
         ).map_err(|err| index_error(Self::descriptor(), err))?;
         Ok(Self(conn))
+    }
+
+    pub fn upsert_edges(&mut self, edges: &[RelationshipEdge]) -> Result<(), StoreError> {
+        if edges.is_empty() {
+            return Ok(());
+        }
+        let tx = self.0.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(UPSERT_EDGE_SQL)?;
+            for edge in edges {
+                stmt.execute(params![
+                    edge.from,
+                    edge.to,
+                    edge.kind,
+                    edge.source_revision.to_be_bytes()
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     fn edges(&self, column: &str, id: &str) -> Result<Vec<RelationshipEdge>, StoreError> {
@@ -213,12 +276,18 @@ impl SqliteRelationshipStore {
 
 impl RelationshipStore for SqliteRelationshipStore {
     fn upsert_edge(&mut self, edge: &RelationshipEdge) -> Result<(), StoreError> {
-        self.0.execute(
-            "INSERT INTO relationship_edges (source, target, kind, revision) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(source, target, kind) DO UPDATE SET revision = excluded.revision",
-            params![edge.from, edge.to, edge.kind, edge.source_revision.to_be_bytes()],
-        )?;
+        let mut stmt = self.0.prepare_cached(UPSERT_EDGE_SQL)?;
+        stmt.execute(params![
+            edge.from,
+            edge.to,
+            edge.kind,
+            edge.source_revision.to_be_bytes()
+        ])?;
         Ok(())
+    }
+
+    fn upsert_edges(&mut self, edges: &[RelationshipEdge]) -> Result<(), StoreError> {
+        SqliteRelationshipStore::upsert_edges(self, edges)
     }
 
     fn edges_from(&self, id: &str) -> Result<Vec<RelationshipEdge>, StoreError> {
@@ -263,6 +332,8 @@ impl SqliteSearchStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::descriptor().validate()?;
         let conn = Connection::open(path)?;
+        crate::configure_writable_connection(&conn)
+            .map_err(|err| index_error(Self::descriptor(), err))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS search_documents (
                 rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, revision BLOB NOT NULL
@@ -272,23 +343,46 @@ impl SqliteSearchStore {
         .map_err(|err| index_error(Self::descriptor(), err))?;
         Ok(Self(conn))
     }
+
+    pub fn upsert_documents(&mut self, docs: &[SearchDocument]) -> Result<(), StoreError> {
+        if docs.is_empty() {
+            return Ok(());
+        }
+        let tx = self.0.transaction()?;
+        {
+            let mut doc_stmt = tx.prepare_cached(UPSERT_SEARCH_DOC_SQL)?;
+            let mut term_stmt = tx.prepare_cached(UPSERT_SEARCH_TERM_SQL)?;
+            for doc in docs {
+                let rowid: i64 = doc_stmt
+                    .query_row(params![doc.id, doc.source_revision.to_be_bytes()], |row| {
+                        row.get(0)
+                    })?;
+                term_stmt.execute(params![rowid, doc.text])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 impl SearchStore for SqliteSearchStore {
     fn upsert_document(&mut self, doc: &SearchDocument) -> Result<(), StoreError> {
         let tx = self.0.transaction()?;
-        let rowid: i64 = tx.query_row(
-            "INSERT INTO search_documents (id, revision) VALUES (?1, ?2)
-             ON CONFLICT(id) DO UPDATE SET revision = excluded.revision RETURNING rowid",
-            params![doc.id, doc.source_revision.to_be_bytes()],
-            |row| row.get(0),
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO search_terms (rowid, body) VALUES (?1, ?2)",
-            params![rowid, doc.text],
-        )?;
+        {
+            let mut doc_stmt = tx.prepare_cached(UPSERT_SEARCH_DOC_SQL)?;
+            let mut term_stmt = tx.prepare_cached(UPSERT_SEARCH_TERM_SQL)?;
+            let rowid: i64 = doc_stmt
+                .query_row(params![doc.id, doc.source_revision.to_be_bytes()], |row| {
+                    row.get(0)
+                })?;
+            term_stmt.execute(params![rowid, doc.text])?;
+        }
         tx.commit()?;
         Ok(())
+    }
+
+    fn upsert_documents(&mut self, docs: &[SearchDocument]) -> Result<(), StoreError> {
+        SqliteSearchStore::upsert_documents(self, docs)
     }
 
     fn search_terms(&self, terms: &[&str], limit: u32) -> Result<Vec<SearchDocument>, StoreError> {
@@ -395,5 +489,127 @@ mod tests {
         assert_eq!(records.view_meta().unwrap(), None);
         drop(store);
         crate::tests::cleanup(&path);
+    }
+
+    #[test]
+    fn auxiliary_sqlite_stores_apply_unified_tuning() {
+        let dir = crate::tests::temp_db("aux-tuning");
+        let rel_path = dir.with_file_name("relations.db");
+        let search_path = dir.with_file_name("search.db");
+
+        let rel = SqliteRelationshipStore::open(&rel_path).unwrap();
+        let search = SqliteSearchStore::open(&search_path).unwrap();
+
+        for conn in [&rel.0, &search.0] {
+            let journal: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            let sync: i64 = conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            let busy: i64 = conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .unwrap();
+            let cache: i64 = conn
+                .query_row("PRAGMA cache_size", [], |r| r.get(0))
+                .unwrap();
+            let temp: i64 = conn
+                .query_row("PRAGMA temp_store", [], |r| r.get(0))
+                .unwrap();
+            let fk: i64 = conn
+                .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(journal.to_lowercase(), "wal");
+            assert_eq!(sync, 1);
+            assert_eq!(busy, 5000);
+            assert_eq!(cache, -64000);
+            assert_eq!(temp, 2);
+            assert_eq!(fk, 1);
+        }
+
+        drop((rel, search));
+        crate::tests::cleanup(&dir);
+    }
+
+    #[test]
+    fn batch_upserts_commit_200_views_edges_and_search_docs_atomically() {
+        let dir = crate::tests::temp_db("batch-roles");
+        let rel_path = dir.with_file_name("relations.db");
+        let search_path = dir.with_file_name("search.db");
+
+        let mut records = SqliteStore::open(&dir).unwrap();
+        let views: Vec<DerivedRecord> = (0..200_i64)
+            .map(|i| DerivedRecord {
+                kind: RecordKind::Proposal,
+                id: format!("prop/{i}"),
+                source_seq: i + 1,
+                payload: format!(r#"{{"i":{i}}}"#),
+            })
+            .collect();
+        records.upsert_views(&views).unwrap();
+        assert_eq!(
+            records
+                .list_view_records(RecordKind::Proposal)
+                .unwrap()
+                .len(),
+            200
+        );
+
+        let mut rel = SqliteRelationshipStore::open(&rel_path).unwrap();
+        let edges: Vec<RelationshipEdge> = (0..200_u64)
+            .map(|i| RelationshipEdge {
+                from: "repo/a".into(),
+                to: format!("pr/{i}"),
+                kind: "contains".into(),
+                source_revision: i + 1,
+            })
+            .collect();
+        rel.upsert_edges(&edges).unwrap();
+        assert_eq!(rel.edges_from("repo/a").unwrap().len(), 200);
+        assert_eq!(rel.latest_source_revision().unwrap(), Some(200));
+
+        // Prove upsert_edges executes in a single transaction via mid-batch trigger abort.
+        rel.0
+            .execute_batch(
+                "CREATE TRIGGER reject_edge_201 BEFORE INSERT ON relationship_edges
+                 WHEN NEW.target = 'pr/abort'
+                 BEGIN SELECT RAISE(ABORT, 'abort batch'); END;",
+            )
+            .unwrap();
+        let err = rel
+            .upsert_edges(&[
+                RelationshipEdge {
+                    from: "repo/b".into(),
+                    to: "pr/ok".into(),
+                    kind: "contains".into(),
+                    source_revision: 201,
+                },
+                RelationshipEdge {
+                    from: "repo/b".into(),
+                    to: "pr/abort".into(),
+                    kind: "contains".into(),
+                    source_revision: 202,
+                },
+            ])
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Backend { .. }));
+        assert!(rel.edges_from("repo/b").unwrap().is_empty());
+
+        let mut search = SqliteSearchStore::open(&search_path).unwrap();
+        let docs: Vec<SearchDocument> = (0..200_u64)
+            .map(|i| SearchDocument {
+                id: format!("doc/{i}"),
+                text: format!("supremal batch token_{i}"),
+                source_revision: i + 1,
+            })
+            .collect();
+        search.upsert_documents(&docs).unwrap();
+        assert_eq!(search.latest_source_revision().unwrap(), Some(200));
+        let hits = search.search_terms(&["token_199"], 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "doc/199");
+
+        drop((records, rel, search));
+        crate::tests::cleanup(&dir);
     }
 }

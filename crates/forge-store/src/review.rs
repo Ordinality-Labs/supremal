@@ -1,14 +1,47 @@
+use std::path::Path;
+
 use forge_core::action::ActionKind;
 use forge_core::review::{
     AllowedNow, FourFacts, HostApproval, HostSays, ProofVerifies, ReviewAccount, ReviewDraft,
     ReviewInboxItem, ReviewItemKind, ReviewTarget, SupremalSaw, build_review_inbox,
     evaluate_host_approvals,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::migrations::REVIEW_SCHEMA_VERSION;
 use crate::{SqliteStore, StoreError};
+
+/// Short-lived transactional handle for saving and deleting local review drafts
+/// without acquiring the long-lived observation writer lock.
+pub struct ReviewDraftStore(Connection);
+
+impl ReviewDraftStore {
+    pub fn save_review_draft(&self, draft: &ReviewDraft) -> Result<(), StoreError> {
+        save_review_draft_conn(&self.0, draft)
+    }
+
+    pub fn delete_review_draft(&self, id: &str) -> Result<bool, StoreError> {
+        delete_review_draft_conn(&self.0, id)
+    }
+}
+
+fn save_review_draft_conn(conn: &Connection, draft: &ReviewDraft) -> Result<(), StoreError> {
+    if !draft.is_complete() {
+        return Err(invalid());
+    }
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO review_drafts (id, payload) VALUES (?1, ?2)
+         ON CONFLICT (id) DO UPDATE SET payload = excluded.payload",
+    )?;
+    stmt.execute(params![draft.id, review_draft_json(draft).to_string()])?;
+    Ok(())
+}
+
+fn delete_review_draft_conn(conn: &Connection, id: &str) -> Result<bool, StoreError> {
+    let mut stmt = conn.prepare_cached("DELETE FROM review_drafts WHERE id = ?1")?;
+    Ok(stmt.execute([id])? != 0)
+}
 
 fn invalid() -> StoreError {
     StoreError::InvalidInput("invalid review record".to_owned())
@@ -63,16 +96,14 @@ impl SqliteStore {
         Ok(build_review_inbox(items))
     }
 
+    /// Open a short transactional handle for local review draft mutations.
+    pub fn open_review_drafts(path: impl AsRef<Path>) -> Result<ReviewDraftStore, StoreError> {
+        Self::descriptor().validate()?;
+        Ok(ReviewDraftStore(Self::open_transactional(path.as_ref())?))
+    }
+
     pub fn save_review_draft(&self, draft: &ReviewDraft) -> Result<(), StoreError> {
-        if !draft.is_complete() {
-            return Err(invalid());
-        }
-        self.conn.execute(
-            "INSERT INTO review_drafts (id, payload) VALUES (?1, ?2)
-             ON CONFLICT (id) DO UPDATE SET payload = excluded.payload",
-            params![draft.id, review_draft_json(draft).to_string()],
-        )?;
-        Ok(())
+        save_review_draft_conn(&self.conn, draft)
     }
 
     pub fn get_review_draft(&self, id: &str) -> Result<Option<ReviewDraft>, StoreError> {
@@ -104,10 +135,7 @@ impl SqliteStore {
     }
 
     pub fn delete_review_draft(&self, id: &str) -> Result<bool, StoreError> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM review_drafts WHERE id = ?1", [id])?
-            != 0)
+        delete_review_draft_conn(&self.conn, id)
     }
 }
 

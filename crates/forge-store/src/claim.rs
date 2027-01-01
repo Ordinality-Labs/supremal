@@ -270,17 +270,21 @@ impl ClaimStore {
         if is_stopped(&self.0, &self.1)? {
             return Ok(Vec::new());
         }
-        let mut stmt = self.0.prepare(&format!(
-            "{CLAIM_SELECT} WHERE expires_at_ms > ?1 ORDER BY id"
-        ))?;
-        Ok(stmt
+        let mut stmt = self.0.prepare_cached(LIST_CLAIMS_SQL)?;
+        let mut claims = stmt
             .query_map([now_ms], read_claim)?
-            .collect::<Result<_, _>>()?)
+            .collect::<Result<Vec<_>, _>>()?;
+        claims.sort_by_key(|claim| claim.id);
+        Ok(claims)
     }
 }
 
 const CLAIM_SELECT: &str = "SELECT id, scope, repository, target, owner, owner_role, delegation_id,
      expires_at_ms, heartbeat_at_ms FROM claims";
+
+pub(crate) const LIST_CLAIMS_SQL: &str =
+    "SELECT id, scope, repository, target, owner, owner_role, delegation_id,
+     expires_at_ms, heartbeat_at_ms FROM claims WHERE expires_at_ms > ?1 ORDER BY expires_at_ms, id";
 
 fn active_claim(conn: &Connection, id: i64, now: i64) -> Result<Claim, ClaimError> {
     conn.query_row(

@@ -549,6 +549,60 @@ fn review_drafts_are_saved_listed_and_deleted_locally() {
     assert_eq!(get(&server, path)["data"]["items"], json!([]));
 }
 
+#[test]
+fn concurrent_review_draft_posts_succeed_without_store_unavailable() {
+    let db = Database::new();
+    let server = std::sync::Arc::new(db.bind());
+    let path = "/api/v1/reviews/drafts";
+    let count = 12usize;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(count));
+
+    let handles: Vec<_> = (0..count)
+        .map(|i| {
+            let server = std::sync::Arc::clone(&server);
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let draft = json!({
+                    "id": format!("draft-{i}"),
+                    "provider": "github",
+                    "instance": "github.com",
+                    "account": "alice",
+                    "repository": "owner/repo",
+                    "change": format!("{i}"),
+                    "revision": format!("rev-{i}"),
+                    "body": format!("concurrent note {i}"),
+                });
+                let data = draft.to_string();
+                let raw = format!(
+                    "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",
+                    head(&server, "POST", path),
+                    data.len(),
+                );
+                barrier.wait();
+                request(&server, &raw)
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        let (status, _headers, body) = handle.join().unwrap();
+        assert_eq!(
+            status, 200,
+            "expected HTTP 200 for concurrent draft POST, got {status}: {body}"
+        );
+        assert!(
+            !body.contains("store_unavailable"),
+            "unexpected store_unavailable error: {body}"
+        );
+    }
+
+    let items = get(&server, path)["data"]["items"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(items, count);
+}
+
 fn append(store: &mut SqliteStore, id: &str) {
     store
         .append_observation(&ObservationInput {

@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = QUERY_INDEXES_SCHEMA_VERSION;
 
+pub(crate) const QUERY_INDEXES_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -496,6 +497,27 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (23);
                 PRAGMA user_version = 23;",
+            )?;
+            tx.commit()
+        }
+        QUERY_INDEXES_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_actions_created_at_id
+                    ON actions (created_at_ms, id);
+                CREATE INDEX IF NOT EXISTS idx_claims_expires_at_id
+                    ON claims (expires_at_ms, id);
+                CREATE INDEX IF NOT EXISTS idx_spending_jobs_repo_day
+                    ON spending_jobs (repository, day)
+                    WHERE state IN ('reserved', 'settled');
+                CREATE INDEX IF NOT EXISTS idx_spending_jobs_provider_day
+                    ON spending_jobs (provider, day)
+                    WHERE state IN ('reserved', 'settled');
+                CREATE INDEX IF NOT EXISTS idx_spending_jobs_agent_day
+                    ON spending_jobs (agent, day)
+                    WHERE state IN ('reserved', 'settled');
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }
@@ -1209,6 +1231,47 @@ mod tests {
                     .unwrap(),
                 7
             );
+        }
+        drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_creates_query_indexes_with_backup() {
+        let db = crate::tests::temp_db("migration-twenty-four");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=HOSTED_REPOS_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup = Connection::open(backup_path_for(&db, HOSTED_REPOS_SCHEMA_VERSION)).unwrap();
+        assert_eq!(
+            read_user_version(&backup).unwrap(),
+            HOSTED_REPOS_SCHEMA_VERSION
+        );
+        for index in [
+            "idx_actions_created_at_id",
+            "idx_claims_expires_at_id",
+            "idx_spending_jobs_repo_day",
+            "idx_spending_jobs_provider_day",
+            "idx_spending_jobs_agent_day",
+        ] {
+            let exists: bool = store
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+                    [index],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "expected index {index} after migration 24");
         }
         drop((store, backup));
         crate::tests::cleanup(&db);

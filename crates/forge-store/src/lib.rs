@@ -110,8 +110,27 @@ pub struct ApiEvent {
     pub state: Option<String>,
 }
 
+pub(crate) fn configure_writable_connection(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -64000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA foreign_keys = ON;",
+    )
+}
+
+pub(crate) fn configure_readonly_connection(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -64000;
+         PRAGMA temp_store = MEMORY;",
+    )
+}
+
 impl SqliteStore {
-    fn open_transactional(path: &Path) -> Result<Connection, StoreError> {
+    pub(crate) fn open_transactional(path: &Path) -> Result<Connection, StoreError> {
         let timeout = Duration::from_secs(5);
         let started = Instant::now();
         loop {
@@ -120,7 +139,7 @@ impl SqliteStore {
                 conn.busy_timeout(timeout)?;
                 let found = migrations::read_user_version(&conn)?;
                 if found == CURRENT_SCHEMA_VERSION {
-                    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
+                    configure_writable_connection(&conn)?;
                     return Ok(conn);
                 }
                 if found > CURRENT_SCHEMA_VERSION {
@@ -132,7 +151,6 @@ impl SqliteStore {
             }
             match Self::open(path) {
                 Ok(store) => {
-                    store.conn.busy_timeout(timeout)?;
                     return Ok(store.conn);
                 }
                 Err(StoreError::WriterLocked { .. }) if started.elapsed() < timeout => {
@@ -176,11 +194,7 @@ impl SqliteStore {
             profile.secure_database_files()?;
         }
         let mut conn = Connection::open(&path)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             PRAGMA foreign_keys = ON;",
-        )?;
+        configure_writable_connection(&conn)?;
         migrations::migrate(&mut conn, &path)?;
 
         let mut store = Self {
@@ -208,6 +222,7 @@ impl SqliteStore {
                 supported: CURRENT_SCHEMA_VERSION,
             });
         }
+        configure_readonly_connection(&conn)?;
         Ok(Self {
             conn,
             path,
@@ -237,44 +252,77 @@ impl SqliteStore {
         self.append_traced(obs, |_| Ok(()))
     }
 
+    /// Append a batch of observations in a single SQLite transaction, applying
+    /// the same identity validation and payload-digest deduplication as
+    /// [`Self::append_observation`].
+    pub fn append_observations(
+        &mut self,
+        observations: &[ObservationInput],
+    ) -> Result<Vec<Option<i64>>, StoreError> {
+        if observations.is_empty() {
+            return Ok(Vec::new());
+        }
+        for obs in observations {
+            validate_observation_input(obs)?;
+        }
+        let tx = self.conn.transaction()?;
+        let mut results = Vec::with_capacity(observations.len());
+        {
+            let mut select_stmt = tx.prepare_cached(LATEST_OBSERVATION_DIGEST_SQL)?;
+            let mut insert_stmt = tx.prepare_cached(INSERT_OBSERVATION_SQL)?;
+            for obs in observations {
+                let latest_digest: Option<String> = select_stmt
+                    .query_row(
+                        params![obs.provider, obs.instance, obs.account, obs.native_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if latest_digest.as_deref() == Some(obs.payload_digest.as_str()) {
+                    results.push(None);
+                    continue;
+                }
+                insert_stmt.execute(params![
+                    obs.provider,
+                    obs.instance,
+                    obs.account,
+                    obs.native_id,
+                    obs.observed_at_ms,
+                    obs.occurred_at_ms,
+                    obs.payload_digest,
+                    obs.payload,
+                ])?;
+                results.push(Some(tx.last_insert_rowid()));
+            }
+        }
+        tx.commit()?;
+        Ok(results)
+    }
+
     pub(crate) fn append_traced(
         &mut self,
         obs: &ObservationInput,
         mut checkpoint: impl FnMut(WriteBoundary) -> Result<(), StoreError>,
     ) -> Result<Option<i64>, StoreError> {
-        if obs.provider.is_empty()
-            || obs.instance.is_empty()
-            || obs.account.is_empty()
-            || obs.native_id.is_empty()
-            || obs.payload_digest.is_empty()
-        {
-            return Err(StoreError::InvalidInput(
-                "observation identity fields and payload_digest must not be empty".to_owned(),
-            ));
-        }
+        validate_observation_input(obs)?;
 
         let tx = self.conn.transaction()?;
-        let latest_digest: Option<String> = tx
-            .query_row(
-                "SELECT payload_digest
-                   FROM observations
-                  WHERE provider = ?1 AND instance = ?2 AND account = ?3 AND native_id = ?4
-                  ORDER BY seq DESC
-                  LIMIT 1",
-                params![obs.provider, obs.instance, obs.account, obs.native_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let latest_digest: Option<String> = {
+            let mut select_stmt = tx.prepare_cached(LATEST_OBSERVATION_DIGEST_SQL)?;
+            select_stmt
+                .query_row(
+                    params![obs.provider, obs.instance, obs.account, obs.native_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+        };
 
         if latest_digest.as_deref() == Some(obs.payload_digest.as_str()) {
             return Ok(None);
         }
 
-        tx.execute(
-            "INSERT INTO observations
-                (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
+        {
+            let mut insert_stmt = tx.prepare_cached(INSERT_OBSERVATION_SQL)?;
+            insert_stmt.execute(params![
                 obs.provider,
                 obs.instance,
                 obs.account,
@@ -283,8 +331,8 @@ impl SqliteStore {
                 obs.occurred_at_ms,
                 obs.payload_digest,
                 obs.payload,
-            ],
-        )?;
+            ])?;
+        }
         let seq = tx.last_insert_rowid();
         checkpoint(WriteBoundary::Prepared)?;
         tx.commit()?;
@@ -306,27 +354,20 @@ impl SqliteStore {
     }
 
     fn read_observations(&self, after: Option<i64>) -> Result<Vec<Observation>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seq, provider, instance, account, native_id,
-                    observed_at_ms, occurred_at_ms, payload_digest, payload
-               FROM observations
-              WHERE ?1 IS NULL OR seq > ?1 ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map([after], |row| {
-            Ok(Observation {
-                seq: row.get(0)?,
-                provider: row.get(1)?,
-                instance: row.get(2)?,
-                account: row.get(3)?,
-                native_id: row.get(4)?,
-                observed_at_ms: row.get(5)?,
-                occurred_at_ms: row.get(6)?,
-                payload_digest: row.get(7)?,
-                payload: row.get(8)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StoreError::from)
+        match after {
+            None => {
+                let mut stmt = self.conn.prepare_cached(READ_OBSERVATIONS_ALL_SQL)?;
+                let rows = stmt.query_map([], observation_row)?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(StoreError::from)
+            }
+            Some(after_seq) => {
+                let mut stmt = self.conn.prepare_cached(READ_OBSERVATIONS_AFTER_SQL)?;
+                let rows = stmt.query_map([after_seq], observation_row)?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(StoreError::from)
+            }
+        }
     }
 
     /// Read a bounded, ordered segment of the committed API change feed.
@@ -494,9 +535,7 @@ impl SqliteStore {
 
     /// List all actions ordered by creation time and ID.
     pub fn list_actions(&self) -> Result<Vec<ActionRecord>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare(&format!("{ACTION_SELECT} ORDER BY created_at_ms, id"))?;
+        let mut stmt = self.conn.prepare_cached(LIST_ACTIONS_SQL)?;
         let rows = stmt.query_map([], action_row)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
@@ -728,9 +767,63 @@ impl SqliteStore {
     }
 }
 
+const LATEST_OBSERVATION_DIGEST_SQL: &str = "SELECT payload_digest
+   FROM observations
+  WHERE provider = ?1 AND instance = ?2 AND account = ?3 AND native_id = ?4
+  ORDER BY seq DESC
+  LIMIT 1";
+
+const INSERT_OBSERVATION_SQL: &str = "INSERT INTO observations
+    (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+
+const READ_OBSERVATIONS_ALL_SQL: &str = "SELECT seq, provider, instance, account, native_id,
+        observed_at_ms, occurred_at_ms, payload_digest, payload
+   FROM observations
+  ORDER BY seq ASC";
+
+pub(crate) const READ_OBSERVATIONS_AFTER_SQL: &str =
+    "SELECT seq, provider, instance, account, native_id,
+        observed_at_ms, occurred_at_ms, payload_digest, payload
+   FROM observations
+  WHERE seq > ?1
+  ORDER BY seq ASC";
+
 const ACTION_SELECT: &str =
     "SELECT id, idempotency_key, action_class, state, actor, account, grant_id, payload,
             outcome, created_at_ms, updated_at_ms FROM actions";
+
+pub(crate) const LIST_ACTIONS_SQL: &str =
+    "SELECT id, idempotency_key, action_class, state, actor, account, grant_id, payload,
+            outcome, created_at_ms, updated_at_ms FROM actions ORDER BY created_at_ms, id";
+
+fn validate_observation_input(obs: &ObservationInput) -> Result<(), StoreError> {
+    if obs.provider.is_empty()
+        || obs.instance.is_empty()
+        || obs.account.is_empty()
+        || obs.native_id.is_empty()
+        || obs.payload_digest.is_empty()
+    {
+        return Err(StoreError::InvalidInput(
+            "observation identity fields and payload_digest must not be empty".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn observation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Observation> {
+    Ok(Observation {
+        seq: row.get(0)?,
+        provider: row.get(1)?,
+        instance: row.get(2)?,
+        account: row.get(3)?,
+        native_id: row.get(4)?,
+        observed_at_ms: row.get(5)?,
+        occurred_at_ms: row.get(6)?,
+        payload_digest: row.get(7)?,
+        payload: row.get(8)?,
+    })
+}
 
 const GRANT_SELECT: &str =
     "SELECT id, actor, repository, max_class, kinds, expires_at_ms, rate_limit_count,
@@ -1375,6 +1468,195 @@ mod tests {
         assert!(reader.integrity_check().unwrap());
 
         drop(reader);
+        drop(store);
+        cleanup(&db);
+    }
+
+    fn pragma_text(conn: &Connection, name: &str) -> String {
+        conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn pragma_i64(conn: &Connection, name: &str) -> i64 {
+        conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn explain_query_plan(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let param_count = stmt.parameter_count();
+        stmt.query_map(
+            rusqlite::params_from_iter((0..param_count).map(|_| 1_i64)),
+            |row| row.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn sqlite_connections_apply_unified_tuning_and_readonly_does_not_modify_db() {
+        let db = temp_db("tuning");
+        {
+            let store = SqliteStore::open(&db).unwrap();
+            assert_eq!(
+                pragma_text(&store.conn, "journal_mode").to_lowercase(),
+                "wal"
+            );
+            assert_eq!(pragma_i64(&store.conn, "synchronous"), 1); // NORMAL
+            assert_eq!(pragma_i64(&store.conn, "busy_timeout"), 5000);
+            assert_eq!(pragma_i64(&store.conn, "cache_size"), -64000);
+            assert_eq!(pragma_i64(&store.conn, "temp_store"), 2); // MEMORY
+            assert_eq!(pragma_i64(&store.conn, "foreign_keys"), 1);
+        }
+
+        {
+            let tx_conn = SqliteStore::open_transactional(&db).unwrap();
+            assert_eq!(pragma_text(&tx_conn, "journal_mode").to_lowercase(), "wal");
+            assert_eq!(pragma_i64(&tx_conn, "synchronous"), 1);
+            assert_eq!(pragma_i64(&tx_conn, "busy_timeout"), 5000);
+            assert_eq!(pragma_i64(&tx_conn, "cache_size"), -64000);
+            assert_eq!(pragma_i64(&tx_conn, "temp_store"), 2);
+            assert_eq!(pragma_i64(&tx_conn, "foreign_keys"), 1);
+        }
+
+        // Verify open_readonly sets non-mutating PRAGMAs without touching a DELETE-mode DB.
+        let ro_db = temp_db("tuning-readonly");
+        {
+            let conn = Connection::open(&ro_db).unwrap();
+            conn.execute_batch("CREATE TABLE sentinel (x INTEGER); PRAGMA user_version = 1;")
+                .unwrap();
+        }
+        let before = std::fs::read(&ro_db).unwrap();
+        let wal_path = ro_db.with_file_name("forge.db-wal");
+        let shm_path = ro_db.with_file_name("forge.db-shm");
+        assert!(!wal_path.exists());
+        assert!(!shm_path.exists());
+        {
+            let ro = SqliteStore::open_readonly(&ro_db).unwrap();
+            assert_eq!(pragma_i64(&ro.conn, "busy_timeout"), 5000);
+            assert_eq!(pragma_i64(&ro.conn, "cache_size"), -64000);
+            assert_eq!(pragma_i64(&ro.conn, "temp_store"), 2);
+        }
+        assert_eq!(before, std::fs::read(&ro_db).unwrap());
+        assert!(!wal_path.exists());
+        assert!(!shm_path.exists());
+
+        cleanup(&db);
+        cleanup(&ro_db);
+    }
+
+    #[test]
+    fn append_observations_batches_200_rows_in_single_transaction_with_dedup() {
+        let db = temp_db("batch-obs");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        let mut batch: Vec<ObservationInput> = (0..200_i64)
+            .map(|i| obs(&format!("pr/{i}"), &format!(r#"{{"n":{i}}}"#), i))
+            .collect();
+        // Duplicate of pr/0 within the same batch must be deduplicated.
+        batch.push(obs("pr/0", r#"{"n":0}"#, 999));
+
+        let seqs = store.append_observations(&batch).unwrap();
+        assert_eq!(seqs.len(), 201);
+        assert!(seqs[..200].iter().all(Option::is_some));
+        assert!(seqs[200].is_none());
+        assert_eq!(store.observation_count().unwrap(), 200);
+
+        // Verify observations_after uses seq > ?1 and returns strictly newer rows.
+        let tail =
+            crate::roles::RecordsStore::observations_after(&store, seqs[194].unwrap()).unwrap();
+        assert_eq!(tail.len(), 5);
+        assert_eq!(tail[0].native_id, "pr/195");
+        assert_eq!(tail[4].native_id, "pr/199");
+
+        // Verify validation failure rejects the entire batch atomically.
+        let mut bad = obs("pr/bad", "{}", 1000);
+        bad.native_id.clear();
+        let err = store
+            .append_observations(&[obs("pr/200", r#"{"n":200}"#, 1000), bad])
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidInput(_)));
+        assert_eq!(store.observation_count().unwrap(), 200);
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn explain_query_plan_uses_indexes_for_hot_queries() {
+        let db = temp_db("explain-plans");
+        let mut store = SqliteStore::open(&db).unwrap();
+        store.append_observation(&obs("pr/1", "{}", 1)).unwrap();
+
+        // 1. observations_after
+        let obs_plan = explain_query_plan(&store.conn, READ_OBSERVATIONS_AFTER_SQL);
+        let obs_text = obs_plan.join(" | ");
+        assert!(
+            obs_text.contains("SEARCH observations USING INTEGER PRIMARY KEY"),
+            "unexpected observations_after plan: {obs_text}"
+        );
+        assert!(
+            !obs_text.contains("SCAN") && !obs_text.contains("TEMP B-TREE"),
+            "observations_after must not scan or temp-sort: {obs_text}"
+        );
+
+        // 2. list_actions
+        let actions_plan = explain_query_plan(&store.conn, LIST_ACTIONS_SQL);
+        let actions_text = actions_plan.join(" | ");
+        assert!(
+            actions_text.contains("idx_actions_created_at_id"),
+            "unexpected list_actions plan: {actions_text}"
+        );
+        assert!(
+            !actions_text.contains("TEMP B-TREE"),
+            "list_actions must not use temp B-tree: {actions_text}"
+        );
+
+        // 3. list_claims
+        let claims_plan = explain_query_plan(&store.conn, crate::claim::LIST_CLAIMS_SQL);
+        let claims_text = claims_plan.join(" | ");
+        assert!(
+            claims_text.contains("SEARCH claims USING INDEX idx_claims_expires_at_id"),
+            "unexpected list_claims plan: {claims_text}"
+        );
+        assert!(
+            !claims_text.contains("SCAN") && !claims_text.contains("TEMP B-TREE"),
+            "list_claims must not scan or temp-sort: {claims_text}"
+        );
+
+        // 4. budget_usage across all 16 scope combinations
+        for has_day in [false, true] {
+            for has_repo in [false, true] {
+                for has_provider in [false, true] {
+                    for has_agent in [false, true] {
+                        let sql = crate::budget::build_budget_usage_sql(
+                            has_day,
+                            has_repo,
+                            has_provider,
+                            has_agent,
+                        );
+                        let plan = explain_query_plan(&store.conn, &sql);
+                        let text = plan.join(" | ");
+                        assert!(
+                            !text.contains("TEMP B-TREE"),
+                            "budget_usage ({has_day},{has_repo},{has_provider},{has_agent}) used temp B-tree: {text}"
+                        );
+                        assert!(
+                            text.contains("USING INDEX"),
+                            "budget_usage ({has_day},{has_repo},{has_provider},{has_agent}) did not use an index: {text}"
+                        );
+                        if has_day || has_repo || has_provider || has_agent {
+                            assert!(
+                                text.contains("SEARCH spending_jobs USING INDEX"),
+                                "filtered budget_usage ({has_day},{has_repo},{has_provider},{has_agent}) did not index-search: {text}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         drop(store);
         cleanup(&db);
     }

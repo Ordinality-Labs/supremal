@@ -364,7 +364,7 @@ fn reply(
         SaveReviewDraft => {
             let draft = parse_review_draft(&request.body(stream, buffered)?)
                 .map_err(|_| Fault::bad_request("invalid review draft"))?;
-            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
+            let store = SqliteStore::open_review_drafts(&state.db).map_err(Fault::store)?;
             store.save_review_draft(&draft).map_err(Fault::store)?;
             views::envelope("reviews draft save", true, review_draft_json(&draft))
         }
@@ -373,7 +373,7 @@ fn reply(
                 .get("id")
                 .filter(|id| !id.trim().is_empty())
                 .ok_or_else(|| Fault::bad_request("review draft id is required"))?;
-            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
+            let store = SqliteStore::open_review_drafts(&state.db).map_err(Fault::store)?;
             if !store.delete_review_draft(id).map_err(Fault::store)? {
                 return Err(Fault::new(404, "not_found", "unknown review draft"));
             }
