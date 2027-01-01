@@ -10,7 +10,9 @@ use crate::records::{RecordKind, sha256_hex};
 /// Current schema version understood by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = EMERGENCY_STOP_SCHEMA_VERSION;
 
-pub(crate) const EMERGENCY_STOP_SCHEMA_VERSION: u32 = 22;
+pub(crate) const EMERGENCY_STOP_SCHEMA_VERSION: u32 = 24;
+pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
+pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
 pub(crate) const RATE_BUDGET_SCHEMA_VERSION: u32 = 20;
 pub(crate) const RUNNER_REPORT_SCHEMA_VERSION: u32 = 19;
@@ -463,6 +465,41 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        HOSTED_REPOS_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS hosted_repos (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    owner TEXT NOT NULL,
+                    owner_canonical TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    canonical_name TEXT NOT NULL,
+                    visibility TEXT NOT NULL CHECK (visibility IN ('private', 'public')),
+                    state TEXT NOT NULL CHECK (state IN ('creating', 'active', 'archived', 'deleting', 'deleted', 'purging')),
+                    description TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    deleted_at_ms INTEGER,
+                    purge_after_ms INTEGER,
+                    restore_state TEXT NOT NULL DEFAULT 'active' CHECK (restore_state IN ('active', 'archived'))
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS hosted_repos_name ON hosted_repos (owner_canonical, canonical_name)
+                    WHERE state IN ('creating', 'active', 'archived', 'deleting');
+                CREATE TABLE IF NOT EXISTS hosted_repo_redirects (
+                    owner_canonical TEXT NOT NULL,
+                    canonical_name TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    repo_id TEXT NOT NULL REFERENCES hosted_repos(id) ON DELETE CASCADE,
+                    created_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (owner_canonical, canonical_name)
+                );
+                CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (23);
+                PRAGMA user_version = 23;",
+            )?;
+            tx.commit()
+        }
         BUDGET_SCHEMA_VERSION => {
             let tx = conn.transaction()?;
             tx.execute_batch(
@@ -625,6 +662,52 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 );
                 INSERT INTO schema_migrations (version) VALUES (21);
                 PRAGMA user_version = 21;",
+            )?;
+            tx.commit()
+        }
+        MIRROR_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE repository_mirrors (
+                    repo_id TEXT PRIMARY KEY NOT NULL,
+                    direction TEXT NOT NULL,
+                    authority_kind TEXT NOT NULL,
+                    remote_address TEXT NOT NULL CHECK (length(remote_address) > 0),
+                    local_path TEXT NOT NULL UNIQUE,
+                    retention_secs INTEGER NOT NULL CHECK (retention_secs >= 0),
+                    state TEXT NOT NULL CHECK (state IN ('never_synced', 'active', 'stopped')),
+                    stopped_reason TEXT,
+                    last_attempt_at_ms INTEGER,
+                    last_success_at_ms INTEGER,
+                    last_source_commit_at_ms INTEGER,
+                    refs_behind INTEGER CHECK (refs_behind >= 0),
+                    lag_reason TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    CHECK ((direction = 'incoming' AND authority_kind = 'remote')
+                        OR (direction = 'outgoing' AND authority_kind = 'local')),
+                    CHECK ((state = 'stopped') = (stopped_reason IS NOT NULL))
+                );
+                CREATE TABLE mirror_retained_commits (
+                    id INTEGER PRIMARY KEY,
+                    repo_id TEXT NOT NULL REFERENCES repository_mirrors(repo_id),
+                    ref_name TEXT NOT NULL,
+                    old_oid TEXT NOT NULL,
+                    change_kind TEXT NOT NULL,
+                    retention_ref TEXT NOT NULL,
+                    retained_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    UNIQUE (repo_id, retention_ref)
+                );
+                CREATE INDEX mirror_retained_expiry ON mirror_retained_commits (repo_id, expires_at_ms);
+                CREATE TABLE mirror_remote_refs (
+                    repo_id TEXT NOT NULL REFERENCES repository_mirrors(repo_id),
+                    ref_name TEXT NOT NULL,
+                    last_known_oid TEXT NOT NULL,
+                    PRIMARY KEY (repo_id, ref_name)
+                );
+                INSERT INTO schema_migrations (version) VALUES (22);
+                PRAGMA user_version = 22;",
             )?;
             tx.commit()
         }
@@ -1059,7 +1142,10 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "DROP TABLE IF EXISTS push_outbox;
+                "DROP TABLE IF EXISTS mirror_remote_refs;
+             DROP TABLE IF EXISTS mirror_retained_commits;
+             DROP TABLE IF EXISTS repository_mirrors;
+             DROP TABLE IF EXISTS push_outbox;
              DROP TABLE IF EXISTS push_record_refs;
              DROP TABLE IF EXISTS push_records;
              DROP TABLE IF EXISTS repo_refs;

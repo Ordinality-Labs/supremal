@@ -111,6 +111,11 @@ mod tests {
                 "DROP TABLE IF EXISTS emergency_stops;
               DROP TABLE IF EXISTS local_claims;
               DROP TABLE IF EXISTS grants;
+              DROP TABLE IF EXISTS hosted_repo_redirects;
+              DROP TABLE IF EXISTS hosted_repos;
+              DROP TABLE IF EXISTS mirror_remote_refs;
+              DROP TABLE IF EXISTS mirror_retained_commits;
+              DROP TABLE IF EXISTS repository_mirrors;
               DROP TABLE IF EXISTS push_outbox;
               DROP TABLE IF EXISTS push_record_refs;
               DROP TABLE IF EXISTS push_records;

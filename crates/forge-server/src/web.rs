@@ -1,12 +1,16 @@
-//! Embedded, read-only Landing, Trunk and Reviews views.
+//! Embedded forge views and local repository management.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
 use serde_json::{Value, json};
 
+mod redaction;
+use crate::api::http::{self, Query, Request};
+use crate::hosted_repo;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -18,7 +22,6 @@ const CSS: &str = include_str!("../../../web/app.css");
 const MESSAGES: &str = include_str!("../../../web/messages.js");
 const SCRIPT: &str = include_str!("../../../web/app.js");
 const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
-const MAX_HEADERS: usize = 8192;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -172,7 +175,7 @@ impl LandingView {
                 "reason": change.reason, "age": change.age,
             }));
         }
-        json!({
+        redaction::redacted(json!({
             "data_status": self.data_status.as_str(),
             "missing_sources": self.missing_sources,
             "trunk": self.trunk.as_ref().map(|trunk| json!({
@@ -192,7 +195,7 @@ impl LandingView {
             "groups": groups.map(|(bucket, changes)| json!({
                 "bucket": bucket.as_str(), "count": changes.len(), "changes": changes,
             })),
-        })
+        }))
     }
 }
 
@@ -230,10 +233,10 @@ impl TrunkView {
                 "check": entry.check, "account": entry.account, "repository": entry.repository,
                 "skipped_paths": entry.skipped_paths, "reason": entry.reason, "age": entry.age,
         })).collect();
-        json!({
+        redaction::redacted(json!({
             "data_status": self.data_status.as_str(), "missing_sources": self.missing_sources,
             "checks": checks, "breakages": breakages, "exposure": exposure,
-        })
+        }))
     }
 }
 
@@ -243,7 +246,7 @@ impl Views {
         if let Some(diff) = &self.diff {
             value["diff"] = diff.clone();
         }
-        value
+        redaction::redacted(value)
     }
 }
 
@@ -254,6 +257,7 @@ pub struct WebServer {
     origin: String,
     session_token: String,
     session_cookie_name: String,
+    database: Option<PathBuf>,
     landing: String,
     trunk: String,
     diff: String,
@@ -262,12 +266,21 @@ pub struct WebServer {
 
 impl WebServer {
     pub fn bind(port: u16, views: &Views) -> io::Result<Self> {
+        Self::start(port, views, None)
+    }
+
+    pub fn bind_with_repositories(port: u16, views: &Views, database: &Path) -> io::Result<Self> {
+        Self::start(port, views, Some(database.to_owned()))
+    }
+
+    fn start(port: u16, views: &Views, database: Option<PathBuf>) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         let address = listener.local_addr()?;
         let host = address.to_string();
         let origin = format!("http://{host}");
         let session_token = token::generate()?;
         let session_cookie_name = format!("sup_session_{}", address.port());
+        let payload = views.to_json();
         Ok(Self {
             listener,
             port: address.port(),
@@ -275,13 +288,11 @@ impl WebServer {
             origin,
             session_token,
             session_cookie_name,
-            landing: views.landing.to_json().to_string(),
-            trunk: views.trunk.to_json().to_string(),
-            diff: views
-                .diff
-                .as_ref()
-                .map_or_else(|| "null".into(), Value::to_string),
-            views: views.to_json().to_string(),
+            database,
+            landing: payload["landing"].to_string(),
+            trunk: payload["trunk"].to_string(),
+            diff: payload["diff"].to_string(),
+            views: payload.to_string(),
         })
     }
 
@@ -302,34 +313,41 @@ impl WebServer {
     }
 
     fn handle(&self, mut stream: TcpStream) -> io::Result<()> {
-        let mut buffer = [0; MAX_HEADERS];
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
-        let mut used = 0;
-        let request = loop {
-            if used == buffer.len() {
-                break None;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(());
-            }
-            stream.set_read_timeout(Some(remaining))?;
-            let read = stream.read(&mut buffer[used..])?;
-            if read == 0 {
-                return Ok(());
-            }
-            let scan_from = used.saturating_sub(3);
-            used += read;
-            if let Some(end) = buffer[scan_from..used]
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-            {
-                break std::str::from_utf8(&buffer[..scan_from + end]).ok();
-            }
-        };
-        let (status, content_type, body, start_session) =
-            request.map_or(BAD_REQUEST, |r| self.route(r));
         stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+        let response = match Request::head(&mut stream) {
+            Ok((request, buffered)) => match self.authorize(&request) {
+                Err(response) => response,
+                Ok(()) => {
+                    let (path, query) = request
+                        .target
+                        .split_once('?')
+                        .unwrap_or((&request.target, ""));
+                    if let Some(db) = &self.database
+                        && let Some(route) = hosted_repo::route(&request.method, path)
+                    {
+                        let result = route.and_then(|route| {
+                            hosted_repo::reply(
+                                route,
+                                db,
+                                "local",
+                                &request,
+                                Query::parse(query)?,
+                                || request.body(&mut stream, buffered),
+                            )
+                        });
+                        return match result {
+                            Ok((status, value)) => http::json_reply(&mut stream, status, &value),
+                            Err(error) => {
+                                http::json_reply(&mut stream, error.status, &error.json())
+                            }
+                        };
+                    }
+                    self.view(&request)
+                }
+            },
+            Err(error) => Self::head_error(error),
+        };
+        let (status, content_type, body, start_session) = response;
         write!(
             stream,
             "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Security-Policy: {CSP}\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n",
@@ -347,65 +365,72 @@ impl WebServer {
         stream.write_all(body.as_bytes())
     }
 
+    #[cfg(test)]
     fn route(&self, request: &str) -> Response<'_> {
-        let mut lines = request.split("\r\n");
-        let mut parts = lines.next().unwrap_or("").split(' ');
-        let (Some(method), Some(path), Some("HTTP/1.1" | "HTTP/1.0"), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
+        match Request::parse_head(format!("{request}\r\n\r\n").as_bytes()) {
+            Ok(Some((request, _))) => self
+                .authorize(&request)
+                .map_or_else(|error| error, |()| self.view(&request)),
+            Err(error) => Self::head_error(error),
+            Ok(None) => BAD_REQUEST,
+        }
+    }
+
+    fn head_error(error: http::Fault) -> Response<'static> {
+        if error.status == 403 {
+            FORBIDDEN
+        } else {
+            BAD_REQUEST
+        }
+    }
+
+    fn authorize(&self, request: &Request) -> Result<(), Response<'static>> {
+        let Some(host) = request
+            .header("host")
+            .and_then(|host| self.loopback_authority(host))
         else {
-            return BAD_REQUEST;
+            return Err(FORBIDDEN);
         };
-        let mut host = None;
-        let mut origin = None;
-        let mut authorized = false;
-        for line in lines {
-            let Some((name, value)) = line.split_once(':') else {
-                return BAD_REQUEST;
-            };
-            let value = value.trim();
-            if name.eq_ignore_ascii_case("host") {
-                if host.replace(value).is_some() {
-                    return FORBIDDEN;
-                }
-            } else if name.eq_ignore_ascii_case("origin") {
-                if origin.replace(value).is_some() {
-                    return FORBIDDEN;
-                }
-            } else if name.eq_ignore_ascii_case("sec-fetch-site")
-                && matches!(value, "cross-site" | "same-site")
-            {
-                return FORBIDDEN;
-            } else if name.eq_ignore_ascii_case("authorization") {
-                authorized |= value.strip_prefix("Bearer ") == Some(self.session_token());
-            } else if name.eq_ignore_ascii_case("cookie") {
-                authorized |= value.split(';').any(|cookie| {
+        if request
+            .header("sec-fetch-site")
+            .is_some_and(|site| matches!(site, "cross-site" | "same-site"))
+            || request.header("origin").is_some_and(|origin| {
+                origin
+                    .strip_prefix("http://")
+                    .and_then(|authority| self.loopback_authority(authority))
+                    != Some(host)
+            })
+        {
+            return Err(FORBIDDEN);
+        }
+        if let Some(token) = request.target.strip_prefix("/?token=") {
+            return Err(
+                if request.method == "GET" && token == self.session_token() {
+                    ("303 See Other", TEXT, "", true)
+                } else {
+                    UNAUTHORIZED
+                },
+            );
+        }
+        if request
+            .header("authorization")
+            .and_then(|value| value.strip_prefix("Bearer "))
+            == Some(self.session_token())
+            || request.header("cookie").is_some_and(|value| {
+                value.split(';').any(|cookie| {
                     cookie.trim().split_once('=')
                         == Some((self.session_cookie_name.as_str(), self.session_token()))
-                });
-            }
-        }
-        let Some(host) = host.and_then(|host| self.loopback_authority(host)) else {
-            return FORBIDDEN;
-        };
-        if let Some(origin) = origin
-            && origin
-                .strip_prefix("http://")
-                .and_then(|authority| self.loopback_authority(authority))
-                != Some(host)
+                })
+            })
         {
-            return FORBIDDEN;
+            Ok(())
+        } else {
+            Err(UNAUTHORIZED)
         }
-        if let Some(token) = path.strip_prefix("/?token=") {
-            return if method == "GET" && token == self.session_token() {
-                ("303 See Other", TEXT, "", true)
-            } else {
-                UNAUTHORIZED
-            };
-        }
-        if !authorized {
-            return UNAUTHORIZED;
-        }
-        if method != "GET" {
+    }
+
+    fn view(&self, request: &Request) -> Response<'_> {
+        if request.method != "GET" {
             return (
                 "405 Method Not Allowed",
                 TEXT,
@@ -413,7 +438,7 @@ impl WebServer {
                 false,
             );
         }
-        let (content_type, body) = match path {
+        let (content_type, body) = match request.target.as_str() {
             "/" | "/index.html" => ("text/html; charset=utf-8", INDEX),
             "/tokens.css" => ("text/css; charset=utf-8", TOKENS),
             "/app.css" => ("text/css; charset=utf-8", CSS),

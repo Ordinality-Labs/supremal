@@ -2,7 +2,7 @@
 
 mod actions;
 mod contract;
-mod http;
+pub(crate) mod http;
 #[cfg(test)]
 mod tests;
 
@@ -281,7 +281,7 @@ fn check_access(request: &Request, state: &State) -> Result<()> {
 }
 
 fn reply(
-    route: contract::Route,
+    route: contract::Route<'_>,
     request: &Request,
     path: &str,
     params: http::Query,
@@ -290,6 +290,15 @@ fn reply(
     state: &State,
 ) -> Result<(u16, Value)> {
     use contract::Route::*;
+    if let Repos(route) = route {
+        let actor = state
+            .actions
+            .as_ref()
+            .map_or("local", actions::Actions::actor);
+        return crate::hosted_repo::reply(route, &state.db, actor, request, params, || {
+            request.body(stream, buffered)
+        });
+    }
     let page = match route {
         Next | Incidents | Claims | Actions | Reviews | ReviewDrafts => Some(Page::parse(&params)?),
         DeleteReviewDraft => {
@@ -383,7 +392,7 @@ fn reply(
             views::envelope("actions", true, page.expect("actions page").apply(items))
         }
         SubmitAction => return actions::submit(state, request, stream, buffered),
-        Events => unreachable!(),
+        Events | Repos(_) => unreachable!(),
     };
     Ok((200, value))
 }

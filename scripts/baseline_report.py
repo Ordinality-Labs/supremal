@@ -210,7 +210,10 @@ def compute_baseline_report(
             conflicts_by_pr[event["number"]].append(event.get("reported_at", at))
         elif kind == "pr_review":
             reviews_seen += 1
-        elif kind == "landing_replay":
+        elif kind in ("landing_replay", "pairwise_conflict"):
+            # Rehearsal annotations are not PR lifecycle/check observations.
+            # They share the recorded stream but cannot establish a landing,
+            # first-green timestamp, or failed check for this baseline.
             pass
         else:
             raise ValueError(f"unexpected event kind: {kind}")

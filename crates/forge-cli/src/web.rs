@@ -1,15 +1,17 @@
 use std::fs::File;
 use std::io::BufReader;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use forge_server::web::{Views, WebServer};
+use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let mut args = args.iter();
-    let (mut port, mut input, mut json) = (None, None, false);
+    let (mut port, mut input, mut store, mut json) = (None, None, None, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--port" if port.is_none() => {
@@ -21,6 +23,15 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             "--input" if input.is_none() => {
                 input = args.next().filter(|value| !value.starts_with('-'));
                 if input.is_none() {
+                    return usage();
+                }
+            }
+            "--store" if store.is_none() => {
+                store = args
+                    .next()
+                    .filter(|value| !value.starts_with('-'))
+                    .map(PathBuf::from);
+                if store.is_none() {
                     return usage();
                 }
             }
@@ -49,7 +60,10 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         emit_json("ui", true, &views.to_json().to_string());
         return ExitCode::from(EXIT_OK);
     }
-    match WebServer::bind(port.unwrap_or(0), &views) {
+    let store = store
+        .or_else(SqliteStore::configured_path)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+    match WebServer::bind_with_repositories(port.unwrap_or(0), &views, &store) {
         Ok(server) => {
             println!("Supremal is listening at {}", server.url());
             if let Err(error) = server.serve() {
@@ -66,7 +80,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("Usage: sup ui [--port PORT] [--input FILE] [--json]");
+    eprintln!("Usage: sup ui [--port PORT] [--input FILE] [--store PATH] [--json]");
     ExitCode::from(EXIT_USAGE)
 }
 
