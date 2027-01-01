@@ -676,7 +676,7 @@ fn landing_order(
     let mut base = trunk.to_owned();
     for (&head, direct_conflict) in heads.iter().zip(direct) {
         let (mut results, timed_out) =
-            repo.merge(std::iter::once((base.as_str(), head)), &base, budget)?;
+            repo.merge(std::iter::once((base.as_str(), head)), trunk, budget)?;
         if timed_out {
             return Ok(None);
         }
