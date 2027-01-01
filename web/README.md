@@ -47,7 +47,26 @@ to browse that comparison in Reviews.
 `--port PORT` picks a port; the default, `0`, lets the OS choose an
 available port. `--json` prints the snapshot views without starting a listener.
 
-Run the browser rendering tests with `node --test web/app.test.js`.
+## Frontend development
+
+The web app is written in strict TypeScript with Preact under `web/src/` and
+bundled into `web/dist/app.js`, which `crates/forge-server/src/web.rs` embeds
+alongside `web/index.html`, `web/tokens.css`, and `web/app.css`. Node is
+required only at build and test time; the compiled `sup` binary serves the
+embedded static assets offline.
+
+Run from `web/`:
+
+```sh
+npm ci
+npm run typecheck
+npm test
+npm run build
+npm run build:check
+```
+
+`npm run build:check` verifies that `web/dist/app.js` matches the current
+TypeScript sources and contains no external `http://` or `https://` URLs.
 
 Repositories works with the local store. Use `sup ui --store PATH` to open
 the same database as `sup repo list --store PATH`. The web session uses the

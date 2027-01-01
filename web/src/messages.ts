@@ -1,6 +1,6 @@
-"use strict";
+import type { ComponentChildren } from "preact";
 
-const messages = Object.freeze({
+export const messages = {
   brand: "Supremal",
   skip: "Skip to view",
   forgeViews: "Forge views",
@@ -174,7 +174,31 @@ const messages = Object.freeze({
   reviewLoadEmpty: "{complete} {detail}",
   utcOn: "UTC time shown.",
   utcOff: "UTC time hidden.",
-});
+} as const;
 
-if (typeof module !== "undefined") module.exports = messages;
-else globalThis.SUPREMAL_MESSAGES = messages;
+export type MessageKey = keyof typeof messages;
+
+export function t(
+  key: MessageKey,
+  params: Record<string, string | number | null | undefined> = {},
+): string {
+  return messages[key].replace(/\{(\w+)\}/g, (_, name: string) => String(params[name]));
+}
+
+export function renderMessage(
+  key: MessageKey,
+  params: Record<string, ComponentChildren>,
+): ComponentChildren[] {
+  const parts = messages[key].split(/\{(\w+)\}/);
+  const result: ComponentChildren[] = [];
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index];
+    if (part === undefined) continue;
+    if (index % 2 === 1) {
+      result.push(params[part]);
+    } else if (part) {
+      result.push(part);
+    }
+  }
+  return result;
+}
