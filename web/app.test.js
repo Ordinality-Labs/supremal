@@ -837,6 +837,98 @@ test("Reviews handles empty comparisons and renders only current anchors inline"
   assert.equal(withClass(root, "review-comment")[0].textContent, comments[0].textContent);
 });
 
+test("Reviews renders unshown current comments for empty diffs, omitted files, and omitted hunks in unified and split modes", () => {
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([], {
+    compared_against_rev: "old",
+    trunk_changes_removed: true,
+    comments: [
+      { author: "Reviewer A", body: "still applies on unchanged file", placement: { kind: "current", path: "unchanged.rs", side: "new", line: 42 } },
+      { author: "Reviewer B", body: "stale note", placement: { kind: "outdated", original_revision: "old-oid", original_path: "old.rs", original_line: 6, reason: "ambiguous" } },
+    ],
+  }));
+  const emptyUnshown = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "unshownComments-heading")[0];
+  assert.ok(emptyUnshown);
+  assert.equal(emptyUnshown.querySelector("h2").id, "unshownComments-heading");
+  assert.equal(emptyUnshown.querySelector("h2").textContent, "Comments outside shown diff");
+  assert.equal(withClass(emptyUnshown, "meta")[0].textContent, "unchanged.rs · new line 42");
+  assert.equal(withClass(emptyUnshown, "review-comment")[0].textContent, "Reviewer A: still applies on unchanged file");
+  assert.match(root.textContent, /Outdatedold-oid · old.rs:6 · ambiguous/);
+
+  renderReviews(root, comparison([textFile("a.rs", movedLines)], {
+    comments: [
+      { author: "Inline", body: "visible anchor", placement: { kind: "current", path: "a.rs", side: "new", line: 5 } },
+      { author: "Omitted file", body: "file not in diff", placement: { kind: "current", path: "missing.rs", side: "old", line: 12 } },
+      { author: "Omitted hunk", body: "line outside hunk", placement: { kind: "current", path: "a.rs", side: "new", line: 99 } },
+    ],
+  }));
+  const assertPartition = () => {
+    const fileSection = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "reviewFile-heading")[0];
+    const unshownSection = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "unshownComments-heading")[0];
+    assert.deepEqual(withClass(fileSection, "review-comment").map(el => el.textContent), [
+      "new line 5 · Inline: visible anchor",
+    ]);
+    assert.deepEqual(withClass(unshownSection, "meta").map(el => el.textContent), [
+      "missing.rs · old line 12",
+      "a.rs · new line 99",
+    ]);
+    assert.deepEqual(withClass(unshownSection, "review-comment").map(el => el.textContent), [
+      "Omitted file: file not in diff",
+      "Omitted hunk: line outside hunk",
+    ]);
+  };
+  assertPartition();
+  button(root, "Split").onclick();
+  assertPartition();
+  button(root, "Unified").onclick();
+  assertPartition();
+});
+
+test("Reviews handles unselected, collapsed derived, non-text, row-based, and incomplete current comment anchors", () => {
+  const root = dom.createElement("main");
+  const png = { mime: "image/png", data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", byte_size: 68 };
+  renderReviews(root, comparison([
+    textFile("a.rs", movedLines),
+    { path: "rows.rs", file_kind: "text", hunks: [{ header: "@@ -3 +5 @@", rows: [{ left: movedLines[0], right: movedLines[1] }] }] },
+    textFile("caps.json", movedLines, { collapsed_by_default: true, derived_rule: "add_differences" }),
+    { path: "plain.bin", file_kind: "binary", byte_size: 19 },
+    { path: "pixel.png", file_kind: "image", image_new: png },
+  ], {
+    comments: [
+      { author: "Other file", body: "inline on rows.rs", placement: { kind: "current", path: "rows.rs", side: "old", line: 3 } },
+      { author: "Derived", body: "inline on derived", placement: { kind: "current", path: "caps.json", side: "new", line: 5 } },
+      { author: "Binary", body: "binary note", placement: { kind: "current", path: "plain.bin", side: "new", line: 1 } },
+      { author: "Image", body: "image note", placement: { kind: "current", path: "pixel.png", side: "new", line: 2 } },
+      { author: "Missing fields", body: "fallback note", placement: { kind: "current" } },
+      { author: "<script>alert(1)</script>", body: "rtl\u202E", placement: { kind: "current", path: "bad\u200F.rs", side: "new", line: 77 } },
+    ],
+  }));
+  const unshownSection = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "unshownComments-heading")[0];
+  assert.deepEqual(withClass(unshownSection, "meta").map(el => el.textContent), [
+    "plain.bin · new line 1",
+    "pixel.png · new line 2",
+    "Unknown · Unknown line Unknown",
+    "badU+200FBidirectional control character U+200F (RLM).rs · new line 77",
+  ]);
+  assert.deepEqual(withClass(unshownSection, "review-comment").map(el => el.textContent), [
+    "Binary: binary note",
+    "Image: image note",
+    "Missing fields: fallback note",
+    "<script>alert(1)</script>: rtlU+202EBidirectional control character U+202E (RLO)",
+  ]);
+  assert.equal(nodes(unshownSection, el => el.tagName === "script").length, 0);
+  assert.doesNotMatch(unshownSection.textContent, /[\u200F\u202E]/);
+
+  selectFile(root, 1);
+  const rowsFile = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "reviewFile-heading")[0];
+  assert.deepEqual(withClass(rowsFile, "review-comment").map(el => el.textContent), ["old line 3 · Other file: inline on rows.rs"]);
+
+  selectFile(root, 2);
+  assert.equal(withClass(rowsFile, "review-comment").length, 0);
+  button(root, "Expand").onclick();
+  assert.deepEqual(withClass(rowsFile, "review-comment").map(el => el.textContent), ["new line 5 · Derived: inline on derived"]);
+});
+
 test("Reviews renders allowed raster data and plain fallbacks without accepting remote or SVG sources", () => {
   const root = dom.createElement("main");
   const png = { mime: "image/png", data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", byte_size: 68 };
@@ -939,6 +1031,49 @@ test("Reviews announces both sides of unified context and the corresponding spli
   assert.ok(withClass(root, "diff-number").every(el => el.attributes.get("aria-hidden") === "true"));
   button(root, "Split").onclick();
   assert.deepEqual(labels().slice(0, 2), ["Context line 3: ", "Context line 5: "]);
+});
+
+test("Reviews target sizing, bidi isolate wrapping on renamed options, and path-aware image alt labels", () => {
+  assert.match(index, /<label class="command-toggle"><input id="character-shortcuts" type="checkbox" checked>/);
+  assert.match(css, /\.review-controls select\s*\{[^}]*min-height:\s*2\.75rem;[^}]*padding:[^}]*border:\s*1px solid var\(--border\);[^}]*border-radius:\s*var\(--corner\);/s);
+  assert.match(css, /#command-palette label\.command-toggle\s*\{[^}]*min-height:\s*2\.75rem;/s);
+  assert.match(css, /#character-shortcuts\s*\{[^}]*width:\s*1\.5rem;[^}]*height:\s*1\.5rem;/s);
+
+  const root = dom.createElement("main");
+  const png = { mime: "image/png", data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", byte_size: 68 };
+  renderReviews(root, comparison([
+    textFile("src/new.rs", movedLines, { old_path: "قديم/ملف\u202E.rs", similarity: 88 }),
+    textFile("plain.rs", movedLines),
+    { path: "assets/new.png", old_path: "قديم/old\u202E.png", file_kind: "image", image_old: png, image_new: png },
+    { path: "assets/same.png", file_kind: "image", image_old: png, image_new: png },
+  ]));
+
+  const options = nodes(root, el => el.tagName === "option");
+  assert.equal(options[0].attributes.get("dir"), undefined);
+  assert.equal(options[0].textContent, "\u2068قديم/ملف[Bidirectional control character U+202E (RLO)].rs\u2069 → \u2068src/new.rs\u2069 (88%)");
+  assert.doesNotMatch(options[0].textContent, /\u202E/);
+  assert.equal(options[1].attributes.get("dir"), "auto");
+  assert.equal(options[1].textContent, "plain.rs");
+  assert.doesNotMatch(options[1].textContent, /[\u2068\u2069]/);
+  assert.deepEqual(nodes(root.querySelector("h2"), el => el.tagName === "bdi").map(el => el.attributes.get("dir")), ["auto", "auto", "auto"]);
+
+  selectFile(root, 2);
+  const renamedFigures = withClass(root, "review-image");
+  assert.equal(renamedFigures.length, 2);
+  assert.equal(renamedFigures[0].querySelector("img").alt, "Before: قديم/old[Bidirectional control character U+202E (RLO)].png");
+  assert.equal(renamedFigures[0].querySelector("figcaption").textContent, "Before");
+  assert.notEqual(renamedFigures[0].querySelector("img").alt, renamedFigures[0].querySelector("figcaption").textContent);
+  assert.equal(renamedFigures[1].querySelector("img").alt, "After: assets/new.png");
+  assert.equal(renamedFigures[1].querySelector("figcaption").textContent, "After");
+  assert.notEqual(renamedFigures[1].querySelector("img").alt, renamedFigures[1].querySelector("figcaption").textContent);
+
+  selectFile(root, 3);
+  const sameFigures = withClass(root, "review-image");
+  assert.equal(sameFigures.length, 2);
+  assert.equal(sameFigures[0].querySelector("img").alt, "Before: assets/same.png");
+  assert.equal(sameFigures[0].querySelector("figcaption").textContent, "Before");
+  assert.equal(sameFigures[1].querySelector("img").alt, "After: assets/same.png");
+  assert.equal(sameFigures[1].querySelector("figcaption").textContent, "After");
 });
 
 test("500 files and 10,000 lines mount bounded windows in under one second p95", t => {
