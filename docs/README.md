@@ -10,4 +10,6 @@
 See also [Forgejo and Gitea](forgejo-gitea.md), [Azure DevOps](azure-devops.md),
 [merge gate setup](merge-gate.md), [sandboxed checks](sandbox.md), and [export bundle format](export-format.md).
 
+[Workbench snapshot redaction](ui-redaction.md) covers sanitized UI JSON and HTTP output boundaries (ORD-48).
+
 See [runner result reporting](runner-reporting.md) for host setup and retry instructions.
