@@ -13,7 +13,7 @@ use forge_store::backup::{
 use forge_store::export::{
     ExportOptions, ExportSource, export_bundle, restore_bundle, verify_bundle,
 };
-use forge_store::{SqliteStore, StorageConfig};
+use forge_store::{SqliteStore, StorageConfig, StoreError};
 use serde_json::json;
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
@@ -33,6 +33,7 @@ fn cmd_export(args: &[String]) -> ExitCode {
     let mut output: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut db: Option<PathBuf> = None;
+    let mut profile: Option<String> = None;
     let mut json_mode = false;
 
     let mut i = 0;
@@ -57,6 +58,12 @@ fn cmd_export(args: &[String]) -> ExitCode {
                 };
                 db = Some(PathBuf::from(v));
             }
+            "--profile" => {
+                let Some(v) = next_value(args, &mut i) else {
+                    return export_usage();
+                };
+                profile = Some(v.to_owned());
+            }
             _ => return export_usage(),
         }
         i += 1;
@@ -65,7 +72,10 @@ fn cmd_export(args: &[String]) -> ExitCode {
     let Some(output_dir) = output else {
         return export_usage();
     };
-    let source = resolve_source(data_dir.as_deref(), db.as_deref());
+    let source = match resolve_source(data_dir.as_deref(), db.as_deref(), profile.as_deref()) {
+        Ok(source) => source,
+        Err(err) => return emit_error("export", json_mode, &err.to_string()),
+    };
     match export_bundle(
         &source,
         &output_dir,
@@ -302,6 +312,7 @@ fn cmd_backup_schedule(args: &[String]) -> ExitCode {
 fn cmd_backup_run(args: &[String]) -> ExitCode {
     let mut data_dir: Option<PathBuf> = None;
     let mut db: Option<PathBuf> = None;
+    let mut profile: Option<String> = None;
     let mut destination: Option<PathBuf> = None;
     let mut force = false;
     let mut json_mode = false;
@@ -323,6 +334,12 @@ fn cmd_backup_run(args: &[String]) -> ExitCode {
                 };
                 db = Some(PathBuf::from(v));
             }
+            "--profile" => {
+                let Some(v) = next_value(args, &mut i) else {
+                    return backup_usage();
+                };
+                profile = Some(v.to_owned());
+            }
             "--destination" => {
                 let Some(v) = next_value(args, &mut i) else {
                     return backup_usage();
@@ -334,7 +351,10 @@ fn cmd_backup_run(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let source = resolve_source(data_dir.as_deref(), db.as_deref());
+    let source = match resolve_source(data_dir.as_deref(), db.as_deref(), profile.as_deref()) {
+        Ok(source) => source,
+        Err(err) => return emit_error("backup run", json_mode, &err.to_string()),
+    };
     match run_scheduled_backup(&source, now_ms(), force, destination.as_deref()) {
         Ok(report) => {
             if json_mode {
@@ -497,7 +517,20 @@ fn resolve_data_root(explicit: Option<&Path>) -> PathBuf {
     StorageConfig::data_root(SqliteStore::configured_path().as_deref())
 }
 
-fn resolve_source(data_dir: Option<&Path>, db: Option<&Path>) -> ExportSource {
+fn resolve_source(
+    data_dir: Option<&Path>,
+    db: Option<&Path>,
+    profile: Option<&str>,
+) -> Result<ExportSource, StoreError> {
+    if let Some(profile_name) = profile {
+        if db.is_some() {
+            return Err(StoreError::InvalidInput(
+                "--profile cannot be combined with --db".into(),
+            ));
+        }
+        let root = resolve_data_root(data_dir);
+        return ExportSource::for_profile(root, profile_name);
+    }
     let root = if let Some(dir) = data_dir {
         dir.to_path_buf()
     } else if let Some(db_path) = db {
@@ -515,7 +548,7 @@ fn resolve_source(data_dir: Option<&Path>, db: Option<&Path>) -> ExportSource {
             }
         })
         .unwrap_or_else(|| root.join("supremal.db"));
-    ExportSource::with_database(root, database)
+    Ok(ExportSource::with_database(root, database))
 }
 
 fn next_value<'a>(args: &'a [String], i: &mut usize) -> Option<&'a str> {
@@ -541,7 +574,9 @@ fn emit_error(command: &str, json_mode: bool, msg: &str) -> ExitCode {
 }
 
 fn export_usage() -> ExitCode {
-    eprintln!("Usage: {NAME} export --output <dir> [--data-dir <dir>] [--db <path>] [--json]");
+    eprintln!(
+        "Usage: {NAME} export --output <dir> [--data-dir <dir>] [--db <path> | --profile <name>] [--json]"
+    );
     ExitCode::from(EXIT_USAGE)
 }
 
@@ -556,7 +591,7 @@ fn backup_usage() -> ExitCode {
         "  {NAME} backup schedule --interval <dur> --destination <dir> [--retain <n>] [--data-dir <dir>] [--json]"
     );
     eprintln!(
-        "  {NAME} backup run [--data-dir <dir>] [--db <path>] [--destination <dir>] [--force] [--json]"
+        "  {NAME} backup run [--data-dir <dir>] [--db <path> | --profile <name>] [--destination <dir>] [--force] [--json]"
     );
     eprintln!("  {NAME} backup test-restore [--bundle <dir>] [--data-dir <dir>] [--json]");
     eprintln!("  {NAME} backup status [--data-dir <dir>] [--json]");

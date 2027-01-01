@@ -228,3 +228,144 @@ fn cli_export_restore_backup_and_doctor_workflow() {
     let _ = fs::remove_dir_all(&backups);
     let _ = fs::remove_dir_all(&bad_dst);
 }
+
+#[test]
+fn cli_export_and_backup_run_support_single_profile_flag() {
+    use forge_store::profile::Profile;
+
+    let src = temp_dir("profile-cli-src");
+    let bundle = temp_dir("profile-cli-bundle");
+    let restored = temp_dir("profile-cli-restored");
+    let backups = temp_dir("profile-cli-backups");
+
+    // Seed primary DB + two profiles.
+    drop(SqliteStore::open(src.join("supremal.db")).unwrap());
+    let work = Profile::new(&src, "work").unwrap();
+    let personal = Profile::new(&src, "personal").unwrap();
+
+    let mut work_store = SqliteStore::open(work.database()).unwrap();
+    let payload = r#"{"profile":"work"}"#;
+    work_store
+        .append_observation(&ObservationInput {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "acct-work".into(),
+            native_id: "obs-work-1".into(),
+            observed_at_ms: 1_700_000_000_000,
+            occurred_at_ms: 1_700_000_000_000,
+            payload_digest: sha256_hex(payload.as_bytes()),
+            payload: payload.into(),
+        })
+        .unwrap();
+    drop(work_store);
+
+    let mut personal_store = SqliteStore::open(personal.database()).unwrap();
+    let personal_payload = r#"{"profile":"personal"}"#;
+    personal_store
+        .append_observation(&ObservationInput {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "acct-personal".into(),
+            native_id: "obs-personal-1".into(),
+            observed_at_ms: 1_700_000_000_000,
+            occurred_at_ms: 1_700_000_000_000,
+            payload_digest: sha256_hex(personal_payload.as_bytes()),
+            payload: personal_payload.into(),
+        })
+        .unwrap();
+    drop(personal_store);
+
+    // 1. Export only the `work` profile.
+    let out = Command::new(sup_bin())
+        .args(["export", "--output"])
+        .arg(&bundle)
+        .arg("--data-dir")
+        .arg(&src)
+        .args(["--profile", "work", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "profile export failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let export_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(export_json["ok"], true);
+    assert_eq!(
+        export_json["data"]["manifest"]["counts"]["tables"]["observations"],
+        1
+    );
+    assert!(
+        export_json["data"]["manifest"]["counts"]["profiles"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+    let obs_jsonl = fs::read_to_string(bundle.join("records/observations.jsonl")).unwrap();
+    assert!(obs_jsonl.contains("obs-work-1"));
+    assert!(!obs_jsonl.contains("obs-personal-1"));
+
+    // Restore the single-profile bundle cleanly.
+    let out = Command::new(sup_bin())
+        .args(["restore", "--bundle"])
+        .arg(&bundle)
+        .arg("--target")
+        .arg(&restored)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let restore_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(restore_json["data"]["inventory_matched"], true);
+
+    // 2. Invalid profile name fails cleanly.
+    let bad_out = temp_dir("profile-cli-bad");
+    let out = Command::new(sup_bin())
+        .args(["export", "--output"])
+        .arg(&bad_out)
+        .arg("--data-dir")
+        .arg(&src)
+        .args(["--profile", "../escape", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err_json["ok"], false);
+
+    // 3. Missing profile fails cleanly.
+    let out = Command::new(sup_bin())
+        .args(["export", "--output"])
+        .arg(&bad_out)
+        .arg("--data-dir")
+        .arg(&src)
+        .args(["--profile", "missing-profile", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err_json["ok"], false);
+
+    // 4. `sup backup run --profile work --destination <backups> --force --json` succeeds.
+    let out = Command::new(sup_bin())
+        .args(["backup", "run", "--data-dir"])
+        .arg(&src)
+        .args(["--profile", "work", "--destination"])
+        .arg(&backups)
+        .args(["--force", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "profile backup run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(run_json["ok"], true);
+    assert_eq!(run_json["data"]["ran"], true);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&restored);
+    let _ = fs::remove_dir_all(&backups);
+    let _ = fs::remove_dir_all(&bad_out);
+}

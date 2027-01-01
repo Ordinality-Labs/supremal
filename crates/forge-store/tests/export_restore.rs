@@ -5,7 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
+use forge_core::account::AccountId;
 use forge_core::auth::{CredentialRef, CredentialStatus, Provider};
+use forge_core::routing::TrustClass;
+use forge_core::runner::{
+    ChangeRequest, HashedBlobRef, JobBudget, JobOutcome, JobResultSubmission, JobSpec, JobStatus,
+    LogChunk, LogStream, RunnerConstraints, RunnerRecord, RunnerStatus, TrunkPolicy,
+    resolve_job_policy,
+};
 use forge_store::backup::{
     BackupState, configure_backup_schedule, run_scheduled_backup, test_restore_backup,
 };
@@ -13,7 +20,10 @@ use forge_store::export::{
     EXPORT_FORMAT_VERSION, ExportOptions, ExportSource, compute_inventory, export_bundle,
     restore_bundle, verify_bundle,
 };
+use forge_store::profile::Profile;
 use forge_store::roles::{FileStore, GitDataStore, GitObjectKind, RecordsStore};
+use forge_store::runner::LeaseClaim;
+use forge_store::runner_report::StartDelivery;
 use forge_store::{
     BareGitDataStore, DerivedRecord, FilesystemFileStore, GrantRecord, NewAction,
     NewActionLogEntry, ObservationInput, RecordKind, SqliteStore, StorageConfig, sha256_hex,
@@ -561,4 +571,424 @@ fn scheduled_backups_retention_and_tested_restore_tracking() {
 
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&backups);
+}
+
+fn runner_constraints() -> RunnerConstraints {
+    RunnerConstraints {
+        platform: "linux".into(),
+        arch: "x86_64".into(),
+        tools: vec!["cargo".into()],
+    }
+}
+
+fn runner_job_spec(id: &str) -> JobSpec {
+    let policy = TrunkPolicy {
+        checks: vec!["test".into()],
+        trust_class: TrustClass::Untrusted,
+        runner: runner_constraints(),
+        budget: JobBudget {
+            max_duration_secs: 60,
+            max_cost_micro_usd: 100,
+        },
+        secrets: Vec::new(),
+    };
+    JobSpec {
+        id: id.into(),
+        repository: "ordinality/supremal".into(),
+        publishes: false,
+        protected_approved: false,
+        policy: resolve_job_policy(&policy, &ChangeRequest::default(), false),
+    }
+}
+
+#[test]
+fn export_restore_preserves_runner_tables_artifacts_and_enforces_non_replay() {
+    let src = temp_dir("runner-src");
+    let bundle = temp_dir("runner-bundle");
+    let dst = temp_dir("runner-dst");
+
+    let db_path = src.join("supremal.db");
+    let mut store = SqliteStore::open(&db_path).unwrap();
+
+    // Register and approve a runner.
+    store
+        .register_runner(RunnerRecord {
+            id: "runner-1".into(),
+            status: RunnerStatus::Approved,
+            trust_class: TrustClass::Untrusted,
+            capabilities: runner_constraints(),
+        })
+        .unwrap();
+    store.approve_runner("runner-1").unwrap();
+
+    // 1. Finished job with logs, finished artifact, workspace scratch file, and cache entry.
+    store
+        .enqueue_runner_job(runner_job_spec("job-done"))
+        .unwrap();
+    let done_lease = store
+        .lease_runner_job("runner-1", 1_000, 60_000)
+        .unwrap()
+        .expect("lease job-done");
+    let done_claim = LeaseClaim::from(done_lease.lease.as_ref().unwrap());
+    store
+        .append_runner_log(
+            done_claim,
+            1_100,
+            &LogChunk {
+                stream: LogStream::Stdout,
+                text: "building...\n".into(),
+            },
+        )
+        .unwrap();
+    store
+        .append_runner_log(
+            done_claim,
+            1_200,
+            &LogChunk {
+                stream: LogStream::Stderr,
+                text: "done\n".into(),
+            },
+        )
+        .unwrap();
+
+    let artifact_bytes = b"finished-artifact-payload-bytes\n";
+    let artifact_ref = HashedBlobRef {
+        name: "report.txt".into(),
+        sha256: sha256_hex(artifact_bytes),
+        size_bytes: artifact_bytes.len() as u64,
+    };
+    let blobs = store.runner_blobs(done_claim, 1_250).unwrap();
+    let ws = blobs.create_workspace().unwrap();
+    fs::write(ws.join("scratch.txt"), b"TRANSIENT_WORKSPACE_NEVER_EXPORT").unwrap();
+    blobs
+        .put_cache("cargo-cache", b"DISPOSABLE_CACHE_NEVER_EXPORT")
+        .unwrap();
+    blobs.write_artifact(&artifact_ref, artifact_bytes).unwrap();
+    store
+        .submit_runner_result(
+            done_claim,
+            1_300,
+            JobResultSubmission {
+                outcome: JobOutcome::Passed,
+                artifacts: vec![artifact_ref.clone()],
+            },
+        )
+        .unwrap();
+
+    // 2. Actively leased job + 3. Queued job (both must become uncertain with null lease fields).
+    store
+        .enqueue_runner_job(runner_job_spec("job-leased"))
+        .unwrap();
+    let _active_lease = store
+        .lease_runner_job("runner-1", 2_000, 60_000)
+        .unwrap()
+        .expect("lease job-leased");
+    store
+        .enqueue_runner_job(runner_job_spec("job-queued"))
+        .unwrap();
+
+    // 4. Runner report deliveries: one delivered, one undelivered.
+    assert_eq!(
+        store
+            .start_runner_delivery("stream-delivered", 1, "payload-ok")
+            .unwrap(),
+        StartDelivery::Send
+    );
+    store
+        .finish_runner_delivery("stream-delivered", 1, None)
+        .unwrap();
+    assert_eq!(
+        store
+            .start_runner_delivery("stream-pending", 1, "payload-pending")
+            .unwrap(),
+        StartDelivery::Send
+    );
+    drop(store);
+
+    let source = ExportSource::from_data_root(&src);
+    let live_inventory = compute_inventory(&source).unwrap();
+    let manifest = export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_050_000,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(manifest.counts, live_inventory);
+    assert_eq!(manifest.counts.tables["runners"], 1);
+    assert_eq!(manifest.counts.tables["runner_jobs"], 3);
+    assert_eq!(manifest.counts.tables["runner_job_logs"], 2);
+    assert_eq!(manifest.counts.tables["runner_report_deliveries"], 2);
+    assert_eq!(manifest.counts.runner_artifacts, 1);
+
+    // Workspaces and caches must never be exported and must be listed in excluded.
+    assert!(!dir_contains_bytes(
+        &bundle,
+        b"TRANSIENT_WORKSPACE_NEVER_EXPORT"
+    ));
+    assert!(!dir_contains_bytes(
+        &bundle,
+        b"DISPOSABLE_CACHE_NEVER_EXPORT"
+    ));
+    assert!(
+        manifest
+            .excluded
+            .iter()
+            .any(|e| e.item == "runner_workspaces")
+    );
+    assert!(manifest.excluded.iter().any(|e| e.item == "runner_caches"));
+
+    // Corrupting any artifact part causes verify_bundle to fail naming the damaged part path.
+    let artifact_part = manifest
+        .parts
+        .iter()
+        .find(|p| p.kind == "runner_artifact")
+        .expect("runner_artifact part")
+        .path
+        .clone();
+    let artifact_bundle_abs = bundle.join(&artifact_part);
+    let orig_artifact = fs::read(&artifact_bundle_abs).unwrap();
+    fs::write(&artifact_bundle_abs, b"corrupted-artifact").unwrap();
+    let err = verify_bundle(&bundle).unwrap_err().to_string();
+    assert!(
+        err.contains(&artifact_part),
+        "expected error to name {artifact_part}, got: {err}"
+    );
+    fs::write(&artifact_bundle_abs, orig_artifact).unwrap();
+
+    // Restore offline into a clean target directory.
+    let report = restore_bundle(&bundle, &dst).unwrap();
+    assert!(report.inventory_matched);
+    assert_eq!(report.inventory, live_inventory);
+
+    // Verify restored runner state and non-replay transitions.
+    let mut restored_store = SqliteStore::open(dst.join("supremal.db")).unwrap();
+    let jobs = restored_store.list_runner_jobs().unwrap();
+    assert_eq!(jobs.len(), 3);
+
+    let done = jobs.iter().find(|j| j.spec.id == "job-done").unwrap();
+    assert_eq!(done.status, JobStatus::Completed);
+    assert_eq!(
+        restored_store
+            .list_finished_runner_logs("job-done")
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        restored_store
+            .read_finished_runner_artifact("job-done", &artifact_ref)
+            .unwrap()
+            .as_deref(),
+        Some(artifact_bytes.as_slice())
+    );
+
+    for id in ["job-leased", "job-queued"] {
+        let j = jobs.iter().find(|j| j.spec.id == id).unwrap();
+        assert_eq!(j.status, JobStatus::Uncertain, "{id} must be uncertain");
+        assert!(j.lease.is_none(), "{id} must have null lease fields");
+    }
+    // Restored database must never re-lease previously queued or leased jobs.
+    assert!(
+        restored_store
+            .lease_runner_job("runner-1", 100_000, 60_000)
+            .unwrap()
+            .is_none()
+    );
+
+    // Previously undelivered report must return AlreadyDelivered and record suppression note.
+    assert_eq!(
+        restored_store
+            .start_runner_delivery("stream-pending", 1, "payload-pending")
+            .unwrap(),
+        StartDelivery::AlreadyDelivered
+    );
+    let pending_delivery = restored_store
+        .latest_runner_delivery("stream-pending")
+        .unwrap()
+        .expect("stream-pending row");
+    assert!(pending_delivery.delivered);
+    assert!(
+        pending_delivery
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("restore"))
+    );
+
+    drop(restored_store);
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&dst);
+}
+
+#[test]
+fn export_restore_preserves_multiple_profiles_with_private_permissions() {
+    let src = temp_dir("profiles-src");
+    let bundle = temp_dir("profiles-bundle");
+    let dst = temp_dir("profiles-dst");
+
+    // Seed primary DB.
+    let mut primary = SqliteStore::open(src.join("supremal.db")).unwrap();
+    primary
+        .append_observation(&obs(
+            "primary-obs",
+            1_700_000_000_000,
+            r#"{"primary":true}"#,
+        ))
+        .unwrap();
+    drop(primary);
+
+    // Seed two profiles under <src>/profiles/.
+    let work = Profile::new(&src, "work").unwrap();
+    let personal = Profile::new(&src, "personal").unwrap();
+    let acct_work = AccountId::new("github", "github.com", "101").unwrap();
+    let acct_personal = AccountId::new("github", "github.com", "202").unwrap();
+
+    let mut work_store = SqliteStore::open(work.database()).unwrap();
+    let work_cred_key = work_store.prepare_account_credential(&acct_work).unwrap();
+    work_store.activate_account(&acct_work).unwrap();
+    work_store
+        .append_observation(&obs(
+            "work-obs-1",
+            1_700_000_001_000,
+            r#"{"profile":"work"}"#,
+        ))
+        .unwrap();
+    // Add a finished runner artifact inside the `work` profile.
+    work_store
+        .register_runner(RunnerRecord {
+            id: "work-runner".into(),
+            status: RunnerStatus::Approved,
+            trust_class: TrustClass::Untrusted,
+            capabilities: runner_constraints(),
+        })
+        .unwrap();
+    work_store.approve_runner("work-runner").unwrap();
+    work_store
+        .enqueue_runner_job(runner_job_spec("work-job"))
+        .unwrap();
+    let lease = work_store
+        .lease_runner_job("work-runner", 1_000, 60_000)
+        .unwrap()
+        .unwrap();
+    let claim = LeaseClaim::from(lease.lease.as_ref().unwrap());
+    let work_artifact = b"work-profile-artifact\n";
+    let work_artifact_ref = HashedBlobRef {
+        name: "work.log".into(),
+        sha256: sha256_hex(work_artifact),
+        size_bytes: work_artifact.len() as u64,
+    };
+    work_store
+        .runner_blobs(claim, 1_100)
+        .unwrap()
+        .write_artifact(&work_artifact_ref, work_artifact)
+        .unwrap();
+    work_store
+        .submit_runner_result(
+            claim,
+            1_200,
+            JobResultSubmission {
+                outcome: JobOutcome::Passed,
+                artifacts: vec![work_artifact_ref.clone()],
+            },
+        )
+        .unwrap();
+    drop(work_store);
+
+    // Seed isolated gh/ secret file under work profile (must never be exported).
+    let gh_dir = work.gh_config(&acct_work);
+    fs::create_dir_all(&gh_dir).unwrap();
+    fs::write(gh_dir.join("hosts.yml"), b"gho_PROFILE_GH_SECRET_TOKEN").unwrap();
+
+    let mut personal_store = SqliteStore::open(personal.database()).unwrap();
+    personal_store.activate_account(&acct_personal).unwrap();
+    personal_store
+        .append_observation(&obs(
+            "personal-obs-1",
+            1_700_000_002_000,
+            r#"{"profile":"personal"}"#,
+        ))
+        .unwrap();
+    personal_store
+        .append_observation(&obs(
+            "personal-obs-2",
+            1_700_000_003_000,
+            r#"{"profile":"personal-2"}"#,
+        ))
+        .unwrap();
+    drop(personal_store);
+
+    let source = ExportSource::from_data_root(&src);
+    let live_inventory = compute_inventory(&source).unwrap();
+    let manifest = export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_060_000,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(manifest.counts, live_inventory);
+    assert_eq!(manifest.counts.profiles.len(), 2);
+    assert_eq!(manifest.counts.profiles["work"].tables["observations"], 1);
+    assert_eq!(manifest.counts.profiles["work"].runner_artifacts, 1);
+    assert_eq!(
+        manifest.counts.profiles["personal"].tables["observations"],
+        2
+    );
+    assert_eq!(manifest.counts.profiles["personal"].runner_artifacts, 0);
+
+    // Secrets from profile credential_key and gh/ must never appear in the bundle.
+    assert!(!dir_contains_bytes(&bundle, work_cred_key.as_bytes()));
+    assert!(!dir_contains_bytes(&bundle, b"gho_PROFILE_GH_SECRET_TOKEN"));
+
+    // Restore offline and verify both profiles and permissions.
+    let report = restore_bundle(&bundle, &dst).unwrap();
+    assert!(report.inventory_matched);
+    assert_eq!(report.inventory, live_inventory);
+
+    let restored_work = Profile::new(&dst, "work").unwrap();
+    let restored_personal = Profile::new(&dst, "personal").unwrap();
+    let restored_work_store = SqliteStore::open_readonly(restored_work.database()).unwrap();
+    assert_eq!(
+        restored_work_store
+            .read_finished_runner_artifact("work-job", &work_artifact_ref)
+            .unwrap()
+            .as_deref(),
+        Some(work_artifact.as_slice())
+    );
+    assert_eq!(
+        restored_work_store
+            .account_credential_key(&acct_work)
+            .unwrap(),
+        None
+    );
+    drop(restored_work_store);
+
+    let restored_personal_store = SqliteStore::open_readonly(restored_personal.database()).unwrap();
+    assert!(
+        restored_personal_store
+            .is_account_active(&acct_personal)
+            .unwrap()
+    );
+    drop(restored_personal_store);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for profile in [&restored_work, &restored_personal] {
+            let db = profile.database();
+            let dir = db.parent().unwrap();
+            assert_eq!(mode(dir), 0o700, "profile dir permissions");
+            assert_eq!(mode(&db), 0o600, "profile db permissions");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&dst);
 }
