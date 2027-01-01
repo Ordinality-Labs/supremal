@@ -99,6 +99,12 @@ impl std::error::Error for StoreError {
 
 impl From<std::io::Error> for StoreError {
     fn from(err: std::io::Error) -> Self {
-        Self::Io(err)
+        if err.kind() == std::io::ErrorKind::StorageFull {
+            Self::DiskFull {
+                message: err.to_string(),
+            }
+        } else {
+            Self::Io(err)
+        }
     }
 }
