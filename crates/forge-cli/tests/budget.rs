@@ -235,3 +235,59 @@ fn unknown_input_and_invalid_transitions_are_reported_and_cancel_releases_reserv
         "canceled"
     );
 }
+
+#[test]
+fn concurrent_cli_processes_keep_one_shared_budget_without_overbooking() {
+    let cli = BudgetCli::new("process-contention");
+    cli.run(&["set", "--money", "30", "--minutes", "100"], 0);
+    cli.run(
+        &[
+            "credit",
+            "--provider",
+            "ci",
+            "--account",
+            "shared",
+            "--balance",
+            "0",
+            "--expires-at-ms",
+            "253402300799999",
+        ],
+        0,
+    );
+    let gate = std::sync::Barrier::new(8);
+    let results = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|id| {
+                let cli = &cli;
+                let gate = &gate;
+                scope.spawn(move || {
+                    gate.wait();
+                    cli.reserve(
+                        &format!("parallel-{id}"),
+                        &["--money", "10", "--minutes", "1", "--quota-minutes", "100"],
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        results
+            .iter()
+            .filter(|job| job["state"] == "reserved")
+            .count(),
+        3
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|job| job["state"] == "pending_approval")
+            .count(),
+        5
+    );
+    let list = cli.run(&["list"], 0);
+    assert_eq!(list["budgets"][0]["reserved"]["usd_micros"], "30");
+}
