@@ -1397,3 +1397,115 @@ fn rehearse_rejects_bad_arguments_and_unreadable_input() {
     let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["ok"], false);
 }
+
+#[test]
+fn why_reads_local_store_without_events_and_safely_overwrites_html_export() {
+    let root = std::env::temp_dir().join(format!("sup-why-store-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("supremal.db");
+    let mut store = forge_store::SqliteStore::open(&db).unwrap();
+    for (native_id, ts, payload) in [
+        (
+            "acme/service#42:opened",
+            1_000,
+            serde_json::json!({"kind": "pr_opened", "repository": "acme/service", "number": 42, "timestamp_ms": 1_000}),
+        ),
+        (
+            "acme/service#42:rev",
+            2_000,
+            serde_json::json!({"kind": "revision", "repository": "acme/service", "number": 42, "index": 0, "oid": "rev42", "timestamp_ms": 2_000}),
+        ),
+        (
+            "acme/service#42:check",
+            5_000,
+            serde_json::json!({
+                "kind": "pr_check",
+                "repository": "acme/service",
+                "number": 42,
+                "index": 0,
+                "oid": "rev42",
+                "name": "cargo test",
+                "conclusion": "FAILURE",
+                "trunk_passes": true,
+                "detailsUrl": "https://github.com/acme/service/actions/runs/55/job/9"
+            }),
+        ),
+    ] {
+        store
+            .append_observation(&forge_store::ObservationInput {
+                provider: "github".into(),
+                instance: "github.com".into(),
+                account: "alice".into(),
+                native_id: native_id.into(),
+                observed_at_ms: ts,
+                occurred_at_ms: ts,
+                payload_digest: native_id.into(),
+                payload: payload.to_string(),
+            })
+            .unwrap();
+    }
+    drop(store);
+
+    let text = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_STORE_PATH", &db)
+        .args(["why", "acme/service#42"])
+        .output()
+        .unwrap();
+    assert!(text.status.success(), "{:?}", text);
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    assert!(stdout.contains("cargo test"), "{stdout}");
+    assert!(stdout.contains("FAILURE"), "{stdout}");
+    assert!(
+        stdout.contains("https://github.com/acme/service/pull/42"),
+        "{stdout}"
+    );
+
+    let json_out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args([
+            "why",
+            "acme/service#42",
+            "--store",
+            db.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["data"]["step"], "repair");
+    assert_eq!(parsed["data"]["reason_code"], "own_check_failed");
+
+    // Cannot overwrite the SQLite store with --html
+    let blocked = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_STORE_PATH", &db)
+        .args(["why", "acme/service#42", "--html", db.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(blocked.status.code(), Some(74));
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("cannot overwrite the Supremal store")
+    );
+
+    // Can export --html without --events and safely overwrite an existing report file
+    let html_path = root.join("report.html");
+    std::fs::write(&html_path, "stale report").unwrap();
+    let exported = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_STORE_PATH", &db)
+        .args([
+            "why",
+            "acme/service#42",
+            "--html",
+            html_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(exported.status.success(), "{:?}", exported);
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("cargo test"), "{html}");
+    assert!(
+        html.contains("https://github.com/acme/service/pull/42"),
+        "{html}"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}

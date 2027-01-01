@@ -305,6 +305,10 @@ fn reply(
             params.only(&["id"])?;
             None
         }
+        Why => {
+            params.only(&["repo"])?;
+            None
+        }
         _ => {
             params.only(&[])?;
             None
@@ -313,7 +317,18 @@ fn reply(
     let value = match route {
         Trunk => views::trunk(),
         Next => views::next(page.map(|page| page.limit)),
-        Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
+        Why => {
+            let decoded = decode(path.trim_start_matches("/api/v1/why/"))?;
+            let change = match params.get("repo").map(str::trim).filter(|r| !r.is_empty()) {
+                Some(repo) if !decoded.contains('/') => {
+                    let trimmed = decoded.strip_prefix('#').unwrap_or(&decoded);
+                    format!("{repo}#{trimmed}")
+                }
+                _ => decoded,
+            };
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            views::why_from_store(&store, &change).map_err(Fault::store)?
+        }
         Incidents => views::incidents(),
         Doctor => views::doctor(
             SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),

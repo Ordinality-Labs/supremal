@@ -1,6 +1,7 @@
 //! Shared read-only change explanation for the CLI, HTML and MCP.
 
 mod replay;
+mod store;
 
 use std::fmt::Write as _;
 
@@ -14,24 +15,63 @@ use serde_json::{Value, json};
 use crate::mcp::{MAX_TEXT_BYTES, SCHEMA, bound_text};
 
 pub use replay::WhyReplay;
+pub use store::{explain_from_db_path, explain_from_store};
 
-const HOST: &str = "https://github.com/Ordinality-Labs/ordinality";
+pub(crate) const DEFAULT_INSTANCE: &str = "github.com";
+pub(crate) const LEGACY_REPLAY_REPO: &str = "Ordinality-Labs/ordinality";
 
-fn host_url(number: u64) -> String {
-    format!("{HOST}/pull/{number}")
+pub fn host_url_for(instance: &str, repository: &str, number: u64) -> Option<String> {
+    let instance = instance.trim().trim_end_matches('/');
+    let repository = repository.trim().trim_matches('/');
+    if instance.is_empty() || repository.is_empty() || !repository.contains('/') {
+        return None;
+    }
+    safe_link(&format!("https://{instance}/{repository}/pull/{number}"))
 }
 
-fn safe_link(url: &str) -> Option<String> {
-    let path = url.strip_prefix(HOST)?.strip_prefix('/')?;
-    (!path.is_empty()
-        && path
+pub fn safe_link(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    if rest.is_empty()
+        || url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || redact_secrets(url) != url
+    {
+        return None;
+    }
+    let (authority, path) = rest.split_once('/')?;
+    if authority.is_empty() || path.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h, Some(p)),
+        _ => (authority, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || host.contains("..")
+        || !host
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"/-_#".contains(&byte))
-        && redact_secrets(url) == url)
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
+    {
+        return None;
+    }
+    if let Some(port) = port
+        && (port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    let path_only = path.split(['?', '#']).next().unwrap_or(path);
+    if path_only.split('/').any(|seg| seg == "..") {
+        return None;
+    }
+    path.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"/-_.~#?=&+%:@".contains(&byte))
         .then(|| url.to_owned())
 }
 
-pub(crate) fn unknown(change: &str) -> ChangeExplanation {
+pub fn unknown(change: &str) -> ChangeExplanation {
     explain_change(ChangeEvidence {
         change_id: change.into(),
         ..ChangeEvidence::default()
@@ -70,7 +110,7 @@ fn kind_name(kind: TimelineKind) -> &'static str {
     }
 }
 
-pub fn render_change_json(change: &ChangeExplanation) -> String {
+pub fn render_change_value(change: &ChangeExplanation) -> Value {
     let durations = change.state_durations;
     let mut context = vec![untrusted("change_id", &change.change_id)];
     let mut text_ref = |source, text: &str| {
@@ -117,7 +157,11 @@ pub fn render_change_json(change: &ChangeExplanation) -> String {
                 "latest_batch_url":change.links.latest_batch_url.as_deref().and_then(safe_link),
             }
         }
-    }).to_string()
+    })
+}
+
+pub fn render_change_json(change: &ChangeExplanation) -> String {
+    render_change_value(change).to_string()
 }
 
 fn duration_rows(d: StateDurations) -> [(&'static str, u64); 7] {
@@ -191,21 +235,24 @@ pub fn render_change_text(change: &ChangeExplanation) -> String {
         );
     }
     for entry in &change.timeline {
-        if entry.kind != TimelineKind::Check {
-            let title = clean(&entry.title);
-            let detail = clean(&entry.detail);
-            let old = if entry.is_old_revision {
-                " [old revision]"
-            } else {
-                ""
-            };
-            let _ = writeln!(
-                out,
-                "{}: {}{old} {detail}",
-                elapsed(change, entry.timestamp_ms),
-                title
-            );
-        }
+        let title = clean(&entry.title);
+        let detail = clean(&entry.detail);
+        let old = if entry.is_old_revision {
+            " [old revision]"
+        } else {
+            ""
+        };
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(" {detail}")
+        };
+        let _ = writeln!(
+            out,
+            "{}: {}{old}{suffix}",
+            elapsed(change, entry.timestamp_ms),
+            title
+        );
     }
     out
 }

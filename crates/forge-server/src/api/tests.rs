@@ -818,3 +818,95 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+fn why_endpoint_reads_store_and_supports_repository_qualified_ids() {
+    let db = Database::new();
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    for (native_id, ts, payload) in [
+        (
+            "acme/service#42:opened",
+            1_000,
+            json!({"kind": "pr_opened", "repository": "acme/service", "number": 42, "timestamp_ms": 1_000}),
+        ),
+        (
+            "acme/service#42:rev",
+            2_000,
+            json!({"kind": "revision", "repository": "acme/service", "number": 42, "index": 0, "oid": "rev1", "timestamp_ms": 2_000}),
+        ),
+        (
+            "acme/service#42:check",
+            5_000,
+            json!({
+                "kind": "pr_check",
+                "repository": "acme/service",
+                "number": 42,
+                "index": 0,
+                "oid": "rev1",
+                "name": "unit-tests",
+                "conclusion": "FAILURE",
+                "trunk_passes": true,
+                "started_at": 3,
+                "completed_at": 5,
+                "detailsUrl": "https://github.com/acme/service/actions/runs/12/job/34"
+            }),
+        ),
+    ] {
+        store
+            .append_observation(&ObservationInput {
+                provider: "github".into(),
+                instance: "github.com".into(),
+                account: "alice".into(),
+                native_id: native_id.into(),
+                observed_at_ms: ts,
+                occurred_at_ms: ts,
+                payload_digest: native_id.into(),
+                payload: payload.to_string(),
+            })
+            .unwrap();
+    }
+    drop(store);
+
+    let server = db.bind();
+    for path in [
+        "/api/v1/why/acme%2Fservice%2342",
+        "/api/v1/why/acme/service/42",
+        "/api/v1/why/acme/service%2342",
+        "/api/v1/why/42?repo=acme/service",
+    ] {
+        let body = get(&server, path);
+        assert_eq!(body["data"]["step"], "repair", "{path}: {body}");
+        assert_eq!(
+            body["data"]["reason_code"], "own_check_failed",
+            "{path}: {body}"
+        );
+        assert_eq!(
+            body["data"]["links"]["host_url"], "https://github.com/acme/service/pull/42",
+            "{path}: {body}"
+        );
+        assert_eq!(
+            body["data"]["links"]["latest_job_url"],
+            "https://github.com/acme/service/actions/runs/12/job/34",
+            "{path}: {body}"
+        );
+        assert!(
+            body["data"]["timeline"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["kind"] == "check"),
+            "{path}: {body}"
+        );
+    }
+
+    let missing = get(&server, "/api/v1/why/other/repo/42");
+    assert_eq!(missing["data"]["step"], "unknown");
+    assert_eq!(
+        request(
+            &server,
+            &format!("{}\r\n", head(&server, "GET", "/api/v1/why/acme/../42"))
+        )
+        .0,
+        404
+    );
+}

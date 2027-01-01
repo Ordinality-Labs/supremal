@@ -11,7 +11,7 @@ use forge_core::why::{
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use super::{host_url, safe_link};
+use super::{DEFAULT_INSTANCE, LEGACY_REPLAY_REPO, host_url_for, safe_link};
 
 const REQUIRED_CHECKS: [&str; 5] = [
     "check (linux)",
@@ -45,6 +45,8 @@ struct Event {
     landing_pr: Option<u64>,
     trunk_passes: Option<bool>,
     review_required: Option<bool>,
+    repository: Option<String>,
+    instance: Option<String>,
     url: Option<String>,
 }
 
@@ -52,6 +54,10 @@ impl Event {
     fn read(line: &[u8]) -> serde_json::Result<Self> {
         let mut record: Map<String, Value> = serde_json::from_slice(line)?;
         let url = ["url", "details_url", "detailsUrl"]
+            .into_iter()
+            .find_map(|name| record.remove(name))
+            .unwrap_or_default();
+        let repository = ["repository", "repo"]
             .into_iter()
             .find_map(|name| record.remove(name))
             .unwrap_or_default();
@@ -78,6 +84,8 @@ impl Event {
             landing_pr: field(&mut record, "landing_pr")?,
             trunk_passes: field(&mut record, "trunk_passes")?,
             review_required: field(&mut record, "review_required")?,
+            repository: serde_json::from_value(repository)?,
+            instance: field(&mut record, "instance")?,
             url: serde_json::from_value(url)?,
         })
     }
@@ -192,10 +200,11 @@ impl WhyReplay {
         else {
             return super::unknown(change);
         };
+        let (instance, repo) = self.replay_host_scope();
         let mut evidence = ChangeEvidence {
             as_of_ms,
             change_id: format!("#{number}"),
-            host_url: Some(host_url(number)),
+            host_url: host_url_for(instance, repo, number),
             ..ChangeEvidence::default()
         };
         let Some(indexes) = self.changes.get(&number) else {
@@ -381,12 +390,13 @@ impl WhyReplay {
         end: u64,
         evidence: &mut ChangeEvidence<'a>,
     ) {
+        let (instance, repo) = self.replay_host_scope();
         let mut entry = opened.entry(
             TimelineKind::QueueAttempt,
             format!("Batch #{number} opened"),
             String::new(),
         );
-        entry.url = Some(entry.url.unwrap_or_else(|| host_url(number)));
+        entry.url = entry.url.or_else(|| host_url_for(instance, repo, number));
         entry.revision_oid = oid.map(str::to_owned);
         let mut failed = 0;
         let mut count = 0;
@@ -492,6 +502,7 @@ impl WhyReplay {
         let Some(change_start) = evidence.opened_ms else {
             return;
         };
+        let (instance, repo) = self.replay_host_scope();
         let mut broken_since: Option<&Event> = None;
         for event in self.trunk.iter().map(|&index| &self.events[index]) {
             if event.timestamp_ms > end {
@@ -501,7 +512,7 @@ impl WhyReplay {
                 (Some(true), None) => broken_since = Some(event),
                 (Some(false), Some(start)) => {
                     if event.timestamp_ms >= change_start {
-                        incident(evidence, start, event.timestamp_ms);
+                        incident(evidence, start, event.timestamp_ms, instance, repo);
                         evidence.timeline.push(event.entry(
                             TimelineKind::Incident,
                             "Trunk ratchet recovered".into(),
@@ -515,8 +526,22 @@ impl WhyReplay {
         }
         if let Some(start) = broken_since {
             evidence.incident_open = true;
-            incident(evidence, start, end);
+            incident(evidence, start, end, instance, repo);
         }
+    }
+
+    fn replay_host_scope(&self) -> (&str, &str) {
+        let instance = self
+            .events
+            .iter()
+            .find_map(|event| event.instance.as_deref())
+            .unwrap_or(DEFAULT_INSTANCE);
+        let repo = self
+            .events
+            .iter()
+            .find_map(|event| event.repository.as_deref())
+            .unwrap_or(LEGACY_REPLAY_REPO);
+        (instance, repo)
     }
 }
 
@@ -539,13 +564,21 @@ fn push_span(evidence: &mut ChangeEvidence<'_>, state: TimedState, start_ms: u64
     });
 }
 
-fn incident(evidence: &mut ChangeEvidence<'_>, start: &Event, end: u64) {
+fn incident(
+    evidence: &mut ChangeEvidence<'_>,
+    start: &Event,
+    end: u64,
+    instance: &str,
+    repo: &str,
+) {
     let mut entry = start.entry(
         TimelineKind::Incident,
         "Trunk ratchet broke".into(),
         start.ratchet_files.join(", "),
     );
-    entry.url = start.landing_pr.map(host_url);
+    entry.url = start
+        .landing_pr
+        .and_then(|number| host_url_for(instance, repo, number));
     evidence.timeline.push(entry);
     if let Some(green) = evidence.first_green_ms {
         push_span(

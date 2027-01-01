@@ -1,7 +1,7 @@
 //! JSON responses shared by the CLI and the local API.
 
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
-use forge_store::{StorageConfig, StoreError};
+use forge_store::{SqliteStore, StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
@@ -35,14 +35,12 @@ pub fn next(limit: Option<usize>) -> Value {
 }
 
 pub fn why(change: &str) -> Value {
-    envelope(
-        "why",
-        true,
-        json!({
-            "change": redact_secrets(change), "step": "unknown",
-            "reason_code": "data_missing_or_stale", "do_not_push": false
-        }),
-    )
+    crate::why::render_change_value(&crate::why::unknown(change))
+}
+
+pub fn why_from_store(store: &SqliteStore, change: &str) -> Result<Value, StoreError> {
+    let explanation = crate::why::explain_from_store(store, change)?;
+    Ok(crate::why::render_change_value(&explanation))
 }
 
 pub fn incidents() -> Value {

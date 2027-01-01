@@ -142,17 +142,19 @@ fn main() -> ExitCode {
     let mut input = None;
     let mut events = None;
     let mut html = None;
+    let mut store = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--json" => json = true,
-            flag @ ("--events" | "--html") if command == "why" => {
-                let target = if flag == "--events" {
-                    &mut events
-                } else {
-                    &mut html
+            flag @ ("--events" | "--html" | "--store") if command == "why" => {
+                let target = match flag {
+                    "--events" => &mut events,
+                    "--html" => &mut html,
+                    "--store" => &mut store,
+                    _ => unreachable!(),
                 };
                 let Some(path) = rest.get(i + 1).filter(|path| {
                     !path.is_empty()
@@ -236,8 +238,7 @@ fn main() -> ExitCode {
         "init" => cmd_init(json),
         "trunk" => cmd_trunk(json, fail_on_broken),
         "next" => cmd_next(json, limit),
-        "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
-        "why" => cmd_why(json, &positional),
+        "why" => why::run(json, &positional, events, html, store),
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
         "rehearse" if positional.is_empty() => rehearse::run(json, input),
@@ -329,36 +330,6 @@ fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
     } else {
         EXIT_INCOMPLETE
     })
-}
-
-fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
-    let [raw_change] = changes else {
-        if json {
-            let data = if changes.is_empty() {
-                r#"{"error":"missing change identifier"}"#
-            } else {
-                r#"{"error":"expected exactly one change identifier"}"#
-            };
-            emit_json("why", false, data);
-        } else {
-            eprintln!("Usage: sup why <change> [--json]");
-        }
-        return ExitCode::from(EXIT_USAGE);
-    };
-
-    if raw_change.is_empty() {
-        return ExitCode::from(EXIT_UNREADABLE);
-    }
-
-    if json {
-        println!("{}", views::why(raw_change));
-    } else {
-        println!(
-            "Change {}: unknown (data_missing_or_stale — no observations recorded yet).",
-            redact_secrets(raw_change)
-        );
-    }
-    ExitCode::from(EXIT_OK)
 }
 
 fn cmd_incident(json: bool) -> ExitCode {

@@ -54,7 +54,11 @@
     "/api/v1/why/{change}": {
       "get": {
         "operationId": "why",
-        "parameters": [{ "in": "path", "name": "change", "required": true, "schema": { "type": "string", "minLength": 1 } }],
+        "description": "Returns a store-backed ChangeExplanation for the requested change. Supports percent-encoded or multi-segment repository-qualified identifiers (such as owner%2Frepo%2342 or owner/repo/42) as well as an optional repo query parameter.",
+        "parameters": [
+          { "in": "path", "name": "change", "required": true, "schema": { "type": "string", "minLength": 1 } },
+          { "in": "query", "name": "repo", "required": false, "description": "Optional repository slug (owner/repo) when change is unqualified.", "schema": { "type": "string", "minLength": 1 } }
+        ],
         "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
       }
     },

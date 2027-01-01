@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::{
     BreakageView, ChangeBucket, ChangeRow, CheckHistoryEntry, CheckVerdict, DataStatus,
     ExposureView, LandingView, OpenIncidentView, TrunkCheckView, TrunkHealth, TrunkSummary,
@@ -13,8 +15,21 @@ impl Views {
             landing: parse_landing(&value["landing"])?,
             trunk: parse_trunk(&value["trunk"])?,
             diff: optional(&value["diff"], parse_diff)?,
+            why: optional(&value["why"], parse_why)?.unwrap_or_default(),
         })
     }
+}
+
+fn parse_why(value: &Value) -> Parsed<BTreeMap<String, Value>> {
+    let map = value.as_object().ok_or("expected a why diagnosis map")?;
+    let mut out = BTreeMap::new();
+    for (key, entry) in map {
+        if !entry.is_object() {
+            return Err("expected each why diagnosis entry to be an object");
+        }
+        out.insert(key.clone(), entry.clone());
+    }
+    Ok(out)
 }
 
 fn parse_diff(value: &Value) -> Parsed<Value> {

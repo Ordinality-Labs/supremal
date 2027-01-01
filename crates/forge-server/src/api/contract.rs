@@ -48,9 +48,12 @@ pub(super) fn route<'a>(method: &str, path: &'a str) -> Result<Route<'a>> {
         "/api/v1/actions" => Actions,
         "/api/v1/events" => Events,
         "/api/v1/openapi.json" => OpenApi,
-        path if path
-            .strip_prefix("/api/v1/why/")
-            .is_some_and(|segment| !segment.is_empty() && !segment.contains('/')) =>
+        path if path.strip_prefix("/api/v1/why/").is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .split('/')
+                    .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+        }) =>
         {
             Why
         }

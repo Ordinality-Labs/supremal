@@ -450,3 +450,103 @@ fn builds_and_serializes_200_rows_under_budget() {
         "200-row build and serialization p95: {p95:?}"
     );
 }
+
+#[test]
+fn why_view_route_serves_snapshot_and_store_with_csp_auth_and_redaction() {
+    let secret = concat!("ghp_", "seededWhyRouteCredential0123456789");
+    let mut fixture = snapshot();
+    fixture["why"] = json!({
+        "acme/service#99": {
+            "schema": "ordinality.forge.v1",
+            "command": "why",
+            "ok": true,
+            "data": {
+                "change": "acme/service#99",
+                "step": "repair",
+                "reason_code": "own_check_failed",
+                "summary": format!("Fix check with {secret}")
+            }
+        }
+    });
+    let views = Views::from_json(&fixture).unwrap();
+    let dir = std::env::temp_dir().join(format!("sup-web-why-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("supremal.db");
+    let mut store = forge_store::SqliteStore::open(&db).unwrap();
+    store
+        .append_observation(&forge_store::ObservationInput {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "alice".into(),
+            native_id: "acme/service#42:opened".into(),
+            observed_at_ms: 1_000,
+            occurred_at_ms: 1_000,
+            payload_digest: "w1".into(),
+            payload: json!({"kind": "pr_opened", "repository": "acme/service", "number": 42, "timestamp_ms": 1_000}).to_string(),
+        })
+        .unwrap();
+    store
+        .append_observation(&forge_store::ObservationInput {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "alice".into(),
+            native_id: "acme/service#42:rev".into(),
+            observed_at_ms: 2_000,
+            occurred_at_ms: 2_000,
+            payload_digest: "w2".into(),
+            payload: json!({"kind": "revision", "repository": "acme/service", "number": 42, "index": 0, "oid": "rev42", "timestamp_ms": 2_000}).to_string(),
+        })
+        .unwrap();
+    store
+        .append_observation(&forge_store::ObservationInput {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "alice".into(),
+            native_id: "acme/service#42:check".into(),
+            observed_at_ms: 4_000,
+            occurred_at_ms: 4_000,
+            payload_digest: "w3".into(),
+            payload: json!({
+                "kind": "pr_check",
+                "repository": "acme/service",
+                "number": 42,
+                "index": 0,
+                "oid": "rev42",
+                "name": "lint",
+                "conclusion": "FAILURE",
+                "trunk_passes": true
+            })
+            .to_string(),
+        })
+        .unwrap();
+    drop(store);
+
+    let server = WebServer::bind_with_repositories(0, &views, &db).unwrap();
+    let auth = format!("Authorization: Bearer {}\r\n", server.session_token());
+
+    assert!(
+        request(&server, "/api/v1/views/why/42?repo=acme/service", "")
+            .starts_with("HTTP/1.1 401 Unauthorized\r\n")
+    );
+
+    let from_snapshot = request(&server, "/api/v1/views/why/99?repo=acme/service", &auth);
+    let (head, body) = from_snapshot.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(head.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+    assert!(!body.contains(secret));
+    assert!(body.contains("[REDACTED]"));
+
+    let from_store = request(&server, "/api/v1/views/why/42?repo=acme/service", &auth);
+    let (head, body) = from_store.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(head.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+    let parsed: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(parsed["data"]["step"], "repair");
+    assert_eq!(parsed["data"]["reason_code"], "own_check_failed");
+    assert_eq!(
+        parsed["data"]["links"]["host_url"],
+        "https://github.com/acme/service/pull/42"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

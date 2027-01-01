@@ -61,6 +61,14 @@
       <p class="repo-result" role="status" aria-live="polite" aria-atomic="true"></p>
       <div class="content"></div>
     </div>
+    <div id="diagnosis-panel" role="region" aria-labelledby="diagnosis-heading" tabindex="0" hidden>
+      <div class="diagnosis-bar">
+        <button type="button" id="diagnosis-back" data-message="backToLanding"></button>
+      </div>
+      <h1 id="diagnosis-heading" data-message="changeDiagnosis"></h1>
+      <div class="view-status"></div>
+      <div class="content"></div>
+    </div>
   </main>
   <div id="live-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <dialog id="command-palette" role="dialog" aria-modal="true" aria-labelledby="command-title">

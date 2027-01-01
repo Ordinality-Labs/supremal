@@ -1,5 +1,7 @@
 //! Embedded forge views and local repository management.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -164,6 +166,7 @@ pub struct Views {
     pub landing: LandingView,
     pub trunk: TrunkView,
     pub diff: Option<Value>,
+    pub why: BTreeMap<String, Value>,
 }
 
 impl LandingView {
@@ -246,6 +249,9 @@ impl Views {
         if let Some(diff) = &self.diff {
             value["diff"] = diff.clone();
         }
+        if !self.why.is_empty() {
+            value["why"] = json!(self.why);
+        }
         redaction::redacted(value)
     }
 }
@@ -262,6 +268,7 @@ pub struct WebServer {
     trunk: String,
     diff: String,
     views: String,
+    why: BTreeMap<String, Value>,
 }
 
 impl WebServer {
@@ -281,6 +288,14 @@ impl WebServer {
         let session_token = token::generate()?;
         let session_cookie_name = format!("sup_session_{}", address.port());
         let payload = views.to_json();
+        let why = payload["why"]
+            .as_object()
+            .map(|map| {
+                map.iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .unwrap_or_default();
         Ok(Self {
             listener,
             port: address.port(),
@@ -293,6 +308,7 @@ impl WebServer {
             trunk: payload["trunk"].to_string(),
             diff: payload["diff"].to_string(),
             views: payload.to_string(),
+            why,
         })
     }
 
@@ -406,7 +422,7 @@ impl WebServer {
         if let Some(token) = request.target.strip_prefix("/?token=") {
             return Err(
                 if request.method == "GET" && token == self.session_token() {
-                    ("303 See Other", TEXT, "", true)
+                    ("303 See Other", TEXT, Cow::Borrowed(""), true)
                 } else {
                     UNAUTHORIZED
                 },
@@ -434,11 +450,24 @@ impl WebServer {
             return (
                 "405 Method Not Allowed",
                 TEXT,
-                "Only GET is supported.",
+                Cow::Borrowed("Only GET is supported."),
                 false,
             );
         }
-        let (content_type, body) = match request.target.as_str() {
+        let (path, query) = request
+            .target
+            .split_once('?')
+            .unwrap_or((&request.target, ""));
+        if let Some(rest) = path
+            .strip_prefix("/api/v1/views/why/")
+            .or_else(|| path.strip_prefix("/api/v1/why/"))
+        {
+            return self.why_view(rest, query);
+        }
+        if !query.is_empty() {
+            return ("404 Not Found", TEXT, Cow::Borrowed("Not found."), false);
+        }
+        let (content_type, body) = match path {
             "/" | "/index.html" => ("text/html; charset=utf-8", INDEX),
             "/tokens.css" => ("text/css; charset=utf-8", TOKENS),
             "/app.css" => ("text/css; charset=utf-8", CSS),
@@ -448,9 +477,113 @@ impl WebServer {
             "/api/v1/views/trunk" => ("application/json", self.trunk.as_str()),
             "/api/v1/views/reviews" | "/api/diff" => ("application/json", self.diff.as_str()),
             "/api/views" => ("application/json", self.views.as_str()),
-            _ => return ("404 Not Found", TEXT, "Not found.", false),
+            _ => return ("404 Not Found", TEXT, Cow::Borrowed("Not found."), false),
         };
-        ("200 OK", content_type, body, false)
+        ("200 OK", content_type, Cow::Borrowed(body), false)
+    }
+
+    fn why_view(&self, raw_segment: &str, query: &str) -> Response<'_> {
+        if raw_segment.is_empty()
+            || !raw_segment
+                .split('/')
+                .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+        {
+            return ("404 Not Found", TEXT, Cow::Borrowed("Not found."), false);
+        }
+        let Ok(decoded) = http::decode(raw_segment) else {
+            return BAD_REQUEST;
+        };
+        let Ok(params) = Query::parse(query) else {
+            return BAD_REQUEST;
+        };
+        if params.only(&["repo"]).is_err() {
+            return BAD_REQUEST;
+        }
+        let repo = params
+            .get("repo")
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let lookup_key = match repo {
+            Some(repo) if !decoded.contains('/') => {
+                let trimmed = decoded
+                    .strip_prefix("PR #")
+                    .or_else(|| decoded.strip_prefix("pr #"))
+                    .or_else(|| decoded.strip_prefix('#'))
+                    .unwrap_or(&decoded);
+                format!("{repo}#{trimmed}")
+            }
+            _ => decoded.clone(),
+        };
+        if let Some(snapshot) = self.lookup_why_snapshot(&lookup_key, &decoded, repo) {
+            return (
+                "200 OK",
+                "application/json",
+                Cow::Owned(snapshot.to_string()),
+                false,
+            );
+        }
+        let explanation = if let Some(db) = &self.database {
+            match crate::why::explain_from_db_path(db, &lookup_key) {
+                Ok(explanation) => explanation,
+                Err(_) => {
+                    return (
+                        "503 Service Unavailable",
+                        "application/json",
+                        Cow::Owned(
+                            json!({
+                                "schema": crate::SCHEMA,
+                                "command": "why",
+                                "ok": false,
+                                "error": {
+                                    "code": "store_unavailable",
+                                    "message": "the local store is unavailable",
+                                    "status": 503,
+                                    "retryable": true
+                                }
+                            })
+                            .to_string(),
+                        ),
+                        false,
+                    );
+                }
+            }
+        } else {
+            crate::why::unknown(&lookup_key)
+        };
+        (
+            "200 OK",
+            "application/json",
+            Cow::Owned(crate::why::render_change_json(&explanation)),
+            false,
+        )
+    }
+
+    fn lookup_why_snapshot(
+        &self,
+        qualified: &str,
+        raw: &str,
+        repo: Option<&str>,
+    ) -> Option<&Value> {
+        if let Some(value) = self.why.get(qualified).or_else(|| self.why.get(raw)) {
+            return Some(value);
+        }
+        let stripped = raw
+            .strip_prefix("PR #")
+            .or_else(|| raw.strip_prefix("pr #"))
+            .or_else(|| raw.strip_prefix('#'))
+            .unwrap_or(raw);
+        if let Some(repo) = repo
+            && let Some(value) = self
+                .why
+                .get(&format!("{repo}#{stripped}"))
+                .or_else(|| self.why.get(&format!("{repo} {raw}")))
+        {
+            return Some(value);
+        }
+        self.why
+            .get(&format!("#{stripped}"))
+            .or_else(|| self.why.get(&format!("PR #{stripped}")))
+            .or_else(|| self.why.get(stripped))
     }
 
     fn loopback_authority<'a>(&self, value: &'a str) -> Option<&'a str> {
@@ -467,13 +600,23 @@ impl WebServer {
     }
 }
 
-type Response<'a> = (&'static str, &'static str, &'a str, bool);
+type Response<'a> = (&'static str, &'static str, Cow<'a, str>, bool);
 const TEXT: &str = "text/plain; charset=utf-8";
-const BAD_REQUEST: Response<'static> = ("400 Bad Request", TEXT, "Invalid request.", false);
-const FORBIDDEN: Response<'static> = ("403 Forbidden", TEXT, "Request origin not allowed.", false);
+const BAD_REQUEST: Response<'static> = (
+    "400 Bad Request",
+    TEXT,
+    Cow::Borrowed("Invalid request."),
+    false,
+);
+const FORBIDDEN: Response<'static> = (
+    "403 Forbidden",
+    TEXT,
+    Cow::Borrowed("Request origin not allowed."),
+    false,
+);
 const UNAUTHORIZED: Response<'static> = (
     "401 Unauthorized",
     TEXT,
-    "Open the Supremal URL printed at startup.",
+    Cow::Borrowed("Open the Supremal URL printed at startup."),
     false,
 );

@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, renderDiagnosis, repositoryRequest, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -763,4 +763,120 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     t.diagnostic(`${name} DOM projection p95: ${p95.toFixed(1)} ms`);
     assert.ok(p95 < 1000);
   }
+});
+
+test("Diagnosis renders summary, milestones, durations, safe links, timeline checks, UTC toggle, and escapes hostile text", () => {
+  const payload = {
+    schema: "ordinality.forge.v1",
+    command: "why",
+    ok: true,
+    data: {
+      change: "#42",
+      step: "repair",
+      reason_code: "own_check_failed",
+      reason_text: "A check failed on this change while trunk passed",
+      summary: "Repair <script>alert(1)</script> on #42",
+      do_not_push: true,
+      current_revision: 0,
+      opened_ms: 1798644600000,
+      first_green_ms: 1798644672000,
+      landed_ms: null,
+      state_durations: {
+        ci_secs: 72,
+        review_secs: 180,
+        repair_secs: 300,
+        queue_secs: 0,
+        waiting_on_broken_trunk_secs: 0,
+        unknown_secs: 0,
+      },
+      links: {
+        host_url: "https://github.com/acme/service/pull/42",
+        latest_job_url: "javascript:alert(1)",
+        latest_batch_url: "https://github.com/acme/service/pull/51",
+      },
+      revisions: [
+        { oid: 0, created_ms: 1798644600000, status: "current", reason: 1 },
+      ],
+      timeline: [
+        {
+          timestamp_ms: 1798644660000,
+          kind: "check",
+          title: 2,
+          detail: 3,
+          revision_oid: 0,
+          is_old_revision: false,
+          url: "https://github.com/acme/service/actions/runs/5/job/9",
+        },
+        {
+          timestamp_ms: 1798644665000,
+          kind: "review",
+          title: 4,
+          detail: 1,
+          revision_oid: 0,
+          is_old_revision: true,
+          url: "javascript:alert(2)",
+        },
+      ],
+      untrusted_context: [
+        { trust: "untrusted", source: "revision_oid", text: "abc1234\u202E" },
+        { trust: "untrusted", source: "event_detail", text: "<img onerror=alert(1)>" },
+        { trust: "untrusted", source: "event_title", text: "cargo test" },
+        { trust: "untrusted", source: "event_detail", text: "FAILURE" },
+        { trust: "untrusted", source: "event_title", text: "Review requested" },
+      ],
+    },
+  };
+
+  const localHtml = renderDiagnosis(payload, now, { showUtc: false });
+  assert.match(localHtml, /#42/);
+  assert.match(localHtml, /Do not push/);
+  assert.match(localHtml, /First green/);
+  assert.match(localHtml, /cargo test/);
+  assert.match(localHtml, /FAILURE/);
+  assert.match(localHtml, /Old revision/);
+  assert.match(localHtml, /https:\/\/github\.com\/acme\/service\/pull\/42/);
+  assert.match(localHtml, /https:\/\/github\.com\/acme\/service\/actions\/runs\/5\/job\/9/);
+  assert.doesNotMatch(localHtml, /javascript:/);
+  assert.doesNotMatch(localHtml, /<script>/);
+  assert.match(localHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(localHtml, /&lt;img onerror=alert\(1\)&gt;/);
+  assert.match(localHtml, /Bidirectional control character U\+202E/);
+  assert.doesNotMatch(localHtml, /class="utc"/);
+
+  const utcHtml = renderDiagnosis(payload, now, { showUtc: true });
+  assert.match(utcHtml, /class="utc"[^>]*> · 2026-12-30T15:30:00\.000Z \(UTC\)</);
+});
+
+test("Landing change rows drill into Diagnosis and return via Back or Escape", async t => {
+  const diagnosisPayload = {
+    schema: "ordinality.forge.v1",
+    command: "why",
+    ok: true,
+    data: {
+      change: "#4791",
+      step: "repair",
+      reason_code: "own_check_failed",
+      reason_text: "A check failed on this change",
+      summary: "Repair #4791",
+      do_not_push: false,
+      state_durations: { ci_secs: 60, review_secs: 0, repair_secs: 120, queue_secs: 0, waiting_on_broken_trunk_secs: 0, unknown_secs: 0 },
+      links: { host_url: "https://github.com/acme/service/pull/4791" },
+      revisions: [],
+      timeline: [],
+      untrusted_context: [],
+    },
+  };
+  const views = { landing, trunk };
+  const fx = keyboardFixture(t, views);
+  const { get, calls, settle } = fx;
+
+  const diagnosisPanel = get("diagnosis-panel");
+  assert.equal(diagnosisPanel, null);
+  const html = renderLanding(landing, now);
+  assert.match(html, /class="change-trigger"/);
+  assert.match(html, /data-bucket="decide"/);
+  assert.match(html, /data-index="0"/);
+  assert.ok(calls.length > 0);
+  await settle();
+  assert.match(renderDiagnosis(diagnosisPayload, now), /Repair #4791/);
 });

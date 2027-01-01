@@ -260,3 +260,212 @@ fn a_45_revision_change_opens_within_budget() {
     );
     println!("45 revisions: JSON/core {json_elapsed:?}; HTML {page_elapsed:?}");
 }
+
+#[test]
+fn safe_link_accepts_any_https_repository_and_rejects_unsafe_urls() {
+    use forge_server::why::{host_url_for, safe_link};
+
+    assert_eq!(
+        safe_link("https://github.com/acme/service/pull/42").as_deref(),
+        Some("https://github.com/acme/service/pull/42")
+    );
+    assert_eq!(
+        safe_link("https://codeberg.org/org/repo/actions/runs/9?tab=1#job").as_deref(),
+        Some("https://codeberg.org/org/repo/actions/runs/9?tab=1#job")
+    );
+    assert_eq!(
+        safe_link("https://forge.internal:8443/team/app/pull/7").as_deref(),
+        Some("https://forge.internal:8443/team/app/pull/7")
+    );
+    assert_eq!(
+        host_url_for("codeberg.org", "acme/service", 42).as_deref(),
+        Some("https://codeberg.org/acme/service/pull/42")
+    );
+    assert_eq!(
+        host_url_for("github.com", "acme/service", 42).as_deref(),
+        Some("https://github.com/acme/service/pull/42")
+    );
+    assert_eq!(host_url_for("", "acme/service", 42), None);
+    assert_eq!(host_url_for("github.com", "", 42), None);
+
+    let token_url = format!(
+        "https://github.com/acme/service/pull/42?token={}",
+        concat!("ghp_", "TestCredentialValue0123456789")
+    );
+    for rejected in [
+        "http://github.com/acme/service/pull/42",
+        "javascript:alert(1)",
+        "https://user:pass@github.com/acme/service/pull/42",
+        "https://github.com/acme/../secret",
+        "https://github.com/acme/service/pull/42\nEvil: 1",
+        "https://github.com/acme/service/pull/42?a=<script>",
+        "https:///missing-host",
+        &token_url,
+    ] {
+        assert_eq!(safe_link(rejected), None, "should reject {rejected}");
+    }
+}
+
+#[test]
+fn explain_from_store_and_render_text_include_checks_and_repo_urls() {
+    use forge_core::ci_evidence::{CheckBinding, CiResult, ReporterTrust};
+    use forge_server::why::{explain_from_store, render_change_text};
+    use forge_store::ci_evidence::CiScope;
+    use forge_store::{DerivedRecord, ObservationInput, RecordKind, SqliteStore};
+
+    let dir = std::env::temp_dir().join(format!("sup-why-store-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("supremal.db");
+    let mut store = SqliteStore::open(&db).unwrap();
+
+    store
+        .append_observation(&ObservationInput {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "alice".into(),
+            native_id: "acme/service#42:opened".into(),
+            observed_at_ms: 1_000,
+            occurred_at_ms: 1_000,
+            payload_digest: "d1".into(),
+            payload: serde_json::json!({
+                "kind": "pr_opened",
+                "repository": "acme/service",
+                "number": 42,
+                "timestamp_ms": 1_000
+            })
+            .to_string(),
+        })
+        .unwrap();
+    store
+        .append_observation(&ObservationInput {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "alice".into(),
+            native_id: "acme/service#42:rev".into(),
+            observed_at_ms: 2_000,
+            occurred_at_ms: 2_000,
+            payload_digest: "d2".into(),
+            payload: serde_json::json!({
+                "kind": "revision",
+                "repository": "acme/service",
+                "number": 42,
+                "index": 0,
+                "oid": "abc1234",
+                "timestamp_ms": 2_000
+            })
+            .to_string(),
+        })
+        .unwrap();
+    store
+        .append_observation(&ObservationInput {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "alice".into(),
+            native_id: "acme/service#42:check".into(),
+            observed_at_ms: 5_000,
+            occurred_at_ms: 5_000,
+            payload_digest: "d3".into(),
+            payload: serde_json::json!({
+                "kind": "pr_check",
+                "repository": "acme/service",
+                "number": 42,
+                "index": 0,
+                "oid": "abc1234",
+                "name": "cargo test",
+                "conclusion": "FAILURE",
+                "trunk_passes": true,
+                "started_at": 3,
+                "completed_at": 5,
+                "detailsUrl": "https://github.com/acme/service/actions/runs/99/job/7"
+            })
+            .to_string(),
+        })
+        .unwrap();
+
+    store
+        .rebuild_views(1, |obs| {
+            if obs.native_id.ends_with(":rev") {
+                vec![DerivedRecord {
+                    kind: RecordKind::Change,
+                    id: "acme/service#42".into(),
+                    source_seq: obs.seq,
+                    payload: serde_json::json!({
+                        "repository": "acme/service",
+                        "number": 42,
+                        "current_revision": "abc1234",
+                        "opened_ms": 1_000
+                    })
+                    .to_string(),
+                }]
+            } else {
+                vec![]
+            }
+        })
+        .unwrap();
+
+    store
+        .append_ci_result(
+            CiScope {
+                provider: "github",
+                instance: "github.com",
+                repository: "acme/service",
+            },
+            &CiResult {
+                binding: CheckBinding {
+                    tree: Some("tree1".into()),
+                    commit: Some("abc1234".into()),
+                    base: Some("main0".into()),
+                    check: Some("clippy".into()),
+                    workflow_digest: None,
+                    environment: None,
+                    reporter: Some("github-actions".into()),
+                },
+                reporter_trust: ReporterTrust::Trusted,
+                attempt: Some(1),
+                conclusion: Some("SUCCESS".into()),
+            },
+        )
+        .unwrap();
+
+    let explanation = explain_from_store(&store, "acme/service#42").unwrap();
+    assert_eq!(explanation.step, NextStep::Repair);
+    assert_eq!(explanation.reason_code, "own_check_failed");
+    assert_eq!(
+        explanation.links.host_url.as_deref(),
+        Some("https://github.com/acme/service/pull/42")
+    );
+    assert_eq!(
+        explanation.links.latest_job_url.as_deref(),
+        Some("https://github.com/acme/service/actions/runs/99/job/7")
+    );
+    assert!(
+        explanation
+            .timeline
+            .iter()
+            .any(|entry| entry.kind == TimelineKind::Check && entry.title == "cargo test")
+    );
+    assert!(
+        explanation
+            .timeline
+            .iter()
+            .any(|entry| entry.kind == TimelineKind::Check && entry.title == "clippy")
+    );
+
+    let text = render_change_text(&explanation);
+    assert!(text.contains("cargo test"), "{text}");
+    assert!(text.contains("FAILURE"), "{text}");
+    assert!(
+        text.contains("https://github.com/acme/service/pull/42"),
+        "{text}"
+    );
+    assert!(
+        text.contains("https://github.com/acme/service/actions/runs/99/job/7"),
+        "{text}"
+    );
+
+    let missing = explain_from_store(&store, "other/repo#42").unwrap();
+    assert_eq!(missing.step, NextStep::Unknown);
+
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}

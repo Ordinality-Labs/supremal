@@ -150,8 +150,8 @@ function renderLanding(data, now = Date.now(), options) {
         const rows = groups.get(key) ?? [];
         return `<section class="card bucket" aria-labelledby="${key}-heading">
           <h3 id="${key}-heading">${label([text, glyph, tone])}<span class="count">${t("groupCount", { count: rows.length })}</span></h3>
-          ${rows.length ? `<ul class="rows" role="list">${rows.map(row => `<li class="change">
-            <div><strong>${safeText(row.change)}</strong>
+          ${rows.length ? `<ul class="rows" role="list">${rows.map((row, rowIndex) => `<li class="change">
+            <div><button type="button" class="change-trigger" data-bucket="${key}" data-index="${rowIndex}"><strong>${safeText(row.change)}</strong></button>
             <span class="meta">${t("rowAccount", { account: safeText(row.account) })}</span>
             <span class="meta">${t("rowRepository", { repository: safeText(row.repository) })}</span></div>
             <div>${safeText(row.reason)}</div><div class="meta">${formatAge(row.age, now, options)}</div>
@@ -585,11 +585,161 @@ function repositoryRequest(action, fields, repo) {
   return [`${target}/${action}${expected}`, "POST", action === "rename" ? { new_name: name } : undefined];
 }
 
+const SAFE_LINK_PREFIX = ["https", "://"].join("");
+const DIAGNOSIS_STEPS = new Map([
+  ["decide", ["decide", "!", "caution"]],
+  ["repair", ["repair", "×", "negative"]],
+  ["wait", ["wait", "…", "neutral"]],
+  ["unknown", ["unknownBucket", "?", "neutral"]],
+]);
+const TIMELINE_KINDS = new Map([
+  ["revision", "diagnosisKindRevision"],
+  ["check", "diagnosisKindCheck"],
+  ["queue_attempt", "diagnosisKindQueueAttempt"],
+  ["incident", "diagnosisKindIncident"],
+  ["review", "diagnosisKindReview"],
+  ["action", "diagnosisKindAction"],
+]);
+const DIAGNOSIS_SECTIONS = [
+  "diagnosisSummary",
+  "diagnosisMilestones",
+  "diagnosisLinks",
+  "diagnosisDurations",
+  "diagnosisTimeline",
+];
+
+function safeHref(url) {
+  if (typeof url !== "string" || !url.startsWith(SAFE_LINK_PREFIX)) return null;
+  if (/[\u0000-\u0020<>"'`\\]/.test(url)) return null;
+  return url;
+}
+
+function resolveContext(data, ref) {
+  if (typeof ref === "number" && Array.isArray(data?.untrusted_context)) {
+    return data.untrusted_context[ref]?.text ?? "";
+  }
+  return typeof ref === "string" ? ref : "";
+}
+
+function formatDurationSecs(seconds) {
+  const value = Number.isFinite(seconds) && seconds >= 0 ? Math.floor(seconds) : 0;
+  const hours = Math.floor(value / 3600);
+  const minutes = String(Math.floor((value % 3600) / 60)).padStart(2, "0");
+  const secs = String(value % 60).padStart(2, "0");
+  return `${hours}h ${minutes}m ${secs}s`;
+}
+
+function diagnosisLinkMarkup(labelKey, url) {
+  const href = safeHref(url);
+  if (!href) return `<span class="muted">${t("diagnosisNotRecorded")}</span>`;
+  return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${t(labelKey)}</a>`;
+}
+
+function renderDiagnosis(payload, now = Date.now(), options = {}) {
+  const data = payload?.data ?? payload;
+  if (!data) return "";
+  const stepInfo = DIAGNOSIS_STEPS.get(data.step) ?? DIAGNOSIS_STEPS.get("unknown");
+  const changeId = resolveContext(data, data.change);
+  const currentRev = data.current_revision != null ? resolveContext(data, data.current_revision) : null;
+  const revisions = list(data.revisions);
+  const replacedCount = revisions.filter(r => r?.status === "replaced").length;
+  const durations = data.state_durations ?? {};
+  const links = data.links ?? {};
+  const timeline = list(data.timeline);
+
+  const summaryFields = [
+    ["diagnosisReason", code(data.reason_code)],
+    ["diagnosisRevision", code(currentRev)],
+    ["diagnosisRevisions", revisions.length
+      ? escapeHtml(t("diagnosisRevisionsSummary", { total: revisions.length, old: replacedCount }))
+      : t("diagnosisNotRecorded")],
+  ];
+  const milestoneFields = [
+    ["opened", formatAge(data.opened_ms, now, options)],
+    ["diagnosisFirstGreen", formatAge(data.first_green_ms, now, options)],
+    ["diagnosisLanded", formatAge(data.landed_ms, now, options)],
+  ];
+  const durationEntries = [
+    ["durationWaitingBrokenTrunk", durations.waiting_on_broken_trunk_secs],
+    ["durationQueue", durations.queue_secs],
+    ["durationCi", durations.ci_secs],
+    ["durationRepair", durations.repair_secs],
+    ["durationReview", durations.review_secs],
+    ["durationUnknown", durations.unknown_secs],
+    ["durationTotal", durations.total_secs],
+  ];
+  const linkEntries = [
+    ["diagnosisHostPage", links.host_url],
+    ["diagnosisLatestJob", links.latest_job_url],
+    ["diagnosisLatestBatch", links.latest_batch_url],
+  ];
+
+  const timelineMarkup = timeline.length
+    ? `<ol class="diagnosis-timeline">${timeline.map(entry => {
+      const title = resolveContext(data, entry.title);
+      const detail = resolveContext(data, entry.detail);
+      const oid = entry.revision_oid != null ? resolveContext(data, entry.revision_oid) : null;
+      const kindKey = TIMELINE_KINDS.get(entry.kind) ?? "unknown";
+      const failedCheck = entry.kind === "check" && /fail|timed_out|error/i.test(detail);
+      const passedCheck = entry.kind === "check" && /success|pass/i.test(detail);
+      const tone = failedCheck ? " state-negative" : passedCheck ? " state-positive" : "";
+      const href = safeHref(entry.url);
+      return `<li>
+        <div class="diagnosis-entry-head">
+          <span class="diagnosis-kind${tone}">${t(kindKey)}</span>
+          <span class="meta">${formatAge(entry.timestamp_ms, now, options)}</span>
+          ${entry.is_old_revision ? `<span class="diagnosis-old">${t("diagnosisOldRevision")}</span>` : ""}
+          ${oid ? code(oid) : ""}
+        </div>
+        <strong class="diagnosis-entry-title">${safeText(title)}</strong>
+        ${detail ? `<div class="diagnosis-entry-detail">${safeText(detail)}</div>` : ""}
+        ${href ? `<div class="meta"><a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${t("diagnosisOpenEvidence")}</a></div>` : ""}
+      </li>`;
+    }).join("")}</ol>`
+    : `<p class="muted">${t("diagnosisNoEvents")}</p>`;
+
+  return `
+    <section class="notice state-${stepInfo[2]}" aria-labelledby="diagnosisSummary-heading">
+      ${sectionHeading("diagnosisSummary")}
+      ${label(stepInfo)}
+      <p>${safeText(data.summary ?? t("unknown"))}</p>
+      ${data.do_not_push ? `<p class="diagnosis-warning">${t("diagnosisDoNotPush")}</p>` : ""}
+      ${fields([["changeDiagnosis", safeText(changeId || t("unknown"))], ...summaryFields])}
+    </section>
+    <div class="diagnosis-grid">
+      <section class="card" aria-labelledby="diagnosisMilestones-heading">
+        ${sectionHeading("diagnosisMilestones")}
+        ${fields(milestoneFields)}
+      </section>
+      <section class="card" aria-labelledby="diagnosisLinks-heading">
+        ${sectionHeading("diagnosisLinks")}
+        <dl class="diagnosis-links">${linkEntries.map(([key, url]) => `<dt>${t(key)}</dt><dd>${diagnosisLinkMarkup(key, url)}</dd>`).join("")}</dl>
+      </section>
+    </div>
+    <section class="card" aria-labelledby="diagnosisDurations-heading">
+      ${sectionHeading("diagnosisDurations")}
+      ${fields(durationEntries.map(([key, secs]) => [key, escapeHtml(formatDurationSecs(secs))]))}
+      <p class="meta diagnosis-caveat">${t("diagnosisDurationsCaveat")}</p>
+    </section>
+    <section class="card" aria-labelledby="diagnosisTimeline-heading">
+      ${sectionHeading("diagnosisTimeline")}
+      ${timelineMarkup}
+    </section>`;
+}
+
+function diagnosisEndpoint(change, repository) {
+  const path = `/api/v1/views/why/${encodeURIComponent(change)}`;
+  return repository ? `${path}?repo=${encodeURIComponent(repository)}` : path;
+}
+
 function start() {
   for (const element of document.querySelectorAll("[data-message]")) element.textContent = t(element.dataset.message);
   for (const element of document.querySelectorAll("[data-label]")) element.setAttribute("aria-label", t(element.dataset.label));
   const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
   const panels = tabs.map(tab => document.getElementById(tab.getAttribute("aria-controls")));
+  const diagnosisPanel = document.getElementById("diagnosis-panel");
+  const diagnosisBack = document.getElementById("diagnosis-back");
+  const diagnosisHeading = document.getElementById("diagnosis-heading");
   const skipLink = document.querySelector(".skip");
   const announcer = document.getElementById("live-announcer");
   const utcButton = document.getElementById("utc-toggle");
@@ -604,11 +754,16 @@ function start() {
   const cache = new Map();
   const pending = new Map();
   const failures = new Set();
+  const diagnosisCache = new Map();
+  const diagnosisPending = new Map();
+  const diagnosisFailures = new Set();
   const renderers = [renderLanding, renderTrunk];
+  const landingIndex = tabs.findIndex(tab => tab.dataset.view === "landing");
   const repoIndex = tabs.findIndex(tab => tab.dataset.view === "repositories");
   let repositoryRequestPending = false;
   let renderedReview = Symbol();
   let cachedReviewSnapshot;
+  let diagnosisTarget = null;
   let active = 0;
   let showUtc = false;
   let returnFocus;
@@ -616,11 +771,43 @@ function start() {
   let results = [];
   let selected = -1;
 
+  function diagnosisKey(target) {
+    return `${target.repository ?? ""}\0${target.change}`;
+  }
+
   function announce(key, params) {
     announcer.textContent = t(key, params);
   }
 
+  function paintDiagnosis() {
+    if (!diagnosisPanel || !diagnosisTarget) return;
+    const key = diagnosisKey(diagnosisTarget);
+    const data = diagnosisCache.get(key);
+    const status = diagnosisPanel.querySelector(".view-status");
+    const oldRetry = status.querySelector(".retry");
+    const retryWasFocused = oldRetry && document.activeElement === oldRetry;
+    const markup = renderStatus(data ? { data_status: "ready" } : undefined, {
+      offline: !navigator.onLine || diagnosisFailures.has(key),
+      loading: diagnosisPending.has(key),
+    });
+    if (status.innerHTML !== markup) status.innerHTML = markup;
+    const retry = status.querySelector(".retry");
+    if (retry) retry.onclick = () => loadDiagnosis(diagnosisTarget, true);
+    if (retryWasFocused && oldRetry !== retry) (retry ?? diagnosisPanel).focus();
+    const content = diagnosisPanel.querySelector(".content");
+    const viewMarkup = renderDiagnosis(data, Date.now(), { showUtc });
+    if (content.innerHTML !== viewMarkup) {
+      const focused = content.contains(document.activeElement) ? document.activeElement : null;
+      content.innerHTML = viewMarkup;
+      if (focused) (document.getElementById(focused.id) ?? diagnosisPanel).focus();
+    }
+  }
+
   function paint() {
+    if (diagnosisTarget && diagnosisPanel) {
+      paintDiagnosis();
+      return;
+    }
     const panel = panels[active];
     const data = cache.get(active);
     const status = panel.querySelector(".view-status");
@@ -744,10 +931,95 @@ function start() {
     });
   }
 
+  async function loadDiagnosis(target, refresh = false) {
+    if (!target || !diagnosisPanel) return;
+    const key = diagnosisKey(target);
+    if (diagnosisPending.has(key)) return diagnosisPending.get(key);
+    const done = Promise.withResolvers();
+    diagnosisPending.set(key, done.promise);
+    paintDiagnosis();
+    try {
+      const response = await fetch(diagnosisEndpoint(target.change, target.repository), { cache: "no-store" });
+      if (!response.ok) {
+        diagnosisFailures.add(key);
+        return;
+      }
+      const data = await response.json();
+      diagnosisCache.set(key, data);
+      diagnosisFailures.delete(key);
+    } catch {
+      diagnosisFailures.add(key);
+    } finally {
+      diagnosisPending.delete(key);
+      done.resolve();
+      if (diagnosisTarget && diagnosisKey(diagnosisTarget) === key) {
+        paintDiagnosis();
+        const offline = !navigator.onLine || diagnosisFailures.has(key);
+        const label = plainText(target.change);
+        announce(offline
+          ? (refresh ? "diagnosisRefreshFailed" : "diagnosisLoadFailed")
+          : (refresh ? "diagnosisRefreshed" : "diagnosisLoaded"), { change: label });
+        if (dialog.open) updateCommands();
+      }
+    }
+  }
+
+  if (landingIndex >= 0 && diagnosisPanel) {
+    panels[landingIndex].addEventListener("click", event => {
+      const trigger = event.target?.closest?.(".change-trigger");
+      if (!trigger) return;
+      const bucket = trigger.dataset?.bucket;
+      const rowIndex = Number(trigger.dataset?.index);
+      const data = cache.get(landingIndex);
+      const group = data?.groups?.find(g => g.bucket === bucket);
+      const row = group?.changes?.[rowIndex];
+      if (row) navigateDiagnosis(row.change, row.repository);
+    });
+  }
+  if (diagnosisBack) {
+    diagnosisBack.addEventListener("click", () => navigate(Math.max(landingIndex, 0)));
+  }
+
+  function selectDiagnosis(target, focus = false) {
+    if (!diagnosisPanel) {
+      select(Math.max(landingIndex, 0), focus);
+      return;
+    }
+    diagnosisTarget = target;
+    tabs.forEach((tab, i) => {
+      tab.setAttribute("aria-selected", "false");
+      tab.tabIndex = i === active ? 0 : -1;
+      panels[i].hidden = true;
+    });
+    diagnosisPanel.hidden = false;
+    skipLink.href = "#diagnosis-panel";
+    const label = plainText(target.change);
+    if (diagnosisHeading) diagnosisHeading.textContent = t("diagnosisTitle", { change: label });
+    document.title = t("viewTitle", { view: t("diagnosisTitle", { change: label }) });
+    announce("diagnosisOpened", { change: label });
+    if (focus) diagnosisPanel.focus();
+    paintDiagnosis();
+    const key = diagnosisKey(target);
+    if (!diagnosisCache.has(key) || diagnosisFailures.has(key)) void loadDiagnosis(target);
+    if (dialog.open) updateCommands();
+  }
+
+  function navigateDiagnosis(change, repository) {
+    const repo = repository?.trim() || "";
+    const hash = repo
+      ? `#/why/${encodeURIComponent(change)}?repo=${encodeURIComponent(repo)}`
+      : `#/why/${encodeURIComponent(change)}`;
+    if (location.hash !== hash) history.pushState(null, "", hash);
+    selectDiagnosis({ change, repository: repo }, true);
+  }
+
   function select(index, focus = false) {
-    const changed = active !== index;
+    const wasDiagnosis = Boolean(diagnosisTarget);
+    const changed = active !== index || wasDiagnosis;
     const restoreFocus = active !== index &&
       (tabs[active] === document.activeElement || panels[active].contains(document.activeElement));
+    diagnosisTarget = null;
+    if (diagnosisPanel) diagnosisPanel.hidden = true;
     active = index;
     tabs.forEach((tab, i) => {
       tab.setAttribute("aria-selected", String(i === active));
@@ -771,6 +1043,21 @@ function start() {
   }
 
   function fromHash() {
+    if (diagnosisPanel && location.hash.startsWith("#/why/")) {
+      const rest = location.hash.slice("#/why/".length);
+      const [rawChange, rawQuery = ""] = rest.split("?");
+      if (rawChange) {
+        try {
+          const change = decodeURIComponent(rawChange);
+          const params = new URLSearchParams(rawQuery);
+          const repository = params.get("repo") ?? "";
+          selectDiagnosis({ change, repository });
+          return;
+        } catch {
+          // Fall through to landing on malformed hash encoding.
+        }
+      }
+    }
     const index = tabs.findIndex(tab => location.hash === `#/${tab.dataset.view}`);
     if (index < 0) history.replaceState(null, "", "#/landing");
     select(Math.max(index, 0));
@@ -788,7 +1075,8 @@ function start() {
       label: t("switchView", { view: t(tab.dataset.view) }),
       run: () => navigate(index),
     }));
-    const sections = SECTIONS[active].flatMap(key => {
+    const sectionKeys = diagnosisTarget ? DIAGNOSIS_SECTIONS : SECTIONS[active];
+    const sections = sectionKeys.flatMap(key => {
       const id = `${key}-heading`;
       return document.getElementById(id) ? [{
         label: t("jumpTo", { section: t(key) }),
@@ -796,7 +1084,7 @@ function start() {
       }] : [];
     });
     return [...views, ...sections,
-      { label: t("refresh"), run: () => load(active, true) },
+      { label: t("refresh"), run: () => diagnosisTarget ? loadDiagnosis(diagnosisTarget, true) : load(active, true) },
       { label: t("toggleUtc"), run: toggleUtc },
     ];
   }
@@ -891,11 +1179,16 @@ function start() {
   });
   document.addEventListener("keydown", event => {
     if (dialog.open || event.repeat) return;
+    if (event.key === "Escape" && diagnosisTarget && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      navigate(Math.max(landingIndex, 0));
+      return;
+    }
     const shortcut = globalShortcut(event);
     if (!shortcut || (shortcut !== "palette" && !characterShortcuts.checked)) return;
     event.preventDefault();
     if (shortcut === "palette") openPalette();
-    else if (shortcut === "refresh") void load(active, true);
+    else if (shortcut === "refresh") void (diagnosisTarget ? loadDiagnosis(diagnosisTarget, true) : load(active, true));
     else if (shortcut === "utc") toggleUtc();
     else navigate(tabs.findIndex(tab => tab.dataset.view === shortcut));
   });
@@ -915,13 +1208,13 @@ function start() {
   });
   skipLink.addEventListener("click", event => {
     event.preventDefault();
-    panels[active].focus();
+    (diagnosisTarget && diagnosisPanel ? diagnosisPanel : panels[active]).focus();
   });
   window.addEventListener("hashchange", fromHash);
   window.addEventListener("offline", paint);
-  window.addEventListener("online", () => load(active));
+  window.addEventListener("online", () => diagnosisTarget ? loadDiagnosis(diagnosisTarget) : load(active));
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiagnosis, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
 else start();
