@@ -35,6 +35,8 @@ pub struct DelegationRecord {
     pub issued_by: String,
     pub issued_at_ms: i64,
     pub attempts_used: u32,
+    pub revoked_at_ms: Option<i64>,
+    pub revoked_by: Option<String>,
 }
 
 impl SqliteStore {
@@ -92,11 +94,58 @@ impl ClaimStore {
             issued_by: issuer.name.to_owned(),
             issued_at_ms: now_ms,
             attempts_used: 0,
+            revoked_at_ms: None,
+            revoked_by: None,
         })
     }
 
     pub fn delegation(&self, id: &str) -> Result<Option<DelegationRecord>, StoreError> {
         Ok(read_delegation(&self.0, id)?)
+    }
+
+    pub fn list_delegations(&self, now_ms: i64) -> Result<Vec<DelegationRecord>, StoreError> {
+        if is_stopped(&self.0, &self.1)? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.0.prepare(&format!(
+            "{DELEGATION_SELECT} WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1 ORDER BY id"
+        ))?;
+        Ok(stmt
+            .query_map([now_ms], read_delegation_row)?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn revoke_delegation(
+        &mut self,
+        human: Actor<'_>,
+        id: &str,
+        clock: impl FnOnce() -> i64,
+    ) -> Result<(DelegationRecord, usize), ClaimError> {
+        human.require_human()?;
+        if id.trim().is_empty() {
+            return Err(Refusal::InvalidInput.into());
+        }
+        let tx = self.write()?;
+        let now = clock();
+        let mut record = read_delegation(&tx, id)?.ok_or(Refusal::DelegationRequired)?;
+        if record.revoked_at_ms.is_some() {
+            return Err(Refusal::DelegationRevoked.into());
+        }
+        if record.delegation.expires_at_ms <= now {
+            return Err(Refusal::DelegationExpired.into());
+        }
+        tx.execute(
+            "UPDATE delegations SET revoked_at_ms = ?1, revoked_by = ?2 WHERE id = ?3",
+            params![now, human.name, id],
+        )?;
+        let revoked_claims = tx.execute(
+            "UPDATE claims SET expires_at_ms = ?1 WHERE delegation_id = ?2 AND expires_at_ms > ?1",
+            params![now, id],
+        )?;
+        tx.commit()?;
+        record.revoked_at_ms = Some(now);
+        record.revoked_by = Some(human.name.to_owned());
+        Ok((record, revoked_claims))
     }
 
     pub fn claim(
@@ -117,7 +166,9 @@ impl ClaimStore {
         let mut work = work.clone();
         work.repository = work.normalized_repository();
         let record = read_delegation(&tx, delegation_id)?;
-        let record = record.as_ref().map(|r| (&r.delegation, r.attempts_used));
+        let record = record
+            .as_ref()
+            .map(|r| (&r.delegation, r.attempts_used, r.revoked_at_ms));
         let held = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM claims WHERE scope = ?1 AND repository = ?2
              AND target = ?3 AND expires_at_ms > ?4
@@ -199,6 +250,9 @@ impl ClaimStore {
         let expiry = lease_expiry(now, ttl_ms)?;
         let requested_expiry = if let Some(delegation_id) = &claim.delegation_id {
             let record = read_delegation(&tx, delegation_id)?.ok_or(Refusal::DelegationRequired)?;
+            if record.revoked_at_ms.is_some() {
+                return Err(Refusal::DelegationRevoked.into());
+            }
             expiry.min(record.delegation.expires_at_ms)
         } else {
             expiry
@@ -317,27 +371,34 @@ fn read_work(row: &Row<'_>, offset: usize) -> rusqlite::Result<Work> {
     })
 }
 
+const DELEGATION_SELECT: &str = "SELECT id, agent, scope, repository, target, issued_by,
+     issued_at_ms, expires_at_ms, max_attempts, attempts_used, revoked_at_ms, revoked_by
+     FROM delegations";
+
 fn read_delegation(conn: &Connection, id: &str) -> rusqlite::Result<Option<DelegationRecord>> {
     conn.query_row(
-        "SELECT id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms,
-         max_attempts, attempts_used FROM delegations WHERE id = ?1",
+        &format!("{DELEGATION_SELECT} WHERE id = ?1"),
         [id],
-        |row| {
-            Ok(DelegationRecord {
-                delegation: Delegation {
-                    id: row.get(0)?,
-                    agent: row.get(1)?,
-                    work: read_work(row, 2)?,
-                    expires_at_ms: row.get(7)?,
-                    max_attempts: row.get(8)?,
-                },
-                issued_by: row.get(5)?,
-                issued_at_ms: row.get(6)?,
-                attempts_used: row.get(9)?,
-            })
-        },
+        read_delegation_row,
     )
     .optional()
+}
+
+fn read_delegation_row(row: &Row<'_>) -> rusqlite::Result<DelegationRecord> {
+    Ok(DelegationRecord {
+        delegation: Delegation {
+            id: row.get(0)?,
+            agent: row.get(1)?,
+            work: read_work(row, 2)?,
+            expires_at_ms: row.get(7)?,
+            max_attempts: row.get(8)?,
+        },
+        issued_by: row.get(5)?,
+        issued_at_ms: row.get(6)?,
+        attempts_used: row.get(9)?,
+        revoked_at_ms: row.get(10)?,
+        revoked_by: row.get(11)?,
+    })
 }
 
 fn role_name(role: ActorRole) -> &'static str {
@@ -496,6 +557,7 @@ mod tests {
                 .is_err()
         );
         assert!(store.list_claims(3).unwrap().is_empty());
+        assert!(store.list_delegations(3).unwrap().is_empty());
         assert!(matches!(
             store.claim(actor, &work, &id, 50, || 3),
             Err(ClaimError::Store(StoreError::AutomationStopped))
@@ -503,11 +565,16 @@ mod tests {
         drop(tx);
         SqliteStore::resume_at_path(&temp.0, ActorRole::Human).unwrap();
         assert!(store.list_claims(4).unwrap().is_empty());
+        assert!(store.list_delegations(4).unwrap().is_empty());
         assert!(matches!(
             store.heartbeat(HUMAN, claim.id, 50, || 4),
             Err(ClaimError::Refused(Refusal::Inactive))
         ));
-        assert_eq!(store.delegation(&id).unwrap().unwrap().attempts_used, 1);
+        let revoked = store.delegation(&id).unwrap().unwrap();
+        assert_eq!(revoked.attempts_used, 1);
+        assert_eq!(revoked.revoked_at_ms, Some(3));
+        assert_eq!(revoked.revoked_by.as_deref(), Some("oncall"));
+        assert_eq!(revoked.delegation.expires_at_ms, 100);
         assert_eq!(
             store
                 .0
@@ -516,10 +583,10 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert_ne!(
-            store.claim(actor, &work, &id, 50, || 4).unwrap().id,
-            claim.id
-        );
+        assert!(matches!(
+            store.claim(actor, &work, &id, 50, || 4),
+            Err(ClaimError::Refused(Refusal::DelegationRevoked))
+        ));
     }
 
     #[test]
@@ -642,5 +709,113 @@ mod tests {
         ));
         store.release(owner, held[0].id, || 1).unwrap();
         assert!(store.claim(owner, &fourth, &id, 10, || 1).is_ok());
+    }
+
+    #[test]
+    fn list_delegations_excludes_expired_revoked_and_hides_while_stopped() {
+        let temp = TestDb::new("list-delegations");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let a = agent("a");
+        let b = agent("b");
+        let active_work = work(Scope::Change, "1");
+        let expiring_work = work(Scope::Change, "2");
+        let id_active = issue(&mut store, a, &active_work, 2);
+        let mut short = delegation(b, &expiring_work, 2);
+        short.expires_at_ms = 20;
+        store.issue_delegation(HUMAN, &short, || 0).unwrap();
+
+        assert_eq!(store.list_delegations(10).unwrap().len(), 2);
+        let remaining = store.list_delegations(20).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].delegation.id, id_active);
+
+        let summary = SqliteStore::stop_at_path(&temp.0, 25, "oncall", "incident")
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.revoked_delegations, 1);
+        assert!(store.list_delegations(25).unwrap().is_empty());
+
+        SqliteStore::resume_at_path(&temp.0, ActorRole::Human).unwrap();
+        assert!(store.list_delegations(26).unwrap().is_empty());
+        let record = store.delegation(&id_active).unwrap().unwrap();
+        assert_eq!(record.revoked_at_ms, Some(25));
+        assert_eq!(record.revoked_by.as_deref(), Some("oncall"));
+        assert_eq!(record.delegation.expires_at_ms, 100);
+        let expired = store.delegation(&short.id).unwrap().unwrap();
+        assert_eq!(expired.revoked_at_ms, None);
+        assert_eq!(expired.revoked_by, None);
+    }
+
+    #[test]
+    fn revoke_delegation_is_human_only_and_expires_dependent_claims_atomically() {
+        let temp = TestDb::new("revoke-delegation");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let a = agent("a");
+        let b = agent("b");
+        let w1 = work(Scope::Change, "1");
+        let w2 = work(Scope::Change, "2");
+        let d1 = issue(&mut store, a, &w1, 2);
+        let d2 = issue(&mut store, b, &w2, 2);
+        let c1 = store.claim(a, &w1, &d1, 50, || 1).unwrap();
+        let c2 = store.claim(b, &w2, &d2, 50, || 1).unwrap();
+
+        assert!(matches!(
+            store.revoke_delegation(a, &d1, || 10),
+            Err(ClaimError::Refused(Refusal::HumanRequired))
+        ));
+        assert!(matches!(
+            store.revoke_delegation(HUMAN, "missing", || 10),
+            Err(ClaimError::Refused(Refusal::DelegationRequired))
+        ));
+
+        let (revoked, revoked_claims) = store.revoke_delegation(HUMAN, &d1, || 10).unwrap();
+        assert_eq!(revoked.delegation.id, d1);
+        assert_eq!(revoked.revoked_at_ms, Some(10));
+        assert_eq!(revoked.revoked_by.as_deref(), Some("oncall"));
+        assert_eq!(revoked.delegation.expires_at_ms, 100);
+        assert_eq!(revoked_claims, 1);
+
+        assert_eq!(store.list_claims(10).unwrap(), [c2]);
+        let active_delegations = store.list_delegations(10).unwrap();
+        assert_eq!(active_delegations.len(), 1);
+        assert_eq!(active_delegations[0].delegation.id, d2);
+
+        assert!(matches!(
+            store.claim(a, &w1, &d1, 50, || 11),
+            Err(ClaimError::Refused(Refusal::DelegationRevoked))
+        ));
+        assert!(matches!(
+            store.heartbeat(a, c1.id, 50, || 11),
+            Err(ClaimError::Refused(Refusal::Inactive))
+        ));
+        assert!(matches!(
+            store.revoke_delegation(HUMAN, &d1, || 12),
+            Err(ClaimError::Refused(Refusal::DelegationRevoked))
+        ));
+        assert!(matches!(
+            store.revoke_delegation(HUMAN, &d2, || 100),
+            Err(ClaimError::Refused(Refusal::DelegationExpired))
+        ));
+    }
+
+    #[test]
+    fn heartbeat_rejects_claim_when_delegation_is_revoked() {
+        let temp = TestDb::new("heartbeat-revoked-delegation");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let owner = agent("a");
+        let w = work(Scope::Incident, "1");
+        let id = issue(&mut store, owner, &w, 2);
+        let claim = store.claim(owner, &w, &id, 50, || 1).unwrap();
+        store
+            .0
+            .execute(
+                "UPDATE delegations SET revoked_at_ms = 5, revoked_by = 'oncall' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.heartbeat(owner, claim.id, 50, || 10),
+            Err(ClaimError::Refused(Refusal::DelegationRevoked))
+        ));
     }
 }

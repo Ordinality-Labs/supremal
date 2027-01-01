@@ -61,11 +61,15 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
                         .as_str(),
                 );
             }
-            "--actor" | "--human" if actor.is_none() && command != "claims" => {
+            "--actor" | "--human"
+                if actor.is_none() && !matches!(command, "claims" | "delegations") =>
+            {
                 let role = match (arg.as_str(), command) {
-                    ("--human", "delegate" | "takeover" | "heartbeat" | "release" | "mcp") => {
-                        ActorRole::Human
-                    }
+                    (
+                        "--human",
+                        "delegate" | "revoke-delegation" | "takeover" | "heartbeat" | "release"
+                        | "mcp",
+                    ) => ActorRole::Human,
                     ("--actor", "claim" | "heartbeat" | "release" | "mcp") => ActorRole::Agent,
                     _ => return Err(Usage),
                 };
@@ -93,7 +97,7 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
             }
         }
     }
-    let actor = if command == "claims" {
+    let actor = if matches!(command, "claims" | "delegations") {
         Actor {
             name: "",
             role: ActorRole::RepositoryText,

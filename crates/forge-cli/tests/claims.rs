@@ -133,7 +133,9 @@ fn stop_without_store_override_revokes_active_default_database_claims() {
     let stop = run(&["stop"], 0);
     assert_eq!(stop["stopped"], true);
     assert_eq!(stop["revoked_claims"], 1);
+    assert_eq!(stop["revoked_delegations"], 1);
     assert_eq!(run(&["claims"], 0)["claims"], json!([]));
+    assert_eq!(run(&["delegations"], 0)["delegations"], json!([]));
     let id = claim["claim_id"].to_string();
     run(
         &[
@@ -215,4 +217,138 @@ fn sup_mcp_uses_session_identity_and_shares_cli_claims() {
     assert_eq!(data(5)["claims"], json!([data(4)]));
     assert_eq!(data(6)["released"], true);
     assert_eq!(store.run("claims", &[], 0), json!({"claims":[]}));
+}
+
+#[test]
+fn sup_cli_and_mcp_list_and_revoke_delegations() {
+    let store = TestStore::new("delegation-controls");
+    assert_eq!(store.run("delegations", &[], 0), json!({"delegations":[]}));
+    let issued = store.run("delegate", ISSUE, 0);
+    assert_eq!(issued["revoked_at_ms"], Value::Null);
+    assert_eq!(issued["revoked_by"], Value::Null);
+    assert_eq!(
+        store.run("delegations", &[], 0)["delegations"],
+        json!([issued])
+    );
+
+    let claim = store.run("claim", CLAIM, 0);
+    assert_eq!(store.run("claims", &[], 0)["claims"], json!([claim]));
+
+    // Agents cannot revoke delegations via CLI (--actor is rejected with usage error).
+    store.run(
+        "revoke-delegation",
+        &["--actor", "bot", "--delegation-id", "d1"],
+        64,
+    );
+
+    // Agents via MCP can list delegations but cannot revoke them.
+    let mut agent_mcp = store
+        .command("mcp")
+        .args(["--actor", "bot"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = agent_mcp.stdin.take().unwrap();
+    let call = |id, name, arguments| {
+        json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":name,"arguments":arguments}
+        })
+    };
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        call(2, "forge_delegations", json!({})),
+        call(3, "forge_revoke_delegation", json!({"delegation_id":"d1"})),
+    ] {
+        writeln!(stdin, "{request}").unwrap();
+    }
+    drop(stdin);
+    let out = agent_mcp.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let tools = lines[0]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "forge_delegations"));
+    assert!(tools.iter().any(|t| t["name"] == "forge_revoke_delegation"));
+    let envelope = |index: usize| -> Value {
+        serde_json::from_str(
+            lines[index]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        envelope(1)["data"]["delegations"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(envelope(2)["ok"], false);
+    assert_eq!(envelope(2)["data"]["reason_code"], "human_required");
+
+    // Human via MCP revokes the delegation and expires its active claim.
+    let mut human_mcp = store
+        .command("mcp")
+        .args(["--human", "oncall"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = human_mcp.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        call(1, "forge_revoke_delegation", json!({"delegation_id":"d1"}))
+    )
+    .unwrap();
+    drop(stdin);
+    let out = human_mcp.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let line: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let revoked: Value =
+        serde_json::from_str(line["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(revoked["ok"], true);
+    assert_eq!(revoked["data"]["revoked"], true);
+    assert_eq!(revoked["data"]["revoked_by"], "oncall");
+    assert_eq!(revoked["data"]["revoked_claims"], 1);
+    assert!(revoked["data"]["revoked_at_ms"].is_i64());
+
+    assert_eq!(store.run("delegations", &[], 0), json!({"delegations":[]}));
+    assert_eq!(store.run("claims", &[], 0), json!({"claims":[]}));
+    assert_eq!(
+        store.run("claim", CLAIM, 1)["reason_code"],
+        "delegation_revoked"
+    );
+
+    // Human via CLI can also revoke a delegation.
+    let issue_d2 = [
+        "--human",
+        "oncall",
+        "--agent",
+        "bot",
+        "--scope",
+        "change",
+        "--repository",
+        "org/repo",
+        "--target",
+        "2",
+        "--delegation-id",
+        "d2",
+        "--ttl-ms",
+        "3600000",
+        "--max-attempts",
+        "2",
+    ];
+    store.run("delegate", &issue_d2, 0);
+    let cli_revoked = store.run(
+        "revoke-delegation",
+        &["--human", "oncall", "--delegation-id", "d2"],
+        0,
+    );
+    assert_eq!(cli_revoked["revoked"], true);
+    assert_eq!(cli_revoked["revoked_by"], "oncall");
+    assert_eq!(cli_revoked["revoked_claims"], 0);
+    assert_eq!(store.run("delegations", &[], 0), json!({"delegations":[]}));
 }

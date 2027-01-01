@@ -21,6 +21,7 @@ impl Drop for AutomationFence {
 pub struct StopStoreSummary {
     pub revoked_grants: usize,
     pub revoked_claims: usize,
+    pub revoked_delegations: usize,
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -119,6 +120,11 @@ fn persist_stop(
             "UPDATE claims SET expires_at_ms = ?1 WHERE expires_at_ms > ?2",
             params![i64::MIN, at_ms],
         )?;
+    let revoked_delegations = tx.execute(
+        "UPDATE delegations SET revoked_at_ms = ?1, revoked_by = ?2
+         WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1",
+        params![at_ms, operator],
+    )?;
     tx.execute(
         "INSERT INTO action_log (action_id, idempotency_key, event_kind, state, initiator,
             agent, executor, account, grant_id, detail, created_at_ms)
@@ -144,6 +150,7 @@ fn persist_stop(
     Ok(StopStoreSummary {
         revoked_grants,
         revoked_claims,
+        revoked_delegations,
     })
 }
 
@@ -507,6 +514,80 @@ mod tests {
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].id, "new");
         drop(store);
+        let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn human_can_resume_a_latched_legacy_store_and_revoke_old_delegations() {
+        let db = crate::tests::temp_db("resume-legacy-delegations");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            crate::migrations::apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO delegations
+                (id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms, max_attempts, attempts_used)
+             VALUES ('legacy-d1', 'bot', 'incident', 'org/repo', '1', 'oncall', 1, 100, 2, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO delegations
+                (id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms, max_attempts, attempts_used)
+             VALUES ('expired-d2', 'bot', 'incident', 'org/repo', '2', 'oncall', 1, 20, 2, 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(
+            SqliteStore::stop_at_path(&db, 42, "operator", "legacy-stop")
+                .unwrap()
+                .is_err()
+        );
+        assert!(marker(&db).exists());
+
+        SqliteStore::resume_at_path(&db, ActorRole::Human).unwrap();
+        assert!(!marker(&db).exists());
+
+        let store = SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(
+            store.schema_version().unwrap(),
+            crate::CURRENT_SCHEMA_VERSION
+        );
+        assert!(!store.is_automation_stopped().unwrap());
+        drop(store);
+
+        let mut claims = SqliteStore::open_claims(&db).unwrap();
+        let active = claims.delegation("legacy-d1").unwrap().unwrap();
+        assert_eq!(active.revoked_at_ms, Some(42));
+        assert_eq!(active.revoked_by.as_deref(), Some("operator"));
+        assert_eq!(active.delegation.expires_at_ms, 100);
+        let expired = claims.delegation("expired-d2").unwrap().unwrap();
+        assert_eq!(expired.revoked_at_ms, None);
+        assert_eq!(expired.revoked_by, None);
+        assert!(claims.list_delegations(50).unwrap().is_empty());
+        assert!(matches!(
+            claims.claim(
+                forge_core::claim::Actor {
+                    name: "bot",
+                    role: ActorRole::Agent,
+                },
+                &forge_core::claim::Work {
+                    scope: forge_core::claim::Scope::Incident,
+                    repository: "org/repo".into(),
+                    target: "1".into(),
+                },
+                "legacy-d1",
+                10,
+                || 50,
+            ),
+            Err(crate::claim::ClaimError::Refused(
+                forge_core::claim::Refusal::DelegationRevoked
+            ))
+        ));
+        drop(claims);
         let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
         crate::tests::cleanup(&db);
     }

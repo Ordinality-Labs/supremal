@@ -117,6 +117,7 @@ pub enum Refusal {
     HumanRequired,
     DelegationRequired,
     DelegationMismatch,
+    DelegationRevoked,
     DelegationExpired,
     DelegationExhausted,
     DelegationExists,
@@ -134,6 +135,7 @@ impl Refusal {
             Self::HumanRequired => "human_required",
             Self::DelegationRequired => "delegation_required",
             Self::DelegationMismatch => "delegation_mismatch",
+            Self::DelegationRevoked => "delegation_revoked",
             Self::DelegationExpired => "delegation_expired",
             Self::DelegationExhausted => "delegation_exhausted",
             Self::DelegationExists => "delegation_exists",
@@ -160,11 +162,11 @@ pub fn lease_expiry(now_ms: i64, ttl_ms: i64) -> Result<i64, Refusal> {
 pub fn authorize_agent(
     actor: Actor<'_>,
     work: &Work,
-    delegation: Option<(&Delegation, u32)>,
+    delegation: Option<(&Delegation, u32, Option<i64>)>,
     now_ms: i64,
 ) -> Result<i64, Refusal> {
     actor.validate()?;
-    let (delegation, used) = delegation.ok_or(Refusal::DelegationRequired)?;
+    let (delegation, used, revoked_at_ms) = delegation.ok_or(Refusal::DelegationRequired)?;
     if actor.role != ActorRole::Agent
         || actor.name != delegation.agent
         || work.scope != delegation.work.scope
@@ -172,6 +174,9 @@ pub fn authorize_agent(
         || work.normalized_repository() != delegation.work.normalized_repository()
     {
         return Err(Refusal::DelegationMismatch);
+    }
+    if revoked_at_ms.is_some() {
+        return Err(Refusal::DelegationRevoked);
     }
     if delegation.expires_at_ms <= now_ms {
         return Err(Refusal::DelegationExpired);
@@ -227,5 +232,32 @@ mod tests {
         assert_eq!(lease_expiry(10, 2), Ok(12));
         assert_eq!(lease_expiry(10, 0), Err(Refusal::InvalidInput));
         assert_eq!(lease_expiry(i64::MAX, 1), Err(Refusal::InvalidInput));
+    }
+
+    #[test]
+    fn authorize_agent_rejects_revoked_delegation() {
+        let actor = Actor {
+            name: "bot",
+            role: ActorRole::Agent,
+        };
+        let work = Work {
+            scope: Scope::Incident,
+            repository: "org/repo".into(),
+            target: "1".into(),
+        };
+        let delegation = Delegation {
+            id: "d1".into(),
+            agent: "bot".into(),
+            work: work.clone(),
+            expires_at_ms: 100,
+            max_attempts: 2,
+        };
+        assert_eq!(
+            authorize_agent(actor, &work, Some((&delegation, 0, None)), 50),
+            Ok(100)
+        );
+        let err = authorize_agent(actor, &work, Some((&delegation, 0, Some(40))), 50).unwrap_err();
+        assert_eq!(err, Refusal::DelegationRevoked);
+        assert_eq!(err.code(), "delegation_revoked");
     }
 }

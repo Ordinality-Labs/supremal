@@ -12,6 +12,11 @@ pub const TOOLS: &[(&str, &str)] = &[
         "takeover",
         "Replace the owner of an active claim (human only)",
     ),
+    ("delegations", "List active delegations"),
+    (
+        "revoke_delegation",
+        "Revoke an active delegation and expire its claims (human only)",
+    ),
 ];
 
 pub fn arguments(command: &str) -> &[(&str, &str)] {
@@ -34,6 +39,7 @@ pub fn arguments(command: &str) -> &[(&str, &str)] {
         ],
         "heartbeat" | "takeover" => &[("claim_id", "integer"), ("ttl_ms", "integer")],
         "release" => &[("claim_id", "integer")],
+        "revoke-delegation" | "revoke_delegation" => &[("delegation_id", "string")],
         _ => &[],
     }
 }
@@ -157,6 +163,24 @@ pub fn dispatch(
                 .map_err(|_| RequestError::Store)?;
             Ok(json!({"claims":claims.into_iter().map(claim_json).collect::<Vec<_>>()}))
         }
+        "delegations" => {
+            let delegations = store
+                .list_delegations(clock())
+                .map_err(|_| RequestError::Store)?;
+            Ok(json!({
+                "delegations": delegations.into_iter().map(delegation_json).collect::<Vec<_>>()
+            }))
+        }
+        "revoke-delegation" | "revoke_delegation" => {
+            let (record, revoked_claims) =
+                store.revoke_delegation(actor, text("delegation_id")?, clock)?;
+            let mut value = delegation_json(record);
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("revoked".to_owned(), json!(true));
+                obj.insert("revoked_claims".to_owned(), json!(revoked_claims));
+            }
+            Ok(value)
+        }
         "takeover" => Ok(claim_json(store.takeover(
             actor,
             integer("claim_id")?,
@@ -193,6 +217,8 @@ fn delegation_json(record: DelegationRecord) -> Value {
         "issued_at_ms":record.issued_at_ms,
         "expires_at_ms":delegation.expires_at_ms,
         "max_attempts":delegation.max_attempts,
-        "attempts_used":record.attempts_used
+        "attempts_used":record.attempts_used,
+        "revoked_at_ms":record.revoked_at_ms,
+        "revoked_by":record.revoked_by
     })
 }

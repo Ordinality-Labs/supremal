@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = DELEGATION_REVOCATION_SCHEMA_VERSION;
 
+pub const DELEGATION_REVOCATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -711,6 +712,30 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        DELEGATION_REVOCATION_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            let has_column = |name: &str| -> rusqlite::Result<bool> {
+                let mut stmt = tx.prepare("PRAGMA table_info(delegations)")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    if row.get::<_, String>(1)? == name {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+            if !has_column("revoked_at_ms")? {
+                tx.execute_batch("ALTER TABLE delegations ADD COLUMN revoked_at_ms INTEGER;")?;
+            }
+            if !has_column("revoked_by")? {
+                tx.execute_batch("ALTER TABLE delegations ADD COLUMN revoked_by TEXT;")?;
+            }
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                 PRAGMA user_version = 24;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -1211,6 +1236,49 @@ mod tests {
             );
         }
         drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_adds_delegation_revocation_columns_and_preserves_rows() {
+        let db = crate::tests::temp_db("migration-delegation-revocation");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=HOSTED_REPOS_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO delegations
+                (id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms, max_attempts, attempts_used)
+             VALUES ('d1', 'bot', 'incident', 'org/repo', '1', 'oncall', 10, 100, 2, 1);
+             INSERT INTO claims
+                (scope, repository, target, owner, owner_role, delegation_id, expires_at_ms, heartbeat_at_ms)
+             VALUES ('incident', 'org/repo', '1', 'bot', 'agent', 'd1', 50, 20);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup = Connection::open(backup_path_for(&db, HOSTED_REPOS_SCHEMA_VERSION)).unwrap();
+        assert_eq!(
+            read_user_version(&backup).unwrap(),
+            HOSTED_REPOS_SCHEMA_VERSION
+        );
+        drop((store, backup));
+
+        let claims = crate::SqliteStore::open_claims(&db).unwrap();
+        let record = claims.delegation("d1").unwrap().unwrap();
+        assert_eq!(record.delegation.id, "d1");
+        assert_eq!(record.issued_by, "oncall");
+        assert_eq!(record.attempts_used, 1);
+        assert_eq!(record.revoked_at_ms, None);
+        assert_eq!(record.revoked_by, None);
+        assert_eq!(claims.list_claims(20).unwrap().len(), 1);
+        drop(claims);
         crate::tests::cleanup(&db);
     }
 }

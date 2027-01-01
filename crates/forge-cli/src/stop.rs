@@ -86,6 +86,7 @@ fn print_report(report: &StopReport, as_json: bool) {
                     "stopped": true,
                     "revoked_grants": report.revocations.as_ref().map(|summary| summary.revoked_grants),
                     "revoked_claims": report.revocations.as_ref().map(|summary| summary.revoked_claims),
+                    "revoked_delegations": report.revocations.as_ref().map(|summary| summary.revoked_delegations),
                     "actions": actions, "paused_queues": queues,
                     "warnings": report.warnings.iter().map(|warning| redact_secrets(warning)).collect::<Vec<_>>(),
                 },
@@ -96,8 +97,8 @@ fn print_report(report: &StopReport, as_json: bool) {
     println!("Automation stopped. Run sup resume to turn it back on.");
     if let Some(summary) = &report.revocations {
         println!(
-            "Revoked {} grants and {} claims.",
-            summary.revoked_grants, summary.revoked_claims
+            "Revoked {} grants, {} claims, and {} delegations.",
+            summary.revoked_grants, summary.revoked_claims, summary.revoked_delegations
         );
     }
     if report.actions.is_empty() {
@@ -146,7 +147,9 @@ pub(crate) fn resume(args: &[String]) -> ExitCode {
     }
     match SqliteStore::resume_at_path(&path, ActorRole::Human) {
         Ok(()) => {
-            println!("Automation enabled. Revoked grants and claims were not restored.");
+            println!(
+                "Automation enabled. Revoked grants, claims, and delegations were not restored."
+            );
             ExitCode::from(EXIT_OK)
         }
         Err(error) => {
