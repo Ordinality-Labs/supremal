@@ -112,10 +112,14 @@ fn git_mode_starts_with_no_implicit_authorization() {
     let root = std::env::temp_dir().join(format!("sup-cli-git-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let log = root.join("git.jsonl");
+    let db = root.join("work.db");
     let mut child = Process(
         Command::new(env!("CARGO_BIN_EXE_sup"))
-            .args(["serve", "--git", "--repos-dir"])
+            .env("SUP_DATA_DIR", &root)
+            .args(["serve", "--git", "--profile", "work", "--repos-dir"])
             .arg(&root)
+            .arg("--db")
+            .arg(&db)
             .arg("--access-log")
             .arg(&log)
             .args([
@@ -142,6 +146,7 @@ fn git_mode_starts_with_no_implicit_authorization() {
     assert_eq!(startup["data"]["url"], format!("http://{address}"));
     assert!(startup["data"].get("session_token").is_none());
     assert!(log.is_file());
+    assert!(db.is_file());
     let mut connection = TcpStream::connect(address).unwrap();
     connection
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -169,19 +174,49 @@ fn git_mode_rejects_malformed_options_and_plaintext_remote_bind() {
     };
     for args in [
         &[][..],
-        &["--repos-dir", ".", "--tls-cert", "cert.pem"][..],
-        &["--repos-dir", ".", "--max-memory-mb", "0"][..],
+        &["--repos-dir", "."][..],
         &[
+            "--profile",
+            "work",
+            "--repos-dir",
+            ".",
+            "--tls-cert",
+            "cert.pem",
+        ][..],
+        &[
+            "--profile",
+            "work",
+            "--repos-dir",
+            ".",
+            "--max-memory-mb",
+            "0",
+        ][..],
+        &[
+            "--profile",
+            "work",
             "--repos-dir",
             ".",
             "--transfer-timeout-secs",
             "18446744073709551615",
         ][..],
-        &["--repos-dir", ".", "--db", "store.db"][..],
+        &["--profile", "work", "--repos-dir", ".", "--unknown", "x"][..],
     ] {
-        assert_eq!(run(args).status.code(), Some(64));
+        assert_eq!(run(args).status.code(), Some(64), "{args:?}");
     }
-    let response = run(&["--repos-dir", ".", "--bind", "0.0.0.0:0", "--json"]);
+    let bad_profile = run(&["--profile", "../escape", "--repos-dir", ".", "--json"]);
+    assert_eq!(bad_profile.status.code(), Some(74));
+    let bad_startup: Value = serde_json::from_slice(&bad_profile.stdout).unwrap();
+    assert_eq!(bad_startup["ok"], false);
+
+    let response = run(&[
+        "--profile",
+        "work",
+        "--repos-dir",
+        ".",
+        "--bind",
+        "0.0.0.0:0",
+        "--json",
+    ]);
     assert_eq!(response.status.code(), Some(74));
     let startup: Value = serde_json::from_slice(&response.stdout).unwrap();
     assert_eq!(startup["ok"], false);

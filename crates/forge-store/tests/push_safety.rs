@@ -5,25 +5,34 @@ use std::process::{Command, Stdio};
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use forge_core::account::AccountId;
 use forge_core::push::{
     PolicyDenial, Publication, PushAccess, PushPolicy, RefUpdate, Refs, publication, reconcile_refs,
 };
 use forge_store::push::{PushAuthorizer, PushCheckpoint, PushError, PushRepository, PushRequest};
 use forge_store::roles::{GitDataStore, GitObjectKind};
-use forge_store::{BareGitDataStore, StoreError};
+use forge_store::{BareGitDataStore, SqliteStore, StoreError};
 use rusqlite::Connection;
 
 const MAIN: &str = "refs/heads/main";
 const OTHER: &str = "refs/heads/other";
+const PROFILE: &str = "work";
+
+fn test_account() -> AccountId {
+    AccountId::new("github", "github.com", "test-actor").unwrap()
+}
 
 struct Access;
 
 impl PushAuthorizer for Access {
-    fn authorize(&self, repository: &str, credential: &str) -> Option<PushAccess> {
-        (repository == "repo" && credential == "allowed").then(|| PushAccess {
-            actor: "test-actor".into(),
-            can_write: true,
-            can_update_protected_refs: false,
+    fn authorize(&self, profile: &str, repository: &str, credential: &str) -> Option<PushAccess> {
+        (profile == PROFILE && repository == "repo" && credential == "allowed").then(|| {
+            PushAccess {
+                profile: profile.to_owned(),
+                account_id: test_account(),
+                can_write: true,
+                can_update_protected_refs: false,
+            }
         })
     }
 }
@@ -64,7 +73,12 @@ impl Fixture {
         };
         let git_dir = root.join("repo.git");
         let src_dir = root.join("source.git");
-        let repo = PushRepository::open(root.join("store.db"), "repo", &git_dir).unwrap();
+        let db_path = root.join("store.db");
+        {
+            let mut store = SqliteStore::open(&db_path).unwrap();
+            store.activate_account(&test_account()).unwrap();
+        }
+        let repo = PushRepository::open(&db_path, PROFILE, "repo", &git_dir).unwrap();
         let git = BareGitDataStore::open(&git_dir).unwrap();
         let src = BareGitDataStore::open(&src_dir).unwrap();
         let tree = git.write_object(GitObjectKind::Tree, b"").unwrap();
@@ -426,6 +440,7 @@ fn disk_full_is_clean_before_commit_and_repairable_after_commit() {
     assert!(receipt.record_pending);
     PushRepository::open(
         fixture.root.join("store.db"),
+        PROFILE,
         "repo",
         fixture.root.join("repo.git"),
     )
@@ -684,7 +699,13 @@ fn crash_child() {
         return;
     };
     let root = PathBuf::from(root);
-    let repo = PushRepository::open(root.join("store.db"), "repo", root.join("repo.git")).unwrap();
+    let repo = PushRepository::open(
+        root.join("store.db"),
+        PROFILE,
+        "repo",
+        root.join("repo.git"),
+    )
+    .unwrap();
     let git = BareGitDataStore::open(root.join("repo.git")).unwrap();
     let previous = git.read_ref(MAIN).unwrap().unwrap();
     let next = fs::read_to_string(root.join("next")).unwrap();
@@ -726,6 +747,7 @@ fn crash_fixture(fixture: &Fixture, checkpoint: &str, accepted: bool, recorded: 
     assert_eq!(result.status.code(), Some(86), "{checkpoint}: {result:?}");
     PushRepository::open(
         fixture.root.join("store.db"),
+        PROFILE,
         "repo",
         fixture.root.join("repo.git"),
     )
@@ -851,4 +873,96 @@ fn ten_thousand_randomized_restart_states() {
         assert_eq!(accepted, stop >= 11);
     }
     assert!(stops.into_iter().all(|count| count > 0));
+}
+
+#[test]
+fn push_rejects_cross_profile_and_inactive_or_unknown_account_and_records_attribution() {
+    struct StaticAccess(PushAccess);
+    impl PushAuthorizer for StaticAccess {
+        fn authorize(
+            &self,
+            _profile: &str,
+            _repository: &str,
+            _credential: &str,
+        ) -> Option<PushAccess> {
+            Some(self.0.clone())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let updates = [change(MAIN, Some(&fixture.commit), Some(&fixture.next))];
+
+    // Cross-profile PushAccess must be rejected even if the account is active.
+    let cross_profile = StaticAccess(PushAccess {
+        profile: "personal".to_owned(),
+        account_id: test_account(),
+        can_write: true,
+        can_update_protected_refs: false,
+    });
+    assert!(matches!(
+        fixture.repo.push(
+            &cross_profile,
+            &policy(),
+            PushRequest::new("allowed", &updates, &fixture.pack),
+        ),
+        Err(PushError::Unauthorized)
+    ));
+
+    // Account with same user_id on a different instance (not registered in profile_accounts) fails closed.
+    let other_instance = AccountId::new("github", "work.example", "test-actor").unwrap();
+    let unknown_account = StaticAccess(PushAccess {
+        profile: PROFILE.to_owned(),
+        account_id: other_instance,
+        can_write: true,
+        can_update_protected_refs: false,
+    });
+    assert!(matches!(
+        fixture.repo.push(
+            &unknown_account,
+            &policy(),
+            PushRequest::new("allowed", &updates, &fixture.pack),
+        ),
+        Err(PushError::Unauthorized)
+    ));
+
+    // Disconnecting the active account causes push to fail closed.
+    {
+        let mut store = SqliteStore::open(fixture.root.join("store.db")).unwrap();
+        store.disconnect_account(&test_account()).unwrap();
+    }
+    assert!(matches!(
+        fixture.repo.push(
+            &Access,
+            &policy(),
+            PushRequest::new("allowed", &updates, &fixture.pack),
+        ),
+        Err(PushError::Unauthorized)
+    ));
+
+    // Re-activating the account allows the push and records profile + account_id.
+    {
+        let mut store = SqliteStore::open(fixture.root.join("store.db")).unwrap();
+        store.activate_account(&test_account()).unwrap();
+    }
+    let receipt = fixture
+        .repo
+        .push(
+            &Access,
+            &policy(),
+            PushRequest::new("allowed", &updates, &fixture.pack),
+        )
+        .unwrap();
+    assert_eq!(receipt.profile, PROFILE);
+    assert_eq!(receipt.account_id, test_account());
+
+    let db = Connection::open(fixture.root.join("store.db")).unwrap();
+    let (profile, account_id): (String, Option<String>) = db
+        .query_row(
+            "SELECT profile, account_id FROM push_records WHERE id = ?1",
+            [receipt.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(profile, PROFILE);
+    assert_eq!(account_id.as_deref(), Some("github:github.com:test-actor"));
 }

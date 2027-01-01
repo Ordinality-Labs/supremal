@@ -9,11 +9,12 @@ use crate::{SqliteStore, StoreError, sha256_hex};
 
 #[derive(Debug, Clone)]
 pub struct Profile {
+    name: String,
     directory: PathBuf,
 }
 
 impl Profile {
-    pub fn new(root: &Path, name: &str) -> Result<Self, StoreError> {
+    pub fn validate_name(name: &str) -> Result<(), StoreError> {
         if name.is_empty()
             || name.len() > 64
             || !name
@@ -24,11 +25,25 @@ impl Profile {
                 "profile names use 1–64 lowercase letters, digits, or hyphens",
             ));
         }
+        Ok(())
+    }
+
+    pub fn new(root: &Path, name: &str) -> Result<Self, StoreError> {
+        Self::validate_name(name)?;
         Ok(Self {
+            name: name.to_owned(),
             directory: std::path::absolute(root)?
                 .join("profiles")
                 .join(format!("profile-{name}")),
         })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
     }
 
     pub fn database(&self) -> PathBuf {

@@ -3,6 +3,7 @@
 //! Only `git-upload-pack` and `git-receive-pack` are accepted. Interactive shells,
 //! forwarding, subsystems, and arbitrary commands are refused and produce audit events.
 
+use crate::account::AccountId;
 use crate::git_http::{GitAction, validate_repo_path};
 
 /// Owner category for an SSH public key.
@@ -16,7 +17,8 @@ pub enum SshKeyOwnerKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SshKey<'a> {
     pub id: &'a str,
-    pub owner: &'a str,
+    pub profile: &'a str,
+    pub owner: &'a AccountId,
     pub owner_kind: SshKeyOwnerKind,
     pub fingerprint: &'a str,
     pub allowed_repos: &'a [&'a str],
@@ -44,6 +46,8 @@ pub enum SshRefusal {
     KeyUnknown,
     KeyRevoked,
     KeyExpired,
+    ForbiddenProfile,
+    ForbiddenAccount,
     ForbiddenRepository,
     ForbiddenAction,
 }
@@ -59,6 +63,8 @@ impl SshRefusal {
             Self::KeyUnknown => "unknown SSH key",
             Self::KeyRevoked => "SSH key has been revoked",
             Self::KeyExpired => "SSH key has expired",
+            Self::ForbiddenProfile => "SSH key does not belong to the active profile",
+            Self::ForbiddenAccount => "SSH key does not belong to the verified account",
             Self::ForbiddenRepository => "SSH key does not grant access to this repository",
             Self::ForbiddenAction => "SSH key does not permit this action",
         }
@@ -77,8 +83,9 @@ pub enum SshChannelRequest<'a> {
 /// Audit event emitted for every SSH request decision (never contains raw key material).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SshAuditEvent<'a> {
+    pub profile: &'a str,
     pub key_id: Option<&'a str>,
-    pub actor: Option<&'a str>,
+    pub actor: Option<&'a AccountId>,
     pub repo: Option<&'a str>,
     pub action: Option<GitAction>,
     pub allowed: bool,
@@ -141,6 +148,8 @@ fn strip_matching_quotes(arg: &str) -> Option<&str> {
 /// Re-checking [`SshKey::revoked_at_ms`] on active connections ensures revoked keys
 /// stop working immediately, even for already-open sessions.
 pub fn authorize_ssh_request<'a>(
+    profile: &'a str,
+    expected_account: &AccountId,
     key: Option<&SshKey<'a>>,
     request: SshChannelRequest<'a>,
     now_ms: u64,
@@ -150,22 +159,44 @@ pub fn authorize_ssh_request<'a>(
 
     let command = match request {
         SshChannelRequest::Shell => {
-            return refuse(key_id, actor, None, None, SshRefusal::ShellDisallowed);
+            return refuse(
+                profile,
+                key_id,
+                actor,
+                None,
+                None,
+                SshRefusal::ShellDisallowed,
+            );
         }
         SshChannelRequest::Forwarding => {
-            return refuse(key_id, actor, None, None, SshRefusal::ForwardingDisallowed);
+            return refuse(
+                profile,
+                key_id,
+                actor,
+                None,
+                None,
+                SshRefusal::ForwardingDisallowed,
+            );
         }
         SshChannelRequest::Subsystem(_) => {
-            return refuse(key_id, actor, None, None, SshRefusal::SubsystemDisallowed);
+            return refuse(
+                profile,
+                key_id,
+                actor,
+                None,
+                None,
+                SshRefusal::SubsystemDisallowed,
+            );
         }
         SshChannelRequest::Exec(raw) => match parse_git_ssh_command(raw) {
             Ok(cmd) => cmd,
-            Err(reason) => return refuse(key_id, actor, None, None, reason),
+            Err(reason) => return refuse(profile, key_id, actor, None, None, reason),
         },
     };
 
     let Some(key) = key else {
         return refuse(
+            profile,
             None,
             None,
             Some(command.repo),
@@ -174,8 +205,16 @@ pub fn authorize_ssh_request<'a>(
         );
     };
 
-    if let Err(reason) = check_key_active(key, command.repo, command.action, now_ms) {
+    if let Err(reason) = check_key_active(
+        key,
+        profile,
+        expected_account,
+        command.repo,
+        command.action,
+        now_ms,
+    ) {
         return refuse(
+            profile,
             Some(key.id),
             Some(key.owner),
             Some(command.repo),
@@ -187,6 +226,7 @@ pub fn authorize_ssh_request<'a>(
     (
         Ok(command),
         SshAuditEvent {
+            profile,
             key_id: Some(key.id),
             actor: Some(key.owner),
             repo: Some(command.repo),
@@ -197,9 +237,11 @@ pub fn authorize_ssh_request<'a>(
     )
 }
 
-/// Check whether an authenticated key is still valid for the given repository and action.
+/// Check whether an authenticated key is still valid for the given profile, account, repository, and action.
 pub fn check_key_active(
     key: &SshKey<'_>,
+    profile: &str,
+    expected_account: &AccountId,
     repo: &str,
     action: GitAction,
     now_ms: u64,
@@ -211,6 +253,12 @@ pub fn check_key_active(
         && expires_at_ms <= now_ms
     {
         return Err(SshRefusal::KeyExpired);
+    }
+    if profile.is_empty() || key.profile != profile {
+        return Err(SshRefusal::ForbiddenProfile);
+    }
+    if key.owner != expected_account {
+        return Err(SshRefusal::ForbiddenAccount);
     }
     if !key.allowed_repos.contains(&repo) {
         return Err(SshRefusal::ForbiddenRepository);
@@ -242,8 +290,9 @@ pub fn is_host_key_active(entry: &HostKeyEntry<'_>, now_ms: u64) -> bool {
 }
 
 fn refuse<'a>(
+    profile: &'a str,
     key_id: Option<&'a str>,
-    actor: Option<&'a str>,
+    actor: Option<&'a AccountId>,
     repo: Option<&'a str>,
     action: Option<GitAction>,
     reason: SshRefusal,
@@ -251,6 +300,7 @@ fn refuse<'a>(
     (
         Err(reason),
         SshAuditEvent {
+            profile,
             key_id,
             actor,
             repo,
@@ -265,10 +315,11 @@ fn refuse<'a>(
 mod tests {
     use super::*;
 
-    fn sample_key(allowed_action: GitAction) -> SshKey<'static> {
+    fn sample_key<'a>(owner: &'a AccountId, allowed_action: GitAction) -> SshKey<'a> {
         SshKey {
             id: "key-1",
-            owner: "alice",
+            profile: "work",
+            owner,
             owner_kind: SshKeyOwnerKind::Person,
             fingerprint: "SHA256:abc",
             allowed_repos: &["ordinality/supremal"],
@@ -306,7 +357,8 @@ mod tests {
 
     #[test]
     fn refuses_non_git_commands_shells_forwarding_and_injection() {
-        let key = sample_key(GitAction::Write);
+        let owner = AccountId::new("github", "github.com", "alice").unwrap();
+        let key = sample_key(&owner, GitAction::Write);
         for raw in [
             "sh",
             "git-upload-pack 'a/b' && id",
@@ -315,9 +367,17 @@ mod tests {
             "git-upload-pack '../etc/passwd'",
             "git-upload-pack 'a/b",
         ] {
-            let (res, audit) = authorize_ssh_request(Some(&key), SshChannelRequest::Exec(raw), 100);
+            let (res, audit) = authorize_ssh_request(
+                "work",
+                &owner,
+                Some(&key),
+                SshChannelRequest::Exec(raw),
+                100,
+            );
             assert!(res.is_err(), "expected refusal for {raw}");
             assert!(!audit.allowed);
+            assert_eq!(audit.profile, "work");
+            assert_eq!(audit.actor, Some(&owner));
             assert!(audit.refusal.is_some());
         }
 
@@ -332,7 +392,7 @@ mod tests {
                 SshRefusal::SubsystemDisallowed,
             ),
         ] {
-            let (res, audit) = authorize_ssh_request(Some(&key), req, 100);
+            let (res, audit) = authorize_ssh_request("work", &owner, Some(&key), req, 100);
             assert_eq!(res, Err(expected));
             assert!(!audit.allowed);
             assert_eq!(audit.refusal, Some(expected));
@@ -340,9 +400,47 @@ mod tests {
     }
 
     #[test]
-    fn enforces_scope_expiry_and_immediate_revocation() {
-        let read_key = sample_key(GitAction::Read);
+    fn enforces_scope_profile_account_expiry_and_immediate_revocation() {
+        let owner = AccountId::new("github", "github.com", "alice").unwrap();
+        let other_instance = AccountId::new("github", "work.example", "alice").unwrap();
+        let read_key = sample_key(&owner, GitAction::Read);
+        let (res, audit) = authorize_ssh_request(
+            "work",
+            &owner,
+            Some(&read_key),
+            SshChannelRequest::Exec("git-upload-pack 'ordinality/supremal.git'"),
+            100,
+        );
+        assert!(res.is_ok());
+        assert!(audit.allowed);
+        assert_eq!(audit.profile, "work");
+        assert_eq!(audit.actor, Some(&owner));
+
+        let (res, audit) = authorize_ssh_request(
+            "personal",
+            &owner,
+            Some(&read_key),
+            SshChannelRequest::Exec("git-upload-pack 'ordinality/supremal.git'"),
+            100,
+        );
+        assert_eq!(res, Err(SshRefusal::ForbiddenProfile));
+        assert!(!audit.allowed);
+        assert_eq!(audit.profile, "personal");
+
+        let (res, audit) = authorize_ssh_request(
+            "work",
+            &other_instance,
+            Some(&read_key),
+            SshChannelRequest::Exec("git-upload-pack 'ordinality/supremal.git'"),
+            100,
+        );
+        assert_eq!(res, Err(SshRefusal::ForbiddenAccount));
+        assert!(!audit.allowed);
+        assert_eq!(audit.actor, Some(&owner));
+
         let (res, _) = authorize_ssh_request(
+            "work",
+            &owner,
             Some(&read_key),
             SshChannelRequest::Exec("git-receive-pack 'ordinality/supremal.git'"),
             100,
@@ -350,6 +448,8 @@ mod tests {
         assert_eq!(res, Err(SshRefusal::ForbiddenAction));
 
         let (res, _) = authorize_ssh_request(
+            "work",
+            &owner,
             Some(&read_key),
             SshChannelRequest::Exec("git-upload-pack 'other/repo.git'"),
             100,
@@ -357,6 +457,8 @@ mod tests {
         assert_eq!(res, Err(SshRefusal::ForbiddenRepository));
 
         let (res, _) = authorize_ssh_request(
+            "work",
+            &owner,
             Some(&read_key),
             SshChannelRequest::Exec("git-upload-pack 'ordinality/supremal.git'"),
             10_000,
@@ -366,7 +468,14 @@ mod tests {
         let mut revoked = read_key;
         revoked.revoked_at_ms = Some(500);
         assert_eq!(
-            check_key_active(&revoked, "ordinality/supremal", GitAction::Read, 501),
+            check_key_active(
+                &revoked,
+                "work",
+                &owner,
+                "ordinality/supremal",
+                GitAction::Read,
+                501
+            ),
             Err(SshRefusal::KeyRevoked)
         );
     }

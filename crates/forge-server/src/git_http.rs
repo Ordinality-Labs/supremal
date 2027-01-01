@@ -14,10 +14,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ctutils::CtEq;
+use forge_core::account::AccountId;
 use forge_core::git_http::{
     GitAccessLogEntry, GitAccessToken, GitAction, GitHttpRoute, GitTransferLimits,
     authorize_git_request, parse_git_http_route, validate_repo_path,
 };
+use forge_store::profile::Profile;
+use forge_store::{NewActionLogEntry, SqliteStore};
 use native_tls::{Identity, Protocol, TlsAcceptor};
 use serde_json::{Value, json};
 
@@ -71,7 +74,8 @@ fn first_certificate(pem: &[u8]) -> io::Result<&[u8]> {
 
 struct Token {
     id: String,
-    user: String,
+    profile: String,
+    account_id: AccountId,
     repo: String,
     secret: String,
     allowed_action: GitAction,
@@ -89,7 +93,11 @@ impl Token {
             }
         }
         let id = text(&mut fields, "id")?;
-        let user = text(&mut fields, "user")?;
+        let profile = text(&mut fields, "profile")?;
+        Profile::validate_name(&profile).map_err(|_| invalid("invalid Git token profile"))?;
+        let account_id_raw = text(&mut fields, "account_id")?;
+        let account_id = AccountId::parse(&account_id_raw)
+            .ok_or_else(|| invalid("invalid Git token account_id"))?;
         let repo = text(&mut fields, "repo")?;
         let secret = text(&mut fields, "secret")?;
         let allowed_action = match text(&mut fields, "allowed_action")?.as_str() {
@@ -102,8 +110,6 @@ impl Token {
             .and_then(|value| value.as_u64())
             .ok_or_else(|| invalid("Git token expiration must be Unix milliseconds"))?;
         if !fields.is_empty()
-            || user.contains(':')
-            || user.chars().any(char::is_control)
             || !secret
                 .bytes()
                 .all(|byte| byte.is_ascii_graphic() && byte != b':')
@@ -115,7 +121,8 @@ impl Token {
             .to_owned();
         Ok(Self {
             id,
-            user,
+            profile,
+            account_id,
             repo,
             secret,
             allowed_action,
@@ -126,7 +133,8 @@ impl Token {
     fn scope(&self) -> GitAccessToken<'_> {
         GitAccessToken {
             id: &self.id,
-            user: &self.user,
+            profile: &self.profile,
+            account_id: &self.account_id,
             repo: &self.repo,
             allowed_action: self.allowed_action,
             expires_at_ms: self.expires_at_ms,
@@ -163,10 +171,10 @@ impl GitTokenStore {
     fn authenticate(&self, authorization: Option<&str>) -> Option<&Token> {
         let (scheme, credential) = authorization?.split_once(' ')?;
         let decoded;
-        let (user, secret) = if scheme.eq_ignore_ascii_case("basic") {
+        let (account, secret) = if scheme.eq_ignore_ascii_case("basic") {
             decoded = STANDARD.decode(credential).ok()?;
-            let (user, secret) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
-            (Some(user), secret)
+            let (account, secret) = std::str::from_utf8(&decoded).ok()?.rsplit_once(':')?;
+            (Some(AccountId::parse(account)?), secret)
         } else if scheme.eq_ignore_ascii_case("bearer") {
             (None, credential)
         } else {
@@ -175,11 +183,23 @@ impl GitTokenStore {
         let mut found = None;
         for token in &self.0 {
             let matches = bool::from(secret.as_bytes().ct_eq(token.secret.as_bytes()));
-            if matches && user.is_none_or(|user| token.user == user) {
+            if matches
+                && account
+                    .as_ref()
+                    .is_none_or(|account| token.account_id == *account)
+            {
                 found = Some(token);
             }
         }
         found
+    }
+
+    pub fn is_active_account(
+        &self,
+        store: &SqliteStore,
+        account_id: &AccountId,
+    ) -> Result<bool, forge_store::StoreError> {
+        store.is_account_active(account_id)
     }
 }
 
@@ -197,7 +217,8 @@ pub fn jsonl_access_writer(writer: impl Write + Send + 'static) -> AccessLogger 
         let line = json!({
             "timestamp_ms": entry.timestamp_ms,
             "remote_addr": entry.remote_addr,
-            "user": entry.user,
+            "profile": entry.profile,
+            "account_id": entry.account_id.map(ToString::to_string),
             "repo": entry.repo,
             "service": entry.service,
             "method": entry.method,
@@ -216,6 +237,8 @@ pub fn jsonl_access_writer(writer: impl Write + Send + 'static) -> AccessLogger 
 
 pub struct GitHttpConfig {
     pub bind: SocketAddr,
+    pub profile: String,
+    pub db_path: PathBuf,
     pub repos_root: PathBuf,
     pub tls: Option<TlsConfig>,
     pub limits: GitTransferLimits,
@@ -231,8 +254,10 @@ pub struct GitHttpServer {
 
 struct State {
     config: GitHttpConfig,
-    users: Mutex<HashMap<String, usize>>,
+    users: Mutex<HashMap<AccountId, usize>>,
     staged_bytes: AtomicU64,
+    action_log_lock: Mutex<()>,
+    action_seq: AtomicU64,
     stop: Arc<AtomicBool>,
 }
 
@@ -241,6 +266,7 @@ impl GitHttpServer {
         if config.tls.is_none() && !config.bind.ip().is_loopback() {
             return Err(invalid("Git HTTP requires TLS on non-loopback addresses"));
         }
+        Profile::validate_name(&config.profile).map_err(|_| invalid("invalid Git profile name"))?;
         let limits = config.limits;
         if limits.io_timeout_ms == 0
             || limits.max_transfer_duration_ms == 0
@@ -256,6 +282,21 @@ impl GitHttpServer {
         if !config.repos_root.is_dir() {
             return Err(invalid("Git repository root must be a directory"));
         }
+        let profile_root = Profile::new(&config.repos_root, &config.profile)
+            .map_err(|_| invalid("invalid Git profile name"))?
+            .directory()
+            .to_path_buf();
+        if !profile_root.exists() {
+            fs::create_dir_all(&profile_root)?;
+        }
+        let profile_root = profile_root.canonicalize()?;
+        if !profile_root.is_dir() || !profile_root.starts_with(&config.repos_root) {
+            return Err(invalid(
+                "Git profile repository root escapes repository root",
+            ));
+        }
+        config.repos_root = profile_root;
+        drop(SqliteStore::open(&config.db_path).map_err(io::Error::other)?);
         let listener = TcpListener::bind(config.bind)?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -264,6 +305,8 @@ impl GitHttpServer {
             config,
             users: Mutex::default(),
             staged_bytes: AtomicU64::new(0),
+            action_log_lock: Mutex::new(()),
+            action_seq: AtomicU64::new(1),
             stop: Arc::clone(&stop),
         });
         let thread = thread::Builder::new()
@@ -354,21 +397,21 @@ impl Drop for PreAuthPermit {
 }
 
 struct UserTransfer<'a> {
-    users: &'a Mutex<HashMap<String, usize>>,
-    user: &'a str,
+    users: &'a Mutex<HashMap<AccountId, usize>>,
+    account_id: &'a AccountId,
 }
 
 impl<'a> UserTransfer<'a> {
-    fn acquire(state: &'a State, user: &'a str) -> http::Result<Self> {
+    fn acquire(state: &'a State, account_id: &'a AccountId) -> http::Result<Self> {
         let mut users = state.users.lock().unwrap();
-        let count = users.entry(user.to_owned()).or_default();
+        let count = users.entry(account_id.clone()).or_default();
         if *count >= state.config.limits.max_concurrent_per_user {
             return Err(Fault(429));
         }
         *count += 1;
         Ok(Self {
             users: &state.users,
-            user,
+            account_id,
         })
     }
 }
@@ -376,10 +419,10 @@ impl<'a> UserTransfer<'a> {
 impl Drop for UserTransfer<'_> {
     fn drop(&mut self) {
         let mut users = self.users.lock().unwrap();
-        let count = users.get_mut(self.user).unwrap();
+        let count = users.get_mut(self.account_id).unwrap();
         *count -= 1;
         if *count == 0 {
-            users.remove(self.user);
+            users.remove(self.account_id);
         }
     }
 }
@@ -500,7 +543,8 @@ fn serve(socket: TcpStream, peer: SocketAddr, state: &State, permit: PreAuthPerm
     let mut entry = GitAccessLogEntry {
         timestamp_ms: now_ms(),
         remote_addr: &peer,
-        user: None,
+        profile: &state.config.profile,
+        account_id: None,
         repo: None,
         service: None,
         method: None,
@@ -615,14 +659,33 @@ fn handle<'a>(
         .authenticate(request.header("authorization"))
         .ok_or(Fault(401))?;
     let scope = token.scope();
-    entry.user = Some(scope.user);
+    entry.account_id = Some(scope.account_id);
     if scope.repo == repo {
         entry.repo = Some(scope.repo);
     }
-    authorize_git_request(Some(&scope), repo, action, now_ms()).map_err(|_| Fault(403))?;
+    let active = SqliteStore::open_readonly(&state.config.db_path)
+        .and_then(|store| {
+            state
+                .config
+                .tokens
+                .is_active_account(&store, scope.account_id)
+        })
+        .map_err(|_| Fault(500))?;
+    if !active {
+        return Err(Fault(403));
+    }
+    authorize_git_request(
+        Some(&scope),
+        &state.config.profile,
+        scope.account_id,
+        repo,
+        action,
+        now_ms(),
+    )
+    .map_err(|_| Fault(403))?;
     buffered.get_mut().authenticated().map_err(Fault::io)?;
     drop(permit);
-    let _permit = UserTransfer::acquire(state, scope.user)?;
+    let _permit = UserTransfer::acquire(state, scope.account_id)?;
     let path = repository(&state.config.repos_root, repo)?;
     let limits = &state.config.limits;
     let body = request.body(advertise, action, limits.max_request_body_bytes)?;
@@ -665,6 +728,9 @@ fn handle<'a>(
     }
     if first == 0 {
         transfer.finish()?;
+        if !advertise && action == GitAction::Write {
+            record_write_action_log(state, token, repo, entry.bytes_in)?;
+        }
         stream.success(action, advertise)?;
         entry.status = 200;
         return stream.end_chunks();
@@ -684,31 +750,76 @@ fn handle<'a>(
             .map_err(|_| Fault(500))?;
     }
     transfer.finish()?;
+    if !advertise && action == GitAction::Write {
+        record_write_action_log(state, token, repo, entry.bytes_in)?;
+    }
     stream.end_chunks()
 }
 
-fn repository(root: &Path, repo: &str) -> http::Result<PathBuf> {
-    let path = root.join(format!("{repo}.git"));
-    if path.canonicalize().ok().as_deref() != Some(&path)
-        || !path.join("HEAD").is_file()
-        || !path.join("objects").is_dir()
-        || !path.join("refs").is_dir()
+fn record_write_action_log(
+    state: &State,
+    token: &Token,
+    repo: &str,
+    bytes_in: u64,
+) -> http::Result<()> {
+    let _guard = state.action_log_lock.lock().unwrap();
+    let seq = state.action_seq.fetch_add(1, Ordering::Relaxed);
+    let timestamp_ms = now_ms();
+    let account = token.account_id.to_string();
+    let action_id = format!("git-http-write-{timestamp_ms}-{seq}");
+    let detail = json!({
+        "profile": state.config.profile,
+        "account_id": account,
+        "repo": repo,
+        "service": GitAction::Write.service(),
+        "bytes_in": bytes_in,
+    })
+    .to_string();
+    let entry = NewActionLogEntry {
+        action_id: action_id.clone(),
+        idempotency_key: action_id,
+        event_kind: "git_http_write".to_owned(),
+        state: "confirmed".to_owned(),
+        initiator: account.clone(),
+        agent: None,
+        executor: "git-http-server".to_owned(),
+        account,
+        grant_id: Some(token.id.clone()),
+        detail,
+        created_at_ms: i64::try_from(timestamp_ms).unwrap_or(i64::MAX),
+    };
+    let mut store = SqliteStore::open(&state.config.db_path).map_err(|_| Fault(500))?;
+    store.append_action_log(&entry).map_err(|_| Fault(500))?;
+    Ok(())
+}
+
+fn repository(profile_root: &Path, repo: &str) -> http::Result<PathBuf> {
+    let path = profile_root.join(format!("{repo}.git"));
+    let canonical = path.canonicalize().map_err(|_| Fault(404))?;
+    if canonical != path
+        || !canonical.starts_with(profile_root)
+        || !canonical.join("HEAD").is_file()
+        || !canonical.join("objects").is_dir()
+        || !canonical.join("refs").is_dir()
     {
         return Err(Fault(404));
     }
-    Ok(path)
+    Ok(canonical)
 }
 
 fn repository_git(path: &Path) -> Command {
     let mut git = Command::new("git");
-    for (name, _) in std::env::vars_os() {
-        if name
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
-            git.env_remove(name);
-        }
+    git.env_clear();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        git.env("PATH", path_var);
+    }
+    #[cfg(windows)]
+    if let Some(system_root) = std::env::var_os("SYSTEMROOT") {
+        git.env("SYSTEMROOT", system_root);
+    }
+    #[cfg(not(windows))]
+    if let Some(home) = std::env::var_os("HOME") {
+        git.env("HOME", home);
     }
     git.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")

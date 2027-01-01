@@ -11,6 +11,7 @@ use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
 };
 use forge_store::SqliteStore;
+use forge_store::profile::Profile;
 use serde_json::json;
 
 use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
@@ -106,7 +107,7 @@ pub fn run(args: &[String]) -> ExitCode {
 fn run_git(args: &[String]) -> ExitCode {
     let Some(options) = git_options(args) else {
         eprintln!(
-            "Usage: sup serve --git --repos-dir PATH [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]"
+            "Usage: sup serve --git --profile NAME [--repos-dir PATH] [--db PATH] [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]"
         );
         return ExitCode::from(EXIT_USAGE);
     };
@@ -145,7 +146,9 @@ fn run_git(args: &[String]) -> ExitCode {
 
 struct GitOptions<'a> {
     bind: SocketAddr,
-    root: &'a str,
+    profile: &'a str,
+    root: Option<&'a str>,
+    db: Option<&'a str>,
     tls: Option<(&'a str, &'a str)>,
     access_log: Option<&'a str>,
     tokens: Option<&'a str>,
@@ -155,6 +158,21 @@ struct GitOptions<'a> {
 
 impl GitOptions<'_> {
     fn start(self) -> io::Result<GitHttpServer> {
+        let data_root = std::env::var_os("SUP_DATA_DIR")
+            .map_or_else(|| PathBuf::from(".supremal"), PathBuf::from);
+        let profile = Profile::new(&data_root, self.profile)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+        let db_path = self
+            .db
+            .map(PathBuf::from)
+            .unwrap_or_else(|| profile.database());
+        let repos_root = match self.root {
+            Some(path) => PathBuf::from(path),
+            None => {
+                std::fs::create_dir_all(&data_root)?;
+                data_root
+            }
+        };
         let tls = self
             .tls
             .map(|(cert, key)| TlsConfig::from_pem(cert, key))
@@ -171,7 +189,9 @@ impl GitOptions<'_> {
             .unwrap_or_else(|| jsonl_access_writer(io::stderr()));
         GitHttpServer::bind(GitHttpConfig {
             bind: self.bind,
-            repos_root: self.root.into(),
+            profile: profile.name().to_owned(),
+            db_path,
+            repos_root,
             tls,
             limits: self.limits,
             tokens: Arc::new(tokens),
@@ -187,7 +207,9 @@ fn git_options(args: &[String]) -> Option<GitOptions<'_>> {
         let value = match arg {
             "--git" | "--json" => "",
             "--bind"
+            | "--profile"
             | "--repos-dir"
+            | "--db"
             | "--tls-cert"
             | "--tls-key"
             | "--access-log"
@@ -221,7 +243,9 @@ fn git_options(args: &[String]) -> Option<GitOptions<'_>> {
     }
     Some(GitOptions {
         bind: value("--bind").unwrap_or("127.0.0.1:0").parse().ok()?,
-        root: value("--repos-dir")?,
+        profile: value("--profile")?,
+        root: value("--repos-dir"),
+        db: value("--db"),
         tls,
         access_log: value("--access-log"),
         tokens: value("--token-file"),

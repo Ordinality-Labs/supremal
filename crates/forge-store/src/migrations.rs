@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = PUSH_ACCOUNT_SCOPE_SCHEMA_VERSION;
 
+pub const PUSH_ACCOUNT_SCOPE_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -711,6 +712,29 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        PUSH_ACCOUNT_SCOPE_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE repo_refs_v24 (
+                    profile TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    oid TEXT NOT NULL,
+                    PRIMARY KEY (profile, repository, name)
+                );
+                INSERT INTO repo_refs_v24 (profile, repository, name, oid)
+                    SELECT 'default', repository, name, oid FROM repo_refs;
+                DROP TABLE repo_refs;
+                ALTER TABLE repo_refs_v24 RENAME TO repo_refs;
+                ALTER TABLE push_records ADD COLUMN profile TEXT NOT NULL DEFAULT 'default';
+                ALTER TABLE push_records ADD COLUMN account_id TEXT REFERENCES profile_accounts(id);
+                DROP INDEX IF EXISTS pending_push;
+                CREATE UNIQUE INDEX pending_push ON push_records (profile, repository) WHERE accepted = 0;
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -1211,6 +1235,98 @@ mod tests {
             );
         }
         drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_push_account_scope_upgrades_v21_and_enforces_account_fk() {
+        let db = crate::tests::temp_db("migration-push-account-scope");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=PUSH_SCHEMA_VERSION {
+            if version == 10 {
+                migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+            } else {
+                apply_migration(&mut conn, version).unwrap();
+            }
+        }
+        conn.execute_batch(
+            "INSERT INTO repo_refs (repository, name, oid)
+                VALUES ('team/app', 'refs/heads/main', '1111111111111111111111111111111111111111');
+             INSERT INTO push_records (repository, actor, accepted, git_pid)
+                VALUES ('team/app', 'legacy-user', 1, NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+
+        let migrated_ref: (String, String, String) = store
+            .conn
+            .query_row(
+                "SELECT profile, repository, oid FROM repo_refs WHERE name = 'refs/heads/main'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            migrated_ref,
+            (
+                "default".to_owned(),
+                "team/app".to_owned(),
+                "1111111111111111111111111111111111111111".to_owned()
+            )
+        );
+
+        let migrated_push: (String, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT profile, account_id FROM push_records WHERE repository = 'team/app'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(migrated_push, ("default".to_owned(), None));
+
+        // Unknown account_id must be rejected by the foreign key to profile_accounts(id).
+        let fk_err = store.conn.execute(
+            "INSERT INTO push_records (profile, repository, actor, account_id, accepted)
+                VALUES ('work', 'team/app', 'github:github.com:unknown', 'github:github.com:unknown', 1)",
+            [],
+        );
+        assert!(fk_err.is_err(), "expected foreign key violation");
+
+        // Registered account_id succeeds.
+        let account = forge_core::account::AccountId::new("github", "github.com", "alice").unwrap();
+        store.activate_account(&account).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO push_records (profile, repository, actor, account_id, accepted)
+                    VALUES ('work', 'team/app', ?1, ?1, 1)",
+                [account.to_string()],
+            )
+            .unwrap();
+
+        // Distinct profiles can store the same repository/ref name without colliding.
+        store
+            .conn
+            .execute(
+                "INSERT INTO repo_refs (profile, repository, name, oid)
+                    VALUES ('work', 'team/app', 'refs/heads/main', '2222222222222222222222222222222222222222')",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO repo_refs (profile, repository, name, oid)
+                    VALUES ('personal', 'team/app', 'refs/heads/main', '3333333333333333333333333333333333333333')",
+                [],
+            )
+            .unwrap();
+
+        drop(store);
         crate::tests::cleanup(&db);
     }
 }

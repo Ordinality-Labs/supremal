@@ -5,6 +5,8 @@
 //! - Access check runs before existence check so private object IDs never leak.
 //! - Unreachable objects are retained for at least 14 days and while any pin holds them.
 
+use crate::account::AccountId;
+
 /// Minimum grace period before an unpinned unreachable object may be pruned (14 days).
 pub const MIN_UNREACHABLE_RETENTION_SECS: u64 = 14 * 24 * 60 * 60;
 
@@ -19,20 +21,26 @@ pub enum RepoVisibility {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ForkRepo<'a> {
     pub id: &'a str,
-    pub owner: &'a str,
+    pub profile: &'a str,
+    pub owner: &'a AccountId,
     pub visibility: RepoVisibility,
 }
 
 /// Decide whether `fork` may share an object store (alternates) with `upstream`.
 ///
-/// Sharing is opt-in and only allowed when both repositories have the same owner
-/// and the same visibility, preventing private objects from leaking across forks.
+/// Sharing is opt-in and only allowed when both repositories belong to the same
+/// non-empty profile, have the same typed [`AccountId`] owner, and share the
+/// same visibility, preventing private objects from leaking across forks or profiles.
 pub fn may_share_object_store(
     upstream: &ForkRepo<'_>,
     fork: &ForkRepo<'_>,
     opt_in_share: bool,
 ) -> bool {
-    opt_in_share && upstream.owner == fork.owner && upstream.visibility == fork.visibility
+    opt_in_share
+        && !upstream.profile.is_empty()
+        && upstream.profile == fork.profile
+        && upstream.owner == fork.owner
+        && upstream.visibility == fork.visibility
 }
 
 /// Uniform error returned when an actor lacks access or an object does not exist.
@@ -142,30 +150,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shares_object_store_only_for_opt_in_same_owner_and_visibility() {
+    fn shares_object_store_only_for_opt_in_same_profile_owner_and_visibility() {
+        let alice_gh = AccountId::new("github", "github.com", "alice").unwrap();
+        let alice_enterprise = AccountId::new("github", "work.example", "alice").unwrap();
+        let bob = AccountId::new("github", "github.com", "bob").unwrap();
+
         let priv_a = ForkRepo {
             id: "1",
-            owner: "alice",
+            profile: "work",
+            owner: &alice_gh,
             visibility: RepoVisibility::Private,
         };
         let priv_a_fork = ForkRepo {
             id: "2",
-            owner: "alice",
+            profile: "work",
+            owner: &alice_gh,
+            visibility: RepoVisibility::Private,
+        };
+        let priv_a_other_profile = ForkRepo {
+            id: "3",
+            profile: "personal",
+            owner: &alice_gh,
+            visibility: RepoVisibility::Private,
+        };
+        let priv_a_other_account = ForkRepo {
+            id: "4",
+            profile: "work",
+            owner: &alice_enterprise,
             visibility: RepoVisibility::Private,
         };
         let pub_a = ForkRepo {
-            id: "3",
-            owner: "alice",
+            id: "5",
+            profile: "work",
+            owner: &alice_gh,
             visibility: RepoVisibility::Public,
         };
         let priv_b = ForkRepo {
-            id: "4",
-            owner: "bob",
+            id: "6",
+            profile: "work",
+            owner: &bob,
             visibility: RepoVisibility::Private,
         };
 
         assert!(!may_share_object_store(&priv_a, &priv_a_fork, false));
         assert!(may_share_object_store(&priv_a, &priv_a_fork, true));
+        assert!(!may_share_object_store(
+            &priv_a,
+            &priv_a_other_profile,
+            true
+        ));
+        assert!(!may_share_object_store(
+            &priv_a,
+            &priv_a_other_account,
+            true
+        ));
         assert!(!may_share_object_store(&priv_a, &pub_a, true));
         assert!(!may_share_object_store(&priv_a, &priv_b, true));
     }

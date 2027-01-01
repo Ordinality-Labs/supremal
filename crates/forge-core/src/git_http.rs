@@ -1,3 +1,5 @@
+use crate::account::AccountId;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GitAction {
     Read,
@@ -15,7 +17,8 @@ impl GitAction {
 
 pub struct GitAccessToken<'a> {
     pub id: &'a str,
-    pub user: &'a str,
+    pub profile: &'a str,
+    pub account_id: &'a AccountId,
     pub repo: &'a str,
     pub allowed_action: GitAction,
     pub expires_at_ms: u64,
@@ -25,12 +28,16 @@ pub struct GitAccessToken<'a> {
 pub enum GitAuthError {
     Unauthorized,
     Expired,
+    ForbiddenProfile,
+    ForbiddenAccount,
     ForbiddenRepository,
     ForbiddenAction,
 }
 
 pub fn authorize_git_request(
     token: Option<&GitAccessToken<'_>>,
+    profile: &str,
+    expected_account: &AccountId,
     repo: &str,
     action: GitAction,
     now_ms: u64,
@@ -38,6 +45,12 @@ pub fn authorize_git_request(
     let token = token.ok_or(GitAuthError::Unauthorized)?;
     if token.expires_at_ms <= now_ms {
         return Err(GitAuthError::Expired);
+    }
+    if profile.is_empty() || token.profile != profile {
+        return Err(GitAuthError::ForbiddenProfile);
+    }
+    if token.account_id != expected_account {
+        return Err(GitAuthError::ForbiddenAccount);
     }
     if token.repo != repo {
         return Err(GitAuthError::ForbiddenRepository);
@@ -128,7 +141,8 @@ pub fn validate_repo_path(raw: &str) -> Option<&str> {
 pub struct GitAccessLogEntry<'a> {
     pub timestamp_ms: u64,
     pub remote_addr: &'a str,
-    pub user: Option<&'a str>,
+    pub profile: &'a str,
+    pub account_id: Option<&'a AccountId>,
     pub repo: Option<&'a str>,
     pub service: Option<&'a str>,
     pub method: Option<&'a str>,
@@ -198,38 +212,95 @@ mod tests {
     }
 
     #[test]
-    fn tokens_only_grant_their_repository_until_expiry() {
+    fn tokens_only_grant_their_repository_profile_and_account_until_expiry() {
+        let account = AccountId::new("github", "github.com", "alice").unwrap();
+        let other_instance = AccountId::new("github", "work.example", "alice").unwrap();
         let mut token = GitAccessToken {
             id: "id",
-            user: "actor",
+            profile: "work",
+            account_id: &account,
             repo: "team/repo",
             allowed_action: GitAction::Read,
             expires_at_ms: 10,
         };
         assert_eq!(
-            authorize_git_request(None, token.repo, GitAction::Read, 0),
+            authorize_git_request(None, "work", &account, token.repo, GitAction::Read, 0),
             Err(GitAuthError::Unauthorized)
         );
         assert_eq!(
-            authorize_git_request(Some(&token), token.repo, GitAction::Read, 9),
+            authorize_git_request(
+                Some(&token),
+                "work",
+                &account,
+                token.repo,
+                GitAction::Read,
+                9
+            ),
             Ok(())
         );
         assert_eq!(
-            authorize_git_request(Some(&token), token.repo, GitAction::Read, 10),
+            authorize_git_request(
+                Some(&token),
+                "work",
+                &account,
+                token.repo,
+                GitAction::Read,
+                10
+            ),
             Err(GitAuthError::Expired)
         );
         assert_eq!(
-            authorize_git_request(Some(&token), "wrong/repo", GitAction::Read, 0),
+            authorize_git_request(
+                Some(&token),
+                "personal",
+                &account,
+                token.repo,
+                GitAction::Read,
+                0
+            ),
+            Err(GitAuthError::ForbiddenProfile)
+        );
+        assert_eq!(
+            authorize_git_request(Some(&token), "", &account, token.repo, GitAction::Read, 0),
+            Err(GitAuthError::ForbiddenProfile)
+        );
+        assert_eq!(
+            authorize_git_request(
+                Some(&token),
+                "work",
+                &other_instance,
+                token.repo,
+                GitAction::Read,
+                0
+            ),
+            Err(GitAuthError::ForbiddenAccount)
+        );
+        assert_eq!(
+            authorize_git_request(
+                Some(&token),
+                "work",
+                &account,
+                "wrong/repo",
+                GitAction::Read,
+                0
+            ),
             Err(GitAuthError::ForbiddenRepository)
         );
         assert_eq!(
-            authorize_git_request(Some(&token), token.repo, GitAction::Write, 0),
+            authorize_git_request(
+                Some(&token),
+                "work",
+                &account,
+                token.repo,
+                GitAction::Write,
+                0
+            ),
             Err(GitAuthError::ForbiddenAction)
         );
         token.allowed_action = GitAction::Write;
         for action in [GitAction::Read, GitAction::Write] {
             assert_eq!(
-                authorize_git_request(Some(&token), token.repo, action, 0),
+                authorize_git_request(Some(&token), "work", &account, token.repo, action, 0),
                 Ok(())
             );
         }

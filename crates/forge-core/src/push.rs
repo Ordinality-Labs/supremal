@@ -4,6 +4,8 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::account::AccountId;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RefUpdate {
     pub name: String,
@@ -41,7 +43,8 @@ impl RefUpdate {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PushAccess {
-    pub actor: String,
+    pub profile: String,
+    pub account_id: AccountId,
     pub can_write: bool,
     pub can_update_protected_refs: bool,
 }

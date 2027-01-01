@@ -6,6 +6,8 @@
 
 use core::fmt;
 
+use crate::account::AccountId;
+
 /// Every supported route that can mutate repository refs or objects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WritePath {
@@ -92,6 +94,7 @@ impl<'a> RefProtectionRule<'a> {
 /// External policy configuration (never read from repository content).
 #[derive(Clone, Copy, Debug)]
 pub struct WritePolicy<'a> {
+    pub profile: &'a str,
     pub rules: &'a [RefProtectionRule<'a>],
     pub default_max_push_bytes: Option<u64>,
     pub default_max_blob_bytes: Option<u64>,
@@ -136,7 +139,8 @@ pub enum AuditOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PolicyAuditEvent<'a> {
     pub write_path: WritePath,
-    pub actor: &'a str,
+    pub profile: &'a str,
+    pub actor: &'a AccountId,
     pub ref_name: &'a str,
     pub outcome: AuditOutcome,
     pub rule: &'a str,
@@ -154,18 +158,20 @@ pub enum PolicyDecision<'a> {
 /// Evaluate a single write against `policy` and emit a matching audit event.
 pub fn evaluate_write<'a>(
     write_path: WritePath,
-    actor: &'a str,
+    profile: &'a str,
+    actor: &'a AccountId,
     role: ActorRole,
     policy: &'a WritePolicy<'a>,
     update: &RefUpdate<'a>,
     override_request: Option<OverrideRequest<'a>>,
 ) -> (PolicyDecision<'a>, PolicyAuditEvent<'a>) {
-    let refusal = match check_write(role, policy, update) {
+    let refusal = match check_write(profile, role, policy, update) {
         Ok(()) => {
             return (
                 PolicyDecision::Allow,
                 PolicyAuditEvent {
                     write_path,
+                    profile,
                     actor,
                     ref_name: update.ref_name,
                     outcome: AuditOutcome::Allowed,
@@ -191,6 +197,7 @@ pub fn evaluate_write<'a>(
                 },
                 PolicyAuditEvent {
                     write_path,
+                    profile,
                     actor,
                     ref_name: update.ref_name,
                     outcome: AuditOutcome::Overridden,
@@ -209,6 +216,7 @@ pub fn evaluate_write<'a>(
             PolicyDecision::Refuse(missing_reason),
             PolicyAuditEvent {
                 write_path,
+                profile,
                 actor,
                 ref_name: update.ref_name,
                 outcome: AuditOutcome::Refused,
@@ -222,6 +230,7 @@ pub fn evaluate_write<'a>(
         PolicyDecision::Refuse(refusal),
         PolicyAuditEvent {
             write_path,
+            profile,
             actor,
             ref_name: update.ref_name,
             outcome: AuditOutcome::Refused,
@@ -312,10 +321,20 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn check_write<'a>(
+    profile: &str,
     role: ActorRole,
     policy: &'a WritePolicy<'a>,
     update: &RefUpdate<'a>,
 ) -> Result<(), PolicyRefusal<'a>> {
+    if profile.is_empty() || policy.profile.is_empty() || policy.profile != profile {
+        return Err(PolicyRefusal {
+            rule: "profile-scope",
+            reason: "actor profile does not match repository profile",
+            next_step: "retry using an account active in the repository's profile",
+            overridable: false,
+        });
+    }
+
     if role == ActorRole::Reader {
         return Err(PolicyRefusal {
             rule: "write-permission",
@@ -480,12 +499,17 @@ mod tests {
     };
 
     const POLICY: WritePolicy<'_> = WritePolicy {
+        profile: "work",
         rules: &[MAIN_RULE],
         default_max_push_bytes: Some(5_000),
         default_max_blob_bytes: Some(1_000),
         scan_secrets_globally: true,
         allow_owner_override: true,
     };
+
+    fn actor(user_id: &str) -> AccountId {
+        AccountId::new("github", "github.com", user_id).unwrap()
+    }
 
     fn clean_update(ref_name: &'static str) -> RefUpdate<'static> {
         RefUpdate {
@@ -514,6 +538,7 @@ mod tests {
         let mut big_blob = clean_update("refs/heads/feature");
         big_blob.max_blob_bytes = Some(2_000);
 
+        let dev = actor("dev");
         for path in WritePath::ALL {
             for (update, expected_rule) in [
                 (clean_update("refs/heads/main"), "protect-main"),
@@ -522,8 +547,15 @@ mod tests {
                 (secret, "secret-github-token"),
                 (big_blob, "max-blob-bytes"),
             ] {
-                let (decision, audit) =
-                    evaluate_write(path, "dev", ActorRole::Maintainer, &POLICY, &update, None);
+                let (decision, audit) = evaluate_write(
+                    path,
+                    "work",
+                    &dev,
+                    ActorRole::Maintainer,
+                    &POLICY,
+                    &update,
+                    None,
+                );
                 let PolicyDecision::Refuse(refusal) = decision else {
                     panic!("expected refusal on {}", path.as_str());
                 };
@@ -531,6 +563,8 @@ mod tests {
                 assert!(refusal.to_string().contains(expected_rule));
                 assert!(refusal.to_string().contains("next step:"));
                 assert_eq!(audit.write_path, path);
+                assert_eq!(audit.profile, "work");
+                assert_eq!(audit.actor, &dev);
                 assert_eq!(audit.outcome, AuditOutcome::Refused);
                 assert_eq!(audit.rule, expected_rule);
             }
@@ -538,11 +572,57 @@ mod tests {
     }
 
     #[test]
+    fn cross_profile_writes_fail_closed_and_audit_preserves_account_id() {
+        let update = clean_update("refs/heads/feature");
+        let work_alice = AccountId::new("github", "work.example", "alice").unwrap();
+        let personal_alice = AccountId::new("github", "github.com", "alice").unwrap();
+
+        let (decision, audit) = evaluate_write(
+            WritePath::GitPush,
+            "personal",
+            &personal_alice,
+            ActorRole::Owner,
+            &POLICY,
+            &update,
+            Some(OverrideRequest {
+                reason: "cross-profile attempt",
+            }),
+        );
+        assert!(matches!(
+            decision,
+            PolicyDecision::Refuse(PolicyRefusal {
+                rule: "profile-scope",
+                overridable: false,
+                ..
+            })
+        ));
+        assert_eq!(audit.profile, "personal");
+        assert_eq!(audit.actor, &personal_alice);
+        assert_eq!(audit.outcome, AuditOutcome::Refused);
+
+        let (decision, audit) = evaluate_write(
+            WritePath::GitPush,
+            "work",
+            &work_alice,
+            ActorRole::Maintainer,
+            &POLICY,
+            &update,
+            None,
+        );
+        assert_eq!(decision, PolicyDecision::Allow);
+        assert_eq!(audit.profile, "work");
+        assert_eq!(audit.actor, &work_alice);
+        assert_ne!(audit.actor, &personal_alice);
+    }
+
+    #[test]
     fn owner_override_requires_non_empty_reason_and_logs_it() {
         let update = clean_update("refs/heads/main");
+        let owner = actor("owner");
         let (decision, audit) = evaluate_write(
             WritePath::Api,
-            "owner",
+            "work",
+            &owner,
             ActorRole::Owner,
             &POLICY,
             &update,
@@ -553,7 +633,8 @@ mod tests {
 
         let (decision, audit) = evaluate_write(
             WritePath::Web,
-            "owner",
+            "work",
+            &owner,
             ActorRole::Owner,
             &POLICY,
             &update,
@@ -574,6 +655,7 @@ mod tests {
 
     #[test]
     fn unevaluated_rules_fail_closed_even_for_owner_override() {
+        let owner = actor("owner");
         let mut unavailable_scan = clean_update("refs/heads/feature");
         unavailable_scan.secret_scan = SecretScanResult::Unavailable;
         let mut unknown_size = clean_update("refs/heads/feature");
@@ -584,7 +666,8 @@ mod tests {
         for update in [unavailable_scan, unknown_size, eval_error] {
             let (decision, audit) = evaluate_write(
                 WritePath::GitPush,
-                "owner",
+                "work",
+                &owner,
                 ActorRole::Owner,
                 &POLICY,
                 &update,
@@ -599,6 +682,8 @@ mod tests {
 
     #[test]
     fn required_signature_allows_direct_push_only_when_verified() {
+        let bot = actor("bot");
+        let owner = actor("owner");
         let rule = RefProtectionRule {
             allow_direct_push: true,
             ..MAIN_RULE
@@ -612,7 +697,8 @@ mod tests {
         unsigned.signatures_valid = Some(false);
         let (decision, _) = evaluate_write(
             WritePath::LandingQueue,
-            "bot",
+            "work",
+            &bot,
             ActorRole::Maintainer,
             &policy,
             &unsigned,
@@ -630,7 +716,8 @@ mod tests {
         unknown_sig.signatures_valid = None;
         let (decision, _) = evaluate_write(
             WritePath::LandingQueue,
-            "owner",
+            "work",
+            &owner,
             ActorRole::Owner,
             &policy,
             &unknown_sig,
@@ -640,7 +727,8 @@ mod tests {
 
         let (decision, audit) = evaluate_write(
             WritePath::LandingQueue,
-            "bot",
+            "work",
+            &bot,
             ActorRole::Maintainer,
             &policy,
             &clean_update("refs/heads/main"),
@@ -652,6 +740,7 @@ mod tests {
 
     #[test]
     fn wildcard_tag_rule_blocks_force_and_delete() {
+        let dev = actor("dev");
         let tag_rule = RefProtectionRule {
             name: "protect-release-tags",
             pattern: "refs/tags/v*",
@@ -664,6 +753,7 @@ mod tests {
             scan_secrets: false,
         };
         let policy = WritePolicy {
+            profile: "work",
             rules: &[tag_rule],
             default_max_push_bytes: None,
             default_max_blob_bytes: None,
@@ -675,7 +765,8 @@ mod tests {
         moved.is_force_push = true;
         let (decision, _) = evaluate_write(
             WritePath::GitPush,
-            "dev",
+            "work",
+            &dev,
             ActorRole::Owner,
             &policy,
             &moved,

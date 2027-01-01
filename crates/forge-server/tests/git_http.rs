@@ -11,11 +11,16 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use flate2::{Compression, write::GzEncoder};
+use forge_core::account::AccountId;
 use forge_core::git_http::GitTransferLimits;
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log,
 };
+use forge_store::SqliteStore;
+use forge_store::profile::Profile;
 use serde_json::{Value, json};
+
+const PROFILE: &str = "work";
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -63,14 +68,66 @@ fn checked(command: &mut Command) -> Output {
     output
 }
 
+fn account(user_id: &str) -> AccountId {
+    AccountId::new("github", "github.com", user_id).unwrap()
+}
+
+fn profile_dir(root: &Path, profile: &str) -> PathBuf {
+    Profile::new(root, profile)
+        .unwrap()
+        .directory()
+        .to_path_buf()
+}
+
 fn token(id: &str, user: &str, repo: &str, secret: &str, action: &str, expiry: u64) -> Value {
-    json!({"id": id, "user": user, "repo": repo, "secret": secret,
-        "allowed_action": action, "expires_at_ms": expiry})
+    token_for(
+        id,
+        PROFILE,
+        &account(user).to_string(),
+        repo,
+        secret,
+        action,
+        expiry,
+    )
+}
+
+fn token_for(
+    id: &str,
+    profile: &str,
+    account_id: &str,
+    repo: &str,
+    secret: &str,
+    action: &str,
+    expiry: u64,
+) -> Value {
+    json!({
+        "id": id,
+        "profile": profile,
+        "account_id": account_id,
+        "repo": repo,
+        "secret": secret,
+        "allowed_action": action,
+        "expires_at_ms": expiry
+    })
 }
 
 fn config(root: &Path, tokens: Value) -> GitHttpConfig {
+    let profile = Profile::new(root, PROFILE).unwrap();
+    let db_path = profile.database();
+    {
+        let mut store = SqliteStore::open(&db_path).unwrap();
+        if let Some(array) = tokens.as_array() {
+            for item in array {
+                if let Some(id) = item["account_id"].as_str().and_then(AccountId::parse) {
+                    store.activate_account(&id).unwrap();
+                }
+            }
+        }
+    }
     GitHttpConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
+        profile: PROFILE.to_owned(),
+        db_path,
         repos_root: root.to_owned(),
         tls: None,
         limits: GitTransferLimits::default(),
@@ -80,7 +137,13 @@ fn config(root: &Path, tokens: Value) -> GitHttpConfig {
 }
 
 fn init(root: &Path, format: &str) {
-    checked(git(root).args([
+    init_in_profile(root, PROFILE, format);
+}
+
+fn init_in_profile(root: &Path, profile: &str, format: &str) {
+    let dir = profile_dir(root, profile);
+    fs::create_dir_all(&dir).unwrap();
+    checked(git(&dir).args([
         "init",
         "--bare",
         "--initial-branch=main",
@@ -219,7 +282,11 @@ fn round_trip(format: &str, protocol: &str, tls: bool) {
         .unwrap();
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("403"));
-    assert!(!root.join("repo.git/refs/heads/denied").exists());
+    assert!(
+        !profile_dir(root, PROFILE)
+            .join("repo.git/refs/heads/denied")
+            .exists()
+    );
     server.shutdown().unwrap();
     let log = fs::read_to_string(log).unwrap();
     for secret in [&write, &read] {
@@ -229,21 +296,47 @@ fn round_trip(format: &str, protocol: &str, tls: bool) {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert!(
-        entries
-            .iter()
-            .any(|entry| entry["status"] == 403 && entry["user"] == "reader")
-    );
-    assert!(
-        entries
-            .iter()
-            .any(|entry| entry["status"] == 200 && entry["bytes_in"].as_u64().unwrap() > 1024)
-    );
+    assert!(entries.iter().any(|entry| {
+        entry["status"] == 403
+            && entry["profile"] == PROFILE
+            && entry["account_id"] == account("reader").to_string()
+    }));
+    assert!(entries.iter().any(|entry| {
+        entry["status"] == 200
+            && entry["profile"] == PROFILE
+            && entry["account_id"] == account("author").to_string()
+            && entry["bytes_in"].as_u64().unwrap() > 1024
+    }));
     assert!(
         entries
             .iter()
             .any(|entry| entry["bytes_out"].as_u64().unwrap() > 1024)
     );
+    let store =
+        SqliteStore::open_readonly(Profile::new(root, PROFILE).unwrap().database()).unwrap();
+    let events = store.api_events_after(0, 100).unwrap();
+    let write_events: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "action")
+        .collect();
+    assert!(
+        write_events.len() >= 2,
+        "expected action_log entries for both authenticated pushes, got {}",
+        write_events.len()
+    );
+    for event in write_events {
+        let log_entries = store.list_action_log(&event.changed_id).unwrap();
+        assert_eq!(log_entries.len(), 1);
+        let entry = &log_entries[0].entry;
+        assert_eq!(entry.event_kind, "git_http_write");
+        assert_eq!(entry.account, account("author").to_string());
+        let detail: Value = serde_json::from_str(&entry.detail).unwrap();
+        assert_eq!(detail["profile"], PROFILE);
+        assert_eq!(detail["account_id"], account("author").to_string());
+        assert_eq!(detail["repo"], "repo");
+        assert!(!entry.detail.contains(&write));
+        assert!(!entry.detail.contains(&read));
+    }
 }
 
 #[test]
@@ -311,7 +404,7 @@ fn auth_errors_are_distinct_and_non_loopback_requires_tls() {
     configuration.access_log = Some(jsonl_access_log(&log).unwrap());
     let server = GitHttpServer::bind(configuration).unwrap();
     let target = "/repo.git/info/refs?service=git-upload-pack";
-    let encoded = STANDARD.encode("person:test-good");
+    let encoded = STANDARD.encode(format!("{}:test-good", account("person")));
     for (auth, status) in [
         (String::new(), 401),
         ("Authorization: Bearer test-bad\r\n".into(), 401),
@@ -355,7 +448,7 @@ fn auth_errors_are_distinct_and_non_loopback_requires_tls() {
 fn repository_can_disable_receive_pack_for_write_tokens() {
     let temp = Temp::new();
     init(&temp.0, "sha1");
-    let repo = temp.0.join("repo.git");
+    let repo = profile_dir(&temp.0, PROFILE).join("repo.git");
     checked(git(&repo).args(["config", "http.receivepack", "false"]));
     let server = GitHttpServer::bind(config(
         &temp.0,
@@ -388,7 +481,7 @@ fn repository_can_disable_receive_pack_for_write_tokens() {
 fn receive_pack_policy_is_rechecked_after_staging() {
     let temp = Temp::new();
     init(&temp.0, "sha1");
-    let repo = temp.0.join("repo.git");
+    let repo = profile_dir(&temp.0, PROFILE).join("repo.git");
     let server = GitHttpServer::bind(config(
         &temp.0,
         json!([token(
@@ -428,8 +521,11 @@ fn deadline_releases_user_slot_without_blocking_other_git_clients() {
     configuration.limits.max_concurrent_per_user = 1;
     configuration.limits.max_transfer_duration_ms = 2000;
     let (cancelled, cancellation) = mpsc::channel();
+    let first_account = account("first");
     configuration.access_log = Some(Arc::new(move |entry| {
-        if entry.user == Some("first") && (entry.status == 408 || entry.outcome == "cancelled") {
+        if entry.account_id == Some(&first_account)
+            && (entry.status == 408 || entry.outcome == "cancelled")
+        {
             let _ = cancelled.send(());
         }
     }));
@@ -584,4 +680,207 @@ fn chunked_gzip_rpc_bounds_wire_and_decompressed_requests() {
             String::from_utf8_lossy(&response)
         );
     }
+}
+
+#[test]
+fn token_store_rejects_invalid_account_id_and_server_enforces_profile_accounts_and_root() {
+    // Token without a valid AccountId fails closed at load time.
+    let bad_tokens = json!([{
+        "id": "bad",
+        "profile": "work",
+        "account_id": "alice",
+        "repo": "repo",
+        "secret": "test-bad-account",
+        "allowed_action": "read",
+        "expires_at_ms": u64::MAX
+    }]);
+    assert!(GitTokenStore::from_reader(bad_tokens.to_string().as_bytes()).is_err());
+
+    let temp = Temp::new();
+    // Create a flat repo outside the profile root and a repo in another profile.
+    checked(git(&temp.0).args(["init", "--bare", "--initial-branch=main", "flat.git"]));
+    init_in_profile(&temp.0, "personal", "sha1");
+    init_in_profile(&temp.0, "work", "sha1");
+
+    let active_work = AccountId::new("github", "work.example", "alice").unwrap();
+    let inactive_work = AccountId::new("github", "github.com", "alice").unwrap();
+    let missing_work = AccountId::new("gitlab", "gitlab.com", "alice").unwrap();
+
+    let profile = Profile::new(&temp.0, "work").unwrap();
+    let db_path = profile.database();
+    {
+        let mut store = SqliteStore::open(&db_path).unwrap();
+        store.activate_account(&active_work).unwrap();
+        store.activate_account(&inactive_work).unwrap();
+        store.disconnect_account(&inactive_work).unwrap();
+    }
+
+    let tokens = json!([
+        token_for(
+            "active",
+            "work",
+            &active_work.to_string(),
+            "repo",
+            "sec-active",
+            "read",
+            u64::MAX
+        ),
+        token_for(
+            "flat",
+            "work",
+            &active_work.to_string(),
+            "flat",
+            "sec-flat",
+            "read",
+            u64::MAX
+        ),
+        token_for(
+            "wrong-profile",
+            "personal",
+            &active_work.to_string(),
+            "repo",
+            "sec-other-profile",
+            "read",
+            u64::MAX
+        ),
+        token_for(
+            "inactive",
+            "work",
+            &inactive_work.to_string(),
+            "repo",
+            "sec-inactive",
+            "read",
+            u64::MAX
+        ),
+        token_for(
+            "missing",
+            "work",
+            &missing_work.to_string(),
+            "repo",
+            "sec-missing",
+            "read",
+            u64::MAX
+        ),
+    ]);
+    let server = GitHttpServer::bind(GitHttpConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        profile: "work".to_owned(),
+        db_path,
+        repos_root: temp.0.clone(),
+        tls: None,
+        limits: GitTransferLimits::default(),
+        tokens: Arc::new(GitTokenStore::from_reader(tokens.to_string().as_bytes()).unwrap()),
+        access_log: None,
+    })
+    .unwrap();
+
+    let target = "/repo.git/info/refs?service=git-upload-pack";
+    assert!(
+        get(&server, target, "Authorization: Bearer sec-active\r\n").starts_with("HTTP/1.1 200 ")
+    );
+    assert!(
+        get(
+            &server,
+            target,
+            "Authorization: Bearer sec-other-profile\r\n"
+        )
+        .starts_with("HTTP/1.1 403 ")
+    );
+    assert!(
+        get(&server, target, "Authorization: Bearer sec-inactive\r\n").starts_with("HTTP/1.1 403 ")
+    );
+    assert!(
+        get(&server, target, "Authorization: Bearer sec-missing\r\n").starts_with("HTTP/1.1 403 ")
+    );
+    // Flat repository outside profile-work must return 404 even with a valid token.
+    assert!(
+        get(
+            &server,
+            "/flat.git/info/refs?service=git-upload-pack",
+            "Authorization: Bearer sec-flat\r\n",
+        )
+        .starts_with("HTTP/1.1 404 ")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn child_git_processes_do_not_inherit_ambient_host_credentials() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if std::env::var_os("SUP_TEST_CHILD_ENV_ISOLATION").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "child_git_processes_do_not_inherit_ambient_host_credentials",
+            ])
+            .env("SUP_TEST_CHILD_ENV_ISOLATION", "1")
+            .env("GH_TOKEN", "leaked-gh-token")
+            .env("GITHUB_TOKEN", "leaked-github-token")
+            .env("SSH_AUTH_SOCK", "/tmp/leaked-ssh-agent.sock")
+            .env("AZURE_CONFIG_DIR", "/tmp/leaked-azure")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let temp = Temp::new();
+    let root = &temp.0;
+    init(root, "sha1");
+    let repo_dir = profile_dir(root, PROFILE).join("repo.git");
+    let env_dump = root.join("child-env.txt");
+    let hook = repo_dir.join("hooks/pre-receive");
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\nenv > '{}'\n", env_dump.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let server = GitHttpServer::bind(config(
+        root,
+        json!([token(
+            "writer",
+            "author",
+            "repo",
+            "sec-env",
+            "write",
+            u64::MAX
+        )]),
+    ))
+    .unwrap();
+    let url = format!("http://{}/repo.git", server.local_addr());
+    checked(git(root).args(["init", "--initial-branch=main", "source"]));
+    let source = root.join("source");
+    fs::write(source.join("file.txt"), "hello\n").unwrap();
+    checked(git(&source).args(["add", "file.txt"]));
+    checked(git(&source).args(["commit", "-m", "seed"]));
+    checked(client(&source, "sec-env", "2", false).args(["push", &url, "main"]));
+    server.shutdown().unwrap();
+
+    let captured = fs::read_to_string(&env_dump).unwrap();
+    for forbidden in [
+        "GH_TOKEN=",
+        "GITHUB_TOKEN=",
+        "SSH_AUTH_SOCK=",
+        "AZURE_CONFIG_DIR=",
+        "leaked-gh-token",
+        "leaked-github-token",
+        "leaked-ssh-agent",
+        "leaked-azure",
+    ] {
+        assert!(
+            !captured.contains(forbidden),
+            "child git process inherited forbidden env {forbidden:?}:\n{captured}"
+        );
+    }
+    assert!(captured.contains("GIT_TERMINAL_PROMPT=0"));
+    assert!(captured.contains("GIT_CONFIG_NOSYSTEM=1"));
+    assert!(captured.contains("GIT_CONFIG_GLOBAL=/dev/null"));
 }

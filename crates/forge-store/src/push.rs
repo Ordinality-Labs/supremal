@@ -9,6 +9,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use forge_core::account::AccountId;
 use forge_core::push::{
     PolicyDenial, Publication, PushAccess, PushPolicy, RefUpdate, Refs, publication, reconcile_refs,
 };
@@ -17,6 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::git_data::{
     backend, check_id, checked, lock_repository, output_str, sync_dir, sync_file,
 };
+use crate::profile::Profile;
 use crate::roles::GitDataStore;
 use crate::{BareGitDataStore, SqliteStore, StoreError};
 
@@ -41,12 +43,14 @@ impl<'a> PushRequest<'a> {
 
 pub trait PushAuthorizer {
     /// Resolve a transport credential into an authenticated actor and current repository rights.
-    fn authorize(&self, repository: &str, credential: &str) -> Option<PushAccess>;
+    fn authorize(&self, profile: &str, repository: &str, credential: &str) -> Option<PushAccess>;
 }
 
 #[derive(Debug)]
 pub struct PushReceipt {
     pub id: i64,
+    pub profile: String,
+    pub account_id: AccountId,
     pub updated: Vec<String>,
     pub conflicts: Vec<String>,
     /// Refs are already committed. Restart repair will restore the record.
@@ -125,6 +129,7 @@ pub enum PushCheckpoint {
 }
 
 pub struct PushRepository {
+    profile: String,
     name: String,
     git: BareGitDataStore,
     root: PathBuf,
@@ -139,9 +144,12 @@ impl PushRepository {
     /// not provide crash-atomic multi-ref publication and is not supported here.
     pub fn open(
         database: impl AsRef<Path>,
+        profile: impl Into<String>,
         repository: impl Into<String>,
         git_dir: impl AsRef<Path>,
     ) -> Result<Self, StoreError> {
+        let profile = profile.into();
+        Profile::validate_name(&profile)?;
         let name = repository.into();
         let root = std::path::absolute(git_dir)?;
         let git = BareGitDataStore::open_with_format(&root, Some("reftable"))?;
@@ -154,6 +162,7 @@ impl PushRepository {
             ));
         }
         let repo = Self {
+            profile,
             name,
             git,
             root,
@@ -181,9 +190,27 @@ impl PushRepository {
     ) -> Result<PushReceipt, PushError> {
         use PushCheckpoint::*;
         let access = authorizer
-            .authorize(&self.name, request.credential)
-            .filter(|access| access.can_write && !access.actor.is_empty())
+            .authorize(&self.profile, &self.name, request.credential)
+            .filter(|access| access.can_write && access.profile == self.profile)
             .ok_or(PushError::Unauthorized)?;
+        {
+            let db = self
+                .db
+                .lock()
+                .map_err(|_| backend("push database lock poisoned"))?;
+            let active: bool = db
+                .query_row(
+                    "SELECT active FROM profile_accounts WHERE id = ?1",
+                    [access.account_id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(StoreError::from)?
+                .unwrap_or(false);
+            if !active {
+                return Err(PushError::Unauthorized);
+            }
+        }
         point(Authenticated)?;
         let _lock = lock_repository(&self.root)?;
         let mut db = self
@@ -337,8 +364,9 @@ impl PushRepository {
             RefTransaction::spawn(isolated(&["update-ref", "--no-deref", "--stdin"]))?;
         let id = insert_intent(
             &mut db,
+            &self.profile,
             &self.name,
-            &access.actor,
+            &access.account_id,
             &updates,
             transaction.child.id(),
         )?;
@@ -408,12 +436,14 @@ impl PushRepository {
 
         let record_pending = point(RefsDurable).is_err()
             || point(Record).is_err()
-            || finish_push(&mut db, &self.name, id, &updates, true).is_err();
+            || finish_push(&mut db, &self.profile, &self.name, id, &updates, true).is_err();
         if !record_pending {
             let _ = point(Recorded);
         }
         Ok(PushReceipt {
             id,
+            profile: self.profile.clone(),
+            account_id: access.account_id,
             updated: updates.into_iter().map(|update| update.name).collect(),
             conflicts,
             record_pending,
@@ -444,8 +474,9 @@ impl PushRepository {
     fn repair_locked(&self, db: &mut Connection) -> Result<Refs, StoreError> {
         let pending = db
             .query_row(
-                "SELECT id, git_pid FROM push_records WHERE repository = ?1 AND accepted = 0",
-                [&self.name],
+                "SELECT id, git_pid FROM push_records
+                 WHERE profile = ?1 AND repository = ?2 AND accepted = 0",
+                (&self.profile, &self.name),
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u32>(1)?)),
             )
             .optional()?;
@@ -468,23 +499,23 @@ impl PushRepository {
             match publication(&updates, &git_refs) {
                 Publication::Published => {
                     self.sync_refs()?;
-                    finish_push(db, &self.name, id, &updates, false)?;
+                    finish_push(db, &self.profile, &self.name, id, &updates, false)?;
                 }
                 Publication::Unpublished | Publication::Diverged => {
                     db.execute("DELETE FROM push_records WHERE id = ?1", [id])?;
                 }
             }
         }
-        let stored = stored_refs(db, &self.name)?;
+        let stored = stored_refs(db, &self.profile, &self.name)?;
         let drift = reconcile_refs(&stored, &git_refs);
         if !drift.is_empty() {
             let tx = db.transaction()?;
             tx.execute(
-                "INSERT INTO push_records (repository, accepted) VALUES (?1, 1)",
-                [&self.name],
+                "INSERT INTO push_records (profile, repository, accepted) VALUES (?1, ?2, 1)",
+                (&self.profile, &self.name),
             )?;
             write_updates(&tx, tx.last_insert_rowid(), &drift)?;
-            apply_refs(&tx, &self.name, &drift)?;
+            apply_refs(&tx, &self.profile, &self.name, &drift)?;
             tx.commit()?;
         }
         Ok(git_refs)
@@ -735,10 +766,11 @@ impl Drop for RefTransaction {
     }
 }
 
-fn stored_refs(db: &Connection, repository: &str) -> Result<Refs, StoreError> {
-    let mut stmt = db.prepare("SELECT name, oid FROM repo_refs WHERE repository = ?1")?;
+fn stored_refs(db: &Connection, profile: &str, repository: &str) -> Result<Refs, StoreError> {
+    let mut stmt =
+        db.prepare("SELECT name, oid FROM repo_refs WHERE profile = ?1 AND repository = ?2")?;
     Ok(stmt
-        .query_map([repository], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map((profile, repository), |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?)
 }
 
@@ -766,15 +798,18 @@ fn write_updates(tx: &Transaction<'_>, id: i64, updates: &[RefUpdate]) -> rusqli
 
 fn insert_intent(
     db: &mut Connection,
+    profile: &str,
     repository: &str,
-    actor: &str,
+    account_id: &AccountId,
     updates: &[RefUpdate],
     git_pid: u32,
 ) -> Result<i64, StoreError> {
+    let account = account_id.to_string();
     let tx = db.transaction()?;
     tx.execute(
-        "INSERT INTO push_records (repository, actor, accepted, git_pid) VALUES (?1, ?2, 0, ?3)",
-        (repository, actor, git_pid),
+        "INSERT INTO push_records (profile, repository, actor, account_id, accepted, git_pid)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+        (profile, repository, &account, &account, git_pid),
     )?;
     let id = tx.last_insert_rowid();
     write_updates(&tx, id, updates)?;
@@ -784,20 +819,21 @@ fn insert_intent(
 
 fn apply_refs(
     tx: &Transaction<'_>,
+    profile: &str,
     repository: &str,
     updates: &[RefUpdate],
 ) -> rusqlite::Result<()> {
     for update in updates {
         if let Some(new) = &update.new {
             tx.execute(
-                "INSERT INTO repo_refs VALUES (?1, ?2, ?3)
-                 ON CONFLICT (repository, name) DO UPDATE SET oid = excluded.oid",
-                (repository, &update.name, new),
+                "INSERT INTO repo_refs (profile, repository, name, oid) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (profile, repository, name) DO UPDATE SET oid = excluded.oid",
+                (profile, repository, &update.name, new),
             )?;
         } else {
             tx.execute(
-                "DELETE FROM repo_refs WHERE repository = ?1 AND name = ?2",
-                (repository, &update.name),
+                "DELETE FROM repo_refs WHERE profile = ?1 AND repository = ?2 AND name = ?3",
+                (profile, repository, &update.name),
             )?;
         }
     }
@@ -806,6 +842,7 @@ fn apply_refs(
 
 fn finish_push(
     db: &mut Connection,
+    profile: &str,
     repository: &str,
     id: i64,
     updates: &[RefUpdate],
@@ -816,7 +853,7 @@ fn finish_push(
         "UPDATE push_records SET accepted = 1, git_pid = NULL WHERE id = ?1",
         [id],
     )?;
-    apply_refs(&tx, repository, updates)?;
+    apply_refs(&tx, profile, repository, updates)?;
     tx.execute("INSERT INTO push_outbox VALUES (?1, 'index')", [id])?;
     if notify {
         tx.execute("INSERT INTO push_outbox VALUES (?1, 'notify')", [id])?;
