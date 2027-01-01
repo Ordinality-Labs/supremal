@@ -828,13 +828,14 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
 #[test]
 fn notifications_api_paginates_filters_unread_acks_and_streams_redacted_sse() {
     let db = Database::new();
+    let secret = concat!("ghp_", "1234567890abcdefghijklmnop1234567890");
     let mut store = SqliteStore::open(&db.0).unwrap();
     store
         .record_notification_if_new(
             "github:github.com:42",
             "new_incident",
             "inc:1",
-            "Main broken with ghp_1234567890abcdefghijklmnop1234567890",
+            &format!("Main broken with {secret}"),
             1_000,
         )
         .unwrap();

@@ -336,11 +336,11 @@ mod tests {
             Arc::clone(&backend) as Arc<dyn DesktopBackend>,
             Duration::from_millis(500),
         );
+        let secret = concat!("ghp_", "1234567890abcdefghijklmnop1234567890");
         notifier.send(&Notification {
             kind: NotifyKind::NewIncident,
             key: "inc:1".into(),
-            summary: "Main broken\nwith ghp_1234567890abcdefghijklmnop1234567890 and \u{202E}evil"
-                .into(),
+            summary: format!("Main broken\nwith {secret} and \u{202E}evil"),
         });
         notifier.shutdown();
 

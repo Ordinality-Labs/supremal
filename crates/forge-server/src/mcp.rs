@@ -990,13 +990,14 @@ mod tests {
 
         let db = std::env::temp_dir().join(format!("sup-mcp-notif-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&db);
+        let secret = concat!("ghp_", "1234567890abcdefghijklmnop1234567890");
         let mut store = SqliteStore::open(&db).unwrap();
         store
             .record_notification_if_new(
                 "github:github.com:42",
                 "new_decision",
                 "dec:99",
-                "Approve fix with ghp_1234567890abcdefghijklmnop1234567890",
+                &format!("Approve fix with {secret}"),
                 1_000,
             )
             .unwrap();

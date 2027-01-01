@@ -14,13 +14,14 @@ fn cli_notifications_lists_filters_unread_and_acknowledges() {
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("supremal.db");
 
+    let secret = concat!("ghp_", "1234567890abcdefghijklmnop1234567890");
     let mut store = SqliteStore::open(&db).unwrap();
     store
         .record_notification_if_new(
             "github:github.com:42",
             "new_incident",
             "inc:77",
-            "Main broken by #77 with ghp_1234567890abcdefghijklmnop1234567890",
+            &format!("Main broken by #77 with {secret}"),
             1_000,
         )
         .unwrap();

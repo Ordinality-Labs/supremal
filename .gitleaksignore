@@ -1,0 +1,7 @@
+# Synthetic redaction test fixtures from prior commit eb67733dabfd8a820c92d5779fd8b3aead37c41a
+# (replaced by concat! in the subsequent commit; ignored here because branch history is fast-forward-only)
+eb67733dabfd8a820c92d5779fd8b3aead37c41a:crates/forge-cli/tests/notifications.rs:github-pat:23
+eb67733dabfd8a820c92d5779fd8b3aead37c41a:crates/forge-server/src/desktop_notify.rs:github-pat:342
+eb67733dabfd8a820c92d5779fd8b3aead37c41a:crates/forge-server/src/mcp.rs:github-pat:999
+eb67733dabfd8a820c92d5779fd8b3aead37c41a:crates/forge-server/src/api/tests.rs:github-pat:837
+eb67733dabfd8a820c92d5779fd8b3aead37c41a:crates/forge-server/src/service.rs:github-pat:667

@@ -651,6 +651,7 @@ mod tests {
         let mut store = SqliteStore::open(profile.database()).unwrap();
         store.activate_account(&account).unwrap();
 
+        let secret = concat!("ghp_", "1234567890abcdefghijklmnop1234567890");
         for batch in 0..100 {
             store
                 .append_observation(&ObservationInput {
@@ -664,7 +665,7 @@ mod tests {
                     payload: serde_json::json!({
                         "event": "new_incident",
                         "dedup_key": "ratchet:4568",
-                        "summary": "Main broken by #4568 with token ghp_1234567890abcdefghijklmnop1234567890"
+                        "summary": format!("Main broken by #4568 with token {secret}")
                     })
                     .to_string(),
                 })
