@@ -228,6 +228,7 @@ mod tests {
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
 
     use forge_store::sha256_hex;
     use forge_store_conformance::{
@@ -241,6 +242,7 @@ mod tests {
         vault_dir: PathBuf,
         #[cfg(target_os = "linux")]
         shim_path: PathBuf,
+        lock: Arc<Mutex<()>>,
     }
 
     impl IsolatedSystemBackend {
@@ -317,6 +319,7 @@ esac
                 vault_dir,
                 #[cfg(target_os = "linux")]
                 shim_path,
+                lock: Arc::new(Mutex::new(())),
             })
         }
 
@@ -327,8 +330,8 @@ esac
             cmd
         }
 
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         pub(super) fn load_secret(&self, key: &str) -> Result<Option<String>, StoreError> {
+            let _guard = self.lock.lock().map_err(|_| unavailable())?;
             let path = self.vault_dir.join(key);
             match fs::read_to_string(&path) {
                 Ok(secret) => Ok(Some(secret)),
@@ -337,25 +340,32 @@ esac
             }
         }
 
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         pub(super) fn store_secret(&self, key: &str, token: &str) -> Result<(), StoreError> {
+            static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+            let _guard = self.lock.lock().map_err(|_| unavailable())?;
             let tmp = self.vault_dir.join(format!(
-                ".tmp-{}-{}",
+                ".tmp-{}-{}-{}",
                 sha256_hex(key.as_bytes()),
-                std::process::id()
+                std::process::id(),
+                NEXT_TMP.fetch_add(1, Ordering::Relaxed),
             ));
-            fs::write(&tmp, token.as_bytes()).map_err(|_| unavailable())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
-                    .map_err(|_| unavailable())?;
+            let write_result = (|| -> io::Result<()> {
+                fs::write(&tmp, token.as_bytes())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+                }
+                fs::rename(&tmp, self.vault_dir.join(key))
+            })();
+            if write_result.is_err() {
+                let _ = fs::remove_file(&tmp);
             }
-            fs::rename(&tmp, self.vault_dir.join(key)).map_err(|_| unavailable())
+            write_result.map_err(|_| unavailable())
         }
 
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         pub(super) fn delete_secret(&self, key: &str) -> Result<(), StoreError> {
+            let _guard = self.lock.lock().map_err(|_| unavailable())?;
             match fs::remove_file(self.vault_dir.join(key)) {
                 Ok(()) => Ok(()),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -529,5 +539,39 @@ esac
         let changed = secrets_suite(&IsolatedSystemSecretFixture::new(), SuiteConfig::new(43));
         assert!(changed.passed(), "{}", changed.to_json());
         assert_ne!(report.workload_digest(), changed.workload_digest());
+    }
+
+    #[test]
+    fn isolated_file_vault_handles_concurrent_store_races() {
+        let fixture = IsolatedSystemSecretFixture::new();
+        for round in 0..20 {
+            let key = format!("raced-key-{round}");
+            let barrier = Barrier::new(4);
+            let outcomes: Vec<Result<(), StoreError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..4)
+                    .map(|idx| {
+                        let backend = fixture.backend.clone();
+                        let barrier = &barrier;
+                        let key = &key;
+                        scope.spawn(move || {
+                            barrier.wait();
+                            backend.store_secret(key, &format!("secret-value-{round}-{idx}"))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap())
+                    .collect()
+            });
+            for outcome in outcomes {
+                outcome.unwrap();
+            }
+            let stored = fixture.backend.load_secret(&key).unwrap().unwrap();
+            assert!(stored.starts_with(&format!("secret-value-{round}-")));
+            assert!(fixture.backend.verify_protected(&key, &stored).unwrap());
+            fixture.backend.delete_secret(&key).unwrap();
+            assert!(fixture.backend.load_secret(&key).unwrap().is_none());
+        }
     }
 }
