@@ -461,6 +461,20 @@ const EXPORT_TABLES: &[TableSpec] = &[
         order_by: "repo_id, ref_name",
         autoincrement_col: None,
     },
+    TableSpec {
+        name: "service_checkpoints",
+        columns: &[
+            "singleton",
+            "last_poll_ms",
+            "last_observation_seq",
+            "status",
+            "last_error",
+            "endpoints_contacted",
+            "updated_at_ms",
+        ],
+        order_by: "singleton",
+        autoincrement_col: None,
+    },
 ];
 
 fn mirror_table(name: &str) -> bool {

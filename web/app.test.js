@@ -345,12 +345,28 @@ function keyboardFixture(t, views = { landing, trunk }) {
   document.querySelectorAll = selector => selector === '[role="tab"]' ? tabs : [];
   document.getElementById = id => elements.get(id) ?? null;
   document.createElement = () => new Element();
+  const eventSources = [];
+  class MockEventSource {
+    constructor(url) {
+      this.url = url;
+      this.listeners = new Map();
+      this.closed = false;
+      eventSources.push(this);
+    }
+    addEventListener(type, callback) { this.listeners.set(type, callback); }
+    emit(type, data = {}) { this.listeners.get(type)?.({ data: JSON.stringify(data) }); }
+    close() { this.closed = true; }
+  }
   const fetch = async url => {
     calls.push(url);
-    const key = url.startsWith("/api/repos?") ? "repositories" : url.split("/").at(-1);
+    const key = url.startsWith("/api/v1/repos?") || url.startsWith("/api/repos?")
+      ? "repositories"
+      : url === "/api/v1/report/landing"
+        ? "landing"
+        : url.split("/").at(-1);
     return { ok: !fail, json: async () => structuredClone(views[key] ?? null) };
   };
-  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine: true }, fetch })) {
+  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine: true }, fetch, EventSource: MockEventSource })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
@@ -358,7 +374,7 @@ function keyboardFixture(t, views = { landing, trunk }) {
   tabs[0].focus();
   start();
   return {
-    get: document.getElementById, document, skip, calls, location,
+    get: document.getElementById, document, skip, calls, location, eventSources,
     makeEditable: () => new Element("", document, true),
     rejectNext: () => { fail = true; },
     settle: () => new Promise(resolve => setImmediate(resolve)),
@@ -467,7 +483,13 @@ test("view shortcuts, refresh, UTC, and skip work without stealing editing keys"
   await settle();
   assert.match(live.textContent, /Could not refresh Trunk observations\. Offline\. Showing last-known observations/);
   assert.match(get("trunk-panel").querySelector(".view-status").innerHTML, /Offline.*Retry/);
-  assert.deepEqual(calls, ["/api/v1/views/landing", ...Array(3).fill("/api/v1/views/trunk")]);
+  assert.deepEqual(calls, [
+    "/api/v1/trunk", "/api/v1/next", "/api/v1/incidents", "/api/v1/report/landing",
+    "/api/v1/trunk", "/api/v1/incidents",
+    "/api/v1/trunk", "/api/v1/incidents",
+    "/api/v1/trunk", "/api/v1/incidents",
+  ]);
+  assert.ok(calls.every(url => !url.startsWith("/api/v1/views/")));
   key(document.activeElement, "k", { metaKey: true });
   const search = get("command-search");
   assert.equal(document.activeElement, search);
@@ -491,7 +513,7 @@ test("Reviews is reachable with a keyboard shortcut and announces a missing diff
   assert.equal(skip.href, "#reviews-panel");
   assert.equal(get("live-announcer").textContent, "Reviews view");
   await settle();
-  assert.equal(calls.at(-1), "/api/v1/views/reviews");
+  assert.equal(calls.at(-1), "/api/v1/reviews");
   assert.equal(get("live-announcer").textContent, "Reviews observations loaded. No review diff available.");
 });
 
@@ -515,7 +537,7 @@ test("refresh preserves the Reviews workspace when the comparison has not change
   scroller.scrollTop = 28;
   key(tab, "r");
   await settle();
-  assert.equal(calls.at(-1), "/api/v1/views/reviews");
+  assert.equal(calls.at(-1), "/api/v1/reviews");
   assert.equal(get("live-announcer").textContent, "Reviews observations refreshed.");
   assert.equal(nodes(root, el => el.tagName === "select")[0], select);
   assert.equal(select.value, "1");
@@ -763,4 +785,100 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     t.diagnostic(`${name} DOM projection p95: ${p95.toFixed(1)} ms`);
     assert.ok(p95 < 1000);
   }
+});
+
+test("live API envelopes render Landing and Trunk with zero /api/v1/views/* calls and refresh on SSE", async t => {
+  const views = {
+    trunk: {
+      schema: "ordinality.forge.v1",
+      command: "trunk",
+      ok: true,
+      data: {
+        health: "broken",
+        host_gate: "failing",
+        repository: "Ordinality-Labs/supremal",
+        branch: "main",
+        commit: "deadbeef1234",
+        passed: 1,
+        failed: 1,
+        not_evaluated: 0,
+        age: 1_700_000_000_000,
+        checks: [
+          { name: "ci/build", verdict: "pass", account: "octo", repository: "Ordinality-Labs/supremal", age: 1_700_000_000_000 },
+          { name: "ci/test", verdict: "fail", account: "octo", repository: "Ordinality-Labs/supremal", age: 1_700_000_000_000 },
+        ],
+      },
+    },
+    next: {
+      schema: "ordinality.forge.v1",
+      command: "next",
+      ok: true,
+      data: {
+        items: [{
+          id: "Ordinality-Labs/supremal#42",
+          change: "#42",
+          repository: "Ordinality-Labs/supremal",
+          account: "octo",
+          step: "repair_change",
+          reason_code: "own_check_failed",
+          reason: "Fix failing check ci/test",
+          age: 1_700_000_000_000,
+        }],
+        total: 1,
+        shown: 1,
+        partial: false,
+      },
+    },
+    incidents: {
+      schema: "ordinality.forge.v1",
+      command: "incident",
+      ok: true,
+      data: {
+        open_incidents: [{
+          id: "trunk:Ordinality-Labs/supremal:ci/test",
+          check: "ci/test",
+          status: "open",
+          repository: "Ordinality-Labs/supremal",
+          account: "octo",
+          culprit_landing: "deadbeef1234",
+          reason: "ci/test failed on trunk",
+          age: 1_700_000_000_000,
+        }],
+        items: [{
+          id: "trunk:Ordinality-Labs/supremal:ci/test",
+          check: "ci/test",
+          status: "open",
+          repository: "Ordinality-Labs/supremal",
+          account: "octo",
+          culprit_landing: "deadbeef1234",
+          reason: "ci/test failed on trunk",
+          age: 1_700_000_000_000,
+        }],
+      },
+    },
+    landing: {
+      schema: "ordinality.forge.v1",
+      command: "report landing",
+      ok: true,
+      data: { measured_changes: 1, largest_cause: "ci_wait" },
+    },
+  };
+  const { get, calls, eventSources, settle } = keyboardFixture(t, views);
+  await settle();
+  assert.equal(eventSources.length, 1);
+  assert.equal(eventSources[0].url, "/api/v1/events");
+  assert.ok(calls.every(url => !url.startsWith("/api/v1/views/")));
+  assert.match(get("landing-panel").querySelector(".content").innerHTML, /deadbeef1234/);
+  assert.match(get("landing-panel").querySelector(".content").innerHTML, /#42/);
+
+  // Update trunk to working and emit an SSE observation event; active tab auto-refreshes.
+  views.trunk.data.health = "working";
+  views.trunk.data.commit = "cafebabe5678";
+  views.incidents.data.open_incidents = [];
+  const beforeCount = calls.length;
+  eventSources[0].emit("observation", { seq: 2 });
+  await settle();
+  assert.ok(calls.length > beforeCount);
+  assert.ok(calls.every(url => !url.startsWith("/api/v1/views/")));
+  assert.match(get("landing-panel").querySelector(".content").innerHTML, /cafebabe5678/);
 });

@@ -104,10 +104,10 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
     if values.len() != claims::arguments(command).len() {
         return Err(Usage);
     }
-    let mut store =
-        SqliteStore::open_claims(store.unwrap_or(DEFAULT_STORE_PATH)).map_err(|_| Store)?;
+    let store_path = store.unwrap_or(DEFAULT_STORE_PATH);
+    let mut store = SqliteStore::open_claims(store_path).map_err(|_| Store)?;
     if command == "mcp" {
-        let session = ClaimSession::new(store, actor);
+        let session = ClaimSession::new(store, actor).with_store_path(store_path);
         let mut session = if let Some(path) = events {
             session.with_why_replay(WhyReplay::load(Path::new(path)).map_err(|_| Store)?)
         } else {

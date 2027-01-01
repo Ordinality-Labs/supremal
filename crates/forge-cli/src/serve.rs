@@ -87,14 +87,18 @@ pub fn run(args: &[String]) -> ExitCode {
     };
     let address = server.local_addr();
     let token = server.session_token();
+    let ui_url = server.ui_url();
     if json {
         emit_json(
             "serve",
             true,
-            &json!({"address":address.to_string(), "session_token":token}).to_string(),
+            &json!({"address":address.to_string(), "session_token":token, "ui_url": ui_url})
+                .to_string(),
         );
     } else {
-        println!("Supremal API: http://{address}/api/v1\nSession token: {token}");
+        println!(
+            "Supremal API: http://{address}/api/v1\nSupremal UI: {ui_url}\nSession token: {token}"
+        );
     }
     if let Err(error) = io::stdout().flush().and_then(|()| server.wait()) {
         eprintln!("sup serve: {error}");

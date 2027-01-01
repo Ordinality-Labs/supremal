@@ -1,4 +1,5 @@
 use std::env;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use forge_server::views::{self, redact_secrets};
@@ -297,14 +298,36 @@ fn cmd_init(json: bool) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
+fn configured_store_path() -> PathBuf {
+    SqliteStore::configured_path().unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH))
+}
+
+fn open_store_readonly() -> Option<SqliteStore> {
+    let path = configured_store_path();
+    if !path.exists() {
+        return None;
+    }
+    SqliteStore::open_readonly(&path).ok()
+}
+
 fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
-    let response = views::trunk();
-    let health = response["data"]["health"].as_str().expect("trunk health");
-    let host_gate = response["data"]["host_gate"].as_str().expect("host gate");
+    let response = open_store_readonly()
+        .and_then(|store| views::trunk_from_store(&store).ok())
+        .unwrap_or_else(views::trunk);
+    let health = response["data"]["health"].as_str().unwrap_or("unknown");
+    let host_gate = response["data"]["host_gate"].as_str().unwrap_or("unknown");
+    let reason = response["data"]["reason"]
+        .as_str()
+        .unwrap_or("no_observations");
     if json {
         println!("{response}");
     } else {
-        println!("Trunk: {health} (host gate: {host_gate}, reason: no observations yet)");
+        let display_reason = if reason == "no_observations" {
+            "no observations yet"
+        } else {
+            reason
+        };
+        println!("Trunk: {health} (host gate: {host_gate}, reason: {display_reason})");
     }
     ExitCode::from(if fail_on_broken && health == "broken" {
         EXIT_FAILED
@@ -314,7 +337,9 @@ fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
 }
 
 fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
-    let response = views::next(limit);
+    let response = open_store_readonly()
+        .and_then(|store| views::next_from_store(&store, limit, None).ok())
+        .unwrap_or_else(|| views::next(limit));
     let data = &response["data"];
     if json {
         println!("{response}");
@@ -323,6 +348,14 @@ fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
             "Next steps: {} of {} open changes (partial: {}).",
             data["shown"], data["total"], data["partial"]
         );
+        if let Some(items) = data["items"].as_array() {
+            for item in items {
+                let change = item["change"].as_str().unwrap_or("?");
+                let step = item["step"].as_str().unwrap_or("unknown");
+                let reason = item["reason"].as_str().unwrap_or("");
+                println!("  {change}: {step} ({reason})");
+            }
+        }
     }
     ExitCode::from(if response["ok"] == true {
         EXIT_OK
@@ -350,35 +383,89 @@ fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
         return ExitCode::from(EXIT_UNREADABLE);
     }
 
+    let response = open_store_readonly()
+        .and_then(|store| views::why_from_store(&store, raw_change).ok())
+        .unwrap_or_else(|| views::why(raw_change));
     if json {
-        println!("{}", views::why(raw_change));
+        println!("{response}");
     } else {
-        println!(
-            "Change {}: unknown (data_missing_or_stale — no observations recorded yet).",
-            redact_secrets(raw_change)
-        );
+        let data = &response["data"];
+        let change = data["change"].as_str().unwrap_or(raw_change);
+        let step = data["step"].as_str().unwrap_or("unknown");
+        let reason_code = data["reason_code"]
+            .as_str()
+            .unwrap_or("data_missing_or_stale");
+        if step == "unknown" && reason_code == "data_missing_or_stale" {
+            println!(
+                "Change {}: unknown (data_missing_or_stale — no observations recorded yet).",
+                redact_secrets(change)
+            );
+        } else {
+            let do_not_push = data["do_not_push"].as_bool().unwrap_or(false);
+            println!(
+                "Change {}: {} ({}{}).",
+                redact_secrets(change),
+                step,
+                reason_code,
+                if do_not_push { ", do not push" } else { "" }
+            );
+        }
     }
     ExitCode::from(EXIT_OK)
 }
 
 fn cmd_incident(json: bool) -> ExitCode {
+    let response = open_store_readonly()
+        .and_then(|store| views::incidents_from_store(&store, None, None).ok())
+        .unwrap_or_else(views::incidents);
     if json {
-        println!("{}", views::incidents());
+        println!("{response}");
     } else {
-        println!("Open incidents: none.");
+        let items = response["data"]["open_incidents"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if items.is_empty() {
+            println!("Open incidents: none.");
+        } else {
+            println!("Open incidents: {}", items.len());
+            for inc in items {
+                let id = inc["id"].as_str().unwrap_or("unknown");
+                let check = inc["check"].as_str().unwrap_or("unknown");
+                let reason = inc["reason"].as_str().unwrap_or("");
+                println!("  {id}: {check} ({reason})");
+            }
+        }
     }
     ExitCode::from(EXIT_OK)
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {
+    let store_path = configured_store_path();
     let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
     let config = StorageConfig::load(&data_root);
     let backup = forge_store::backup::BackupState::load_optional(&data_root);
-    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
+    let response = views::doctor_from_store(
+        Some(store_path.as_path()),
+        forge_store::queue_pause_warnings(),
+        config.as_ref(),
+        backup,
+    );
     if json {
         println!("{response}");
     } else {
-        println!("Doctor (telemetry: off, endpoints contacted: none)");
+        let endpoints = response["data"]["endpoints_contacted"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "none".to_owned());
+        println!("Doctor (telemetry: off, endpoints contacted: {endpoints})");
         for finding in response["data"]["findings"]
             .as_array()
             .expect("doctor findings")
@@ -409,14 +496,29 @@ fn cmd_doctor(json: bool) -> ExitCode {
 }
 
 fn cmd_report_landing(json: bool) -> ExitCode {
+    let response = open_store_readonly()
+        .and_then(|store| views::landing_report_from_store(&store).ok())
+        .unwrap_or_else(views::landing_report);
     if json {
-        emit_json("report landing", true, views::LANDING_REPORT_DATA);
-    } else {
-        println!("Landing report: no observations recorded yet.");
-        println!("  largest_cause: none");
-        println!(
-            "  caveat: Concurrent waiting overlaps across changes and must not be read as working hours or proven savings."
+        emit_json(
+            "report landing",
+            response["ok"] == true,
+            &response["data"].to_string(),
         );
+    } else {
+        let data = &response["data"];
+        let measured = data["measured_changes"].as_u64().unwrap_or(0);
+        let largest = data["largest_cause"].as_str().unwrap_or("none");
+        let caveat = data["caveat"].as_str().unwrap_or(
+            "Concurrent waiting overlaps across changes and must not be read as working hours or proven savings.",
+        );
+        if measured == 0 {
+            println!("Landing report: no observations recorded yet.");
+        } else {
+            println!("Landing report: {measured} measured changes.");
+        }
+        println!("  largest_cause: {largest}");
+        println!("  caveat: {caveat}");
         println!(
             "  limits: agent start time unknown; commit times stand in for push times; review timing unmeasured when absent."
         );

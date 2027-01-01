@@ -113,6 +113,14 @@ pub struct CachedRepository {
     pub payload: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryBinding {
+    pub provider: String,
+    pub instance: String,
+    pub repository: String,
+    pub account: AccountId,
+}
+
 impl SqliteStore {
     pub fn prepare_account_credential(
         &mut self,
@@ -186,6 +194,35 @@ impl SqliteStore {
         tx.execute("DELETE FROM repository_cache WHERE account = ?1", [&id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn list_bound_repositories(&self) -> Result<Vec<RepositoryBinding>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT b.provider, b.instance, b.repository, b.account
+               FROM repository_bindings b
+               JOIN profile_accounts a ON a.id = b.account
+              WHERE a.active = 1
+              ORDER BY b.provider ASC, b.instance ASC, b.repository ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (provider, instance, repository, account_id) = row?;
+            let account = stored_id(&account_id)?;
+            Ok(RepositoryBinding {
+                provider,
+                instance,
+                repository,
+                account,
+            })
+        })
+        .collect()
     }
 
     pub fn bind_repository(

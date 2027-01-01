@@ -16,12 +16,12 @@ mod snapshot;
 mod tests;
 mod token;
 
-const INDEX: &str = include_str!("../../../web/index.html");
-const TOKENS: &str = include_str!("../../../docs/prototypes/tokens.css");
-const CSS: &str = include_str!("../../../web/app.css");
-const MESSAGES: &str = include_str!("../../../web/messages.js");
-const SCRIPT: &str = include_str!("../../../web/app.js");
-const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+pub(crate) const INDEX: &str = include_str!("../../../web/index.html");
+pub(crate) const TOKENS: &str = include_str!("../../../docs/prototypes/tokens.css");
+pub(crate) const CSS: &str = include_str!("../../../web/app.css");
+pub(crate) const MESSAGES: &str = include_str!("../../../web/messages.js");
+pub(crate) const SCRIPT: &str = include_str!("../../../web/app.js");
+pub(crate) const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +262,10 @@ pub struct WebServer {
     trunk: String,
     diff: String,
     views: String,
+    api_trunk: String,
+    api_next: String,
+    api_incidents: String,
+    api_landing_report: String,
 }
 
 impl WebServer {
@@ -281,6 +285,10 @@ impl WebServer {
         let session_token = token::generate()?;
         let session_cookie_name = format!("sup_session_{}", address.port());
         let payload = views.to_json();
+        let api_trunk = snapshot_to_api_trunk(&payload).to_string();
+        let api_next = snapshot_to_api_next(&payload).to_string();
+        let api_incidents = snapshot_to_api_incidents(&payload).to_string();
+        let api_landing_report = crate::views::landing_report().to_string();
         Ok(Self {
             listener,
             port: address.port(),
@@ -293,6 +301,10 @@ impl WebServer {
             trunk: payload["trunk"].to_string(),
             diff: payload["diff"].to_string(),
             views: payload.to_string(),
+            api_trunk,
+            api_next,
+            api_incidents,
+            api_landing_report,
         })
     }
 
@@ -446,7 +458,14 @@ impl WebServer {
             "/app.js" => ("text/javascript; charset=utf-8", SCRIPT),
             "/api/v1/views/landing" => ("application/json", self.landing.as_str()),
             "/api/v1/views/trunk" => ("application/json", self.trunk.as_str()),
-            "/api/v1/views/reviews" | "/api/diff" => ("application/json", self.diff.as_str()),
+            "/api/v1/views/reviews" | "/api/diff" | "/api/v1/reviews" => {
+                ("application/json", self.diff.as_str())
+            }
+            "/api/v1/trunk" => ("application/json", self.api_trunk.as_str()),
+            "/api/v1/next" => ("application/json", self.api_next.as_str()),
+            "/api/v1/incidents" => ("application/json", self.api_incidents.as_str()),
+            "/api/v1/report/landing" => ("application/json", self.api_landing_report.as_str()),
+            "/api/v1/events" => ("text/event-stream", ""),
             "/api/views" => ("application/json", self.views.as_str()),
             _ => return ("404 Not Found", TEXT, "Not found.", false),
         };
@@ -477,3 +496,90 @@ const UNAUTHORIZED: Response<'static> = (
     "Open the Supremal URL printed at startup.",
     false,
 );
+
+fn snapshot_to_api_trunk(payload: &Value) -> Value {
+    let landing = &payload["landing"];
+    let trunk = &payload["trunk"];
+    let summary = &landing["trunk"];
+    crate::views::envelope(
+        "trunk",
+        true,
+        json!({
+            "health": summary.get("verdict").cloned().unwrap_or(json!("unknown")),
+            "host_gate": "unknown",
+            "branch": summary.get("branch").cloned().unwrap_or(Value::Null),
+            "commit": summary.get("commit").cloned().unwrap_or(Value::Null),
+            "passed": summary.get("passed").cloned().unwrap_or(json!(0)),
+            "failed": summary.get("failed").cloned().unwrap_or(json!(0)),
+            "not_evaluated": summary.get("not_evaluated").cloned().unwrap_or(json!(0)),
+            "age": summary.get("age").cloned().unwrap_or(Value::Null),
+            "checks": trunk.get("checks").cloned().unwrap_or(json!([])),
+            "exposure": trunk.get("exposure").cloned().unwrap_or(json!([])),
+            "data_status": landing.get("data_status").cloned().unwrap_or(json!("empty")),
+            "missing_sources": landing.get("missing_sources").cloned().unwrap_or(json!([])),
+            "reason": if landing.get("data_status").and_then(Value::as_str) == Some("empty") {
+                "no_observations"
+            } else {
+                "snapshot"
+            },
+        }),
+    )
+}
+
+fn snapshot_to_api_next(payload: &Value) -> Value {
+    let mut items = Vec::new();
+    if let Some(groups) = payload["landing"]["groups"].as_array() {
+        for group in groups {
+            let bucket = group
+                .get("bucket")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if let Some(changes) = group.get("changes").and_then(Value::as_array) {
+                for change in changes {
+                    items.push(json!({
+                        "change": change.get("change").cloned().unwrap_or(Value::Null),
+                        "account": change.get("account").cloned().unwrap_or(Value::Null),
+                        "repository": change.get("repository").cloned().unwrap_or(Value::Null),
+                        "reason": change.get("reason").cloned().unwrap_or(Value::Null),
+                        "age": change.get("age").cloned().unwrap_or(Value::Null),
+                        "step": bucket,
+                    }));
+                }
+            }
+        }
+    }
+    let total = items.len();
+    crate::views::envelope(
+        "next",
+        true,
+        json!({
+            "items": items,
+            "total": total,
+            "shown": total,
+            "partial": false,
+            "next_cursor": null,
+            "has_more": false,
+        }),
+    )
+}
+
+fn snapshot_to_api_incidents(payload: &Value) -> Value {
+    let open = payload["landing"]["open_incident"]
+        .as_object()
+        .map(|_| vec![payload["landing"]["open_incident"].clone()])
+        .unwrap_or_default();
+    let breakages = payload["trunk"]["breakages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    crate::views::envelope(
+        "incident",
+        true,
+        json!({
+            "open_incidents": open,
+            "items": breakages,
+            "next_cursor": null,
+            "has_more": false,
+        }),
+    )
+}

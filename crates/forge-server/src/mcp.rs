@@ -6,6 +6,7 @@
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 
 use forge_core::claim::Actor;
 use forge_core::packet::redact_secrets;
@@ -14,12 +15,13 @@ use forge_core::rehearsal::{
     DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
     UnrehearsedReason, advise_rehearsal,
 };
+use forge_store::SqliteStore;
 use forge_store::claim::ClaimStore;
 use serde_json::{Value, json};
 
-use crate::claims;
 use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name};
 use crate::why::{WhyReplay, render_change_json, unknown};
+use crate::{claims, views};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -114,29 +116,72 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
 
 /// Dispatch one read-only MCP tool call and return its `ordinality.forge.v1` JSON.
 pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
-    dispatch_with_replay(name, request_json, None)
+    dispatch_with_context(name, request_json, None, None)
 }
 
+/// Dispatch one read-only MCP tool call backed by a local SQLite store.
+pub fn dispatch_tool_with_store(
+    name: &str,
+    request_json: &str,
+    store_path: &Path,
+) -> Result<String, String> {
+    dispatch_with_context(name, request_json, None, Some(store_path))
+}
+
+#[cfg(test)]
 fn dispatch_with_replay(
     name: &str,
     request_json: &str,
     replay: Option<&WhyReplay>,
 ) -> Result<String, String> {
+    dispatch_with_context(name, request_json, replay, None)
+}
+
+fn dispatch_with_context(
+    name: &str,
+    request_json: &str,
+    replay: Option<&WhyReplay>,
+    store_path: Option<&Path>,
+) -> Result<String, String> {
+    let open_store = || store_path.and_then(|path| SqliteStore::open_readonly(path).ok());
     match name {
-        "forge_trunk" => Ok(format!(
-            r#"{{"schema":"{SCHEMA}","command":"trunk","ok":true,"data":{{"health":"unknown","host_gate":"unknown","checks":[],"reason":"no_observations"}}}}"#
-        )),
-        "forge_next" => Ok(format!(
-            r#"{{"schema":"{SCHEMA}","command":"next","ok":true,"data":{{"items":[],"total":0,"shown":0,"partial":false}}}}"#
-        )),
+        "forge_trunk" => {
+            if let Some(store) = open_store()
+                && let Ok(value) = views::trunk_from_store(&store)
+            {
+                return Ok(value.to_string());
+            }
+            Ok(format!(
+                r#"{{"schema":"{SCHEMA}","command":"trunk","ok":true,"data":{{"health":"unknown","host_gate":"unknown","checks":[],"reason":"no_observations"}}}}"#
+            ))
+        }
+        "forge_next" => {
+            if let Some(store) = open_store()
+                && let Ok(value) = views::next_from_store(&store, None, None)
+            {
+                return Ok(value.to_string());
+            }
+            Ok(format!(
+                r#"{{"schema":"{SCHEMA}","command":"next","ok":true,"data":{{"items":[],"total":0,"shown":0,"partial":false}}}}"#
+            ))
+        }
         "forge_why" => {
             let request = serde_json::from_str::<Value>(request_json).unwrap_or_default();
             let change = request["params"]["arguments"]["change"]
                 .as_str()
                 .or_else(|| request["change"].as_str())
                 .unwrap_or_default();
-            let explanation =
-                replay.map_or_else(|| unknown(change), |replay| replay.explain(change));
+            if let Some(replay) = replay {
+                let explanation = replay.explain(change);
+                return Ok(render_change_json(&explanation));
+            }
+            if let Some(store) = open_store()
+                && let Ok(value) = views::why_from_store(&store, change)
+                && value["data"]["reason_code"].as_str() != Some("data_missing_or_stale")
+            {
+                return Ok(value.to_string());
+            }
+            let explanation = unknown(change);
             Ok(render_change_json(&explanation))
         }
         "forge_packet" => {
@@ -159,6 +204,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(reader: R, writer: W) -> std::io::Resul
 /// neither actor identity nor role can be supplied by tool arguments.
 pub struct ClaimSession<'a> {
     store: ClaimStore,
+    store_path: Option<PathBuf>,
     actor: Actor<'a>,
     why_replay: Option<WhyReplay>,
 }
@@ -167,9 +213,15 @@ impl<'a> ClaimSession<'a> {
     pub fn new(store: ClaimStore, actor: Actor<'a>) -> Self {
         Self {
             store,
+            store_path: None,
             actor,
             why_replay: None,
         }
+    }
+
+    pub fn with_store_path(mut self, path: impl AsRef<Path>) -> Self {
+        self.store_path = Some(path.as_ref().to_path_buf());
+        self
     }
 
     pub fn with_why_replay(mut self, replay: WhyReplay) -> Self {
@@ -234,7 +286,12 @@ impl<'a> ClaimSession<'a> {
                     let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
                     (envelope.to_string(), !ok)
                 } else {
-                    match dispatch_with_replay(name, line, self.why_replay.as_ref()) {
+                    match dispatch_with_context(
+                        name,
+                        line,
+                        self.why_replay.as_ref(),
+                        self.store_path.as_deref(),
+                    ) {
                         Ok(data) => (data, false),
                         Err(error) => (error, true),
                     }

@@ -16,11 +16,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ctutils::CtEq;
+use forge_connect::model::TRUNK_POLL_INTERVAL_MS;
 use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
 use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
-use crate::{claims, views};
+use crate::{claims, ingest, views, web};
 use http::{Fault, Request, Result, decode};
 
 pub use actions::ActionIdentity;
@@ -36,15 +37,17 @@ pub struct Server {
     addr: SocketAddr,
     state: Arc<State>,
     thread: Option<JoinHandle<io::Result<()>>>,
+    ingest_thread: Option<JoinHandle<()>>,
 }
 
 struct State {
     host: String,
     origin: String,
     token: String,
+    session_cookie_name: String,
     db: PathBuf,
     storage: StorageConfig,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     actions: Option<actions::Actions>,
 }
 
@@ -63,7 +66,28 @@ impl Server {
         Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
     }
 
+    /// Bind a server with a custom background ingestion source and poll interval.
+    pub fn bind_with_ingestion(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        source: Box<dyn ingest::IngestionSource>,
+        poll_interval_ms: u64,
+    ) -> io::Result<Self> {
+        Self::start_with_ingestion(addr, db.as_ref(), None, source, poll_interval_ms)
+    }
+
     fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
+        let source = Box::new(ingest::LiveConnectorSource::new(db.to_path_buf()));
+        Self::start_with_ingestion(addr, db, actions, source, TRUNK_POLL_INTERVAL_MS)
+    }
+
+    fn start_with_ingestion(
+        addr: SocketAddr,
+        db: &Path,
+        actions: Option<actions::Actions>,
+        source: Box<dyn ingest::IngestionSource>,
+        poll_interval_ms: u64,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -84,15 +108,23 @@ impl Server {
                 token
             });
         drop(SqliteStore::open(db).map_err(io::Error::other)?);
+        let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(State {
             host: addr.to_string(),
             origin: format!("http://{addr}"),
             token,
+            session_cookie_name: format!("sup_session_{}", addr.port()),
             db: db.to_owned(),
             storage,
-            stop: AtomicBool::new(false),
+            stop: Arc::clone(&stop),
             actions,
         });
+        let ingest_thread = ingest::spawn_ingestion_worker(
+            db.to_owned(),
+            Arc::clone(&stop),
+            source,
+            poll_interval_ms,
+        )?;
         let thread = {
             let state = Arc::clone(&state);
             thread::Builder::new()
@@ -103,6 +135,7 @@ impl Server {
             addr,
             state,
             thread: Some(thread),
+            ingest_thread: Some(ingest_thread),
         })
     }
 
@@ -112,6 +145,10 @@ impl Server {
 
     pub fn session_token(&self) -> &str {
         &self.state.token
+    }
+
+    pub fn ui_url(&self) -> String {
+        format!("http://{}/?token={}", self.addr, self.state.token)
     }
 
     pub fn wait(mut self) -> io::Result<()> {
@@ -124,11 +161,16 @@ impl Server {
     }
 
     fn join(&mut self) -> io::Result<()> {
-        self.thread.take().map_or(Ok(()), |thread| {
+        let api_result = self.thread.take().map_or(Ok(()), |thread| {
             thread
                 .join()
                 .map_err(|_| io::Error::other("API server thread panicked"))?
-        })
+        });
+        self.state.stop.store(true, Ordering::Relaxed);
+        if let Some(ingest_thread) = self.ingest_thread.take() {
+            let _ = ingest_thread.join();
+        }
+        api_result
     }
 }
 
@@ -212,11 +254,43 @@ fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let handled: Result<io::Result<()>> = (|| {
         let (request, buffered) = Request::head(&mut stream)?;
-        check_access(&request, state)?;
+        check_origin(&request, state)?;
         let (path, query) = request
             .target
             .split_once('?')
             .unwrap_or((&request.target, ""));
+        if request.method == "GET" && matches!(path, "/" | "/index.html") && !query.is_empty() {
+            let params = http::Query::parse(query)?;
+            params.only(&["token"])?;
+            let token = params.get("token");
+            if !token.is_some_and(|token| tokens_equal(token, &state.token)) {
+                return Err(Fault::new(
+                    401,
+                    "invalid_token",
+                    "valid session bearer token required",
+                ));
+            }
+            return Ok(http::redirect_with_cookie(
+                &mut stream,
+                "/",
+                &state.session_cookie_name,
+                &state.token,
+                web::CSP,
+            ));
+        }
+        check_token(&request, state)?;
+        if let Some((media, body)) = embedded_asset(path) {
+            if request.method != "GET" {
+                return Err(Fault::new(
+                    405,
+                    "method_not_allowed",
+                    "method not supported on this path",
+                ));
+            }
+            let params = http::Query::parse(query)?;
+            params.only(&[])?;
+            return Ok(http::asset_reply(&mut stream, media, body, web::CSP));
+        }
         let route = contract::route(&request.method, path)?;
         let params = http::Query::parse(query)?;
         if route == contract::Route::Events {
@@ -251,7 +325,35 @@ fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
     }
 }
 
-fn check_access(request: &Request, state: &State) -> Result<()> {
+fn embedded_asset(path: &str) -> Option<(&'static str, &'static str)> {
+    match path {
+        "/" | "/index.html" => Some(("text/html; charset=utf-8", web::INDEX)),
+        "/tokens.css" => Some(("text/css; charset=utf-8", web::TOKENS)),
+        "/app.css" => Some(("text/css; charset=utf-8", web::CSS)),
+        "/messages.js" => Some(("application/javascript; charset=utf-8", web::MESSAGES)),
+        "/app.js" => Some(("application/javascript; charset=utf-8", web::SCRIPT)),
+        _ => None,
+    }
+}
+
+fn tokens_equal(candidate: &str, expected: &str) -> bool {
+    bool::from(candidate.as_bytes().ct_eq(expected.as_bytes()))
+}
+
+fn cookie_token<'a>(request: &'a Request, cookie_name: &str) -> Option<&'a str> {
+    let header = request.header("cookie")?;
+    for pair in header.split(';') {
+        let Some((name, value)) = pair.trim().split_once('=') else {
+            continue;
+        };
+        if name.trim() == cookie_name {
+            return Some(value.trim());
+        }
+    }
+    None
+}
+
+fn check_origin(request: &Request, state: &State) -> Result<()> {
     if request.header("host") != Some(&state.host)
         || request
             .header("origin")
@@ -267,10 +369,17 @@ fn check_access(request: &Request, state: &State) -> Result<()> {
             "request is not from the loopback origin",
         ));
     }
-    let token = request
+    Ok(())
+}
+
+fn check_token(request: &Request, state: &State) -> Result<()> {
+    let bearer = request
         .header("authorization")
         .and_then(|value| value.strip_prefix("Bearer "));
-    if !token.is_some_and(|token| bool::from(token.as_bytes().ct_eq(state.token.as_bytes()))) {
+    let cookie = cookie_token(request, &state.session_cookie_name);
+    let authorized = bearer.is_some_and(|token| tokens_equal(token, &state.token))
+        || cookie.is_some_and(|token| tokens_equal(token, &state.token));
+    if !authorized {
         return Err(Fault::new(
             401,
             "invalid_token",
@@ -311,18 +420,39 @@ fn reply(
         }
     };
     let value = match route {
-        Trunk => views::trunk(),
-        Next => views::next(page.map(|page| page.limit)),
-        Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
-        Incidents => views::incidents(),
-        Doctor => views::doctor(
+        Trunk => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            views::trunk_from_store(&store).map_err(Fault::store)?
+        }
+        Next => {
+            let page = page.expect("next page");
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            views::next_from_store(&store, Some(page.limit), page.cursor.as_deref())
+                .map_err(Fault::store)?
+        }
+        Why => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            views::why_from_store(&store, &decode(path.trim_start_matches("/api/v1/why/"))?)
+                .map_err(Fault::store)?
+        }
+        Incidents => {
+            let page = page.expect("incidents page");
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            views::incidents_from_store(&store, Some(page.limit), page.cursor.as_deref())
+                .map_err(Fault::store)?
+        }
+        Doctor => views::doctor_from_store(
+            Some(&state.db),
             SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
             Ok(&state.storage),
             forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
                 &state.db,
             ))),
         ),
-        Landing => views::landing_report(),
+        Landing => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            views::landing_report_from_store(&store).map_err(Fault::store)?
+        }
         OpenApi => openapi_document(),
         Claims => {
             let store = SqliteStore::open_claims(&state.db).map_err(Fault::store)?;

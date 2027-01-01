@@ -1,8 +1,10 @@
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use forge_server::api::Server;
 use forge_server::web::{Views, WebServer};
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
@@ -39,11 +41,14 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             _ => return usage(),
         }
     }
-    let views = if let Some(path) = input {
+    let store = store
+        .or_else(SqliteStore::configured_path)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+    if let Some(path) = input {
         let Ok(file) = File::open(path) else {
             return input_error(json, "cannot read view snapshot", EXIT_UNREADABLE);
         };
-        match serde_json::from_reader::<_, Value>(BufReader::new(file)) {
+        let views = match serde_json::from_reader::<_, Value>(BufReader::new(file)) {
             Ok(value) => match Views::from_json(&value) {
                 Ok(views) => views,
                 Err(message) => return input_error(json, message, EXIT_FAILED),
@@ -52,21 +57,36 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                 return input_error(json, "cannot read view snapshot", EXIT_UNREADABLE);
             }
             Err(_) => return input_error(json, "invalid snapshot JSON", EXIT_FAILED),
+        };
+        if json {
+            emit_json("ui", true, &views.to_json().to_string());
+            return ExitCode::from(EXIT_OK);
         }
-    } else {
-        Views::default()
-    };
+        return match WebServer::bind_with_repositories(port.unwrap_or(0), &views, &store) {
+            Ok(server) => {
+                println!("Supremal is listening at {}", server.url());
+                if let Err(error) = io::stdout().flush().and_then(|()| server.serve()) {
+                    eprintln!("Could not serve Supremal UI: {error}");
+                    return ExitCode::from(EXIT_FAILED);
+                }
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => {
+                eprintln!("Could not start Supremal UI: {error}");
+                ExitCode::from(EXIT_FAILED)
+            }
+        };
+    }
     if json {
+        let views = Views::default();
         emit_json("ui", true, &views.to_json().to_string());
         return ExitCode::from(EXIT_OK);
     }
-    let store = store
-        .or_else(SqliteStore::configured_path)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
-    match WebServer::bind_with_repositories(port.unwrap_or(0), &views, &store) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port.unwrap_or(0)));
+    match Server::bind(addr, &store) {
         Ok(server) => {
-            println!("Supremal is listening at {}", server.url());
-            if let Err(error) = server.serve() {
+            println!("Supremal is listening at {}", server.ui_url());
+            if let Err(error) = io::stdout().flush().and_then(|()| server.wait()) {
                 eprintln!("Could not serve Supremal UI: {error}");
                 return ExitCode::from(EXIT_FAILED);
             }

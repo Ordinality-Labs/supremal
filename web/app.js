@@ -296,6 +296,27 @@ function renderReviews(root, diff) {
     node(root, "p", "muted", t("noReviewDiff"));
     return;
   }
+  if (Array.isArray(diff.review_items)) {
+    if (!diff.review_items.length) {
+      node(root, "p", "muted", t("noReviewDiff"));
+      return;
+    }
+    const section = node(root, "section", "card");
+    section.setAttribute("aria-labelledby", "reviewFile-heading");
+    reviewHeading(section, "reviewFile", t("reviews"));
+    const rows = node(section, "ul", "rows");
+    rows.setAttribute("role", "list");
+    for (const item of diff.review_items) {
+      const li = node(rows, "li", "change");
+      const title = node(li, "strong", "");
+      isolated(item?.title ?? item?.id ?? t("unknown"))(title);
+      const meta = node(li, "div", "meta");
+      const repo = item?.target?.repository ?? item?.repository ?? "";
+      const action = item?.next_action ?? item?.kind ?? "";
+      isolated([repo, action].filter(Boolean).join(" · "))(meta);
+    }
+    return;
+  }
   appendMessage(node(root, "p", "review-revisions"), "revisions", { base: diff.base_rev, head: diff.head_rev });
   const sinceReview = diff.trunk_changes_removed || diff.compared_against_rev;
   if (sinceReview) {
@@ -585,6 +606,139 @@ function repositoryRequest(action, fields, repo) {
   return [`${target}/${action}${expected}`, "POST", action === "rename" ? { new_name: name } : undefined];
 }
 
+function isApiEnvelope(value) {
+  return Boolean(value && typeof value === "object" && typeof value.schema === "string" && "data" in value);
+}
+
+function bucketForStep(step) {
+  if (step === "decide") return "decide";
+  if (step === "repair" || step === "repair_change" || step === "repair_trunk" || step === "rebase_or_fix") return "repair";
+  if (step === "wait" || step === "wait_for_queue" || step === "wait_for_checks" || step === "wait_for_trunk") return "wait";
+  return "unknown";
+}
+
+function normalizeLanding(trunkPayload, nextPayload, incidentsPayload, reportPayload) {
+  if (reportPayload && typeof reportPayload === "object" && "data_status" in reportPayload) {
+    return reportPayload;
+  }
+  const trunkData = isApiEnvelope(trunkPayload) ? trunkPayload.data : trunkPayload;
+  const nextData = isApiEnvelope(nextPayload) ? nextPayload.data : nextPayload;
+  const incidentsData = isApiEnvelope(incidentsPayload) ? incidentsPayload.data : incidentsPayload;
+  const reportData = isApiEnvelope(reportPayload) ? reportPayload.data : reportPayload;
+  const openIncidents = Array.isArray(incidentsData?.open_incidents) ? incidentsData.open_incidents : [];
+  const nextItems = Array.isArray(nextData?.items) ? nextData.items : [];
+  const noTrunk = !trunkData || trunkData.reason === "no_observations";
+  if (noTrunk && nextItems.length === 0 && openIncidents.length === 0) {
+    return { data_status: "empty" };
+  }
+  const checks = Array.isArray(trunkData?.checks) ? trunkData.checks : [];
+  const passed = trunkData?.passed ?? checks.filter(c => c?.verdict === "pass").length;
+  const failed = trunkData?.failed ?? checks.filter(c => c?.verdict === "fail").length;
+  const notEvaluated = trunkData?.not_evaluated ?? checks.filter(c => c?.verdict === "not_evaluated").length;
+  const trunk = noTrunk ? null : {
+    verdict: trunkData.health ?? "unknown",
+    branch: trunkData.branch ?? "main",
+    commit: trunkData.commit ?? null,
+    passed,
+    failed,
+    not_evaluated: notEvaluated,
+    age: trunkData.age ?? null,
+  };
+  const firstIncident = openIncidents[0] ?? null;
+  const openIncident = firstIncident ? {
+    id: firstIncident.id,
+    check: firstIncident.check,
+    culprit_landing: firstIncident.culprit_landing ?? null,
+    batch: firstIncident.batch ?? null,
+    batch_ran_check: firstIncident.batch_ran_check ?? null,
+    affected_count: firstIncident.affected_count ?? 0,
+    age: firstIncident.age ?? null,
+  } : null;
+  const buckets = new Map([["decide", []], ["repair", []], ["wait", []], ["unknown", []]]);
+  for (const item of nextItems) {
+    const bucket = bucketForStep(item?.step);
+    buckets.get(bucket).push({
+      change: item?.change ?? item?.id ?? t("unknown"),
+      account: item?.account ?? "local",
+      repository: item?.repository ?? "unknown",
+      reason: item?.reason ?? item?.reason_code ?? "",
+      age: item?.age ?? null,
+    });
+  }
+  const groups = Array.from(buckets.entries()).map(([bucket, changes]) => ({ bucket, changes }));
+  const partial = Boolean(nextData?.partial) || (trunk && trunk.verdict === "unknown") ||
+    nextItems.some(item => item?.reason_code === "data_missing_or_stale");
+  return {
+    data_status: partial ? "partial" : "ready",
+    missing_sources: partial ? ["connector"] : [],
+    trunk,
+    open_incident: openIncident,
+    groups,
+    landing_report: reportData ?? null,
+  };
+}
+
+function normalizeTrunk(trunkPayload, incidentsPayload) {
+  if (trunkPayload && typeof trunkPayload === "object" && "data_status" in trunkPayload) {
+    return trunkPayload;
+  }
+  const trunkData = isApiEnvelope(trunkPayload) ? trunkPayload.data : trunkPayload;
+  const incidentsData = isApiEnvelope(incidentsPayload) ? incidentsPayload.data : incidentsPayload;
+  const checksRaw = Array.isArray(trunkData?.checks) ? trunkData.checks : [];
+  const breakagesRaw = Array.isArray(incidentsData?.items)
+    ? incidentsData.items
+    : (Array.isArray(incidentsData?.open_incidents) ? incidentsData.open_incidents : []);
+  const noTrunk = !trunkData || trunkData.reason === "no_observations";
+  if (noTrunk && checksRaw.length === 0 && breakagesRaw.length === 0) {
+    return { data_status: "empty" };
+  }
+  const checks = checksRaw.map(check => ({
+    name: check?.name ?? t("unknown"),
+    verdict: check?.verdict ?? "unknown",
+    account: check?.account ?? "local",
+    repository: check?.repository ?? trunkData?.repository ?? "unknown",
+    reason: check?.reason ?? check?.conclusion ?? check?.status ?? "observed",
+    age: check?.age ?? trunkData?.age ?? null,
+    history: Array.isArray(check?.history) ? check.history : [],
+  }));
+  const breakages = breakagesRaw.map(entry => ({
+    id: entry?.id ?? t("unknown"),
+    check: entry?.check ?? t("unknown"),
+    culprit_landing: entry?.culprit_landing ?? null,
+    batch: entry?.batch ?? null,
+    batch_ran_check: entry?.batch_ran_check ?? null,
+    repairing_change: entry?.repairing_change ?? null,
+    status: entry?.status ?? "open",
+    account: entry?.account ?? "local",
+    repository: entry?.repository ?? "unknown",
+    reason: entry?.reason ?? "",
+    age: entry?.age ?? null,
+  }));
+  const partial = trunkData?.health === "unknown";
+  return {
+    data_status: partial ? "partial" : "ready",
+    missing_sources: partial ? ["checks"] : [],
+    checks,
+    breakages,
+    exposure: Array.isArray(trunkData?.exposure) ? trunkData.exposure : [],
+  };
+}
+
+function normalizeReviews(reviewsPayload) {
+  if (!reviewsPayload) return null;
+  if (isApiEnvelope(reviewsPayload)) {
+    const items = Array.isArray(reviewsPayload.data?.items) ? reviewsPayload.data.items : [];
+    return items.length ? { review_items: items } : null;
+  }
+  return reviewsPayload;
+}
+
+async function fetchJson(url) {
+  const response = await fetch(url, { cache: "no-store" });
+  if (!response.ok) return { ok: false, data: null };
+  return { ok: true, data: await response.json() };
+}
+
 function start() {
   for (const element of document.querySelectorAll("[data-message]")) element.textContent = t(element.dataset.message);
   for (const element of document.querySelectorAll("[data-label]")) element.setAttribute("aria-label", t(element.dataset.label));
@@ -660,20 +814,55 @@ function start() {
     pending.set(index, done.promise);
     paint();
     try {
-      const url = index === repoIndex ? "/api/repos?include_deleted=true" : `/api/v1/views/${tabs[index].dataset.view}`;
-      const response = await fetch(url, { cache: "no-store" });
-      if (!response.ok) {
+      const viewName = tabs[index].dataset.view;
+      let data;
+      if (index === repoIndex) {
+        const res = await fetchJson("/api/v1/repos?include_deleted=true");
+        if (!res.ok) {
+          failures.add(index);
+          return;
+        }
+        data = { ...res.data.data, data_status: "ready" };
+      } else if (viewName === "landing") {
+        const [trunkRes, nextRes, incidentsRes, reportRes] = await Promise.all([
+          fetchJson("/api/v1/trunk"),
+          fetchJson("/api/v1/next"),
+          fetchJson("/api/v1/incidents"),
+          fetchJson("/api/v1/report/landing"),
+        ]);
+        if (!trunkRes.ok || !nextRes.ok || !incidentsRes.ok || !reportRes.ok) {
+          failures.add(index);
+          return;
+        }
+        data = normalizeLanding(trunkRes.data, nextRes.data, incidentsRes.data, reportRes.data);
+      } else if (viewName === "trunk") {
+        const [trunkRes, incidentsRes] = await Promise.all([
+          fetchJson("/api/v1/trunk"),
+          fetchJson("/api/v1/incidents"),
+        ]);
+        if (!trunkRes.ok || !incidentsRes.ok) {
+          failures.add(index);
+          return;
+        }
+        data = normalizeTrunk(trunkRes.data, incidentsRes.data);
+      } else if (viewName === "reviews") {
+        const res = await fetchJson("/api/v1/reviews");
+        if (!res.ok) {
+          failures.add(index);
+          return;
+        }
+        data = normalizeReviews(res.data);
+      } else {
         failures.add(index);
         return;
       }
-      const data = await response.json();
-      if (tabs[index].dataset.view === "reviews") {
+      if (viewName === "reviews") {
         const snapshot = JSON.stringify(data);
         if (snapshot !== cachedReviewSnapshot) {
           cache.set(index, data);
           cachedReviewSnapshot = snapshot;
         }
-      } else cache.set(index, index === repoIndex ? { ...data.data, data_status: "ready" } : data);
+      } else cache.set(index, data);
       failures.delete(index);
     } catch {
       failures.add(index);
@@ -920,8 +1109,21 @@ function start() {
   window.addEventListener("hashchange", fromHash);
   window.addEventListener("offline", paint);
   window.addEventListener("online", () => load(active));
+  if (typeof EventSource === "function") {
+    const eventSource = new EventSource("/api/v1/events");
+    const invalidate = affected => {
+      for (let i = 0; i < tabs.length; i++) {
+        if (!affected.includes(tabs[i].dataset.view)) continue;
+        if (i === active) void load(i, true);
+        else cache.delete(i);
+      }
+    };
+    eventSource.addEventListener("observation", () => invalidate(["landing", "trunk", "reviews"]));
+    eventSource.addEventListener("action", () => invalidate(["landing", "trunk", "reviews", "repositories"]));
+    window.addEventListener("beforeunload", () => eventSource.close());
+  }
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, normalizeLanding, normalizeTrunk, normalizeReviews, start };
 else start();

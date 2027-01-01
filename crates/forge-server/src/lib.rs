@@ -4,6 +4,8 @@ pub mod api;
 pub mod claims;
 pub mod git_http;
 pub mod hosted_repo;
+pub mod ingest;
+pub mod materialize;
 pub mod mcp;
 pub mod packet;
 pub mod service;

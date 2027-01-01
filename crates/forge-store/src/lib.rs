@@ -27,6 +27,7 @@ pub mod review;
 pub mod roles;
 pub mod runner;
 pub mod runner_report;
+pub mod service_state;
 mod sha256;
 mod sqlite_roles;
 mod storage_config;
@@ -48,6 +49,7 @@ pub use records::{
     Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,
 };
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
+pub use service_state::ServiceCheckpointRecord;
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
 pub use storage_config::{RoleStatus, StorageConfig};
 

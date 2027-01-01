@@ -1,10 +1,13 @@
 //! JSON responses shared by the CLI and the local API.
 
+use std::path::Path;
+
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
-use forge_store::{StorageConfig, StoreError};
+use forge_store::{SqliteStore, StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
+use crate::materialize;
 
 pub fn envelope(command: &str, ok: bool, data: Value) -> Value {
     json!({"schema": SCHEMA, "command": command, "ok": ok, "data": data})
@@ -18,6 +21,10 @@ pub fn trunk() -> Value {
             "health": "unknown", "host_gate": "unknown", "checks": [], "reason": "no_observations"
         }),
     )
+}
+
+pub fn trunk_from_store(store: &SqliteStore) -> Result<Value, StoreError> {
+    materialize::trunk_from_store(store)
 }
 
 pub fn next(limit: Option<usize>) -> Value {
@@ -34,6 +41,14 @@ pub fn next(limit: Option<usize>) -> Value {
     )
 }
 
+pub fn next_from_store(
+    store: &SqliteStore,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+) -> Result<Value, StoreError> {
+    materialize::next_from_store(store, limit, cursor)
+}
+
 pub fn why(change: &str) -> Value {
     envelope(
         "why",
@@ -45,6 +60,10 @@ pub fn why(change: &str) -> Value {
     )
 }
 
+pub fn why_from_store(store: &SqliteStore, change: &str) -> Result<Value, StoreError> {
+    materialize::why_from_store(store, change)
+}
+
 pub fn incidents() -> Value {
     envelope(
         "incident",
@@ -53,6 +72,162 @@ pub fn incidents() -> Value {
             "open_incidents": [], "items": [], "next_cursor": null, "has_more": false
         }),
     )
+}
+
+pub fn incidents_from_store(
+    store: &SqliteStore,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+) -> Result<Value, StoreError> {
+    materialize::incidents_from_store(store, limit, cursor)
+}
+
+pub fn landing_report_from_store(store: &SqliteStore) -> Result<Value, StoreError> {
+    materialize::landing_report_from_store(store)
+}
+
+pub fn doctor_from_store(
+    db_path: Option<&Path>,
+    warnings: Result<Vec<String>, StoreError>,
+    config: Result<&StorageConfig, &StoreError>,
+    backup: Result<Option<BackupState>, StoreError>,
+) -> Value {
+    let mut base = doctor(warnings, config, backup);
+    let Some(path) = db_path.filter(|p| p.exists()) else {
+        return base;
+    };
+    let Ok(store) = SqliteStore::open_readonly(path) else {
+        return base;
+    };
+
+    let disk_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let disk_label = format_bytes(disk_bytes);
+
+    let checkpoint = store.load_service_checkpoint().ok().flatten();
+    let budgets = store.list_rate_budgets().unwrap_or_default();
+    let obs_count = store.observation_count().unwrap_or(0);
+
+    let endpoints_contacted: Vec<String> = checkpoint
+        .as_ref()
+        .map(|cp| cp.endpoints_contacted.clone())
+        .unwrap_or_default();
+
+    let (allowance_status, allowance_value, allowance_next) = if budgets.is_empty() {
+        (
+            "unknown",
+            "not_connected".to_owned(),
+            "run sup init to configure a repository",
+        )
+    } else {
+        let summaries: Vec<String> = budgets
+            .iter()
+            .map(|b| {
+                let rem = b
+                    .last_remaining
+                    .unwrap_or_else(|| b.hourly_limit.saturating_sub(b.spent));
+                let lim = b.remote_limit.unwrap_or(b.hourly_limit);
+                format!("{rem}/{lim} ({}/{})", b.provider, b.instance)
+            })
+            .collect();
+        let low = budgets.iter().any(|b| {
+            let rem = b
+                .last_remaining
+                .unwrap_or_else(|| b.hourly_limit.saturating_sub(b.spent));
+            rem <= 500
+        });
+        if low {
+            (
+                "warning",
+                summaries.join(", "),
+                "background polling slowed down to preserve API allowance",
+            )
+        } else {
+            ("ok", summaries.join(", "), "none")
+        }
+    };
+
+    let endpoints_value = if endpoints_contacted.is_empty() {
+        "none".to_owned()
+    } else {
+        endpoints_contacted.join(", ")
+    };
+
+    if let Some(findings) = base["data"]["findings"].as_array_mut() {
+        for finding in findings.iter_mut() {
+            match finding["check"].as_str() {
+                Some("disk_use") => {
+                    finding["value"] = json!(disk_label);
+                }
+                Some("api_allowance_left") => {
+                    finding["status"] = json!(allowance_status);
+                    finding["value"] = json!(allowance_value);
+                    finding["next_step"] = json!(allowance_next);
+                }
+                Some("endpoints_contacted") => {
+                    finding["value"] = json!(endpoints_value);
+                }
+                _ => {}
+            }
+        }
+
+        let (ingest_status, ingest_value, ingest_next) = match &checkpoint {
+            Some(cp) => {
+                let last_poll = if cp.last_poll_ms > 0 {
+                    format_utc_timestamp(cp.last_poll_ms)
+                } else {
+                    "never".to_owned()
+                };
+                let status_str = match cp.status.as_str() {
+                    "healthy" | "idle" => "ok",
+                    "partial" | "rate_limited" => "warning",
+                    _ => "error",
+                };
+                let detail = match &cp.last_error {
+                    Some(err) => format!(
+                        "{}, last poll: {last_poll}, observations: {obs_count} ({})",
+                        cp.status,
+                        redact_secrets(err)
+                    ),
+                    None => format!(
+                        "{}, last poll: {last_poll}, observations: {obs_count}",
+                        cp.status
+                    ),
+                };
+                let next = match cp.status.as_str() {
+                    "healthy" | "idle" => "none",
+                    "rate_limited" => "wait for API rate-limit reset; polling is backed off",
+                    _ => "check network connectivity and connector credentials",
+                };
+                (status_str, detail, next)
+            }
+            None => (
+                "unknown",
+                format!("not started, observations: {obs_count}"),
+                "run sup serve to start live background ingestion",
+            ),
+        };
+        findings.push(json!({
+            "check": "ingestion_health",
+            "status": ingest_status,
+            "value": ingest_value,
+            "next_step": ingest_next,
+        }));
+    }
+
+    base["data"]["endpoints_contacted"] = json!(endpoints_contacted);
+    base
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    if bytes >= MB {
+        format!("{:.1}MB", (bytes as f64) / (MB as f64))
+    } else if bytes >= KB {
+        format!("{:.1}KB", (bytes as f64) / (KB as f64))
+    } else {
+        format!("{bytes}B")
+    }
 }
 
 pub fn doctor(
