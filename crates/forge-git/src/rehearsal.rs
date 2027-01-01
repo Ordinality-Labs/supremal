@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -61,15 +61,27 @@ impl ManagedMirror {
         queue: &[QueuedHead],
         checks: &[TrunkCheckCommand],
     ) -> Result<BatchRehearsalReport, GitError> {
+        self.rehearse_next_batch_with_scratch(trunk_commit, queue, checks, None)
+    }
+
+    pub(crate) fn rehearse_next_batch_with_scratch(
+        &self,
+        trunk_commit: &str,
+        queue: &[QueuedHead],
+        checks: &[TrunkCheckCommand],
+        external_scratch_objects: Option<&Path>,
+    ) -> Result<BatchRehearsalReport, GitError> {
         validate_safe_rev("trunk_commit", trunk_commit)?;
         for head in queue {
             validate_safe_rev("revision", &head.revision)?;
         }
 
-        let trunk_oid = self.rev_parse(trunk_commit)?;
+        let mirror_objects = self.mirror_dir.join("objects");
+        let resolve_scratch = external_scratch_objects.map(|s| (s, mirror_objects.as_path()));
+        let trunk_oid = self.rev_parse_in(trunk_commit, resolve_scratch)?;
         let mut resolved_heads = Vec::with_capacity(queue.len());
         for head in queue {
-            let oid = self.rev_parse(&head.revision)?;
+            let oid = self.rev_parse_in(&head.revision, resolve_scratch)?;
             resolved_heads.push((head.change_id, oid));
         }
 
@@ -84,7 +96,7 @@ impl ManagedMirror {
             let edits_checker = if fast_checker_paths.is_empty() {
                 false
             } else {
-                let changed = self.changed_paths_from_trunk(&trunk_oid, oid)?;
+                let changed = self.changed_paths_from_trunk_in(&trunk_oid, oid, resolve_scratch)?;
                 changed
                     .iter()
                     .any(|p| matches_any_checker_path(p, &fast_checker_paths))
@@ -102,17 +114,22 @@ impl ManagedMirror {
         let scratch_root = self
             .scratch_dir
             .join(format!("batch-{}-{id}", std::process::id()));
-        let scratch_objects = scratch_root.join("objects");
+        let scratch_objects = match external_scratch_objects {
+            Some(path) => path.to_path_buf(),
+            None => scratch_root.join("objects"),
+        };
         let tool_dir = scratch_root.join("tool");
         let trees_dir = scratch_root.join("trees");
+        let candidate_dir = trees_dir.join("candidate");
         fs::create_dir_all(&scratch_objects)?;
         fs::create_dir_all(&trees_dir)?;
         let _guard = ScratchGuard {
             path: scratch_root.clone(),
             _lease: Some(lease),
+            lock_path: None,
+            _mirror_lease: None,
         };
 
-        let mirror_objects = self.mirror_dir.join("objects");
         let has_fast_whole_tree = checks
             .iter()
             .any(|c| c.spec.fast && c.spec.class.must_run_on_every_candidate());
@@ -132,8 +149,7 @@ impl ManagedMirror {
 
         let mut merge_error: Option<GitError> = None;
         let mut check_error: Option<GitError> = None;
-        let mut materialized_trees: HashMap<String, PathBuf> = HashMap::new();
-        let mut step_counter = 0_usize;
+        let mut current_candidate: Option<String> = None;
 
         let report = rehearse_batch_pure(
             &trunk_oid,
@@ -181,17 +197,14 @@ impl ManagedMirror {
                     };
                 };
 
-                let tree_dir = if let Some(existing) = materialized_trees.get(candidate_commit) {
-                    existing.clone()
-                } else {
-                    let dir = trees_dir.join(format!("step-{step_counter}"));
-                    step_counter += 1;
+                if current_candidate.as_deref() != Some(candidate_commit) {
+                    current_candidate = None;
                     if let Err(err) = materialize_tree(
                         &self.mirror_dir,
                         &scratch_objects,
                         &mirror_objects,
                         candidate_commit,
-                        &dir,
+                        &candidate_dir,
                     ) {
                         check_error = Some(err);
                         return CandidateCheckOutcome {
@@ -204,13 +217,12 @@ impl ManagedMirror {
                             diagnostic: Some(String::from("failed to materialize candidate tree")),
                         };
                     }
-                    materialized_trees.insert(candidate_commit.to_owned(), dir.clone());
-                    dir
-                };
+                    current_candidate = Some(candidate_commit.to_owned());
+                }
 
                 if requires_sandbox {
                     if let Some(config) = &cmd_cfg.sandbox {
-                        run_check_in_sandbox(config, cmd_cfg, &tool_dir, &tree_dir)
+                        run_check_in_sandbox(config, cmd_cfg, &tool_dir, &candidate_dir)
                     } else {
                         CandidateCheckOutcome {
                             check: spec.name.clone(),
@@ -227,7 +239,7 @@ impl ManagedMirror {
                         }
                     }
                 } else {
-                    run_trusted_check(cmd_cfg, &tool_dir, &tree_dir)
+                    run_trusted_check(cmd_cfg, &tool_dir, &candidate_dir)
                 }
             },
         );
@@ -239,10 +251,11 @@ impl ManagedMirror {
         Ok(report)
     }
 
-    fn changed_paths_from_trunk(
+    fn changed_paths_from_trunk_in(
         &self,
         trunk_oid: &str,
         head_oid: &str,
+        scratch_objects: Option<(&Path, &Path)>,
     ) -> Result<Vec<String>, GitError> {
         // Use three-dot diff so paths changed on trunk after head branched are
         // not falsely attributed to head. Fall back to two-dot diff if histories
@@ -251,7 +264,7 @@ impl ManagedMirror {
         let out = run_git(
             Some(&self.mirror_dir),
             &["diff", "--name-only", "--no-renames", "-z", &range, "--"],
-            None,
+            scratch_objects,
             false,
         )?;
         let out = if out.status.success() {
@@ -269,7 +282,7 @@ impl ManagedMirror {
                     trunk_oid,
                     head_oid,
                 ],
-                None,
+                scratch_objects,
                 false,
             )?;
             if !fallback.status.success() {

@@ -47,7 +47,10 @@ pub use records::{
     ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
     Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,
 };
-pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
+pub use rehearsal::{
+    CachedMerge, DEFAULT_REHEARSAL_CACHE_MAX_ROWS, DEFAULT_REHEARSAL_CACHE_TTL_MS,
+    RehearsalCachePolicy, RehearsalKey, RehearsalKind,
+};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
 pub use storage_config::{RoleStatus, StorageConfig};
 
@@ -177,11 +180,12 @@ impl SqliteStore {
         }
         let mut conn = Connection::open(&path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;",
         )?;
-        migrations::migrate(&mut conn, &path)?;
+        let created_backup = migrations::migrate(&mut conn, &path)?;
 
         let mut store = Self {
             conn,
@@ -190,6 +194,7 @@ impl SqliteStore {
         };
         store.finish_pending_stop()?;
         store.reconcile_hosted_repos()?;
+        migrations::cleanup_stale_backups(&store.path, created_backup.as_deref())?;
         Ok(store)
     }
 

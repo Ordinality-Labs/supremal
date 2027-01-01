@@ -105,11 +105,36 @@ fn refresh_resolves_only_derived_conflicts_and_checks_the_candidate() {
     assert_eq!(repo.git(&["rev-parse", "HEAD"]), trunk);
 }
 
+fn loose_objects_in(objects_dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(objects_dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.len() != 2 || !name_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(objs) = fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for obj in objs.flatten() {
+            found.push(obj.path());
+        }
+    }
+    found.sort();
+    found
+}
+
 #[test]
 fn refresh_refuses_a_candidate_that_fails_its_rehearsal() {
     let (repo, trunk, head) = conflicting_ratchet();
     let mirror = repo.mirror();
     let refs = mirror_refs(&mirror);
+    let objects_before = loose_objects_in(&mirror.mirror_dir().join("objects"));
     let failing = refresh_check(vec!["-c".into(), "raise SystemExit(1)".into()]);
     assert!(matches!(
         mirror
@@ -117,6 +142,12 @@ fn refresh_refuses_a_candidate_that_fails_its_rehearsal() {
             .unwrap(),
         RefreshPreparation::RehearsalDidNotPass
     ));
+    let objects_after = loose_objects_in(&mirror.mirror_dir().join("objects"));
+    assert_eq!(
+        objects_after, objects_before,
+        "failed prepare_refresh must leave zero new loose objects in mirror_dir/objects"
+    );
+    assert_eq!(mirror.scratch_dir().read_dir().unwrap().count(), 0);
     assert_eq!(mirror_refs(&mirror), refs);
     assert_eq!(repo.git(&["rev-parse", "HEAD"]), trunk);
 }

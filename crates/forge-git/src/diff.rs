@@ -406,7 +406,12 @@ mod tests {
             let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!("sup-diff-{}-{id}", std::process::id()));
             fs::create_dir(&path).unwrap();
-            let repo = Self(ScratchGuard { path, _lease: None });
+            let repo = Self(ScratchGuard {
+                path,
+                _lease: None,
+                lock_path: None,
+                _mirror_lease: None,
+            });
             repo.git(&["init", "-b", "main"]);
             repo.git(&["config", "user.name", "Test"]);
             repo.git(&["config", "user.email", "test@example.invalid"]);

@@ -10,9 +10,105 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::{
-    GitError, NEXT_TEMP_ID, ScratchGuard, TrialMergeResult, resolve_common_dir, run_git,
-    safe_git_command, validate_safe_rev,
+    GitError, NEXT_TEMP_ID, ScratchGuard, TrialMergeResult, open_lock_file, remove_dir_force,
+    resolve_common_dir, run_git, safe_git_command, validate_safe_rev,
 };
+
+const REHEARSAL_SCRATCH_PREFIX: &str = "supremal-rehearse-";
+
+/// Return the default Supremal-owned scratch root for standalone `open_rehearsal`
+/// repositories. Uses `$SUP_DATA_DIR/scratch/rehearse` when `SUP_DATA_DIR` is
+/// set, or `<temp_dir>/supremal-scratch/rehearse` otherwise.
+pub fn default_rehearsal_scratch_root() -> PathBuf {
+    if let Some(data_dir) = std::env::var_os("SUP_DATA_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(data_dir).join("scratch").join("rehearse");
+    }
+    std::env::temp_dir()
+        .join("supremal-scratch")
+        .join("rehearse")
+}
+
+/// Remove orphaned `supremal-rehearse-*` scratch directories (and stale `.lock`
+/// sidecars) under `scratch_root` (or [`default_rehearsal_scratch_root`] when
+/// `None`) whose disposable lease lock is not held by any live process.
+pub fn cleanup_stale_rehearsal_scratch(scratch_root: Option<&Path>) -> Result<usize, GitError> {
+    let owned_root;
+    let root = match scratch_root {
+        Some(path) => path,
+        None => {
+            owned_root = default_rehearsal_scratch_root();
+            &owned_root
+        }
+    };
+    if !root.exists() {
+        return Ok(0);
+    }
+
+    let mut removed = 0_usize;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(REHEARSAL_SCRATCH_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(stem) = name_str.strip_suffix(".lock") {
+            let dir_path = root.join(stem);
+            if !dir_path.exists() {
+                let Ok(lock_file) = open_lock_file(&path) else {
+                    continue;
+                };
+                if lock_file.try_lock().is_ok() {
+                    let _ = lock_file.unlock();
+                    drop(lock_file);
+                    let _ = fs::remove_file(&path);
+                }
+            }
+            continue;
+        }
+        if !path.is_dir() {
+            continue;
+        }
+
+        let lock_path = root.join(format!("{name_str}.lock"));
+        let Ok(lock_file) = open_lock_file(&lock_path) else {
+            continue;
+        };
+        match lock_file.try_lock() {
+            Ok(()) => {
+                let _ = remove_dir_force(&path);
+                let _ = lock_file.unlock();
+                drop(lock_file);
+                let _ = fs::remove_file(&lock_path);
+                removed += 1;
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                // Active lease held by another live rehearsal; leave untouched.
+            }
+            Err(fs::TryLockError::Error(_)) => {}
+        }
+    }
+    Ok(removed)
+}
+
+fn mirror_scratch_for_source(common_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mirrors_dir = common_dir.parent()?;
+    if mirrors_dir.file_name().and_then(|n| n.to_str()) != Some("mirrors") {
+        return None;
+    }
+    let data_dir = mirrors_dir.parent()?;
+    let repo_dir_name = common_dir.file_name()?.to_str()?;
+    let repo_id = repo_dir_name.strip_suffix(".git")?;
+    if repo_id.is_empty() {
+        return None;
+    }
+    let scratch_dir = data_dir.join("scratch").join(repo_id);
+    let mirror_lock = common_dir.with_extension("disposable.lock");
+    Some((scratch_dir, mirror_lock))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MergeKind {
@@ -392,12 +488,43 @@ struct Repository {
 
 impl Repository {
     fn new(source: &Path, oid_len: usize) -> Result<Self, GitError> {
-        let alternate = resolve_common_dir(source)?.join("objects");
+        let common_dir = resolve_common_dir(source)?;
+        let alternate = common_dir.join("objects");
+
+        let (scratch_root, mirror_lease) = if let Some((mirror_scratch, mirror_lock_path)) =
+            mirror_scratch_for_source(&common_dir)
+        {
+            ensure_private_dir_all(&mirror_scratch)?;
+            let mirror_lock = open_lock_file(&mirror_lock_path)?;
+            mirror_lock.lock_shared()?;
+            (mirror_scratch, Some(mirror_lock))
+        } else {
+            let root = default_rehearsal_scratch_root();
+            ensure_private_dir_all(&root)?;
+            (root, None)
+        };
+
+        let _ = cleanup_stale_rehearsal_scratch(Some(&scratch_root));
+
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("supremal-rehearse-{}-{id}", std::process::id()));
-        create_private_dir(&path)?;
-        let scratch = ScratchGuard { path, _lease: None };
+        let dir_name = format!("{REHEARSAL_SCRATCH_PREFIX}{}-{id}", std::process::id());
+        let lock_path = scratch_root.join(format!("{dir_name}.lock"));
+        let lease = open_lock_file(&lock_path)?;
+        lease.lock()?;
+
+        let path = scratch_root.join(&dir_name);
+        if let Err(err) = create_private_dir(&path) {
+            let _ = lease.unlock();
+            drop(lease);
+            let _ = fs::remove_file(&lock_path);
+            return Err(err.into());
+        }
+        let scratch = ScratchGuard {
+            path,
+            _lease: Some(lease),
+            lock_path: Some(lock_path),
+            _mirror_lease: mirror_lease,
+        };
         let format = if oid_len == 64 {
             "--object-format=sha256"
         } else {
@@ -584,6 +711,22 @@ impl Repository {
     }
 }
 
+fn ensure_private_dir_all(path: &Path) -> std::io::Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    match create_private_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -602,7 +745,12 @@ fn scratch_directory_is_private() {
     let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("supremal-dir-test-{}-{id}", std::process::id()));
     create_private_dir(&path).unwrap();
-    let scratch = ScratchGuard { path, _lease: None };
+    let scratch = ScratchGuard {
+        path,
+        _lease: None,
+        lock_path: None,
+        _mirror_lease: None,
+    };
     assert_eq!(
         fs::metadata(&scratch.path).unwrap().permissions().mode() & 0o077,
         0

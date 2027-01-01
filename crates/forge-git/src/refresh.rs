@@ -1,13 +1,16 @@
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Output, Stdio};
+use std::sync::atomic::Ordering;
 
 use forge_core::batch_rehearsal::CandidateStatus;
 use forge_core::refresh::{RefreshAvoided, RefreshContext, refresh_eligibility};
 
 use crate::derived::DerivedMergeError;
 use crate::{
-    GitError, ManagedMirror, QueuedHead, TrunkCheckCommand, resolve_commits, safe_git_command,
+    GitError, ManagedMirror, MirrorMaintenancePolicy, NEXT_TEMP_ID, QueuedHead, ScratchGuard,
+    TrunkCheckCommand, resolve_commits, safe_git_command,
 };
 
 #[derive(Debug)]
@@ -118,11 +121,29 @@ impl ManagedMirror {
             Err(err) => return Err(err),
         };
 
+        let lease = self.open_disposable_lease()?;
+        lease.lock_shared()?;
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let scratch_root = self
+            .scratch_dir
+            .join(format!("refresh-{}-{id}", std::process::id()));
+        let scratch_objects = scratch_root.join("objects");
+        fs::create_dir_all(&scratch_objects)?;
+        let scratch_guard = ScratchGuard {
+            path: scratch_root,
+            _lease: Some(lease),
+            lock_path: None,
+            _mirror_lease: None,
+        };
+
+        let mirror_objects = self.mirror_dir.join("objects");
+        let scratch_pair = (scratch_objects.as_path(), mirror_objects.as_path());
+
         let worktree = self.create_worktree(&trunk)?;
         let path = worktree.path();
         if !patch.patch.is_empty() {
             let args = ["apply", "--cached", "--binary", "-"];
-            let mut child = safe_git_command(Some(path), &args, None, false)
+            let mut child = safe_git_command(Some(path), &args, Some(scratch_pair), false)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -133,8 +154,8 @@ impl ManagedMirror {
             git_stdout(&args, child.wait_with_output()?)?;
             result?;
         }
-        let tree = git_text(path, &["write-tree"])?;
-        let candidate = git_text(
+        let tree = git_text_in(path, &["write-tree"], Some(scratch_pair))?;
+        let candidate = git_text_in(
             path,
             &[
                 "-c",
@@ -152,12 +173,16 @@ impl ManagedMirror {
                 "-m",
                 "Refresh branch to resolve rehearsal conflict",
             ],
+            Some(scratch_pair),
         )?;
+        drop(worktree);
+
         let queue = [QueuedHead {
             change_id: 0,
             revision: candidate.clone(),
         }];
-        let report = self.rehearse_next_batch(&trunk, &queue, checks)?;
+        let report =
+            self.rehearse_next_batch_with_scratch(&trunk, &queue, checks, Some(&scratch_objects))?;
         if !report.complete
             || !report
                 .steps
@@ -166,6 +191,17 @@ impl ManagedMirror {
         {
             return Ok(RefreshPreparation::RehearsalDidNotPass);
         }
+
+        promote_commit_to_mirror(
+            self.mirror_dir(),
+            &scratch_objects,
+            &mirror_objects,
+            &candidate,
+            &[&head, &trunk],
+        )?;
+        drop(scratch_guard);
+        let _ = self.maintain_if_needed(&MirrorMaintenancePolicy::default());
+
         Ok(RefreshPreparation::Ready(RehearsedRefresh {
             head,
             trunk,
@@ -175,10 +211,64 @@ impl ManagedMirror {
     }
 }
 
-fn git_text(path: &Path, args: &[&str]) -> Result<String, GitError> {
+fn promote_commit_to_mirror(
+    mirror_dir: &Path,
+    scratch_objects: &Path,
+    mirror_objects: &Path,
+    commit: &str,
+    existing_parents: &[&str],
+) -> Result<(), GitError> {
+    let pack_args = ["pack-objects", "--revs", "--stdout", "-q"];
+    let mut pack_child = safe_git_command(
+        Some(mirror_dir),
+        &pack_args,
+        Some((scratch_objects, mirror_objects)),
+        false,
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()?;
+
+    {
+        let mut stdin = pack_child.stdin.take().expect("piped stdin");
+        writeln!(stdin, "{commit}")?;
+        for parent in existing_parents {
+            writeln!(stdin, "^{parent}")?;
+        }
+    }
+
+    let pack_out = pack_child.wait_with_output()?;
+    if !pack_out.status.success() {
+        return Err(GitError::CommandFailed {
+            args: pack_args.iter().map(|arg| (*arg).to_owned()).collect(),
+            stderr: String::from_utf8_lossy(&pack_out.stderr).into_owned(),
+        });
+    }
+
+    let unpack_args = ["unpack-objects", "-q"];
+    let mut unpack_child = safe_git_command(Some(mirror_dir), &unpack_args, None, false)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        let mut stdin = unpack_child.stdin.take().expect("piped stdin");
+        stdin.write_all(&pack_out.stdout)?;
+    }
+    let unpack_out = unpack_child.wait_with_output()?;
+    git_stdout(&unpack_args, unpack_out)?;
+    Ok(())
+}
+
+fn git_text_in(
+    path: &Path,
+    args: &[&str],
+    scratch_objects: Option<(&Path, &Path)>,
+) -> Result<String, GitError> {
     git_stdout(
         args,
-        safe_git_command(Some(path), args, None, false).output()?,
+        safe_git_command(Some(path), args, scratch_objects, false).output()?,
     )
 }
 

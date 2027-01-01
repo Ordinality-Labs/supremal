@@ -12,7 +12,8 @@ mod open_rehearsal;
 pub mod ordinality;
 pub use open_rehearsal::{
     CacheKey, Comparison, Coverage, LandingComparison, MergeKind, Rehearsal, RehearsalCache,
-    RehearsalError, RehearsalLimits, local_heads, rehearse, resolve_commits, share_history,
+    RehearsalError, RehearsalLimits, cleanup_stale_rehearsal_scratch,
+    default_rehearsal_scratch_root, local_heads, rehearse, resolve_commits, share_history,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,6 +32,29 @@ pub use rehearsal::{QueuedHead, TrunkCheckCommand};
 
 pub(crate) static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 const LAST_REFRESHED_FILE: &str = "supremal-last-refreshed-at-ms";
+const LAST_MAINTENANCE_FILE: &str = "supremal-last-maintained-at-ms";
+const DEFAULT_MAX_LOOSE_OBJECTS: usize = 256;
+const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// Thresholds controlling bounded maintenance on a [`ManagedMirror`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirrorMaintenancePolicy {
+    /// Run maintenance whenever loose objects in `mirror_dir/objects` reach
+    /// at least this count. Set to `0` to disable count-based triggers.
+    pub max_loose_objects: usize,
+    /// Minimum elapsed time before cadence-based maintenance runs when at least
+    /// one loose object exists in `mirror_dir/objects`.
+    pub min_interval: Duration,
+}
+
+impl Default for MirrorMaintenancePolicy {
+    fn default() -> Self {
+        Self {
+            max_loose_objects: DEFAULT_MAX_LOOSE_OBJECTS,
+            min_interval: DEFAULT_MAINTENANCE_INTERVAL,
+        }
+    }
+}
 
 /// Errors returned by [`ManagedMirror`] operations.
 #[derive(Debug)]
@@ -201,6 +225,7 @@ impl ManagedMirror {
         }
 
         write_last_refreshed_at_ms(&mirror_dir, current_unix_ms())?;
+        drop(setup_lock);
 
         let mirror = Self {
             data_dir,
@@ -271,18 +296,83 @@ impl ManagedMirror {
     }
 
     /// Remove any leftover disposable worktrees or scratch object directories
-    /// left behind by a previous crash, and prune Git's worktree metadata.
+    /// left behind by a previous crash, prune Git's worktree metadata, sweep
+    /// orphaned `supremal-rehearse-*` directories, and run bounded mirror
+    /// maintenance when loose objects exceed policy thresholds.
     pub fn cleanup_stale(&self) -> Result<(), GitError> {
         let lease = self.open_disposable_lease()?;
         match lease.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => return Ok(()),
+            Ok(()) => {
+                remove_children(&self.worktrees_dir)?;
+                remove_children(&self.scratch_dir)?;
+                let _ = run_git(Some(&self.mirror_dir), &["worktree", "prune"], None, false);
+                let _ = lease.unlock();
+                drop(lease);
+            }
+            Err(fs::TryLockError::WouldBlock) => {}
             Err(fs::TryLockError::Error(err)) => return Err(err.into()),
         }
-        remove_children(&self.worktrees_dir)?;
-        remove_children(&self.scratch_dir)?;
-        let _ = run_git(Some(&self.mirror_dir), &["worktree", "prune"], None, false);
+        let shared_rehearse_dir = self.data_dir.join("scratch").join("rehearse");
+        let _ = cleanup_stale_rehearsal_scratch(Some(&shared_rehearse_dir));
+        let default_rehearse_dir = default_rehearsal_scratch_root();
+        if default_rehearse_dir != shared_rehearse_dir {
+            let _ = cleanup_stale_rehearsal_scratch(Some(&default_rehearse_dir));
+        }
+        let _ = self.maintain_if_needed(&MirrorMaintenancePolicy::default());
         Ok(())
+    }
+
+    /// Run bounded Git maintenance (`git gc --prune=now`) on the managed bare
+    /// mirror when loose objects exceed `policy.max_loose_objects` or when
+    /// loose objects exist and `policy.min_interval` has elapsed since the last
+    /// maintenance run.
+    ///
+    /// Returns `Ok(true)` if maintenance ran, or `Ok(false)` if skipped due to
+    /// thresholds or active concurrent locks. Preserves `objects/info/alternates`
+    /// and never modifies the source repository.
+    pub fn maintain_if_needed(&self, policy: &MirrorMaintenancePolicy) -> Result<bool, GitError> {
+        let objects_dir = self.mirror_dir.join("objects");
+        let scan_limit = policy.max_loose_objects.max(1);
+        let loose_count = count_loose_objects(&objects_dir, scan_limit)?;
+        if loose_count == 0 {
+            return Ok(false);
+        }
+
+        let now_ms = current_unix_ms();
+        let over_threshold =
+            policy.max_loose_objects > 0 && loose_count >= policy.max_loose_objects;
+        let cadence_due = match read_timestamp_file(&self.mirror_dir, LAST_MAINTENANCE_FILE) {
+            Some(last_ms) => {
+                Duration::from_millis(now_ms.saturating_sub(last_ms)) >= policy.min_interval
+            }
+            None => policy.min_interval.is_zero(),
+        };
+        if !over_threshold && !cadence_due {
+            return Ok(false);
+        }
+
+        let setup_lock = open_lock_file(&self.mirror_dir.with_extension("setup.lock"))?;
+        match setup_lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+        let disposable_lock = self.open_disposable_lease()?;
+        match disposable_lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+
+        let out = run_git(Some(&self.mirror_dir), &["gc", "--prune=now"], None, false)?;
+        if !out.status.success() {
+            return Err(GitError::CommandFailed {
+                args: vec!["gc".to_owned(), "--prune=now".to_owned()],
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+        write_timestamp_file(&self.mirror_dir, LAST_MAINTENANCE_FILE, now_ms)?;
+        Ok(true)
     }
 
     pub(crate) fn open_disposable_lease(&self) -> Result<fs::File, GitError> {
@@ -347,6 +437,8 @@ impl ManagedMirror {
         let _guard = ScratchGuard {
             path: scratch.clone(),
             _lease: Some(lease),
+            lock_path: None,
+            _mirror_lease: None,
         };
 
         let objects_dir = self.mirror_dir.join("objects");
@@ -391,11 +483,19 @@ impl ManagedMirror {
 
     /// Resolve a ref or commit OID inside the mirror without modifying any repo.
     pub fn rev_parse(&self, rev: &str) -> Result<String, GitError> {
+        self.rev_parse_in(rev, None)
+    }
+
+    pub(crate) fn rev_parse_in(
+        &self,
+        rev: &str,
+        scratch_objects: Option<(&Path, &Path)>,
+    ) -> Result<String, GitError> {
         validate_safe_rev("rev", rev)?;
         let out = run_git(
             Some(&self.mirror_dir),
             &["rev-parse", "--verify", "--end-of-options", rev],
-            None,
+            scratch_objects,
             false,
         )?;
         if !out.status.success() {
@@ -563,18 +663,28 @@ impl Drop for WorktreeGuard {
 pub(crate) struct ScratchGuard {
     pub(crate) path: PathBuf,
     pub(crate) _lease: Option<fs::File>,
+    pub(crate) lock_path: Option<PathBuf>,
+    pub(crate) _mirror_lease: Option<fs::File>,
 }
 
 impl Drop for ScratchGuard {
     fn drop(&mut self) {
         let _ = remove_dir_force(&self.path);
-        if let Some(lease) = &self._lease {
+        if let Some(lease) = self._lease.take() {
             let _ = lease.unlock();
+            drop(lease);
+        }
+        if let Some(lock_path) = &self.lock_path {
+            let _ = fs::remove_file(lock_path);
+        }
+        if let Some(mirror_lease) = self._mirror_lease.take() {
+            let _ = mirror_lease.unlock();
+            drop(mirror_lease);
         }
     }
 }
 
-fn open_lock_file(path: &Path) -> Result<fs::File, GitError> {
+pub(crate) fn open_lock_file(path: &Path) -> Result<fs::File, GitError> {
     Ok(fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -592,12 +702,21 @@ fn current_unix_ms() -> u64 {
 }
 
 fn write_last_refreshed_at_ms(mirror_dir: &Path, timestamp_ms: u64) -> Result<(), GitError> {
-    let target = mirror_dir.join(LAST_REFRESHED_FILE);
+    write_timestamp_file(mirror_dir, LAST_REFRESHED_FILE, timestamp_ms)
+}
+
+fn read_last_refreshed_at_ms(mirror_dir: &Path) -> Option<u64> {
+    read_timestamp_file(mirror_dir, LAST_REFRESHED_FILE)
+}
+
+fn write_timestamp_file(
+    mirror_dir: &Path,
+    file_name: &str,
+    timestamp_ms: u64,
+) -> Result<(), GitError> {
+    let target = mirror_dir.join(file_name);
     let temp_id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    let temp = mirror_dir.join(format!(
-        ".{LAST_REFRESHED_FILE}.{}.{temp_id}.tmp",
-        std::process::id()
-    ));
+    let temp = mirror_dir.join(format!(".{file_name}.{}.{temp_id}.tmp", std::process::id()));
     if let Err(err) = fs::write(&temp, format!("{timestamp_ms}\n")) {
         let _ = fs::remove_file(&temp);
         return Err(err.into());
@@ -609,9 +728,45 @@ fn write_last_refreshed_at_ms(mirror_dir: &Path, timestamp_ms: u64) -> Result<()
     Ok(())
 }
 
-fn read_last_refreshed_at_ms(mirror_dir: &Path) -> Option<u64> {
-    let raw = fs::read_to_string(mirror_dir.join(LAST_REFRESHED_FILE)).ok()?;
+fn read_timestamp_file(mirror_dir: &Path, file_name: &str) -> Option<u64> {
+    let raw = fs::read_to_string(mirror_dir.join(file_name)).ok()?;
     raw.trim().parse::<u64>().ok()
+}
+
+/// Count loose Git objects under `objects_dir/[0-9a-f]{2}/`, stopping early
+/// once `stop_at` objects have been found.
+pub(crate) fn count_loose_objects(objects_dir: &Path, stop_at: usize) -> Result<usize, GitError> {
+    if !objects_dir.exists() {
+        return Ok(0);
+    }
+    let mut count = 0_usize;
+    for entry in fs::read_dir(objects_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.len() != 2 || !name_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        for obj in fs::read_dir(&path)? {
+            let obj = obj?;
+            let obj_name = obj.file_name();
+            if obj_name.to_str().is_some_and(|s| {
+                matches!(s.len(), 38 | 62) && s.bytes().all(|b| b.is_ascii_hexdigit())
+            }) {
+                count += 1;
+                if count >= stop_at {
+                    return Ok(count);
+                }
+            }
+        }
+    }
+    Ok(count)
 }
 
 fn is_bare_mirror(path: &Path) -> Result<bool, GitError> {
@@ -891,10 +1046,14 @@ mod lease_tests {
         let guard = ScratchGuard {
             path: first_path,
             _lease: Some(first),
+            lock_path: None,
+            _mirror_lease: None,
         };
         let other = ScratchGuard {
             path: second_path,
             _lease: Some(second),
+            lock_path: None,
+            _mirror_lease: None,
         };
         let probe = open_lock_file(&lock_path).unwrap();
         drop(guard);

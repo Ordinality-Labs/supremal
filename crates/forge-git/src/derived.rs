@@ -154,6 +154,8 @@ impl ManagedMirror {
         let scratch = ScratchGuard {
             path,
             _lease: Some(lease),
+            lock_path: None,
+            _mirror_lease: None,
         };
         let git = CandidateGit {
             mirror: &self.mirror_dir,

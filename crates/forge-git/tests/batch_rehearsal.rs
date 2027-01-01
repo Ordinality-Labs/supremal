@@ -572,3 +572,99 @@ fn grandchild_holding_output_pipe_does_not_hang_past_timeout() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn rehearse_next_batch_reuses_one_candidate_working_tree_across_distinct_candidates() {
+    let root = temp_dir("reuse-single-candidate-tree");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    git_ok(&source, &["init", "-b", "main"]);
+    git_ok(&source, &["config", "user.name", "Test"]);
+    git_ok(&source, &["config", "user.email", "test@example.invalid"]);
+    fs::write(source.join("base.txt"), "base\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "base"]);
+    let trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    let mut queue = Vec::new();
+    for i in 1..=12_u64 {
+        git_ok(&source, &["checkout", "-b", &format!("pr-{i}"), &trunk]);
+        fs::write(
+            source.join(format!("file-{i}.txt")),
+            format!("change {i}\n"),
+        )
+        .unwrap();
+        git_ok(&source, &["add", "."]);
+        git_ok(&source, &["commit", "-m", &format!("pr {i}")]);
+        let oid = git_ok(&source, &["rev-parse", "HEAD"]);
+        queue.push(QueuedHead {
+            change_id: i,
+            revision: oid,
+        });
+    }
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "reuse-tree", &source).unwrap();
+    let log_file = root.join("observed-trees.log");
+
+    // On every step, assert that trees_dir contains at most 1 directory
+    // (`candidate`), scratch_root contains at most 2 materialized working trees
+    // (`tool` and `trees/candidate`), and write a leftover marker file inside
+    // `{tree}` to prove the next step resets and cleans it before materializing.
+    let script = r#"import pathlib, sys
+tool = pathlib.Path(sys.argv[1])
+tree = pathlib.Path(sys.argv[2])
+log_path = pathlib.Path(sys.argv[3])
+trees_dir = tree.parent
+scratch_root = trees_dir.parent
+tree_entries = sorted(p.name for p in trees_dir.iterdir() if p.is_dir())
+assert tree_entries == ["candidate"], f"expected single candidate dir, got {tree_entries}"
+assert tool.is_dir() and tool.parent == scratch_root
+assert not (tree / "stale-marker.txt").exists(), "stale marker leaked from previous candidate"
+(tree / "stale-marker.txt").write_text("dirty\n")
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(f"{tree}\n")
+"#;
+
+    let check = TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("verify-single-tree"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        },
+        program: String::from(python_exe()),
+        args: vec![
+            String::from("-c"),
+            String::from(script),
+            String::from("{tool}"),
+            String::from("{tree}"),
+            log_file.to_string_lossy().into_owned(),
+        ],
+        checker_paths: Vec::new(),
+        timeout: Duration::from_secs(15),
+        sandbox: None,
+    };
+
+    let report = mirror
+        .rehearse_next_batch(&trunk, &queue, &[check])
+        .unwrap();
+    assert!(report.complete, "report: {report:?}");
+    assert!(!report.is_flagged(), "report: {report:?}");
+    assert_eq!(report.steps.len(), queue.len());
+
+    let observed: Vec<String> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(observed.len(), queue.len());
+    assert!(
+        observed.iter().all(|p| p == &observed[0]),
+        "expected every step to reuse the same candidate tree path, got {observed:?}"
+    );
+    assert_eq!(fs::read_dir(mirror.scratch_dir()).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&root);
+}

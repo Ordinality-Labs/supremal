@@ -1023,3 +1023,134 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
     assert_eq!(gh_scoped_envs.get("GIT_ASKPASS"), Some(&None));
     assert_eq!(gh_scoped_envs.get("SSH_ASKPASS"), Some(&None));
 }
+
+#[test]
+fn periodic_mirror_maintenance_repacks_and_prunes_unreachable_loose_objects() {
+    let root = temp_dir("mirror-maintenance");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    init_repo(&source);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "maint", &source).unwrap();
+    let alternates_path = mirror
+        .mirror_dir()
+        .join("objects")
+        .join("info")
+        .join("alternates");
+    let alternates_before = fs::read_to_string(&alternates_path).unwrap();
+
+    // Inject unreachable loose objects directly into mirror_dir/objects.
+    let mut unreachable_oids = Vec::new();
+    for i in 0..8 {
+        let mut child = Command::new("git")
+            .current_dir(mirror.mirror_dir())
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        writeln!(child.stdin.as_mut().unwrap(), "unreachable blob {i}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        unreachable_oids.push(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+    }
+
+    // Below threshold with long interval -> skipped.
+    let high_threshold = forge_git::MirrorMaintenancePolicy {
+        max_loose_objects: 100,
+        min_interval: Duration::from_secs(3600),
+    };
+    assert!(!mirror.maintain_if_needed(&high_threshold).unwrap());
+
+    // Exceeding loose-object threshold -> runs gc --prune=now.
+    let low_threshold = forge_git::MirrorMaintenancePolicy {
+        max_loose_objects: 5,
+        min_interval: Duration::from_secs(3600),
+    };
+    assert!(mirror.maintain_if_needed(&low_threshold).unwrap());
+
+    // Unreachable objects were pruned, alternates preserved, source untouched.
+    for oid in &unreachable_oids {
+        let status = Command::new("git")
+            .current_dir(mirror.mirror_dir())
+            .args(["cat-file", "-e", oid])
+            .status()
+            .unwrap();
+        assert!(
+            !status.success(),
+            "unreachable loose object {oid} should have been pruned"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&alternates_path).unwrap(),
+        alternates_before
+    );
+    assert!(mirror.rev_parse("refs/heads/main").is_ok());
+
+    // Subsequent call with no loose objects left is a no-op.
+    assert!(!mirror.maintain_if_needed(&low_threshold).unwrap());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rehearsal_scratch_sweep_removes_orphans_without_affecting_active_leases() {
+    let root = temp_dir("rehearsal-scratch-sweep");
+    let scratch_root = root.join("scratch").join("rehearse");
+    fs::create_dir_all(&scratch_root).unwrap();
+
+    // Simulated crashed process: orphaned directory with no active lock.
+    let orphan_dir = scratch_root.join("supremal-rehearse-999999-1");
+    fs::create_dir_all(&orphan_dir).unwrap();
+    fs::write(orphan_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    // Simulated active process: directory with an actively held exclusive lock.
+    let live_dir = scratch_root.join("supremal-rehearse-888888-2");
+    fs::create_dir_all(&live_dir).unwrap();
+    fs::write(live_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let live_lock_path = scratch_root.join("supremal-rehearse-888888-2.lock");
+    let live_lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&live_lock_path)
+        .unwrap();
+    live_lock.lock().unwrap();
+
+    let removed = forge_git::cleanup_stale_rehearsal_scratch(Some(&scratch_root)).unwrap();
+    assert_eq!(removed, 1);
+    assert!(
+        !orphan_dir.exists(),
+        "orphaned rehearsal dir must be removed"
+    );
+    assert!(live_dir.exists(), "actively leased rehearsal dir must stay");
+
+    // Once the active lease drops (process exits/crashes), next sweep cleans it.
+    let _ = live_lock.unlock();
+    drop(live_lock);
+    let removed_after = forge_git::cleanup_stale_rehearsal_scratch(Some(&scratch_root)).unwrap();
+    assert_eq!(removed_after, 1);
+    assert!(!live_dir.exists());
+    assert!(!live_lock_path.exists());
+
+    // Also verify ManagedMirror::cleanup_stale sweeps data_dir/scratch/rehearse.
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    init_repo(&source);
+    let mirror = ManagedMirror::ensure_from_local(&data, "sweep-repo", &source).unwrap();
+    let mirror_shared_rehearse = data.join("scratch").join("rehearse");
+    let mirror_orphan = mirror_shared_rehearse.join("supremal-rehearse-777777-3");
+    fs::create_dir_all(&mirror_orphan).unwrap();
+    mirror.cleanup_stale().unwrap();
+    assert!(
+        !mirror_orphan.exists(),
+        "ManagedMirror::cleanup_stale must sweep orphaned supremal-rehearse-* directories"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

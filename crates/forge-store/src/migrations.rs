@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = REHEARSAL_CACHE_BOUNDED_SCHEMA_VERSION;
 
+pub const REHEARSAL_CACHE_BOUNDED_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -37,9 +38,14 @@ pub fn backup_path_for(db_path: &Path, from_version: u32) -> PathBuf {
     db_path.with_file_name(format!("{file_name}.bak-v{from_version}"))
 }
 
-/// Apply all pending numbered migrations, creating a backup before each step on
-/// an existing database.
-pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), StoreError> {
+/// Apply all pending numbered migrations, creating at most one pre-upgrade
+/// backup per invocation when upgrading an existing database.
+///
+/// Returns the path of the backup created during this invocation, if any.
+pub(crate) fn migrate(
+    conn: &mut Connection,
+    db_path: &Path,
+) -> Result<Option<PathBuf>, StoreError> {
     let current = read_user_version(conn)?;
     if current > CURRENT_SCHEMA_VERSION {
         return Err(StoreError::SchemaTooNew {
@@ -48,14 +54,22 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
         });
     }
 
+    if current == CURRENT_SCHEMA_VERSION {
+        return Ok(None);
+    }
+
+    let created_backup = if current > 0 {
+        let backup = backup_path_for(db_path, current);
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        std::fs::copy(db_path, &backup)?;
+        Some(backup)
+    } else {
+        None
+    };
+
     let mut version = current;
     while version < CURRENT_SCHEMA_VERSION {
         let next = version + 1;
-        if current > 0 {
-            let backup = backup_path_for(db_path, version);
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            std::fs::copy(db_path, &backup)?;
-        }
         let result = if next == 10 {
             let canonical = std::fs::canonicalize(db_path)?;
             migrate_credential_keys(conn, &canonical)
@@ -66,10 +80,154 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
             version: next,
             message: err.to_string(),
         })?;
+        if next == REHEARSAL_CACHE_BOUNDED_SCHEMA_VERSION {
+            ensure_incremental_auto_vacuum(conn).map_err(|err| StoreError::Migration {
+                version: next,
+                message: err.to_string(),
+            })?;
+        }
         version = next;
     }
 
+    Ok(created_backup)
+}
+
+/// Remove stale `<db_name>.bak-v<version>` backup files beside `db_path`,
+/// preserving `keep` if an active pre-migration backup was just created during
+/// the current startup.
+pub(crate) fn cleanup_stale_backups(
+    db_path: &Path,
+    keep: Option<&Path>,
+) -> Result<usize, StoreError> {
+    let Some(file_name) = db_path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(0);
+    };
+    let parent = match db_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    if !parent.exists() {
+        return Ok(0);
+    }
+    let prefix = format!("{file_name}.bak-v");
+    let mut removed = 0_usize;
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(version_str) = name_str.strip_prefix(&prefix) else {
+            continue;
+        };
+        if version_str.is_empty() || !version_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let path = entry.path();
+        if keep.is_some_and(|k| k == path) {
+            continue;
+        }
+        if path.is_file() {
+            std::fs::remove_file(&path)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+fn ensure_incremental_auto_vacuum(conn: &Connection) -> rusqlite::Result<()> {
+    let mode: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))?;
+    if mode != 2 {
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+    }
     Ok(())
+}
+
+fn migrate_rehearsal_cache_v24(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    let mut has_attributes_hash = false;
+    let mut has_attributes = false;
+    {
+        let mut stmt = tx.prepare("PRAGMA table_info(rehearsal_cache)")?;
+        let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in cols {
+            match col?.as_str() {
+                "attributes_hash" => has_attributes_hash = true,
+                "attributes" => has_attributes = true,
+                _ => {}
+            }
+        }
+    }
+
+    if !has_attributes_hash {
+        tx.execute_batch(
+            "CREATE TABLE rehearsal_cache_v24 (
+                kind TEXT NOT NULL CHECK (kind IN ('trunk', 'pair')),
+                left_commit TEXT NOT NULL,
+                right_commit TEXT NOT NULL,
+                attributes_hash TEXT NOT NULL,
+                clean INTEGER NOT NULL CHECK (clean IN (0, 1)),
+                tree_oid TEXT,
+                conflict_paths TEXT NOT NULL,
+                computed_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (kind, left_commit, right_commit, attributes_hash)
+            );",
+        )?;
+        if has_attributes {
+            let rows = {
+                let mut select = tx.prepare(
+                    "SELECT kind, left_commit, right_commit, attributes, clean, tree_oid, conflict_paths, computed_at_ms
+                       FROM rehearsal_cache",
+                )?;
+                select
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, String>(6)?,
+                            row.get::<_, i64>(7)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut insert = tx.prepare(
+                "INSERT OR REPLACE INTO rehearsal_cache_v24
+                 (kind, left_commit, right_commit, attributes_hash, clean, tree_oid, conflict_paths, computed_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for (kind, left, right, attributes, clean, tree_oid, conflict_paths, computed_at_ms) in
+                rows
+            {
+                let attributes_hash = sha256_hex(attributes.as_bytes());
+                insert.execute(rusqlite::params![
+                    kind,
+                    left,
+                    right,
+                    attributes_hash,
+                    clean,
+                    tree_oid,
+                    conflict_paths,
+                    computed_at_ms,
+                ])?;
+            }
+        }
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS rehearsal_cache;
+             ALTER TABLE rehearsal_cache_v24 RENAME TO rehearsal_cache;",
+        )?;
+    }
+
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_rehearsal_cache_computed_at
+            ON rehearsal_cache (computed_at_ms);
+         INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+         PRAGMA user_version = 24;",
+    )?;
+    tx.commit()
 }
 
 fn migrate_credential_keys(conn: &mut Connection, canonical: &Path) -> rusqlite::Result<()> {
@@ -711,6 +869,7 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        REHEARSAL_CACHE_BOUNDED_SCHEMA_VERSION => migrate_rehearsal_cache_v24(conn),
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -888,7 +1047,7 @@ mod tests {
         drop(connection);
         let store = crate::SqliteStore::open(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-        assert!(backup_path_for(&db, 7).exists());
+        assert!(!backup_path_for(&db, 7).exists());
         assert!(backup_path_for(&db, 6).exists());
         assert!(!store.is_automation_stopped().unwrap());
         assert_eq!(
@@ -1069,16 +1228,23 @@ mod tests {
         assert!(store.list_grants().unwrap().is_empty());
         let backup = Connection::open(backup_path_for(&db, 3)).unwrap();
         assert_eq!(read_user_version(&backup).unwrap(), 3);
-        for conn in [&store.conn, &backup] {
-            let tree: String = conn
-                .query_row(
-                    "SELECT tree_oid FROM rehearsal_cache WHERE attributes = 'attrs'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(tree, "tree");
-        }
+        let backup_tree: String = backup
+            .query_row(
+                "SELECT tree_oid FROM rehearsal_cache WHERE attributes = 'attrs'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(backup_tree, "tree");
+        let migrated_tree: String = store
+            .conn
+            .query_row(
+                "SELECT tree_oid FROM rehearsal_cache WHERE attributes_hash = ?1",
+                [sha256_hex(b"attrs")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(migrated_tree, "tree");
         drop((store, backup));
         crate::tests::cleanup(&db);
     }
@@ -1180,7 +1346,7 @@ mod tests {
         assert!(
             store
                 .conn
-                .prepare("SELECT attributes FROM rehearsal_cache")
+                .prepare("SELECT attributes_hash FROM rehearsal_cache")
                 .is_ok()
         );
         let backup = Connection::open(backup_path_for(&db, 2)).unwrap();
@@ -1211,6 +1377,53 @@ mod tests {
             );
         }
         drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn multi_version_upgrade_creates_one_backup_and_deletes_stale_backups_on_next_clean_open() {
+        let db = crate::tests::temp_db("single-backup-cleanup");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=5 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        drop(conn);
+
+        // Plant a stale backup from an older upgrade before opening.
+        let stale_old = backup_path_for(&db, 2);
+        std::fs::write(&stale_old, b"stale-v2-backup").unwrap();
+        assert!(stale_old.exists());
+
+        // First open upgrades v5 -> CURRENT_SCHEMA_VERSION:
+        // - creates exactly one backup (v5)
+        // - removes prior stale .bak-v2 after startup verification
+        // - keeps active pre-migration .bak-v5 until the next clean open
+        // - enables PRAGMA auto_vacuum = INCREMENTAL
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let auto_vacuum: i64 = store
+            .conn
+            .query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(auto_vacuum, 2);
+        assert!(backup_path_for(&db, 5).exists());
+        assert!(!stale_old.exists());
+        for intermediate in 6..CURRENT_SCHEMA_VERSION {
+            assert!(
+                !backup_path_for(&db, intermediate).exists(),
+                "unexpected intermediate backup for v{intermediate}"
+            );
+        }
+        drop(store);
+
+        // Next clean open removes the prior .bak-v5 backup after startup verification.
+        let reopened = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(
+            !backup_path_for(&db, 5).exists(),
+            "stale .bak-v5 backup must be removed on next clean open"
+        );
+        drop(reopened);
         crate::tests::cleanup(&db);
     }
 }
