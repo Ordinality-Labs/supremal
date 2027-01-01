@@ -8,16 +8,18 @@ use forge_connect::TransportError;
 use forge_connect::action::Dispatch;
 use forge_connect::ci_evidence::CommitObject;
 use forge_connect::github_actions::{
-    DispatchError, EvidenceBindingPolicy, GITHUB_ACTIONS_REPORTER, GitHubActionsDispatcher,
-    GitHubActionsTransport, WorkflowDispatchRequest, WorkflowJobSummary, WorkflowRunSummary,
-    parse_iso8601_ms,
+    DispatchError, GITHUB_ACTIONS_REPORTER, GitHubActionsDispatcher, GitHubActionsTransport,
+    TrunkDispatchPolicy, TrunkPolicyResolver, WorkflowDispatchRequest, WorkflowJobSummary,
+    WorkflowRunSummary, parse_iso8601_ms,
 };
 use forge_core::action::{ActionActors, ActionClass, ActionKind, ActionState, ActorRole, Grant};
-use forge_core::ci_evidence::{CheckBinding, ReporterTrust};
+use forge_core::budget::{Credit, Limits, Period, Scope};
+use forge_core::ci_evidence::CheckBinding;
 use forge_core::routing::{
     Destination, HardLimitViolation, JobRequirements, Network, RunnerDestination, TrustClass,
 };
 use forge_store::SqliteStore;
+use forge_store::budget::{BudgetStore, JobState};
 use forge_store::ci_evidence::CiScope;
 
 const REPO: &str = "Ordinality-Labs/ordinality";
@@ -45,6 +47,32 @@ impl TempStore {
             std::process::id()
         ));
         let store = SqliteStore::open(&path).unwrap();
+        let mut budget = BudgetStore::open(&path).unwrap();
+        budget
+            .set_budget(
+                Scope {
+                    period: Period::Daily,
+                    repository: Some(REPO),
+                    provider: Some("github-actions"),
+                    agent: None,
+                },
+                Limits {
+                    money: Some(1_000_000),
+                    minutes: Some(120),
+                },
+            )
+            .unwrap();
+        budget
+            .set_credit(
+                "github-actions",
+                "github:github.com:42",
+                Credit {
+                    balance: 0,
+                    expires_at_ms: 0,
+                },
+                &[],
+            )
+            .unwrap();
         Self { path, store }
     }
 }
@@ -73,6 +101,7 @@ enum DispatchBehavior {
 struct FakeGitHubActions {
     account: String,
     ref_shas: Mutex<HashMap<String, String>>,
+    workflow_digests: Mutex<HashMap<String, String>>,
     unavailable_runners: Mutex<HashSet<String>>,
     dispatch_behaviors: Mutex<VecDeque<DispatchBehavior>>,
     fail_list_runs: Mutex<bool>,
@@ -88,7 +117,12 @@ struct FakeGitHubActions {
 impl FakeGitHubActions {
     fn new() -> Self {
         let mut ref_shas = HashMap::new();
+        ref_shas.insert("refs/heads/main".into(), BASE_SHA.into());
         ref_shas.insert(REF.into(), HEAD_SHA.into());
+
+        let mut workflow_digests = HashMap::new();
+        workflow_digests.insert(HEAD_SHA.into(), WORKFLOW_DIGEST.into());
+        workflow_digests.insert(BASE_SHA.into(), WORKFLOW_DIGEST.into());
 
         let mut commits = HashMap::new();
         commits.insert(
@@ -103,6 +137,7 @@ impl FakeGitHubActions {
         Self {
             account: "github:github.com:42".into(),
             ref_shas: Mutex::new(ref_shas),
+            workflow_digests: Mutex::new(workflow_digests),
             unavailable_runners: Mutex::new(HashSet::new()),
             dispatch_behaviors: Mutex::new(VecDeque::new()),
             fail_list_runs: Mutex::new(false),
@@ -148,6 +183,20 @@ impl GitHubActionsTransport for FakeGitHubActions {
             .get(git_ref)
             .cloned()
             .ok_or_else(|| TransportError::Failed(format!("unknown ref {git_ref}")))
+    }
+
+    fn read_workflow_digest(
+        &self,
+        _repo: &str,
+        _workflow: &str,
+        git_ref: &str,
+    ) -> Result<String, TransportError> {
+        self.workflow_digests
+            .lock()
+            .unwrap()
+            .get(git_ref)
+            .cloned()
+            .ok_or_else(|| TransportError::Failed(format!("unknown workflow digest for {git_ref}")))
     }
 
     fn is_runner_available(&self, _repo: &str, runner_label: &str) -> Result<bool, TransportError> {
@@ -400,6 +449,57 @@ fn trusted_linux_requirements() -> JobRequirements {
     }
 }
 
+struct StaticTrunkPolicyResolver {
+    policy: TrunkDispatchPolicy,
+}
+
+impl StaticTrunkPolicyResolver {
+    fn default_trusted() -> Self {
+        Self {
+            policy: TrunkDispatchPolicy {
+                trunk_commit_sha: BASE_SHA.into(),
+                workflow_digest: WORKFLOW_DIGEST.into(),
+                requirements: trusted_linux_requirements(),
+                destinations: vec![
+                    runner_dest("ord-local", "ord-local", TrustClass::Trusted, true, "linux"),
+                    runner_dest(
+                        "gh-linux-trusted",
+                        "ubuntu-latest",
+                        TrustClass::Trusted,
+                        true,
+                        "linux",
+                    ),
+                    runner_dest(
+                        "gh-linux-untrusted",
+                        "ubuntu-untrusted",
+                        TrustClass::Untrusted,
+                        false,
+                        "linux",
+                    ),
+                ],
+                preferred_order: vec!["ord-local".into()],
+                required_checks: vec!["check (linux)".into()],
+                policy_allowed: true,
+                estimated_minutes: Some(5),
+                quota_minutes: Some(60),
+                price_known: true,
+            },
+        }
+    }
+}
+
+impl TrunkPolicyResolver for StaticTrunkPolicyResolver {
+    fn resolve_trunk_policy(
+        &self,
+        _repository: &str,
+        _workflow: &str,
+        _trunk_commit_sha: &str,
+        _target_ref: &str,
+    ) -> Result<TrunkDispatchPolicy, TransportError> {
+        Ok(self.policy.clone())
+    }
+}
+
 fn sample_request(action_id: &str, grant_id: Option<&str>) -> WorkflowDispatchRequest {
     WorkflowDispatchRequest {
         action_id: action_id.into(),
@@ -407,29 +507,9 @@ fn sample_request(action_id: &str, grant_id: Option<&str>) -> WorkflowDispatchRe
         workflow: WORKFLOW.into(),
         target_ref: REF.into(),
         expected_revision: HEAD_SHA.into(),
-        requirements: trusted_linux_requirements(),
-        destinations: vec![
-            runner_dest("ord-local", "ord-local", TrustClass::Trusted, true, "linux"),
-            runner_dest(
-                "gh-linux-trusted",
-                "ubuntu-latest",
-                TrustClass::Trusted,
-                true,
-                "linux",
-            ),
-            runner_dest(
-                "gh-linux-untrusted",
-                "ubuntu-untrusted",
-                TrustClass::Untrusted,
-                false,
-                "linux",
-            ),
-        ],
-        preferred_order: vec!["ord-local".into()],
         actors: actors(),
         grant_id: grant_id.map(str::to_owned),
         now_ms: NOW,
-        policy_allowed: true,
     }
 }
 
@@ -520,33 +600,38 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
         ],
     );
 
+    let mut resolver = StaticTrunkPolicyResolver::default_trusted();
+    resolver.policy.required_checks = vec![
+        "check (linux)".into(),
+        "Gitleaks secret scan".into(),
+        "Privacy & hygiene guard".into(),
+    ];
+
     let req = sample_request("dispatch-1", Some("grant-dispatch"));
-    let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+    let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
     let outcome = dispatcher.dispatch(&req).unwrap();
 
     assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
     assert_eq!(outcome.chosen.destination_id, "ord-local");
     assert_eq!(outcome.chosen.runner_label, "ord-local");
     assert_eq!(outcome.run_id, Some(9001));
+    assert_eq!(outcome.record.trunk_commit_sha, BASE_SHA);
+    assert_eq!(outcome.record.trunk_workflow_digest, WORKFLOW_DIGEST);
+    assert_eq!(
+        outcome.record.required_checks,
+        vec![
+            "check (linux)",
+            "Gitleaks secret scan",
+            "Privacy & hygiene guard",
+        ]
+    );
     assert_eq!(
         *transport.dispatched_calls.lock().unwrap(),
         vec![(WORKFLOW.into(), REF.into(), "ord-local".into())]
     );
 
-    let policy = EvidenceBindingPolicy {
-        workflow_digest: WORKFLOW_DIGEST.into(),
-        base_sha: BASE_SHA.into(),
-        reporter: GITHUB_ACTIONS_REPORTER.into(),
-        reporter_trust: ReporterTrust::Trusted,
-        required_checks: vec![
-            "check (linux)".into(),
-            "Gitleaks secret scan".into(),
-            "Privacy & hygiene guard".into(),
-        ],
-    };
-
     let followed = dispatcher
-        .follow_and_bind("dispatch-1", &policy, 5, NOW + 100_000)
+        .follow_and_bind("dispatch-1", 5, NOW + 100_000)
         .unwrap();
 
     assert!(followed.runner_verified);
@@ -592,8 +677,9 @@ fn lost_dispatch_reply_confirms_via_readback_without_starting_job_twice() {
     let transport = FakeGitHubActions::new();
     transport.push_dispatch_behavior(DispatchBehavior::DropReplyAfterHostCreated(9055));
 
+    let resolver = StaticTrunkPolicyResolver::default_trusted();
     let req = sample_request("dispatch-lost-reply", Some("grant-dispatch"));
-    let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+    let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
     let outcome = dispatcher.dispatch(&req).unwrap();
 
     // Confirmed via read-back with exactly ONE dispatch call — never started twice.
@@ -615,8 +701,9 @@ fn unreachable_readback_leaves_action_unconfirmed_and_never_retries_blindly() {
     transport.push_dispatch_behavior(DispatchBehavior::DropReplyAfterHostCreated(9056));
     *transport.fail_list_runs.lock().unwrap() = true;
 
+    let resolver = StaticTrunkPolicyResolver::default_trusted();
     let req = sample_request("dispatch-unconfirmed", Some("grant-dispatch"));
-    let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+    let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
     let outcome = dispatcher.dispatch(&req).unwrap();
 
     assert_eq!(outcome.action.state, ActionState::Unconfirmed.as_str());
@@ -636,8 +723,9 @@ fn confirmed_absent_dispatch_retries_once_and_succeeds() {
     transport.push_dispatch_behavior(DispatchBehavior::FailBeforeHost);
     transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9077)));
 
+    let resolver = StaticTrunkPolicyResolver::default_trusted();
     let req = sample_request("dispatch-retry", Some("grant-dispatch"));
-    let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+    let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
     let outcome = dispatcher.dispatch(&req).unwrap();
 
     assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
@@ -657,9 +745,10 @@ fn cancelling_superseded_runs_stops_older_work_and_records_minutes_used() {
     let transport = FakeGitHubActions::new();
     transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9101)));
 
+    let resolver = StaticTrunkPolicyResolver::default_trusted();
     let req = sample_request("dispatch-old", Some("grant-ci"));
     {
-        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
         let outcome = dispatcher.dispatch(&req).unwrap();
         assert_eq!(outcome.run_id, Some(9101));
     }
@@ -699,7 +788,7 @@ fn cancelling_superseded_runs_stops_older_work_and_records_minutes_used() {
         .insert(REF.into(), NEW_SHA.into());
 
     let cancelled = {
-        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
         dispatcher
             .cancel_superseded(
                 REPO,
@@ -729,6 +818,12 @@ fn cancelling_superseded_runs_stops_older_work_and_records_minutes_used() {
     assert_eq!(persisted.superseded_by.as_deref(), Some(NEW_SHA));
     assert_eq!(persisted.duration_secs, 125);
     assert_eq!(persisted.minutes_used, 3);
+
+    let budget = BudgetStore::open(&temp.path).unwrap();
+    let settled = budget.status("dispatch-old").unwrap().unwrap();
+    assert_eq!(settled.state, JobState::Settled);
+    assert_eq!(settled.actual.unwrap().minutes, 3);
+    assert_eq!(settled.actual.unwrap().money, 18_000);
 }
 
 #[test]
@@ -749,9 +844,10 @@ fn fallback_uses_only_destinations_meeting_the_same_hard_limits() {
     transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9201)));
 
     // Primary unavailable -> falls back to gh-linux-trusted (same hard limits).
+    let resolver = StaticTrunkPolicyResolver::default_trusted();
     let req = sample_request("dispatch-fallback-ok", Some("grant-dispatch"));
     {
-        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
         let outcome = dispatcher.dispatch(&req).unwrap();
         assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
         assert_eq!(outcome.chosen.destination_id, "gh-linux-trusted");
@@ -780,7 +876,7 @@ fn fallback_uses_only_destinations_meeting_the_same_hard_limits() {
         .insert("ubuntu-latest".into());
     let req2 = sample_request("dispatch-fallback-refused", Some("grant-dispatch"));
     let err = {
-        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
         dispatcher.dispatch(&req2).unwrap_err()
     };
     match err {
@@ -815,10 +911,12 @@ fn refuses_without_dispatch_grant_and_supersedes_on_stale_revision() {
 
     let transport = FakeGitHubActions::new();
 
+    let resolver = StaticTrunkPolicyResolver::default_trusted();
+
     // Missing / wrong grant kind -> Refused, 0 host calls.
     let req_wrong_grant = sample_request("dispatch-no-grant", Some("grant-label-only"));
     {
-        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
         let outcome = dispatcher.dispatch(&req_wrong_grant).unwrap();
         assert_eq!(outcome.action.state, ActionState::Refused.as_str());
     }
@@ -838,7 +936,8 @@ fn refuses_without_dispatch_grant_and_supersedes_on_stale_revision() {
         .insert(REF.into(), NEW_SHA.into());
     let req_stale = sample_request("dispatch-stale", Some("grant-dispatch"));
     {
-        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp_stale.store, &transport);
+        let mut dispatcher =
+            GitHubActionsDispatcher::new(&mut temp_stale.store, &transport, &resolver);
         let outcome = dispatcher.dispatch(&req_stale).unwrap();
         assert_eq!(outcome.action.state, ActionState::Superseded.as_str());
     }
@@ -868,9 +967,10 @@ fn recovery_after_unconfirmed_dispatch_does_not_start_duplicate_run() {
     transport.push_dispatch_behavior(DispatchBehavior::DropReplyAfterHostCreated(9301));
     *transport.fail_list_runs.lock().unwrap() = true;
 
+    let resolver = StaticTrunkPolicyResolver::default_trusted();
     let req = sample_request("dispatch-recover", Some("grant-dispatch"));
     {
-        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
         let first = dispatcher.dispatch(&req).unwrap();
         assert_eq!(first.action.state, ActionState::Unconfirmed.as_str());
         assert_eq!(first.run_id, None);
@@ -880,7 +980,7 @@ fn recovery_after_unconfirmed_dispatch_does_not_start_duplicate_run() {
     // via read-back and confirm WITHOUT starting a second workflow run.
     *transport.fail_list_runs.lock().unwrap() = false;
     {
-        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
         let second = dispatcher.dispatch(&req).unwrap();
         assert_eq!(second.action.state, ActionState::Confirmed.as_str());
         assert_eq!(second.run_id, Some(9301));
@@ -927,19 +1027,13 @@ fn replaying_confirmed_dispatch_preserves_completed_status_and_minutes() {
         }],
     );
 
+    let resolver = StaticTrunkPolicyResolver::default_trusted();
     let req = sample_request("dispatch-replay", Some("grant-dispatch"));
-    let policy = EvidenceBindingPolicy {
-        workflow_digest: WORKFLOW_DIGEST.into(),
-        base_sha: BASE_SHA.into(),
-        reporter: GITHUB_ACTIONS_REPORTER.into(),
-        reporter_trust: ReporterTrust::Trusted,
-        required_checks: vec!["check (linux)".into()],
-    };
     {
-        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
         dispatcher.dispatch(&req).unwrap();
         let followed = dispatcher
-            .follow_and_bind("dispatch-replay", &policy, 2, NOW + 130_000)
+            .follow_and_bind("dispatch-replay", 2, NOW + 130_000)
             .unwrap();
         assert_eq!(followed.record.status, "completed");
         assert_eq!(followed.record.minutes_used, 2);
@@ -1001,16 +1095,10 @@ fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
         }],
     );
 
+    let resolver = StaticTrunkPolicyResolver::default_trusted();
     let req = sample_request("dispatch-delayed", Some("grant-dispatch"));
-    let policy = EvidenceBindingPolicy {
-        workflow_digest: WORKFLOW_DIGEST.into(),
-        base_sha: BASE_SHA.into(),
-        reporter: GITHUB_ACTIONS_REPORTER.into(),
-        reporter_trust: ReporterTrust::Trusted,
-        required_checks: vec!["check (linux)".into()],
-    };
     {
-        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
         let outcome = dispatcher.dispatch(&req).unwrap();
         assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
         assert_eq!(outcome.run_id, None);
@@ -1018,10 +1106,436 @@ fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
         // GitHub now lists the run; follow_and_bind correlates it and binds evidence.
         *transport.fail_list_runs.lock().unwrap() = false;
         let followed = dispatcher
-            .follow_and_bind("dispatch-delayed", &policy, 3, NOW + 70_000)
+            .follow_and_bind("dispatch-delayed", 3, NOW + 70_000)
             .unwrap();
         assert_eq!(followed.run.id, 9001);
         assert_eq!(followed.record.github_run_id, Some(9001));
         assert_eq!(followed.bound_results.len(), 1);
     }
+}
+
+#[test]
+fn dispatch_rejects_policy_not_bound_to_default_branch_commit() {
+    let mut temp = TempStore::new("untrusted-policy-commit");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    let mut resolver = StaticTrunkPolicyResolver::default_trusted();
+    // Tampered policy claims to come from the branch HEAD instead of default branch (BASE_SHA).
+    resolver.policy.trunk_commit_sha = HEAD_SHA.into();
+
+    let req = sample_request("dispatch-tampered-policy", Some("grant-dispatch"));
+    let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
+    let err = dispatcher.dispatch(&req).unwrap_err();
+    assert!(
+        matches!(err, DispatchError::UntrustedPolicy(_)),
+        "expected UntrustedPolicy, got {err:?}"
+    );
+    assert!(transport.dispatched_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn dispatch_derives_policy_allowed_from_trunk_and_cancels_unused_budget_on_refusal() {
+    let mut temp = TempStore::new("trunk-policy-denied");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    let mut resolver = StaticTrunkPolicyResolver::default_trusted();
+    resolver.policy.policy_allowed = false;
+
+    let req = sample_request("dispatch-policy-denied", Some("grant-dispatch"));
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
+        let outcome = dispatcher.dispatch(&req).unwrap();
+        assert_eq!(outcome.action.state, ActionState::Refused.as_str());
+    }
+    assert!(transport.dispatched_calls.lock().unwrap().is_empty());
+
+    let budget = BudgetStore::open(&temp.path).unwrap();
+    let job = budget.status("dispatch-policy-denied").unwrap().unwrap();
+    assert_eq!(job.state, JobState::Canceled);
+}
+
+#[test]
+fn dispatch_blocks_over_budget_and_unknown_price_until_approved_then_settles() {
+    let mut temp = TempStore::new("budget-enforcement");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    // Tighten daily minute limit to 10 minutes.
+    {
+        let mut budget = BudgetStore::open(&temp.path).unwrap();
+        budget
+            .set_budget(
+                Scope {
+                    period: Period::Daily,
+                    repository: Some(REPO),
+                    provider: Some("github-actions"),
+                    agent: None,
+                },
+                Limits {
+                    money: Some(50_000),
+                    minutes: Some(10),
+                },
+            )
+            .unwrap();
+    }
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9501)));
+    transport.set_run_progression(
+        9501,
+        vec![WorkflowRunSummary {
+            id: 9501,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 1_000),
+            updated_at_ms: Some(NOW + 181_000),
+        }],
+    );
+    transport.set_jobs(
+        9501,
+        vec![WorkflowJobSummary {
+            id: 551,
+            name: "check (linux)".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            runner_name: Some("ord-local-01".into()),
+            labels: vec!["ord-local".into()],
+            started_at_ms: Some(NOW + 1_000),
+            completed_at_ms: Some(NOW + 181_000),
+        }],
+    );
+
+    // 1. Over-budget run (20 min > 10 min limit) -> blocked with ApprovalRequired.
+    let mut over_budget_resolver = StaticTrunkPolicyResolver::default_trusted();
+    over_budget_resolver.policy.estimated_minutes = Some(20);
+    let over_req = sample_request("dispatch-over-budget", Some("grant-dispatch"));
+    {
+        let mut dispatcher =
+            GitHubActionsDispatcher::new(&mut temp.store, &transport, &over_budget_resolver);
+        let err = dispatcher.dispatch(&over_req).unwrap_err();
+        match err {
+            DispatchError::ApprovalRequired { job_id, reason } => {
+                assert_eq!(job_id, "dispatch-over-budget");
+                assert!(!reason.is_empty());
+            }
+            other => panic!("expected ApprovalRequired, got {other:?}"),
+        }
+    }
+    assert!(transport.dispatched_calls.lock().unwrap().is_empty());
+
+    // 2. Unknown price -> blocked with ApprovalRequired.
+    let mut unpriced_resolver = StaticTrunkPolicyResolver::default_trusted();
+    unpriced_resolver.policy.price_known = false;
+    let unpriced_req = sample_request("dispatch-unpriced", Some("grant-dispatch"));
+    {
+        let mut dispatcher =
+            GitHubActionsDispatcher::new(&mut temp.store, &transport, &unpriced_resolver);
+        let err = dispatcher.dispatch(&unpriced_req).unwrap_err();
+        assert!(
+            matches!(err, DispatchError::ApprovalRequired { ref job_id, .. } if job_id == "dispatch-unpriced"),
+            "expected ApprovalRequired for unknown price, got {err:?}"
+        );
+    }
+    assert!(transport.dispatched_calls.lock().unwrap().is_empty());
+
+    // 3. Operator approves the over-budget job in BudgetStore -> dispatch succeeds and settles.
+    {
+        let mut budget = BudgetStore::open(&temp.path).unwrap();
+        let approved = budget
+            .approve("dispatch-over-budget", Limits::default(), || Ok(NOW))
+            .unwrap();
+        assert_eq!(approved.state, JobState::Reserved);
+    }
+    {
+        let mut dispatcher =
+            GitHubActionsDispatcher::new(&mut temp.store, &transport, &over_budget_resolver);
+        let outcome = dispatcher.dispatch(&over_req).unwrap();
+        assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
+        assert_eq!(outcome.run_id, Some(9501));
+
+        let followed = dispatcher
+            .follow_and_bind("dispatch-over-budget", 2, NOW + 190_000)
+            .unwrap();
+        assert_eq!(followed.minutes_used, 3);
+    }
+
+    let budget = BudgetStore::open(&temp.path).unwrap();
+    let settled = budget.status("dispatch-over-budget").unwrap().unwrap();
+    assert_eq!(settled.state, JobState::Settled);
+    assert_eq!(settled.actual.unwrap().minutes, 3);
+    assert_eq!(settled.actual.unwrap().money, 18_000);
+}
+
+#[test]
+fn follow_and_bind_fails_closed_when_required_check_is_missing() {
+    let mut temp = TempStore::new("audit-missing-check");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9601)));
+    transport.set_run_progression(
+        9601,
+        vec![WorkflowRunSummary {
+            id: 9601,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 1_000),
+            updated_at_ms: Some(NOW + 61_000),
+        }],
+    );
+    // Run only executed "check (linux)", omitting required "Gitleaks secret scan".
+    transport.set_jobs(
+        9601,
+        vec![WorkflowJobSummary {
+            id: 601,
+            name: "check (linux)".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            runner_name: Some("ord-local-01".into()),
+            labels: vec!["ord-local".into()],
+            started_at_ms: Some(NOW + 1_000),
+            completed_at_ms: Some(NOW + 61_000),
+        }],
+    );
+
+    let mut resolver = StaticTrunkPolicyResolver::default_trusted();
+    resolver.policy.required_checks = vec!["check (linux)".into(), "Gitleaks secret scan".into()];
+    let req = sample_request("dispatch-missing-check", Some("grant-dispatch"));
+
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
+        dispatcher.dispatch(&req).unwrap();
+        let err = dispatcher
+            .follow_and_bind("dispatch-missing-check", 2, NOW + 70_000)
+            .unwrap_err();
+        match err {
+            DispatchError::AuditFailed {
+                required_checks,
+                runner_verified,
+                ..
+            } => {
+                assert!(!required_checks.unchanged);
+                assert_eq!(required_checks.missing, vec!["Gitleaks secret scan"]);
+                assert!(runner_verified);
+            }
+            other => panic!("expected AuditFailed, got {other:?}"),
+        }
+    }
+
+    let stored = temp
+        .store
+        .list_ci_results(CiScope {
+            provider: "github",
+            instance: "github.com",
+            repository: REPO,
+        })
+        .unwrap();
+    assert!(
+        stored.is_empty(),
+        "fail-closed audit must write zero CiResult rows"
+    );
+
+    let record = temp
+        .store
+        .get_dispatched_run("dispatch-missing-check")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, "audit_failed");
+    assert_eq!(record.minutes_used, 1);
+
+    let budget = BudgetStore::open(&temp.path).unwrap();
+    assert_eq!(
+        budget
+            .status("dispatch-missing-check")
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::Settled
+    );
+}
+
+#[test]
+fn follow_and_bind_fails_closed_when_runner_is_unverified() {
+    let mut temp = TempStore::new("audit-unverified-runner");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9602)));
+    transport.set_run_progression(
+        9602,
+        vec![WorkflowRunSummary {
+            id: 9602,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 1_000),
+            updated_at_ms: Some(NOW + 61_000),
+        }],
+    );
+    // Dispatched for "ord-local", but job actually ran on an unexpected runner.
+    transport.set_jobs(
+        9602,
+        vec![WorkflowJobSummary {
+            id: 602,
+            name: "check (linux)".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            runner_name: Some("rogue-runner-99".into()),
+            labels: vec!["rogue-label".into()],
+            started_at_ms: Some(NOW + 1_000),
+            completed_at_ms: Some(NOW + 61_000),
+        }],
+    );
+
+    let resolver = StaticTrunkPolicyResolver::default_trusted();
+    let req = sample_request("dispatch-unverified-runner", Some("grant-dispatch"));
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
+        dispatcher.dispatch(&req).unwrap();
+        let err = dispatcher
+            .follow_and_bind("dispatch-unverified-runner", 2, NOW + 70_000)
+            .unwrap_err();
+        match err {
+            DispatchError::AuditFailed {
+                required_checks,
+                runner_verified,
+                ..
+            } => {
+                assert!(required_checks.unchanged);
+                assert!(!runner_verified);
+            }
+            other => panic!("expected AuditFailed, got {other:?}"),
+        }
+    }
+
+    let stored = temp
+        .store
+        .list_ci_results(CiScope {
+            provider: "github",
+            instance: "github.com",
+            repository: REPO,
+        })
+        .unwrap();
+    assert!(stored.is_empty());
+    let record = temp
+        .store
+        .get_dispatched_run("dispatch-unverified-runner")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, "audit_failed");
+}
+
+#[test]
+fn follow_and_bind_fails_closed_when_workflow_digest_differs_from_trunk() {
+    let mut temp = TempStore::new("audit-workflow-digest");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    // Branch HEAD modified check.yml so its digest no longer matches trunk.
+    transport
+        .workflow_digests
+        .lock()
+        .unwrap()
+        .insert(HEAD_SHA.into(), "sha256:tampered-branch-workflow".into());
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9603)));
+    transport.set_run_progression(
+        9603,
+        vec![WorkflowRunSummary {
+            id: 9603,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 1_000),
+            updated_at_ms: Some(NOW + 61_000),
+        }],
+    );
+    transport.set_jobs(
+        9603,
+        vec![WorkflowJobSummary {
+            id: 603,
+            name: "check (linux)".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            runner_name: Some("ord-local-01".into()),
+            labels: vec!["ord-local".into()],
+            started_at_ms: Some(NOW + 1_000),
+            completed_at_ms: Some(NOW + 61_000),
+        }],
+    );
+
+    let resolver = StaticTrunkPolicyResolver::default_trusted();
+    let req = sample_request("dispatch-tampered-wf", Some("grant-dispatch"));
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
+        dispatcher.dispatch(&req).unwrap();
+        let err = dispatcher
+            .follow_and_bind("dispatch-tampered-wf", 2, NOW + 70_000)
+            .unwrap_err();
+        match err {
+            DispatchError::AuditFailed {
+                expected_workflow_digest,
+                observed_workflow_digest,
+                ..
+            } => {
+                assert_eq!(expected_workflow_digest, WORKFLOW_DIGEST);
+                assert_eq!(observed_workflow_digest, "sha256:tampered-branch-workflow");
+            }
+            other => panic!("expected AuditFailed, got {other:?}"),
+        }
+    }
+
+    let stored = temp
+        .store
+        .list_ci_results(CiScope {
+            provider: "github",
+            instance: "github.com",
+            repository: REPO,
+        })
+        .unwrap();
+    assert!(stored.is_empty());
+    let record = temp
+        .store
+        .get_dispatched_run("dispatch-tampered-wf")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, "audit_failed");
 }

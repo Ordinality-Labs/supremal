@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = DISPATCH_TRUNK_SNAPSHOT_SCHEMA_VERSION;
 
+pub(crate) const DISPATCH_TRUNK_SNAPSHOT_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -499,6 +500,38 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        DISPATCH_TRUNK_SNAPSHOT_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            add_column_if_missing(
+                &tx,
+                "dispatched_runs",
+                "trunk_commit_sha",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            add_column_if_missing(
+                &tx,
+                "dispatched_runs",
+                "trunk_workflow_digest",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            add_column_if_missing(
+                &tx,
+                "dispatched_runs",
+                "required_checks",
+                "TEXT NOT NULL DEFAULT '[]'",
+            )?;
+            add_column_if_missing(
+                &tx,
+                "dispatched_runs",
+                "price_per_min_micro_usd",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                 PRAGMA user_version = 24;",
+            )?;
+            tx.commit()
+        }
         BUDGET_SCHEMA_VERSION => {
             let tx = conn.transaction()?;
             tx.execute_batch(
@@ -715,6 +748,26 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             "unknown migration version {other}"
         ))),
     }
+}
+
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|name| name == column);
+    if !exists {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+        ))?;
+    }
+    Ok(())
 }
 
 fn create_api_events(conn: &Connection) -> rusqlite::Result<()> {

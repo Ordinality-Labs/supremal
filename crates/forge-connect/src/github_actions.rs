@@ -7,12 +7,14 @@ use std::io::Write;
 use std::process::Stdio;
 
 use forge_core::action::{ActionActors, ActionKind, ActionPreview, ActionState, ActionTarget};
+use forge_core::budget::Cost;
 use forge_core::ci_evidence::{CiResult, ReporterTrust};
 use forge_core::routing::{
     DispatchRunState, EligibleRunner, JobRequirements, RejectedDestination, RequiredCheckAudit,
     RunnerDestination, TrackedDispatch, billable_usage_from_ms, plan_fallback_order,
     plan_superseded_cancellations, verify_required_checks_unchanged,
 };
+use forge_store::budget::{BudgetStore, JobRequest, JobState};
 use forge_store::ci_evidence::CiScope;
 use forge_store::dispatch::DispatchedRunRecord;
 use forge_store::{ActionRecord, SqliteStore, StoreError};
@@ -76,6 +78,19 @@ pub trait GitHubActionsTransport {
 
     /// Read the current commit SHA of `git_ref` (e.g. `refs/heads/feat` or `pull/42`).
     fn read_ref_sha(&self, repo: &str, git_ref: &str) -> Result<String, TransportError>;
+
+    /// Read the current commit SHA of the repository's default branch (trunk).
+    fn read_default_branch_sha(&self, repo: &str) -> Result<String, TransportError> {
+        self.read_ref_sha(repo, "refs/heads/main")
+    }
+
+    /// Read the immutable digest of `.github/workflows/{workflow}` at `git_ref` (commit SHA or ref).
+    fn read_workflow_digest(
+        &self,
+        repo: &str,
+        workflow: &str,
+        git_ref: &str,
+    ) -> Result<String, TransportError>;
 
     /// Check whether the authenticated account has write permission for GitHub Actions.
     fn check_actions_write_permission(&self, repo: &str) -> Result<bool, TransportError> {
@@ -263,6 +278,34 @@ impl GitHubActionsTransport for GhCliActionsTransport {
             .ok_or_else(|| TransportError::Failed("missing git ref sha".into()))
     }
 
+    fn read_default_branch_sha(&self, repo: &str) -> Result<String, TransportError> {
+        self.require_account(repo)?;
+        let value = self.api_get(&format!("repos/{repo}"))?;
+        let default_branch = value["default_branch"]
+            .as_str()
+            .filter(|branch| !branch.trim().is_empty())
+            .ok_or_else(|| TransportError::Failed("missing repository default_branch".into()))?;
+        self.read_ref_sha(repo, &format!("refs/heads/{default_branch}"))
+    }
+
+    fn read_workflow_digest(
+        &self,
+        repo: &str,
+        workflow: &str,
+        git_ref: &str,
+    ) -> Result<String, TransportError> {
+        self.require_account(repo)?;
+        validate_workflow(workflow)?;
+        let value = self.api_get(&format!(
+            "repos/{repo}/contents/.github/workflows/{workflow}?ref={git_ref}"
+        ))?;
+        let sha = value["sha"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| TransportError::Failed("missing workflow content sha".into()))?;
+        Ok(format!("git-blob:{sha}"))
+    }
+
     fn check_actions_write_permission(&self, repo: &str) -> Result<bool, TransportError> {
         self.require_account(repo)?;
         let value = self.api_get(&format!("repos/{repo}"))?;
@@ -401,7 +444,37 @@ impl GitHubActionsTransport for GhCliActionsTransport {
     }
 }
 
+/// Trunk-resolved dispatch policy bound to the repository's default branch commit.
+#[derive(Debug, Clone)]
+pub struct TrunkDispatchPolicy {
+    pub trunk_commit_sha: String,
+    pub workflow_digest: String,
+    pub requirements: JobRequirements,
+    pub destinations: Vec<RunnerDestination>,
+    pub preferred_order: Vec<String>,
+    pub required_checks: Vec<String>,
+    pub policy_allowed: bool,
+    pub estimated_minutes: Option<u64>,
+    pub quota_minutes: Option<u64>,
+    pub price_known: bool,
+}
+
+/// Resolves routing, required checks, and budget inputs exclusively from the
+/// repository's default branch (trunk) commit.
+pub trait TrunkPolicyResolver {
+    fn resolve_trunk_policy(
+        &self,
+        repository: &str,
+        workflow: &str,
+        trunk_commit_sha: &str,
+        target_ref: &str,
+    ) -> Result<TrunkDispatchPolicy, TransportError>;
+}
+
 /// Request to dispatch a GitHub Actions workflow using its `runner` input.
+///
+/// Runner requirements, candidate destinations, preferred order, required checks,
+/// and policy admission are resolved exclusively from trunk via [`TrunkPolicyResolver`].
 #[derive(Debug, Clone)]
 pub struct WorkflowDispatchRequest {
     pub action_id: String,
@@ -409,13 +482,9 @@ pub struct WorkflowDispatchRequest {
     pub workflow: String,
     pub target_ref: String,
     pub expected_revision: String,
-    pub requirements: JobRequirements,
-    pub destinations: Vec<RunnerDestination>,
-    pub preferred_order: Vec<String>,
     pub actors: ActionActors,
     pub grant_id: Option<String>,
     pub now_ms: i64,
-    pub policy_allowed: bool,
 }
 
 /// Result of dispatching a workflow through the action pipeline.
@@ -427,16 +496,6 @@ pub struct DispatchOutcome {
     pub rejected: Vec<RejectedDestination>,
     pub run_id: Option<u64>,
     pub record: DispatchedRunRecord,
-}
-
-/// Trunk-pinned evidence binding policy for following and recording a run.
-#[derive(Debug, Clone)]
-pub struct EvidenceBindingPolicy {
-    pub workflow_digest: String,
-    pub base_sha: String,
-    pub reporter: String,
-    pub reporter_trust: ReporterTrust,
-    pub required_checks: Vec<String>,
 }
 
 /// Result of following a dispatched run to completion and binding its evidence.
@@ -465,6 +524,11 @@ pub struct CancelledRunOutcome {
 #[derive(Debug)]
 pub enum DispatchError {
     InvalidInput(String),
+    UntrustedPolicy(String),
+    ApprovalRequired {
+        job_id: String,
+        reason: String,
+    },
     NoEligibleDestination {
         rejected: Vec<RejectedDestination>,
     },
@@ -478,6 +542,14 @@ pub enum DispatchError {
     RunNotCompleted {
         run_id: u64,
         status: String,
+    },
+    AuditFailed {
+        dispatch_id: String,
+        run_id: u64,
+        required_checks: RequiredCheckAudit,
+        runner_verified: bool,
+        expected_workflow_digest: String,
+        observed_workflow_digest: String,
     },
 }
 
@@ -500,18 +572,24 @@ impl From<StoreError> for DispatchError {
 }
 
 /// Coordinates GitHub Actions dispatch, run following, evidence binding, and cancellation.
-pub struct GitHubActionsDispatcher<'a, T: GitHubActionsTransport> {
+pub struct GitHubActionsDispatcher<'a, T: GitHubActionsTransport, P: TrunkPolicyResolver> {
     store: &'a mut SqliteStore,
     transport: &'a T,
+    policy_resolver: &'a P,
 }
 
-impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
-    pub fn new(store: &'a mut SqliteStore, transport: &'a T) -> Self {
-        Self { store, transport }
+impl<'a, T: GitHubActionsTransport, P: TrunkPolicyResolver> GitHubActionsDispatcher<'a, T, P> {
+    pub fn new(store: &'a mut SqliteStore, transport: &'a T, policy_resolver: &'a P) -> Self {
+        Self {
+            store,
+            transport,
+            policy_resolver,
+        }
     }
 
-    /// Dispatch a workflow run through [`ActionPipeline`], passing `inputs.runner`
-    /// and falling back ONLY to destinations that satisfy every hard limit.
+    /// Dispatch a workflow run through [`ActionPipeline`], resolving routing, check,
+    /// and budget policy exclusively from trunk and falling back ONLY to destinations
+    /// that satisfy every hard limit.
     pub fn dispatch(
         &mut self,
         request: &WorkflowDispatchRequest,
@@ -524,8 +602,40 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             ));
         }
 
-        let preferred: Vec<&str> = request.preferred_order.iter().map(String::as_str).collect();
-        let plan = plan_fallback_order(&request.requirements, &request.destinations, &preferred);
+        let trunk_commit_sha = self
+            .transport
+            .read_default_branch_sha(&request.repository)?;
+        let trunk_policy = self.policy_resolver.resolve_trunk_policy(
+            &request.repository,
+            &request.workflow,
+            &trunk_commit_sha,
+            &request.target_ref,
+        )?;
+        if trunk_commit_sha.trim().is_empty()
+            || trunk_policy.trunk_commit_sha.trim().is_empty()
+            || trunk_policy.trunk_commit_sha != trunk_commit_sha
+        {
+            return Err(DispatchError::UntrustedPolicy(format!(
+                "policy commit '{}' does not match repository default branch commit '{trunk_commit_sha}'",
+                trunk_policy.trunk_commit_sha
+            )));
+        }
+        if trunk_policy.workflow_digest.trim().is_empty() {
+            return Err(DispatchError::UntrustedPolicy(
+                "trunk policy must specify a non-empty workflow_digest".into(),
+            ));
+        }
+
+        let preferred: Vec<&str> = trunk_policy
+            .preferred_order
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let plan = plan_fallback_order(
+            &trunk_policy.requirements,
+            &trunk_policy.destinations,
+            &preferred,
+        );
 
         let existing_action = self.store.get_action(&request.action_id)?;
         let existing_record = self.store.get_dispatched_run(&request.action_id)?;
@@ -661,6 +771,60 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             }
         };
 
+        // Enforce dispatch budget admission before sending through ActionPipeline.
+        let mut budget = BudgetStore::open(self.store.path())?;
+        let budget_agent = request
+            .actors
+            .agent
+            .as_deref()
+            .unwrap_or(&request.actors.initiator);
+        let estimated_minutes = trunk_policy.estimated_minutes;
+        let estimated_list_money = if trunk_policy.price_known {
+            estimated_minutes.and_then(|mins| mins.checked_mul(chosen.price_per_min_micro_usd))
+        } else {
+            None
+        };
+        let budget_job = match budget.status(&request.action_id)? {
+            Some(existing) => existing,
+            None => budget.reserve(
+                JobRequest {
+                    id: &request.action_id,
+                    repository: &request.repository,
+                    provider: "github-actions",
+                    agent: budget_agent,
+                    account: self.transport.account(),
+                    list_money: estimated_list_money,
+                    minutes: estimated_minutes,
+                    quota_minutes: trunk_policy.quota_minutes,
+                },
+                || Ok(request.now_ms),
+            )?,
+        };
+        let budget_admitted = match budget_job.state {
+            JobState::Reserved => true,
+            JobState::PendingApproval => {
+                return Err(DispatchError::ApprovalRequired {
+                    job_id: budget_job.id,
+                    reason: budget_job
+                        .reason
+                        .unwrap_or_else(|| "budget approval required".into()),
+                });
+            }
+            JobState::Denied => {
+                return Err(DispatchError::ApprovalRequired {
+                    job_id: budget_job.id,
+                    reason: "budget request denied".into(),
+                });
+            }
+            JobState::Canceled | JobState::Settled => {
+                return Err(DispatchError::InvalidInput(format!(
+                    "budget job {} is already {}",
+                    budget_job.id,
+                    budget_job.state.as_str()
+                )));
+            }
+        };
+
         // Snapshot existing workflow_dispatch run IDs only on a fresh first attempt.
         // On recovery/replay of an existing action, keep baseline empty so the run
         // started by the original attempt is never excluded from read-back.
@@ -724,7 +888,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             observed_run_id: RefCell::new(None),
         };
 
-        let policy_allowed = request.policy_allowed;
+        let policy_allowed = trunk_policy.policy_allowed && budget_admitted;
         let now_ms = request.now_ms;
         let action = ActionPipeline::new(self.store, &adapter).execute(&action_request, |_| {
             Ok(ActionConditions {
@@ -735,6 +899,12 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         })?;
 
         let parsed_state = ActionState::parse(&action.state);
+        if matches!(
+            parsed_state,
+            Some(ActionState::Refused | ActionState::NotSent | ActionState::Superseded)
+        ) {
+            let _ = budget.cancel(&request.action_id);
+        }
         let mut run_id = existing_record
             .as_ref()
             .and_then(|rec| rec.github_run_id)
@@ -788,6 +958,10 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 minutes_used: 0,
                 created_at_ms: dispatch_window_start_ms,
                 updated_at_ms: request.now_ms,
+                trunk_commit_sha: trunk_policy.trunk_commit_sha.clone(),
+                trunk_workflow_digest: trunk_policy.workflow_digest.clone(),
+                required_checks: trunk_policy.required_checks.clone(),
+                price_per_min_micro_usd: chosen.price_per_min_micro_usd,
             }
         };
         if matches!(
@@ -807,12 +981,12 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         })
     }
 
-    /// Follow a dispatched run until it reaches a terminal state, verify runner
-    /// and required check names, and bind every job as exact [`CiResult`] evidence.
+    /// Follow a dispatched run until it reaches a terminal state, verify runner,
+    /// executed workflow digest, and required check names against the trunk snapshot
+    /// stored at dispatch time, settle budget usage, and fail closed on audit failure.
     pub fn follow_and_bind(
         &mut self,
         dispatch_id: &str,
-        policy: &EvidenceBindingPolicy,
         max_polls: usize,
         now_ms: i64,
     ) -> Result<FollowedRunOutcome, DispatchError> {
@@ -874,16 +1048,47 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
 
         let jobs = self.transport.list_run_jobs(&record.repository, run_id)?;
         let (duration_secs, minutes_used) = compute_run_usage(&latest_run, &jobs);
+        self.settle_dispatch_budget(&record, minutes_used, now_ms)?;
 
         let observed_names: Vec<String> = jobs.iter().map(|j| j.name.clone()).collect();
         let required_checks =
-            verify_required_checks_unchanged(&policy.required_checks, &observed_names);
+            verify_required_checks_unchanged(&record.required_checks, &observed_names);
 
         let runner_verified = !jobs.is_empty()
             && jobs.iter().any(|job| {
                 job.labels.iter().any(|l| l == &record.runner_label)
                     || job.runner_name.as_deref() == Some(record.runner_label.as_str())
             });
+
+        let observed_workflow_digest = self.transport.read_workflow_digest(
+            &record.repository,
+            &record.workflow,
+            &latest_run.head_sha,
+        )?;
+        let workflow_digest_matched = !record.trunk_workflow_digest.trim().is_empty()
+            && observed_workflow_digest == record.trunk_workflow_digest;
+        let trunk_base_present = !record.trunk_commit_sha.trim().is_empty();
+
+        if !trunk_base_present
+            || !required_checks.unchanged
+            || !runner_verified
+            || !workflow_digest_matched
+        {
+            record.status = "audit_failed".to_owned();
+            record.conclusion = latest_run.conclusion.clone();
+            record.duration_secs = duration_secs;
+            record.minutes_used = minutes_used;
+            record.updated_at_ms = now_ms;
+            self.store.upsert_dispatched_run(&record)?;
+            return Err(DispatchError::AuditFailed {
+                dispatch_id: record.id,
+                run_id,
+                required_checks,
+                runner_verified,
+                expected_workflow_digest: record.trunk_workflow_digest,
+                observed_workflow_digest,
+            });
+        }
 
         let commit_obj = self
             .transport
@@ -898,7 +1103,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         for job in &jobs {
             let candidate = TestedCandidate::resolve(
                 Some(&latest_run.head_sha),
-                Some(&policy.base_sha),
+                Some(&record.trunk_commit_sha),
                 Some(&commit_obj),
             );
             let env_label = job
@@ -910,10 +1115,10 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 .unwrap_or_else(|| record.runner_label.clone());
             let result = candidate.bind(ReportedCheck {
                 name: Some(job.name.clone()),
-                workflow_digest: Some(policy.workflow_digest.clone()),
+                workflow_digest: Some(record.trunk_workflow_digest.clone()),
                 environment: Some(env_label),
-                reporter: Some(policy.reporter.clone()),
-                reporter_trust: policy.reporter_trust,
+                reporter: Some(GITHUB_ACTIONS_REPORTER.to_owned()),
+                reporter_trust: ReporterTrust::Trusted,
                 attempt: Some(latest_run.run_attempt),
                 conclusion: job
                     .conclusion
@@ -1033,12 +1238,19 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                             mins,
                             now_ms,
                         )?;
+                        if let Some(rec) = active_records
+                            .iter()
+                            .find(|r| r.github_run_id == Some(run_id))
+                        {
+                            self.settle_dispatch_budget(rec, mins, now_ms)?;
+                        }
                     } else if let Some(mut rec) = active_records
                         .iter()
                         .find(|r| r.github_run_id == Some(run_id))
                         .cloned()
                     {
-                        if run.status == "completed" {
+                        let terminal = run.status == "completed";
+                        if terminal {
                             rec.status = "completed".to_owned();
                             rec.conclusion = run.conclusion.clone();
                         } else {
@@ -1049,6 +1261,9 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                         rec.minutes_used = mins;
                         rec.updated_at_ms = now_ms;
                         self.store.upsert_dispatched_run(&rec)?;
+                        if terminal {
+                            self.settle_dispatch_budget(&rec, mins, now_ms)?;
+                        }
                     }
                     (secs, mins)
                 } else if let Ok(run) = self.transport.get_workflow_run(repository, run_id) {
@@ -1071,6 +1286,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                             rec.minutes_used = mins;
                             rec.updated_at_ms = now_ms;
                             self.store.upsert_dispatched_run(&rec)?;
+                            self.settle_dispatch_budget(&rec, mins, now_ms)?;
                         }
                         (secs, mins)
                     } else {
@@ -1089,6 +1305,36 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         }
 
         Ok(outcomes)
+    }
+
+    fn settle_dispatch_budget(
+        &self,
+        record: &DispatchedRunRecord,
+        minutes_used: u64,
+        now_ms: i64,
+    ) -> Result<(), DispatchError> {
+        let mut budget = BudgetStore::open(self.store.path())?;
+        let Some(job) = budget.status(&record.id)? else {
+            return Ok(());
+        };
+        if job.state != JobState::Reserved {
+            return Ok(());
+        }
+        let actual_money = minutes_used.saturating_mul(record.price_per_min_micro_usd);
+        let available_credit = budget
+            .credit(&job.provider, &job.account)?
+            .map(|credit| credit.available(now_ms, 0))
+            .unwrap_or(0);
+        let net_money = actual_money.saturating_sub(available_credit);
+        budget.settle(
+            &record.id,
+            Cost {
+                money: actual_money,
+                minutes: minutes_used,
+            },
+            net_money,
+        )?;
+        Ok(())
     }
 }
 
