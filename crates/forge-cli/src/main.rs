@@ -2,7 +2,7 @@ use std::env;
 use std::process::ExitCode;
 
 use forge_server::views::{self, redact_secrets};
-use forge_store::{SqliteStore, StorageConfig};
+use forge_store::{SqliteStore, StorageConfig, StorageFactory};
 
 mod auth;
 mod browse;
@@ -372,9 +372,15 @@ fn cmd_incident(json: bool) -> ExitCode {
 
 fn cmd_doctor(json: bool) -> ExitCode {
     let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
-    let config = StorageConfig::load(&data_root);
+    let factory = StorageFactory::local_defaults();
+    let config = StorageConfig::load_with_registry(&data_root, factory.registry());
     let backup = forge_store::backup::BackupState::load_optional(&data_root);
-    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
+    let response = views::doctor_with_registry(
+        forge_store::queue_pause_warnings(),
+        config.as_ref(),
+        factory.registry(),
+        backup,
+    );
     if json {
         println!("{response}");
     } else {

@@ -345,3 +345,138 @@ fn search_indexes_literal_terms_and_updates_source_revision() {
     assert_eq!(search.latest_source_revision().unwrap(), None);
     assert!(SqliteSearchStore::open(&root.0).is_err());
 }
+
+#[test]
+fn storage_factory_constructs_all_six_default_local_adapters_and_custom_registered_adapter() {
+    use forge_store::{BackendLocality, BackendRegistry, StorageFactory, StorageOpenContext};
+    use std::sync::Mutex;
+
+    let root = TestRoot::new("factory-defaults");
+    let config = StorageConfig::local_defaults();
+    let factory = StorageFactory::local_defaults();
+    let ctx = StorageOpenContext::from_data_root(&root.0);
+
+    let mut adapters = factory.open_all(&config, &ctx).unwrap();
+
+    // Records adapter works.
+    let seq = adapters
+        .records
+        .append_observation(&ObservationInput {
+            provider: "fixture".into(),
+            instance: "local".into(),
+            account: "acct".into(),
+            native_id: "item-1".into(),
+            observed_at_ms: 10,
+            occurred_at_ms: 10,
+            payload_digest: "d1".into(),
+            payload: "{}".into(),
+        })
+        .unwrap();
+    assert!(seq.is_some());
+
+    // GitData adapter works.
+    let oid = adapters
+        .git_data
+        .write_object(GitObjectKind::Blob, b"git-factory-test")
+        .unwrap();
+    assert_eq!(
+        adapters.git_data.read_object(&oid).unwrap().bytes,
+        b"git-factory-test"
+    );
+
+    // Files adapter works.
+    let digest = adapters.files.put_once(b"file-factory-test").unwrap();
+    assert_eq!(adapters.files.get(&digest).unwrap(), b"file-factory-test");
+
+    // Relationships adapter works.
+    adapters
+        .relationships
+        .upsert_edge(&RelationshipEdge {
+            from: "a".into(),
+            to: "b".into(),
+            kind: "depends_on".into(),
+            source_revision: 1,
+        })
+        .unwrap();
+    assert_eq!(adapters.relationships.edges_from("a").unwrap().len(), 1);
+
+    // Search adapter works.
+    adapters
+        .search
+        .upsert_document(&SearchDocument {
+            id: "doc-1".into(),
+            text: "factory search index".into(),
+            source_revision: 1,
+        })
+        .unwrap();
+    assert_eq!(
+        adapters.search.search_terms(&["factory"], 5).unwrap().len(),
+        1
+    );
+
+    // Secrets adapter is constructed (returns backend error without platform adapter).
+    assert!(adapters.secrets.load_secret("missing-key").is_err());
+
+    // Register a custom SecretStore adapter and confirm StorageFactory constructs it.
+    struct InMemorySecretStore(Mutex<Vec<(String, String)>>);
+
+    impl forge_store::roles::SecretStore for InMemorySecretStore {
+        fn store_secret(&self, key: &str, value: &str) -> Result<(), StoreError> {
+            let mut entries = self.0.lock().unwrap();
+            entries.retain(|(k, _)| k != key);
+            entries.push((key.to_owned(), value.to_owned()));
+            Ok(())
+        }
+
+        fn load_secret(&self, key: &str) -> Result<Option<String>, StoreError> {
+            let entries = self.0.lock().unwrap();
+            Ok(entries
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone()))
+        }
+
+        fn delete_secret(&self, key: &str) -> Result<(), StoreError> {
+            let mut entries = self.0.lock().unwrap();
+            entries.retain(|(k, _)| k != key);
+            Ok(())
+        }
+    }
+
+    let mut registry = BackendRegistry::local_defaults();
+    registry
+        .register_secrets(
+            BackendDescriptor {
+                role: StorageRole::Secrets,
+                name: "test-vault",
+                guarantees: &[Guarantee::OsProtected],
+            },
+            BackendLocality::Local,
+            |_cfg, _ctx| Ok(Box::new(InMemorySecretStore(Mutex::new(Vec::new())))),
+        )
+        .unwrap();
+
+    let custom_cfg = StorageConfig::from_json_str_with_registry(
+        r#"{"secrets":{"backend":"test-vault"}}"#,
+        &registry,
+    )
+    .unwrap();
+    let statuses = custom_cfg.role_statuses_with_registry(&registry);
+    let secrets_status = statuses
+        .iter()
+        .find(|s| s.role == StorageRole::Secrets)
+        .unwrap();
+    assert_eq!(secrets_status.backend, "test-vault");
+    assert_eq!(secrets_status.guarantees, &[Guarantee::OsProtected]);
+
+    let custom_factory = StorageFactory::new(registry);
+    let secrets = custom_factory.open_secrets(&custom_cfg, &ctx).unwrap();
+    let test_val = format!("{}-{}", "vault", "sample");
+    secrets.store_secret("acct-key", &test_val).unwrap();
+    assert_eq!(
+        secrets.load_secret("acct-key").unwrap().as_deref(),
+        Some(test_val.as_str())
+    );
+    secrets.delete_secret("acct-key").unwrap();
+    assert_eq!(secrets.load_secret("acct-key").unwrap(), None);
+}

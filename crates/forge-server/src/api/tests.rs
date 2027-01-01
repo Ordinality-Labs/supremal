@@ -740,6 +740,7 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
                 },
                 Box::new(Mock(Arc::clone(&sends))),
             )),
+            StorageFactory::local_defaults(),
         )
         .unwrap()
     };
@@ -817,4 +818,95 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn server_startup_uses_storage_factory_and_doctor_reports_active_registry() {
+    use forge_store::roles::{BackendDescriptor, StorageRole};
+    use forge_store::{BackendLocality, BackendRegistry};
+
+    let db = Database::new();
+    let root = db.0.parent().unwrap();
+    std::fs::write(
+        root.join("storage.json"),
+        r#"{
+            "records": {
+                "backend": "custom-records",
+                "uri": "https://records.example.internal/db",
+                "remote_consent": true
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let opened = Arc::new(AtomicUsize::new(0));
+    let opened_hook = Arc::clone(&opened);
+    let mut registry = BackendRegistry::local_defaults();
+    registry
+        .register_records(
+            BackendDescriptor {
+                role: StorageRole::Records,
+                name: "custom-records",
+                guarantees: SqliteStore::declared_guarantees(),
+            },
+            BackendLocality::Remote,
+            move |_cfg, ctx| {
+                opened_hook.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(SqliteStore::open(&ctx.database_path)?))
+            },
+        )
+        .unwrap();
+
+    let server = Server::bind_with_factory(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        StorageFactory::new(registry),
+    )
+    .unwrap();
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+    let doctor = get(&server, "/api/v1/doctor");
+    assert_eq!(doctor["ok"], true);
+    let roles = doctor["data"]["storage"].as_array().unwrap();
+    let records_role = roles.iter().find(|r| r["role"] == "records").unwrap();
+    assert_eq!(records_role["backend"], "custom-records");
+    assert_eq!(records_role["authoritative"], true);
+    assert!(!records_role["guarantees"].as_array().unwrap().is_empty());
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn server_startup_rejects_remote_backend_without_consent() {
+    use forge_store::roles::{BackendDescriptor, StorageRole};
+    use forge_store::{BackendLocality, BackendRegistry};
+
+    let db = Database::new();
+    let root = db.0.parent().unwrap();
+    std::fs::write(
+        root.join("storage.json"),
+        r#"{"records":{"backend":"custom-records"}}"#,
+    )
+    .unwrap();
+
+    let mut registry = BackendRegistry::local_defaults();
+    registry
+        .register_records(
+            BackendDescriptor {
+                role: StorageRole::Records,
+                name: "custom-records",
+                guarantees: SqliteStore::declared_guarantees(),
+            },
+            BackendLocality::Remote,
+            |_cfg, ctx| Ok(Box::new(SqliteStore::open(&ctx.database_path)?)),
+        )
+        .unwrap();
+
+    let err = Server::bind_with_factory(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        StorageFactory::new(registry),
+    )
+    .err()
+    .expect("remote backend without R18.5 consent must fail startup");
+    assert!(err.to_string().contains("R18.5"));
 }

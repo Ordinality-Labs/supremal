@@ -1,7 +1,7 @@
 //! JSON responses shared by the CLI and the local API.
 
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
-use forge_store::{StorageConfig, StoreError};
+use forge_store::{BackendRegistry, StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
@@ -60,6 +60,15 @@ pub fn doctor(
     config: Result<&StorageConfig, &StoreError>,
     backup: Result<Option<BackupState>, StoreError>,
 ) -> Value {
+    doctor_with_registry(warnings, config, &BackendRegistry::local_defaults(), backup)
+}
+
+pub fn doctor_with_registry(
+    warnings: Result<Vec<String>, StoreError>,
+    config: Result<&StorageConfig, &StoreError>,
+    registry: &BackendRegistry,
+    backup: Result<Option<BackupState>, StoreError>,
+) -> Value {
     let mut findings = vec![
         json!({"check":"stalled_reads","status":"ok","value":"0","next_step":"none"}),
         json!({"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"}),
@@ -82,7 +91,7 @@ pub fn doctor(
     }));
     let ok = config.is_ok();
     let storage: Vec<_> = match config {
-        Ok(config) => config.role_statuses().into_iter().map(|status| {
+        Ok(config) => config.role_statuses_with_registry(registry).into_iter().map(|status| {
             let authority = if status.authoritative { "authoritative" } else { "rebuildable" };
             findings.push(json!({
                 "check": format!("storage_{}", status.role), "status": "ok",

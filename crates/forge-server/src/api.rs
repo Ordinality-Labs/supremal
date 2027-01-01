@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use ctutils::CtEq;
 use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
-use forge_store::{SqliteStore, StorageConfig};
+use forge_store::{SqliteStore, StorageConfig, StorageFactory, StorageOpenContext};
 use serde_json::{Value, json};
 
 use crate::{claims, views};
@@ -44,13 +44,24 @@ struct State {
     token: String,
     db: PathBuf,
     storage: StorageConfig,
+    storage_factory: StorageFactory,
     stop: AtomicBool,
     actions: Option<actions::Actions>,
 }
 
 impl Server {
     pub fn bind(addr: SocketAddr, db: impl AsRef<Path>) -> io::Result<Self> {
-        Self::start(addr, db.as_ref(), None)
+        Self::start(addr, db.as_ref(), None, StorageFactory::local_defaults())
+    }
+
+    /// Bind using a custom [`StorageFactory`] so configured backends and registry descriptors
+    /// drive startup initialization and `/api/v1/doctor` status output.
+    pub fn bind_with_factory(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        factory: StorageFactory,
+    ) -> io::Result<Self> {
+        Self::start(addr, db.as_ref(), None, factory)
     }
 
     /// Bind a write-enabled session to a trusted, launch-time actor and account.
@@ -60,18 +71,33 @@ impl Server {
         identity: ActionIdentity,
     ) -> io::Result<Self> {
         let db = db.as_ref();
-        Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
+        Self::start(
+            addr,
+            db,
+            Some(actions::Actions::github(identity, db)?),
+            StorageFactory::local_defaults(),
+        )
     }
 
-    fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
+    fn start(
+        addr: SocketAddr,
+        db: &Path,
+        actions: Option<actions::Actions>,
+        storage_factory: StorageFactory,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "API bind address must be loopback",
             ));
         }
-        let storage =
-            StorageConfig::load(&StorageConfig::data_root(Some(db))).map_err(io::Error::other)?;
+        let data_root = StorageConfig::data_root(Some(db));
+        let storage = StorageConfig::load_with_registry(&data_root, storage_factory.registry())
+            .map_err(io::Error::other)?;
+        let open_ctx = StorageOpenContext {
+            data_root,
+            database_path: db.to_owned(),
+        };
         let listener = TcpListener::bind(addr)?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -83,13 +109,18 @@ impl Server {
                 write!(token, "{byte:02x}").expect("write to String");
                 token
             });
-        drop(SqliteStore::open(db).map_err(io::Error::other)?);
+        drop(
+            storage_factory
+                .open_records(&storage, &open_ctx)
+                .map_err(io::Error::other)?,
+        );
         let state = Arc::new(State {
             host: addr.to_string(),
             origin: format!("http://{addr}"),
             token,
             db: db.to_owned(),
             storage,
+            storage_factory,
             stop: AtomicBool::new(false),
             actions,
         });
@@ -315,9 +346,10 @@ fn reply(
         Next => views::next(page.map(|page| page.limit)),
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
         Incidents => views::incidents(),
-        Doctor => views::doctor(
+        Doctor => views::doctor_with_registry(
             SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
             Ok(&state.storage),
+            state.storage_factory.registry(),
             forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
                 &state.db,
             ))),

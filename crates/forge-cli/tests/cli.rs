@@ -530,6 +530,38 @@ fn doctor_reports_storage_roles_and_rejects_invalid_configuration() {
     let override_file = root.join("override.json");
     std::fs::write(&override_file, r#"{"files":{"backend":"filesystem"}}"#).unwrap();
     assert!(doctor(true, Some(&override_file)).status.success());
+
+    let missing_consent_file = root.join("missing-consent.json");
+    std::fs::write(
+        &missing_consent_file,
+        r#"{"files":{"backend":"filesystem","bucket":"supremal-files"}}"#,
+    )
+    .unwrap();
+    let denied = doctor(true, Some(&missing_consent_file));
+    assert!(!denied.status.success());
+    let denied_json: serde_json::Value = serde_json::from_slice(&denied.stdout).unwrap();
+    assert!(
+        denied_json["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["check"] == "storage_config"
+                && finding["value"].as_str().unwrap().contains("R18.5"))
+    );
+
+    let consented_file = root.join("consented.json");
+    let synthetic_pass = format!("{}-{}", "pass", "314159");
+    std::fs::write(
+        &consented_file,
+        format!(
+            r#"{{"files":{{"backend":"filesystem","bucket":"supremal-files","password":"{synthetic_pass}","remote_consent":true}}}}"#
+        ),
+    )
+    .unwrap();
+    let ok_remote = doctor(true, Some(&consented_file));
+    assert!(ok_remote.status.success());
+    let ok_remote_text = String::from_utf8(ok_remote.stdout).unwrap();
+    assert!(!ok_remote_text.contains(&synthetic_pass));
     std::fs::remove_dir_all(root).unwrap();
 }
 
