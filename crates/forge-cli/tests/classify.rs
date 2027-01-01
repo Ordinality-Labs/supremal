@@ -141,8 +141,8 @@ fn classifies_all_three_recorded_windows_shards_from_test_evidence() {
 #[test]
 fn lists_flaky_frequency_and_landings_and_never_calls_runner_loss_code() {
     let scope = json!({
-        "tree": "tree", "base": "base", "workflow": "digest",
-        "environment": "windows", "reporter": "trusted",
+        "tree": "tree", "commit": "commit", "base": "base", "workflow": "digest",
+        "environment": "windows", "reporter": "trusted-ci", "reporter_trust": "trusted",
     });
     let output = classify(&json!({"attempts":[
         {"id":"1", "check":"test", "scope":scope, "exit_reason":"failed", "diagnostics":["FAIL: test_order (Example.Test)"], "delayed_landings":["42","42"]},
@@ -166,6 +166,64 @@ fn lists_flaky_frequency_and_landings_and_never_calls_runner_loss_code() {
 }
 
 #[test]
+fn enforces_scope_trust_crash_pass_filtering_scoped_flaky_counts_and_multi_fail_flakes() {
+    let trusted = json!({
+        "tree": "tree-a", "commit": "commit-a", "base": "base", "workflow": "digest",
+        "environment": "linux", "reporter": "ci", "reporter_trust": "trusted",
+    });
+    let untrusted = json!({
+        "tree": "tree-u", "commit": "commit-u", "base": "base", "workflow": "digest",
+        "environment": "linux", "reporter": "fork-ci", "reporter_trust": "untrusted",
+    });
+    let omitted_trust = json!({
+        "tree": "tree-o", "commit": "commit-o", "base": "base", "workflow": "digest",
+        "environment": "linux", "reporter": "unknown-ci",
+    });
+    let output = classify(&json!({"attempts":[
+        // Untrusted reporter cannot mark flaky_test flaky.
+        {"id":"u1", "check":"test", "scope":untrusted, "exit_reason":"failed", "diagnostics":["FAIL [ 0.100s] (1/1) my-crate flaky_test"]},
+        {"id":"u2", "check":"test", "scope":untrusted, "exit_reason":"passed", "passed_tests":["my-crate flaky_test"]},
+        // Omitted reporter_trust defaults to unknown and cannot mark omitted_test flaky.
+        {"id":"o1", "check":"test", "scope":omitted_trust, "exit_reason":"failed", "diagnostics":["FAIL [ 0.100s] (1/1) my-crate omitted_test"]},
+        {"id":"o2", "check":"test", "scope":omitted_trust, "exit_reason":"passed", "passed_tests":["my-crate omitted_test"]},
+        // Crash-exit passed_tests cannot mark crash_test flaky.
+        {"id":"c1", "check":"test", "scope":trusted, "exit_reason":"failed", "diagnostics":["FAIL [ 0.100s] (1/1) my-crate crash_test"]},
+        {"id":"c2", "check":"test", "scope":trusted, "exit_reason":"infrastructure", "passed_tests":["my-crate crash_test"]},
+        {"id":"c3", "check":"test", "scope":trusted, "exit_reason":"failed", "diagnostics":["No space left on device"], "passed_tests":["my-crate crash_test"]},
+        // 2-fail / 1-pass on the same trusted scope classifies as flaky with suggest_rerun = false,
+        // while an unscoped PR failure stays code and is omitted from flaky_tests.
+        {"id":"h1", "check":"test", "scope":trusted, "exit_reason":"failed", "diagnostics":["FAIL [ 0.100s] (1/1) my-crate heavy_flake"], "delayed_landings":["10"]},
+        {"id":"h2", "check":"test", "scope":trusted, "exit_reason":"failed", "diagnostics":["FAIL [ 0.200s] (1/1) my-crate heavy_flake"], "delayed_landings":["10","11"]},
+        {"id":"h3", "check":"test", "scope":trusted, "exit_reason":"passed", "passed_tests":["my-crate heavy_flake"]},
+        {"id":"h4", "check":"test", "exit_reason":"failed", "diagnostics":["FAIL [ 0.300s] (1/1) my-crate heavy_flake"], "delayed_landings":["99"]},
+    ]}).to_string());
+    assert!(output.status.success());
+    let data = &envelope(&output)["data"];
+    let failures = data["failures"].as_array().unwrap();
+    let by_attempt = |id: &str| failures.iter().find(|f| f["attempt"] == id).unwrap();
+
+    assert_eq!(by_attempt("u1")["class"], "code");
+    assert_eq!(by_attempt("o1")["class"], "code");
+    assert_eq!(by_attempt("c1")["class"], "code");
+    assert_eq!(by_attempt("c1")["matching_passes"], 0);
+    assert_eq!(by_attempt("h1")["class"], "flaky");
+    assert_eq!(by_attempt("h1")["matching_failures"], 2);
+    assert_eq!(by_attempt("h1")["matching_passes"], 1);
+    assert_eq!(by_attempt("h1")["suggest_rerun"], false);
+    assert_eq!(by_attempt("h2")["class"], "flaky");
+    assert_eq!(by_attempt("h2")["suggest_rerun"], false);
+    assert_eq!(by_attempt("h4")["class"], "code");
+
+    assert_eq!(
+        data["flaky_tests"],
+        json!([{
+            "check": "test", "test": "my-crate heavy_flake",
+            "failed_attempts": 2, "passed_attempts": 1, "delayed_landings": 2,
+        }])
+    );
+}
+
+#[test]
 fn handles_empty_input_and_reports_usage_read_and_schema_errors() {
     let empty = classify(r#"{"attempts":[]}"#);
     assert!(empty.status.success());
@@ -179,6 +237,8 @@ fn handles_empty_input_and_reports_usage_read_and_schema_errors() {
         "{}",
         r#"{"attempts":[{"id":"1","check":"x","exit_reason":"timeout"}]}"#,
         r#"{"attempts":[{"id":"1","check":"x","exit_reason":"passed"},{"id":"1","check":"x","exit_reason":"failed"}]}"#,
+        r#"{"attempts":[{"id":"1","check":"x","exit_reason":"passed","scope":{"tree":"t","base":"b","workflow":"w","environment":"e","reporter":"r","reporter_trust":"trusted"}}]}"#,
+        r#"{"attempts":[{"id":"1","check":"x","exit_reason":"passed","scope":{"tree":"t","commit":"c","base":"b","workflow":"w","environment":"e","reporter":"r","reporter_trust":"bogus"}}]}"#,
     ] {
         let invalid = classify(input);
         assert_eq!(invalid.status.code(), Some(1));
