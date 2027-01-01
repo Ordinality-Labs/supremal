@@ -47,7 +47,15 @@ to browse that comparison in Reviews.
 `--port PORT` picks a port; the default, `0`, lets the OS choose an
 available port. `--json` prints the snapshot views without starting a listener.
 
-Run the browser rendering tests with `node --test web/app.test.js`.
+Run the browser rendering tests with `node --test web/app.test.js`. To reproduce
+the CI headless Chromium benchmark against `sup ui` locally (500-file and
+10,000-line diffs, R19.1 budgets, and R19.3 regression check), build `sup` and
+run:
+
+```sh
+cargo build --locked -p forge-cli --bin sup
+node scripts/web_diff_perf/run.mjs --sup-bin target/debug/sup --output /tmp/web-diff-perf-report.json
+```
 
 Repositories works with the local store. Use `sup ui --store PATH` to open
 the same database as `sup repo list --store PATH`. The web session uses the

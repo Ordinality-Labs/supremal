@@ -94,10 +94,72 @@ jobs:
           bash scripts/forgejo_gitea_test_env.sh both -- \
             cargo nextest run --locked -p forge-connect --test forgejo_connector --no-tests fail --run-ignored only
 
+  web-diff-perf:
+    name: Web diff performance
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+      - name: Run web unit tests
+        run: |
+          set -euo pipefail
+          node --test web/app.test.js
+          node --test scripts/web_diff_perf/evaluator.test.mjs
+      - name: Build sup binary
+        run: cargo build --locked -p forge-cli --bin sup
+      - name: Cache isolated Playwright benchmark runner
+        id: playwright_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/web-diff-perf-playwright
+            ~/.cache/ms-playwright
+          key: web-diff-perf-playwright-${{ runner.os }}-${{ runner.arch }}-node22-1.52.0
+      - name: Install isolated Playwright and Chromium
+        if: steps.playwright_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          npm install --prefix "${HOME}/.cache/web-diff-perf-playwright" --no-save --no-audit --no-fund playwright-core@1.52.0
+          "${HOME}/.cache/web-diff-perf-playwright/node_modules/.bin/playwright-core" install --with-deps chromium
+      - name: Restore R19.3 baseline history
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/web-diff-perf-history
+          key: web-diff-perf-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            web-diff-perf-history-v1-
+      - name: Run headless Chromium diff benchmark
+        id: benchmark
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.cache/web-diff-perf-history"
+          node scripts/web_diff_perf/run.mjs \
+            --sup-bin target/debug/sup \
+            --history "${HOME}/.cache/web-diff-perf-history/history.json" \
+            --write-history "${HOME}/.cache/web-diff-perf-history/history.json" \
+            --output "${RUNNER_TEMP}/web-diff-perf-report.json" \
+            --summary "${GITHUB_STEP_SUMMARY}"
+      - name: Persist R19.3 baseline history on main
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (steps.benchmark.outcome == 'success' || steps.benchmark.outcome == 'failure') }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/web-diff-perf-history
+          key: web-diff-perf-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Upload web diff performance report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-diff-perf-report
+          path: ${{ runner.temp }}/web-diff-perf-report.json
+          if-no-files-found: warn
+
   merge-gate:
     name: merge-gate
     if: ${{ always() }}
-    needs: [linux, macos, windows, core-purity, dependencies, secrets, forgejo-gitea]
+    needs: [linux, macos, windows, core-purity, dependencies, secrets, forgejo-gitea, web-diff-perf]
     runs-on: ubuntu-latest
     steps:
       - name: Require success from every job
@@ -109,10 +171,11 @@ jobs:
           DEPENDENCIES: ${{ needs.dependencies.result }}
           SECRET_SCAN: ${{ needs.secrets.result }}
           FORGEJO_GITEA: ${{ needs.forgejo-gitea.result }}
+          WEB_DIFF_PERF: ${{ needs.web-diff-perf.result }}
         run: |
           set -euo pipefail
           failed=0
-          for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES SECRET_SCAN FORGEJO_GITEA; do
+          for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES SECRET_SCAN FORGEJO_GITEA WEB_DIFF_PERF; do
             if [[ "${!job}" != success ]]; then
               printf '%s: expected success, got %s\n' "$job" "${!job}" >&2
               failed=1
