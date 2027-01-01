@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, renderDiagnosis, repositoryRequest, safeText, start, t } = require("./app.js");
+const { escapeHtml, formatAge, plainText, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, renderDiagnosis, repositoryRequest, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -110,12 +110,45 @@ test("untrusted text is escaped in both text and attributes; dates show local ti
   const trunkHtml = renderTrunk({ ...trunk, checks: [check] });
   assert.ok(trunkHtml.includes(`title="${safe}: Pass"`));
   assert.doesNotMatch(trunkHtml, /<img/);
-  const local = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(0);
+  const localFormatter = new Intl.DateTimeFormat(undefined, {
+    year: "numeric", month: "short", day: "numeric",
+    hour: "numeric", minute: "2-digit", timeZoneName: "short",
+  });
+  const local = localFormatter.format(0);
+  const tzPart = localFormatter.formatToParts(0).find(part => part.type === "timeZoneName")?.value;
+  assert.ok(tzPart);
   const age = formatAge(0, 90000);
   assert.ok(age.includes(`1m ago · ${escapeHtml(local)}`));
+  assert.ok(age.includes(escapeHtml(tzPart)));
+  assert.match(age, /datetime="1970-01-01T00:00:00.000Z"/);
   assert.match(age, /title="1970-01-01T00:00:00.000Z \(UTC\)"/);
   assert.equal(formatAge(null), "Time unknown");
   assert.equal(formatAge(Number.MAX_VALUE), "Time unknown");
+});
+
+test("formatAge renders future clock skew explicitly and omits invalid ISO datetime years", () => {
+  const base = Date.UTC(2027, 0, 1, 12, 0, 0);
+  assert.match(formatAge(base + 500, base), />In 1s · /);
+  assert.match(formatAge(base + 45_000, base), />In 45s · /);
+  assert.match(formatAge(base + 5 * 60_000, base), />In 5m · /);
+  assert.match(formatAge(base + 3 * 3600_000, base), />In 3h · /);
+  assert.match(formatAge(base + 2 * 86400_000, base), />In 2d · /);
+  assert.doesNotMatch(formatAge(base + 45_000, base), /Just now/);
+
+  const year1 = Date.parse("0001-01-01T00:00:00.000Z");
+  const year9999 = Date.parse("9999-12-31T23:59:59.999Z");
+  const year0 = Date.parse("0000-01-01T00:00:00.000Z");
+  const yearNeg = Date.parse("-000001-01-01T00:00:00.000Z");
+  const year10000 = Date.parse("+010000-01-01T00:00:00.000Z");
+
+  assert.match(formatAge(year1, base), /<time datetime="0001-01-01T00:00:00.000Z" title="0001-01-01T00:00:00.000Z \(UTC\)">/);
+  assert.match(formatAge(year9999, base), /<time datetime="9999-12-31T23:59:59.999Z" title="9999-12-31T23:59:59.999Z \(UTC\)">/);
+  for (const outOfRange of [year0, yearNeg, year10000]) {
+    const html = formatAge(outOfRange, base, { showUtc: true });
+    assert.doesNotMatch(html, /\bdatetime=/);
+    assert.match(html, /^<time title="[^"]+ \(UTC\)">/);
+    assert.match(html, /class="utc"/);
+  }
 });
 
 test("200 changes render in under 1 second p95", t => {
@@ -138,8 +171,11 @@ test("bidi controls are visible, escaped and described in RTL and mixed-script t
   const badge = safeText(`עברית العربية 工程 <em>${controls}`);
   assert.match(badge, /^<bdi dir="auto">עברית العربية 工程 &lt;em&gt;/);
   assert.equal((badge.match(/class="bidi-mark"/g) ?? []).length, 12);
+  assert.doesNotMatch(badge, /aria-label=/);
   for (const [point, name] of [["202E", "RLO"], ["2066", "LRI"], ["200F", "RLM"]]) {
-    assert.ok(badge.includes(`aria-label="Bidirectional control character U+${point} (${name})"`));
+    const description = `Bidirectional control character U+${point} (${name})`;
+    assert.ok(badge.includes(`title="${description}"`));
+    assert.ok(badge.includes(`<span aria-hidden="true">U+${point}</span><span class="sr-only">${description}</span>`));
   }
   const row = { ...landing.groups[0].changes[0], change: "اسم\u202E", account: "שם\u200F", reason: "سبب\u2066" };
   const landingHtml = renderLanding({ ...landing, groups: [{ bucket: "decide", changes: [row] }] });
@@ -149,6 +185,47 @@ test("bidi controls are visible, escaped and described in RTL and mixed-script t
   const trunkHtml = renderTrunk({ ...trunk, checks: [check], exposure }, now, { showUtc: true });
   assert.match(trunkHtml, /בדיקה.*U\+202E.*history-visible.*0123456789ab.*U\+2066.*history-time.*class="utc".*مسار.*U\+200F/s);
   for (const html of [badge, landingHtml, trunkHtml]) assert.doesNotMatch(html, /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/);
+});
+
+test("invisible Unicode controls are badged accurately while preserving normal whitespace", () => {
+  const cases = [
+    ["\u200B", "U+200B", "ZWSP"],
+    ["\u200C", "U+200C", "ZWNJ"],
+    ["\u200D", "U+200D", "ZWJ"],
+    ["\u2060", "U+2060", "WJ"],
+    ["\uFEFF", "U+FEFF", "BOM"],
+    ["\u00AD", "U+00AD", "SHY"],
+    ["\u2028", "U+2028", "LS"],
+    ["\u2029", "U+2029", "PS"],
+    ["\u0000", "U+0000", "NUL"],
+    ["\u0007", "U+0007", "C0"],
+    ["\u000B", "U+000B", "VT"],
+    ["\u000C", "U+000C", "FF"],
+    ["\u001B", "U+001B", "ESC"],
+    ["\u007F", "U+007F", "DEL"],
+    ["\u0085", "U+0085", "C1"],
+    ["\u{E0000}", "U+E0000", "TAG"],
+    ["\u{E0001}", "U+E0001", "TAG"],
+    ["\u{E0061}", "U+E0061", "TAG"],
+    ["\u{E007F}", "U+E007F", "TAG"],
+  ];
+  const sample = cases.map(([ch]) => ch).join("");
+  const html = safeText(`ok\tline1\nline2\r${sample}`);
+  assert.doesNotMatch(html, /aria-label=/);
+  assert.equal((html.match(/class="bidi-mark"/g) ?? []).length, cases.length);
+  assert.ok(html.startsWith('<bdi dir="auto">ok\tline1\nline2\r<span class="bidi-mark"'));
+  assert.equal(plainText("a\tb\nc\rd"), "a\tb\nc\rd");
+  assert.equal(safeText("a\tb\nc\rd"), '<bdi dir="auto">a\tb\nc\rd</bdi>');
+  for (const [ch, point, name] of cases) {
+    const description = `Invisible control character ${point} (${name})`;
+    assert.equal(plainText(`x${ch}y`), `x[${description}]y`);
+    assert.ok(html.includes(`title="${description}"`));
+    assert.ok(html.includes(`<span aria-hidden="true">${point}</span><span class="sr-only">${description}</span>`));
+  }
+  const hiddenCommit = { ...trunk.checks[0], history: [{ commit: "0123456789ab\u{E0001}", verdict: "pass", age: 0 }] };
+  const trunkHtml = renderTrunk({ ...trunk, checks: [hiddenCommit] }, now);
+  assert.match(trunkHtml, /history-visible.*0123456789ab.*U\+E0001/s);
+  assert.doesNotMatch(trunkHtml, /\u{E0001}/u);
 });
 
 test("diffs name the file and hunk, summarize changes and label each line once", () => {
@@ -184,7 +261,10 @@ test("UTC remains available when hidden and is shown without double-reading when
 test("recent commit history always displays local time and adds UTC only when enabled", () => {
   const check = { ...trunk.checks[0], history: [{ commit: "abc", verdict: "pass", age: 0 }] };
   const snapshot = { ...trunk, checks: [check] };
-  const local = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(0);
+  const local = new Intl.DateTimeFormat(undefined, {
+    year: "numeric", month: "short", day: "numeric",
+    hour: "numeric", minute: "2-digit", timeZoneName: "short",
+  }).format(0);
   for (const showUtc of [false, true]) {
     const html = renderTrunk(snapshot, 0, { showUtc });
     const history = html.match(/<li class="history-mark[^]*?<\/li>/)[0];
@@ -256,10 +336,11 @@ test("view landmarks, section headings, live regions and accessibility styles ar
   assert.match(css, /forced-colors: active.*outline-color: Highlight.*CanvasText.*ButtonBorder/s);
 });
 
-function keyboardFixture(t, views = { landing, trunk }) {
+function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localStorage } = {}) {
   const elements = new Map();
   const calls = [];
   let fail = false;
+  let throwError = false;
   class Element {
     constructor(id = "", parent, editable = false) {
       this.id = id;
@@ -347,10 +428,11 @@ function keyboardFixture(t, views = { landing, trunk }) {
   document.createElement = () => new Element();
   const fetch = async url => {
     calls.push(url);
+    if (throwError) throw new Error("connection refused");
     const key = url.startsWith("/api/repos?") ? "repositories" : url.split("/").at(-1);
     return { ok: !fail, json: async () => structuredClone(views[key] ?? null) };
   };
-  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine: true }, fetch })) {
+  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine }, fetch, localStorage })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
@@ -358,9 +440,11 @@ function keyboardFixture(t, views = { landing, trunk }) {
   tabs[0].focus();
   start();
   return {
-    get: document.getElementById, document, skip, calls, location,
+    get: document.getElementById, document, window, skip, calls, location,
     makeEditable: () => new Element("", document, true),
     rejectNext: () => { fail = true; },
+    throwNext: () => { throwError = true; },
+    recover: () => { fail = false; throwError = false; },
     settle: () => new Promise(resolve => setImmediate(resolve)),
     key: (target, key, options) => target.dispatch("keydown", { key, ...options }),
   };
@@ -379,6 +463,50 @@ test("loading and refreshing announce empty, partial, and offline observations",
   views.landing = { ...landing, data_status: "offline" };
   key(get("landing-tab"), "r");
   await settle();
+  assert.match(live.textContent, /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
+});
+
+test("offline host with reachable local API loads cleanly and only shows Offline on local failures", async t => {
+  const views = { landing, trunk };
+  const { get, window, key, rejectNext, throwNext, recover, settle } = keyboardFixture(t, views, { onLine: false });
+  const live = get("live-announcer");
+  const status = get("landing-panel").querySelector(".view-status");
+  await settle();
+  assert.equal(status.innerHTML, "");
+  assert.equal(live.textContent, "Landing observations loaded.");
+
+  window.dispatch("offline");
+  assert.equal(status.innerHTML, "");
+  assert.equal(live.textContent, "Landing observations loaded.");
+
+  key(get("landing-tab"), "r");
+  await settle();
+  assert.equal(status.innerHTML, "");
+  assert.equal(live.textContent, "Landing observations refreshed.");
+
+  rejectNext();
+  key(get("landing-tab"), "r");
+  await settle();
+  assert.match(status.innerHTML, /Offline.*Retry/);
+  assert.match(live.textContent, /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
+
+  recover();
+  window.dispatch("online");
+  await settle();
+  assert.equal(status.innerHTML, "");
+  assert.equal(live.textContent, "Landing observations loaded.");
+
+  throwNext();
+  key(get("landing-tab"), "r");
+  await settle();
+  assert.match(status.innerHTML, /Offline.*Retry/);
+  assert.match(live.textContent, /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
+
+  recover();
+  views.landing = { ...landing, data_status: "offline" };
+  key(get("landing-tab"), "r");
+  await settle();
+  assert.match(status.innerHTML, /Offline.*Retry/);
   assert.match(live.textContent, /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
 });
 
@@ -493,6 +621,58 @@ test("Reviews is reachable with a keyboard shortcut and announces a missing diff
   await settle();
   assert.equal(calls.at(-1), "/api/v1/views/reviews");
   assert.equal(get("live-announcer").textContent, "Reviews observations loaded. No review diff available.");
+});
+
+test("UTC toggle persists across reloads, handles storage errors, and emits view-aware Reviews announcements", async t => {
+  const store = new Map();
+  const localStorage = {
+    getItem: key => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => store.set(key, String(value)),
+  };
+
+  {
+    const { get, key, settle } = keyboardFixture(t, { landing, trunk }, { localStorage });
+    await settle();
+    assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "false");
+    assert.doesNotMatch(get("landing-panel").querySelector(".content").innerHTML, /class="utc"/);
+    key(get("landing-tab"), "u");
+    assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "true");
+    assert.equal(get("live-announcer").textContent, "UTC time shown.");
+    assert.equal(store.get("supremal.showUtc"), "true");
+    assert.match(get("landing-panel").querySelector(".content").innerHTML, /class="utc"/);
+  }
+
+  {
+    const { get, key, settle } = keyboardFixture(t, { landing, trunk }, { localStorage });
+    await settle();
+    assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "true");
+    assert.match(get("landing-panel").querySelector(".content").innerHTML, /class="utc"/);
+
+    key(get("landing-tab"), "3");
+    await settle();
+    key(get("reviews-tab"), "u");
+    assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "false");
+    assert.equal(store.get("supremal.showUtc"), "false");
+    assert.equal(get("live-announcer").textContent, "UTC time disabled for views with timestamps.");
+
+    key(get("reviews-tab"), "u");
+    assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "true");
+    assert.equal(store.get("supremal.showUtc"), "true");
+    assert.equal(get("live-announcer").textContent, "UTC time enabled for views with timestamps.");
+  }
+
+  {
+    const brokenStorage = {
+      getItem() { throw new Error("blocked"); },
+      setItem() { throw new Error("blocked"); },
+    };
+    const { get, key, settle } = keyboardFixture(t, { landing, trunk }, { localStorage: brokenStorage });
+    await settle();
+    assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "false");
+    key(get("landing-tab"), "u");
+    assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "true");
+    assert.equal(get("live-announcer").textContent, "UTC time shown.");
+  }
 });
 
 test("refresh preserves the Reviews workspace when the comparison has not changed", async t => {
@@ -712,11 +892,40 @@ test("Reviews labels real diff sections and lines, and isolates bidi controls in
   assert.match(withClass(root, "diff-added")[0].textContent, /^Added line 5:/);
   assert.match(root.querySelector("option").textContent, /ملف\[Bidirectional control character U\+202E \(RLO\)\]/);
   assert.equal(root.querySelector("code").querySelector("bdi").attributes.get("dir"), "auto");
-  assert.deepEqual(withClass(root, "bidi-mark").map(el => el.attributes.get("aria-label")), [
+  const marks = withClass(root, "bidi-mark");
+  const expected = [
     "Bidirectional control character U+202E (RLO)", "Bidirectional control character U+200F (RLM)",
     "Bidirectional control character U+2066 (LRI)",
-  ]);
+  ];
+  assert.ok(marks.every(el => !el.attributes.has("aria-label")));
+  assert.deepEqual(marks.map(el => el.attributes.get("title")), expected);
+  assert.deepEqual(marks.map(el => withClass(el, "sr-only")[0].textContent), expected);
   assert.doesNotMatch(root.textContent, /[\u202E\u200F\u2066]/);
+});
+
+test("Reviews badges zero-width, C0/C1, separator, and astral-plane tag controls without aria-label while preserving whitespace", () => {
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([textFile("file\u200B.rs", [
+    { kind: "added", new_line: 1, text: "\tindented\u0000\u0085\u2028\u{E0001}\n" },
+    { kind: "context", old_line: 1, new_line: 2, text: "plain\ttext\r\n" },
+  ])]));
+  assert.equal(root.querySelector("option").textContent, "file[Invisible control character U+200B (ZWSP)].rs");
+  const marks = withClass(root, "bidi-mark");
+  const expected = [
+    ["U+200B", "Invisible control character U+200B (ZWSP)"],
+    ["U+0000", "Invisible control character U+0000 (NUL)"],
+    ["U+0085", "Invisible control character U+0085 (C1)"],
+    ["U+2028", "Invisible control character U+2028 (LS)"],
+    ["U+E0001", "Invisible control character U+E0001 (TAG)"],
+  ];
+  assert.ok(marks.every(el => !el.attributes.has("aria-label")));
+  assert.deepEqual(marks.map(el => el.attributes.get("title")), expected.map(([, desc]) => desc));
+  assert.deepEqual(marks.map(el => withClass(el, "sr-only")[0].textContent), expected.map(([, desc]) => desc));
+  assert.deepEqual(marks.map(el => el.children[0].textContent), expected.map(([point]) => point));
+  const codes = nodes(root, el => el.tagName === "code");
+  assert.ok(codes[0].textContent.includes("\tindented"));
+  assert.equal(codes[1].textContent, "plain\ttext\r\n");
+  assert.doesNotMatch(root.textContent, /[\u200B\u0000\u0085\u2028\u{E0001}]/u);
 });
 
 test("Reviews announces both sides of unified context and the corresponding split line numbers", () => {
