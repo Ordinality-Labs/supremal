@@ -23,6 +23,38 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 #[test]
+fn cli_export_refuses_corrupt_file_content_without_disclosing_it() {
+    let src = temp_dir("corrupt-source");
+    let bundle = temp_dir("corrupt-bundle");
+    drop(SqliteStore::open(src.join("supremal.db")).unwrap());
+    let files = FilesystemFileStore::open(src.join("files")).unwrap();
+    let digest = files.put_once(b"original artifact").unwrap();
+    let damaged = b"damaged-private-artifact-do-not-emit";
+    fs::write(src.join("files").join(digest.as_str()), damaged).unwrap();
+    let out = Command::new(sup_bin())
+        .args(["export", "--output"])
+        .arg(&bundle)
+        .arg("--data-dir")
+        .arg(&src)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(response["ok"], false);
+    for output in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(output).contains(std::str::from_utf8(damaged).unwrap()));
+    }
+    assert!(!bundle.join("files").join(digest.as_str()).exists());
+    assert_eq!(
+        fs::read(src.join("files").join(digest.as_str())).unwrap(),
+        damaged
+    );
+    fs::remove_dir_all(src).unwrap();
+    fs::remove_dir_all(bundle).unwrap();
+}
+
+#[test]
 fn cli_export_restore_backup_and_doctor_workflow() {
     let src = temp_dir("src");
     let bundle = temp_dir("bundle");

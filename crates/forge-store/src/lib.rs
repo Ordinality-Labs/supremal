@@ -24,6 +24,7 @@ pub mod review;
 pub mod roles;
 pub mod runner;
 pub mod runner_report;
+mod sha256;
 mod sqlite_roles;
 mod storage_config;
 
