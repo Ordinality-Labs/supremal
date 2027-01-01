@@ -325,7 +325,7 @@ impl GhCliTransport {
         &self.account
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_test_harness(
         &mut self,
         executable: PathBuf,
