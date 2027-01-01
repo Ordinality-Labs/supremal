@@ -262,6 +262,16 @@ impl RepositoryReader {
         if start == 0 {
             return Err(invalid("blame line numbers start at one"));
         }
+        // Git rejects -L 1,+N on an empty file. It is nevertheless a complete
+        // blame result; inspect the pinned tree, never the working copy.
+        let entry = self.entry(path)?;
+        if entry.kind == "blob" && entry.size == Some(0) && start == 1 {
+            return Ok(BrowsePage {
+                revision: self.revision.clone(),
+                items: Vec::new(),
+                truncated: false,
+            });
+        }
         let range = format!("{start},+{}", self.limits.max_items + 1);
         let mut args = strings(&[
             "blame",
