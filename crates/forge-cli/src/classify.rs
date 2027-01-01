@@ -97,6 +97,7 @@ struct AttemptData<'a> {
     scope: Option<Scope<'a>>,
     exit_reason: ExitReason,
     diagnostics: Vec<&'a str>,
+    failed_tests: Vec<&'a str>,
     passed_tests: Vec<&'a str>,
     delayed_landings: Vec<&'a str>,
 }
@@ -129,6 +130,7 @@ impl<'a> AttemptData<'a> {
                 _ => return Err("expected a supported exit_reason"),
             },
             diagnostics: strings(&row["diagnostics"]).ok_or("expected string diagnostics")?,
+            failed_tests: strings(&row["failed_tests"]).ok_or("expected string failed_tests")?,
             passed_tests: strings(&row["passed_tests"]).ok_or("expected string passed_tests")?,
             delayed_landings: strings(&row["delayed_landings"])
                 .ok_or("expected string delayed_landings")?,
@@ -142,6 +144,7 @@ impl<'a> AttemptData<'a> {
             scope: self.scope,
             exit_reason: self.exit_reason,
             diagnostics: &self.diagnostics,
+            failed_tests: &self.failed_tests,
             passed_tests: &self.passed_tests,
             delayed_landings: &self.delayed_landings,
         }

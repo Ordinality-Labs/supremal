@@ -194,10 +194,12 @@ failure. A report can list several failures from a single check.
 
 For comparable attempts, supply a `scope` with `tree`, `base`, `workflow`
 (check/workflow digest), `environment`, and `reporter` (trusted reporter
-identity). A flaky label requires the same test to fail and appear in another
-attempt's `passed_tests` under the same scope and check. Use the signature's
-`subject` as the test name. A repeated matching failure takes precedence
-over a pass. Keep missing scope unknown rather than filling in guessed values.
+identity). Provider `infrastructure` and `quota` classes (and rerun advice)
+come only from the trusted `exit_reason`, never from raw `diagnostics` text.
+A flaky label requires the same test to appear in one attempt's structured
+`failed_tests` and in another attempt's structured `passed_tests` under the
+same scope and check. A repeated matching failure takes precedence over a pass.
+Keep missing scope unknown rather than filling in guessed values.
 
 For each test observed to be flaky, the report gives observed failed and
 passed executions (the denominator for frequency), and counts distinct

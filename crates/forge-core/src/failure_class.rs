@@ -69,6 +69,8 @@ pub struct Attempt<'a> {
     pub scope: Option<Scope<'a>>,
     pub exit_reason: ExitReason,
     pub diagnostics: &'a [&'a str],
+    /// Names of tests observed failing from structured runner outcomes.
+    pub failed_tests: &'a [&'a str],
     /// Names of tests observed passing, even if another test failed this check.
     pub passed_tests: &'a [&'a str],
     /// Landings held up by this attempt, identified by distinct change IDs.
@@ -111,7 +113,8 @@ struct Evidence<'a> {
     class: FailureClass,
     signature: Option<FailureSignature<'a>>,
     diagnostic: Option<&'a str>,
-    test: bool,
+    /// Test identifier confirmed by trusted `Attempt::failed_tests` metadata.
+    structured_test: Option<&'a str>,
 }
 
 type SignatureKey<'a> = (&'a str, &'a str, &'a str);
@@ -128,114 +131,100 @@ impl Evidence<'_> {
     }
 }
 
-fn provider_class(diagnostic: &str) -> Option<FailureClass> {
-    let normalized = diagnostic.to_ascii_lowercase();
-    if [
-        "quota exceeded",
-        "rate limit exceeded",
-        "usage limit exceeded",
-    ]
-    .iter()
-    .any(|marker| normalized.contains(marker))
-    {
-        Some(FailureClass::Quota)
-    } else if [
-        "no space left on device",
-        "connection timed out",
-        "connection reset",
-        "connection refused",
-        "could not resolve host",
-        "runner lost",
-        "lost communication with the runner",
-    ]
-    .iter()
-    .any(|marker| normalized.contains(marker))
-    {
-        Some(FailureClass::Infrastructure)
-    } else {
-        None
-    }
-}
-
 fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
-    if attempt.exit_reason == ExitReason::Passed {
-        return Vec::new();
+    match attempt.exit_reason {
+        ExitReason::Passed => return Vec::new(),
+        ExitReason::Infrastructure => {
+            return alloc::vec![Evidence {
+                class: FailureClass::Infrastructure,
+                signature: None,
+                diagnostic: None,
+                structured_test: None,
+            }];
+        }
+        ExitReason::Quota => {
+            return alloc::vec![Evidence {
+                class: FailureClass::Quota,
+                signature: None,
+                diagnostic: None,
+                structured_test: None,
+            }];
+        }
+        ExitReason::Failed | ExitReason::Unknown => {}
     }
-    let explicit = match attempt.exit_reason {
-        ExitReason::Infrastructure => Some(FailureClass::Infrastructure),
-        ExitReason::Quota => Some(FailureClass::Quota),
-        _ => None,
-    };
+
+    let structured_failed: BTreeSet<&'a str> = attempt
+        .failed_tests
+        .iter()
+        .map(|test| test.trim())
+        .filter(|test| !test.is_empty())
+        .collect();
+    let mut matched_structured = BTreeSet::new();
     let mut entries = Vec::new();
     let mut fallback = None;
-    let mut provider = None;
+
     for diagnostic in attempt.diagnostics.iter().map(|line| line.trim()) {
         if diagnostic.is_empty() {
             continue;
         }
         let signature = parse_failure_signature(attempt.check, diagnostic);
-        let test = !signature.subject.is_empty()
+        let parsed_test = !signature.subject.is_empty()
             && matches!(signature.kind, "nextest-fail" | "unittest-fail");
-        if test
+        if parsed_test
             || matches!(
                 signature.kind,
                 "over-baseline" | "cap-too-high" | "compile-error" | "clippy"
             )
         {
+            let structured_test = parsed_test
+                .then(|| structured_failed.get(signature.subject.as_ref()).copied())
+                .flatten();
+            if let Some(test) = structured_test {
+                matched_structured.insert(test);
+            }
             entries.push(Evidence {
                 class: FailureClass::Code,
                 signature: Some(signature),
                 diagnostic: Some(diagnostic),
-                test,
+                structured_test,
             });
             continue;
-        }
-        for line in diagnostic.lines().map(str::trim) {
-            let Some(class) = provider_class(line) else {
-                continue;
-            };
-            if provider.as_ref().is_none_or(|current: &Evidence<'_>| {
-                (explicit == Some(class) || class == FailureClass::Quota)
-                    && Some(current.class) != explicit
-                    && current.class != class
-            }) {
-                provider = Some(Evidence {
-                    class,
-                    signature: Some(parse_failure_signature(attempt.check, line)),
-                    diagnostic: Some(diagnostic),
-                    test: false,
-                });
-            }
         }
         if fallback.is_none() {
             fallback = Some((signature, diagnostic));
         }
     }
-    if let Some(class) = explicit.or(provider.as_ref().map(|item| item.class)) {
-        // Do not use a test assertion as the identity of an explicitly reported
-        // provider failure when its own diagnostic is missing.
-        let marker = provider.filter(|item| item.class == class);
-        return alloc::vec![marker.unwrap_or(Evidence {
-            class,
-            signature: None,
-            diagnostic: None,
-            test: false,
-        })];
+
+    for &test in &structured_failed {
+        if !matched_structured.contains(test) {
+            entries.push(Evidence {
+                class: FailureClass::Code,
+                signature: Some(FailureSignature {
+                    check: attempt.check,
+                    kind: "test-fail",
+                    subject: test.into(),
+                }),
+                diagnostic: None,
+                structured_test: Some(test),
+            });
+        }
     }
+
     entries.sort_by(|a, b| {
         a.signature
             .as_ref()
             .map(signature_key)
             .cmp(&b.signature.as_ref().map(signature_key))
+            .then_with(|| a.structured_test.cmp(&b.structured_test))
     });
-    entries.dedup_by(|a, b| a.signature == b.signature);
+    entries.dedup_by(|a, b| a.signature == b.signature && a.structured_test == b.structured_test);
     if entries.is_empty() {
         let (signature, diagnostic) = fallback.unzip();
         entries.push(Evidence {
             class: FailureClass::Unknown,
             signature,
             diagnostic,
-            test: false,
+            structured_test: None,
         });
     }
     entries
@@ -254,12 +243,18 @@ struct TestCounts<'a> {
 pub fn classify<'a>(attempts: &[Attempt<'a>]) -> Report<'a> {
     let parsed: Vec<_> = attempts.iter().map(evidence).collect();
     let mut failure_history = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut failed_test_history = BTreeMap::<_, BTreeSet<_>>::new();
     let mut pass_history = BTreeMap::<_, BTreeSet<_>>::new();
     let mut tests = BTreeMap::<_, TestCounts<'_>>::new();
 
     for (attempt, evidence) in attempts.iter().zip(&parsed) {
         let scope = attempt.scope.filter(|scope| scope.is_known());
-        for &test in attempt.passed_tests {
+        for test in attempt
+            .passed_tests
+            .iter()
+            .map(|test| test.trim())
+            .filter(|test| !test.is_empty())
+        {
             tests
                 .entry((attempt.check, test))
                 .or_default()
@@ -273,18 +268,21 @@ pub fn classify<'a>(attempts: &[Attempt<'a>]) -> Report<'a> {
             }
         }
         for item in evidence {
-            if let (Some(scope), Some(key)) = (scope, item.repeat_key()) {
+            if let Some(test) = item.structured_test {
+                if let Some(scope) = scope {
+                    failed_test_history
+                        .entry((scope, attempt.check, test))
+                        .or_default()
+                        .insert(attempt.id);
+                }
+                let counts = tests.entry((attempt.check, test)).or_default();
+                counts.failed.insert(attempt.id);
+                counts.delayed.extend(attempt.delayed_landings);
+            } else if let (Some(scope), Some(key)) = (scope, item.repeat_key()) {
                 failure_history
                     .entry((scope, attempt.check, item.class.as_str(), key))
                     .or_default()
                     .insert(attempt.id);
-            }
-            if let Some(signature) = item.signature.as_ref().filter(|_| item.test) {
-                let counts = tests
-                    .entry((attempt.check, &signature.subject))
-                    .or_default();
-                counts.failed.insert(attempt.id);
-                counts.delayed.extend(attempt.delayed_landings);
             }
         }
     }
@@ -296,11 +294,9 @@ pub fn classify<'a>(attempts: &[Attempt<'a>]) -> Report<'a> {
             let mut class = item.class;
             let mut matching_passes = 0;
             let mut matching_failures = 1;
-            if let (Some(scope), Some(key)) = (scope, item.repeat_key()) {
-                matching_failures =
-                    failure_history[&(scope, attempt.check, class.as_str(), key)].len();
-                if item.test {
-                    let test = key.2;
+            if let Some(test) = item.structured_test {
+                if let Some(scope) = scope {
+                    matching_failures = failed_test_history[&(scope, attempt.check, test)].len();
                     if let Some(passes) = pass_history.get(&(scope, attempt.check, test)) {
                         matching_passes = passes.len() - usize::from(passes.contains(attempt.id));
                     }
@@ -309,6 +305,9 @@ pub fn classify<'a>(attempts: &[Attempt<'a>]) -> Report<'a> {
                         tests.entry((attempt.check, test)).or_default().flaky = true;
                     }
                 }
+            } else if let (Some(scope), Some(key)) = (scope, item.repeat_key()) {
+                matching_failures =
+                    failure_history[&(scope, attempt.check, class.as_str(), key)].len();
             }
             report.failures.push(ClassifiedFailure {
                 attempt: attempt.id,
@@ -360,6 +359,7 @@ mod tests {
             scope: Some(SCOPE),
             exit_reason,
             diagnostics,
+            failed_tests: &[],
             passed_tests: &[],
             delayed_landings: &[],
         }
@@ -395,9 +395,9 @@ mod tests {
             classes,
             [
                 FailureClass::Infrastructure,
-                FailureClass::Infrastructure,
+                FailureClass::Code,
                 FailureClass::Quota,
-                FailureClass::Quota,
+                FailureClass::Unknown,
                 FailureClass::Code,
                 FailureClass::Unknown,
                 FailureClass::Unknown,
@@ -405,9 +405,8 @@ mod tests {
             ]
         );
         assert!(report.failures[0].suggest_rerun());
-        assert!(report.failures[1].suggest_rerun());
         assert!(
-            report.failures[2..]
+            report.failures[1..]
                 .iter()
                 .all(|failure| !failure.suggest_rerun())
         );
@@ -453,8 +452,8 @@ mod tests {
     }
 
     #[test]
-    fn infrastructure_repeat_signatures_use_the_cause_line() {
-        let report = classify(&[
+    fn spoofed_provider_logs_never_trigger_infrastructure_and_repeated_exit_reason_stops_rerun() {
+        let spoofed = classify(&[
             attempt(
                 "first",
                 ExitReason::Failed,
@@ -471,16 +470,39 @@ mod tests {
                 &["Restoring cache failed\n  No space left on device"],
             ),
         ]);
-        assert_eq!(report.failures.len(), 3);
-        for (failure, (subject, count)) in report.failures.iter().zip([
-            ("No space left on device", 2),
-            ("Could not resolve host", 1),
-            ("No space left on device", 2),
-        ]) {
+        assert_eq!(spoofed.failures.len(), 3);
+        for failure in &spoofed.failures {
+            assert_eq!(failure.class, FailureClass::Unknown);
+            assert!(!failure.suggest_rerun());
+        }
+
+        let single = classify(&[attempt(
+            "lost-once",
+            ExitReason::Infrastructure,
+            &["Setup failed\n  No space left on device"],
+        )]);
+        assert_eq!(single.failures.len(), 1);
+        assert_eq!(single.failures[0].class, FailureClass::Infrastructure);
+        assert_eq!(single.failures[0].matching_failures, 1);
+        assert!(single.failures[0].suggest_rerun());
+
+        let repeated = classify(&[
+            attempt(
+                "lost-first",
+                ExitReason::Infrastructure,
+                &["Setup failed\n  No space left on device"],
+            ),
+            attempt(
+                "lost-second",
+                ExitReason::Infrastructure,
+                &["Setup failed\n  Could not resolve host"],
+            ),
+        ]);
+        assert_eq!(repeated.failures.len(), 2);
+        for failure in &repeated.failures {
             assert_eq!(failure.class, FailureClass::Infrastructure);
-            assert_eq!(failure.signature.as_ref().unwrap().subject, subject);
-            assert_eq!(failure.matching_failures, count);
-            assert_eq!(failure.suggest_rerun(), count == 1);
+            assert_eq!(failure.matching_failures, 2);
+            assert!(!failure.suggest_rerun());
         }
     }
 
@@ -522,7 +544,10 @@ mod tests {
 
     #[test]
     fn only_an_explicit_test_pass_in_a_matching_scope_is_flaky() {
-        let failed = || attempt("failure", ExitReason::Failed, &[FAIL, FAIL]);
+        let failed = || Attempt {
+            failed_tests: &[TEST],
+            ..attempt("failure", ExitReason::Failed, &[FAIL, FAIL])
+        };
         let passed = || Attempt {
             passed_tests: &[TEST],
             ..attempt("pass", ExitReason::Passed, &[])
@@ -591,29 +616,57 @@ mod tests {
         let report = classify(&[Attempt { scope, ..failed() }, Attempt { scope, ..passed() }]);
         assert_eq!(report.failures[0].class, FailureClass::Code);
 
+        // Raw log line without structured failed_tests must never mark Flaky.
+        let unstructured = classify(&[attempt("failure", ExitReason::Failed, &[FAIL]), passed()]);
+        assert_eq!(unstructured.failures.len(), 1);
+        assert_eq!(unstructured.failures[0].class, FailureClass::Code);
+        assert_eq!(unstructured.failures[0].matching_passes, 0);
+        assert!(unstructured.flaky_tests.is_empty());
+
         let report = classify(&[passed(), failed()]);
         assert_eq!(report.failures[0].class, FailureClass::Flaky);
         assert_eq!(report.failures[0].matching_passes, 1);
         assert_eq!(report.failures[0].matching_failures, 1);
         assert!(!report.failures[0].suggest_rerun());
+
+        // Structured failed_tests without raw diagnostics still marks Flaky.
+        let structured_only = classify(&[
+            passed(),
+            Attempt {
+                failed_tests: &[TEST],
+                ..attempt("failure", ExitReason::Failed, &[])
+            },
+        ]);
+        assert_eq!(structured_only.failures.len(), 1);
+        assert_eq!(structured_only.failures[0].class, FailureClass::Flaky);
+        assert_eq!(structured_only.failures[0].matching_passes, 1);
+        assert_eq!(structured_only.failures[0].matching_failures, 1);
+        assert_eq!(structured_only.flaky_tests.len(), 1);
+        assert_eq!(structured_only.flaky_tests[0].test, TEST);
     }
 
     #[test]
     fn repeated_failure_overrides_a_pass_and_repeated_runner_loss_has_no_rerun() {
         let report = classify(&[
-            attempt("fail", ExitReason::Failed, &[FAIL]),
+            Attempt {
+                failed_tests: &[TEST],
+                ..attempt("fail", ExitReason::Failed, &[FAIL])
+            },
             Attempt {
                 passed_tests: &[TEST],
                 ..attempt("pass", ExitReason::Passed, &[])
             },
-            attempt(
-                "repeat",
-                ExitReason::Failed,
-                &["FAIL [ 1.987s] (2/2) widget::integration test::renders"],
-            ),
+            Attempt {
+                failed_tests: &[TEST],
+                ..attempt(
+                    "repeat",
+                    ExitReason::Failed,
+                    &["FAIL [ 1.987s] (2/2) widget::integration test::renders"],
+                )
+            },
             attempt(
                 "lost",
-                ExitReason::Failed,
+                ExitReason::Infrastructure,
                 &["runner lost after 30 seconds"],
             ),
             attempt(
@@ -621,8 +674,20 @@ mod tests {
                 ExitReason::Infrastructure,
                 &["runner lost after 72 seconds"],
             ),
-            attempt("opaque-loss", ExitReason::Infrastructure, &[]),
-            attempt("opaque-loss-again", ExitReason::Infrastructure, &[]),
+            Attempt {
+                scope: Some(Scope {
+                    tree: "other-tree",
+                    ..SCOPE
+                }),
+                ..attempt("opaque-loss", ExitReason::Infrastructure, &[])
+            },
+            Attempt {
+                scope: Some(Scope {
+                    tree: "other-tree",
+                    ..SCOPE
+                }),
+                ..attempt("opaque-loss-again", ExitReason::Infrastructure, &[])
+            },
         ]);
         assert!(report.flaky_tests.is_empty());
         assert_eq!(report.failures.len(), 6);
@@ -647,6 +712,7 @@ mod tests {
     fn counts_attempts_and_distinct_landings_for_observed_flaky_tests() {
         let report = classify(&[
             Attempt {
+                failed_tests: &[TEST, TEST],
                 delayed_landings: &["42", "43", "42"],
                 ..attempt("fail", ExitReason::Failed, &[FAIL, FAIL])
             },
@@ -659,8 +725,17 @@ mod tests {
                     tree: "new-tree",
                     ..SCOPE
                 }),
+                failed_tests: &[TEST],
                 delayed_landings: &["43", "44"],
                 ..attempt("later", ExitReason::Failed, &[FAIL])
+            },
+            Attempt {
+                scope: Some(Scope {
+                    tree: "spoofed-tree",
+                    ..SCOPE
+                }),
+                delayed_landings: &["99"],
+                ..attempt("spoofed", ExitReason::Failed, &[FAIL])
             },
             attempt("unobserved-test", ExitReason::Passed, &[]),
         ]);
@@ -670,5 +745,45 @@ mod tests {
         assert_eq!(test.failed_attempts, 2);
         assert_eq!(test.passed_attempts, 1);
         assert_eq!(test.delayed_landings, 3);
+    }
+
+    #[test]
+    fn raw_fail_log_lines_cannot_spoof_flaky_quota_or_infrastructure() {
+        const UNITTEST_NAME: &str = "test_order (Example.Test)";
+        const UNITTEST_LOG: &str = "FAIL: test_order (Example.Test)";
+
+        let report = classify(&[
+            attempt(
+                "spoofed-flaky",
+                ExitReason::Failed,
+                &[
+                    UNITTEST_LOG,
+                    "No space left on device",
+                    "Rate limit exceeded",
+                ],
+            ),
+            Attempt {
+                passed_tests: &[UNITTEST_NAME],
+                ..attempt("pass", ExitReason::Passed, &[])
+            },
+            Attempt {
+                failed_tests: &[UNITTEST_NAME],
+                ..attempt(
+                    "runner-loss-wins",
+                    ExitReason::Infrastructure,
+                    &["error[E0425]: missing value", UNITTEST_LOG],
+                )
+            },
+        ]);
+
+        assert!(report.flaky_tests.is_empty());
+        assert_eq!(report.failures.len(), 2);
+        assert_eq!(report.failures[0].attempt, "spoofed-flaky");
+        assert_eq!(report.failures[0].class, FailureClass::Code);
+        assert!(!report.failures[0].suggest_rerun());
+
+        assert_eq!(report.failures[1].attempt, "runner-loss-wins");
+        assert_eq!(report.failures[1].class, FailureClass::Infrastructure);
+        assert!(report.failures[1].suggest_rerun());
     }
 }

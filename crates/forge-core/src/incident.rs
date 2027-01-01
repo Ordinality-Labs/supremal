@@ -98,6 +98,9 @@ pub const fn should_close_incident(later_trunk_verdict: CheckVerdict) -> bool {
 ///
 /// Supports file-size and visibility ratchets, Clippy, Rust compiler errors, cargo-nextest,
 /// Python unittest, and a general fallback.
+///
+/// The input diagnostic is untrusted log text; callers may use the returned signature only
+/// for diagnostic grouping and display, never for authoritative class overrides or action triggers.
 pub fn parse_failure_signature<'a>(check: &'a str, diagnostic: &'a str) -> FailureSignature<'a> {
     let diagnostic = diagnostic.trim();
     let first_line = diagnostic.lines().next().unwrap_or_default().trim_end();

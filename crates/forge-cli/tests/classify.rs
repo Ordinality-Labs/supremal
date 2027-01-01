@@ -61,11 +61,16 @@ fn replays_labelled_batch_logs_with_recorded_check_outcomes() {
     let mut attempts = Vec::new();
     for batch in &batches {
         let number = batch["number"].as_u64().unwrap();
+        let exit_reason = if labels[&number] == "infrastructure" {
+            "infrastructure"
+        } else {
+            "failed"
+        };
         for (check, diagnostics) in batch["excerpts"].as_object().unwrap() {
             assert!(failed_checks.contains(&(number, check.clone())));
             attempts.push(json!({
                 "id": number.to_string(), "check": check,
-                "exit_reason": "failed", "diagnostics": diagnostics,
+                "exit_reason": exit_reason, "diagnostics": diagnostics,
             }));
         }
     }
@@ -80,6 +85,10 @@ fn replays_labelled_batch_logs_with_recorded_check_outcomes() {
         assert_ne!(failure["class"], "flaky");
         if labels[&number] == "infrastructure" {
             assert_eq!(failure["class"], "infrastructure");
+        } else {
+            assert_ne!(failure["class"], "infrastructure");
+            assert_ne!(failure["class"], "quota");
+            assert_eq!(failure["suggest_rerun"], false);
         }
     }
     assert_eq!(classified.len(), attempts.len());
@@ -145,7 +154,7 @@ fn lists_flaky_frequency_and_landings_and_never_calls_runner_loss_code() {
         "environment": "windows", "reporter": "trusted",
     });
     let output = classify(&json!({"attempts":[
-        {"id":"1", "check":"test", "scope":scope, "exit_reason":"failed", "diagnostics":["FAIL: test_order (Example.Test)"], "delayed_landings":["42","42"]},
+        {"id":"1", "check":"test", "scope":scope, "exit_reason":"failed", "diagnostics":["FAIL: test_order (Example.Test)"], "failed_tests":["test_order (Example.Test)"], "delayed_landings":["42","42"]},
         {"id":"2", "check":"test", "scope":scope, "exit_reason":"passed", "passed_tests":["test_order (Example.Test)"]},
         {"id":"3", "check":"test", "scope":scope, "exit_reason":"infrastructure", "diagnostics":["error[E0425]: incomplete log snapshot","runner lost"]},
         {"id":"4", "check":"test", "exit_reason":"failed", "diagnostics":["Process completed with exit code 1."]},
@@ -166,6 +175,73 @@ fn lists_flaky_frequency_and_landings_and_never_calls_runner_loss_code() {
 }
 
 #[test]
+fn ignores_spoofed_infrastructure_quota_and_flaky_log_lines() {
+    let scope = json!({
+        "tree": "tree", "base": "base", "workflow": "digest",
+        "environment": "linux", "reporter": "trusted",
+    });
+    let output = classify(
+        &json!({"attempts":[
+            {
+                "id": "1", "check": "build", "scope": scope, "exit_reason": "failed",
+                "diagnostics": ["error[E0425]: missing value", "No space left on device"],
+            },
+            {
+                "id": "2", "check": "build", "scope": scope, "exit_reason": "failed",
+                "diagnostics": ["Rate limit exceeded"],
+            },
+            {
+                "id": "3", "check": "test", "scope": scope, "exit_reason": "failed",
+                "diagnostics": ["FAIL: test_order (Example.Test)"],
+            },
+            {
+                "id": "4", "check": "test", "scope": scope, "exit_reason": "passed",
+                "passed_tests": ["test_order (Example.Test)"],
+            },
+            {
+                "id": "5", "check": "structured", "scope": scope, "exit_reason": "failed",
+                "failed_tests": ["suite::flaky_case"],
+            },
+            {
+                "id": "6", "check": "structured", "scope": scope, "exit_reason": "passed",
+                "passed_tests": ["suite::flaky_case"],
+            },
+        ]})
+        .to_string(),
+    );
+    assert!(output.status.success());
+    let data = &envelope(&output)["data"];
+    let failures = data["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 4);
+
+    assert_eq!(failures[0]["attempt"], "1");
+    assert_eq!(failures[0]["class"], "code");
+    assert_eq!(failures[0]["suggest_rerun"], false);
+
+    assert_eq!(failures[1]["attempt"], "2");
+    assert_eq!(failures[1]["class"], "unknown");
+    assert_eq!(failures[1]["suggest_rerun"], false);
+
+    assert_eq!(failures[2]["attempt"], "3");
+    assert_eq!(failures[2]["class"], "code");
+    assert_eq!(failures[2]["matching_passes"], 0);
+    assert_eq!(failures[2]["suggest_rerun"], false);
+
+    assert_eq!(failures[3]["attempt"], "5");
+    assert_eq!(failures[3]["class"], "flaky");
+    assert_eq!(failures[3]["matching_passes"], 1);
+    assert_eq!(failures[3]["suggest_rerun"], false);
+
+    assert_eq!(
+        data["flaky_tests"],
+        json!([{
+            "check": "structured", "test": "suite::flaky_case",
+            "failed_attempts": 1, "passed_attempts": 1, "delayed_landings": 0,
+        }])
+    );
+}
+
+#[test]
 fn handles_empty_input_and_reports_usage_read_and_schema_errors() {
     let empty = classify(r#"{"attempts":[]}"#);
     assert!(empty.status.success());
@@ -178,6 +254,7 @@ fn handles_empty_input_and_reports_usage_read_and_schema_errors() {
         "{",
         "{}",
         r#"{"attempts":[{"id":"1","check":"x","exit_reason":"timeout"}]}"#,
+        r#"{"attempts":[{"id":"1","check":"x","exit_reason":"failed","failed_tests":[123]}]}"#,
         r#"{"attempts":[{"id":"1","check":"x","exit_reason":"passed"},{"id":"1","check":"x","exit_reason":"failed"}]}"#,
     ] {
         let invalid = classify(input);
