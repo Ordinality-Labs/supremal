@@ -260,3 +260,119 @@ fn a_45_revision_change_opens_within_budget() {
     );
     println!("45 revisions: JSON/core {json_elapsed:?}; HTML {page_elapsed:?}");
 }
+
+#[test]
+fn single_change_loader_matches_full_replay_and_handles_edge_cases() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/ordinality-2026-12-28/events.jsonl.gz");
+    let full = WhyReplay::load(&fixture).unwrap();
+    for change in ["#4791", "3879"] {
+        let filtered = WhyReplay::load_change(&fixture, change).unwrap();
+        assert_eq!(
+            render_change_json(&filtered.explain(change)),
+            render_change_json(&full.explain(change)),
+            "single-change replay differed for {change}"
+        );
+    }
+
+    // Out-of-order batch events, global as_of_ms from another change, url priority, and null arrays.
+    let events = concat!(
+        r#"{"kind":"batch_check","number":51,"timestamp_ms":4000,"sequence":4,"name":"check","conclusion":"FAILURE","url":"https://github.com/Ordinality-Labs/ordinality/actions/runs/1/job/1","details_url":"https://github.com/Ordinality-Labs/ordinality/actions/runs/1/job/2"}"#,
+        "\n",
+        r#"{"kind":"batch_closed","number":51,"timestamp_ms":4500,"sequence":5}"#,
+        "\n",
+        r#"{"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0,"paths":null,"ratchet_files":null,"members":null}"#,
+        "\n",
+        r#"{"kind":"revision","number":42,"timestamp_ms":1000,"sequence":1,"oid":"head","index":0}"#,
+        "\n",
+        r#"{"kind":"batch_opened","number":51,"members":[42,99],"timestamp_ms":2000,"sequence":2}"#,
+        "\n",
+        r#"{"kind":"pr_check","number":42,"index":0,"timestamp_ms":3000,"sequence":3,"name":"explicit-null-url","conclusion":"SUCCESS","url":null,"details_url":"https://github.com/Ordinality-Labs/ordinality/actions/runs/1/job/3"}"#,
+        "\n",
+        r#"{"kind":"pr_check","number":42,"index":0,"timestamp_ms":3500,"sequence":3,"name":"details-url-wins","conclusion":"SUCCESS","details_url":"https://github.com/Ordinality-Labs/ordinality/actions/runs/1/job/4","detailsUrl":"https://github.com/Ordinality-Labs/ordinality/actions/runs/1/job/5"}"#,
+        "\n",
+        r#"{"kind":"pr_opened","number":999,"timestamp_ms":9000,"sequence":9}"#,
+        "\n",
+    );
+    let full = WhyReplay::read(Cursor::new(events)).unwrap().explain("42");
+    let filtered = WhyReplay::read_change(Cursor::new(events), "42")
+        .unwrap()
+        .explain("42");
+    assert_eq!(render_change_json(&filtered), render_change_json(&full));
+    assert_eq!(filtered.state_durations.queue_secs, 2);
+    assert_eq!(filtered.state_durations.total_secs, 8);
+    assert!(
+        filtered
+            .timeline
+            .iter()
+            .any(|e| e.title == "Batch #51 ended")
+    );
+    let check_url = |title: &str| {
+        filtered
+            .timeline
+            .iter()
+            .find(|e| e.title == title)
+            .and_then(|e| e.url.as_deref())
+    };
+    assert_eq!(
+        check_url("Batch #51: check"),
+        Some("https://github.com/Ordinality-Labs/ordinality/actions/runs/1/job/1")
+    );
+    assert_eq!(check_url("explicit-null-url"), None);
+    assert_eq!(
+        check_url("details-url-wins"),
+        Some("https://github.com/Ordinality-Labs/ordinality/actions/runs/1/job/4")
+    );
+
+    // Invalid JSON or empty kind on unrelated lines must still fail even when filtering.
+    let bad_json = concat!(
+        r#"{"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0}"#,
+        "\n",
+        "not json\n",
+    );
+    let err = WhyReplay::read_change(Cursor::new(bad_json), "42")
+        .err()
+        .unwrap();
+    assert_eq!(err.to_string(), "invalid event at line 2");
+
+    let empty_kind = concat!(
+        r#"{"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0}"#,
+        "\n",
+        r#"{"kind":"","number":99,"timestamp_ms":2000,"sequence":1}"#,
+        "\n",
+    );
+    let err = WhyReplay::read_change(Cursor::new(empty_kind), "42")
+        .err()
+        .unwrap();
+    assert_eq!(err.to_string(), "missing event kind at line 2");
+}
+
+#[test]
+fn review_stop_spans_handle_clear_revision_and_same_order_events() {
+    let events = concat!(
+        r#"{"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0}"#,
+        "\n",
+        r#"{"kind":"revision","number":42,"timestamp_ms":1000,"sequence":1,"oid":"r1","index":0}"#,
+        "\n",
+        // Same-order review_required=false must NOT stop review_required=true.
+        r#"{"kind":"pr_review","number":42,"index":0,"timestamp_ms":2000,"sequence":2,"review_required":true}"#,
+        "\n",
+        r#"{"kind":"pr_review","number":42,"index":0,"timestamp_ms":2000,"sequence":2,"review_required":false}"#,
+        "\n",
+        // Later clear on r1 stops the first review span at 5000 (3s).
+        r#"{"kind":"pr_review","number":42,"index":0,"timestamp_ms":5000,"sequence":3,"review_required":false}"#,
+        "\n",
+        // Second review on r1 stopped by new revision r2 at 8000 (2s).
+        r#"{"kind":"pr_review","number":42,"index":0,"timestamp_ms":6000,"sequence":4,"review_required":true}"#,
+        "\n",
+        r#"{"kind":"revision","number":42,"timestamp_ms":8000,"sequence":5,"oid":"r2","index":1}"#,
+        "\n",
+        // Review on r2 remains open until as_of_ms = 12000 (3s).
+        r#"{"kind":"pr_review","number":42,"head":"r2","timestamp_ms":9000,"sequence":6,"review_required":true}"#,
+        "\n",
+        r#"{"kind":"main","timestamp_ms":12000,"sequence":7}"#,
+        "\n",
+    );
+    let change = WhyReplay::read(Cursor::new(events)).unwrap().explain("42");
+    assert_eq!(change.state_durations.review_secs, 3 + 2 + 3);
+}

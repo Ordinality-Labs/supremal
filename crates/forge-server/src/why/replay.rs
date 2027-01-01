@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
@@ -8,8 +9,7 @@ use forge_core::why::{
     ChangeEvidence, ChangeExplanation, RevisionFact, RevisionObservation, StateSpan, TimedState,
     TimelineEntry, TimelineKind, explain_change,
 };
-use serde::de::DeserializeOwned;
-use serde_json::{Map, Value};
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 
 use super::{host_url, safe_link};
 
@@ -48,38 +48,189 @@ struct Event {
     url: Option<String>,
 }
 
+enum EventField {
+    TimestampMs,
+    Sequence,
+    Kind,
+    Number,
+    Index,
+    Oid,
+    Head,
+    Members,
+    Name,
+    Detail,
+    Conclusion,
+    StartedAt,
+    CompletedAt,
+    ChecksComplete,
+    Paths,
+    RatchetFiles,
+    Tried,
+    BreakerAt,
+    RatchetBroken,
+    LandingPr,
+    TrunkPasses,
+    ReviewRequired,
+    Url,
+    DetailsUrl,
+    DetailsUrlCamel,
+    Ignore,
+}
+
+impl<'de> Deserialize<'de> for EventField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldVisitor;
+
+        impl Visitor<'_> for FieldVisitor {
+            type Value = EventField;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("event field name")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<EventField, E> {
+                Ok(match value {
+                    "timestamp_ms" => EventField::TimestampMs,
+                    "sequence" => EventField::Sequence,
+                    "kind" => EventField::Kind,
+                    "number" => EventField::Number,
+                    "index" => EventField::Index,
+                    "oid" => EventField::Oid,
+                    "head" => EventField::Head,
+                    "members" => EventField::Members,
+                    "name" => EventField::Name,
+                    "detail" => EventField::Detail,
+                    "conclusion" => EventField::Conclusion,
+                    "started_at" => EventField::StartedAt,
+                    "completed_at" => EventField::CompletedAt,
+                    "checks_complete" => EventField::ChecksComplete,
+                    "paths" => EventField::Paths,
+                    "ratchet_files" => EventField::RatchetFiles,
+                    "tried" => EventField::Tried,
+                    "breaker_at" => EventField::BreakerAt,
+                    "ratchet_broken" => EventField::RatchetBroken,
+                    "landing_pr" => EventField::LandingPr,
+                    "trunk_passes" => EventField::TrunkPasses,
+                    "review_required" => EventField::ReviewRequired,
+                    "url" => EventField::Url,
+                    "details_url" => EventField::DetailsUrl,
+                    "detailsUrl" => EventField::DetailsUrlCamel,
+                    _ => EventField::Ignore,
+                })
+            }
+        }
+
+        deserializer.deserialize_identifier(FieldVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for Event {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EventVisitor;
+
+        impl<'de> Visitor<'de> for EventVisitor {
+            type Value = Event;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a replay event object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Event, A::Error> {
+                let mut timestamp_ms = None;
+                let mut sequence = None;
+                let mut kind = None;
+                let mut number = None;
+                let mut index = None;
+                let mut oid = None;
+                let mut head = None;
+                let mut members: Option<Vec<u64>> = None;
+                let mut name = None;
+                let mut detail = None;
+                let mut conclusion = None;
+                let mut started_at = None;
+                let mut completed_at = None;
+                let mut checks_complete = None;
+                let mut paths: Option<Vec<String>> = None;
+                let mut ratchet_files: Option<Vec<String>> = None;
+                let mut tried = None;
+                let mut breaker_at = None;
+                let mut ratchet_broken = None;
+                let mut landing_pr = None;
+                let mut trunk_passes = None;
+                let mut review_required = None;
+                let mut url: Option<Option<String>> = None;
+                let mut details_url: Option<Option<String>> = None;
+                let mut details_url_camel: Option<Option<String>> = None;
+
+                while let Some(field) = map.next_key::<EventField>()? {
+                    match field {
+                        EventField::TimestampMs => timestamp_ms = Some(map.next_value()?),
+                        EventField::Sequence => sequence = Some(map.next_value()?),
+                        EventField::Kind => kind = Some(map.next_value()?),
+                        EventField::Number => number = map.next_value()?,
+                        EventField::Index => index = map.next_value()?,
+                        EventField::Oid => oid = map.next_value()?,
+                        EventField::Head => head = map.next_value()?,
+                        EventField::Members => members = map.next_value()?,
+                        EventField::Name => name = map.next_value()?,
+                        EventField::Detail => detail = map.next_value()?,
+                        EventField::Conclusion => conclusion = map.next_value()?,
+                        EventField::StartedAt => started_at = map.next_value()?,
+                        EventField::CompletedAt => completed_at = map.next_value()?,
+                        EventField::ChecksComplete => checks_complete = map.next_value()?,
+                        EventField::Paths => paths = map.next_value()?,
+                        EventField::RatchetFiles => ratchet_files = map.next_value()?,
+                        EventField::Tried => tried = map.next_value()?,
+                        EventField::BreakerAt => breaker_at = map.next_value()?,
+                        EventField::RatchetBroken => ratchet_broken = map.next_value()?,
+                        EventField::LandingPr => landing_pr = map.next_value()?,
+                        EventField::TrunkPasses => trunk_passes = map.next_value()?,
+                        EventField::ReviewRequired => review_required = map.next_value()?,
+                        EventField::Url => url = Some(map.next_value()?),
+                        EventField::DetailsUrl => details_url = Some(map.next_value()?),
+                        EventField::DetailsUrlCamel => details_url_camel = Some(map.next_value()?),
+                        EventField::Ignore => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                Ok(Event {
+                    timestamp_ms: timestamp_ms
+                        .ok_or_else(|| de::Error::missing_field("timestamp_ms"))?,
+                    sequence: sequence.ok_or_else(|| de::Error::missing_field("sequence"))?,
+                    kind: kind.ok_or_else(|| de::Error::missing_field("kind"))?,
+                    number,
+                    index,
+                    oid,
+                    head,
+                    members: members.unwrap_or_default(),
+                    name,
+                    detail,
+                    conclusion,
+                    started_at,
+                    completed_at,
+                    checks_complete,
+                    paths: paths.unwrap_or_default(),
+                    ratchet_files: ratchet_files.unwrap_or_default(),
+                    tried,
+                    breaker_at,
+                    ratchet_broken,
+                    landing_pr,
+                    trunk_passes,
+                    review_required,
+                    url: url.or(details_url).or(details_url_camel).flatten(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(EventVisitor)
+    }
+}
+
 impl Event {
     fn read(line: &[u8]) -> serde_json::Result<Self> {
-        let mut record: Map<String, Value> = serde_json::from_slice(line)?;
-        let url = ["url", "details_url", "detailsUrl"]
-            .into_iter()
-            .find_map(|name| record.remove(name))
-            .unwrap_or_default();
-        Ok(Self {
-            timestamp_ms: field(&mut record, "timestamp_ms")?,
-            sequence: field(&mut record, "sequence")?,
-            kind: field(&mut record, "kind")?,
-            number: field(&mut record, "number")?,
-            index: field(&mut record, "index")?,
-            oid: field(&mut record, "oid")?,
-            head: field(&mut record, "head")?,
-            members: field::<Option<_>>(&mut record, "members")?.unwrap_or_default(),
-            name: field(&mut record, "name")?,
-            detail: field(&mut record, "detail")?,
-            conclusion: field(&mut record, "conclusion")?,
-            started_at: field(&mut record, "started_at")?,
-            completed_at: field(&mut record, "completed_at")?,
-            checks_complete: field(&mut record, "checks_complete")?,
-            paths: field::<Option<_>>(&mut record, "paths")?.unwrap_or_default(),
-            ratchet_files: field::<Option<_>>(&mut record, "ratchet_files")?.unwrap_or_default(),
-            tried: field(&mut record, "tried")?,
-            breaker_at: field(&mut record, "breaker_at")?,
-            ratchet_broken: field(&mut record, "ratchet_broken")?,
-            landing_pr: field(&mut record, "landing_pr")?,
-            trunk_passes: field(&mut record, "trunk_passes")?,
-            review_required: field(&mut record, "review_required")?,
-            url: serde_json::from_value(url)?,
-        })
+        serde_json::from_slice(line)
     }
 
     fn order(&self) -> (u64, u64) {
@@ -104,11 +255,20 @@ impl Event {
     }
 }
 
-fn field<T: DeserializeOwned>(
-    record: &mut Map<String, Value>,
-    name: &str,
-) -> serde_json::Result<T> {
-    serde_json::from_value(record.remove(name).unwrap_or_default())
+fn parse_change_number(change: &str) -> Option<u64> {
+    change
+        .strip_prefix('#')
+        .unwrap_or(change)
+        .parse::<u64>()
+        .ok()
+}
+
+fn event_revision<'a>(event: &'a Event, by_index: &BTreeMap<u64, &'a str>) -> Option<&'a str> {
+    event
+        .head
+        .as_deref()
+        .or(event.oid.as_deref())
+        .or_else(|| by_index.get(&event.index?).copied())
 }
 
 /// Indexed, immutable replay. The last record is the replay clock, not wall time.
@@ -117,6 +277,7 @@ pub struct WhyReplay {
     changes: BTreeMap<u64, Vec<usize>>,
     batches: BTreeMap<u64, Vec<usize>>,
     trunk: Vec<usize>,
+    as_of_ms: u64,
 }
 
 impl WhyReplay {
@@ -129,8 +290,29 @@ impl WhyReplay {
         }
     }
 
-    pub fn read(mut reader: impl BufRead) -> io::Result<Self> {
+    pub fn load_change(path: &Path, change: &str) -> io::Result<Self> {
+        let file = File::open(path)?;
+        if path.extension().is_some_and(|ext| ext == "gz") {
+            Self::read_change(BufReader::new(MultiGzDecoder::new(file)), change)
+        } else {
+            Self::read_change(BufReader::new(file), change)
+        }
+    }
+
+    pub fn read(reader: impl BufRead) -> io::Result<Self> {
+        Self::read_filtered(reader, None)
+    }
+
+    pub fn read_change(reader: impl BufRead, change: &str) -> io::Result<Self> {
+        Self::read_filtered(reader, Some(parse_change_number(change)))
+    }
+
+    fn read_filtered(mut reader: impl BufRead, filter: Option<Option<u64>>) -> io::Result<Self> {
         let mut events = Vec::new();
+        let mut matching_batches = BTreeSet::new();
+        let mut ignored_batches = BTreeSet::new();
+        let mut pending_batch_events = Vec::new();
+        let mut latest_order: Option<(u64, u64)> = None;
         let mut line = Vec::new();
         let mut line_number = 0;
         while reader.read_until(b'\n', &mut line)? != 0 {
@@ -148,23 +330,71 @@ impl WhyReplay {
                         format!("missing event kind at line {line_number}"),
                     ));
                 }
-                events.push(event);
+                let order = event.order();
+                if latest_order.is_none_or(|current| order > current) {
+                    latest_order = Some(order);
+                }
+                match filter {
+                    None => events.push(event),
+                    Some(None) => {}
+                    Some(Some(target)) => match event.kind.as_str() {
+                        "main" => events.push(event),
+                        "batch_opened" => {
+                            if event.members.contains(&target) {
+                                if let Some(batch) = event.number {
+                                    matching_batches.insert(batch);
+                                    ignored_batches.remove(&batch);
+                                }
+                                events.push(event);
+                            } else if let Some(batch) = event.number
+                                && !matching_batches.contains(&batch)
+                            {
+                                ignored_batches.insert(batch);
+                            }
+                        }
+                        "batch_check" | "batch_completed" | "batch_closed" | "batch_landed" => {
+                            if let Some(batch) = event.number {
+                                if matching_batches.contains(&batch) {
+                                    events.push(event);
+                                } else if !ignored_batches.contains(&batch) {
+                                    pending_batch_events.push(event);
+                                }
+                            }
+                        }
+                        _ => {
+                            if event.number == Some(target) {
+                                events.push(event);
+                            }
+                        }
+                    },
+                }
             }
             line.clear();
         }
+        if !pending_batch_events.is_empty() && !matching_batches.is_empty() {
+            events.extend(pending_batch_events.into_iter().filter(|event| {
+                event
+                    .number
+                    .is_some_and(|batch| matching_batches.contains(&batch))
+            }));
+        }
         events.sort_by_key(Event::order);
+        let as_of_ms = latest_order.map_or(0, |(timestamp_ms, _)| timestamp_ms);
         let mut replay = Self {
             events,
             changes: BTreeMap::new(),
             batches: BTreeMap::new(),
             trunk: Vec::new(),
+            as_of_ms,
         };
         for (index, event) in replay.events.iter().enumerate() {
             match event.kind.as_str() {
                 "main" => replay.trunk.push(index),
                 "batch_opened" => {
                     for member in &event.members {
-                        replay.changes.entry(*member).or_default().push(index);
+                        if filter.is_none_or(|target| target == Some(*member)) {
+                            replay.changes.entry(*member).or_default().push(index);
+                        }
                     }
                 }
                 "batch_check" | "batch_completed" | "batch_closed" | "batch_landed" => {
@@ -183,13 +413,8 @@ impl WhyReplay {
     }
 
     pub fn explain(&self, change: &str) -> ChangeExplanation {
-        let as_of_ms = self.events.last().map_or(0, |event| event.timestamp_ms);
-        let Some(number) = change
-            .strip_prefix('#')
-            .unwrap_or(change)
-            .parse::<u64>()
-            .ok()
-        else {
+        let as_of_ms = self.as_of_ms;
+        let Some(number) = parse_change_number(change) else {
             return super::unknown(change);
         };
         let mut evidence = ChangeEvidence {
@@ -220,16 +445,13 @@ impl WhyReplay {
             .find(|event| event.kind == "pr_landed")
             .map(|event| event.timestamp_ms);
         let end = evidence.landed_ms.unwrap_or(as_of_ms);
+        let review_stops = precompute_review_stops(&events, &by_index, end);
         let mut required = BTreeMap::<&str, BTreeSet<&str>>::new();
-        for event in events {
+        for (idx, &event) in events.iter().enumerate() {
             let revision = if event.kind == "revision" {
                 event.oid.as_deref()
             } else {
-                event
-                    .head
-                    .as_deref()
-                    .or(event.oid.as_deref())
-                    .or_else(|| by_index.get(&event.index?).copied())
+                event_revision(event, &by_index)
             };
             let revision_at_event = active_revision(&revisions, event);
             let mut entry = match event.kind.as_str() {
@@ -294,10 +516,9 @@ impl WhyReplay {
                     if let Some(oid) = revision.filter(|_| reproduced) {
                         observe(event, oid, RevisionFact::ConflictsWithTrunk, &mut evidence);
                         if Some(oid) == revision_at_event {
-                            let next = revisions
-                                .iter()
-                                .find(|r| r.order() > event.order())
-                                .map_or(end, |r| r.timestamp_ms);
+                            let next_idx =
+                                revisions.partition_point(|r| r.order() <= event.order());
+                            let next = revisions.get(next_idx).map_or(end, |r| r.timestamp_ms);
                             push_span(&mut evidence, TimedState::Repair, event.timestamp_ms, next);
                         }
                     }
@@ -328,25 +549,12 @@ impl WhyReplay {
                             &mut evidence,
                         );
                         if required && Some(oid) == revision_at_event {
-                            let stop = indexes
-                                .iter()
-                                .map(|&index| &self.events[index])
-                                .find(|later| {
-                                    later.order() > event.order()
-                                        && ((later.kind == "revision")
-                                            || (later.kind == "pr_review"
-                                                && later.review_required == Some(false)
-                                                && later
-                                                    .head
-                                                    .as_deref()
-                                                    .or(later.oid.as_deref())
-                                                    .or_else(|| {
-                                                        by_index.get(&later.index?).copied()
-                                                    })
-                                                    == Some(oid)))
-                                })
-                                .map_or(end, |later| later.timestamp_ms);
-                            push_span(&mut evidence, TimedState::Review, event.timestamp_ms, stop);
+                            push_span(
+                                &mut evidence,
+                                TimedState::Review,
+                                event.timestamp_ms,
+                                review_stops[idx],
+                            );
                         }
                     }
                     event.entry(
@@ -518,6 +726,50 @@ impl WhyReplay {
             incident(evidence, start, end);
         }
     }
+}
+
+fn precompute_review_stops<'a>(
+    events: &[&'a Event],
+    by_index: &BTreeMap<u64, &'a str>,
+    end: u64,
+) -> Vec<u64> {
+    let mut stops = vec![end; events.len()];
+    let mut next_revision_ts: Option<u64> = None;
+    let mut next_clear_review_ts = BTreeMap::<&'a str, u64>::new();
+    let mut group_end = events.len();
+    while group_end > 0 {
+        let order = events[group_end - 1].order();
+        let mut group_start = group_end - 1;
+        while group_start > 0 && events[group_start - 1].order() == order {
+            group_start -= 1;
+        }
+        for idx in group_start..group_end {
+            let event = events[idx];
+            if event.kind == "pr_review"
+                && event.review_required == Some(true)
+                && let Some(oid) = event_revision(event, by_index)
+            {
+                let clear_ts = next_clear_review_ts.get(oid).copied();
+                stops[idx] = match (next_revision_ts, clear_ts) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) | (None, Some(a)) => a,
+                    (None, None) => end,
+                };
+            }
+        }
+        for &event in &events[group_start..group_end] {
+            if event.kind == "revision" {
+                next_revision_ts = Some(event.timestamp_ms);
+            } else if event.kind == "pr_review"
+                && event.review_required == Some(false)
+                && let Some(oid) = event_revision(event, by_index)
+            {
+                next_clear_review_ts.insert(oid, event.timestamp_ms);
+            }
+        }
+        group_end = group_start;
+    }
+    stops
 }
 
 fn active_revision<'a>(revisions: &[&'a Event], at: &Event) -> Option<&'a str> {

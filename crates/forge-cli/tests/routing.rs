@@ -137,3 +137,39 @@ fn distinguishes_measured_empty_and_unreadable_replays() {
     assert_eq!(json(&unreadable)["ok"], false);
     assert_eq!(route(&["--events", "--json"]).status.code(), Some(64));
 }
+
+#[test]
+fn skips_ignored_events_and_validates_kind_and_excluded_checks() {
+    let root = std::env::temp_dir().join(format!("sup-routing-edge-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir(&root).unwrap();
+    let path = root.join("events.jsonl");
+    let args = ["--json", "--events", path.to_str().unwrap()];
+
+    fs::write(
+        &path,
+        concat!(
+            r#"{"kind":"main","timestamp_ms":1000,"nested":{"ignored":[1,2,3]}}"#, "\n",
+            r#"{"kind":"batch_opened","number":9,"members":[1,2,3]}"#, "\n",
+            r#"{"kind":"pr_check","name":"non-required-check"}"#, "\n",
+            r#"{"kind":"revision","number":1,"index":0,"committed_at":10}"#, "\n",
+            r#"{"kind":"pr_check","number":1,"index":0,"sequence":1,"name":"Gitleaks secret scan","conclusion":"SUCCESS","started_at":15,"completed_at":35}"#, "\n",
+        ),
+    )
+    .unwrap();
+    let ok = route(&args);
+    assert!(ok.status.success(), "{:?}", ok.stderr);
+    let parsed = json(&ok);
+    assert_eq!(parsed["data"]["excluded_checks"], 1);
+    assert_eq!(parsed["data"]["recorded_placement"]["jobs"], 1);
+    assert_eq!(parsed["data"]["recorded_placement"]["run_secs"], 20);
+
+    for bad in [r#"{"number":1,"index":0}"#, r#"{"kind":"","number":1}"#] {
+        fs::write(&path, bad).unwrap();
+        let err = route(&args);
+        assert_eq!(err.status.code(), Some(74), "{bad}");
+        assert_eq!(json(&err)["data"]["error"], "invalid recorded events");
+    }
+
+    fs::remove_dir_all(root).unwrap();
+}

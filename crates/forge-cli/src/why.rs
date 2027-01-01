@@ -26,7 +26,7 @@ pub fn run(json: bool, changes: &[&str], events: Option<&str>, html: Option<&str
     if change.is_empty() {
         return ExitCode::from(EXIT_UNREADABLE);
     }
-    let Ok(replay) = WhyReplay::load(Path::new(events)) else {
+    let Ok(replay) = WhyReplay::load_change(Path::new(events), change) else {
         return unreadable(json, "could not read change events");
     };
     let explanation = replay.explain(change);

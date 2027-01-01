@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::num::NonZeroU32;
@@ -7,10 +8,13 @@ use std::process::ExitCode;
 
 use flate2::read::MultiGzDecoder;
 use forge_core::routing::{
-    Destination, JobRequirements, Network, RecordedJob, RoutingRecommendation, ScenarioTotals,
-    SimulationReport, TrustClass, simulate_routing,
+    Candidate, Destination, JobRequirements, Network, RecordedJob, RejectedDestination,
+    RoutingDecision, RoutingRecommendation, ScenarioTotals, SimulationReport, TrustClass,
+    simulate_routing,
 };
-use serde_json::{Value, json};
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::ser::{Serialize, SerializeSeq, SerializeStruct, Serializer};
+use serde_json::json;
 
 use crate::{EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
@@ -54,11 +58,7 @@ pub fn run(args: &[String]) -> ExitCode {
         Ok(replay) => {
             let report = simulate_routing(&replay.jobs, &catalog());
             if json {
-                emit_json(
-                    "route-sim",
-                    true,
-                    &report_json(&replay, &report).to_string(),
-                );
+                emit_json("route-sim", true, &report_json(&replay, &report));
             } else {
                 print_report(&replay, &report);
             }
@@ -184,66 +184,293 @@ fn invalid_event() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid routing replay event")
 }
 
-fn read_events(reader: impl BufRead) -> io::Result<Replay> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EventKind {
+    Revision,
+    PrLanded,
+    PrCheck,
+    BatchCheck,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for EventKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KindVisitor;
+
+        impl Visitor<'_> for KindVisitor {
+            type Value = EventKind;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("non-empty event kind string")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<EventKind, E> {
+                match value {
+                    "" => Err(E::custom("empty event kind")),
+                    "revision" => Ok(EventKind::Revision),
+                    "pr_landed" => Ok(EventKind::PrLanded),
+                    "pr_check" => Ok(EventKind::PrCheck),
+                    "batch_check" => Ok(EventKind::BatchCheck),
+                    _ => Ok(EventKind::Other),
+                }
+            }
+        }
+
+        deserializer.deserialize_str(KindVisitor)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CheckName {
+    Required(usize),
+    Other,
+}
+
+impl<'de> Deserialize<'de> for CheckName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NameVisitor;
+
+        impl Visitor<'_> for NameVisitor {
+            type Value = CheckName;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("check name string")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<CheckName, E> {
+                Ok(REQUIRED_CHECKS
+                    .iter()
+                    .position(|check| *check == value)
+                    .map_or(CheckName::Other, CheckName::Required))
+            }
+        }
+
+        deserializer.deserialize_str(NameVisitor)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Conclusion {
+    Success,
+    Cancelled,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for Conclusion {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ConclusionVisitor;
+
+        impl Visitor<'_> for ConclusionVisitor {
+            type Value = Conclusion;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("check conclusion string")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Conclusion, E> {
+                Ok(match value {
+                    "SUCCESS" => Conclusion::Success,
+                    "CANCELLED" | "SKIPPED" | "NEUTRAL" => Conclusion::Cancelled,
+                    _ => Conclusion::Other,
+                })
+            }
+        }
+
+        deserializer.deserialize_str(ConclusionVisitor)
+    }
+}
+
+enum RawField {
+    Kind,
+    Number,
+    Index,
+    CommittedAt,
+    TimestampMs,
+    Sequence,
+    Name,
+    Conclusion,
+    StartedAt,
+    SubmittedAt,
+    CompletedAt,
+    Ignore,
+}
+
+impl<'de> Deserialize<'de> for RawField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldVisitor;
+
+        impl Visitor<'_> for FieldVisitor {
+            type Value = RawField;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("routing event field name")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<RawField, E> {
+                Ok(match value {
+                    "kind" => RawField::Kind,
+                    "number" => RawField::Number,
+                    "index" => RawField::Index,
+                    "committed_at" => RawField::CommittedAt,
+                    "timestamp_ms" => RawField::TimestampMs,
+                    "sequence" => RawField::Sequence,
+                    "name" => RawField::Name,
+                    "conclusion" => RawField::Conclusion,
+                    "started_at" => RawField::StartedAt,
+                    "submitted_at" => RawField::SubmittedAt,
+                    "completed_at" => RawField::CompletedAt,
+                    _ => RawField::Ignore,
+                })
+            }
+        }
+
+        deserializer.deserialize_identifier(FieldVisitor)
+    }
+}
+
+struct RawEvent {
+    kind: EventKind,
+    number: Option<u64>,
+    index: Option<u64>,
+    committed_at: Option<u64>,
+    timestamp_ms: Option<u64>,
+    sequence: Option<u64>,
+    name: Option<CheckName>,
+    conclusion: Option<Conclusion>,
+    started_at: Option<u64>,
+    submitted_at: Option<u64>,
+    completed_at: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for RawEvent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RawEventVisitor;
+
+        impl<'de> Visitor<'de> for RawEventVisitor {
+            type Value = RawEvent;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a routing replay event object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RawEvent, A::Error> {
+                let mut kind = None;
+                let mut number = None;
+                let mut index = None;
+                let mut committed_at = None;
+                let mut timestamp_ms = None;
+                let mut sequence = None;
+                let mut name = None;
+                let mut conclusion = None;
+                let mut started_at = None;
+                let mut submitted_at = None;
+                let mut completed_at = None;
+
+                while let Some(field) = map.next_key::<RawField>()? {
+                    if kind == Some(EventKind::Other) && !matches!(field, RawField::Kind) {
+                        map.next_value::<IgnoredAny>()?;
+                        continue;
+                    }
+                    match field {
+                        RawField::Kind => kind = Some(map.next_value()?),
+                        RawField::Number => number = map.next_value()?,
+                        RawField::Index => index = map.next_value()?,
+                        RawField::CommittedAt => committed_at = map.next_value()?,
+                        RawField::TimestampMs => timestamp_ms = map.next_value()?,
+                        RawField::Sequence => sequence = map.next_value()?,
+                        RawField::Name => name = map.next_value()?,
+                        RawField::Conclusion => conclusion = map.next_value()?,
+                        RawField::StartedAt => started_at = map.next_value()?,
+                        RawField::SubmittedAt => submitted_at = map.next_value()?,
+                        RawField::CompletedAt => completed_at = map.next_value()?,
+                        RawField::Ignore => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                Ok(RawEvent {
+                    kind: kind.ok_or_else(|| de::Error::missing_field("kind"))?,
+                    number,
+                    index,
+                    committed_at,
+                    timestamp_ms,
+                    sequence,
+                    name,
+                    conclusion,
+                    started_at,
+                    submitted_at,
+                    completed_at,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(RawEventVisitor)
+    }
+}
+
+fn read_events(mut reader: impl BufRead) -> io::Result<Replay> {
     let mut revisions = BTreeMap::new();
     let mut heads = BTreeMap::<u64, u64>::new();
     let mut landed = BTreeMap::new();
     let mut checks = Vec::new();
     let mut batch_samples = [Vec::new(), Vec::new()];
     let mut replay = Replay::default();
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let event: Value = serde_json::from_str(&line).map_err(|_| invalid_event())?;
-        let number = |field| event[field].as_u64().ok_or_else(invalid_event);
-        let revision = || Ok::<_, io::Error>((number("number")?, number("index")?));
-        let kind = event["kind"]
-            .as_str()
-            .filter(|kind| !kind.is_empty())
-            .ok_or_else(invalid_event)?;
-        match kind {
-            "revision" => {
-                let key @ (pr, index) = revision()?;
-                revisions.insert(key, number("committed_at")?);
-                heads
-                    .entry(pr)
-                    .and_modify(|head| *head = (*head).max(index))
-                    .or_insert(index);
-            }
-            "pr_landed" => {
-                landed.insert(number("number")?, number("timestamp_ms")? / 1_000);
-            }
-            "pr_check" => {
-                let name = event["name"].as_str().ok_or_else(invalid_event)?;
-                if let Some(name) = REQUIRED_CHECKS.iter().position(|check| *check == name) {
-                    let outcome = event["conclusion"].as_str().ok_or_else(invalid_event)?;
-                    checks.push(Check {
-                        revision: revision()?,
-                        sequence: number("sequence")?,
-                        name,
-                        successful: outcome == "SUCCESS",
-                        cancelled: matches!(outcome, "CANCELLED" | "SKIPPED" | "NEUTRAL"),
-                        started: event["started_at"].as_u64(),
-                        submitted: event["submitted_at"].as_u64(),
-                        completed: number("completed_at")?,
-                    });
-                } else {
-                    replay.excluded_checks += 1;
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        if !line.iter().all(u8::is_ascii_whitespace) {
+            let event: RawEvent = serde_json::from_slice(&line).map_err(|_| invalid_event())?;
+            match event.kind {
+                EventKind::Revision => {
+                    let pr = event.number.ok_or_else(invalid_event)?;
+                    let index = event.index.ok_or_else(invalid_event)?;
+                    revisions.insert((pr, index), event.committed_at.ok_or_else(invalid_event)?);
+                    heads
+                        .entry(pr)
+                        .and_modify(|head| *head = (*head).max(index))
+                        .or_insert(index);
                 }
-            }
-            "batch_check" if event["conclusion"] == "SUCCESS" => {
-                if let Some(i) = DIRECT_CHECKS.iter().position(|name| event["name"] == *name)
-                    && let (Some(started), Some(completed)) =
-                        (event["started_at"].as_u64(), event["completed_at"].as_u64())
-                    && completed >= started
-                {
-                    batch_samples[i].push(completed - started);
+                EventKind::PrLanded => {
+                    landed.insert(
+                        event.number.ok_or_else(invalid_event)?,
+                        event.timestamp_ms.ok_or_else(invalid_event)? / 1_000,
+                    );
                 }
+                EventKind::PrCheck => match event.name.ok_or_else(invalid_event)? {
+                    CheckName::Required(name) => {
+                        let outcome = event.conclusion.ok_or_else(invalid_event)?;
+                        checks.push(Check {
+                            revision: (
+                                event.number.ok_or_else(invalid_event)?,
+                                event.index.ok_or_else(invalid_event)?,
+                            ),
+                            sequence: event.sequence.ok_or_else(invalid_event)?,
+                            name,
+                            successful: outcome == Conclusion::Success,
+                            cancelled: outcome == Conclusion::Cancelled,
+                            started: event.started_at,
+                            submitted: event.submitted_at,
+                            completed: event.completed_at.ok_or_else(invalid_event)?,
+                        });
+                    }
+                    CheckName::Other => {
+                        replay.excluded_checks += 1;
+                    }
+                },
+                EventKind::BatchCheck if event.conclusion == Some(Conclusion::Success) => {
+                    if let Some(CheckName::Required(name)) = event.name
+                        && let Some(i) = name.checked_sub(PLATFORM_GATES)
+                        && let (Some(started), Some(completed)) =
+                            (event.started_at, event.completed_at)
+                        && completed >= started
+                    {
+                        batch_samples[i].push(completed - started);
+                    }
+                }
+                EventKind::BatchCheck | EventKind::Other => {}
             }
-            _ => {}
         }
+        line.clear();
     }
     let medians = batch_samples.map(|mut samples| {
         samples.sort_unstable();
@@ -340,52 +567,182 @@ fn recommendation(report: &SimulationReport) -> (&'static str, &'static str) {
     }
 }
 
-fn totals_json(totals: &ScenarioTotals) -> Value {
-    json!({
-        "jobs": totals.jobs,
-        "wait_secs": totals.wait_secs,
-        "run_secs": totals.run_secs,
-        "cost_micro_usd": totals.cost_micro_usd,
-        "unpriced_jobs": totals.unpriced_jobs,
-        "landing_delta_secs": totals.landing_delta_secs,
-    })
+struct TotalsJson<'a>(&'a ScenarioTotals);
+
+impl Serialize for TotalsJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("ScenarioTotals", 6)?;
+        s.serialize_field("jobs", &self.0.jobs)?;
+        s.serialize_field("wait_secs", &self.0.wait_secs)?;
+        s.serialize_field("run_secs", &self.0.run_secs)?;
+        s.serialize_field("cost_micro_usd", &self.0.cost_micro_usd)?;
+        s.serialize_field("unpriced_jobs", &self.0.unpriced_jobs)?;
+        s.serialize_field("landing_delta_secs", &self.0.landing_delta_secs)?;
+        s.end()
+    }
 }
 
-fn report_json(replay: &Replay, report: &SimulationReport) -> Value {
-    let (recommendation, rationale) = recommendation(report);
-    let decisions: Vec<_> = report.decisions.iter().map(|decision| json!({
-        "job_id": decision.job_id,
-        "check_name": decision.check_name,
-        "actual_destination_id": decision.actual_destination_id,
-        "chosen_destination_id": decision.chosen_destination_id,
-        "explanation": decision.explanation,
-        "ranked_candidates": decision.ranked_candidates.iter().map(|candidate| json!({
-            "destination_id": candidate.destination_id,
-            "predicted_wait_secs": candidate.predicted_wait_secs,
-            "predicted_startup_secs": candidate.predicted_startup_secs,
-            "predicted_run_secs": candidate.predicted_run_secs,
-            "predicted_artifact_secs": candidate.predicted_artifact_secs,
-            "predicted_total_secs": candidate.predicted_total_secs,
-            "predicted_landing_delta_secs": candidate.predicted_landing_delta_secs,
-            "reliability_bps": candidate.reliability_bps,
-            "predicted_cost_micro_usd": candidate.predicted_cost_micro_usd,
-        })).collect::<Vec<_>>(),
-        "rejected_destinations": decision.rejected_destinations.iter().map(|rejected| json!({
-            "destination_id": rejected.destination_id,
-            "reasons": rejected.reasons.iter().map(|reason| reason.explanation()).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>(),
-    })).collect();
-    json!({
-        "recorded_placement": totals_json(&report.actual),
-        "estimated_timing_jobs": replay.estimated_jobs,
-        "excluded_checks": replay.excluded_checks,
-        "current_placement_replay": totals_json(&report.current_placement),
-        "routed_replay": totals_json(&report.routed),
-        "landing_time_saved_secs": report.landing_time_saved_secs,
-        "recommendation": {"decision": recommendation, "rationale": rationale},
-        "limits": LIMITS,
-        "decisions": decisions,
+struct RecommendationJson {
+    decision: &'static str,
+    rationale: &'static str,
+}
+
+impl Serialize for RecommendationJson {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("Recommendation", 2)?;
+        s.serialize_field("decision", self.decision)?;
+        s.serialize_field("rationale", self.rationale)?;
+        s.end()
+    }
+}
+
+struct CandidateJson<'a>(&'a Candidate);
+
+impl Serialize for CandidateJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("Candidate", 9)?;
+        s.serialize_field("destination_id", &self.0.destination_id)?;
+        s.serialize_field("predicted_wait_secs", &self.0.predicted_wait_secs)?;
+        s.serialize_field("predicted_startup_secs", &self.0.predicted_startup_secs)?;
+        s.serialize_field("predicted_run_secs", &self.0.predicted_run_secs)?;
+        s.serialize_field("predicted_artifact_secs", &self.0.predicted_artifact_secs)?;
+        s.serialize_field("predicted_total_secs", &self.0.predicted_total_secs)?;
+        s.serialize_field(
+            "predicted_landing_delta_secs",
+            &self.0.predicted_landing_delta_secs,
+        )?;
+        s.serialize_field("reliability_bps", &self.0.reliability_bps)?;
+        s.serialize_field("predicted_cost_micro_usd", &self.0.predicted_cost_micro_usd)?;
+        s.end()
+    }
+}
+
+struct CandidatesJson<'a>(&'a [Candidate]);
+
+impl Serialize for CandidatesJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for candidate in self.0 {
+            seq.serialize_element(&CandidateJson(candidate))?;
+        }
+        seq.end()
+    }
+}
+
+struct RejectedDestinationJson<'a>(&'a RejectedDestination);
+
+impl Serialize for RejectedDestinationJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct ReasonsJson<'a>(&'a RejectedDestination);
+
+        impl Serialize for ReasonsJson<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(Some(self.0.reasons.len()))?;
+                for reason in &self.0.reasons {
+                    seq.serialize_element(&reason.explanation())?;
+                }
+                seq.end()
+            }
+        }
+
+        let mut s = serializer.serialize_struct("RejectedDestination", 2)?;
+        s.serialize_field("destination_id", &self.0.destination_id)?;
+        s.serialize_field("reasons", &ReasonsJson(self.0))?;
+        s.end()
+    }
+}
+
+struct RejectedDestinationsJson<'a>(&'a [RejectedDestination]);
+
+impl Serialize for RejectedDestinationsJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for rejected in self.0 {
+            seq.serialize_element(&RejectedDestinationJson(rejected))?;
+        }
+        seq.end()
+    }
+}
+
+struct DecisionJson<'a>(&'a RoutingDecision);
+
+impl Serialize for DecisionJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("RoutingDecision", 7)?;
+        s.serialize_field("job_id", &self.0.job_id)?;
+        s.serialize_field("check_name", &self.0.check_name)?;
+        s.serialize_field("actual_destination_id", &self.0.actual_destination_id)?;
+        s.serialize_field("chosen_destination_id", &self.0.chosen_destination_id)?;
+        s.serialize_field("explanation", &self.0.explanation)?;
+        s.serialize_field(
+            "ranked_candidates",
+            &CandidatesJson(&self.0.ranked_candidates),
+        )?;
+        s.serialize_field(
+            "rejected_destinations",
+            &RejectedDestinationsJson(&self.0.rejected_destinations),
+        )?;
+        s.end()
+    }
+}
+
+struct DecisionsJson<'a>(&'a [RoutingDecision]);
+
+impl Serialize for DecisionsJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for decision in self.0 {
+            seq.serialize_element(&DecisionJson(decision))?;
+        }
+        seq.end()
+    }
+}
+
+struct ReportJson<'a> {
+    recorded_placement: TotalsJson<'a>,
+    estimated_timing_jobs: usize,
+    excluded_checks: usize,
+    current_placement_replay: TotalsJson<'a>,
+    routed_replay: TotalsJson<'a>,
+    landing_time_saved_secs: i64,
+    recommendation: RecommendationJson,
+    limits: &'static str,
+    decisions: DecisionsJson<'a>,
+}
+
+impl Serialize for ReportJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("Report", 9)?;
+        s.serialize_field("recorded_placement", &self.recorded_placement)?;
+        s.serialize_field("estimated_timing_jobs", &self.estimated_timing_jobs)?;
+        s.serialize_field("excluded_checks", &self.excluded_checks)?;
+        s.serialize_field("current_placement_replay", &self.current_placement_replay)?;
+        s.serialize_field("routed_replay", &self.routed_replay)?;
+        s.serialize_field("landing_time_saved_secs", &self.landing_time_saved_secs)?;
+        s.serialize_field("recommendation", &self.recommendation)?;
+        s.serialize_field("limits", self.limits)?;
+        s.serialize_field("decisions", &self.decisions)?;
+        s.end()
+    }
+}
+
+fn report_json(replay: &Replay, report: &SimulationReport) -> String {
+    let (decision, rationale) = recommendation(report);
+    serde_json::to_string(&ReportJson {
+        recorded_placement: TotalsJson(&report.actual),
+        estimated_timing_jobs: replay.estimated_jobs,
+        excluded_checks: replay.excluded_checks,
+        current_placement_replay: TotalsJson(&report.current_placement),
+        routed_replay: TotalsJson(&report.routed),
+        landing_time_saved_secs: report.landing_time_saved_secs,
+        recommendation: RecommendationJson {
+            decision,
+            rationale,
+        },
+        limits: LIMITS,
+        decisions: DecisionsJson(&report.decisions),
     })
+    .expect("routing report serialization cannot fail")
 }
 
 fn print_report(replay: &Replay, report: &SimulationReport) {

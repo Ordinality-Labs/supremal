@@ -15,10 +15,11 @@ use forge_core::rehearsal::{
     UnrehearsedReason, advise_rehearsal,
 };
 use forge_store::claim::ClaimStore;
+use serde::ser::{Serialize, SerializeStruct, Serializer};
 use serde_json::{Value, json};
 
 use crate::claims;
-use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name};
+use crate::packet::{InputError, mcp_input_schema, mcp_packet_json};
 use crate::why::{WhyReplay, render_change_json, unknown};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
@@ -71,6 +72,183 @@ pub fn untrusted_json(source: &str, raw_text: &str, max_bytes: usize) -> String 
     )
 }
 
+struct JsonRpcResult<'a, T> {
+    id: &'a Value,
+    result: T,
+}
+
+impl<T: Serialize> Serialize for JsonRpcResult<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("JsonRpcResult", 3)?;
+        s.serialize_field("jsonrpc", "2.0")?;
+        s.serialize_field("id", self.id)?;
+        s.serialize_field("result", &self.result)?;
+        s.end()
+    }
+}
+
+struct JsonRpcError<'a> {
+    id: &'a Value,
+    code: i32,
+    message: &'a str,
+}
+
+impl Serialize for JsonRpcError<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct ErrorBody<'a> {
+            code: i32,
+            message: &'a str,
+        }
+        impl Serialize for ErrorBody<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut s = serializer.serialize_struct("ErrorBody", 2)?;
+                s.serialize_field("code", &self.code)?;
+                s.serialize_field("message", self.message)?;
+                s.end()
+            }
+        }
+        let mut s = serializer.serialize_struct("JsonRpcError", 3)?;
+        s.serialize_field("jsonrpc", "2.0")?;
+        s.serialize_field("id", self.id)?;
+        s.serialize_field(
+            "error",
+            &ErrorBody {
+                code: self.code,
+                message: self.message,
+            },
+        )?;
+        s.end()
+    }
+}
+
+struct ToolCallResult<'a> {
+    text: &'a str,
+    is_error: bool,
+}
+
+impl Serialize for ToolCallResult<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct TextItem<'a>(&'a str);
+        impl Serialize for TextItem<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut s = serializer.serialize_struct("TextItem", 2)?;
+                s.serialize_field("type", "text")?;
+                s.serialize_field("text", self.0)?;
+                s.end()
+            }
+        }
+        let mut s = serializer.serialize_struct("ToolCallResult", 2)?;
+        s.serialize_field("content", &[TextItem(self.text)])?;
+        s.serialize_field("isError", &self.is_error)?;
+        s.end()
+    }
+}
+
+fn jsonrpc_result<T: Serialize>(id: &Value, result: T) -> String {
+    serde_json::to_string(&JsonRpcResult { id, result })
+        .expect("JSON-RPC result serialization cannot fail")
+}
+
+fn jsonrpc_error(id: &Value, code: i32, message: &str) -> String {
+    serde_json::to_string(&JsonRpcError { id, code, message })
+        .expect("JSON-RPC error serialization cannot fail")
+}
+
+fn parse_error_response() -> String {
+    jsonrpc_error(&Value::Null, -32700, "parse error")
+}
+
+fn read_only_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "forge_trunk",
+            "description": "Read-only: report whether the trunk is working, broken, or unknown.",
+            "inputSchema": {"type": "object", "properties": {}}
+        }),
+        json!({
+            "name": "forge_next",
+            "description": "Read-only: return the next step for open changes.",
+            "inputSchema": {"type": "object", "properties": {}}
+        }),
+        json!({
+            "name": "forge_why",
+            "description": "Read-only: explain why one change has not landed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"change": {"type": "string"}},
+                "required": ["change"]
+            }
+        }),
+        json!({
+            "name": "forge_packet",
+            "description": "Read-only: return exact repair work for a change or incident.",
+            "inputSchema": mcp_input_schema()
+        }),
+        json!({
+            "name": "forge_rehearse",
+            "description": "Read-only A0: advise deterministic conflict-graph landing order, derived-file rules, and combining suggestions with untrusted IDs and paths isolated.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "changes": {"type": "array"},
+                    "conflicts": {"type": "array"},
+                    "derived_files": {"type": "array"},
+                    "small_change_threshold": {"type": "integer"}
+                }
+            }
+        }),
+    ]
+}
+
+fn claim_tools() -> impl Iterator<Item = Value> {
+    claims::TOOLS.iter().map(|(command, description)| {
+        let properties = claims::arguments(command);
+        let types: serde_json::Map<_, _> = properties
+            .iter()
+            .map(|(key, ty)| ((*key).to_owned(), json!({"type": ty})))
+            .collect();
+        json!({
+            "name": format!("forge_{command}"),
+            "description": description,
+            "inputSchema": {
+                "type": "object",
+                "properties": types,
+                "additionalProperties": false,
+                "required": properties.iter().map(|(key, _)| *key).collect::<Vec<_>>()
+            }
+        })
+    })
+}
+
+fn handle_standard_method(id: &Value, method: &str) -> Option<String> {
+    match method {
+        "initialize" => Some(jsonrpc_result(
+            id,
+            json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "sup", "version": "0.1.0"}
+            }),
+        )),
+        "notifications/initialized" => None,
+        "ping" => Some(jsonrpc_result(id, json!({}))),
+        _ => Some(jsonrpc_error(
+            id,
+            -32601,
+            &format!("method not found: {method}"),
+        )),
+    }
+}
+
+fn tool_call_name(request: &Value) -> &str {
+    request
+        .get("params")
+        .and_then(Value::as_object)
+        .and_then(|params| params.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
 /// Handle a single JSON-RPC 2.0 request line and return the response line, or
 /// `None` for notifications that require no response.
 pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
@@ -79,47 +257,47 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
         return None;
     }
 
-    let id = extract_json_id(trimmed).unwrap_or_else(|| "null".to_owned());
-    let method = extract_json_string(trimmed, "method").unwrap_or_default();
-
-    let response = match method.as_str() {
-        "initialize" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"{MCP_PROTOCOL_VERSION}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"sup","version":"0.1.0"}}}}}}"#
-        ),
-        "notifications/initialized" => return None,
-        "ping" => format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#),
-        "tools/list" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}},{{"name":"forge_rehearse","description":"Read-only A0: advise deterministic conflict-graph landing order, derived-file rules, and combining suggestions with untrusted IDs and paths isolated.","inputSchema":{{"type":"object","properties":{{"changes":{{"type":"array"}},"conflicts":{{"type":"array"}},"derived_files":{{"type":"array"}},"small_change_threshold":{{"type":"integer"}}}}}}}}]}}}}"#
-        ),
-        "tools/call" => {
-            let name = mcp_tool_name(trimmed).unwrap_or_default();
-            match dispatch_tool(&name, trimmed) {
-                Ok(envelope_json) => format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"{}"}}],"isError":false}}}}"#,
-                    json_escape(&envelope_json),
-                ),
-                Err(msg) => format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"{}"}}],"isError":true}}}}"#,
-                    json_escape(&msg),
-                ),
-            }
-        }
-        _ => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"method not found: {}"}}}}"#,
-            json_escape(&method),
-        ),
+    let Ok(request) = serde_json::from_str::<Value>(trimmed) else {
+        return Some(parse_error_response());
     };
-    Some(response)
+    let method = request
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if method == "notifications/initialized" {
+        return None;
+    }
+    let id = request.get("id").unwrap_or(&Value::Null);
+
+    match method {
+        "tools/list" => Some(jsonrpc_result(id, json!({"tools": read_only_tools()}))),
+        "tools/call" => {
+            let name = tool_call_name(&request);
+            let (text, is_error) = match dispatch_with_replay(name, Some(&request), None) {
+                Ok(envelope_json) => (envelope_json, false),
+                Err(msg) => (msg, true),
+            };
+            Some(jsonrpc_result(
+                id,
+                ToolCallResult {
+                    text: &text,
+                    is_error,
+                },
+            ))
+        }
+        _ => handle_standard_method(id, method),
+    }
 }
 
 /// Dispatch one read-only MCP tool call and return its `ordinality.forge.v1` JSON.
 pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
-    dispatch_with_replay(name, request_json, None)
+    let parsed = serde_json::from_str::<Value>(request_json).ok();
+    dispatch_with_replay(name, parsed.as_ref(), None)
 }
 
 fn dispatch_with_replay(
     name: &str,
-    request_json: &str,
+    request: Option<&Value>,
     replay: Option<&WhyReplay>,
 ) -> Result<String, String> {
     match name {
@@ -130,22 +308,32 @@ fn dispatch_with_replay(
             r#"{{"schema":"{SCHEMA}","command":"next","ok":true,"data":{{"items":[],"total":0,"shown":0,"partial":false}}}}"#
         )),
         "forge_why" => {
-            let request = serde_json::from_str::<Value>(request_json).unwrap_or_default();
-            let change = request["params"]["arguments"]["change"]
-                .as_str()
-                .or_else(|| request["change"].as_str())
+            let change = request
+                .and_then(|req| {
+                    req.get("params")
+                        .and_then(|params| params.get("arguments"))
+                        .and_then(|args| args.get("change"))
+                        .and_then(Value::as_str)
+                        .or_else(|| req.get("change").and_then(Value::as_str))
+                })
                 .unwrap_or_default();
             let explanation =
                 replay.map_or_else(|| unknown(change), |replay| replay.explain(change));
             Ok(render_change_json(&explanation))
         }
         "forge_packet" => {
-            let data = mcp_packet_json(request_json).map_err(|error| error.data_json())?;
+            let data = request
+                .ok_or(InputError::Invalid)
+                .and_then(mcp_packet_json)
+                .map_err(|error| error.data_json())?;
             Ok(format!(
                 r#"{{"schema":"{SCHEMA}","command":"packet","ok":true,"data":{data}}}"#
             ))
         }
-        "forge_rehearse" => dispatch_rehearse(request_json),
+        "forge_rehearse" => {
+            let parsed = request.ok_or_else(|| "invalid JSON arguments".to_owned())?;
+            dispatch_rehearse(parsed)
+        }
         other => Err(format!("unknown or disallowed tool: {other}")),
     }
 }
@@ -179,47 +367,30 @@ impl<'a> ClaimSession<'a> {
 
     pub fn handle_jsonrpc_line(&mut self, line: &str) -> Option<String> {
         let Ok(request) = serde_json::from_str::<Value>(line) else {
-            return (!line.trim().is_empty()).then(|| {
-                json!({
-                    "jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}
-                })
-                .to_string()
-            });
+            return (!line.trim().is_empty()).then(parse_error_response);
         };
-        let id = request.get("id");
-        match request.get("method").and_then(Value::as_str) {
-            Some("tools/list") => {
-                id?;
-                let legacy = handle_jsonrpc_line(line)?;
-                let mut response: Value = serde_json::from_str(&legacy).ok()?;
-                response["id"] = id?.clone();
-                let tools = response["result"]["tools"].as_array_mut()?;
-                tools.extend(claims::TOOLS.iter().map(|(command, description)| {
-                    let properties = claims::arguments(command);
-                    let types: serde_json::Map<_, _> = properties
-                        .iter()
-                        .map(|(key, ty)| ((*key).to_owned(), json!({"type":ty})))
-                        .collect();
-                    json!({
-                        "name":format!("forge_{command}"), "description":description,
-                        "inputSchema":{
-                            "type":"object","properties":types,"additionalProperties":false,
-                            "required":properties.iter().map(|(key, _)| *key).collect::<Vec<_>>()
-                        }
-                    })
-                }));
-                Some(response.to_string())
+        let id = request.get("id")?;
+        let method = request
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match method {
+            "tools/list" => {
+                let mut tools = read_only_tools();
+                tools.extend(claim_tools());
+                Some(jsonrpc_result(id, json!({"tools": tools})))
             }
-            Some("tools/call") => {
-                let id = id?;
-                let params = &request["params"];
-                let name = params["name"].as_str().unwrap_or_default();
-                let result = if let Some((command, _)) = claims::TOOLS
+            "tools/call" => {
+                let name = tool_call_name(&request);
+                let (text, is_error) = if let Some((command, _)) = claims::TOOLS
                     .iter()
                     .find(|(command, _)| name.strip_prefix("forge_") == Some(*command))
                 {
                     let empty = json!({});
-                    let args = params.get("arguments").unwrap_or(&empty);
+                    let args = request
+                        .get("params")
+                        .and_then(|params| params.get("arguments"))
+                        .unwrap_or(&empty);
                     let result = claims::dispatch(
                         &mut self.store,
                         self.actor,
@@ -234,26 +405,20 @@ impl<'a> ClaimSession<'a> {
                     let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
                     (envelope.to_string(), !ok)
                 } else {
-                    match dispatch_with_replay(name, line, self.why_replay.as_ref()) {
+                    match dispatch_with_replay(name, Some(&request), self.why_replay.as_ref()) {
                         Ok(data) => (data, false),
                         Err(error) => (error, true),
                     }
                 };
-                Some(
-                    json!({
-                        "jsonrpc":"2.0","id":id,
-                        "result":{"content":[{"type":"text","text":result.0}],"isError":result.1}
-                    })
-                    .to_string(),
-                )
+                Some(jsonrpc_result(
+                    id,
+                    ToolCallResult {
+                        text: &text,
+                        is_error,
+                    },
+                ))
             }
-            _ => {
-                id?;
-                let legacy = handle_jsonrpc_line(line)?;
-                let mut response: Value = serde_json::from_str(&legacy).ok()?;
-                response["id"] = id?.clone();
-                Some(response.to_string())
-            }
+            _ => handle_standard_method(id, method),
         }
     }
 
@@ -291,17 +456,20 @@ fn serve_lines<R: BufRead, W: Write>(
 
 fn untrusted_value(source: &str, raw_text: &str) -> Value {
     let redacted = redact_secrets(raw_text);
-    let wrapped = untrusted_json(source, &redacted, MAX_TEXT_BYTES);
-    serde_json::from_str(&wrapped).expect("untrusted_json always produces valid JSON")
+    let bounded = bound_text(&redacted, MAX_TEXT_BYTES);
+    json!({
+        "trust": "untrusted",
+        "source": source,
+        "truncated": bounded.truncated,
+        "text": bounded.text,
+    })
 }
 
-fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
-    let parsed: Value =
-        serde_json::from_str(request_json).map_err(|_| "invalid JSON arguments".to_owned())?;
+fn dispatch_rehearse(parsed: &Value) -> Result<String, String> {
     let args = parsed
         .get("params")
         .and_then(|p| p.get("arguments"))
-        .unwrap_or(&parsed);
+        .unwrap_or(parsed);
 
     let mut changes = Vec::new();
     if let Some(arr) = args.get("changes").and_then(Value::as_array) {
@@ -521,81 +689,6 @@ pub(crate) fn json_escape(input: &str) -> String {
     out
 }
 
-fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!(r#""{key}""#);
-    let mut search = json;
-    while let Some(pos) = search.find(&needle) {
-        let after_key = search[pos + needle.len()..].trim_start();
-        if let Some(after_colon) = after_key.strip_prefix(':') {
-            let val = after_colon.trim_start();
-            if let Some(rest) = val.strip_prefix('"') {
-                return parse_json_str_body(rest);
-            }
-        }
-        search = &search[pos + needle.len()..];
-    }
-    None
-}
-
-pub(crate) fn parse_json_str_body(rest: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                escaped @ ('"' | '\\' | '/') => out.push(escaped),
-                'b' => out.push('\u{0008}'),
-                'f' => out.push('\u{000c}'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'u' => {
-                    let mut scalar = parse_hex_quad(&mut chars)?;
-                    if (0xd800..=0xdbff).contains(&scalar) {
-                        if chars.next()? != '\\' || chars.next()? != 'u' {
-                            return None;
-                        }
-                        let low = parse_hex_quad(&mut chars)?;
-                        if !(0xdc00..=0xdfff).contains(&low) {
-                            return None;
-                        }
-                        scalar = 0x10000 + ((scalar - 0xd800) << 10) + (low - 0xdc00);
-                    }
-                    out.push(char::from_u32(scalar)?);
-                }
-                _ => return None,
-            },
-            c if c <= '\u{001f}' => return None,
-            c => out.push(c),
-        }
-    }
-    None
-}
-
-fn parse_hex_quad(chars: &mut std::str::Chars<'_>) -> Option<u32> {
-    let mut scalar = 0;
-    for _ in 0..4 {
-        scalar = (scalar << 4) | chars.next()?.to_digit(16)?;
-    }
-    Some(scalar)
-}
-
-fn extract_json_id(json: &str) -> Option<String> {
-    let needle = r#""id""#;
-    let pos = json.find(needle)?;
-    let after_colon = json[pos + needle.len()..].trim_start().strip_prefix(':')?;
-    let val = after_colon.trim_start();
-    if let Some(rest) = val.strip_prefix('"') {
-        let body = parse_json_str_body(rest)?;
-        return Some(format!(r#""{}""#, json_escape(&body)));
-    }
-    let end = val
-        .find(|c: char| !c.is_ascii_digit() && c != '-')
-        .unwrap_or(val.len());
-    (end > 0).then(|| val[..end].to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use forge_core::packet::redact_secrets as redact_log_secrets;
@@ -692,7 +785,8 @@ mod tests {
         let request = r#"{"params":{"arguments":{"nested":{"change":"99"},"change":"42","events":"not-a-host-configured-path"}}}"#;
         let without_replay = dispatch_tool("forge_why", request).unwrap();
         assert!(without_replay.contains("\"reason_text\":\"unknown\""));
-        let with_replay = dispatch_with_replay("forge_why", request, Some(&replay)).unwrap();
+        let parsed: Value = serde_json::from_str(request).unwrap();
+        let with_replay = dispatch_with_replay("forge_why", Some(&parsed), Some(&replay)).unwrap();
         assert!(with_replay.contains("\"reason_code\":\"landed\""));
         assert!(with_replay.contains("\"text\":\"#42\""));
     }
@@ -705,17 +799,18 @@ mod tests {
         .unwrap();
         assert!(response.contains(r#""id":"A😀\b\f\u0000/""#));
         assert!(response.contains(r#""name":"forge_trunk""#));
-        assert_eq!(parse_json_str_body("\""), Some(String::new()));
         for malformed in [
-            r#"\u00zz""#,
-            r#"\uD800""#,
-            r#"\uD800\u0041""#,
-            r#"\uDC00""#,
-            r#"\x""#,
-            "unterminated",
-            "\t\"",
+            r#"{"id":"\u00zz","method":"ping"}"#,
+            r#"{"id":"\uD800","method":"ping"}"#,
+            r#"{"id":"\uD800\u0041","method":"ping"}"#,
+            r#"{"id":"\uDC00","method":"ping"}"#,
+            r#"{"id":"\x","method":"ping"}"#,
+            r#"{"id":"unterminated"#,
+            "{\"id\":\"\t\",\"method\":\"ping\"}",
         ] {
-            assert!(parse_json_str_body(malformed).is_none());
+            let response = handle_jsonrpc_line(malformed).unwrap();
+            let parsed: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(parsed["error"]["code"], -32700, "{malformed}");
         }
 
         let packet =
@@ -896,5 +991,80 @@ mod tests {
         assert!(packet.contains(r#""revision":null"#));
         assert!(packet.contains(r#""source":"change_id","truncated":true,"text":"pr-""#));
         assert!(!packet.contains("BAD"));
+    }
+
+    #[test]
+    fn claim_session_handles_tools_list_fallback_and_tool_calls_in_one_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = forge_store::SqliteStore::open_claims(dir.path().join("claims.db")).unwrap();
+        let actor = Actor {
+            name: "agent-1",
+            role: forge_core::action::ActorRole::Agent,
+        };
+        let replay = WhyReplay::read(std::io::Cursor::new(
+            r#"{"kind":"pr_landed","number":7,"timestamp_ms":1000,"sequence":0}"#,
+        ))
+        .unwrap();
+        let mut session = ClaimSession::new(store, actor).with_why_replay(replay);
+
+        // Notification without id returns None.
+        assert!(
+            session
+                .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .is_none()
+        );
+        // Invalid JSON returns parse error (-32700).
+        let parse_err: Value =
+            serde_json::from_str(&session.handle_jsonrpc_line("{bad").unwrap()).unwrap();
+        assert_eq!(parse_err["error"]["code"], -32700);
+
+        // tools/list includes both read-only and claim tools.
+        let list: Value = serde_json::from_str(
+            &session
+                .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        let names: Vec<_> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        for tool in READ_ONLY_TOOLS {
+            assert!(names.contains(&tool), "missing {tool}");
+        }
+        assert!(names.contains(&"forge_claim"));
+
+        // Fallback methods (ping, initialize, unknown) preserve id and build directly.
+        let ping = session
+            .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#)
+            .unwrap();
+        assert_eq!(ping, r#"{"jsonrpc":"2.0","id":"p","result":{}}"#);
+
+        let unknown_method: Value = serde_json::from_str(
+            &session
+                .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"no_such_method"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unknown_method["error"]["code"], -32601);
+
+        // tools/call dispatches forge_why against the session replay.
+        let why_resp: Value = serde_json::from_str(
+            &session
+                .handle_jsonrpc_line(
+                    r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"forge_why","arguments":{"change":"7"}}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(why_resp["result"]["isError"], false);
+        assert!(
+            why_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(r#""reason_code":"landed""#)
+        );
     }
 }
