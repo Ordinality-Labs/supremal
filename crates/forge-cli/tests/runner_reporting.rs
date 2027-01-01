@@ -4,11 +4,11 @@ use std::process::Command;
 use forge_connect::runner_report::{Destination, Host};
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
-use forge_store::SqliteStore;
+use forge_store::{GrantRecord, NewAction, NewActionLogEntry, SqliteStore};
 use serde_json::{Value, json};
 
 #[test]
-fn report_requires_the_live_commit_and_tree_and_uses_controller_supplied_class() {
+fn report_requires_the_live_commit_and_tree_grant_and_uses_controller_supplied_class() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let resolve = |rev| {
         let output = Command::new("git")
@@ -57,6 +57,7 @@ fn report_requires_the_live_commit_and_tree_and_uses_controller_supplied_class()
             "host": "forgejo", "repository": "owner/repo", "origin": "https://forge.example",
             "git_dir": mirror, "current_ref": reference, "store": db,
             "check": "build", "trust_class": "untrusted",
+            "actor": "controller", "grant_id": "grant-cli",
         })
         .to_string(),
     )
@@ -91,10 +92,46 @@ fn report_requires_the_live_commit_and_tree_and_uses_controller_supplied_class()
             );
             assert!(!db.exists());
         } else {
-            assert!(error.contains("invalid credentials"), "{error}");
+            // Without a matching grant in the store, ActionPipeline refuses before contacting host.
+            assert!(error.contains("no matching unexpired grant"), "{error}");
         }
     }
-    let store = SqliteStore::open_readonly(&db).unwrap();
+
+    // Seed a valid grant for attempt 2; now ActionPipeline approves and reaches transport auth check.
+    let mut store = SqliteStore::open(&db).unwrap();
+    let generation = store.automation_generation().unwrap();
+    store
+        .save_grant_for_generation(
+            &GrantRecord {
+                id: "grant-cli".into(),
+                actor: "controller".into(),
+                repository: "owner/repo".into(),
+                max_class: "A1".into(),
+                kinds: "report_runner_status".into(),
+                expires_at_ms: i64::MAX / 2,
+                rate_limit_count: 10,
+                rate_limit_window_ms: 60_000,
+                issued_by: "operator".into(),
+                created_at_ms: 1,
+            },
+            generation,
+        )
+        .unwrap();
+    drop(store);
+    std::fs::write(
+        &result,
+        json!({
+            "commit": commit, "tree": tree, "attempt": 2, "conclusion": "success",
+            "log_url": log, "trust_class": "trusted", "check": "other",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = invoke();
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("invalid credentials"), "{error}");
+
     let revision = Revision {
         commit: &commit,
         tree: &tree,
@@ -112,22 +149,44 @@ fn report_requires_the_live_commit_and_tree_and_uses_controller_supplied_class()
     )
     .unwrap();
     let dest = Destination::new(Host::Forgejo, "https://forge.example", "owner/repo").unwrap();
-    let state = store
-        .latest_runner_delivery(&dest.stream_id(&report))
-        .unwrap()
-        .unwrap();
-    assert_eq!(state.tries, 1);
-    assert!(!state.delivered);
-    drop(store);
+    let stream = dest.stream_id(&report);
 
     let alternate = dir.join("alternate store.db");
     let mut alternate_store = SqliteStore::open(&alternate).unwrap();
-    let stream = dest.stream_id(&report);
+    let action_id = format!("runner-report:{stream}:3");
+    let entry = NewActionLogEntry {
+        action_id: action_id.clone(),
+        idempotency_key: action_id.clone(),
+        event_kind: "confirmed".into(),
+        state: "confirmed".into(),
+        initiator: "controller".into(),
+        agent: None,
+        executor: "sup-runner-report".into(),
+        account: "forgejo:forge.example:token".into(),
+        grant_id: Some("grant-cli".into()),
+        detail: "confirmed".into(),
+        created_at_ms: 1,
+    };
     alternate_store
-        .start_runner_delivery(&stream, 2, "newer")
+        .record_action_with_log(
+            &NewAction {
+                id: action_id.clone(),
+                idempotency_key: action_id.clone(),
+                action_class: "A1".into(),
+                state: "confirmed".into(),
+                actor: "controller".into(),
+                account: "forgejo:forge.example:token".into(),
+                grant_id: Some("grant-cli".into()),
+                payload: "{}".into(),
+                outcome: Some("confirmed".into()),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+            &entry,
+        )
         .unwrap();
     alternate_store
-        .finish_runner_delivery(&stream, 2, None)
+        .record_runner_delivery_action(&stream, 3, "newer", &action_id)
         .unwrap();
     drop(alternate_store);
     let output = Command::new(env!("CARGO_BIN_EXE_sup"))
@@ -145,12 +204,6 @@ fn report_requires_the_live_commit_and_tree_and_uses_controller_supplied_class()
     assert_eq!(body["command"], "runner");
     assert_eq!(body["ok"], true);
     assert_eq!(body["data"]["outcome"], "superseded");
-    let store = SqliteStore::open_readonly(&db).unwrap();
-    assert_eq!(
-        store.latest_runner_delivery(&stream).unwrap().unwrap(),
-        state
-    );
-    drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

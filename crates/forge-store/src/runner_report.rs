@@ -1,17 +1,15 @@
-//! Durable delivery attempts, serialized by the store's single writer lock.
+//! Thin attempt-monotonicity index for runner reports, linked to `actions`.
 
 use rusqlite::OptionalExtension;
 
-use crate::migrations::RUNNER_REPORT_SCHEMA_VERSION;
+use crate::migrations::{RUNNER_REPORT_ACTION_SCHEMA_VERSION, RUNNER_REPORT_SCHEMA_VERSION};
 use crate::{SqliteStore, StoreError};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Delivery {
     pub attempt: u32,
     pub payload_id: String,
-    pub tries: u32,
-    pub delivered: bool,
-    pub last_error: Option<String>,
+    pub action_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,30 +21,31 @@ pub enum StartDelivery {
 
 impl SqliteStore {
     pub fn latest_runner_delivery(&self, stream_id: &str) -> Result<Option<Delivery>, StoreError> {
-        if self.schema_version()? < RUNNER_REPORT_SCHEMA_VERSION {
+        let version = self.schema_version()?;
+        if version < RUNNER_REPORT_SCHEMA_VERSION {
             return Ok(None);
         }
+        let sql = if version < RUNNER_REPORT_ACTION_SCHEMA_VERSION {
+            "SELECT attempt, payload_id, NULL
+               FROM runner_report_deliveries WHERE stream_id = ?1 ORDER BY attempt DESC LIMIT 1"
+        } else {
+            "SELECT attempt, payload_id, action_id
+               FROM runner_report_deliveries WHERE stream_id = ?1 ORDER BY attempt DESC LIMIT 1"
+        };
         Ok(self
             .conn
-            .query_row(
-                "SELECT attempt, payload_id, tries, delivered, last_error
-              FROM runner_report_deliveries WHERE stream_id = ?1 ORDER BY attempt DESC LIMIT 1",
-                [stream_id],
-                |row| {
-                    Ok(Delivery {
-                        attempt: row.get(0)?,
-                        payload_id: row.get(1)?,
-                        tries: row.get(2)?,
-                        delivered: row.get(3)?,
-                        last_error: row.get(4)?,
-                    })
-                },
-            )
+            .query_row(sql, [stream_id], |row| {
+                Ok(Delivery {
+                    attempt: row.get(0)?,
+                    payload_id: row.get(1)?,
+                    action_id: row.get(2)?,
+                })
+            })
             .optional()?)
     }
 
-    pub fn start_runner_delivery(
-        &mut self,
+    pub fn check_runner_delivery_attempt(
+        &self,
         stream_id: &str,
         attempt: u32,
         payload_id: &str,
@@ -61,36 +60,64 @@ impl SqliteStore {
                         "runner attempt already has a different result".into(),
                     ));
                 }
-                if latest.delivered {
+                if let Some(action_id) = latest.action_id.as_deref()
+                    && self
+                        .get_action(action_id)?
+                        .is_some_and(|record| record.state == "confirmed")
+                {
                     return Ok(StartDelivery::AlreadyDelivered);
                 }
             }
         }
-        self.conn.execute(
-            "INSERT INTO runner_report_deliveries (stream_id, attempt, payload_id, tries)
-              VALUES (?1, ?2, ?3, 1)
-              ON CONFLICT (stream_id, attempt) DO UPDATE SET tries = tries + 1",
-            (stream_id, attempt, payload_id),
-        )?;
         Ok(StartDelivery::Send)
     }
 
-    pub fn finish_runner_delivery(
+    pub fn record_runner_delivery_action(
         &mut self,
         stream_id: &str,
         attempt: u32,
-        error: Option<&str>,
+        payload_id: &str,
+        action_id: &str,
     ) -> Result<(), StoreError> {
-        let changed = self.conn.execute(
-            "UPDATE runner_report_deliveries SET delivered = ?3, last_error = ?4
-              WHERE stream_id = ?1 AND attempt = ?2 AND delivered = 0",
-            (stream_id, attempt, error.is_none(), error),
-        )?;
-        if changed != 1 {
+        if stream_id.trim().is_empty()
+            || payload_id.trim().is_empty()
+            || action_id.trim().is_empty()
+            || attempt == 0
+        {
             return Err(StoreError::InvalidInput(
-                "no pending runner report delivery".into(),
+                "invalid runner report delivery index entry".into(),
             ));
         }
+        if let Some(latest) = self.latest_runner_delivery(stream_id)? {
+            if latest.attempt > attempt {
+                return Err(StoreError::InvalidInput(
+                    "runner attempt is superseded by a newer attempt".into(),
+                ));
+            }
+            if latest.attempt == attempt {
+                if latest.payload_id != payload_id {
+                    return Err(StoreError::InvalidInput(
+                        "runner attempt already has a different result".into(),
+                    ));
+                }
+                if latest.action_id.as_deref() == Some(action_id) {
+                    return Ok(());
+                }
+                if latest.action_id.is_some() {
+                    return Err(StoreError::InvalidInput(
+                        "runner attempt is already linked to a different action".into(),
+                    ));
+                }
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO runner_report_deliveries (stream_id, attempt, payload_id, action_id)
+              VALUES (?1, ?2, ?3, ?4)
+              ON CONFLICT (stream_id, attempt) DO UPDATE SET action_id = excluded.action_id
+              WHERE runner_report_deliveries.payload_id = excluded.payload_id
+                AND runner_report_deliveries.action_id IS NULL",
+            (stream_id, attempt, payload_id, action_id),
+        )?;
         Ok(())
     }
 }
@@ -100,7 +127,42 @@ mod tests {
     use super::*;
     use crate::migrations::{CURRENT_SCHEMA_VERSION, RUNNER_SCHEMA_VERSION, read_user_version};
     use crate::tests::{cleanup, temp_db};
+    use crate::{NewAction, NewActionLogEntry};
     use rusqlite::Connection;
+
+    fn record_action(store: &mut SqliteStore, id: &str, state: &str) {
+        let log = NewActionLogEntry {
+            action_id: id.into(),
+            idempotency_key: id.into(),
+            event_kind: state.into(),
+            state: state.into(),
+            initiator: "controller".into(),
+            agent: None,
+            executor: "sup".into(),
+            account: "forgejo:forge.example:token".into(),
+            grant_id: Some("grant-1".into()),
+            detail: "test".into(),
+            created_at_ms: 100,
+        };
+        store
+            .record_action_with_log(
+                &NewAction {
+                    id: id.into(),
+                    idempotency_key: id.into(),
+                    action_class: "A1".into(),
+                    state: state.into(),
+                    actor: "controller".into(),
+                    account: "forgejo:forge.example:token".into(),
+                    grant_id: Some("grant-1".into()),
+                    payload: "{}".into(),
+                    outcome: None,
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                },
+                &log,
+            )
+            .unwrap();
+    }
 
     #[test]
     fn upgrades_v18_preserving_runners_budget_evidence_and_reuse_data() {
@@ -173,51 +235,80 @@ mod tests {
         assert_eq!(source, "result");
         assert_eq!(store.latest_runner_delivery("stream").unwrap(), None);
         assert_eq!(
-            store.start_runner_delivery("stream", 1, "result").unwrap(),
+            store
+                .check_runner_delivery_attempt("stream", 1, "result")
+                .unwrap(),
             StartDelivery::Send
         );
+        record_action(&mut store, "act-1", "unconfirmed");
         store
-            .finish_runner_delivery("stream", 1, Some("offline"))
+            .record_runner_delivery_action("stream", 1, "result", "act-1")
             .unwrap();
         drop(store);
         let mut store = SqliteStore::open(&db).unwrap();
         assert_eq!(
-            store
-                .latest_runner_delivery("stream")
-                .unwrap()
-                .unwrap()
-                .last_error
-                .as_deref(),
-            Some("offline")
+            store.latest_runner_delivery("stream").unwrap(),
+            Some(Delivery {
+                attempt: 1,
+                payload_id: "result".into(),
+                action_id: Some("act-1".into()),
+            })
         );
         assert_eq!(
-            store.start_runner_delivery("stream", 1, "result").unwrap(),
+            store
+                .check_runner_delivery_attempt("stream", 1, "result")
+                .unwrap(),
             StartDelivery::Send
         );
-        store.finish_runner_delivery("stream", 1, None).unwrap();
+        store
+            .update_action_state(
+                "unconfirmed",
+                Some("confirmed"),
+                &NewActionLogEntry {
+                    action_id: "act-1".into(),
+                    idempotency_key: "act-1".into(),
+                    event_kind: "confirmed".into(),
+                    state: "confirmed".into(),
+                    initiator: "controller".into(),
+                    agent: None,
+                    executor: "sup".into(),
+                    account: "forgejo:forge.example:token".into(),
+                    grant_id: Some("grant-1".into()),
+                    detail: "confirmed".into(),
+                    created_at_ms: 101,
+                },
+            )
+            .unwrap();
         assert_eq!(
             store
-                .latest_runner_delivery("stream")
-                .unwrap()
-                .unwrap()
-                .tries,
-            2
-        );
-        assert_eq!(
-            store.start_runner_delivery("stream", 1, "result").unwrap(),
+                .check_runner_delivery_attempt("stream", 1, "result")
+                .unwrap(),
             StartDelivery::AlreadyDelivered
         );
         assert!(
             store
-                .start_runner_delivery("stream", 1, "different")
+                .check_runner_delivery_attempt("stream", 1, "different")
                 .is_err()
         );
+        assert!(
+            store
+                .record_runner_delivery_action("stream", 1, "different", "act-1")
+                .is_err()
+        );
+        record_action(&mut store, "act-2", "confirmed");
         assert_eq!(
-            store.start_runner_delivery("stream", 2, "new").unwrap(),
+            store
+                .check_runner_delivery_attempt("stream", 2, "new")
+                .unwrap(),
             StartDelivery::Send
         );
+        store
+            .record_runner_delivery_action("stream", 2, "new", "act-2")
+            .unwrap();
         assert_eq!(
-            store.start_runner_delivery("stream", 1, "result").unwrap(),
+            store
+                .check_runner_delivery_attempt("stream", 1, "result")
+                .unwrap(),
             StartDelivery::Superseded
         );
         drop(backup);

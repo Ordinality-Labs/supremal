@@ -27,9 +27,19 @@ Example target:
   "current_ref": "refs/remotes/origin/proposal",
   "store": "/path/to/profile/supremal.db",
   "trust_class": "trusted",
-  "check": "build"
+  "check": "build",
+  "actor": "controller",
+  "grant_id": "grant-runner-status"
 }
 ```
+
+Every execution requires an `actor` identity and a matching unexpired `A1`
+grant (`grant_id`) permitting `report_runner_status` for that actor and
+repository. Optional `agent`, `executor`, and `account` fields may also be
+supplied in the target JSON. Before mutating the host, Supremal routes the
+request through `ActionPipeline`: it validates the preview, grant, rate limit,
+and automation-stop state, then verifies live host permissions and the live
+target revision on GitHub, GitLab, or Forgejo.
 
 The result provides the full tested `commit` and `tree` OIDs, a positive
 `attempt` (increasing for re-executions), a `conclusion` of `success`,
@@ -73,13 +83,19 @@ rulesets.
 
 ## Retry
 
-Failures surface as a nonzero exit and are recorded in the local store with the
-attempt and try count. To retry, refresh the current ref, renew credentials if
-needed, and repeat the command with the same result and store. Supremal skips
-identical delivered results and attempts superseded by newer ones. On GitHub
-it finds an existing run belonging to the App by its stable external ID and
-updates that run. On GitLab and Forgejo it reconciles against the existing
-status in the same context on the same commit before writing. GitLab's source
-ref selects the pipeline but does not reset the check's attempt history. Use one
+Failures surface as a nonzero exit and are recorded in `actions` and
+`action_log`, with `runner_report_deliveries` linking each stream attempt to
+its `action_id` for monotonic attempt ordering. When a host send fails or is
+interrupted, the action transitions to `Unconfirmed` and recovers via paginated
+read-back on GitHub, GitLab, and Forgejo. If read-back confirms the status is
+absent, `ActionPipeline` retries up to its bounded limit of two `Sending`
+attempts. To retry after an unconfirmed outage, refresh the current ref, renew
+credentials or grants if needed, and repeat the command with the same result
+and store. Supremal skips identical confirmed results and attempts superseded
+by newer ones or by live host revision changes. On GitHub it finds an existing
+run belonging to the App by its stable external ID and updates that run. On
+GitLab and Forgejo it reconciles against paginated existing statuses in the
+same context on the same commit before writing. GitLab's source ref selects the
+pipeline but does not reset the check's attempt history. Use one
 controller/store per repository: hosts do not provide a cross-client
 exactly-once create guarantee for status or check writes.

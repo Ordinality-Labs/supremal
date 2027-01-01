@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = RUNNER_REPORT_ACTION_SCHEMA_VERSION;
 
+pub(crate) const RUNNER_REPORT_ACTION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -496,6 +497,27 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (23);
                 PRAGMA user_version = 23;",
+            )?;
+            tx.commit()
+        }
+        RUNNER_REPORT_ACTION_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE runner_report_deliveries_v24 (
+                    stream_id TEXT NOT NULL,
+                    attempt INTEGER NOT NULL CHECK (attempt > 0),
+                    payload_id TEXT NOT NULL,
+                    action_id TEXT REFERENCES actions(id),
+                    PRIMARY KEY (stream_id, attempt)
+                );
+                INSERT INTO runner_report_deliveries_v24 (stream_id, attempt, payload_id, action_id)
+                    SELECT stream_id, attempt, payload_id, NULL FROM runner_report_deliveries;
+                DROP TABLE runner_report_deliveries;
+                ALTER TABLE runner_report_deliveries_v24 RENAME TO runner_report_deliveries;
+                CREATE UNIQUE INDEX idx_runner_report_deliveries_action
+                    ON runner_report_deliveries (action_id) WHERE action_id IS NOT NULL;
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }

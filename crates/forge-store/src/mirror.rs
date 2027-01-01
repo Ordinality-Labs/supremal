@@ -255,11 +255,22 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "DROP TABLE mirror_remote_refs; DROP TABLE mirror_retained_commits;
+                "DROP TABLE IF EXISTS hosted_repo_redirects; DROP TABLE IF EXISTS hosted_repos;
+             DROP TABLE mirror_remote_refs; DROP TABLE mirror_retained_commits;
              DROP TABLE repository_mirrors;
              DROP TABLE IF EXISTS push_outbox; DROP TABLE IF EXISTS push_record_refs;
              DROP TABLE IF EXISTS push_records; DROP TABLE IF EXISTS repo_refs;
              DROP TABLE IF EXISTS rate_budgets;
+             DROP TABLE runner_report_deliveries;
+             CREATE TABLE runner_report_deliveries (
+                 stream_id TEXT NOT NULL,
+                 attempt INTEGER NOT NULL CHECK (attempt > 0),
+                 payload_id TEXT NOT NULL,
+                 tries INTEGER NOT NULL CHECK (tries > 0),
+                 delivered INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0, 1)),
+                 last_error TEXT,
+                 PRIMARY KEY (stream_id, attempt)
+             );
              DELETE FROM schema_migrations WHERE version >= 20;
              PRAGMA user_version = 19;
              INSERT INTO runner_report_deliveries (stream_id, attempt, payload_id, tries)
