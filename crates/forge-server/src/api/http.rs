@@ -11,9 +11,9 @@ const MAX_HEAD: usize = 8192;
 const MAX_BODY: usize = 8192;
 const READ_BUDGET: Duration = Duration::from_secs(2);
 
-pub(super) type Result<T> = std::result::Result<T, Fault>;
+pub(crate) type Result<T> = std::result::Result<T, Fault>;
 
-pub(super) struct Fault {
+pub(crate) struct Fault {
     pub status: u16,
     code: &'static str,
     message: &'static str,
@@ -51,7 +51,7 @@ impl Fault {
     }
 }
 
-pub(super) struct Request {
+pub(crate) struct Request {
     pub method: String,
     pub target: String,
     headers: BTreeMap<String, String>,
@@ -74,36 +74,50 @@ impl Request {
             let capacity = buffer.len().min(remaining);
             let count = read(stream, &mut buffer[..capacity], start)?;
             bytes.extend_from_slice(&buffer[..count]);
-            let mut headers = [httparse::EMPTY_HEADER; 32];
-            let mut request = httparse::Request::new(&mut headers);
-            let end = match request.parse(&bytes) {
-                Ok(httparse::Status::Partial) => continue,
-                Ok(httparse::Status::Complete(end)) => end,
-                Err(_) => return Err(Fault::bad_request("malformed HTTP request")),
-            };
-            let target = request.path.expect("complete request target");
-            if !target.starts_with('/') || target.starts_with("//") || target.contains('#') {
-                return Err(Fault::bad_request("expected an origin-form HTTP target"));
+            if let Some((request, end)) = Self::parse_head(&bytes)? {
+                return Ok((request, bytes.split_off(end)));
             }
-            let mut fields = BTreeMap::new();
-            for header in request.headers {
-                let name = header.name.to_ascii_lowercase();
-                let value = std::str::from_utf8(header.value)
-                    .map_err(|_| Fault::bad_request("invalid header value"))?;
-                if fields.insert(name, value.to_owned()).is_some() {
-                    return Err(Fault::bad_request("duplicate request header"));
-                }
-            }
-            let request = Self {
-                method: request.method.expect("complete request method").to_owned(),
-                target: target.to_owned(),
-                headers: fields,
-            };
-            if request.header("transfer-encoding").is_some() || request.header("expect").is_some() {
-                return Err(Fault::bad_request("unsupported request framing"));
-            }
-            return Ok((request, bytes.split_off(end)));
         }
+    }
+
+    pub fn parse_head(bytes: &[u8]) -> Result<Option<(Self, usize)>> {
+        let mut headers = [httparse::EMPTY_HEADER; 32];
+        let mut request = httparse::Request::new(&mut headers);
+        let end = match request.parse(bytes) {
+            Ok(httparse::Status::Partial) => return Ok(None),
+            Ok(httparse::Status::Complete(end)) => end,
+            Err(_) => return Err(Fault::bad_request("malformed HTTP request")),
+        };
+        let target = request.path.expect("complete request target");
+        if !target.starts_with('/') || target.starts_with("//") || target.contains('#') {
+            return Err(Fault::bad_request("expected an origin-form HTTP target"));
+        }
+        let mut fields = BTreeMap::new();
+        for header in request.headers {
+            let name = header.name.to_ascii_lowercase();
+            let value = std::str::from_utf8(header.value)
+                .map_err(|_| Fault::bad_request("invalid header value"))?;
+            let origin_field = matches!(name.as_str(), "host" | "origin");
+            if fields.insert(name, value.to_owned()).is_some() {
+                if origin_field {
+                    return Err(Fault::new(
+                        403,
+                        "forbidden_origin",
+                        "duplicate origin header",
+                    ));
+                }
+                return Err(Fault::bad_request("duplicate request header"));
+            }
+        }
+        let request = Self {
+            method: request.method.expect("complete request method").to_owned(),
+            target: target.to_owned(),
+            headers: fields,
+        };
+        if request.header("transfer-encoding").is_some() || request.header("expect").is_some() {
+            return Err(Fault::bad_request("unsupported request framing"));
+        }
+        Ok(Some((request, end)))
     }
 
     pub fn header(&self, key: &str) -> Option<&str> {
@@ -178,7 +192,7 @@ pub(super) fn sequence(value: &str) -> Result<i64> {
     Err(Fault::bad_request("expected a nonnegative integer"))
 }
 
-pub(super) struct Query(BTreeMap<String, String>);
+pub(crate) struct Query(BTreeMap<String, String>);
 
 impl Query {
     pub fn parse(query: &str) -> Result<Self> {
@@ -219,7 +233,7 @@ impl Query {
     }
 }
 
-pub(super) fn decode(input: &str) -> Result<String> {
+pub(crate) fn decode(input: &str) -> Result<String> {
     let invalid = || Fault::bad_request("invalid URL encoding");
     let mut bytes = input.bytes();
     let mut output = Vec::with_capacity(input.len());
@@ -241,7 +255,7 @@ pub(super) fn decode(input: &str) -> Result<String> {
     String::from_utf8(output).map_err(|_| invalid())
 }
 
-pub(super) fn json_reply(stream: &mut TcpStream, status: u16, value: &Value) -> io::Result<()> {
+pub(crate) fn json_reply(stream: &mut TcpStream, status: u16, value: &Value) -> io::Result<()> {
     let body = value.to_string();
     headers(stream, status, "application/json", Some(body.len()))?;
     stream.write_all(body.as_bytes())
@@ -255,6 +269,7 @@ pub(super) fn headers(
 ) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
+        201 => "Created",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",

@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = MIRROR_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
 
+pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
 pub(crate) const RATE_BUDGET_SCHEMA_VERSION: u32 = 20;
@@ -460,6 +461,41 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE INDEX IF NOT EXISTS dispatched_runs_github_id ON dispatched_runs (github_run_id);
                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (16);
                 PRAGMA user_version = 16;",
+            )?;
+            tx.commit()
+        }
+        HOSTED_REPOS_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS hosted_repos (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    owner TEXT NOT NULL,
+                    owner_canonical TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    canonical_name TEXT NOT NULL,
+                    visibility TEXT NOT NULL CHECK (visibility IN ('private', 'public')),
+                    state TEXT NOT NULL CHECK (state IN ('creating', 'active', 'archived', 'deleting', 'deleted', 'purging')),
+                    description TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    deleted_at_ms INTEGER,
+                    purge_after_ms INTEGER,
+                    restore_state TEXT NOT NULL DEFAULT 'active' CHECK (restore_state IN ('active', 'archived'))
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS hosted_repos_name ON hosted_repos (owner_canonical, canonical_name)
+                    WHERE state IN ('creating', 'active', 'archived', 'deleting');
+                CREATE TABLE IF NOT EXISTS hosted_repo_redirects (
+                    owner_canonical TEXT NOT NULL,
+                    canonical_name TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    repo_id TEXT NOT NULL REFERENCES hosted_repos(id) ON DELETE CASCADE,
+                    created_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (owner_canonical, canonical_name)
+                );
+                CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (23);
+                PRAGMA user_version = 23;",
             )?;
             tx.commit()
         }

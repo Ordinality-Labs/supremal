@@ -3,10 +3,44 @@
   "info": {
     "title": "Supremal local API",
     "version": "1.0.0",
-    "description": "Use the literal loopback address and session token from sup serve. The Host and any Origin must match that address. Cross-origin requests are not supported."
+    "description": "Use the literal loopback address and session token from sup serve. The Host and any Origin must match that address. Cross-origin requests are not supported. When deleting, renaming, archiving, or unarchiving a hosted repository by name, pass its permanent ID as the expected_id query parameter to prevent a stale request from modifying a replacement repository."
   },
   "security": [{ "SessionToken": [] }],
   "paths": {
+    "/v1/repos": {
+      "get": {
+        "operationId": "listHostedRepositories",
+        "description": "Lists repositories accessible to the server's authenticated session actor. Deleted repositories are visible only to their owner. The actor cannot be changed per request.",
+        "parameters": [
+          { "in": "query", "name": "include_deleted", "schema": { "type": "boolean", "default": false } }
+        ],
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      },
+      "post": {
+        "operationId": "createHostedRepository",
+        "description": "Creates a repository owned by the local session actor. JSON: name (required), owner (defaults to actor), visibility (private by default), description.",
+        "responses": { "201": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/v1/repos/{owner}/{name}": {
+      "get": { "operationId": "showHostedRepository", "description": "Resolves redirects. Private and missing repositories return the same 404.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } },
+      "delete": { "operationId": "deleteHostedRepository", "description": "Soft-deletes a repository with a 30-day recovery window.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/v1/repos/{owner}/{name}/rename": {
+      "post": { "operationId": "renameHostedRepository", "description": "JSON: new_name (required). Leaves a redirect at the previous name.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/v1/repos/{owner}/{name}/archive": {
+      "post": { "operationId": "archiveHostedRepository", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/v1/repos/{owner}/{name}/unarchive": {
+      "post": { "operationId": "unarchiveHostedRepository", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/v1/repos/{owner}/{name}/restore": {
+      "post": { "operationId": "restoreHostedRepositoryByName", "description": "Optionally provide JSON new_name if the name was reused; use the permanent ID if several deleted repositories have the same name.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/v1/repos/id/{id}/restore": {
+      "post": { "operationId": "restoreHostedRepositoryById", "description": "Restores the permanent ID; optionally provide JSON new_name.", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{32}$" } }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
     "/api/v1/trunk": {
       "get": { "operationId": "trunk", "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
     },
@@ -120,6 +154,8 @@
   "components": {
     "securitySchemes": { "SessionToken": { "type": "http", "scheme": "bearer" } },
     "parameters": {
+      "RepoOwner": { "in": "path", "name": "owner", "required": true, "schema": { "type": "string" } },
+      "RepoName": { "in": "path", "name": "name", "required": true, "schema": { "type": "string" } },
       "Limit": { "in": "query", "name": "limit", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 100 } },
       "Cursor": { "in": "query", "name": "cursor", "description": "Opaque next_cursor from the preceding page of this endpoint", "schema": { "type": "string" } }
     },
