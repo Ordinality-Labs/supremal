@@ -231,12 +231,7 @@ fn pid_is_alive(pid: u32) -> bool {
         else {
             return true;
         };
-        if !output.status.success() {
-            return false;
-        }
-        let state = String::from_utf8_lossy(&output.stdout);
-        let state = state.trim();
-        !state.is_empty() && !state.starts_with('Z')
+        ps_reports_live_process(output.status.code(), &output.stdout, &output.stderr)
     }
     #[cfg(windows)]
     {
@@ -248,12 +243,81 @@ fn pid_is_alive(pid: u32) -> bool {
         else {
             return true;
         };
-        output.status.success()
-            && String::from_utf8_lossy(&output.stdout).contains(&format!(",\"{pid_str}\","))
+        tasklist_reports_live_process(output.status.success(), &output.stdout, pid)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         true
+    }
+}
+
+#[cfg(any(unix, test))]
+fn ps_reports_live_process(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> bool {
+    // ps exits 1 with no output when the selected PID does not exist. Other
+    // failures are inconclusive and must not authorize deleting a staged write.
+    if code == Some(1) && stdout.iter().all(u8::is_ascii_whitespace) && stderr.is_empty() {
+        return false;
+    }
+    if code != Some(0) || !stderr.is_empty() {
+        return true;
+    }
+    let state = String::from_utf8_lossy(stdout);
+    let state = state.trim();
+    state.is_empty() || !state.starts_with('Z')
+}
+
+#[cfg(any(windows, test))]
+fn tasklist_reports_live_process(success: bool, stdout: &[u8], pid: u32) -> bool {
+    if !success {
+        return true;
+    }
+    let text = String::from_utf8_lossy(stdout);
+    if text.contains(&format!(",\"{pid}\",")) {
+        return true;
+    }
+    // Retain staged files if a localized or unexpected response cannot prove
+    // that the selected owner is gone. Orphan cleanup is best effort.
+    text.trim() != "INFO: No tasks are running which match the specified criteria."
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ps_reports_live_process, tasklist_reports_live_process};
+
+    #[test]
+    fn inconclusive_process_probes_preserve_staged_writes() {
+        assert!(ps_reports_live_process(
+            Some(1),
+            b"",
+            b"ps: permission denied\n"
+        ));
+        assert!(ps_reports_live_process(Some(2), b"", b""));
+        assert!(ps_reports_live_process(None, b"", b""));
+        assert!(ps_reports_live_process(Some(0), b"", b""));
+        assert!(tasklist_reports_live_process(false, b"", 42));
+        assert!(tasklist_reports_live_process(true, b"", 42));
+        assert!(tasklist_reports_live_process(
+            true,
+            b"unexpected response",
+            42
+        ));
+    }
+
+    #[test]
+    fn successful_process_probes_distinguish_live_dead_and_zombie_owners() {
+        assert!(ps_reports_live_process(Some(0), b"S+\n", b""));
+        assert!(!ps_reports_live_process(Some(0), b"Z\n", b""));
+        assert!(!ps_reports_live_process(Some(1), b"", b""));
+        assert!(tasklist_reports_live_process(
+            true,
+            b"\"sup.exe\",\"42\",\"Console\"\n",
+            42
+        ));
+        assert!(!tasklist_reports_live_process(
+            true,
+            b"INFO: No tasks are running which match the specified criteria.\n",
+            42
+        ));
     }
 }
