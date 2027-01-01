@@ -1,11 +1,12 @@
 # MCP setup for agents (ORD-17)
 
-Supremal exposes a **read-only** stdio MCP server with four tools:
+Supremal exposes a **read-only** stdio MCP server with five tools:
 
 - `forge_trunk` — trunk health (`working`, `broken`, or `unknown`) and host gate status.
 - `forge_next` — next step for open changes.
 - `forge_why` — why one change has not landed.
 - `forge_packet` (v1) — bounded packet with untrusted repository/PR/log text isolated.
+- `forge_rehearse` — deterministic conflict-graph landing order, derived-file rule pointers, and same-agent combining suggestions with untrusted IDs and paths isolated.
 
 No tool in F1 can modify a host, push branches, or claim work.
 

@@ -1,14 +1,16 @@
-//! Advisory landing order from rehearsal evidence (Design §8).
-
-extern crate alloc;
+//! Advisory landing order adapter over `crate::rehearsal` (Design §8, ORD-24).
 
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub const ADVISORY_NOTICE: &str = "Advice only. The queue still decides.";
-pub const SMALL_CHANGE_MAX_LINES: usize = 100;
+use crate::rehearsal::{
+    self, ConflictEdge as CoreConflictEdge, ConflictGraph as CoreConflictGraph, RehearsalChange,
+    RehearsalConfig, RehearsalStatus, SnapshotValidationError, UnrehearsedReason, advise_rehearsal,
+};
+
+pub const ADVISORY_NOTICE: &str = rehearsal::ADVISORY_NOTICE;
+pub const SMALL_CHANGE_MAX_LINES: usize = rehearsal::DEFAULT_SMALL_CHANGE_THRESHOLD;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RehearsalState {
@@ -25,6 +27,23 @@ pub struct ChangeInput {
     pub rehearsal: RehearsalState,
 }
 
+impl ChangeInput {
+    fn to_rehearsal_change(&self) -> RehearsalChange {
+        RehearsalChange {
+            id: self.id.clone(),
+            agent: self.agent.clone(),
+            diff_size: self.changed_lines,
+            queue_position: Some(self.queue_position),
+            status: match &self.rehearsal {
+                RehearsalState::Rehearsed => RehearsalStatus::Rehearsed,
+                RehearsalState::NotRehearsed { reason } => {
+                    RehearsalStatus::Unrehearsed(UnrehearsedReason::Other(reason.clone()))
+                }
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConflictEdge {
     pub change_a: String,
@@ -35,44 +54,28 @@ pub struct ConflictEdge {
     pub collision_count: usize,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct ConflictEvidence {
-    paths: BTreeSet<String>,
-    checks: BTreeSet<String>,
-    derived: BTreeMap<String, BTreeSet<String>>,
-    collision_count: usize,
+impl ConflictEdge {
+    fn to_rehearsal_edge(&self) -> CoreConflictEdge {
+        CoreConflictEdge {
+            change_a: self.change_a.clone(),
+            change_b: self.change_b.clone(),
+            paths: self.paths.clone(),
+            derived_rule: self.derived_rule.clone(),
+            whole_tree_check: self.check.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ConflictGraph {
-    edges: BTreeMap<(String, String), ConflictEvidence>,
+    inner: CoreConflictGraph,
 }
 
 impl ConflictGraph {
     pub fn new(edges: impl IntoIterator<Item = ConflictEdge>) -> Self {
-        let mut graph = Self::default();
-        for edge in edges {
-            let (a, b) = (edge.change_a, edge.change_b);
-            let key = match a.cmp(&b) {
-                core::cmp::Ordering::Less => (a, b),
-                core::cmp::Ordering::Greater => (b, a),
-                core::cmp::Ordering::Equal => continue,
-            };
-            let evidence = graph.edges.entry(key).or_default();
-            if let Some(rule) = edge.derived_rule {
-                evidence
-                    .derived
-                    .entry(rule)
-                    .or_default()
-                    .extend(edge.paths.iter().cloned());
-            }
-            evidence.paths.extend(edge.paths);
-            evidence.checks.extend(edge.check);
-            evidence.collision_count = evidence
-                .collision_count
-                .saturating_add(edge.collision_count);
+        Self {
+            inner: CoreConflictGraph::new(edges.into_iter().map(|edge| edge.to_rehearsal_edge())),
         }
-        graph
     }
 }
 
@@ -100,151 +103,108 @@ pub struct UnrehearsedChange {
 pub struct LandingOrderAdvice {
     pub advisory: bool,
     pub notice: &'static str,
+    pub incomplete: bool,
     pub ordered: Vec<OrderedChange>,
     pub combine: Vec<CombineSuggestion>,
     pub unrehearsed: Vec<UnrehearsedChange>,
 }
 
-/// Suggest an order for a snapshot with one input per change ID.
-/// Only edges between rehearsed changes in the snapshot affect the order.
+/// Validate a `landing_order` snapshot using the shared `forge_core::rehearsal` validator.
+pub fn validate_snapshot(
+    changes: &[ChangeInput],
+    conflicts: &[ConflictEdge],
+) -> Result<(), SnapshotValidationError> {
+    let core_changes: Vec<_> = changes
+        .iter()
+        .map(ChangeInput::to_rehearsal_change)
+        .collect();
+    let core_edges: Vec<_> = conflicts
+        .iter()
+        .map(ConflictEdge::to_rehearsal_edge)
+        .collect();
+    rehearsal::validate_snapshot(&core_changes, &core_edges)
+}
+
+/// Suggest an order for a snapshot by delegating to `forge_core::rehearsal::advise_rehearsal`.
+/// Only non-derived edges between rehearsed changes in the snapshot affect the order.
 pub fn suggest_landing_order(changes: &[ChangeInput], graph: &ConflictGraph) -> LandingOrderAdvice {
-    let mut changes: Vec<_> = changes.iter().collect();
-    changes.sort_unstable_by_key(|change| (change.queue_position, change.id.as_str()));
-    let mut advice = LandingOrderAdvice {
-        advisory: true,
-        notice: ADVISORY_NOTICE,
-        ordered: Vec::new(),
-        combine: Vec::new(),
-        unrehearsed: Vec::new(),
-    };
-    let mut slots = Vec::new();
-    let mut rehearsed = BTreeMap::new();
-    for change in changes {
-        match &change.rehearsal {
-            RehearsalState::Rehearsed => {
-                slots.push(change.id.as_str());
-                rehearsed.insert(change.id.as_str(), change);
-            }
-            RehearsalState::NotRehearsed { reason } => advice.unrehearsed.push(UnrehearsedChange {
-                id: change.id.clone(),
-                reason: reason.clone(),
-            }),
+    let mut sorted: Vec<_> = changes.iter().collect();
+    sorted.sort_unstable_by_key(|change| (change.queue_position, change.id.as_str()));
+
+    let mut seen_ids = BTreeSet::new();
+    let mut rehearsed_slots = Vec::new();
+    let mut core_changes = Vec::new();
+    let mut queue_positions = BTreeMap::new();
+    for change in sorted {
+        if !seen_ids.insert(change.id.as_str()) {
+            continue;
         }
+        queue_positions.insert(change.id.as_str(), change.queue_position);
+        if matches!(change.rehearsal, RehearsalState::Rehearsed) {
+            rehearsed_slots.push(change.id.as_str());
+        }
+        core_changes.push(change.to_rehearsal_change());
     }
 
-    let mut neighbors = BTreeMap::<&str, BTreeMap<&str, &ConflictEvidence>>::new();
-    for ((a, b), evidence) in &graph.edges {
-        let (Some(left), Some(right)) = (rehearsed.get(a.as_str()), rehearsed.get(b.as_str()))
-        else {
-            continue;
-        };
-        neighbors.entry(a).or_default().insert(b, evidence);
-        neighbors.entry(b).or_default().insert(a, evidence);
-        if let Some(agent) = &left.agent
-            && right.agent.as_ref() == Some(agent)
-            && left.changed_lines <= SMALL_CHANGE_MAX_LINES
-            && right.changed_lines <= SMALL_CHANGE_MAX_LINES
-            && evidence.collision_count >= 2
-        {
-            advice.combine.push(CombineSuggestion {
-                change_a: a.clone(),
-                change_b: b.clone(),
-                agent: agent.clone(),
-                reason: format!(
-                    "Combine to avoid repeated conflicts on {}.",
-                    describe(evidence)
-                ),
+    let advice = advise_rehearsal(&core_changes, &graph.inner, &RehearsalConfig::default());
+
+    let mut independent_by_id: BTreeMap<String, rehearsal::IndependentChange> = advice
+        .independent
+        .into_iter()
+        .map(|row| (row.id.clone(), row))
+        .collect();
+    let mut conflicted = advice.ordered.into_iter();
+    let mut ordered = Vec::with_capacity(rehearsed_slots.len());
+    for slot in rehearsed_slots {
+        if let Some(indep) = independent_by_id.remove(slot) {
+            ordered.push(OrderedChange {
+                id: indep.id,
+                reason: indep.reason,
+            });
+        } else if let Some(next_conflicted) = conflicted.next() {
+            ordered.push(OrderedChange {
+                id: next_conflicted.id,
+                reason: next_conflicted.reason,
             });
         }
     }
 
-    let mut remaining: BTreeMap<_, _> = neighbors
-        .iter()
-        .map(|(&id, adjacent)| (id, adjacent.len()))
+    let combine = advice
+        .combine_suggestions
+        .into_iter()
+        .map(|row| CombineSuggestion {
+            change_a: row.change_a,
+            change_b: row.change_b,
+            agent: row.agent,
+            reason: row.reason,
+        })
         .collect();
-    for slot in slots {
-        let (id, reason) = if neighbors.contains_key(slot) {
-            let (&id, &degree) = remaining
-                .iter()
-                .min_by_key(|&(&id, &degree)| {
-                    (
-                        degree,
-                        neighbors[id].len(),
-                        rehearsed[id].queue_position,
-                        id,
-                    )
-                })
-                .expect("one conflicting change per conflicting slot");
-            remaining.remove(id);
-            let evidence = neighbors[id]
-                .values()
-                .map(|evidence| describe(evidence))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-                .join("; ");
-            for neighbor in neighbors[id].keys() {
-                if let Some(degree) = remaining.get_mut(neighbor) {
-                    *degree -= 1;
-                }
-            }
-            let reason = if degree == 0 {
-                format!("No remaining changes blocked; rehearsed conflicts: {evidence}.")
-            } else {
-                format!("Blocks {degree} remaining change(s); rehearsed conflicts: {evidence}.")
-            };
-            (id, reason)
-        } else {
-            (
-                slot,
-                "No conflicts with other rehearsed changes; keep queue position.".into(),
-            )
-        };
-        advice.ordered.push(OrderedChange {
-            id: id.into(),
-            reason,
-        });
-    }
-    advice
-}
 
-fn one_line(text: &str) -> String {
-    text.replace("\r\n", "\n").replace(
-        [
-            '\n', '\r', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}',
-        ],
-        " ",
-    )
-}
+    let mut unrehearsed: Vec<_> = advice
+        .unrehearsed
+        .into_iter()
+        .map(|row| UnrehearsedChange {
+            id: row.id,
+            reason: row.reason_text,
+        })
+        .collect();
+    unrehearsed.sort_by_key(|row| {
+        (
+            queue_positions
+                .get(row.id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX),
+            row.id.clone(),
+        )
+    });
 
-fn names(values: &BTreeSet<String>) -> String {
-    values
-        .iter()
-        .map(|name| one_line(name))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn describe(evidence: &ConflictEvidence) -> String {
-    let mut parts = Vec::new();
-    if !evidence.paths.is_empty() {
-        parts.push(format!("paths {}", names(&evidence.paths)));
-    }
-    if !evidence.checks.is_empty() {
-        parts.push(format!("checks {}", names(&evidence.checks)));
-    }
-    for (rule, paths) in &evidence.derived {
-        let rule = one_line(rule);
-        if paths.is_empty() {
-            parts.push(format!("derived-file rule {rule}"));
-        } else {
-            parts.push(format!("derived paths {} (rule {rule})", names(paths)));
-        }
-    }
-    if parts.is_empty() {
-        "unidentified paths or checks".into()
-    } else {
-        parts.join("; ")
+    LandingOrderAdvice {
+        advisory: advice.advisory,
+        notice: advice.notice,
+        incomplete: advice.incomplete,
+        ordered,
+        combine,
+        unrehearsed,
     }
 }
 
@@ -267,8 +227,8 @@ pub fn count_repairs<'a>(
     }
     let mut repaired = BTreeSet::new();
     let mut total_repairs = 0;
-    for (a, b) in graph.edges.keys() {
-        if let (Some(&a), Some(&b)) = (positions.get(a.as_str()), positions.get(b.as_str())) {
+    for (a, b) in graph.inner.edge_pairs() {
+        if let (Some(&a), Some(&b)) = (positions.get(a), positions.get(b)) {
             total_repairs += 1;
             repaired.insert(a.max(b));
         }
@@ -334,6 +294,7 @@ mod tests {
             ]
         );
         assert!(advice.ordered[1].reason.contains("No conflicts"));
+        assert!(!advice.incomplete);
         assert_eq!(
             count_repairs(changes.iter().map(|row| row.id.as_str()), &graph),
             RepairCounts {
@@ -354,7 +315,7 @@ mod tests {
     fn combines_small_same_agent_changes_and_keeps_all_edge_evidence() {
         let changes = ["a", "b"].map(|id| ChangeInput {
             agent: Some("worker".into()),
-            changed_lines: SMALL_CHANGE_MAX_LINES,
+            changed_lines: 100,
             ..change(id, 0)
         });
         let mut first = edge("a", "b", "src/z.rs");
@@ -373,18 +334,18 @@ mod tests {
             (&*combine.change_a, &*combine.change_b, &*combine.agent),
             ("a", "b", "worker")
         );
-        for reason in advice
-            .ordered
-            .iter()
-            .map(|row| &row.reason)
-            .chain([&combine.reason])
-        {
+        // First ordered change ("a") still blocks "b", so it cites all shared evidence.
+        for reason in [&advice.ordered[0].reason, &combine.reason] {
             assert_eq!(reason.lines().count(), 1);
             assert!(!reason.contains('\r'));
             assert!(reason.contains("paths baseline.json, src/z.rs"));
-            assert!(reason.contains("checks lint, test check"));
-            assert!(reason.contains("derived paths baseline.json (rule rebuild baseline)"));
+            assert!(reason.contains("whole-tree check lint, test check"));
+            assert!(reason.contains("baseline.json (rule rebuild baseline)"));
         }
+        // Second ordered change ("b") blocks 0 remaining changes and does not cite "a".
+        assert!(advice.ordered[1].reason.starts_with("Blocks 0 remaining"));
+        assert!(!advice.ordered[1].reason.contains("src/z.rs"));
+
         let reverse = ConflictGraph::new([second, first]);
         assert_eq!(graph, reverse);
         let mut shuffled = changes;
@@ -394,26 +355,36 @@ mod tests {
     }
 
     #[test]
-    fn does_not_combine_large_different_agent_or_one_off_conflicts() {
+    fn does_not_combine_large_or_different_agent_changes() {
         let mut changes = [change("a", 0), change("b", 1)];
         changes[0].agent = Some("worker".into());
         changes[1].agent = changes[0].agent.clone();
-        let mut evidence = edge("a", "b", "src.rs");
-        assert!(
-            suggest_landing_order(&changes, &ConflictGraph::new([evidence.clone()]))
-                .combine
-                .is_empty()
-        );
-        evidence.collision_count = 2;
+        let evidence = edge("a", "b", "src.rs");
         let graph = ConflictGraph::new([evidence]);
-        changes[1].changed_lines = SMALL_CHANGE_MAX_LINES + 1;
+
+        // Combined 42 + 42 = 84 <= 200 -> combine suggestion emitted even on 1 conflict.
+        assert_eq!(suggest_landing_order(&changes, &graph).combine.len(), 1);
+
+        // Combined 42 + 159 = 201 > 200 -> no combine.
+        changes[1].changed_lines = SMALL_CHANGE_MAX_LINES - changes[0].changed_lines + 1;
         assert!(suggest_landing_order(&changes, &graph).combine.is_empty());
+
         changes[1].changed_lines = 1;
         changes[1].agent = Some("other worker".into());
         assert!(suggest_landing_order(&changes, &graph).combine.is_empty());
+
         changes[1].agent = None;
         changes[0].agent = None;
         assert!(suggest_landing_order(&changes, &graph).combine.is_empty());
+    }
+
+    #[test]
+    fn duplicate_rehearsed_ids_never_panic() {
+        let changes = [change("dup", 0), change("dup", 1), change("peer", 2)];
+        let graph = ConflictGraph::new([edge("dup", "peer", "src/lib.rs")]);
+        let advice = suggest_landing_order(&changes, &graph);
+        let ids: Vec<_> = advice.ordered.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["dup", "peer"]);
     }
 
     #[test]
@@ -435,6 +406,7 @@ mod tests {
             edge("known", "known", "not a pair.rs"),
         ]);
         let advice = suggest_landing_order(&changes, &graph);
+        assert!(advice.incomplete);
         assert_eq!(advice.ordered[0].id, "known");
         assert!(
             advice.ordered[0]
@@ -462,7 +434,8 @@ mod tests {
         let graph = ConflictGraph::default();
         let advice = suggest_landing_order(&[], &graph);
         assert!(advice.advisory);
-        assert_eq!(advice.notice, "Advice only. The queue still decides.");
+        assert!(!advice.incomplete);
+        assert_eq!(advice.notice, rehearsal::ADVISORY_NOTICE);
         assert!(
             advice.ordered.is_empty() && advice.combine.is_empty() && advice.unrehearsed.is_empty()
         );

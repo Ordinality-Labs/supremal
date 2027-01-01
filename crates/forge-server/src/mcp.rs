@@ -12,7 +12,7 @@ use forge_core::packet::redact_secrets;
 use forge_core::rehearsal::{
     ConflictEdge, ConflictGraph, DEFAULT_HEAD_LIMIT, DEFAULT_SMALL_CHANGE_THRESHOLD,
     DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
-    UnrehearsedReason, advise_rehearsal,
+    UnrehearsedReason, advise_rehearsal, validate_snapshot,
 };
 use forge_store::claim::ClaimStore;
 use serde_json::{Value, json};
@@ -295,9 +295,19 @@ fn untrusted_value(source: &str, raw_text: &str) -> Value {
     serde_json::from_str(&wrapped).expect("untrusted_json always produces valid JSON")
 }
 
+fn rehearse_error(message: &str) -> String {
+    json!({
+        "schema": SCHEMA,
+        "command": "rehearse",
+        "ok": false,
+        "data": { "error": redact_secrets(message) },
+    })
+    .to_string()
+}
+
 fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
     let parsed: Value =
-        serde_json::from_str(request_json).map_err(|_| "invalid JSON arguments".to_owned())?;
+        serde_json::from_str(request_json).map_err(|_| rehearse_error("invalid JSON arguments"))?;
     let args = parsed
         .get("params")
         .and_then(|p| p.get("arguments"))
@@ -309,7 +319,7 @@ fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
             let id = row
                 .get("id")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "change missing string id".to_owned())?
+                .ok_or_else(|| rehearse_error("change missing string id"))?
                 .to_owned();
             let agent = row.get("agent").and_then(Value::as_str).map(str::to_owned);
             let diff_size = row
@@ -318,6 +328,14 @@ fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
                 .and_then(Value::as_u64)
                 .and_then(|n| usize::try_from(n).ok())
                 .unwrap_or(0);
+            let queue_position = match row.get("queue_position") {
+                None | Some(Value::Null) => None,
+                Some(val) => Some(
+                    val.as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| rehearse_error("invalid queue_position"))?,
+                ),
+            };
             let status = match row
                 .get("rehearsal")
                 .and_then(|r| r.get("state"))
@@ -366,12 +384,13 @@ fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
                     };
                     RehearsalStatus::Unrehearsed(reason)
                 }
-                Some(_) => return Err("invalid rehearsal state".to_owned()),
+                Some(_) => return Err(rehearse_error("invalid rehearsal state")),
             };
             changes.push(RehearsalChange {
                 id,
                 agent,
                 diff_size,
+                queue_position,
                 status,
             });
         }
@@ -383,12 +402,12 @@ fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
             let change_a = edge
                 .get("change_a")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "conflict missing change_a".to_owned())?
+                .ok_or_else(|| rehearse_error("conflict missing change_a"))?
                 .to_owned();
             let change_b = edge
                 .get("change_b")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "conflict missing change_b".to_owned())?
+                .ok_or_else(|| rehearse_error("conflict missing change_b"))?
                 .to_owned();
             let paths = edge
                 .get("paths")
@@ -440,6 +459,8 @@ fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(DEFAULT_SMALL_CHANGE_THRESHOLD);
+
+    validate_snapshot(&changes, &conflicts).map_err(|err| rehearse_error(err.message()))?;
 
     let graph = ConflictGraph::new(conflicts);
     let config = RehearsalConfig {
@@ -784,11 +805,15 @@ mod tests {
         assert_eq!(data["incomplete"], true);
 
         // Untrusted change IDs and file paths are isolated via untrusted_json.
+        // Derived-only conflict between pr-2 and pr-3 leaves pr-3 independent alongside free-pr.
+        assert_eq!(data["independent"].as_array().unwrap().len(), 2);
         assert_eq!(data["independent"][0]["change_id"]["trust"], "untrusted");
         assert_eq!(data["independent"][0]["change_id"]["source"], "change_id");
         assert_eq!(data["independent"][0]["change_id"]["text"], "free-pr");
         assert_eq!(data["independent"][0]["delay"], 0);
+        assert_eq!(data["independent"][1]["change_id"]["text"], "pr-3");
 
+        assert_eq!(data["ordered"].as_array().unwrap().len(), 2);
         assert_eq!(data["ordered"][0]["change_id"]["trust"], "untrusted");
         assert_eq!(data["ordered"][0]["avoided_paths"][0]["trust"], "untrusted");
         assert_eq!(
@@ -796,6 +821,15 @@ mod tests {
             "file_path"
         );
         assert_eq!(data["ordered"][0]["advisory"], true);
+        // Second ordered change has 0 remaining blocks and no avoided_paths.
+        assert_eq!(data["ordered"][1]["active_blocks"], 0);
+        assert_eq!(
+            data["ordered"][1]["avoided_paths"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
 
         assert_eq!(
             data["derived_file_suggestions"][0]["paths"][0]["trust"],
@@ -819,6 +853,74 @@ mod tests {
 
         assert_eq!(data["unrehearsed"][0]["change_id"]["trust"], "untrusted");
         assert_eq!(data["unrehearsed"][0]["reason_code"], "head_limit_reached");
+    }
+
+    #[test]
+    fn forge_rehearse_rejects_malformed_snapshots_with_structured_errors() {
+        let cases = [
+            (
+                json!({
+                    "changes": [
+                        {"id": "dup", "diff_size": 10},
+                        {"id": "dup", "diff_size": 20}
+                    ],
+                    "conflicts": []
+                }),
+                "change IDs must be nonempty and unique",
+            ),
+            (
+                json!({
+                    "changes": [
+                        {"id": "pr-1", "diff_size": 10}
+                    ],
+                    "conflicts": [
+                        {"change_a": "pr-1", "change_b": "unknown", "paths": ["src/lib.rs"]}
+                    ]
+                }),
+                "each conflict must name two distinct known changes",
+            ),
+            (
+                json!({
+                    "changes": [
+                        {"id": "pr-1", "diff_size": 10}
+                    ],
+                    "conflicts": [
+                        {"change_a": "pr-1", "change_b": "pr-1", "paths": ["src/lib.rs"]}
+                    ]
+                }),
+                "each conflict must name two distinct known changes",
+            ),
+            (
+                json!({
+                    "changes": [
+                        {"id": "pr-1", "diff_size": 10},
+                        {"id": "pr-2", "diff_size": 20}
+                    ],
+                    "conflicts": [
+                        {"change_a": "pr-1", "change_b": "pr-2", "paths": []}
+                    ]
+                }),
+                "each conflict must name a path or whole-tree check",
+            ),
+        ];
+
+        for (arguments, expected_msg) in cases {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_rehearse",
+                    "arguments": arguments
+                }
+            });
+            let err_raw = dispatch_tool("forge_rehearse", &req.to_string()).unwrap_err();
+            let err: Value = serde_json::from_str(&err_raw).unwrap();
+            assert_eq!(err["schema"], SCHEMA);
+            assert_eq!(err["command"], "rehearse");
+            assert_eq!(err["ok"], false);
+            assert_eq!(err["data"]["error"], expected_msg);
+        }
     }
 
     #[test]

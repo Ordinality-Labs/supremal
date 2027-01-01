@@ -48,6 +48,10 @@ impl Repo {
     fn run(&self, command: &str, args: &[&str], exit_code: i32) -> Output {
         run(&self.0, command, args, exit_code)
     }
+
+    fn rehearse_git(&self, args: &[&str], exit_code: i32) -> Output {
+        run_rehearse_git(&self.0, args, exit_code)
+    }
 }
 
 impl Drop for Repo {
@@ -60,6 +64,23 @@ fn run(repo: &Path, command: &str, args: &[&str], exit_code: i32) -> Output {
     let out = Command::new(env!("CARGO_BIN_EXE_sup"))
         .arg(command)
         .arg("--repo")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(exit_code),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn run_rehearse_git(repo: &Path, args: &[&str], exit_code: i32) -> Output {
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["rehearse", "git", "--repo"])
         .arg(repo)
         .args(args)
         .output()
@@ -190,21 +211,30 @@ fn rehearsal_discovers_heads_caches_pairs_and_surfaces_queue_guidance() {
     let db = repo.0.join("rehearsal SQLite.db");
     let db = db.to_str().unwrap();
     let args = ["--json", "--db", db, "--landing-order"];
-    let data = json(&repo.run("rehearse", &args, 0), "rehearse", true);
+    let data = json(&repo.rehearse_git(&args, 0), "rehearse git", true);
     assert_eq!(data["status"], "conflicts");
     assert_eq!(data["coverage"]["heads_checked"], 2);
     assert_eq!(data["coverage"]["pairs_checked"], 1);
     assert_eq!(data["pairs"][0]["conflict_paths"][0], "path.txt");
     assert_eq!(data["landing_order"]["direct_conflicts"], 1);
     assert_eq!(data["landing_order"]["landing_order_conflicts"], 1);
+    // Live trial-merge conflicts are wired into the shared advisor.
+    assert_eq!(data["advice"]["advisory"], true);
+    assert_eq!(data["advice"]["ordered"].as_array().unwrap().len(), 2);
+    assert_eq!(data["advice"]["ordered"][0]["avoided_paths"][0], "path.txt");
+    assert_eq!(data["advice"]["ordered"][1]["active_blocks"], 0);
     assert_eq!(
         data,
-        json(&repo.run("rehearse", &args, 0), "rehearse", true)
+        json(&repo.rehearse_git(&args, 0), "rehearse git", true)
     );
-    let text = String::from_utf8(repo.run("rehearse", &["--landing-order"], 0).stdout).unwrap();
+    let text = String::from_utf8(repo.rehearse_git(&["--landing-order"], 0).stdout).unwrap();
     assert!(text.contains("Rehearsal: conflicts"));
     assert!(text.contains("path.txt"));
     assert!(text.contains("1 direct, 1 sequential"));
+
+    // Passing --repo without the explicit `git` subcommand is rejected cleanly (no flag-sniffing).
+    let rejected = repo.run("rehearse", &["--json"], 64);
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("Usage: sup rehearse"));
 
     let queue = ["--head", "second", "--head", "first", "--db", db];
     let text = String::from_utf8(repo.run("next", &queue, 0).stdout).unwrap();
@@ -251,7 +281,7 @@ fn run_with_mock_ord(repo: &Repo, scenario: &str, args: &[&str], exit_code: i32)
     }
     let out = Command::new(env!("CARGO_BIN_EXE_sup"))
         .env("SUP_ORD_BIN", &shim)
-        .args(["rehearse", "--repo"])
+        .args(["rehearse", "git", "--repo"])
         .arg(&repo.0)
         .args(args)
         .output()
@@ -271,7 +301,7 @@ fn empty_plain_git_rehearsal_with_zero_budget_is_complete() {
     let repo = Repo::new();
     let report = json(
         &run_with_mock_ord(&repo, "plain", &["--json", "--timeout-secs", "0"], 0),
-        "rehearse",
+        "rehearse git",
         true,
     );
     assert_eq!(report["status"], "clean_text_merge");
@@ -285,7 +315,7 @@ fn git_time_limit_skips_ordinality() {
     repo.branch("first", "first\n");
     let report = json(
         &run_with_mock_ord(&repo, "unknown", &["--json", "--timeout-secs", "0"], 2),
-        "rehearse",
+        "rehearse git",
         false,
     );
     assert_eq!(report["status"], "incomplete");
@@ -309,7 +339,7 @@ fn plain_git_omits_ordinality_fields() {
     repo.branch("first", "first\n");
     let plain = json(
         &run_with_mock_ord(&repo, "plain", &["--json"], 0),
-        "rehearse",
+        "rehearse git",
         true,
     );
     assert!(plain.get("ord_rehearsal").is_none());
@@ -321,7 +351,7 @@ fn shows_ordinality_alongside_git_only_for_colocated_repositories() {
     let repo = repo_with_clean_git_pair();
     let data = json(
         &run_with_mock_ord(&repo, "colocated", &["--json"], 0),
-        "rehearse",
+        "rehearse git",
         true,
     );
     assert_eq!(data["status"], "conflicts");
@@ -348,7 +378,7 @@ fn ordinality_with_no_eligible_pairs_returns_empty_comparison() {
     repo.branch("first", "first\n");
     let empty = json(
         &run_with_mock_ord(&repo, "colocated", &["--json", "--head", "first"], 0),
-        "rehearse",
+        "rehearse git",
         true,
     );
     assert_eq!(empty["ord_rehearsal"], serde_json::json!([]));
@@ -360,7 +390,7 @@ fn missing_ordinality_verdicts_mark_the_report_incomplete() {
     let repo = repo_with_clean_git_pair();
     let incomplete = json(
         &run_with_mock_ord(&repo, "pair-incomplete", &["--json"], 2),
-        "rehearse",
+        "rehearse git",
         false,
     );
     assert_eq!(incomplete["status"], "incomplete");
@@ -374,7 +404,7 @@ fn sup_refuses_unknown_ordinality_schema() {
     repo.branch("first", "first\n");
     let unknown = json(
         &run_with_mock_ord(&repo, "unknown", &["--json"], 1),
-        "rehearse",
+        "rehearse git",
         false,
     );
     assert!(
@@ -391,12 +421,12 @@ fn discovery_skips_unrelated_local_branches() {
     repo.branch("open", "open\n");
     repo.git(&["checkout", "--orphan", "orphan", "main"]);
     repo.git(&["commit", "--allow-empty", "-m", "Unrelated"]);
-    let data = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
+    let data = json(&repo.rehearse_git(&["--json"], 0), "rehearse git", true);
     assert_eq!(data["coverage"]["heads_total"], 1);
     assert_eq!(data["trunk"][0]["right"], "open");
     let data = json(
-        &repo.run("rehearse", &["--head", "orphan", "--json"], 1),
-        "rehearse",
+        &repo.rehearse_git(&["--head", "orphan", "--json"], 1),
+        "rehearse git",
         false,
     );
     assert!(
@@ -414,8 +444,8 @@ fn discovery_does_not_count_already_merged_branches_against_head_limit() {
     repo.git(&["commit", "--allow-empty", "-m", "Move trunk"]);
     repo.branch("open", "open\n");
     let data = json(
-        &repo.run("rehearse", &["--max-heads", "1", "--json"], 0),
-        "rehearse",
+        &repo.rehearse_git(&["--max-heads", "1", "--json"], 0),
+        "rehearse git",
         true,
     );
     assert_eq!(data["coverage"]["heads_total"], 1);
@@ -441,11 +471,11 @@ fn next_json_errors_keep_the_queue_envelope() {
 #[test]
 fn rehearsal_distinguishes_clean_incomplete_and_errors() {
     let repo = Repo::new();
-    let empty = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
+    let empty = json(&repo.rehearse_git(&["--json"], 0), "rehearse git", true);
     assert_eq!(empty["status"], "clean_text_merge");
     assert_eq!(empty["coverage"]["heads_total"], 0);
     repo.branch("one", "first\n");
-    let text = String::from_utf8(repo.run("rehearse", &[], 0).stdout).unwrap();
+    let text = String::from_utf8(repo.rehearse_git(&[], 0).stdout).unwrap();
     assert!(text.contains("clean text merge"));
     assert!(!text.contains("compatible"));
     for (flag, coverage) in [
@@ -453,8 +483,8 @@ fn rehearsal_distinguishes_clean_incomplete_and_errors() {
         ("--timeout-secs", "hit_time_limit"),
     ] {
         let data = json(
-            &repo.run("rehearse", &[flag, "0", "--json"], 2),
-            "rehearse",
+            &repo.rehearse_git(&[flag, "0", "--json"], 2),
+            "rehearse git",
             false,
         );
         assert_eq!(data["status"], "incomplete");
@@ -469,8 +499,8 @@ fn rehearsal_distinguishes_clean_incomplete_and_errors() {
         (&["--head", "not-a-revision", "--json"][..], 74),
         (&["--db", bad_db.to_str().unwrap(), "--json"][..], 1),
     ] {
-        let data = json(&repo.run("rehearse", args, exit), "rehearse", false);
+        let data = json(&repo.rehearse_git(args, exit), "rehearse git", false);
         assert!(data["error"].is_string());
     }
-    run(&repo.0.join("absent"), "rehearse", &[], 74);
+    run_rehearse_git(&repo.0.join("absent"), &[], 74);
 }

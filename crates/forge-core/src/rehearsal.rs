@@ -91,7 +91,70 @@ pub struct RehearsalChange {
     pub id: String,
     pub agent: Option<String>,
     pub diff_size: usize,
+    pub queue_position: Option<usize>,
     pub status: RehearsalStatus,
+}
+
+/// Validation failure for a rehearsal snapshot before graph construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotValidationError {
+    /// A change ID was empty/whitespace-only or duplicated.
+    EmptyOrDuplicateChangeId,
+    /// A conflict edge was a self-loop or referenced an unknown change ID.
+    UnknownOrSelfConflictEndpoint,
+    /// A conflict edge named neither a non-empty path nor a non-empty whole-tree check.
+    MissingConflictEvidence,
+}
+
+impl SnapshotValidationError {
+    /// Stable human-readable error message shared across CLI and MCP.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::EmptyOrDuplicateChangeId => "change IDs must be nonempty and unique",
+            Self::UnknownOrSelfConflictEndpoint => {
+                "each conflict must name two distinct known changes"
+            }
+            Self::MissingConflictEvidence => "each conflict must name a path or whole-tree check",
+        }
+    }
+}
+
+impl core::fmt::Display for SnapshotValidationError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+/// Validate a rehearsal snapshot's changes and conflict edges before building
+/// a [`ConflictGraph`] or invoking [`advise_rehearsal`].
+pub fn validate_snapshot(
+    changes: &[RehearsalChange],
+    conflicts: &[ConflictEdge],
+) -> Result<(), SnapshotValidationError> {
+    let mut ids = BTreeSet::new();
+    if changes
+        .iter()
+        .any(|change| change.id.trim().is_empty() || !ids.insert(change.id.as_str()))
+    {
+        return Err(SnapshotValidationError::EmptyOrDuplicateChangeId);
+    }
+    for edge in conflicts {
+        if edge.change_a == edge.change_b
+            || !ids.contains(edge.change_a.as_str())
+            || !ids.contains(edge.change_b.as_str())
+        {
+            return Err(SnapshotValidationError::UnknownOrSelfConflictEndpoint);
+        }
+        if !edge.paths.iter().any(|path| !path.trim().is_empty())
+            && edge
+                .whole_tree_check
+                .as_deref()
+                .is_none_or(|check| check.trim().is_empty())
+        {
+            return Err(SnapshotValidationError::MissingConflictEvidence);
+        }
+    }
+    Ok(())
 }
 
 /// Pairwise conflict edge observed between two changes during rehearsal.
@@ -208,6 +271,11 @@ impl ConflictGraph {
     /// Number of distinct undirected conflict edges in the graph.
     pub fn edge_count(&self) -> usize {
         self.edges.len()
+    }
+
+    /// Iterate over canonical `(change_a, change_b)` pairs in the graph.
+    pub fn edge_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.edges.keys().map(|(a, b)| (a.as_str(), b.as_str()))
     }
 }
 
@@ -341,14 +409,6 @@ pub fn advise_rehearsal(
         else {
             continue;
         };
-        neighbors
-            .entry(a.as_str())
-            .or_default()
-            .insert(b.as_str(), evidence);
-        neighbors
-            .entry(b.as_str())
-            .or_default()
-            .insert(a.as_str(), evidence);
 
         if let Some((paths, rules)) = derived_only_match(evidence, &configured_derived) {
             let reason = format!(
@@ -364,7 +424,19 @@ pub fn advise_rehearsal(
                 reason,
                 advisory: true,
             });
-        } else if let Some(agent) = &left.agent
+            continue;
+        }
+
+        neighbors
+            .entry(a.as_str())
+            .or_default()
+            .insert(b.as_str(), evidence);
+        neighbors
+            .entry(b.as_str())
+            .or_default()
+            .insert(a.as_str(), evidence);
+
+        if let Some(agent) = &left.agent
             && right.agent.as_ref() == Some(agent)
             && !agent.trim().is_empty()
         {
@@ -410,12 +482,17 @@ pub fn advise_rehearsal(
     }
 
     // 5. Greedy least-blocking ordering over remaining conflicted changes.
-    //    Pick lowest active conflict degree, breaking ties by smallest diff_size, then canonical ID.
+    //    Tie-break on (active_degree, initial_degree, queue_position_or_diff_size, id).
     let mut ordered = Vec::with_capacity(remaining.len());
-    while let Some((&chosen_id, &active_blocks)) = remaining
-        .iter()
-        .min_by_key(|&(&id, &degree)| (degree, rehearsed[id].diff_size, id))
-    {
+    while let Some((&chosen_id, &active_blocks)) = remaining.iter().min_by_key(|&(&id, &degree)| {
+        let change = rehearsed[id];
+        (
+            degree,
+            neighbors[id].len(),
+            change.queue_position.unwrap_or(change.diff_size),
+            id,
+        )
+    }) {
         remaining.remove(chosen_id);
 
         let mut avoided_paths = BTreeSet::new();
@@ -424,27 +501,31 @@ pub fn advise_rehearsal(
 
         if let Some(adj) = neighbors.get(chosen_id) {
             for (&neighbor_id, evidence) in adj {
-                avoided_paths.extend(evidence.paths.iter().cloned());
-                avoided_checks.extend(evidence.whole_tree_checks.iter().cloned());
-                evidence_parts.insert(describe_evidence(evidence, &configured_derived));
                 if let Some(deg) = remaining.get_mut(neighbor_id) {
+                    avoided_paths.extend(evidence.paths.iter().cloned());
+                    avoided_checks.extend(evidence.whole_tree_checks.iter().cloned());
+                    evidence_parts.insert(describe_evidence(evidence, &configured_derived));
                     *deg = deg.saturating_sub(1);
                 }
             }
         }
 
-        let summary = if evidence_parts.is_empty() {
-            "unidentified paths or checks".to_string()
+        let reason = if active_blocks == 0 {
+            "Blocks 0 remaining changes; all conflicting peers are already ordered ahead."
+                .to_string()
         } else {
-            evidence_parts.into_iter().collect::<Vec<_>>().join("; ")
+            let summary = if evidence_parts.is_empty() {
+                "unidentified paths or checks".to_string()
+            } else {
+                evidence_parts.into_iter().collect::<Vec<_>>().join("; ")
+            };
+            let noun = if active_blocks == 1 {
+                "change"
+            } else {
+                "changes"
+            };
+            format!("Blocks {active_blocks} remaining {noun}; avoids conflicts on {summary}.")
         };
-        let noun = if active_blocks == 1 {
-            "change"
-        } else {
-            "changes"
-        };
-        let reason =
-            format!("Blocks {active_blocks} remaining {noun}; avoids conflicts on {summary}.");
 
         ordered.push(OrderedChange {
             id: chosen_id.to_string(),
@@ -561,6 +642,7 @@ mod tests {
             id: id.into(),
             agent: None,
             diff_size,
+            queue_position: None,
             status: RehearsalStatus::Rehearsed,
         }
     }
@@ -585,6 +667,7 @@ mod tests {
                 id: "skip-timeout".into(),
                 agent: None,
                 diff_size: 20,
+                queue_position: None,
                 status: RehearsalStatus::Unrehearsed(UnrehearsedReason::Timeout { limit_secs: 60 }),
             },
             rehearsed("leaf-a", 30),
@@ -614,8 +697,8 @@ mod tests {
         let advice_b = advise_rehearsal(&changes_b, &graph_b, &config);
         assert_eq!(advice_a, advice_b);
 
-        // Tie-breaking check: leaf-b (deg 1, size 10, id "leaf-b") before leaf-c (deg 1, size 10, id "leaf-c")
-        // before leaf-a (deg 1, size 30) before hub (deg 0 after leaves removed).
+        // Tie-breaking check: leaf-b (deg 1, init 1, size 10, id "leaf-b") before leaf-c (deg 1, init 1, size 10, id "leaf-c")
+        // before leaf-a (deg 1, init 1, size 30) before hub (deg 0 after leaves removed).
         let ordered_ids: Vec<&str> = advice_a.ordered.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ordered_ids, vec!["leaf-b", "leaf-c", "leaf-a", "hub"]);
     }
@@ -649,12 +732,14 @@ mod tests {
                 id: "pr-1".into(),
                 agent: Some("agent-1".into()),
                 diff_size: 20,
+                queue_position: None,
                 status: RehearsalStatus::Rehearsed,
             },
             RehearsalChange {
                 id: "pr-2".into(),
                 agent: Some("agent-1".into()),
                 diff_size: 30,
+                queue_position: None,
                 status: RehearsalStatus::Rehearsed,
             },
         ];
@@ -672,6 +757,11 @@ mod tests {
         };
 
         let advice = advise_rehearsal(&changes, &graph, &config);
+        // Derived-only conflicts must not block PRs or enter the ordered conflict queue.
+        let indep_ids: Vec<&str> = advice.independent.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(indep_ids, vec!["pr-1", "pr-2"]);
+        assert!(advice.ordered.is_empty());
+
         assert_eq!(advice.derived_file_suggestions.len(), 1);
         let suggestion = &advice.derived_file_suggestions[0];
         assert!(suggestion.advisory);
@@ -698,24 +788,28 @@ mod tests {
                 id: "pr-10".into(),
                 agent: Some("coder-bot".into()),
                 diff_size: 80,
+                queue_position: None,
                 status: RehearsalStatus::Rehearsed,
             },
             RehearsalChange {
                 id: "pr-11".into(),
                 agent: Some("coder-bot".into()),
                 diff_size: 120,
+                queue_position: None,
                 status: RehearsalStatus::Rehearsed,
             },
             RehearsalChange {
                 id: "pr-12".into(),
                 agent: Some("coder-bot".into()),
                 diff_size: 150,
+                queue_position: None,
                 status: RehearsalStatus::Rehearsed,
             },
             RehearsalChange {
                 id: "pr-13".into(),
                 agent: Some("other-bot".into()),
                 diff_size: 10,
+                queue_position: None,
                 status: RehearsalStatus::Rehearsed,
             },
         ];
@@ -773,6 +867,7 @@ mod tests {
                 id: "trunk-hit".into(),
                 agent: None,
                 diff_size: 10,
+                queue_position: None,
                 status: RehearsalStatus::Unrehearsed(UnrehearsedReason::TrunkConflict {
                     paths: vec!["Cargo.lock".into()],
                 }),
@@ -781,6 +876,7 @@ mod tests {
                 id: "limit-hit".into(),
                 agent: None,
                 diff_size: 10,
+                queue_position: None,
                 status: RehearsalStatus::Unrehearsed(UnrehearsedReason::HeadLimitReached {
                     limit: DEFAULT_HEAD_LIMIT,
                 }),
@@ -789,6 +885,7 @@ mod tests {
                 id: "time-hit".into(),
                 agent: None,
                 diff_size: 10,
+                queue_position: None,
                 status: RehearsalStatus::Unrehearsed(UnrehearsedReason::Timeout {
                     limit_secs: DEFAULT_TIMEOUT_SECS,
                 }),
@@ -813,7 +910,7 @@ mod tests {
     }
 
     #[test]
-    fn every_ordering_suggestion_is_one_line_advisory_and_names_exact_paths_or_check() {
+    fn every_ordering_suggestion_is_one_line_advisory_and_names_only_remaining_peers() {
         let changes = vec![rehearsed("a", 10), rehearsed("b", 20), rehearsed("c", 30)];
         let graph = ConflictGraph::new([
             path_edge("a", "b", &["src/alpha.rs", "src/beta\nline.rs"]),
@@ -827,19 +924,126 @@ mod tests {
         ]);
         let advice = advise_rehearsal(&changes, &graph, &RehearsalConfig::default());
         assert_eq!(advice.ordered.len(), 3);
-        // Active degrees: a=1 (size 10), c=1 (size 30), b=2 (size 20).
-        // Pick a first (deg 1, size 10), then b has deg 1 (size 20) vs c deg 1 (size 30) -> b next, then c.
+        // Active degrees: a=(1,1,10), c=(1,1,30), b=(2,2,20).
+        // Pick a first, then c=(1,1,30) beats b=(1,2,20) on initial_degree, then b=(0,2,20).
         let ids: Vec<&str> = advice.ordered.iter().map(|o| o.id.as_str()).collect();
-        assert_eq!(ids, vec!["a", "b", "c"]);
+        assert_eq!(ids, vec!["a", "c", "b"]);
         for item in &advice.ordered {
             assert!(item.advisory);
             assert_eq!(item.reason.lines().count(), 1);
             assert!(!item.reason.contains('\r'));
         }
+        assert_eq!(advice.ordered[0].active_blocks, 1);
+        assert_eq!(
+            advice.ordered[0].avoided_paths,
+            vec!["src/alpha.rs", "src/beta line.rs"]
+        );
+        assert!(advice.ordered[0].avoided_checks.is_empty());
         assert!(advice.ordered[0].reason.contains("src/alpha.rs"));
         assert!(advice.ordered[0].reason.contains("src/beta line.rs"));
+
+        assert_eq!(advice.ordered[1].active_blocks, 1);
+        assert!(advice.ordered[1].avoided_paths.is_empty());
+        assert_eq!(advice.ordered[1].avoided_checks, vec!["file-size-ratchet"]);
         assert!(advice.ordered[1].reason.contains("file-size-ratchet"));
-        assert!(advice.ordered[2].reason.contains("file-size-ratchet"));
+
+        // b lands last with zero remaining blocks and must not cite already-landed peers.
+        assert_eq!(advice.ordered[2].active_blocks, 0);
+        assert!(advice.ordered[2].avoided_paths.is_empty());
+        assert!(advice.ordered[2].avoided_checks.is_empty());
+        assert!(
+            advice.ordered[2]
+                .reason
+                .starts_with("Blocks 0 remaining changes;")
+        );
+        assert!(!advice.ordered[2].reason.contains("src/alpha.rs"));
+        assert!(!advice.ordered[2].reason.contains("file-size-ratchet"));
+    }
+
+    #[test]
+    fn remaining_peer_attribution_excludes_already_landed_neighbors() {
+        // Chain a - b - c - d where b is picked after a lands, leaving only b - c active.
+        let changes = vec![
+            rehearsed("a", 1),
+            rehearsed("b", 2),
+            rehearsed("c", 3),
+            rehearsed("d", 4),
+        ];
+        let graph = ConflictGraph::new([
+            path_edge("a", "b", &["already_landed.rs"]),
+            path_edge("b", "c", &["still_unlanded.rs"]),
+            ConflictEdge {
+                change_a: "c".into(),
+                change_b: "d".into(),
+                paths: vec![],
+                derived_rule: None,
+                whole_tree_check: Some("check-cd".into()),
+            },
+        ]);
+        let advice = advise_rehearsal(&changes, &graph, &RehearsalConfig::default());
+        // Degrees: a=(1,1,1), d=(1,1,4), b=(2,2,2), c=(2,2,3).
+        // 1. a (active 1, avoids already_landed.rs)
+        // 2. d (active 1, avoids check-cd)
+        // 3. b (active 1, only c remains -> avoids still_unlanded.rs, NOT already_landed.rs)
+        // 4. c (active 0, empty avoided_paths/checks)
+        let ids: Vec<&str> = advice.ordered.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "d", "b", "c"]);
+
+        let b = &advice.ordered[2];
+        assert_eq!(b.active_blocks, 1);
+        assert_eq!(b.avoided_paths, vec!["still_unlanded.rs"]);
+        assert!(b.avoided_checks.is_empty());
+        assert!(b.reason.contains("still_unlanded.rs"));
+        assert!(!b.reason.contains("already_landed.rs"));
+
+        let c = &advice.ordered[3];
+        assert_eq!(c.active_blocks, 0);
+        assert!(c.avoided_paths.is_empty());
+        assert!(c.avoided_checks.is_empty());
+        assert!(!c.reason.contains("still_unlanded.rs"));
+        assert!(!c.reason.contains("check-cd"));
+    }
+
+    #[test]
+    fn validate_snapshot_rejects_malformed_changes_and_edges() {
+        let valid_changes = vec![rehearsed("a", 10), rehearsed("b", 20)];
+        let valid_edges = vec![path_edge("a", "b", &["src/lib.rs"])];
+        assert_eq!(validate_snapshot(&valid_changes, &valid_edges), Ok(()));
+
+        // Empty change ID
+        assert_eq!(
+            validate_snapshot(&[rehearsed("  ", 1)], &[]),
+            Err(SnapshotValidationError::EmptyOrDuplicateChangeId)
+        );
+        // Duplicate change ID
+        assert_eq!(
+            validate_snapshot(&[rehearsed("a", 1), rehearsed("a", 2)], &[]),
+            Err(SnapshotValidationError::EmptyOrDuplicateChangeId)
+        );
+        // Self-loop conflict
+        assert_eq!(
+            validate_snapshot(&valid_changes, &[path_edge("a", "a", &["x.rs"])]),
+            Err(SnapshotValidationError::UnknownOrSelfConflictEndpoint)
+        );
+        // Unknown endpoint
+        assert_eq!(
+            validate_snapshot(&valid_changes, &[path_edge("a", "ghost", &["x.rs"])]),
+            Err(SnapshotValidationError::UnknownOrSelfConflictEndpoint)
+        );
+        // Empty paths and no whole-tree check
+        assert_eq!(
+            validate_snapshot(
+                &valid_changes,
+                &[ConflictEdge {
+                    change_a: "a".into(),
+                    change_b: "b".into(),
+                    paths: vec!["   ".into()],
+                    derived_rule: None,
+                    whole_tree_check: Some("  ".into()),
+                }]
+            ),
+            Err(SnapshotValidationError::MissingConflictEvidence)
+        );
     }
 
     #[test]

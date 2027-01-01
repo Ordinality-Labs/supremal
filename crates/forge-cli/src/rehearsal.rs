@@ -5,6 +5,10 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use forge_core::next_step::{Actor, ChangeState, NextStep, NextStepEvidence, decide_next_step};
+use forge_core::rehearsal::{
+    ConflictEdge, ConflictGraph, RehearsalAdvice, RehearsalChange, RehearsalConfig,
+    RehearsalStatus, UnrehearsedReason, advise_rehearsal,
+};
 use forge_core::vcs::{
     DisagreementKind, GitBackendLoss, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
     UnsupportedOperation, compare_rehearsal_outcomes, describe_git_backend_losses, track_changes,
@@ -51,7 +55,7 @@ impl<'a> Options<'a> {
         while let Some(arg) = args.next() {
             match arg {
                 "--json" => options.json = true,
-                "--landing-order" if command == "rehearse" => options.landing_order = true,
+                "--landing-order" if command == "rehearse git" => options.landing_order = true,
                 "--repo" | "--trunk" | "--head" | "--db" | "--max-heads" | "--timeout-secs"
                 | "--limit" => {
                     let value = args
@@ -180,8 +184,10 @@ fn run_local(
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
     output_rehearsal(
-        options.json,
+        command,
+        &options,
         &trunk,
+        &heads,
         &labels,
         &report,
         ord.as_ref(),
@@ -417,16 +423,21 @@ fn failure(command: &str, json: bool, code: u8, error: &str) -> ExitCode {
     ExitCode::from(code)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn output_rehearsal(
-    json: bool,
+    command: &str,
+    options: &Options<'_>,
     trunk: &str,
+    heads: &[String],
     labels: &Labels,
     report: &Rehearsal,
     ord: Option<&OrdRehearsal>,
     jj: Option<&JujutsuGitBackend>,
 ) -> ExitCode {
+    let json = options.json;
     let coverage = &report.coverage;
     let complete = coverage.complete() && ord.is_none_or(|ord| ord.complete);
+    let advice = build_live_advice(options, heads, labels, report);
     let conflicts = report
         .trunk
         .iter()
@@ -509,7 +520,8 @@ fn output_rehearsal(
         if let Some(jj) = jj {
             data["jujutsu_git_backend"] = jj.json();
         }
-        emit_json("rehearse", complete, &data.to_string());
+        data["advice"] = crate::rehearse::advice_json(&advice);
+        emit_json(command, complete, &data.to_string());
     } else {
         if let Some(jj) = jj {
             jj.print();
@@ -572,6 +584,72 @@ fn output_rehearsal(
         }
     }
     ExitCode::from(if complete { EXIT_OK } else { EXIT_INCOMPLETE })
+}
+
+fn build_live_advice(
+    options: &Options<'_>,
+    heads: &[String],
+    labels: &Labels,
+    report: &Rehearsal,
+) -> RehearsalAdvice {
+    let trunk_by_head: HashMap<&str, &Comparison> = report
+        .trunk
+        .iter()
+        .map(|row| (row.right_commit.as_str(), row))
+        .collect();
+    let changes: Vec<RehearsalChange> = heads
+        .iter()
+        .enumerate()
+        .map(|(index, head)| {
+            let status = match trunk_by_head.get(head.as_str()) {
+                Some(row) if row.result.clean => RehearsalStatus::Rehearsed,
+                Some(row) => RehearsalStatus::Unrehearsed(UnrehearsedReason::TrunkConflict {
+                    paths: row.result.conflict_paths.clone(),
+                }),
+                None if report.coverage.hit_time_limit => {
+                    RehearsalStatus::Unrehearsed(UnrehearsedReason::Timeout {
+                        limit_secs: options.limits.max_duration.as_secs(),
+                    })
+                }
+                None if report.coverage.hit_head_limit => {
+                    RehearsalStatus::Unrehearsed(UnrehearsedReason::HeadLimitReached {
+                        limit: options.limits.max_heads,
+                    })
+                }
+                None => {
+                    RehearsalStatus::Unrehearsed(UnrehearsedReason::Other("Not rehearsed.".into()))
+                }
+            };
+            RehearsalChange {
+                id: labels[head].clone(),
+                agent: None,
+                diff_size: 0,
+                queue_position: Some(index),
+                status,
+            }
+        })
+        .collect();
+    let edges: Vec<ConflictEdge> = report
+        .pairs
+        .iter()
+        .filter(|row| !row.result.clean)
+        .map(|row| {
+            let whole_tree_check = row
+                .result
+                .conflict_paths
+                .is_empty()
+                .then(|| "git-merge-tree".into());
+            ConflictEdge {
+                change_a: labels[&row.left_commit].clone(),
+                change_b: labels[&row.right_commit].clone(),
+                paths: row.result.conflict_paths.clone(),
+                derived_rule: None,
+                whole_tree_check,
+            }
+        })
+        .collect();
+    let graph = ConflictGraph::new(edges);
+    advise_rehearsal(&changes, &graph, &RehearsalConfig::default())
 }
 
 fn disagreement_code(kind: DisagreementKind) -> &'static str {
@@ -1060,7 +1138,7 @@ mod tests {
         );
         assert_eq!(
             run_local(
-                "rehearse",
+                "rehearse git",
                 options(&repo.0, Duration::from_secs(20)),
                 adapter,
                 ord("plain")
@@ -1074,7 +1152,7 @@ mod tests {
         let repo = Repo::new();
         repo.pair();
         Repo::git(&repo.0, &["branch", "-m", "main", "base"]);
-        for command in ["rehearse", "next"] {
+        for command in ["rehearse git", "next"] {
             assert_eq!(
                 run_local(
                     command,
@@ -1093,7 +1171,7 @@ mod tests {
         repo.pair();
         assert_eq!(
             run_local(
-                "rehearse",
+                "rehearse git",
                 options(&repo.0, Duration::from_secs(20)),
                 jj("colocated"),
                 ord("pair-incomplete")
@@ -1108,7 +1186,7 @@ mod tests {
         let start = Instant::now();
         assert_eq!(
             run_local(
-                "rehearse",
+                "rehearse git",
                 options(&repo.0, Duration::from_secs(1)),
                 jj("slow"),
                 ord("plain")

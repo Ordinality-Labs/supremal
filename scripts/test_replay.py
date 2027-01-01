@@ -14,11 +14,13 @@ from unittest.mock import patch
 from scripts.replay_check import (
     BAD,
     FIXTURES,
+    ORD_24_MIN_REDUCTION_PCT,
     REQUIRED,
     WINDOW,
     Replay,
     ReplayClock,
     evaluate_ordering,
+    find_sup_bin,
     main as replay_check_main,
     read_events,
     replay,
@@ -27,38 +29,48 @@ from scripts.replay_check import (
 from scripts.replay_fetch import event_stream, hash_author, put_gzip
 
 
-class LandingOrderReplayTests(unittest.TestCase):
-    @unittest.skipUnless(os.environ.get("SUP_REPLAY_BIN"), "set SUP_REPLAY_BIN to the built sup binary")
-    def test_suggestion_concentrates_repairs_in_the_recorded_landing_order(self):
-        events = list(ReplayClock(read_events(WINDOW)))
-        real_order = [str(row["number"]) for row in events if row["kind"] == "pr_landed"]
-        landed = set(real_order)
-        trunk_landings = {}
-        for row in events:
-            if row["kind"] == "main":
-                trunk_landings.setdefault(row["timestamp_ms"], []).append(row["landing_pr"])
+def _resolve_sup_bin():
+    try:
+        return find_sup_bin()
+    except FileNotFoundError:
+        return None
 
-        # A predictable conflict was reproduced against the second parent of
-        # the breaking trunk merge. Only use an unambiguous merge with a known
-        # PR number and both endpoints in the recorded landing order.
-        conflicts = []
-        for row in events:
-            if row["kind"] != "conflict_replay" or not row["predictable"] or row["breaker_at"] is None:
-                continue
-            candidates = trunk_landings.get(row["breaker_at"] * 1000, [])
-            if len(candidates) != 1:
-                continue
-            a, b = str(row["number"]), str(candidates[0])
-            if a in landed and b in landed and a != b:
-                conflicts.append({
-                    "change_a": a, "change_b": b, "paths": row["paths"], "collision_count": 1,
-                })
-        participating = {row[key] for row in conflicts for key in ("change_a", "change_b")}
-        real_order = [change for change in real_order if change in participating]
+
+class LandingOrderReplayTests(unittest.TestCase):
+    def test_rust_advisors_agree_on_315_pair_recorded_window_and_derived_exclusion(self):
+        sup_bin = _resolve_sup_bin()
+        if sup_bin is None:
+            self.skipTest("built sup binary not found; run `cargo build` or set SUP_REPLAY_BIN")
+
+        state = Replay()
+        for event in ReplayClock(read_events(WINDOW)):
+            state.observe(event)
+        real_order = [str(number) for _, number, _ in state.landed]
+        landed = set(real_order)
+
+        edge_paths = {}
+        for row in state.pairwise_conflicts:
+            a, b = str(row["pr_a"]), str(row["pr_b"])
+            if a != b and a in landed and b in landed:
+                key = tuple(sorted((a, b)))
+                edge_paths.setdefault(key, set()).update(row.get("paths", ()))
+
+        self.assertEqual(len(real_order), 200)
+        self.assertEqual(len(edge_paths), 315)
+
+        conflicts = [
+            {"change_a": a, "change_b": b, "paths": sorted(paths), "collision_count": 1}
+            for (a, b), paths in sorted(edge_paths.items())
+        ]
         snapshot = {
             "changes": [
-                {"id": change, "queue_position": index, "changed_lines": 0,
-                 "rehearsal": {"state": "rehearsed"}}
+                {
+                    "id": change,
+                    "queue_position": index,
+                    "changed_lines": 0,
+                    "diff_size": 0,
+                    "rehearsal": {"state": "rehearsed"},
+                }
                 for index, change in enumerate(real_order)
             ],
             "conflicts": conflicts,
@@ -66,30 +78,61 @@ class LandingOrderReplayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "rehearsal.json"
             path.write_text(json.dumps(snapshot), encoding="utf-8")
-            result = subprocess.run(
-                [os.environ["SUP_REPLAY_BIN"], "suggest", "order", "--json", "--input", str(path)],
-                check=True, capture_output=True,
+            rehearse_proc = subprocess.run(
+                [str(sup_bin), "rehearse", "--json", "--input", str(path)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
-        advice = json.loads(result.stdout)["data"]
-        self.assertTrue(advice["advisory"])
-        suggested = [row["id"] for row in advice["ordered"]]
-        self.assertCountEqual(suggested, real_order)
+            suggest_proc = subprocess.run(
+                [str(sup_bin), "suggest", "order", "--json", "--input", str(path)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        rehearse_data = json.loads(rehearse_proc.stdout)["data"]
+        suggest_data = json.loads(suggest_proc.stdout)["data"]
+        self.assertTrue(rehearse_data["advisory"])
+        self.assertTrue(suggest_data["advisory"])
 
-        pairs = {tuple(sorted((row["change_a"], row["change_b"]))) for row in conflicts}
+        rehearse_conflicted = [row["id"] for row in rehearse_data["ordered"]]
+        rehearse_indep = {row["id"] for row in rehearse_data["independent"]}
+        suggest_conflicted = [
+            row["id"] for row in suggest_data["ordered"] if row["id"] not in rehearse_indep
+        ]
+        # Both CLI advisors delegate to the same core engine and produce identical conflicted order.
+        self.assertEqual(rehearse_conflicted, suggest_conflicted)
+        self.assertEqual(len(rehearse_conflicted), 150)
+        self.assertEqual(len(rehearse_indep), 50)
 
-        def repairs(order):
-            positions = {change: index for index, change in enumerate(order)}
-            repaired = {max(pair, key=positions.__getitem__) for pair in pairs}
-            return len(repaired), len(pairs)
+        # Evaluate via replay_check.evaluate_ordering without and with derived-file exclusion.
+        baseline = evaluate_ordering(WINDOW, sup_bin=sup_bin)
+        self.assertEqual(baseline["pairwise_conflicts"], 315)
+        self.assertEqual(baseline["participating_prs"], 150)
+        self.assertEqual(baseline["independent_prs"], 50)
+        self.assertEqual(baseline["real_repairs"], 93)
+        self.assertEqual(baseline["suggested_repairs"], 78)
+        self.assertEqual(baseline["repair_reduction_pct"], 16.1)
+        self.assertEqual(baseline["ord_24_gate_pct"], ORD_24_MIN_REDUCTION_PCT)
+        self.assertFalse(baseline["passes_ord_24_gate"])
 
-        actual, proposed = repairs(real_order), repairs(suggested)
-        print(
-            f"Ordinality replay ({len(real_order)} landings, {len(pairs)} distinct pairs): "
-            f"real order = {actual[0]} changes needing repair / {actual[1]} total repairs; "
-            f"suggested order = {proposed[0]} changes needing repair / {proposed[1]} total repairs.",
-            flush=True,
+        with_derived = evaluate_ordering(
+            WINDOW,
+            sup_bin=sup_bin,
+            derived_files=[
+                {
+                    "path": "scripts/file-size-ratchet-baseline.json",
+                    "rule": "add_differences",
+                }
+            ],
         )
-        self.assertEqual((actual, proposed), ((36, 44), (33, 44)))
+        self.assertEqual(with_derived["derived_only_conflicts"], 157)
+        self.assertEqual(with_derived["independent_prs"], 65)  # 15 freed independent PRs
+        self.assertEqual(with_derived["real_repairs"], 93)
+        self.assertEqual(with_derived["non_derived_real_repairs"], 78)
+        self.assertEqual(with_derived["suggested_repairs"], 72)
+        self.assertEqual(with_derived["repair_reduction_pct"], 22.6)
+        self.assertFalse(with_derived["passes_ord_24_gate"])
 
 
 class ReplayTests(unittest.TestCase):
@@ -312,9 +355,13 @@ class ReplayTests(unittest.TestCase):
         put_gzip(root / "events.jsonl.gz", ordered)
 
     def test_evaluate_ordering_passes_and_fails_ord_24_gate_offline(self):
+        sup_bin = _resolve_sup_bin()
+        if sup_bin is None:
+            self.skipTest("built sup binary not found; run `cargo build` or set SUP_REPLAY_BIN")
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            # Hub PR 1 lands first in real order -> 3 repairs; suggested moves hub behind leaves -> 1 repair (PASS)
+            # Hub PR 1 lands first in real order -> 3 repairs; suggested moves hub behind leaves -> 1 repair (66.7% >= 25% PASS)
             same_author = hash_author("agent-a")
             other_author = hash_author("agent-b")
             self._write_synthetic_fixture(
@@ -322,17 +369,42 @@ class ReplayTests(unittest.TestCase):
                 [(1, same_author), (2, same_author), (3, other_author), (4, other_author)],
                 [(1, 2), (1, 3), (1, 4)],
             )
-            with patch("socket.socket", side_effect=AssertionError("opened socket")), patch(
-                "subprocess.Popen", side_effect=AssertionError("spawned process")
-            ):
-                report = evaluate_ordering(root)
+            with patch("socket.socket", side_effect=AssertionError("opened socket")):
+                report = evaluate_ordering(root, sup_bin=sup_bin)
             self.assertTrue(report["has_pairwise_conflicts"])
             self.assertEqual(report["real_repairs"], 3)
             self.assertEqual(report["suggested_repairs"], 1)
             self.assertEqual(report["repair_reduction_pct"], 66.7)
+            self.assertEqual(report["ord_24_gate_pct"], 25.0)
             self.assertEqual(report["same_author_conflicts"], 1)
             self.assertEqual(report["cross_author_conflicts"], 2)
             self.assertTrue(report["passes_ord_24_gate"])
+
+            # Sub-25% positive reduction (5 -> 4 repairs = 20.0% < 25%) must FAIL the ORD-24 gate.
+            # Component 1: hub 100 -> leaves 101, 102 (2 -> 1 repairs)
+            # Component 2: 3 disjoint pairs (3 -> 3 repairs)
+            sub_gate_dir = root / "sub_gate"
+            sub_gate_dir.mkdir()
+            self._write_synthetic_fixture(
+                sub_gate_dir,
+                [
+                    (100, other_author),
+                    (101, other_author),
+                    (102, other_author),
+                    (200, other_author),
+                    (201, other_author),
+                    (202, other_author),
+                    (203, other_author),
+                    (204, other_author),
+                    (205, other_author),
+                ],
+                [(100, 101), (100, 102), (200, 201), (202, 203), (204, 205)],
+            )
+            sub_gate = evaluate_ordering(sub_gate_dir, sup_bin=sup_bin)
+            self.assertEqual(sub_gate["real_repairs"], 5)
+            self.assertEqual(sub_gate["suggested_repairs"], 4)
+            self.assertEqual(sub_gate["repair_reduction_pct"], 20.0)
+            self.assertFalse(sub_gate["passes_ord_24_gate"])
 
             # Symmetric triangle -> any order requires 2 repairs -> NO-GO
             nogo_dir = root / "nogo"
@@ -342,7 +414,7 @@ class ReplayTests(unittest.TestCase):
                 [(10, same_author), (11, other_author), (12, None)],
                 [(10, 11), (11, 12), (10, 12)],
             )
-            nogo = evaluate_ordering(nogo_dir)
+            nogo = evaluate_ordering(nogo_dir, sup_bin=sup_bin)
             self.assertEqual(nogo["real_repairs"], 2)
             self.assertEqual(nogo["suggested_repairs"], 2)
             self.assertEqual(nogo["repair_reduction_pct"], 0.0)
@@ -352,7 +424,7 @@ class ReplayTests(unittest.TestCase):
             legacy_dir = root / "legacy"
             legacy_dir.mkdir()
             self._write_synthetic_fixture(legacy_dir, [(20, False), (21, False)], [])
-            legacy = evaluate_ordering(legacy_dir)
+            legacy = evaluate_ordering(legacy_dir, sup_bin=sup_bin)
             self.assertFalse(legacy["has_pairwise_conflicts"])
             self.assertFalse(legacy["passes_ord_24_gate"])
             self.assertIn("pairwise_conflict", legacy["error"])
@@ -365,16 +437,20 @@ class ReplayTests(unittest.TestCase):
             self.assertIn("pairwise_conflict", stderr.getvalue())
 
     def test_evaluate_ordering_on_recorded_window_offline(self):
-        with patch("socket.socket", side_effect=AssertionError("offline ordering opened a socket")), patch(
-            "subprocess.Popen", side_effect=AssertionError("offline ordering spawned a process")
-        ):
-            report = evaluate_ordering(WINDOW)
+        sup_bin = _resolve_sup_bin()
+        if sup_bin is None:
+            self.skipTest("built sup binary not found; run `cargo build` or set SUP_REPLAY_BIN")
+
+        with patch("socket.socket", side_effect=AssertionError("offline ordering opened a socket")):
+            report = evaluate_ordering(WINDOW, sup_bin=sup_bin)
         self.assertTrue(report["has_pairwise_conflicts"])
-        self.assertGreater(report["pairwise_conflicts"], 0)
+        self.assertEqual(report["pairwise_conflicts"], 315)
         self.assertGreater(report["same_author_conflicts"], 0)
-        self.assertLess(report["suggested_repairs"], report["real_repairs"])
-        self.assertGreater(report["repair_reduction_pct"], 0.0)
-        self.assertTrue(report["passes_ord_24_gate"])
+        self.assertEqual(report["real_repairs"], 93)
+        self.assertEqual(report["suggested_repairs"], 78)
+        self.assertEqual(report["repair_reduction_pct"], 16.1)
+        self.assertEqual(report["ord_24_gate_pct"], 25.0)
+        self.assertFalse(report["passes_ord_24_gate"])
 
 
 if __name__ == "__main__":

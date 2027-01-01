@@ -366,15 +366,21 @@ fn rehearsal_commands_warn_on_startup_but_usage_and_version_stay_quiet() {
     store
         .record_queue_pause("owner/repo", "incident", 100)
         .unwrap();
-    for args in [
-        &["rehearse", "--repo", "missing", "--json"][..],
-        &["next", "--head", "repair", "--repo", "missing", "--json"][..],
+    for (args, expected_cmd) in [
+        (
+            &["rehearse", "git", "--repo", "missing", "--json"][..],
+            "rehearse git",
+        ),
+        (
+            &["next", "--head", "repair", "--repo", "missing", "--json"][..],
+            "next",
+        ),
     ] {
         let output = run(args);
         assert_eq!(output.status.code(), Some(74));
         assert!(String::from_utf8_lossy(&output.stderr).contains("WARNING: owner/repo"));
         let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(data["command"], args[0]);
+        assert_eq!(data["command"], expected_cmd);
     }
     for args in [
         &[][..],
@@ -717,7 +723,7 @@ fn suggest_order_without_observations_is_explicitly_advisory() {
     let text = run(&["suggest", "order"]);
     assert_eq!(text.status.code(), Some(0));
     let text = String::from_utf8(text.stdout).unwrap();
-    assert!(text.contains("Advice only. The queue still decides."));
+    assert!(text.contains("Advisory only. The merge queue retains sole merge authority."));
     assert!(text.contains("No rehearsal observations available."));
 
     let json = run(&["suggest", "order", "--json"]);
@@ -731,7 +737,7 @@ fn suggest_order_without_observations_is_explicitly_advisory() {
             "ok": true,
             "data": {
                 "advisory": true,
-                "notice": "Advice only. The queue still decides.",
+                "notice": "Advisory only. The merge queue retains sole merge authority.",
                 "ordered": [],
                 "combine": [],
                 "unrehearsed": [],
@@ -744,34 +750,47 @@ fn suggest_order_without_observations_is_explicitly_advisory() {
 fn suggest_order_renders_rehearsal_evidence_in_text_and_json() {
     let input = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/rehearsal.json");
     let text = run(&["suggest", "order", "--input", input]);
-    assert_eq!(text.status.code(), Some(0));
+    // rehearsal.json includes an unrehearsed change ("pending"), so both suggest order and rehearse exit 2.
+    assert_eq!(text.status.code(), Some(2));
     let text = String::from_utf8(text.stdout).unwrap();
-    assert!(text.contains("1. leaf-a:"));
-    assert!(text.contains("3. hub:"));
-    assert!(text.contains("Combine hub and leaf-a (worker):"));
+    assert!(text.contains("1. hub:"));
+    assert!(text.contains("2. leaf-a:"));
+    assert!(text.contains("3. leaf-b:"));
     assert!(text.contains("Not rehearsed pending: timed out"));
 
     let json = run(&["suggest", "order", "--input", input, "--json"]);
-    assert_eq!(json.status.code(), Some(0));
+    assert_eq!(json.status.code(), Some(2));
     let body: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(body["ok"], false);
     let data = &body["data"];
-    assert_eq!(data["ordered"][0]["id"], "leaf-a");
-    assert_eq!(data["ordered"][1]["id"], "leaf-b");
+    // hub <-> leaf-a is derived-only (baseline.json), leaving leaf-a independent in slot 1,
+    // while hub (queue_position 0) and leaf-b (queue_position 2) share check "integration".
+    assert_eq!(data["ordered"][0]["id"], "hub");
     assert!(
-        data["ordered"][1]["reason"]
+        data["ordered"][0]["reason"]
             .as_str()
             .unwrap()
             .contains("integration")
     );
-    assert_eq!(data["ordered"][2]["id"], "hub");
+    assert_eq!(data["ordered"][1]["id"], "leaf-a");
+    assert!(
+        data["ordered"][1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("No conflicts")
+    );
+    assert_eq!(data["ordered"][2]["id"], "leaf-b");
+    assert!(
+        data["ordered"][2]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("Blocks 0 remaining")
+    );
     assert_eq!(
         data["unrehearsed"],
         serde_json::json!([{"id": "pending", "reason": "timed out"}])
     );
-    let combine = &data["combine"][0];
-    assert_eq!(combine["agent"], "worker");
-    let reason = combine["reason"].as_str().unwrap();
-    assert!(reason.contains("baseline.json") && reason.contains("rebuild baseline"));
+    assert_eq!(data["combine"], serde_json::json!([]));
 }
 
 #[test]
@@ -1354,11 +1373,22 @@ fn rehearse_exits_2_when_unrehearsed_changes_exist_and_redacts_secrets() {
     assert_eq!(body["ok"], false);
     assert_eq!(body["data"]["advisory"], true);
     assert_eq!(body["data"]["incomplete"], true);
+    // Derived-only conflict between hub and leaf-b frees leaf-b into independent alongside indep-1.
+    assert_eq!(body["data"]["independent"].as_array().unwrap().len(), 2);
     assert_eq!(body["data"]["independent"][0]["id"], "indep-1");
     assert_eq!(body["data"]["independent"][0]["delay"], 0);
-    assert_eq!(body["data"]["ordered"][0]["id"], "leaf-b");
-    assert_eq!(body["data"]["ordered"][1]["id"], "leaf-a");
-    assert_eq!(body["data"]["ordered"][2]["id"], "hub");
+    assert_eq!(body["data"]["independent"][1]["id"], "leaf-b");
+    assert_eq!(body["data"]["ordered"].as_array().unwrap().len(), 2);
+    assert_eq!(body["data"]["ordered"][0]["id"], "leaf-a");
+    assert_eq!(body["data"]["ordered"][1]["id"], "hub");
+    assert_eq!(body["data"]["ordered"][1]["active_blocks"], 0);
+    assert_eq!(
+        body["data"]["ordered"][1]["avoided_paths"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
     assert_eq!(
         body["data"]["derived_file_suggestions"]
             .as_array()
@@ -1396,4 +1426,69 @@ fn rehearse_rejects_bad_arguments_and_unreadable_input() {
     assert_eq!(out.status.code(), Some(74));
     let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["ok"], false);
+}
+
+#[test]
+fn rehearse_and_suggest_order_reject_malformed_snapshots_with_shared_validation() {
+    let cases = [
+        (
+            "dup",
+            serde_json::json!({
+                "changes": [
+                    {"id": "dup", "changed_lines": 10, "queue_position": 0, "rehearsal": {"state": "rehearsed"}},
+                    {"id": "dup", "changed_lines": 20, "queue_position": 1, "rehearsal": {"state": "rehearsed"}}
+                ],
+                "conflicts": []
+            }),
+            "change IDs must be nonempty and unique",
+        ),
+        (
+            "unknown",
+            serde_json::json!({
+                "changes": [
+                    {"id": "a", "changed_lines": 10, "queue_position": 0, "rehearsal": {"state": "rehearsed"}}
+                ],
+                "conflicts": [
+                    {"change_a": "a", "change_b": "ghost", "paths": ["src/lib.rs"], "collision_count": 1}
+                ]
+            }),
+            "each conflict must name two distinct known changes",
+        ),
+        (
+            "empty-edge",
+            serde_json::json!({
+                "changes": [
+                    {"id": "a", "changed_lines": 10, "queue_position": 0, "rehearsal": {"state": "rehearsed"}},
+                    {"id": "b", "changed_lines": 10, "queue_position": 1, "rehearsal": {"state": "rehearsed"}}
+                ],
+                "conflicts": [
+                    {"change_a": "a", "change_b": "b", "paths": [], "collision_count": 1}
+                ]
+            }),
+            "each conflict must name a path or whole-tree check",
+        ),
+    ];
+
+    for (label, snapshot, expected_error) in cases {
+        let path =
+            std::env::temp_dir().join(format!("sup-validate-{label}-{}.json", std::process::id()));
+        std::fs::write(&path, snapshot.to_string()).unwrap();
+        let path_str = path.to_str().unwrap();
+
+        for (args, expected_cmd) in [
+            (&["rehearse", "--input", path_str, "--json"][..], "rehearse"),
+            (
+                &["suggest", "order", "--input", path_str, "--json"][..],
+                "suggest order",
+            ),
+        ] {
+            let out = run(args);
+            assert_eq!(out.status.code(), Some(1), "{label} {expected_cmd}");
+            let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(body["command"], expected_cmd);
+            assert_eq!(body["ok"], false);
+            assert_eq!(body["data"]["error"], expected_error);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }

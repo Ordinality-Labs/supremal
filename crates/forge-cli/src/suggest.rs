@@ -1,14 +1,16 @@
-use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::BufReader;
 use std::process::ExitCode;
 
 use forge_core::landing_order::{
     ChangeInput, ConflictEdge, ConflictGraph, RehearsalState, suggest_landing_order,
+    validate_snapshot,
 };
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
+use crate::{
+    EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
+};
 
 struct Snapshot {
     changes: Vec<ChangeInput>,
@@ -121,8 +123,8 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
                 );
             }
         };
-        if let Err(reason) = validate(&snapshot) {
-            return error(json, reason, EXIT_FAILED);
+        if let Err(err) = validate_snapshot(&snapshot.changes, &snapshot.conflicts) {
+            return error(json, err.message(), EXIT_FAILED);
         }
         (snapshot.changes, ConflictGraph::new(snapshot.conflicts))
     } else {
@@ -144,7 +146,7 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
                 "id": redact_secrets(&row.id), "reason": redact_secrets(&row.reason),
             })).collect::<Vec<_>>(),
         });
-        emit_json("suggest order", true, &data.to_string());
+        emit_json("suggest order", !advice.incomplete, &data.to_string());
     } else {
         println!("{}", advice.notice);
         if changes.is_empty() {
@@ -179,35 +181,11 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
             );
         }
     }
-    ExitCode::from(EXIT_OK)
-}
-
-fn validate(snapshot: &Snapshot) -> Result<(), &'static str> {
-    let mut ids = BTreeSet::new();
-    if snapshot
-        .changes
-        .iter()
-        .any(|change| change.id.trim().is_empty() || !ids.insert(change.id.as_str()))
-    {
-        return Err("change IDs must be nonempty and unique");
-    }
-    for edge in &snapshot.conflicts {
-        if edge.change_a == edge.change_b
-            || !ids.contains(edge.change_a.as_str())
-            || !ids.contains(edge.change_b.as_str())
-        {
-            return Err("each conflict must name two distinct known changes");
-        }
-        if !edge.paths.iter().any(|path| !path.trim().is_empty())
-            && edge
-                .check
-                .as_deref()
-                .is_none_or(|check| check.trim().is_empty())
-        {
-            return Err("each conflict must name a path or check");
-        }
-    }
-    Ok(())
+    ExitCode::from(if advice.incomplete {
+        EXIT_INCOMPLETE
+    } else {
+        EXIT_OK
+    })
 }
 
 fn display(text: &str) -> String {

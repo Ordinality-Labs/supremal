@@ -1,12 +1,11 @@
-use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::BufReader;
 use std::process::ExitCode;
 
 use forge_core::rehearsal::{
     ConflictEdge, ConflictGraph, DEFAULT_HEAD_LIMIT, DEFAULT_SMALL_CHANGE_THRESHOLD,
-    DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
-    UnrehearsedReason, advise_rehearsal,
+    DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalAdvice, RehearsalChange, RehearsalConfig,
+    RehearsalStatus, UnrehearsedReason, advise_rehearsal, validate_snapshot,
 };
 use serde_json::{Value, json};
 
@@ -101,10 +100,16 @@ fn parse_change(row: &Value) -> Result<RehearsalChange, &'static str> {
     } else {
         0
     };
+    let queue_position = if row["queue_position"].is_null() {
+        None
+    } else {
+        Some(parse_count(&row["queue_position"])?)
+    };
     Ok(RehearsalChange {
         id: parse_string(&row["id"])?,
         agent: optional_string(&row["agent"])?,
         diff_size,
+        queue_position,
         status,
     })
 }
@@ -170,7 +175,7 @@ fn parse_derived_rule(entry: &Value) -> Result<DerivedFileRuleEntry, &'static st
 }
 
 pub(super) fn usage() -> ExitCode {
-    eprintln!("Usage: sup rehearse [--input FILE] [--json]");
+    eprintln!("Usage: sup rehearse [--input FILE] [--json] | sup rehearse git [OPTIONS]");
     ExitCode::from(EXIT_USAGE)
 }
 
@@ -206,8 +211,8 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
                 );
             }
         };
-        if let Err(reason) = validate(&snapshot) {
-            return error(json, reason, EXIT_FAILED);
+        if let Err(err) = validate_snapshot(&snapshot.changes, &snapshot.conflicts) {
+            return error(json, err.message(), EXIT_FAILED);
         }
         (
             snapshot.changes,
@@ -230,48 +235,7 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
     };
 
     if json {
-        let data = json!({
-            "advisory": advice.advisory,
-            "notice": advice.notice,
-            "incomplete": advice.incomplete,
-            "independent": advice.independent.iter().map(|row| json!({
-                "id": redact_secrets(&row.id),
-                "delay": row.delay,
-                "reason": redact_secrets(&row.reason),
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "ordered": advice.ordered.iter().map(|row| json!({
-                "id": redact_secrets(&row.id),
-                "active_blocks": row.active_blocks,
-                "avoided_paths": row.avoided_paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
-                "avoided_checks": row.avoided_checks.iter().map(|c| redact_secrets(c)).collect::<Vec<_>>(),
-                "reason": redact_secrets(&row.reason),
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "derived_file_suggestions": advice.derived_file_suggestions.iter().map(|row| json!({
-                "change_a": redact_secrets(&row.change_a),
-                "change_b": redact_secrets(&row.change_b),
-                "paths": row.paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
-                "rules": row.rules.iter().map(|r| redact_secrets(r)).collect::<Vec<_>>(),
-                "reason": redact_secrets(&row.reason),
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "combine_suggestions": advice.combine_suggestions.iter().map(|row| json!({
-                "change_a": redact_secrets(&row.change_a),
-                "change_b": redact_secrets(&row.change_b),
-                "agent": redact_secrets(&row.agent),
-                "combined_diff_size": row.combined_diff_size,
-                "shared_paths": row.shared_paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
-                "shared_checks": row.shared_checks.iter().map(|c| redact_secrets(c)).collect::<Vec<_>>(),
-                "reason": redact_secrets(&row.reason),
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "unrehearsed": advice.unrehearsed.iter().map(|row| json!({
-                "id": redact_secrets(&row.id),
-                "reason_code": row.reason.code(),
-                "reason": redact_secrets(&row.reason_text),
-            })).collect::<Vec<_>>(),
-        });
+        let data = advice_json(&advice);
         emit_json("rehearse", !advice.incomplete, &data.to_string());
     } else {
         println!("{}", advice.notice);
@@ -328,32 +292,49 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
     ExitCode::from(exit_code)
 }
 
-fn validate(snapshot: &RehearsalSnapshot) -> Result<(), &'static str> {
-    let mut ids = BTreeSet::new();
-    if snapshot
-        .changes
-        .iter()
-        .any(|change| change.id.trim().is_empty() || !ids.insert(change.id.as_str()))
-    {
-        return Err("change IDs must be nonempty and unique");
-    }
-    for edge in &snapshot.conflicts {
-        if edge.change_a == edge.change_b
-            || !ids.contains(edge.change_a.as_str())
-            || !ids.contains(edge.change_b.as_str())
-        {
-            return Err("each conflict must name two distinct known changes");
-        }
-        if !edge.paths.iter().any(|path| !path.trim().is_empty())
-            && edge
-                .whole_tree_check
-                .as_deref()
-                .is_none_or(|check| check.trim().is_empty())
-        {
-            return Err("each conflict must name a path or whole-tree check");
-        }
-    }
-    Ok(())
+pub(super) fn advice_json(advice: &RehearsalAdvice) -> Value {
+    json!({
+        "advisory": advice.advisory,
+        "notice": advice.notice,
+        "incomplete": advice.incomplete,
+        "independent": advice.independent.iter().map(|row| json!({
+            "id": redact_secrets(&row.id),
+            "delay": row.delay,
+            "reason": redact_secrets(&row.reason),
+            "advisory": row.advisory,
+        })).collect::<Vec<_>>(),
+        "ordered": advice.ordered.iter().map(|row| json!({
+            "id": redact_secrets(&row.id),
+            "active_blocks": row.active_blocks,
+            "avoided_paths": row.avoided_paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
+            "avoided_checks": row.avoided_checks.iter().map(|c| redact_secrets(c)).collect::<Vec<_>>(),
+            "reason": redact_secrets(&row.reason),
+            "advisory": row.advisory,
+        })).collect::<Vec<_>>(),
+        "derived_file_suggestions": advice.derived_file_suggestions.iter().map(|row| json!({
+            "change_a": redact_secrets(&row.change_a),
+            "change_b": redact_secrets(&row.change_b),
+            "paths": row.paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
+            "rules": row.rules.iter().map(|r| redact_secrets(r)).collect::<Vec<_>>(),
+            "reason": redact_secrets(&row.reason),
+            "advisory": row.advisory,
+        })).collect::<Vec<_>>(),
+        "combine_suggestions": advice.combine_suggestions.iter().map(|row| json!({
+            "change_a": redact_secrets(&row.change_a),
+            "change_b": redact_secrets(&row.change_b),
+            "agent": redact_secrets(&row.agent),
+            "combined_diff_size": row.combined_diff_size,
+            "shared_paths": row.shared_paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
+            "shared_checks": row.shared_checks.iter().map(|c| redact_secrets(c)).collect::<Vec<_>>(),
+            "reason": redact_secrets(&row.reason),
+            "advisory": row.advisory,
+        })).collect::<Vec<_>>(),
+        "unrehearsed": advice.unrehearsed.iter().map(|row| json!({
+            "id": redact_secrets(&row.id),
+            "reason_code": row.reason.code(),
+            "reason": redact_secrets(&row.reason_text),
+        })).collect::<Vec<_>>(),
+    })
 }
 
 fn display(text: &str) -> String {

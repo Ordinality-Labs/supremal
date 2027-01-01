@@ -130,9 +130,10 @@ fn main() -> ExitCode {
     if command == "ui" {
         return web::run(rest);
     }
-    if (command == "rehearse" && rest.iter().any(|arg| is_git_rehearsal_arg(arg)))
-        || (command == "next" && rest.iter().any(|arg| arg == "--head"))
-    {
+    if command == "rehearse" && rest.first().map(String::as_str) == Some("git") {
+        return rehearsal::run("rehearse git", &rest[1..]);
+    }
+    if command == "next" && rest.iter().any(|arg| arg == "--head") {
         return rehearsal::run(command, rest);
     }
 
@@ -254,19 +255,6 @@ fn main() -> ExitCode {
             ExitCode::from(EXIT_USAGE)
         }
     }
-}
-
-fn is_git_rehearsal_arg(arg: &str) -> bool {
-    matches!(
-        arg,
-        "--repo"
-            | "--trunk"
-            | "--head"
-            | "--db"
-            | "--max-heads"
-            | "--timeout-secs"
-            | "--landing-order"
-    )
 }
 
 fn warn_on_startup_pause() {
