@@ -139,6 +139,7 @@ fn main() -> ExitCode {
     let mut json = false;
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
+    let mut db_path: Option<&str> = None;
     let mut input = None;
     let mut events = None;
     let mut html = None;
@@ -178,6 +179,17 @@ fn main() -> ExitCode {
             }
             "--input" if command == "suggest" => return suggest::usage(),
             "--input" if command == "rehearse" => return rehearse::usage(),
+            "--db" if command == "trunk" && db_path.is_none() => {
+                let Some(path) = rest
+                    .get(i + 1)
+                    .filter(|p| !p.trim().is_empty() && !p.starts_with('-'))
+                else {
+                    eprintln!("Missing value for --db");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                db_path = Some(path.as_str());
+                i += 1;
+            }
             "--fail-on" => {
                 if command != "trunk" {
                     eprintln!("--fail-on is only supported by trunk");
@@ -234,7 +246,7 @@ fn main() -> ExitCode {
 
     match command {
         "init" => cmd_init(json),
-        "trunk" => cmd_trunk(json, fail_on_broken),
+        "trunk" => cmd_trunk(json, fail_on_broken, db_path),
         "next" => cmd_next(json, limit),
         "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
         "why" => cmd_why(json, &positional),
@@ -297,14 +309,46 @@ fn cmd_init(json: bool) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
-fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
-    let response = views::trunk();
-    let health = response["data"]["health"].as_str().expect("trunk health");
-    let host_gate = response["data"]["host_gate"].as_str().expect("host gate");
+fn cmd_trunk(json: bool, fail_on_broken: bool, db_path: Option<&str>) -> ExitCode {
+    let path = db_path
+        .map(std::path::PathBuf::from)
+        .or_else(SqliteStore::configured_path)
+        .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_STORE_PATH));
+    let response = match views::trunk_for_path(&path) {
+        Ok(response) => response,
+        Err(error) => {
+            if json {
+                emit_json(
+                    "trunk",
+                    false,
+                    &serde_json::json!({"error": redact_secrets(&error.to_string())}).to_string(),
+                );
+            } else {
+                eprintln!("sup trunk: {}", redact_secrets(&error.to_string()));
+            }
+            return ExitCode::from(EXIT_UNREADABLE);
+        }
+    };
+    let data = &response["data"];
+    let health = data["health"].as_str().expect("trunk health");
+    let host_gate = data["host_gate"].as_str().expect("host gate");
+    let reason = data["reason"].as_str().unwrap_or("no_observations");
     if json {
         println!("{response}");
     } else {
-        println!("Trunk: {health} (host gate: {host_gate}, reason: no observations yet)");
+        println!("Trunk: {health} (host gate: {host_gate}, reason: {reason})");
+        if let Some(checks) = data["checks"].as_array() {
+            for check in checks {
+                let name = check["name"].as_str().unwrap_or("unknown");
+                let verdict = check["verdict"].as_str().unwrap_or("not_evaluated");
+                let basis = check["basis"].as_str().unwrap_or("not_evaluated");
+                if let Some(check_reason) = check["reason"].as_str() {
+                    println!("  - {name}: {verdict} (basis: {basis}, reason: {check_reason})");
+                } else {
+                    println!("  - {name}: {verdict} (basis: {basis})");
+                }
+            }
+        }
     }
     ExitCode::from(if fail_on_broken && health == "broken" {
         EXIT_FAILED

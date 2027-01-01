@@ -6,6 +6,7 @@
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
+use std::path::Path;
 
 use forge_core::claim::Actor;
 use forge_core::packet::redact_secrets;
@@ -14,11 +15,13 @@ use forge_core::rehearsal::{
     DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
     UnrehearsedReason, advise_rehearsal,
 };
+use forge_store::SqliteStore;
 use forge_store::claim::ClaimStore;
 use serde_json::{Value, json};
 
 use crate::claims;
 use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name};
+use crate::views;
 use crate::why::{WhyReplay, render_change_json, unknown};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
@@ -114,18 +117,33 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
 
 /// Dispatch one read-only MCP tool call and return its `ordinality.forge.v1` JSON.
 pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
-    dispatch_with_replay(name, request_json, None)
+    let configured = SqliteStore::configured_path();
+    dispatch_with_context(name, request_json, None, configured.as_deref())
 }
 
+#[cfg(test)]
 fn dispatch_with_replay(
     name: &str,
     request_json: &str,
     replay: Option<&WhyReplay>,
 ) -> Result<String, String> {
+    dispatch_with_context(name, request_json, replay, None)
+}
+
+fn dispatch_with_context(
+    name: &str,
+    request_json: &str,
+    replay: Option<&WhyReplay>,
+    store_path: Option<&Path>,
+) -> Result<String, String> {
     match name {
-        "forge_trunk" => Ok(format!(
-            r#"{{"schema":"{SCHEMA}","command":"trunk","ok":true,"data":{{"health":"unknown","host_gate":"unknown","checks":[],"reason":"no_observations"}}}}"#
-        )),
+        "forge_trunk" => {
+            let value = match store_path {
+                Some(path) => views::trunk_for_path(path).unwrap_or_else(|_| views::trunk()),
+                None => views::trunk(),
+            };
+            Ok(value.to_string())
+        }
         "forge_next" => Ok(format!(
             r#"{{"schema":"{SCHEMA}","command":"next","ok":true,"data":{{"items":[],"total":0,"shown":0,"partial":false}}}}"#
         )),
@@ -234,7 +252,12 @@ impl<'a> ClaimSession<'a> {
                     let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
                     (envelope.to_string(), !ok)
                 } else {
-                    match dispatch_with_replay(name, line, self.why_replay.as_ref()) {
+                    match dispatch_with_context(
+                        name,
+                        line,
+                        self.why_replay.as_ref(),
+                        Some(self.store.path()),
+                    ) {
                         Ok(data) => (data, false),
                         Err(error) => (error, true),
                     }

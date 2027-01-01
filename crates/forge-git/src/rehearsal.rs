@@ -14,13 +14,25 @@ use forge_core::batch_rehearsal::{
     BatchRehearsalReport, CandidateCheckOutcome, CandidateCheckSpec, CandidateMergeOutcome,
     QueueMember, rehearse_next_batch as rehearse_batch_pure,
 };
-use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
+use forge_core::trunk::{CheckVerdict, EvaluationRun, NotEvaluatedReason};
 
-use crate::sandbox::{SandboxConfig, run_check_in_sandbox};
+use crate::sandbox::{SandboxConfig, SandboxRuntime, run_check_in_sandbox};
+use crate::trunk_config::TrunkCheckConfig;
 use crate::{
     GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, remove_dir_force, run_git,
     safe_git_command, validate_safe_rev,
 };
+
+/// Result of evaluating a single configured fast check on a trunk commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrunkCheckExecution {
+    pub name: String,
+    pub evaluation: EvaluationRun,
+    pub change_edits_checker: bool,
+    pub declares_inputs: bool,
+    pub inputs_unchanged: bool,
+    pub diagnostic: Option<String>,
+}
 
 /// A queued change head to include in next-batch rehearsal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,6 +249,152 @@ impl ManagedMirror {
         }
 
         Ok(report)
+    }
+
+    /// Evaluate configured fast trunk checks on `target_commit` (`{tree}`), keeping
+    /// `{tool}` pinned to `trusted_tool_commit` (Design §4).
+    ///
+    /// When `sandbox` is provided with a non-disabled runtime, checks run inside
+    /// the local container sandbox with per-check resource limits. When no
+    /// sandbox is available, checks that require a sandbox or whose checker files
+    /// were modified between `previous_commit` and `target_commit` are refused
+    /// rather than executed unsandboxed.
+    pub fn evaluate_trunk_checks(
+        &self,
+        trusted_tool_commit: &str,
+        target_commit: &str,
+        previous_commit: Option<&str>,
+        checks: &[TrunkCheckConfig],
+        sandbox: Option<&SandboxConfig>,
+    ) -> Result<Vec<TrunkCheckExecution>, GitError> {
+        validate_safe_rev("trusted_tool_commit", trusted_tool_commit)?;
+        validate_safe_rev("target_commit", target_commit)?;
+        if let Some(prev) = previous_commit {
+            validate_safe_rev("previous_commit", prev)?;
+        }
+        if checks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let tool_oid = self.rev_parse(trusted_tool_commit)?;
+        let target_oid = self.rev_parse(target_commit)?;
+        let prev_oid = previous_commit.map(|rev| self.rev_parse(rev)).transpose()?;
+
+        let changed_paths: Option<Vec<String>> = match prev_oid.as_deref() {
+            Some(prev) if prev != target_oid => {
+                Some(self.changed_paths_from_trunk(prev, &target_oid)?)
+            }
+            Some(_) => Some(Vec::new()),
+            None if tool_oid != target_oid => {
+                Some(self.changed_paths_from_trunk(&tool_oid, &target_oid)?)
+            }
+            None => None,
+        };
+
+        let lease = self.open_disposable_lease()?;
+        lease.lock_shared()?;
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let scratch_root = self
+            .scratch_dir
+            .join(format!("trunk-{}-{id}", std::process::id()));
+        let scratch_objects = scratch_root.join("objects");
+        let tool_dir = scratch_root.join("tool");
+        let tree_dir = scratch_root.join("tree");
+        fs::create_dir_all(&scratch_objects)?;
+        let _guard = ScratchGuard {
+            path: scratch_root.clone(),
+            _lease: Some(lease),
+        };
+
+        let mirror_objects = self.mirror_dir.join("objects");
+        materialize_tree(
+            &self.mirror_dir,
+            &scratch_objects,
+            &mirror_objects,
+            &tool_oid,
+            &tool_dir,
+        )?;
+        materialize_tree(
+            &self.mirror_dir,
+            &scratch_objects,
+            &mirror_objects,
+            &target_oid,
+            &tree_dir,
+        )?;
+
+        let active_sandbox = sandbox.filter(|cfg| cfg.runtime != SandboxRuntime::Disabled);
+        let mut results = Vec::with_capacity(checks.len());
+
+        for check in checks {
+            let normalized_checker_paths: Vec<String> = check
+                .checker_paths
+                .iter()
+                .map(|p| normalize_repo_path(p))
+                .collect();
+            let change_edits_checker = changed_paths.as_ref().is_some_and(|paths| {
+                !normalized_checker_paths.is_empty()
+                    && paths
+                        .iter()
+                        .any(|p| matches_any_checker_path(p, &normalized_checker_paths))
+            });
+
+            let declares_inputs = !check.inputs.is_empty();
+            let normalized_inputs: Vec<String> = check
+                .inputs
+                .iter()
+                .map(|p| normalize_repo_path(p))
+                .collect();
+            let inputs_unchanged = declares_inputs
+                && changed_paths.as_ref().is_some_and(|paths| {
+                    !paths
+                        .iter()
+                        .any(|p| matches_any_checker_path(p, &normalized_inputs))
+                });
+
+            let cmd = check.to_trunk_check_command(active_sandbox.cloned());
+
+            let (evaluation, diagnostic) = if let Some(sb) = &cmd.sandbox {
+                let outcome = run_check_in_sandbox(sb, &cmd, &tool_dir, &tree_dir);
+                (outcome_to_evaluation(&outcome), outcome.diagnostic)
+            } else if change_edits_checker {
+                (
+                    EvaluationRun {
+                        passed: false,
+                        used_trusted_tool: false,
+                        ran_in_sandbox: false,
+                        ..EvaluationRun::default()
+                    },
+                    Some(String::from(
+                        "checker modified by change and no container sandbox is configured",
+                    )),
+                )
+            } else if check.requires_sandbox {
+                (
+                    EvaluationRun {
+                        passed: false,
+                        used_trusted_tool: false,
+                        sandbox_unavailable: true,
+                        ran_in_sandbox: false,
+                        ..EvaluationRun::default()
+                    },
+                    Some(String::from("check requires a container sandbox")),
+                )
+            } else {
+                let outcome = run_trusted_check(&cmd, &tool_dir, &tree_dir);
+                (outcome_to_evaluation(&outcome), outcome.diagnostic)
+            };
+
+            results.push(TrunkCheckExecution {
+                name: check.name.clone(),
+                evaluation,
+                change_edits_checker,
+                declares_inputs,
+                inputs_unchanged,
+                diagnostic,
+            });
+        }
+
+        Ok(results)
     }
 
     fn changed_paths_from_trunk(
@@ -661,4 +819,25 @@ fn matches_any_checker_path(changed: &str, checker_paths: &[String]) -> bool {
             changed == pattern
         }
     })
+}
+
+fn outcome_to_evaluation(outcome: &CandidateCheckOutcome) -> EvaluationRun {
+    let mut eval = EvaluationRun {
+        passed: outcome.verdict == CheckVerdict::Pass,
+        used_trusted_tool: outcome.used_trusted_trunk_tool,
+        ran_in_sandbox: outcome.ran_in_sandbox,
+        ..EvaluationRun::default()
+    };
+    if outcome.verdict == CheckVerdict::NotEvaluated {
+        match outcome.reason {
+            Some(NotEvaluatedReason::TimedOut) => eval.hit_timeout = true,
+            Some(NotEvaluatedReason::MemoryLimit) => eval.hit_memory_limit = true,
+            Some(NotEvaluatedReason::DiskLimit) => eval.hit_disk_limit = true,
+            Some(NotEvaluatedReason::ProcessLimit) => eval.hit_process_limit = true,
+            Some(NotEvaluatedReason::NetworkBlocked) => eval.hit_network_block = true,
+            Some(NotEvaluatedReason::SandboxUnavailable) => eval.sandbox_unavailable = true,
+            _ => eval.sandbox_unavailable = true,
+        }
+    }
+    eval
 }

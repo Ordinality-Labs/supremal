@@ -1,23 +1,78 @@
 //! JSON responses shared by the CLI and the local API.
 
+use std::path::Path;
+
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
-use forge_store::{StorageConfig, StoreError};
+use forge_store::{SqliteStore, StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
+use crate::trunk::{
+    PersistedTrunkSnapshot, basis_str, health_str, host_gate_str, read_latest_trunk_snapshot,
+    reason_str, verdict_str,
+};
 
 pub fn envelope(command: &str, ok: bool, data: Value) -> Value {
     json!({"schema": SCHEMA, "command": command, "ok": ok, "data": data})
 }
 
 pub fn trunk() -> Value {
+    trunk_from_snapshot(None)
+}
+
+pub fn trunk_from_snapshot(snapshot: Option<&PersistedTrunkSnapshot>) -> Value {
+    let Some(snapshot) = snapshot else {
+        return envelope(
+            "trunk",
+            true,
+            json!({
+                "health": "unknown", "host_gate": "unknown", "checks": [], "reason": "no_observations"
+            }),
+        );
+    };
+    let checks: Vec<Value> = snapshot
+        .checks
+        .iter()
+        .map(|check| {
+            let mut item = json!({
+                "name": redact_secrets(&check.name),
+                "verdict": verdict_str(check.decision.verdict),
+                "basis": basis_str(check.decision.basis),
+                "reason": check.decision.reason.map(reason_str),
+                "ran_in_sandbox": check.decision.ran_in_sandbox,
+            });
+            if let Some(diagnostic) = &check.diagnostic {
+                item["diagnostic"] = json!(redact_secrets(diagnostic));
+            }
+            item
+        })
+        .collect();
     envelope(
         "trunk",
         true,
         json!({
-            "health": "unknown", "host_gate": "unknown", "checks": [], "reason": "no_observations"
+            "health": health_str(snapshot.status.health),
+            "host_gate": host_gate_str(snapshot.status.host_gate),
+            "checks": checks,
+            "reason": redact_secrets(&snapshot.reason),
+            "commit": snapshot.commit,
+            "branch": snapshot.branch,
+            "observed_at_ms": snapshot.observed_at_ms,
         }),
     )
+}
+
+pub fn trunk_from_store(store: &SqliteStore) -> Result<Value, StoreError> {
+    let snapshot = read_latest_trunk_snapshot(store)?;
+    Ok(trunk_from_snapshot(snapshot.as_ref()))
+}
+
+pub fn trunk_for_path(path: &Path) -> Result<Value, StoreError> {
+    if !path.exists() {
+        return Ok(trunk());
+    }
+    let store = SqliteStore::open_readonly(path)?;
+    trunk_from_store(&store)
 }
 
 pub fn next(limit: Option<usize>) -> Value {

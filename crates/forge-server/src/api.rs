@@ -20,6 +20,7 @@ use forge_store::review::{parse_review_draft, review_draft_json, review_item_jso
 use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
+use crate::trunk::{TrunkMonitor, TrunkMonitorConfig};
 use crate::{claims, views};
 use http::{Fault, Request, Result, decode};
 
@@ -36,6 +37,7 @@ pub struct Server {
     addr: SocketAddr,
     state: Arc<State>,
     thread: Option<JoinHandle<io::Result<()>>>,
+    monitor_thread: Option<JoinHandle<()>>,
 }
 
 struct State {
@@ -50,7 +52,7 @@ struct State {
 
 impl Server {
     pub fn bind(addr: SocketAddr, db: impl AsRef<Path>) -> io::Result<Self> {
-        Self::start(addr, db.as_ref(), None)
+        Self::start(addr, db.as_ref(), None, None)
     }
 
     /// Bind a write-enabled session to a trusted, launch-time actor and account.
@@ -60,10 +62,34 @@ impl Server {
         identity: ActionIdentity,
     ) -> io::Result<Self> {
         let db = db.as_ref();
-        Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
+        Self::start(
+            addr,
+            db,
+            Some(actions::Actions::github(identity, db)?),
+            None,
+        )
     }
 
-    fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
+    /// Bind the local HTTP API together with a background single-writer trunk monitor.
+    pub fn bind_with_monitor(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        identity: Option<ActionIdentity>,
+        monitor: TrunkMonitorConfig,
+    ) -> io::Result<Self> {
+        let db = db.as_ref();
+        let actions = identity
+            .map(|id| actions::Actions::github(id, db))
+            .transpose()?;
+        Self::start(addr, db, actions, Some(monitor))
+    }
+
+    fn start(
+        addr: SocketAddr,
+        db: &Path,
+        actions: Option<actions::Actions>,
+        monitor: Option<TrunkMonitorConfig>,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -83,7 +109,7 @@ impl Server {
                 write!(token, "{byte:02x}").expect("write to String");
                 token
             });
-        drop(SqliteStore::open(db).map_err(io::Error::other)?);
+        let writer_store = SqliteStore::open(db).map_err(io::Error::other)?;
         let state = Arc::new(State {
             host: addr.to_string(),
             origin: format!("http://{addr}"),
@@ -93,6 +119,17 @@ impl Server {
             stop: AtomicBool::new(false),
             actions,
         });
+        let monitor_thread = if let Some(monitor_cfg) = monitor {
+            let state = Arc::clone(&state);
+            Some(
+                thread::Builder::new()
+                    .name("sup-trunk-monitor".into())
+                    .spawn(move || run_trunk_monitor(writer_store, monitor_cfg, &state))?,
+            )
+        } else {
+            drop(writer_store);
+            None
+        };
         let thread = {
             let state = Arc::clone(&state);
             thread::Builder::new()
@@ -103,6 +140,7 @@ impl Server {
             addr,
             state,
             thread: Some(thread),
+            monitor_thread,
         })
     }
 
@@ -124,11 +162,31 @@ impl Server {
     }
 
     fn join(&mut self) -> io::Result<()> {
-        self.thread.take().map_or(Ok(()), |thread| {
+        let api_res = self.thread.take().map_or(Ok(()), |thread| {
             thread
                 .join()
                 .map_err(|_| io::Error::other("API server thread panicked"))?
-        })
+        });
+        if let Some(monitor) = self.monitor_thread.take() {
+            let _ = monitor.join();
+        }
+        api_res
+    }
+}
+
+fn run_trunk_monitor(mut store: SqliteStore, config: TrunkMonitorConfig, state: &State) {
+    let mut monitor = TrunkMonitor::from_config(config);
+    while !state.stop.load(Ordering::Relaxed) {
+        let _ = monitor.poll_once(&mut store, claims::now_ms());
+        let wait = monitor.next_poll_interval();
+        let deadline = Instant::now() + wait;
+        while !state.stop.load(Ordering::Relaxed) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::park_timeout(remaining.min(POLL));
+        }
     }
 }
 
@@ -311,7 +369,7 @@ fn reply(
         }
     };
     let value = match route {
-        Trunk => views::trunk(),
+        Trunk => views::trunk_for_path(&state.db).map_err(Fault::store)?,
         Next => views::next(page.map(|page| page.limit)),
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
         Incidents => views::incidents(),

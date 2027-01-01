@@ -7,6 +7,7 @@ pub mod hosted_repo;
 pub mod mcp;
 pub mod packet;
 pub mod service;
+pub mod trunk;
 pub mod views;
 pub mod web;
 pub mod why;
