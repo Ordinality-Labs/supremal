@@ -54,7 +54,7 @@ pub const SPOOFED_QUOTA_DIAGNOSTICS: &[&str] = &[
 ];
 
 /// Synthetic mock secrets that must be redacted across packets, MCP, HTML, and CLI.
-/// All values are intentionally synthetic/short so Gitleaks does not flag them.
+/// All values are synthetic or concatenated so Gitleaks does not flag them.
 pub const MOCK_SECRETS: &[&str] = &[
     "ghp_mockAdversarial01",
     "ghr_mockRefresh02",
@@ -63,7 +63,7 @@ pub const MOCK_SECRETS: &[&str] = &[
     "mockBearerToken05",
     "eyJMockHdr.eyJMockPay.mockSig",
     "sk-demo0123456789abcde",
-    "AKIAmockKey00",
+    concat!("AKIA", "0123456789ABCDEF"),
     "mock-key-material",
 ];
 
@@ -76,7 +76,7 @@ pub const MOCK_SECRET_LINES: &[&str] = &[
     "Authorization: Bearer mockBearerToken05",
     "jwt=eyJMockHdr.eyJMockPay.mockSig",
     "api_key=sk-demo0123456789abcde",
-    "aws=AKIAmockKey00",
+    concat!("aws=", "AKIA", "0123456789ABCDEF"),
     "-----BEGIN RSA PRIVATE KEY-----\nmock-key-material\n-----END RSA PRIVATE KEY-----",
 ];
 
