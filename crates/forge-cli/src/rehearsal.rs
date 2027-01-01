@@ -376,13 +376,10 @@ fn inputs(
     let mut commits = commits.into_iter();
     let trunk = commits.next().expect("trunk");
     let candidates: Vec<_> = if options.heads.is_empty() {
-        let mut discovered = Vec::new();
-        for (name, oid) in forge_git::local_heads(repo, Some(&trunk))? {
-            if forge_git::share_history(repo, &trunk, &oid)? {
-                discovered.push((name.trim_start_matches("refs/heads/").to_owned(), oid));
-            }
-        }
-        discovered
+        forge_git::local_heads_sharing_history(repo, &trunk)?
+            .into_iter()
+            .map(|(name, oid)| (name.trim_start_matches("refs/heads/").to_owned(), oid))
+            .collect()
     } else {
         options
             .heads
@@ -882,6 +879,99 @@ impl RehearsalCache for PersistentCache {
                 tree_oid: entry.tree_oid,
                 conflict_paths: entry.conflict_paths,
             }))
+    }
+
+    fn get_many(
+        &self,
+        keys: &[CacheKey<'_>],
+    ) -> Result<Vec<Option<TrialMergeResult>>, Box<dyn std::error::Error>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<Option<TrialMergeResult>> = vec![None; keys.len()];
+        let mut groups: HashMap<(MergeKind, &str), Vec<usize>> = HashMap::new();
+        for (idx, key) in keys.iter().enumerate() {
+            groups
+                .entry((key.kind, key.attributes))
+                .or_default()
+                .push(idx);
+        }
+        for ((kind, attributes), indices) in groups {
+            let store_kind = match kind {
+                MergeKind::Trunk => RehearsalKind::Trunk,
+                MergeKind::Pair => RehearsalKind::Pair,
+            };
+            let rows = match kind {
+                MergeKind::Trunk => {
+                    let lefts: Vec<&str> = indices.iter().map(|&i| keys[i].left_commit).collect();
+                    let rights: Vec<&str> = indices.iter().map(|&i| keys[i].right_commit).collect();
+                    self.store
+                        .get_rehearsal_batch(store_kind, attributes, &lefts, &rights)?
+                }
+                MergeKind::Pair => {
+                    let mut commits = Vec::with_capacity(indices.len().min(512));
+                    let mut seen = HashSet::new();
+                    for &i in &indices {
+                        if seen.insert(keys[i].left_commit) {
+                            commits.push(keys[i].left_commit);
+                        }
+                        if seen.insert(keys[i].right_commit) {
+                            commits.push(keys[i].right_commit);
+                        }
+                    }
+                    self.store
+                        .get_rehearsal_batch(store_kind, attributes, &commits, &commits)?
+                }
+            };
+            let mut values: Vec<Option<CachedMerge>> = Vec::with_capacity(rows.len());
+            let mut key_pairs: Vec<(String, String)> = Vec::with_capacity(rows.len());
+            for (left, right, entry) in rows {
+                key_pairs.push((left, right));
+                values.push(Some(entry));
+            }
+            let index: HashMap<(&str, &str), usize> = key_pairs
+                .iter()
+                .enumerate()
+                .map(|(row_idx, (left, right))| ((left.as_str(), right.as_str()), row_idx))
+                .collect();
+            let mut resolved_rows: Vec<Option<usize>> = Vec::with_capacity(indices.len());
+            let mut remaining_uses = vec![0usize; values.len()];
+            for &i in &indices {
+                let key = keys[i];
+                let lookup = match kind {
+                    MergeKind::Trunk => (key.left_commit, key.right_commit),
+                    MergeKind::Pair if key.left_commit > key.right_commit => {
+                        (key.right_commit, key.left_commit)
+                    }
+                    MergeKind::Pair => (key.left_commit, key.right_commit),
+                };
+                let found = index.get(&lookup).copied();
+                if let Some(row_idx) = found {
+                    remaining_uses[row_idx] += 1;
+                }
+                resolved_rows.push(found);
+            }
+            for (i, found) in indices.into_iter().zip(resolved_rows) {
+                if let Some(row_idx) = found {
+                    remaining_uses[row_idx] -= 1;
+                    let result = if remaining_uses[row_idx] == 0 {
+                        values[row_idx].take().map(|entry| TrialMergeResult {
+                            clean: entry.clean,
+                            tree_oid: entry.tree_oid,
+                            conflict_paths: entry.conflict_paths,
+                        })
+                    } else {
+                        values[row_idx].as_ref().map(|entry| TrialMergeResult {
+                            clean: entry.clean,
+                            tree_oid: entry.tree_oid.clone(),
+                            conflict_paths: entry.conflict_paths.clone(),
+                        })
+                    };
+                    out[i] = result;
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn put(

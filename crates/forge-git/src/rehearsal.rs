@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,10 +17,10 @@ use forge_core::batch_rehearsal::{
 };
 use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 
-use crate::sandbox::{SandboxConfig, run_check_in_sandbox};
+use crate::sandbox::{SandboxCache, SandboxConfig};
 use crate::{
-    GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, remove_dir_force, run_git,
-    safe_git_command, validate_safe_rev,
+    GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, remove_dir_force, resolve_commits,
+    run_git, safe_git_command, validate_safe_rev,
 };
 
 /// A queued change head to include in next-batch rehearsal.
@@ -66,12 +67,16 @@ impl ManagedMirror {
             validate_safe_rev("revision", &head.revision)?;
         }
 
-        let trunk_oid = self.rev_parse(trunk_commit)?;
-        let mut resolved_heads = Vec::with_capacity(queue.len());
-        for head in queue {
-            let oid = self.rev_parse(&head.revision)?;
-            resolved_heads.push((head.change_id, oid));
-        }
+        let mut revs = Vec::with_capacity(1 + queue.len());
+        revs.push(trunk_commit);
+        revs.extend(queue.iter().map(|head| head.revision.as_str()));
+        let mut oids = resolve_commits(&self.mirror_dir, &revs)?.into_iter();
+        let trunk_oid = oids.next().expect("trunk revision resolved");
+        let resolved_heads: Vec<(u64, String)> = queue
+            .iter()
+            .zip(oids)
+            .map(|(head, oid)| (head.change_id, oid))
+            .collect();
 
         let fast_checker_paths: Vec<String> = checks
             .iter()
@@ -79,22 +84,17 @@ impl ManagedMirror {
             .flat_map(|c| c.checker_paths.iter().map(|p| normalize_repo_path(p)))
             .collect();
 
-        let mut members = Vec::with_capacity(resolved_heads.len());
-        for (change_id, oid) in &resolved_heads {
-            let edits_checker = if fast_checker_paths.is_empty() {
-                false
-            } else {
-                let changed = self.changed_paths_from_trunk(&trunk_oid, oid)?;
-                changed
-                    .iter()
-                    .any(|p| matches_any_checker_path(p, &fast_checker_paths))
-            };
-            members.push(QueueMember {
-                change_id: *change_id,
-                revision: oid.clone(),
+        let edits_flags =
+            self.check_heads_edit_checker(&trunk_oid, &resolved_heads, &fast_checker_paths)?;
+        let members: Vec<QueueMember> = resolved_heads
+            .into_iter()
+            .zip(edits_flags)
+            .map(|((change_id, revision), edits_checker)| QueueMember {
+                change_id,
+                revision,
                 edits_checker,
-            });
-        }
+            })
+            .collect();
 
         let lease = self.open_disposable_lease()?;
         lease.lock_shared()?;
@@ -133,6 +133,7 @@ impl ManagedMirror {
         let mut merge_error: Option<GitError> = None;
         let mut check_error: Option<GitError> = None;
         let mut materialized_trees: HashMap<String, PathBuf> = HashMap::new();
+        let mut sandbox_cache = SandboxCache::new();
         let mut step_counter = 0_usize;
 
         let report = rehearse_batch_pure(
@@ -210,7 +211,7 @@ impl ManagedMirror {
 
                 if requires_sandbox {
                     if let Some(config) = &cmd_cfg.sandbox {
-                        run_check_in_sandbox(config, cmd_cfg, &tool_dir, &tree_dir)
+                        sandbox_cache.run_check_in_sandbox(config, cmd_cfg, &tool_dir, &tree_dir)
                     } else {
                         CandidateCheckOutcome {
                             check: spec.name.clone(),
@@ -237,6 +238,92 @@ impl ManagedMirror {
         }
 
         Ok(report)
+    }
+
+    fn check_heads_edit_checker(
+        &self,
+        trunk_oid: &str,
+        resolved_heads: &[(u64, String)],
+        fast_checker_paths: &[String],
+    ) -> Result<Vec<bool>, GitError> {
+        const MAX_DIFF_WORKERS: usize = 16;
+
+        if fast_checker_paths.is_empty() || resolved_heads.is_empty() {
+            return Ok(vec![false; resolved_heads.len()]);
+        }
+        let max_workers = thread::available_parallelism()
+            .map(NonZeroUsize::get)
+            .unwrap_or(1)
+            .clamp(1, MAX_DIFF_WORKERS);
+        let worker_count = resolved_heads.len().min(max_workers);
+        if worker_count <= 1 {
+            return resolved_heads
+                .iter()
+                .map(|(_, oid)| {
+                    if oid == trunk_oid {
+                        return Ok(false);
+                    }
+                    let changed = self.changed_paths_from_trunk(trunk_oid, oid)?;
+                    Ok(changed
+                        .iter()
+                        .any(|p| matches_any_checker_path(p, fast_checker_paths)))
+                })
+                .collect();
+        }
+
+        let next = AtomicUsize::new(0);
+        let mut flags = vec![false; resolved_heads.len()];
+        let mut first_error: Option<GitError> = None;
+        let results: Vec<Vec<(usize, Result<bool, GitError>)>> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((_, oid)) = resolved_heads.get(idx) else {
+                            break;
+                        };
+                        let res = if oid == trunk_oid {
+                            Ok(false)
+                        } else {
+                            self.changed_paths_from_trunk(trunk_oid, oid)
+                                .map(|changed| {
+                                    changed
+                                        .iter()
+                                        .any(|p| matches_any_checker_path(p, fast_checker_paths))
+                                })
+                        };
+                        let failed = res.is_err();
+                        local.push((idx, res));
+                        if failed {
+                            break;
+                        }
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("changed-paths worker panicked"))
+                .collect()
+        });
+        for batch in results {
+            for (idx, res) in batch {
+                match res {
+                    Ok(edits) => flags[idx] = edits,
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        Ok(flags)
     }
 
     fn changed_paths_from_trunk(

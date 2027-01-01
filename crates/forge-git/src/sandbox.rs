@@ -1,5 +1,6 @@
 //! Local container execution for checks that may run candidate code.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::Read;
@@ -18,7 +19,7 @@ use crate::{NEXT_TEMP_ID, TrunkCheckCommand};
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SandboxRuntime {
     Auto,
     Docker,
@@ -283,6 +284,84 @@ fn build_container_args(
     Some(args)
 }
 
+/// Per-batch cache of local container runtime availability and inspected
+/// local image digests so repeated sandbox checks avoid redundant CLI probes.
+#[derive(Default)]
+pub struct SandboxCache {
+    engines: HashMap<SandboxRuntime, Option<Engine>>,
+    images: HashMap<(SandboxRuntime, String), Option<String>>,
+}
+
+impl SandboxCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn run_check_in_sandbox(
+        &mut self,
+        config: &SandboxConfig,
+        check: &TrunkCheckCommand,
+        tool: &Path,
+        tree: &Path,
+    ) -> CandidateCheckOutcome {
+        self.run_check_in_sandbox_with_status(config, check, tool, tree, ScratchMode::DataOnly)
+            .0
+    }
+
+    pub fn run_check_in_sandbox_with_status(
+        &mut self,
+        config: &SandboxConfig,
+        check: &TrunkCheckCommand,
+        tool: &Path,
+        tree: &Path,
+        scratch: ScratchMode,
+    ) -> (CandidateCheckOutcome, Option<u8>) {
+        let mut status = None;
+        let result = self.run_check(config, check, tool, tree, scratch, &mut status);
+        (result, status)
+    }
+
+    fn run_check(
+        &mut self,
+        config: &SandboxConfig,
+        check: &TrunkCheckCommand,
+        tool: &Path,
+        tree: &Path,
+        scratch: ScratchMode,
+        status: &mut Option<u8>,
+    ) -> CandidateCheckOutcome {
+        let engine_opt = self
+            .engines
+            .entry(config.runtime)
+            .or_insert_with(|| local_engine(config.runtime));
+        let Some(engine) = engine_opt.as_ref() else {
+            return sandbox_unavailable(check, "no supported local container runtime");
+        };
+        let image_key = (engine.kind, config.image.clone());
+        let image_opt = self
+            .images
+            .entry(image_key)
+            .or_insert_with(|| engine.image_id(&config.image));
+        let Some(image_id) = image_opt.as_deref() else {
+            return sandbox_unavailable(
+                check,
+                "sandbox needs a local Linux image with no declared volumes",
+            );
+        };
+        run_check_with_engine(engine, image_id, config, check, tool, tree, scratch, status)
+    }
+}
+
+fn sandbox_unavailable(check: &TrunkCheckCommand, diagnostic: &str) -> CandidateCheckOutcome {
+    outcome(
+        check,
+        CheckVerdict::NotEvaluated,
+        Some(NotEvaluatedReason::SandboxUnavailable),
+        false,
+        Some(diagnostic.to_owned()),
+    )
+}
+
 /// Evaluate a check inside a fresh container, or report why it could not run.
 /// The operator must provide trusted checkout paths and a trusted image.
 pub fn run_check_in_sandbox(
@@ -316,27 +395,38 @@ fn run_check(
     scratch: ScratchMode,
     status: &mut Option<u8>,
 ) -> CandidateCheckOutcome {
-    let unavailable = |diagnostic: &str| {
-        outcome(
-            check,
-            CheckVerdict::NotEvaluated,
-            Some(NotEvaluatedReason::SandboxUnavailable),
-            false,
-            Some(diagnostic.to_owned()),
-        )
-    };
     let Some(engine) = local_engine(config.runtime) else {
-        return unavailable("no supported local container runtime");
+        return sandbox_unavailable(check, "no supported local container runtime");
     };
     let Some(image_id) = engine.image_id(&config.image) else {
-        return unavailable("sandbox needs a local Linux image with no declared volumes");
+        return sandbox_unavailable(
+            check,
+            "sandbox needs a local Linux image with no declared volumes",
+        );
     };
+    run_check_with_engine(
+        &engine, &image_id, config, check, tool, tree, scratch, status,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_check_with_engine(
+    engine: &Engine,
+    image_id: &str,
+    config: &SandboxConfig,
+    check: &TrunkCheckCommand,
+    tool: &Path,
+    tree: &Path,
+    scratch: ScratchMode,
+    status: &mut Option<u8>,
+) -> CandidateCheckOutcome {
+    let unavailable = |diagnostic: &str| sandbox_unavailable(check, diagnostic);
     let name = unique_name();
     let Some(args) = build_container_args(
         engine.kind,
         (config.limits, scratch),
         &name,
-        &image_id,
+        image_id,
         check,
         tool,
         tree,
@@ -363,7 +453,7 @@ fn run_check(
         return unavailable("container creation returned no container ID");
     }
 
-    let result = run_created_container(&engine, id, check, status);
+    let result = run_created_container(engine, id, check, status);
     if engine.control(&["rm", "-f", id]).is_none() {
         *status = None;
         return outcome(
@@ -666,5 +756,39 @@ mod tests {
             }
         }
         assert_eq!(probe_sandbox_runtime(SandboxRuntime::Disabled), None);
+    }
+
+    #[test]
+    fn sandbox_cache_memoizes_runtime_availability_across_checks() {
+        let mut cache = SandboxCache::new();
+        let config = SandboxConfig {
+            runtime: SandboxRuntime::Disabled,
+            image: String::from("example:latest"),
+            limits: SandboxLimits {
+                memory_bytes: 1024 * 1024,
+                disk_bytes: 1024 * 1024,
+                processes: 16,
+            },
+        };
+        let cmd = TrunkCheckCommand {
+            spec: CandidateCheckSpec {
+                name: String::from("sandbox-check"),
+                class: CheckClass::WholeTree,
+                fast: true,
+                requires_sandbox: true,
+            },
+            program: String::from("/bin/true"),
+            args: Vec::new(),
+            checker_paths: Vec::new(),
+            timeout: Duration::from_secs(5),
+            sandbox: Some(config.clone()),
+        };
+        let first = cache.run_check_in_sandbox(&config, &cmd, Path::new("."), Path::new("."));
+        let second = cache.run_check_in_sandbox(&config, &cmd, Path::new("."), Path::new("."));
+        assert_eq!(first.verdict, CheckVerdict::NotEvaluated);
+        assert_eq!(first.reason, Some(NotEvaluatedReason::SandboxUnavailable));
+        assert_eq!(second, first);
+        assert_eq!(cache.engines.len(), 1);
+        assert!(cache.engines.contains_key(&SandboxRuntime::Disabled));
     }
 }
