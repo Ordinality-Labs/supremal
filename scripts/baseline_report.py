@@ -77,17 +77,24 @@ def stats_minutes(seconds: list[int | float]) -> dict[str, Any]:
 def _first_green(pr: dict[str, Any], stop_cap: int) -> int | None:
     """Return timestamp when all required checks first passed on any revision."""
     revisions: dict[int, int] = pr["revisions"]
+    required = set(REQUIRED)
     for index, start in sorted(revisions.items()):
         stop = min(stop_cap, revisions.get(index + 1, stop_cap))
-        latest: dict[str, dict[str, Any]] = {}
-        for check in pr["checks"][index]:
+        checks = sorted(
+            (
+                check
+                for check in pr["checks"][index]
+                if check["name"] in required and check["completed_at"] <= stop
+            ),
+            key=lambda check: check["completed_at"],
+        )
+        latest: dict[str, str] = {}
+        for i, check in enumerate(checks):
             done = check["completed_at"]
-            name = check["name"]
-            if done <= stop and (name not in latest or done > latest[name]["completed_at"]):
-                latest[name] = check
-        if all(name in latest and latest[name]["conclusion"] == "SUCCESS" for name in REQUIRED):
-            done = max(check["completed_at"] for check in latest.values())
-            if done >= start:
+            latest[check["name"]] = check["conclusion"]
+            if i + 1 < len(checks) and checks[i + 1]["completed_at"] == done:
+                continue
+            if done >= start and all(latest.get(name) == "SUCCESS" for name in REQUIRED):
                 return done
     return None
 
@@ -158,10 +165,13 @@ def compute_baseline_report(
     prs: dict[int, dict[str, Any]] = {}
     conflicts_by_pr: dict[int, list[int]] = defaultdict(list)
     reviews_seen = 0
-    last_recorded_ts = 0
+    first_recorded_ts: int | None = None
+    last_recorded_ts: int | None = None
 
     for event in ReplayClock(events):
         at = event["timestamp_ms"] // 1000
+        if first_recorded_ts is None:
+            first_recorded_ts = at
         last_recorded_ts = at
         if to_ts is not None and at > to_ts and event["kind"] != "linux_gate_snapshot":
             continue
@@ -218,13 +228,23 @@ def compute_baseline_report(
         else:
             raise ValueError(f"unexpected event kind: {kind}")
 
-    if (not prs and not main_events) or (from_ts is not None and from_ts > last_recorded_ts):
+    if (
+        first_recorded_ts is None
+        or last_recorded_ts is None
+        or (not prs and not main_events)
+        or (from_ts is not None and from_ts > last_recorded_ts)
+        or (to_ts is not None and to_ts < first_recorded_ts)
+    ):
         raise ValueError("no events found in the selected range")
 
-    effective_end = to_ts if to_ts is not None else last_recorded_ts
-    effective_start = from_ts if from_ts is not None else (
-        main_events[0][0] if main_events else min(p["opened"] for p in prs.values())
+    effective_end = min(to_ts, last_recorded_ts) if to_ts is not None else last_recorded_ts
+    effective_start = (
+        max(from_ts, first_recorded_ts)
+        if from_ts is not None
+        else (main_events[0][0] if main_events else min(p["opened"] for p in prs.values()))
     )
+    if effective_start > effective_end:
+        raise ValueError("no events found in the selected range")
 
     ratchet_spans, red_spans, either_spans = _build_trunk_spans(
         main_events, linux_gate, effective_end
@@ -430,6 +450,18 @@ def compute_baseline_report(
         refresh_reasons[reason] = refresh_reasons.get(reason, 0) + 1
     unnecessary = [row for row in recorded_refreshes if row["reason"] == "clean_text_merge"]
 
+    window_data: dict[str, Any] = {
+        "from": fmt_utc(effective_start),
+        "to": fmt_utc(effective_end),
+        "days": round(range_days, 2),
+        "main_commits": len(main_in_range),
+        "main_span_hours": round(main_span / 3600.0, 1),
+    }
+    if from_ts is not None:
+        window_data["requested_from"] = fmt_utc(from_ts)
+    if to_ts is not None:
+        window_data["requested_to"] = fmt_utc(to_ts)
+
     data = {
         "branch_refreshes": {
             "recorded_made": len(recorded_refreshes),
@@ -441,13 +473,7 @@ def compute_baseline_report(
                       "queue proximity or incident state. Commit time stands in for push time.",
         },
         "source": source,
-        "window": {
-            "from": fmt_utc(effective_start),
-            "to": fmt_utc(effective_end),
-            "days": round(range_days, 2),
-            "main_commits": len(main_in_range),
-            "main_span_hours": round(main_span / 3600.0, 1),
-        },
+        "window": window_data,
         "volume": {
             "landed_prs": len(landed_records),
             "landings_per_day_window": landings_per_day_window,

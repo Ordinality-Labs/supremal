@@ -224,6 +224,119 @@ class BaselineReportTests(unittest.TestCase):
                 self.assertEqual(verified["median_minutes"], 2.0)
                 self.assertEqual(ttvl[f"unverified_at_end_{mode}"], 1)
 
+    def test_date_filter_clamps_end_to_recorded_span_on_fixture(self):
+        from_ts = parse_iso_utc("2026-12-30", end_of_day=False)
+        to_ts = parse_iso_utc("2026-12-30", end_of_day=True)
+        d = compute_baseline_report(read_events(WINDOW), from_ts=from_ts, to_ts=to_ts)["data"]
+
+        self.assertEqual(d["window"]["from"], "2026-12-30T00:00:00Z")
+        self.assertEqual(d["window"]["to"], "2026-12-30T18:07:08Z")
+        self.assertEqual(d["window"]["requested_from"], "2026-12-30T00:00:00Z")
+        self.assertEqual(d["window"]["requested_to"], "2026-12-30T23:59:59Z")
+        self.assertEqual(d["window"]["days"], 0.75)
+        self.assertEqual(d["window"]["main_span_hours"], 18.1)
+        self.assertEqual(d["trunk"]["ratchet_broken_percent"], 72)
+        self.assertEqual(d["trunk"]["linux_gate_red_percent"], 50)
+        self.assertEqual(d["trunk"]["either_broken_percent"], 78)
+
+    def test_date_filter_clamps_both_bounds_to_recorded_span_on_fixture(self):
+        from_ts = parse_iso_utc("2026-12-28", end_of_day=False)
+        to_ts = parse_iso_utc("2026-12-30", end_of_day=True)
+        d = compute_baseline_report(read_events(WINDOW), from_ts=from_ts, to_ts=to_ts)["data"]
+
+        self.assertEqual(d["window"]["from"], "2026-12-28T00:19:29Z")
+        self.assertEqual(d["window"]["to"], "2026-12-30T18:07:08Z")
+        self.assertEqual(d["window"]["requested_from"], "2026-12-28T00:00:00Z")
+        self.assertEqual(d["window"]["requested_to"], "2026-12-30T23:59:59Z")
+        self.assertEqual(d["window"]["days"], 2.74)
+        self.assertEqual(d["volume"]["landed_prs"], 200)
+        self.assertEqual(d["volume"]["landings_per_day_window"], 73.0)
+
+    def test_report_rejects_empty_and_disjoint_ranges_and_handles_boundary_equality(self):
+        t0 = parse_iso_utc("2026-12-29")
+        events = [
+            _ev(0, t0, "pr_opened", number=1),
+            _ev(1, t0 + 120, "pr_landed", number=1),
+        ]
+
+        with self.assertRaisesRegex(ValueError, "no events found in the selected range"):
+            compute_baseline_report([])
+
+        for kwargs in (
+            {"to_ts": t0 - 1},
+            {"from_ts": t0 - 120, "to_ts": t0 - 1},
+            {"from_ts": t0 + 121},
+            {"from_ts": t0 + 100, "to_ts": t0 + 50},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, "no events found in the selected range"):
+                    compute_baseline_report(events, **kwargs)
+
+        at_start = compute_baseline_report(events, from_ts=t0 - 60, to_ts=t0)["data"]
+        self.assertEqual(at_start["window"]["from"], "2026-12-29T00:00:00Z")
+        self.assertEqual(at_start["window"]["to"], "2026-12-29T00:00:00Z")
+        self.assertEqual(at_start["unmerged"]["open"]["count"], 1)
+
+        at_end = compute_baseline_report(events, from_ts=t0 + 120, to_ts=t0 + 240)["data"]
+        self.assertEqual(at_end["window"]["from"], "2026-12-29T00:02:00Z")
+        self.assertEqual(at_end["window"]["to"], "2026-12-29T00:02:00Z")
+        self.assertEqual(at_end["volume"]["landed_prs"], 1)
+
+    def test_first_green_ignores_non_required_checks_and_post_green_reruns(self):
+        t0 = parse_iso_utc("2026-12-29T00:00:00Z")
+        events = [
+            _ev(0, t0, "pr_opened", number=1),
+            _ev(1, t0, "revision", number=1, index=0, oid="p1r0", committed_at=t0),
+        ]
+        seq = 2
+        # All REQUIRED checks pass by t0 + 600.
+        for offset, name in enumerate(REQUIRED):
+            done = t0 + 300 + (300 if offset == len(REQUIRED) - 1 else 0)
+            events.append(
+                _ev(seq, done, "pr_check", number=1, index=0, name=name, conclusion="SUCCESS", completed_at=done)
+            )
+            seq += 1
+        # A slower optional non-required check finishes later (and even fails), and a
+        # required check is re-run after first green; neither should shift first_green.
+        events.extend([
+            _ev(
+                seq,
+                t0 + 900,
+                "pr_check",
+                number=1,
+                index=0,
+                name="optional-docs-preview",
+                conclusion="FAILURE",
+                completed_at=t0 + 900,
+            ),
+            _ev(
+                seq + 1,
+                t0 + 1200,
+                "pr_check",
+                number=1,
+                index=0,
+                name=REQUIRED[0],
+                conclusion="SUCCESS",
+                completed_at=t0 + 1200,
+            ),
+            _ev(
+                seq + 2,
+                t0 + 1500,
+                "pr_check",
+                number=1,
+                index=0,
+                name=REQUIRED[1],
+                conclusion="FAILURE",
+                completed_at=t0 + 1500,
+            ),
+            _ev(seq + 3, t0 + 1800, "pr_landed", number=1),
+        ])
+
+        d = compute_baseline_report(events)["data"]
+        # First green at t0+600, landed at t0+1800 -> 20.0 minutes (not 10.0m or None).
+        self.assertEqual(d["time_to_verified_landing"]["first_green_to_merge"]["count"], 1)
+        self.assertEqual(d["time_to_verified_landing"]["first_green_to_merge"]["median_minutes"], 20.0)
+
 
 if __name__ == "__main__":
     unittest.main()
