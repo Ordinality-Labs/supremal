@@ -251,7 +251,8 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchedRunRecor
 mod tests {
     use super::*;
     use crate::migrations::{
-        HOSTED_REPOS_SCHEMA_VERSION, RESULT_APPLICABILITY_SCHEMA_VERSION, read_user_version,
+        CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION, RESULT_APPLICABILITY_SCHEMA_VERSION,
+        read_user_version,
     };
     use crate::tests::{cleanup, temp_db};
     use rusqlite::Connection;
@@ -367,8 +368,8 @@ mod tests {
     }
 
     #[test]
-    fn migration_twenty_four_persists_baseline_run_ids_and_preserves_readonly_v23() {
-        let db = temp_db("dispatched-runs-v24");
+    fn migration_twenty_five_persists_baseline_run_ids_and_preserves_readonly_v24() {
+        let db = temp_db("dispatched-runs-v25");
         let old = SqliteStore::open(&db).unwrap();
         old.conn
             .execute_batch(
@@ -399,8 +400,8 @@ mod tests {
                      'refs/heads/feat', 'legacy-sha', 'ord-local', 'ord-local', 4001, 'dispatched',
                      1000, 1000
                  );
-                 DELETE FROM schema_migrations WHERE version >= 24;
-                 PRAGMA user_version = 23;",
+                 DELETE FROM schema_migrations WHERE version >= 25;
+                 PRAGMA user_version = 24;",
             )
             .unwrap();
         drop(old);
@@ -408,7 +409,7 @@ mod tests {
         let readonly = SqliteStore::open_readonly(&db).unwrap();
         assert_eq!(
             readonly.schema_version().unwrap(),
-            HOSTED_REPOS_SCHEMA_VERSION
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION
         );
         let legacy = readonly
             .get_dispatched_run("legacy-dispatch")
@@ -435,7 +436,7 @@ mod tests {
         let conn = Connection::open(&db).unwrap();
         assert_eq!(
             read_user_version(&conn).unwrap(),
-            HOSTED_REPOS_SCHEMA_VERSION
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION
         );
         drop(conn);
 
@@ -444,12 +445,12 @@ mod tests {
             store.schema_version().unwrap(),
             crate::CURRENT_SCHEMA_VERSION
         );
-        let backup = crate::backup_path_for(&db, HOSTED_REPOS_SCHEMA_VERSION);
+        let backup = crate::backup_path_for(&db, CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION);
         assert!(backup.exists());
         let backup_conn = Connection::open(&backup).unwrap();
         assert_eq!(
             read_user_version(&backup_conn).unwrap(),
-            HOSTED_REPOS_SCHEMA_VERSION
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION
         );
         drop(backup_conn);
 
