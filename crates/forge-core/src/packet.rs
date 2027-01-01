@@ -108,6 +108,7 @@ pub struct PacketInput {
     pub pr_body: Option<String>,
     pub branch_name: Option<String>,
     pub change_text: Option<String>,
+    pub evidence_age_ms: u64,
 }
 
 impl PacketInput {
@@ -130,6 +131,7 @@ impl PacketInput {
             pr_body: None,
             branch_name: None,
             change_text: None,
+            evidence_age_ms: 0,
         }
     }
 }
@@ -148,6 +150,7 @@ pub struct WorkPacket {
     pub limits: PacketLimits,
     pub do_not_push: bool,
     pub do_not: Vec<&'static str>,
+    pub evidence_age_ms: u64,
     pub untrusted_context: Vec<UntrustedField>,
 }
 
@@ -248,6 +251,7 @@ pub fn build_packet(input: &PacketInput, max_log_bytes: usize) -> Result<WorkPac
         limits: input.limits,
         do_not_push,
         do_not,
+        evidence_age_ms: input.evidence_age_ms,
         untrusted_context,
     })
 }

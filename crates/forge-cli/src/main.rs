@@ -353,8 +353,10 @@ fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
     if json {
         println!("{}", views::why(raw_change));
     } else {
+        let response = views::why(raw_change);
+        let age_ms = response["data"]["evidence_age_ms"].as_u64().unwrap_or(0);
         println!(
-            "Change {}: unknown (data_missing_or_stale — no observations recorded yet).",
+            "Change {}: unknown (data_missing_or_stale — no observations recorded yet, evidence_age_ms: {age_ms}).",
             redact_secrets(raw_change)
         );
     }

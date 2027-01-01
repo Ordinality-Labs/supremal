@@ -897,4 +897,51 @@ mod tests {
         assert!(packet.contains(r#""source":"change_id","truncated":true,"text":"pr-""#));
         assert!(!packet.contains("BAD"));
     }
+
+    #[test]
+    fn mcp_why_and_packet_emit_evidence_age_ms_matching_schemas() {
+        let why_schema: Value =
+            serde_json::from_str(include_str!("../../../docs/schemas/why.schema.json")).unwrap();
+        assert_eq!(
+            why_schema["properties"]["data"]["properties"]["evidence_age_ms"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            why_schema["properties"]["data"]["properties"]["evidence_age_ms"]["minimum"],
+            0
+        );
+
+        let why_raw = dispatch_tool(
+            "forge_why",
+            r#"{"params":{"arguments":{"change":"pr-42"}}}"#,
+        )
+        .unwrap();
+        let why: Value = serde_json::from_str(&why_raw).unwrap();
+        assert_eq!(why["schema"], "ordinality.forge.v1");
+        assert_eq!(why["command"], "why");
+        assert_eq!(why["ok"], true);
+        assert!(why["data"]["evidence_age_ms"].is_u64());
+        assert_eq!(why["data"]["evidence_age_ms"], 0);
+
+        let packet_schema: Value =
+            serde_json::from_str(include_str!("../../../docs/schemas/packet.schema.json")).unwrap();
+        assert!(
+            packet_schema["$defs"]["packet"]["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field == "evidence_age_ms")
+        );
+
+        let packet_raw = dispatch_tool(
+            "forge_packet",
+            r#"{"params":{"arguments":{"change":"pr-42","evidence_age_ms":12500}}}"#,
+        )
+        .unwrap();
+        let packet: Value = serde_json::from_str(&packet_raw).unwrap();
+        assert_eq!(packet["schema"], "ordinality.forge.v1");
+        assert_eq!(packet["command"], "packet");
+        assert_eq!(packet["ok"], true);
+        assert_eq!(packet["data"]["evidence_age_ms"], 12_500);
+    }
 }

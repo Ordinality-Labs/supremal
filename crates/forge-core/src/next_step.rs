@@ -160,6 +160,7 @@ pub struct ChangeState<'a> {
     pub queue_position: Option<u32>,
     pub normal_duration_ms: Option<u64>,
     pub evidence_age_ms: u64,
+    pub max_evidence_age_ms: Option<u64>,
 }
 
 impl ChangeState<'_> {
@@ -188,6 +189,7 @@ impl ChangeState<'_> {
         queue_position: None,
         normal_duration_ms: None,
         evidence_age_ms: 0,
+        max_evidence_age_ms: None,
     };
 }
 
@@ -230,7 +232,11 @@ const fn from_rule<'a>(
 
 /// Return the single first-matching rule from [`NEXT_STEP_TABLE`] for `state`.
 pub const fn decide_next_step<'a>(state: &ChangeState<'a>) -> NextStepDecision<'a> {
-    let (idx, evidence) = if state.data_missing_or_stale {
+    let evidence_stale = match state.max_evidence_age_ms {
+        Some(limit) => state.evidence_age_ms > limit,
+        None => false,
+    };
+    let (idx, evidence) = if state.data_missing_or_stale || evidence_stale {
         (
             0,
             NextStepEvidence::MissingOrStale {
@@ -522,5 +528,60 @@ mod tests {
         );
         assert_eq!(DECISION.evidence_age_ms, 500);
         const { assert!(DECISION.do_not_push) };
+    }
+
+    #[test]
+    fn evidence_age_exceeding_max_limit_returns_unknown_even_when_own_check_failed() {
+        let d = decide_next_step(&ChangeState {
+            data_missing_or_stale: false,
+            missing_source: Some("github_checks"),
+            missing_since: Some("2026-04-01T10:00:00Z"),
+            own_check_failed_while_trunk_passes: true,
+            failing_job: Some("check (linux)"),
+            repro_command: Some("cargo test"),
+            evidence_age_ms: 300_001,
+            max_evidence_age_ms: Some(300_000),
+            ..ChangeState::EMPTY
+        });
+        assert_eq!(d.rule_order, 1);
+        assert_eq!(d.step, NextStep::Unknown);
+        assert_eq!(d.reason_code, "data_missing_or_stale");
+        assert_eq!(d.actor, Actor::None);
+        assert_eq!(
+            d.evidence,
+            NextStepEvidence::MissingOrStale {
+                source: Some("github_checks"),
+                since: Some("2026-04-01T10:00:00Z"),
+            }
+        );
+        assert_eq!(d.evidence_age_ms, 300_001);
+        assert!(!d.do_not_push);
+    }
+
+    #[test]
+    fn evidence_age_at_or_below_max_limit_uses_normal_rule() {
+        let at_limit = decide_next_step(&ChangeState {
+            data_missing_or_stale: false,
+            own_check_failed_while_trunk_passes: true,
+            failing_job: Some("check (linux)"),
+            evidence_age_ms: 300_000,
+            max_evidence_age_ms: Some(300_000),
+            ..ChangeState::EMPTY
+        });
+        assert_eq!(at_limit.rule_order, 2);
+        assert_eq!(at_limit.step, NextStep::Repair);
+        assert_eq!(at_limit.reason_code, "own_check_failed");
+        assert_eq!(at_limit.evidence_age_ms, 300_000);
+
+        let no_limit = decide_next_step(&ChangeState {
+            data_missing_or_stale: false,
+            own_check_failed_while_trunk_passes: true,
+            evidence_age_ms: u64::MAX,
+            max_evidence_age_ms: None,
+            ..ChangeState::EMPTY
+        });
+        assert_eq!(no_limit.rule_order, 2);
+        assert_eq!(no_limit.step, NextStep::Repair);
+        assert_eq!(no_limit.evidence_age_ms, u64::MAX);
     }
 }

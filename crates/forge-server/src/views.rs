@@ -40,7 +40,8 @@ pub fn why(change: &str) -> Value {
         true,
         json!({
             "change": redact_secrets(change), "step": "unknown",
-            "reason_code": "data_missing_or_stale", "do_not_push": false
+            "reason_code": "data_missing_or_stale", "do_not_push": false,
+            "evidence_age_ms": 0
         }),
     )
 }

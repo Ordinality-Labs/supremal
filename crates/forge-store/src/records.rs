@@ -217,6 +217,54 @@ pub struct ActionLogEntry {
     pub entry: NewActionLogEntry,
 }
 
+/// Health state of the most recent sync attempt for an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SyncState {
+    Ok,
+    Failed,
+    Partial,
+    Denied,
+    RateLimited,
+}
+
+impl SyncState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+            Self::Partial => "partial",
+            Self::Denied => "denied",
+            Self::RateLimited => "rate_limited",
+        }
+    }
+
+    /// Parse a canonical sync state string.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ok" => Some(Self::Ok),
+            "failed" => Some(Self::Failed),
+            "partial" => Some(Self::Partial),
+            "denied" => Some(Self::Denied),
+            "rate_limited" => Some(Self::RateLimited),
+            _ => None,
+        }
+    }
+}
+
+/// Per-source sync watermark tracking when an object was last verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncWatermark {
+    pub provider: String,
+    pub instance: String,
+    pub account: String,
+    pub native_id: String,
+    pub last_verified_at_ms: Option<i64>,
+    pub last_observation_seq: Option<i64>,
+    pub sync_state: SyncState,
+    pub last_attempt_at_ms: i64,
+    pub last_error: Option<String>,
+}
+
 /// Compute a lowercase hex SHA-256 digest of `bytes` without external crates.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hash = crate::sha256::Sha256::new();

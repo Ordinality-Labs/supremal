@@ -167,9 +167,10 @@ fn milestones(change: &ChangeExplanation) -> String {
 pub fn render_change_text(change: &ChangeExplanation) -> String {
     let id = clean(&change.change_id);
     let mut out = format!(
-        "Change {}: {}\n{}\n",
+        "Change {}: {}\nEvidence age: {}ms\n{}\n",
         id.trim(),
         change.summary,
+        change.evidence_age_ms,
         milestones(change)
     );
     for (label, seconds) in duration_rows(change.state_durations) {

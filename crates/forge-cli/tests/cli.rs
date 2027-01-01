@@ -602,6 +602,47 @@ fn why_rejects_extra_change_identifiers() {
 }
 
 #[test]
+fn why_emits_evidence_age_ms_in_text_and_json_matching_schema() {
+    let text = run(&["why", "pr-42"]);
+    assert_eq!(text.status.code(), Some(0));
+    let text_out = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text_out.contains("evidence_age_ms: 0"),
+        "expected evidence_age_ms in text output, got: {text_out}"
+    );
+
+    let json = run(&["why", "pr-42", "--json"]);
+    assert_eq!(json.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../../docs/schemas/why.schema.json")).unwrap();
+    assert_eq!(body["schema"], schema["properties"]["schema"]["const"]);
+    assert_eq!(body["command"], schema["properties"]["command"]["const"]);
+    assert_eq!(body["ok"], true);
+    let data = body["data"].as_object().unwrap();
+    assert!(
+        schema["properties"]["data"]["properties"]
+            .as_object()
+            .unwrap()
+            .contains_key("evidence_age_ms")
+    );
+    assert_eq!(data.get("change").and_then(|v| v.as_str()), Some("pr-42"));
+    assert_eq!(data.get("step").and_then(|v| v.as_str()), Some("unknown"));
+    assert_eq!(
+        data.get("reason_code").and_then(|v| v.as_str()),
+        Some("data_missing_or_stale")
+    );
+    assert_eq!(
+        data.get("do_not_push").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        data.get("evidence_age_ms").and_then(|v| v.as_u64()),
+        Some(0)
+    );
+}
+
+#[test]
 fn why_replays_to_json_and_html_and_reports_unreadable_events() {
     let fixture = concat!(
         env!("CARGO_MANIFEST_DIR"),

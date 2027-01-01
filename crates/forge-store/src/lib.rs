@@ -45,7 +45,8 @@ pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
 pub use records::{
     ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
-    Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,
+    Observation, ObservationInput, RateBudgetRecord, RecordKind, SyncState, SyncWatermark,
+    ViewMeta, sha256_hex,
 };
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
@@ -254,19 +255,33 @@ impl SqliteStore {
         }
 
         let tx = self.conn.transaction()?;
-        let latest_digest: Option<String> = tx
+        let latest: Option<(i64, String)> = tx
             .query_row(
-                "SELECT payload_digest
+                "SELECT seq, payload_digest
                    FROM observations
                   WHERE provider = ?1 AND instance = ?2 AND account = ?3 AND native_id = ?4
                   ORDER BY seq DESC
                   LIMIT 1",
                 params![obs.provider, obs.instance, obs.account, obs.native_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
 
-        if latest_digest.as_deref() == Some(obs.payload_digest.as_str()) {
+        if let Some((latest_seq, latest_digest)) = latest
+            && latest_digest == obs.payload_digest
+        {
+            upsert_sync_watermark_ok(
+                &tx,
+                &obs.provider,
+                &obs.instance,
+                &obs.account,
+                &obs.native_id,
+                obs.observed_at_ms,
+                latest_seq,
+            )?;
+            checkpoint(WriteBoundary::Prepared)?;
+            tx.commit()?;
+            checkpoint(WriteBoundary::Durable)?;
             return Ok(None);
         }
 
@@ -286,6 +301,15 @@ impl SqliteStore {
             ],
         )?;
         let seq = tx.last_insert_rowid();
+        upsert_sync_watermark_ok(
+            &tx,
+            &obs.provider,
+            &obs.instance,
+            &obs.account,
+            &obs.native_id,
+            obs.observed_at_ms,
+            seq,
+        )?;
         checkpoint(WriteBoundary::Prepared)?;
         tx.commit()?;
         checkpoint(WriteBoundary::Durable)?;
@@ -710,6 +734,135 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
+    /// Record a sync outcome (`ok`, `failed`, `partial`, `denied`, or `rate_limited`)
+    /// on `sync_watermarks` for `(provider, instance, account, native_id)`.
+    ///
+    /// Non-`Ok` outcomes preserve any existing `last_verified_at_ms` and
+    /// `last_observation_seq` so callers can still compute accurate evidence age
+    /// from the last successful verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_sync_outcome(
+        &mut self,
+        provider: &str,
+        instance: &str,
+        account: &str,
+        native_id: &str,
+        sync_state: SyncState,
+        attempted_at_ms: i64,
+        detail: Option<&str>,
+    ) -> Result<(), StoreError> {
+        if provider.is_empty() || instance.is_empty() || account.is_empty() || native_id.is_empty()
+        {
+            return Err(StoreError::InvalidInput(
+                "sync watermark identity fields must not be empty".to_owned(),
+            ));
+        }
+        if sync_state == SyncState::Ok {
+            self.conn.execute(
+                "INSERT INTO sync_watermarks
+                    (provider, instance, account, native_id, last_verified_at_ms,
+                     last_observation_seq, sync_state, last_attempt_at_ms, last_error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'ok', ?5, NULL)
+                 ON CONFLICT(provider, instance, account, native_id) DO UPDATE SET
+                    last_verified_at_ms = CASE
+                        WHEN sync_watermarks.last_verified_at_ms IS NULL THEN excluded.last_verified_at_ms
+                        ELSE MAX(sync_watermarks.last_verified_at_ms, excluded.last_verified_at_ms)
+                    END,
+                    sync_state = 'ok',
+                    last_attempt_at_ms = MAX(sync_watermarks.last_attempt_at_ms, excluded.last_attempt_at_ms),
+                    last_error = NULL",
+                params![provider, instance, account, native_id, attempted_at_ms],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO sync_watermarks
+                    (provider, instance, account, native_id, last_verified_at_ms,
+                     last_observation_seq, sync_state, last_attempt_at_ms, last_error)
+                 VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7)
+                 ON CONFLICT(provider, instance, account, native_id) DO UPDATE SET
+                    sync_state = excluded.sync_state,
+                    last_attempt_at_ms = MAX(sync_watermarks.last_attempt_at_ms, excluded.last_attempt_at_ms),
+                    last_error = excluded.last_error",
+                params![
+                    provider,
+                    instance,
+                    account,
+                    native_id,
+                    sync_state.as_str(),
+                    attempted_at_ms,
+                    detail,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Read the persisted sync watermark for a single object identity.
+    ///
+    /// Returns `Ok(None)` when no watermark exists or when reading a pre-v24
+    /// database in read-only mode.
+    pub fn get_sync_watermark(
+        &self,
+        provider: &str,
+        instance: &str,
+        account: &str,
+        native_id: &str,
+    ) -> Result<Option<SyncWatermark>, StoreError> {
+        if self.schema_version()? < migrations::SYNC_WATERMARKS_SCHEMA_VERSION {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT provider, instance, account, native_id, last_verified_at_ms,
+                        last_observation_seq, sync_state, last_attempt_at_ms, last_error
+                   FROM sync_watermarks
+                  WHERE provider = ?1 AND instance = ?2 AND account = ?3 AND native_id = ?4",
+                params![provider, instance, account, native_id],
+                sync_watermark_row,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// List sync watermarks for a source scope `(provider, instance, account)`,
+    /// ordered by `native_id ASC`.
+    pub fn list_sync_watermarks_for_scope(
+        &self,
+        provider: &str,
+        instance: &str,
+        account: &str,
+    ) -> Result<Vec<SyncWatermark>, StoreError> {
+        if self.schema_version()? < migrations::SYNC_WATERMARKS_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT provider, instance, account, native_id, last_verified_at_ms,
+                    last_observation_seq, sync_state, last_attempt_at_ms, last_error
+               FROM sync_watermarks
+              WHERE provider = ?1 AND instance = ?2 AND account = ?3
+              ORDER BY native_id ASC",
+        )?;
+        let rows = stmt.query_map(params![provider, instance, account], sync_watermark_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// List all persisted sync watermarks ordered by object identity.
+    pub fn list_sync_watermarks(&self) -> Result<Vec<SyncWatermark>, StoreError> {
+        if self.schema_version()? < migrations::SYNC_WATERMARKS_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT provider, instance, account, native_id, last_verified_at_ms,
+                    last_observation_seq, sync_state, last_attempt_at_ms, last_error
+               FROM sync_watermarks
+              ORDER BY provider ASC, instance ASC, account ASC, native_id ASC",
+        )?;
+        let rows = stmt.query_map([], sync_watermark_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Run SQLite's `PRAGMA integrity_check` and return `Ok(true)` if `"ok"`.
     pub fn integrity_check(&self) -> Result<bool, StoreError> {
         let result: String = self
@@ -749,6 +902,63 @@ fn read_view_meta(conn: &Connection) -> Result<Option<ViewMeta>, StoreError> {
             },
         )
         .optional()?)
+}
+
+fn upsert_sync_watermark_ok(
+    conn: &Connection,
+    provider: &str,
+    instance: &str,
+    account: &str,
+    native_id: &str,
+    verified_at_ms: i64,
+    observation_seq: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO sync_watermarks
+            (provider, instance, account, native_id, last_verified_at_ms,
+             last_observation_seq, sync_state, last_attempt_at_ms, last_error)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ok', ?5, NULL)
+         ON CONFLICT(provider, instance, account, native_id) DO UPDATE SET
+            last_verified_at_ms = CASE
+                WHEN sync_watermarks.last_verified_at_ms IS NULL THEN excluded.last_verified_at_ms
+                ELSE MAX(sync_watermarks.last_verified_at_ms, excluded.last_verified_at_ms)
+            END,
+            last_observation_seq = excluded.last_observation_seq,
+            sync_state = 'ok',
+            last_attempt_at_ms = MAX(sync_watermarks.last_attempt_at_ms, excluded.last_attempt_at_ms),
+            last_error = NULL",
+        params![
+            provider,
+            instance,
+            account,
+            native_id,
+            verified_at_ms,
+            observation_seq,
+        ],
+    )?;
+    Ok(())
+}
+
+fn sync_watermark_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncWatermark> {
+    let raw_state: String = row.get(6)?;
+    let sync_state = SyncState::parse(&raw_state).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            6,
+            rusqlite::types::Type::Text,
+            format!("unknown sync_state: {raw_state}").into(),
+        )
+    })?;
+    Ok(SyncWatermark {
+        provider: row.get(0)?,
+        instance: row.get(1)?,
+        account: row.get(2)?,
+        native_id: row.get(3)?,
+        last_verified_at_ms: row.get(4)?,
+        last_observation_seq: row.get(5)?,
+        sync_state,
+        last_attempt_at_ms: row.get(7)?,
+        last_error: row.get(8)?,
+    })
 }
 
 fn action_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActionRecord> {
@@ -1375,6 +1585,238 @@ mod tests {
         assert!(reader.integrity_check().unwrap());
 
         drop(reader);
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn deduplicated_append_advances_sync_watermark_without_adding_observation_rows() {
+        let db = temp_db("watermark-dedup");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        let seq = store
+            .append_observation(&obs("pr/42", r#"{"state":"open"}"#, 1_000))
+            .unwrap();
+        assert_eq!(seq, Some(1));
+        assert_eq!(store.observation_count().unwrap(), 1);
+
+        let first = store
+            .get_sync_watermark("github", "github.com", "acct-1", "pr/42")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.last_verified_at_ms, Some(1_000));
+        assert_eq!(first.last_observation_seq, Some(1));
+        assert_eq!(first.sync_state, SyncState::Ok);
+        assert_eq!(first.last_attempt_at_ms, 1_000);
+        assert_eq!(first.last_error, None);
+
+        // Identical payload at a newer timestamp must deduplicate observations
+        // while advancing last_verified_at_ms in sync_watermarks.
+        let dup = store
+            .append_observation(&obs("pr/42", r#"{"state":"open"}"#, 7_200_000))
+            .unwrap();
+        assert_eq!(dup, None);
+        assert_eq!(store.observation_count().unwrap(), 1);
+
+        let second = store
+            .get_sync_watermark("github", "github.com", "acct-1", "pr/42")
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.last_verified_at_ms, Some(7_200_000));
+        assert_eq!(second.last_observation_seq, Some(1));
+        assert_eq!(second.sync_state, SyncState::Ok);
+        assert_eq!(second.last_attempt_at_ms, 7_200_000);
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn sync_outcomes_preserve_last_verified_at_ms_and_scope_queries_filter_cleanly() {
+        let db = temp_db("watermark-outcomes");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        let seq = store
+            .append_observation(&obs("pr/10", r#"{"v":1}"#, 5_000))
+            .unwrap()
+            .unwrap();
+
+        for (state, ts, detail) in [
+            (SyncState::Failed, 6_000, Some("connection reset")),
+            (SyncState::Partial, 7_000, Some("page 2 timed out")),
+            (SyncState::Denied, 8_000, Some("403 forbidden")),
+            (SyncState::RateLimited, 9_000, Some("429 retry-after 60s")),
+        ] {
+            store
+                .record_sync_outcome("github", "github.com", "acct-1", "pr/10", state, ts, detail)
+                .unwrap();
+            let wm = store
+                .get_sync_watermark("github", "github.com", "acct-1", "pr/10")
+                .unwrap()
+                .unwrap();
+            assert_eq!(wm.last_verified_at_ms, Some(5_000));
+            assert_eq!(wm.last_observation_seq, Some(seq));
+            assert_eq!(wm.sync_state, state);
+            assert_eq!(wm.last_attempt_at_ms, ts);
+            assert_eq!(wm.last_error.as_deref(), detail);
+        }
+
+        // Unseen object recorded as denied has no last_verified_at_ms yet.
+        store
+            .record_sync_outcome(
+                "github",
+                "github.com",
+                "acct-1",
+                "pr/99",
+                SyncState::Denied,
+                9_500,
+                Some("missing scope"),
+            )
+            .unwrap();
+        let unseen = store
+            .get_sync_watermark("github", "github.com", "acct-1", "pr/99")
+            .unwrap()
+            .unwrap();
+        assert_eq!(unseen.last_verified_at_ms, None);
+        assert_eq!(unseen.last_observation_seq, None);
+        assert_eq!(unseen.sync_state, SyncState::Denied);
+
+        // Separate scope is isolated by list_sync_watermarks_for_scope.
+        store
+            .record_sync_outcome(
+                "gitlab",
+                "gitlab.com",
+                "acct-2",
+                "mr/1",
+                SyncState::RateLimited,
+                10_000,
+                None,
+            )
+            .unwrap();
+        let gh_scope = store
+            .list_sync_watermarks_for_scope("github", "github.com", "acct-1")
+            .unwrap();
+        assert_eq!(gh_scope.len(), 2);
+        assert_eq!(gh_scope[0].native_id, "pr/10");
+        assert_eq!(gh_scope[1].native_id, "pr/99");
+        assert_eq!(store.list_sync_watermarks().unwrap().len(), 3);
+
+        // Subsequent deduplicated poll restores SyncState::Ok and clears error.
+        assert_eq!(
+            store
+                .append_observation(&obs("pr/10", r#"{"v":1}"#, 12_000))
+                .unwrap(),
+            None
+        );
+        let recovered = store
+            .get_sync_watermark("github", "github.com", "acct-1", "pr/10")
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.last_verified_at_ms, Some(12_000));
+        assert_eq!(recovered.last_observation_seq, Some(seq));
+        assert_eq!(recovered.sync_state, SyncState::Ok);
+        assert_eq!(recovered.last_error, None);
+
+        // Empty identity fields are rejected.
+        let err = store
+            .record_sync_outcome(
+                "",
+                "github.com",
+                "acct-1",
+                "pr/10",
+                SyncState::Failed,
+                1,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidInput(_)));
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn clear_views_and_rebuild_views_preserve_sync_watermarks_and_match_view_rows() {
+        let db = temp_db("watermark-rebuild");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        store
+            .append_observation(&obs("pr/1", r#"{"state":"open"}"#, 1_000))
+            .unwrap();
+        store
+            .append_observation(&obs("pr/1", r#"{"state":"open"}"#, 5_000))
+            .unwrap();
+        store
+            .record_sync_outcome(
+                "github",
+                "github.com",
+                "acct-1",
+                "pr/2",
+                SyncState::RateLimited,
+                6_000,
+                Some("quota"),
+            )
+            .unwrap();
+
+        let project = |o: &Observation| {
+            vec![DerivedRecord {
+                kind: RecordKind::Proposal,
+                id: o.native_id.clone(),
+                source_seq: o.seq,
+                payload: o.payload.clone(),
+            }]
+        };
+        store.rebuild_views(1, project).unwrap();
+        let rows_before = store.list_view_records(RecordKind::Proposal).unwrap();
+        let watermarks_before = store.list_sync_watermarks().unwrap();
+        assert_eq!(rows_before.len(), 1);
+        assert_eq!(watermarks_before.len(), 2);
+
+        store.clear_views().unwrap();
+        assert!(
+            store
+                .list_view_records(RecordKind::Proposal)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.list_sync_watermarks().unwrap(), watermarks_before);
+
+        store.rebuild_views(1, project).unwrap();
+        assert_eq!(
+            store.list_view_records(RecordKind::Proposal).unwrap(),
+            rows_before
+        );
+        assert_eq!(store.list_sync_watermarks().unwrap(), watermarks_before);
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn upgrade_from_v1_backfills_sync_watermarks_and_creates_backup() {
+        let db = temp_db("v1-watermarks");
+        let mut conn = Connection::open(&db).unwrap();
+        migrations::apply_migration(&mut conn, 1).unwrap();
+        conn.execute(
+            "INSERT INTO observations (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+             VALUES ('github', 'github.com', 'acct-1', 'pr/7', 42_000, 41_000, 'dig-1', '{\"n\":7}')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, 1).exists());
+
+        let wm = store
+            .get_sync_watermark("github", "github.com", "acct-1", "pr/7")
+            .unwrap()
+            .unwrap();
+        assert_eq!(wm.last_verified_at_ms, Some(42_000));
+        assert_eq!(wm.last_observation_seq, Some(1));
+        assert_eq!(wm.sync_state, SyncState::Ok);
+
         drop(store);
         cleanup(&db);
     }

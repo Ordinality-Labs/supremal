@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = SYNC_WATERMARKS_SCHEMA_VERSION;
 
+pub const SYNC_WATERMARKS_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -496,6 +497,42 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (23);
                 PRAGMA user_version = 23;",
+            )?;
+            tx.commit()
+        }
+        SYNC_WATERMARKS_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sync_watermarks (
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    native_id TEXT NOT NULL,
+                    last_verified_at_ms INTEGER,
+                    last_observation_seq INTEGER,
+                    sync_state TEXT NOT NULL CHECK (sync_state IN ('ok', 'failed', 'partial', 'denied', 'rate_limited')),
+                    last_attempt_at_ms INTEGER NOT NULL,
+                    last_error TEXT,
+                    PRIMARY KEY (provider, instance, account, native_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_sync_watermarks_scope
+                    ON sync_watermarks (provider, instance, account);
+                INSERT OR IGNORE INTO sync_watermarks
+                    (provider, instance, account, native_id, last_verified_at_ms, last_observation_seq, sync_state, last_attempt_at_ms, last_error)
+                SELECT o.provider, o.instance, o.account, o.native_id, o.observed_at_ms, o.seq, 'ok', o.observed_at_ms, NULL
+                FROM observations o
+                INNER JOIN (
+                    SELECT provider, instance, account, native_id, MAX(seq) AS max_seq
+                    FROM observations
+                    GROUP BY provider, instance, account, native_id
+                ) latest
+                  ON o.provider = latest.provider
+                 AND o.instance = latest.instance
+                 AND o.account = latest.account
+                 AND o.native_id = latest.native_id
+                 AND o.seq = latest.max_seq;
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }

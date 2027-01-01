@@ -17,7 +17,7 @@ pub(crate) const MCP_INPUT_SCHEMA: &str = concat!(
     r#""log_excerpt":{"type":"string"},"reproduction_command":{"type":"string"},"#,
     r#""paths":{"type":"array","items":{"type":"string"}},"checks":{"type":"array","items":{"type":"string"}},"#,
     r#""other_change":{"type":"string"},"conflict_paths":{"type":"array","items":{"type":"string"}},"#,
-    r#""ord_repair_package":{"type":["object","string"]},"max_log_bytes":{"type":"integer","minimum":0},"#,
+    r#""ord_repair_package":{"type":["object","string"]},"max_log_bytes":{"type":"integer","minimum":0},"evidence_age_ms":{"type":"integer","minimum":0},"#,
     r#""limits":{"type":"object","properties":{"max_attempts":{"type":"integer","minimum":0},"#,
     r#""max_time_secs":{"type":"integer","minimum":0},"max_concurrent_repairs":{"type":"integer","minimum":0}}},"#,
     r#""repository_text":{"type":"string"},"pr_body":{"type":"string"},"branch_name":{"type":"string"},"change_text":{"type":"string"}}}"#,
@@ -114,6 +114,9 @@ fn packet_input(
     input.pr_body = string(args, "pr_body")?;
     input.branch_name = string(args, "branch_name")?;
     input.change_text = string(args, "change_text")?;
+    if let Some(age_ms) = count_u64(args, "evidence_age_ms")? {
+        input.evidence_age_ms = age_ms;
+    }
     let package = match args.get("ord_repair_package") {
         None | Some(Json::Null) => None,
         Some(Json::String(text)) => {
@@ -226,7 +229,7 @@ fn serialize(packet: &WorkPacket) -> String {
             r#""revision":{revision},"base":{base},"failure_kind":{kind},"signature":{sig},"#,
             r#""reproduction_command":{repro},"paths":{paths},"checks":{checks},"conflict":{conflict},"#,
             r#""limits":{{"max_attempts":{attempts},"max_time_secs":{time},"max_concurrent_repairs":{concurrent}}},"#,
-            r#""do_not_push":{do_not_push},"do_not":{do_not},"untrusted_context":[{context}]}}"#,
+            r#""do_not_push":{do_not_push},"do_not":{do_not},"evidence_age_ms":{evidence_age_ms},"untrusted_context":[{context}]}}"#,
         ),
         step = step,
         reason = reason,
@@ -244,6 +247,7 @@ fn serialize(packet: &WorkPacket) -> String {
         concurrent = packet.limits.max_concurrent_repairs,
         do_not_push = packet.do_not_push,
         do_not = array(packet.do_not.iter().copied()),
+        evidence_age_ms = packet.evidence_age_ms,
         context = context,
     )
 }
@@ -316,6 +320,14 @@ fn strings(args: &Object<'_>, key: &str) -> Result<Vec<String>, InputError> {
 }
 
 fn count(args: &Object<'_>, key: &str) -> Result<Option<usize>, InputError> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Json::Literal(value)) => value.parse().map(Some).map_err(|_| InputError::Invalid),
+        _ => Err(InputError::Invalid),
+    }
+}
+
+fn count_u64(args: &Object<'_>, key: &str) -> Result<Option<u64>, InputError> {
     match args.get(key) {
         None => Ok(None),
         Some(Json::Literal(value)) => value.parse().map(Some).map_err(|_| InputError::Invalid),

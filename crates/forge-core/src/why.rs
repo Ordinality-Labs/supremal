@@ -126,6 +126,7 @@ pub struct ChangeEvidence<'a> {
     pub first_green_ms: Option<u64>,
     pub incident_open: bool,
     pub stale: bool,
+    pub max_evidence_age_ms: Option<u64>,
     pub observations: Vec<RevisionObservation<'a>>,
     pub spans: Vec<StateSpan>,
     pub host_url: Option<String>,
@@ -219,6 +220,7 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
         conflicts_with_change_ahead: false,
         queued,
         evidence_age_ms,
+        max_evidence_age_ms: evidence.max_evidence_age_ms,
         ..ChangeState::EMPTY
     });
     let landed_ms = evidence.landed_ms.filter(|&at| at <= evidence.as_of_ms);

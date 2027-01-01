@@ -20,7 +20,7 @@
       "required": [
         "mode", "step", "reason_code", "target_kind", "revision", "base",
         "failure_kind", "signature", "reproduction_command", "paths", "checks",
-        "conflict", "limits", "do_not_push", "do_not", "untrusted_context"
+        "conflict", "limits", "do_not_push", "do_not", "evidence_age_ms", "untrusted_context"
       ],
       "properties": {
         "mode": { "const": "read_only" },
@@ -61,6 +61,7 @@
         },
         "do_not_push": { "type": "boolean" },
         "do_not": { "$ref": "#/$defs/textList" },
+        "evidence_age_ms": { "$ref": "#/$defs/count" },
         "untrusted_context": {
           "type": "array",
           "items": {
