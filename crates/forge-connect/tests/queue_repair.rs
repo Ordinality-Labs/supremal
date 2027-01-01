@@ -385,3 +385,207 @@ fn an_open_queue_read_back_settles_a_lost_resume_without_replay() {
             .is_none()
     );
 }
+
+#[derive(Default)]
+struct NativeQueueHost {
+    head_oid: String,
+    queued: Vec<(u64, bool)>,
+    permission_allowed: bool,
+    fail_read_back: bool,
+}
+
+#[derive(Clone)]
+struct NativeQueueTransport(Rc<RefCell<NativeQueueHost>>);
+
+impl forge_connect::action::ActionTransport for NativeQueueTransport {
+    fn read_revision(&self, repository: &str, target: &str) -> Result<String, TransportError> {
+        assert_eq!(repository, REPO);
+        assert!(target.starts_with("pull/"));
+        Ok(self.0.borrow().head_oid.clone())
+    }
+
+    fn permission_allowed(
+        &self,
+        preview: &forge_core::action::ActionPreview,
+    ) -> Result<bool, TransportError> {
+        assert_eq!(preview.target.repository, REPO);
+        Ok(self.0.borrow().permission_allowed)
+    }
+
+    fn read_effect_applied(
+        &self,
+        preview: &forge_core::action::ActionPreview,
+    ) -> Result<bool, TransportError> {
+        let host = self.0.borrow();
+        if host.fail_read_back {
+            return Ok(false);
+        }
+        let number: u64 = preview
+            .target
+            .subject
+            .strip_prefix("pull/")
+            .unwrap()
+            .parse()
+            .unwrap();
+        match preview.action_kind {
+            forge_core::action::ActionKind::EnqueuePullRequest => {
+                Ok(host.queued.iter().any(|(pr, _)| *pr == number))
+            }
+            forge_core::action::ActionKind::DequeuePullRequest => {
+                Ok(!host.queued.iter().any(|(pr, _)| *pr == number))
+            }
+            _ => Err(TransportError::Failed("unexpected action kind".to_owned())),
+        }
+    }
+
+    fn send(
+        &self,
+        preview: &forge_core::action::ActionPreview,
+        dispatch: Dispatch<'_>,
+    ) -> Result<String, TransportError> {
+        dispatch.start(|| {
+            let mut host = self.0.borrow_mut();
+            if preview.expected_revision != host.head_oid {
+                return Err(TransportError::Failed("head OID mismatch".to_owned()));
+            }
+            let number: u64 = preview
+                .target
+                .subject
+                .strip_prefix("pull/")
+                .unwrap()
+                .parse()
+                .unwrap();
+            match preview.action_kind {
+                forge_core::action::ActionKind::EnqueuePullRequest => {
+                    let jump = preview.effect == "jump";
+                    host.queued.retain(|(pr, _)| *pr != number);
+                    if jump {
+                        host.queued.insert(0, (number, true));
+                    } else {
+                        host.queued.push((number, false));
+                    }
+                    Ok(format!("enqueued #{number} jump={jump}"))
+                }
+                forge_core::action::ActionKind::DequeuePullRequest => {
+                    host.queued.retain(|(pr, _)| *pr != number);
+                    Ok(format!("dequeued #{number}"))
+                }
+                _ => Err(TransportError::Failed("unexpected action kind".to_owned())),
+            }
+        })
+    }
+}
+
+const NATIVE_GRANT: QueueActionGrant<'static> = QueueActionGrant {
+    automation_generation: 0,
+    repository: REPO,
+    actor: "forge",
+    kinds: &[
+        QueueActionKind::EnqueuePullRequest,
+        QueueActionKind::DequeuePullRequest,
+    ],
+    expires_at_ms: 100,
+};
+
+#[test]
+fn github_native_queue_jumps_repair_enqueues_dequeues_and_flags_unsupported_pause() {
+    use forge_connect::queue_control::{BackendQueueController, GitHubNativeQueueBackend};
+
+    let host = Rc::new(RefCell::new(NativeQueueHost {
+        head_oid: "1111111111111111111111111111111111111111".to_owned(),
+        queued: vec![(1, false), (2, false)],
+        permission_allowed: true,
+        fail_read_back: false,
+    }));
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let db = std::env::temp_dir().join(format!(
+        "sup-native-queue-repair-{}-{id}/forge.db",
+        std::process::id()
+    ));
+    let mut store = SqliteStore::open(&db).unwrap();
+    let backend =
+        GitHubNativeQueueBackend::new(NativeQueueTransport(host.clone()), "github:github.com:1");
+    let mut controller = BackendQueueController::new(
+        backend,
+        QueuePolicy {
+            strategy: QueueRepairStrategy::PauseThenPriority,
+            max_pause_duration_ms: 20,
+        },
+    );
+
+    // 1. Confirmed incident without a repair requests pause -> GitHub native emits OperatorAttention.
+    assert_eq!(
+        controller
+            .reconcile(&mut store, INCIDENT, Some(NATIVE_GRANT))
+            .unwrap(),
+        [QueueOutcome::AskOperator(
+            OperatorAttention::PauseUnsupportedByHost
+        )]
+    );
+    assert_eq!(host.borrow().queued, [(1, false), (2, false)]);
+
+    // 2. Confirmed incident with a repair PR recommends jump without a grant, and applies with grant.
+    assert_eq!(
+        controller.reconcile(&mut store, READY, None).unwrap(),
+        [QueueOutcome::Recommended(QueueAction::EnqueuePullRequest {
+            pull_request: 6,
+            jump: true,
+        })]
+    );
+    assert_eq!(host.borrow().queued, [(1, false), (2, false)]);
+
+    assert_eq!(
+        controller
+            .reconcile(&mut store, READY, Some(NATIVE_GRANT))
+            .unwrap(),
+        [QueueOutcome::Applied(QueueAction::EnqueuePullRequest {
+            pull_request: 6,
+            jump: true,
+        })]
+    );
+    assert_eq!(host.borrow().queued, [(6, true), (1, false), (2, false)]);
+
+    // 3. Explicit enqueue (non-jump) and dequeue eviction under grant.
+    assert_eq!(
+        controller
+            .enqueue_pull_request(&mut store, INCIDENT, 9, false, Some(NATIVE_GRANT))
+            .unwrap(),
+        QueueOutcome::Applied(QueueAction::EnqueuePullRequest {
+            pull_request: 9,
+            jump: false,
+        })
+    );
+    assert_eq!(
+        host.borrow().queued,
+        [(6, true), (1, false), (2, false), (9, false)]
+    );
+
+    assert_eq!(
+        controller
+            .dequeue_pull_request(&mut store, INCIDENT, 2, Some(NATIVE_GRANT))
+            .unwrap(),
+        QueueOutcome::Applied(QueueAction::DequeuePullRequest { pull_request: 2 })
+    );
+    assert_eq!(host.borrow().queued, [(6, true), (1, false), (9, false)]);
+
+    // 4. All actions are audited in existing SQLite actions and action_log tables.
+    let actions = store.list_actions().unwrap();
+    assert_eq!(actions.len(), 3);
+    assert!(actions.iter().all(|action| action.state == "confirmed"));
+
+    // 5. Automation stop fence blocks subsequent queue mutations.
+    drop(store);
+    SqliteStore::stop_at_path(&db, 20, "operator", "halt native queue writes")
+        .unwrap()
+        .unwrap();
+    let mut store = SqliteStore::open(&db).unwrap();
+    assert!(
+        controller
+            .dequeue_pull_request(&mut store, INCIDENT, 1, Some(NATIVE_GRANT))
+            .is_err()
+    );
+    assert_eq!(host.borrow().queued, [(6, true), (1, false), (9, false)]);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(db.parent().unwrap());
+}

@@ -36,6 +36,8 @@ named_enum! {
         ApproveReview => "approve_review", RequestChanges => "request_changes",
         ResumeQueue => "resume_queue", ChangePriority => "change_priority", RerunJob => "rerun_job",
         DispatchJob => "dispatch_job", CancelJob => "cancel_job",
+        EnqueuePullRequest => "enqueue_pull_request",
+        DequeuePullRequest => "dequeue_pull_request",
         PushBranch => "push_branch", OpenOrEditPr => "open_or_edit_pr",
         Merge => "merge", Publish => "publish", Spend => "spend", ChangePolicy => "change_policy",
         Delete => "delete", SwitchAuthority => "switch_authority",
@@ -57,7 +59,9 @@ impl ActionKind {
             | Self::ChangePriority
             | Self::RerunJob
             | Self::DispatchJob
-            | Self::CancelJob => ActionClass::A1,
+            | Self::CancelJob
+            | Self::EnqueuePullRequest
+            | Self::DequeuePullRequest => ActionClass::A1,
             Self::PushBranch | Self::OpenOrEditPr => ActionClass::A2,
             Self::Merge
             | Self::Publish
@@ -320,5 +324,22 @@ pub fn authorize_and_recheck(
         Some(reason) if current_revision.is_some() => Authorization::Superseded(reason),
         Some(reason) => Authorization::Refused(reason),
         None => Authorization::Allowed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_queue_actions_are_class_a1_and_round_trip() {
+        for (kind, text) in [
+            (ActionKind::EnqueuePullRequest, "enqueue_pull_request"),
+            (ActionKind::DequeuePullRequest, "dequeue_pull_request"),
+        ] {
+            assert_eq!(kind.as_str(), text);
+            assert_eq!(ActionKind::parse(text), Some(kind));
+            assert_eq!(kind.class(), ActionClass::A1);
+        }
     }
 }

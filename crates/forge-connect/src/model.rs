@@ -658,6 +658,50 @@ pub fn merge_revisions(existing: &mut Vec<RevisionRecord>, incoming: RevisionRec
     existing.push(incoming);
 }
 
+/// Raw-preserving GitHub merge queue entry.
+///
+/// Unfamiliar `state` strings are kept verbatim so future GitHub merge queue
+/// states are stored and displayed without dropping or guessing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeQueueEntryRecord {
+    pub id: String,
+    pub pull_request_id: Option<String>,
+    pub pull_request_number: Option<u64>,
+    pub position: u32,
+    pub state: String,
+    pub head_oid: Option<String>,
+    pub base_oid: Option<String>,
+    pub enqueued_at: Option<String>,
+    pub estimated_time_to_merge_seconds: Option<u64>,
+    pub solo: bool,
+    pub jump: bool,
+}
+
+/// Raw-preserving GitHub merge queue configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MergeQueueConfiguration {
+    pub merge_method: Option<String>,
+    pub merging_strategy: Option<String>,
+    pub maximum_entries_to_build: Option<u32>,
+    pub maximum_entries_to_merge: Option<u32>,
+    pub minimum_entries_to_merge: Option<u32>,
+    pub minimum_entries_to_merge_wait_time: Option<u32>,
+    pub check_response_timeout: Option<u32>,
+}
+
+/// Live snapshot of a branch's GitHub native merge queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeQueueSnapshot {
+    pub account: Option<AccountId>,
+    pub id: String,
+    pub branch: String,
+    pub url: Option<String>,
+    pub configuration: MergeQueueConfiguration,
+    pub entries: Vec<MergeQueueEntryRecord>,
+    pub entries_complete: bool,
+    pub next_cursor: Option<String>,
+}
+
 /// Raw-preserving GitHub pull request / change proposal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposalRecord {
@@ -670,6 +714,8 @@ pub struct ProposalRecord {
     pub head_oid: Option<String>,
     pub base_ref: String,
     pub updated_at: String,
+    pub is_in_merge_queue: bool,
+    pub merge_queue_entry: Option<MergeQueueEntryRecord>,
     pub checks: Vec<CheckEntry>,
     pub checks_complete: bool,
     pub revisions: Vec<RevisionRecord>,

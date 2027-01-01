@@ -93,7 +93,7 @@ fn read_configured_effect(
     profile: Option<&Profile>,
 ) -> Result<ReadBack, TransportError> {
     match preview.action_kind {
-        ActionKind::AddLabel => {
+        ActionKind::AddLabel | ActionKind::EnqueuePullRequest | ActionKind::DequeuePullRequest => {
             let account = AccountId::parse(&preview.account).ok_or_else(unknown)?;
             let profile = profile.ok_or_else(unknown)?.clone();
             GhCliActionTransport::new(GhCliTransport::new(profile, account)?)

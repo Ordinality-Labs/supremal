@@ -40,6 +40,8 @@ pub enum QueueActionKind {
     Pause,
     Resume,
     LabelTrunkFix,
+    EnqueuePullRequest,
+    DequeuePullRequest,
 }
 
 /// Issued by the operator; one actor can only use it on one repository.
@@ -52,11 +54,33 @@ pub struct QueueActionGrant<'a> {
     pub expires_at_ms: i64,
 }
 
+impl QueueActionGrant<'_> {
+    pub fn allows(
+        &self,
+        repository: &str,
+        actor: &str,
+        now_ms: i64,
+        action: QueueAction<'_>,
+    ) -> bool {
+        !actor.is_empty()
+            && self.actor == actor
+            && !repository.is_empty()
+            && self.repository.eq_ignore_ascii_case(repository)
+            && now_ms < self.expires_at_ms
+            && self.kinds.contains(&action.kind())
+            // Do not take a pause we lack permission to lift.
+            && (action.kind() != QueueActionKind::Pause
+                || self.kinds.contains(&QueueActionKind::Resume))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueAction<'a> {
     Pause { reason: &'a str, deadline_ms: i64 },
     Resume,
     LabelTrunkFix { pull_request: u64 },
+    EnqueuePullRequest { pull_request: u64, jump: bool },
+    DequeuePullRequest { pull_request: u64 },
 }
 
 impl QueueAction<'_> {
@@ -65,6 +89,8 @@ impl QueueAction<'_> {
             Self::Pause { .. } => QueueActionKind::Pause,
             Self::Resume => QueueActionKind::Resume,
             Self::LabelTrunkFix { .. } => QueueActionKind::LabelTrunkFix,
+            Self::EnqueuePullRequest { .. } => QueueActionKind::EnqueuePullRequest,
+            Self::DequeuePullRequest { .. } => QueueActionKind::DequeuePullRequest,
         }
     }
 }
@@ -73,6 +99,7 @@ impl QueueAction<'_> {
 pub enum OperatorAttention {
     PauseTimeLimitExceeded,
     PauseStateUnconfirmed,
+    PauseUnsupportedByHost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,17 +154,7 @@ impl QueuePolicy {
             false
         };
         let allowed = |action: QueueAction<'_>| {
-            grant.is_some_and(|g| {
-                !input.actor.is_empty()
-                    && g.actor == input.actor
-                    && !input.repository.is_empty()
-                    && g.repository.eq_ignore_ascii_case(input.repository)
-                    && input.now_ms < g.expires_at_ms
-                    && g.kinds.contains(&action.kind())
-                    // Do not take a pause we lack permission to lift.
-                    && (action.kind() != QueueActionKind::Pause
-                        || g.kinds.contains(&QueueActionKind::Resume))
-            })
+            grant.is_some_and(|g| g.allows(input.repository, input.actor, input.now_ms, action))
         };
         let mut add = |action, prerequisite| {
             let granted = prerequisite && allowed(action);
@@ -358,5 +375,29 @@ mod tests {
                 QueueDecision::Granted(QueueAction::Resume)
             ]
         );
+    }
+
+    #[test]
+    fn enqueue_and_dequeue_actions_require_matching_grants() {
+        let enqueue = QueueAction::EnqueuePullRequest {
+            pull_request: 12,
+            jump: true,
+        };
+        let dequeue = QueueAction::DequeuePullRequest { pull_request: 12 };
+        assert_eq!(enqueue.kind(), QueueActionKind::EnqueuePullRequest);
+        assert_eq!(dequeue.kind(), QueueActionKind::DequeuePullRequest);
+
+        let native_grant = QueueActionGrant {
+            kinds: &[
+                QueueActionKind::EnqueuePullRequest,
+                QueueActionKind::DequeuePullRequest,
+            ],
+            ..GRANT
+        };
+        assert!(native_grant.allows("owner/repo", "forge", 10, enqueue));
+        assert!(native_grant.allows("owner/repo", "forge", 10, dequeue));
+        assert!(!GRANT.allows("owner/repo", "forge", 10, enqueue));
+        assert!(!native_grant.allows("owner/repo", "forge", 20, enqueue));
+        assert!(!native_grant.allows("other/repo", "forge", 10, dequeue));
     }
 }

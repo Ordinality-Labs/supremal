@@ -23,8 +23,9 @@ use crate::contract::{
 };
 use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
 use crate::model::{
-    CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
-    RequestPriority, RevisionRecord, TransportError, TrunkTip,
+    CheckEntry, FetchOutcome, GraphQlTransport, MergeQueueConfiguration, MergeQueueEntryRecord,
+    MergeQueueSnapshot, ProposalRecord, RateBudget, RateLimitSnapshot, RequestPriority,
+    RevisionRecord, TransportError, TrunkTip,
 };
 
 /// Resolve a GitHub `pull_request` test merge from the run's checkout
@@ -322,6 +323,16 @@ impl GhCliTransport {
 
     pub(crate) fn account(&self) -> &AccountId {
         &self.account
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_harness(
+        &mut self,
+        executable: PathBuf,
+        credentials: Arc<dyn CredentialStore>,
+    ) {
+        self.executable = executable;
+        self.credentials = credentials;
     }
 
     pub(crate) fn command(&self, args: &[&str]) -> Result<Command, TransportError> {
@@ -1478,6 +1489,228 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         }
     }
 
+    /// Read the live GitHub native merge queue for `branch` at
+    /// `RequestPriority::Background`.
+    pub fn fetch_merge_queue(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        now_ms: i64,
+    ) -> FetchOutcome<MergeQueueSnapshot> {
+        self.fetch_merge_queue_with_priority(
+            owner,
+            repo,
+            branch,
+            RequestPriority::Background,
+            now_ms,
+        )
+    }
+
+    /// Read the live GitHub native merge queue for `branch` with an explicit
+    /// [`RequestPriority`]. Returns `FetchOutcome::Empty` when `mergeQueue` is
+    /// null (not configured on the branch) and degrades to
+    /// `FetchOutcome::Partial` if the rate budget runs out mid-pagination.
+    pub fn fetch_merge_queue_with_priority(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        priority: RequestPriority,
+        now_ms: i64,
+    ) -> FetchOutcome<MergeQueueSnapshot> {
+        if let Err(err) = self.transport.authorize_repository(owner, repo) {
+            return outcome_from_transport(err, now_ms);
+        }
+        if let Err(outcome) = self.ensure_account_verified(priority, now_ms) {
+            return outcome;
+        }
+        let outcome = self.fetch_merge_queue_inner(owner, repo, branch, priority, now_ms);
+        match self.transport.authorize_repository(owner, repo) {
+            Ok(()) => outcome,
+            Err(err) => outcome_from_transport(err, now_ms),
+        }
+    }
+
+    fn fetch_merge_queue_inner(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        priority: RequestPriority,
+        now_ms: i64,
+    ) -> FetchOutcome<MergeQueueSnapshot> {
+        let mut cursor: Option<String> = None;
+        let mut snapshot: Option<MergeQueueSnapshot> = None;
+        let mut partial_reasons = Vec::new();
+
+        loop {
+            if !self.budget.can_spend_for(1, priority, now_ms) {
+                return match snapshot {
+                    None => self.budget_rate_limited(priority, now_ms),
+                    Some(mut partial) => {
+                        partial.entries_complete = false;
+                        partial.next_cursor = cursor;
+                        FetchOutcome::Partial {
+                            value: partial,
+                            reason: self
+                                .budget_denied_message(priority, Some("merge queue entries")),
+                            fetched_at_ms: now_ms,
+                        }
+                    }
+                };
+            }
+
+            let query = merge_queue_query(owner, repo, branch, 50, cursor.as_deref());
+            let envelope = match self.transport.execute(&query) {
+                Ok(raw) => parse_envelope(&raw, &format!("{owner}/{repo}"), now_ms),
+                Err(err) => ParsedEnvelope::Terminal(outcome_from_transport(err, now_ms)),
+            };
+
+            let (data, rate) = match envelope {
+                ParsedEnvelope::Ok { data, rate } => (data, rate),
+                ParsedEnvelope::PartialWithError { data, rate, reason } => {
+                    partial_reasons.push(reason);
+                    (data, rate)
+                }
+                ParsedEnvelope::Terminal(outcome) => {
+                    let outcome = self.handle_terminal_outcome(outcome, now_ms);
+                    if let Some(mut partial) = snapshot {
+                        partial.entries_complete = false;
+                        partial.next_cursor = cursor;
+                        partial_reasons.push(terminal_reason(outcome));
+                        return FetchOutcome::Partial {
+                            value: partial,
+                            reason: partial_reasons.join("; "),
+                            fetched_at_ms: now_ms,
+                        };
+                    }
+                    return outcome;
+                }
+            };
+
+            if let Some(ref rate_snapshot) = rate {
+                self.budget.record(rate_snapshot, now_ms);
+            }
+
+            let repo_val = &data["repository"];
+            if repo_val.is_null() {
+                if let Some(mut partial) = snapshot {
+                    partial.entries_complete = false;
+                    partial.next_cursor = cursor;
+                    partial_reasons
+                        .push("repository missing on subsequent merge queue page".to_owned());
+                    return FetchOutcome::Partial {
+                        value: partial,
+                        reason: partial_reasons.join("; "),
+                        fetched_at_ms: now_ms,
+                    };
+                }
+                return FetchOutcome::Deleted {
+                    target: format!("{owner}/{repo}"),
+                    message: "repository not found".to_owned(),
+                    fetched_at_ms: now_ms,
+                };
+            }
+
+            let queue_val = &repo_val["mergeQueue"];
+            if queue_val.is_null() {
+                if let Some(mut partial) = snapshot {
+                    partial.entries_complete = false;
+                    partial.next_cursor = cursor;
+                    partial_reasons.push("missing merge queue page".to_owned());
+                    return FetchOutcome::Partial {
+                        value: partial,
+                        reason: partial_reasons.join("; "),
+                        fetched_at_ms: now_ms,
+                    };
+                }
+                if !partial_reasons.is_empty() {
+                    return FetchOutcome::Denied {
+                        message: partial_reasons.join("; "),
+                        fetched_at_ms: now_ms,
+                    };
+                }
+                return FetchOutcome::Empty {
+                    fetched_at_ms: now_ms,
+                };
+            }
+
+            let current = snapshot.get_or_insert_with(|| MergeQueueSnapshot {
+                account: self.transport.account_id().cloned(),
+                id: queue_val
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                branch: branch.to_owned(),
+                url: queue_val
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                configuration: parse_merge_queue_configuration(&queue_val["configuration"]),
+                entries: Vec::new(),
+                entries_complete: true,
+                next_cursor: None,
+            });
+
+            let entries_conn = &queue_val["entries"];
+            if let Some(nodes) = entries_conn["nodes"].as_array() {
+                for node in nodes {
+                    if let Some(entry) = parse_merge_queue_entry(node, None, None) {
+                        current.entries.push(entry);
+                    } else if !node.is_null() {
+                        partial_reasons.push("invalid merge queue entry node".to_owned());
+                    }
+                }
+            } else {
+                partial_reasons.push("missing merge queue entries page".to_owned());
+                current.entries_complete = false;
+                current.next_cursor = cursor;
+                break;
+            }
+
+            let has_next = entries_conn["pageInfo"]["hasNextPage"]
+                .as_bool()
+                .unwrap_or(false);
+            if has_next {
+                let next = entries_conn["pageInfo"]["endCursor"]
+                    .as_str()
+                    .filter(|c| !c.is_empty() && Some(*c) != cursor.as_deref())
+                    .map(ToOwned::to_owned);
+                if next.is_some() {
+                    cursor = next;
+                    continue;
+                }
+                partial_reasons.push("missing endCursor for next merge queue page".to_owned());
+                current.entries_complete = false;
+                current.next_cursor = None;
+            } else {
+                current.next_cursor = None;
+            }
+            break;
+        }
+
+        let Some(mut value) = snapshot else {
+            return FetchOutcome::Empty {
+                fetched_at_ms: now_ms,
+            };
+        };
+        if partial_reasons.is_empty() {
+            FetchOutcome::Complete {
+                value,
+                fetched_at_ms: now_ms,
+            }
+        } else {
+            value.entries_complete = false;
+            FetchOutcome::Partial {
+                value,
+                reason: partial_reasons.join("; "),
+                fetched_at_ms: now_ms,
+            }
+        }
+    }
+
     fn fetch_remaining_checks(
         &mut self,
         owner: &str,
@@ -1760,8 +1993,7 @@ const OFFLINE_PREFIX: &str = "offline: ";
 
 const CONTRACT_RATE_FIELDS: &str = "rateLimit { cost remaining limit resetAt }";
 const CONTRACT_VIEWER_FIELDS: &str = "viewer { id databaseId login }";
-const CONTRACT_PR_FIELDS: &str =
-    "id number title state url baseRefName headRefOid updatedAt repository { id nameWithOwner }";
+const CONTRACT_PR_FIELDS: &str = "id number title state url baseRefName headRefOid updatedAt isInMergeQueue mergeQueueEntry { id position state enqueuedAt estimatedTimeToMerge solo jump headCommit { oid } baseCommit { oid } } repository { id nameWithOwner }";
 
 impl<T: GraphQlTransport> Connector for GitHubConnector<T> {
     fn id(&self) -> &str {
@@ -1945,67 +2177,91 @@ impl<T: GraphQlTransport> Connector for GitHubConnector<T> {
         };
         use CapabilitySupport::{LinkOnly, Native, Unsupported};
         let available = valid_github_host(&scope.host) && repository_parts(scope).is_some();
+        let (merge_queue_support, merge_queue_reason) = if available {
+            self.probe_merge_queue_capability(scope)
+        } else {
+            (
+                Unsupported,
+                "a valid GitHub host and repository scope is required".to_owned(),
+            )
+        };
+        let mut entries: Vec<CapabilityEntry> = [
+            (
+                ReadChanges,
+                Native,
+                "GitHub GraphQL pull request reads",
+                &[][..],
+            ),
+            (Checks, Native, "GitHub commit status and checks", &[]),
+            (
+                Reviews,
+                LinkOnly,
+                "open the pull request on GitHub to review",
+                &[],
+            ),
+            (
+                InlineComments,
+                LinkOnly,
+                "open the pull request on GitHub to comment",
+                &[],
+            ),
+            (
+                DiffAndEdit,
+                LinkOnly,
+                "open the pull request on GitHub to view or edit the diff",
+                &[],
+            ),
+            (
+                Act(ActionKind::AddLabel),
+                Unsupported,
+                "the read connector does not hold the separate action transport",
+                &["issues: write or pull requests: write"],
+            ),
+            (
+                Act(ActionKind::EnqueuePullRequest),
+                Unsupported,
+                "the read connector does not hold the separate action transport",
+                &["pull requests: write"],
+            ),
+            (
+                Act(ActionKind::DequeuePullRequest),
+                Unsupported,
+                "the read connector does not hold the separate action transport",
+                &["pull requests: write"],
+            ),
+        ]
+        .into_iter()
+        .map(|(capability, support, reason, missing)| CapabilityEntry {
+            capability,
+            support: if available { support } else { Unsupported },
+            reason: if available {
+                reason
+            } else {
+                "a valid GitHub host and repository scope is required"
+            }
+            .to_owned(),
+            missing_permissions: if available {
+                missing
+                    .iter()
+                    .map(|permission| (*permission).to_owned())
+                    .collect()
+            } else {
+                vec![]
+            },
+        })
+        .collect();
+        entries.insert(
+            5,
+            CapabilityEntry {
+                capability: MergeQueue,
+                support: merge_queue_support,
+                reason: merge_queue_reason,
+                missing_permissions: Vec::new(),
+            },
+        );
         CapabilityReport {
             scope: scope.clone(),
-            entries: [
-                (
-                    ReadChanges,
-                    Native,
-                    "GitHub GraphQL pull request reads",
-                    &[][..],
-                ),
-                (Checks, Native, "GitHub commit status and checks", &[]),
-                (
-                    Reviews,
-                    LinkOnly,
-                    "open the pull request on GitHub to review",
-                    &[],
-                ),
-                (
-                    InlineComments,
-                    LinkOnly,
-                    "open the pull request on GitHub to comment",
-                    &[],
-                ),
-                (
-                    DiffAndEdit,
-                    LinkOnly,
-                    "open the pull request on GitHub to view or edit the diff",
-                    &[],
-                ),
-                (
-                    MergeQueue,
-                    Unsupported,
-                    "GitHub's native merge queue is not wired into this connector",
-                    &[],
-                ),
-                (
-                    Act(ActionKind::AddLabel),
-                    Unsupported,
-                    "the read connector does not hold the separate action transport",
-                    &["issues: write or pull requests: write"],
-                ),
-            ]
-            .into_iter()
-            .map(|(capability, support, reason, missing)| CapabilityEntry {
-                capability,
-                support: if available { support } else { Unsupported },
-                reason: if available {
-                    reason
-                } else {
-                    "a valid GitHub host and repository scope is required"
-                }
-                .to_owned(),
-                missing_permissions: if available {
-                    missing
-                        .iter()
-                        .map(|permission| (*permission).to_owned())
-                        .collect()
-                } else {
-                    vec![]
-                },
-            })
-            .collect(),
+            entries,
         }
     }
 
@@ -2021,6 +2277,46 @@ struct ContractData {
 }
 
 impl<T: GraphQlTransport> GitHubConnector<T> {
+    fn probe_merge_queue_capability(
+        &mut self,
+        scope: &ConnectorScope,
+    ) -> (CapabilitySupport, String) {
+        let Some(repo) = contract_repository(scope) else {
+            return (
+                CapabilitySupport::Unsupported,
+                "a valid GitHub host and repository scope is required".to_owned(),
+            );
+        };
+        let query = format!(
+            "query {{ {CONTRACT_RATE_FIELDS} {CONTRACT_VIEWER_FIELDS} {repo} {{ id mergeQueue {{ id }} }} }}"
+        );
+        let now_ms = self.budget.window_start_ms();
+        match self.contract_query::<()>(scope, &query, now_ms) {
+            Ok(data) => {
+                let repository = &data.payload["repository"];
+                if repository.is_null() {
+                    return (
+                        CapabilitySupport::Unsupported,
+                        data.reason
+                            .unwrap_or_else(|| "GitHub repository not found".to_owned()),
+                    );
+                }
+                if repository["mergeQueue"].is_object() {
+                    (
+                        CapabilitySupport::Native,
+                        "GitHub native merge queue is enabled for this repository".to_owned(),
+                    )
+                } else {
+                    (
+                        CapabilitySupport::Unsupported,
+                        "GitHub native merge queue is disabled for this repository".to_owned(),
+                    )
+                }
+            }
+            Err(outcome) => (CapabilitySupport::Unsupported, terminal_reason(outcome)),
+        }
+    }
+
     fn contract_query<R>(
         &mut self,
         scope: &ConnectorScope,
@@ -2345,6 +2641,21 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         })
         .unwrap_or_default();
 
+    let is_in_merge_queue = node
+        .get("isInMergeQueue")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let merge_queue_entry = node
+        .get("mergeQueueEntry")
+        .filter(|entry| !entry.is_null())
+        .and_then(|entry| {
+            parse_merge_queue_entry(
+                entry,
+                (!provider_id.is_empty()).then_some(provider_id.as_str()),
+                Some(number),
+            )
+        });
+
     Some(ProposalRecord {
         account: None,
         provider_id,
@@ -2355,9 +2666,96 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         head_oid,
         base_ref,
         updated_at,
+        is_in_merge_queue,
+        merge_queue_entry,
         checks,
         checks_complete,
         revisions,
+    })
+}
+
+fn parse_merge_queue_configuration(value: &Value) -> MergeQueueConfiguration {
+    if !value.is_object() {
+        return MergeQueueConfiguration::default();
+    }
+    let u32_field = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    MergeQueueConfiguration {
+        merge_method: value
+            .get("mergeMethod")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        merging_strategy: value
+            .get("mergingStrategy")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        maximum_entries_to_build: u32_field("maximumEntriesToBuild"),
+        maximum_entries_to_merge: u32_field("maximumEntriesToMerge"),
+        minimum_entries_to_merge: u32_field("minimumEntriesToMerge"),
+        minimum_entries_to_merge_wait_time: u32_field("minimumEntriesToMergeWaitTime"),
+        check_response_timeout: u32_field("checkResponseTimeout"),
+    }
+}
+
+fn parse_merge_queue_entry(
+    node: &Value,
+    fallback_pr_id: Option<&str>,
+    fallback_pr_number: Option<u64>,
+) -> Option<MergeQueueEntryRecord> {
+    if !node.is_object() {
+        return None;
+    }
+    let id = node.get("id").and_then(Value::as_str)?.to_owned();
+    let position = node
+        .get("position")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let state = node
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let pull_request_id = node["pullRequest"]
+        .get("id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| fallback_pr_id.map(ToOwned::to_owned));
+    let pull_request_number = node["pullRequest"]
+        .get("number")
+        .and_then(Value::as_u64)
+        .or(fallback_pr_number);
+    let head_oid = node["headCommit"]
+        .get("oid")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let base_oid = node["baseCommit"]
+        .get("oid")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let enqueued_at = node
+        .get("enqueuedAt")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let estimated_time_to_merge_seconds = node.get("estimatedTimeToMerge").and_then(Value::as_u64);
+    let solo = node.get("solo").and_then(Value::as_bool).unwrap_or(false);
+    let jump = node.get("jump").and_then(Value::as_bool).unwrap_or(false);
+    Some(MergeQueueEntryRecord {
+        id,
+        pull_request_id,
+        pull_request_number,
+        position,
+        state,
+        head_oid,
+        base_oid,
+        enqueued_at,
+        estimated_time_to_merge_seconds,
+        solo,
+        jump,
     })
 }
 
@@ -2383,6 +2781,9 @@ fn trunk_query(owner: &str, repo: &str, branch: &str) -> String {
     )
 }
 
+const MERGE_QUEUE_ENTRY_FIELDS: &str =
+    "id position state enqueuedAt estimatedTimeToMerge solo jump headCommit{oid} baseCommit{oid}";
+
 fn prs_query(
     owner: &str,
     repo: &str,
@@ -2391,9 +2792,25 @@ fn prs_query(
     cursor: Option<&str>,
 ) -> String {
     format!(
-        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName updatedAt commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
+        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName updatedAt isInMergeQueue mergeQueueEntry{{{MERGE_QUEUE_ENTRY_FIELDS}}} commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
         escape_gql(owner),
         escape_gql(repo),
+        after_clause(cursor),
+    )
+}
+
+fn merge_queue_query(
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    page_size: usize,
+    cursor: Option<&str>,
+) -> String {
+    format!(
+        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{mergeQueue(branch:\"{}\"){{id url configuration{{mergeMethod mergingStrategy maximumEntriesToBuild maximumEntriesToMerge minimumEntriesToMerge minimumEntriesToMergeWaitTime checkResponseTimeout}} entries(first:{page_size}{}){{pageInfo{{hasNextPage endCursor}} nodes{{{MERGE_QUEUE_ENTRY_FIELDS} pullRequest{{id number}}}}}}}}}}}}",
+        escape_gql(owner),
+        escape_gql(repo),
+        escape_gql(branch),
         after_clause(cursor),
     )
 }

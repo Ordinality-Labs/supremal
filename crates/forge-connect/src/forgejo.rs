@@ -948,6 +948,8 @@ fn proposal(v: &Value) -> Option<ProposalRecord> {
         head_oid: field(&v["head"], "sha").filter(|s| !s.is_empty()),
         base_ref: field(&v["base"], "ref")?,
         updated_at: field(v, "updated_at")?,
+        is_in_merge_queue: false,
+        merge_queue_entry: None,
         checks: Vec::new(),
         checks_complete: false,
         revisions: Vec::new(),

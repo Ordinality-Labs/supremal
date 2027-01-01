@@ -686,3 +686,71 @@ fn branch_push_requires_a_grant_and_supersedes_when_the_head_moves() {
     assert_eq!(execute(&mut store, &host, &req), ActionState::Confirmed);
     assert_eq!(host.sends.get(), 1);
 }
+
+#[test]
+fn merge_queue_enqueue_and_dequeue_actions_require_grants_and_matching_head_oid() {
+    use forge_connect::action::{DequeuePullRequestAction, EnqueuePullRequestAction};
+
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+
+    ActionPipeline::new(&mut store, &host)
+        .create_grant(
+            &grant(vec![
+                ActionKind::EnqueuePullRequest,
+                ActionKind::DequeuePullRequest,
+            ]),
+            NOW,
+        )
+        .unwrap();
+
+    let make = |id: &str, preview: ActionPreview| ActionRequest {
+        id: id.to_owned(),
+        preview,
+        actors: ActionActors {
+            initiator: "person".to_owned(),
+            agent: Some("agent".to_owned()),
+            executor: "supremal".to_owned(),
+            account: "github-login".to_owned(),
+        },
+        grant_id: Some("grant".to_owned()),
+        approval: None,
+    };
+
+    let enqueue = EnqueuePullRequestAction {
+        repository: "org/repo".to_owned(),
+        pull_request: 27,
+        jump: true,
+    }
+    .preview("github-login", "head", "enqueue-27");
+    assert_eq!(enqueue.effect, "jump");
+    assert_eq!(
+        execute(&mut store, &host, &make("enqueue-27", enqueue)),
+        ActionState::Confirmed
+    );
+
+    host.revision_changed.set(true);
+    let stale_dequeue = DequeuePullRequestAction {
+        repository: "org/repo".to_owned(),
+        pull_request: 27,
+    }
+    .preview("github-login", "head", "stale-dequeue-27");
+    assert_eq!(
+        execute(&mut store, &host, &make("stale-dequeue-27", stale_dequeue)),
+        ActionState::Superseded
+    );
+    assert_eq!(host.sends.get(), 1);
+
+    host.revision_changed.set(false);
+    let dequeue = DequeuePullRequestAction {
+        repository: "org/repo".to_owned(),
+        pull_request: 27,
+    }
+    .preview("github-login", "head", "dequeue-27");
+    assert_eq!(
+        execute(&mut store, &host, &make("dequeue-27", dequeue)),
+        ActionState::Confirmed
+    );
+    assert_eq!(host.sends.get(), 2);
+}

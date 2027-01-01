@@ -1173,3 +1173,196 @@ fn steady_state_background_polling_stays_above_reserve_floors() {
     assert!(budget.can_spend_for(1, RequestPriority::Background, 3_540_000));
     assert!(budget.can_spend_for(1, RequestPriority::History, 3_540_000));
 }
+
+#[test]
+fn fetch_merge_queue_parses_config_ordered_entries_oids_and_pagination() {
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(fixture("merge_queue_enabled.json")),
+            Ok(fixture("merge_queue_page2.json")),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete {
+        value,
+        fetched_at_ms,
+    } = connector.fetch_merge_queue("example", "repo", "main", 5_000)
+    else {
+        panic!("expected complete merge queue snapshot");
+    };
+    assert_eq!(fetched_at_ms, 5_000);
+    assert_eq!(value.id, "MQ_kwDOExample1");
+    assert_eq!(value.branch, "main");
+    assert_eq!(
+        value.url.as_deref(),
+        Some("https://github.com/example/repo/queue/main")
+    );
+    assert_eq!(value.configuration.merge_method.as_deref(), Some("SQUASH"));
+    assert_eq!(
+        value.configuration.merging_strategy.as_deref(),
+        Some("ALLGREEN")
+    );
+    assert_eq!(value.configuration.maximum_entries_to_build, Some(5));
+    assert_eq!(value.configuration.maximum_entries_to_merge, Some(3));
+    assert_eq!(value.configuration.minimum_entries_to_merge, Some(1));
+    assert_eq!(
+        value.configuration.minimum_entries_to_merge_wait_time,
+        Some(5)
+    );
+    assert_eq!(value.configuration.check_response_timeout, Some(60));
+    assert!(value.entries_complete);
+    assert_eq!(value.next_cursor, None);
+    assert_eq!(value.entries.len(), 3);
+    assert_eq!(value.entries[0].position, 1);
+    assert_eq!(value.entries[0].pull_request_number, Some(101));
+    assert_eq!(value.entries[0].state, "AWAITING_CHECKS");
+    assert!(value.entries[0].jump);
+    assert_eq!(
+        value.entries[0].head_oid.as_deref(),
+        Some("1111111111111111111111111111111111111111")
+    );
+    assert_eq!(
+        value.entries[0].base_oid.as_deref(),
+        Some("0000000000000000000000000000000000000000")
+    );
+    // Unknown future state string is preserved verbatim.
+    assert_eq!(value.entries[1].position, 2);
+    assert_eq!(value.entries[1].state, "FUTURE_QUEUE_STATE");
+    assert!(value.entries[1].solo);
+    assert_eq!(value.entries[2].position, 3);
+    assert_eq!(value.entries[2].pull_request_number, Some(103));
+    assert_eq!(value.entries[2].state, "QUEUED");
+    assert_eq!(connector.budget.spent(), 2);
+}
+
+#[test]
+fn fetch_merge_queue_returns_empty_when_merge_queue_is_null() {
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(fixture("merge_queue_disabled.json"))]),
+        RateBudget::default_at(0),
+    );
+    assert_eq!(
+        connector.fetch_merge_queue("example", "repo", "main", 7_000),
+        FetchOutcome::Empty {
+            fetched_at_ms: 7_000
+        }
+    );
+}
+
+#[test]
+fn fetch_merge_queue_degrades_to_partial_when_budget_exhausted_mid_pagination() {
+    // Foreground budget with cap of 1 allows page 1 (cost 1) and stops before page 2.
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(fixture("merge_queue_enabled.json")),
+            Ok(fixture("merge_queue_page2.json")),
+        ]),
+        RateBudget::new(1, 0),
+    );
+    let FetchOutcome::Partial {
+        value,
+        reason,
+        fetched_at_ms,
+    } = connector.fetch_merge_queue_with_priority(
+        "example",
+        "repo",
+        "main",
+        RequestPriority::Foreground,
+        9_000,
+    )
+    else {
+        panic!("expected partial merge queue snapshot when budget runs out mid-page");
+    };
+    assert_eq!(fetched_at_ms, 9_000);
+    assert!(!value.entries_complete);
+    assert_eq!(value.next_cursor.as_deref(), Some("mq-cursor-1"));
+    assert_eq!(value.entries.len(), 2);
+    assert!(reason.contains("merge queue entries"));
+}
+
+#[test]
+fn fetch_merge_queue_reports_denied_on_permission_error() {
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(fixture("merge_queue_denied.json"))]),
+        RateBudget::default_at(0),
+    );
+    let outcome = connector.fetch_merge_queue("example", "repo", "main", 11_000);
+    assert!(matches!(
+        outcome,
+        FetchOutcome::Denied { message, fetched_at_ms: 11_000 }
+            if message.contains("Resource not accessible by integration")
+    ));
+}
+
+#[test]
+fn fetch_open_changes_preserves_is_in_merge_queue_and_unknown_queue_state_verbatim() {
+    let body = serde_json::json!({
+        "data": {
+            "rateLimit": { "cost": 1, "remaining": 4999, "limit": 5000, "resetAt": "2027-01-01T19:00:00Z" },
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [{
+                        "id": "PR_77",
+                        "number": 77,
+                        "title": "Repair trunk",
+                        "state": "OPEN",
+                        "url": "https://github.com/example/repo/pull/77",
+                        "baseRefName": "main",
+                        "updatedAt": "2027-01-01T18:05:00Z",
+                        "isInMergeQueue": true,
+                        "mergeQueueEntry": {
+                            "id": "MQE_77",
+                            "position": 1,
+                            "state": "UNFAMILIAR_FUTURE_STATE",
+                            "enqueuedAt": "2027-01-01T18:04:00Z",
+                            "estimatedTimeToMerge": 90,
+                            "solo": false,
+                            "jump": true,
+                            "headCommit": { "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+                            "baseCommit": { "oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+                        },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                    "committedDate": "2027-01-01T18:00:00Z",
+                                    "statusCheckRollup": null
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(body)]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete { value, .. } = connector.fetch_open_changes("example", "repo", 0)
+    else {
+        panic!("expected complete open changes");
+    };
+    assert_eq!(value.len(), 1);
+    assert!(value[0].is_in_merge_queue);
+    let entry = value[0]
+        .merge_queue_entry
+        .as_ref()
+        .expect("expected merge_queue_entry");
+    assert_eq!(entry.id, "MQE_77");
+    assert_eq!(entry.state, "UNFAMILIAR_FUTURE_STATE");
+    assert_eq!(entry.position, 1);
+    assert!(entry.jump);
+    assert_eq!(entry.pull_request_number, Some(77));
+    assert_eq!(
+        entry.head_oid.as_deref(),
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+    assert_eq!(
+        entry.base_oid.as_deref(),
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    );
+}

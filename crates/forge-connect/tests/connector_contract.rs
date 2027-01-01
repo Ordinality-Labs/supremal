@@ -347,6 +347,19 @@ fn run_contract(provider: Provider) {
         steps.push(("/merge_requests?per_page=1", provider.list(vec![], None)));
     }
     steps.push((list, denied));
+    if matches!(provider, Provider::GitHub) {
+        for _ in 0..2 {
+            steps.push((
+                "mergeQueue { id }",
+                json!({
+                    "data": {
+                        "viewer": {"id": "ACCOUNT"},
+                        "repository": {"id": "R1", "mergeQueue": {"id": "MQ_1"}}
+                    }
+                }),
+            ));
+        }
+    }
     if matches!(provider, Provider::GitLab) {
         for _ in 0..2 {
             steps.extend([
@@ -990,4 +1003,66 @@ fn run_isolation(provider: Provider) {
         .complete
     );
     assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn github_merge_queue_capability_reports_native_when_enabled_and_unsupported_when_disabled() {
+    let provider = Provider::GitHub;
+    let scope = provider.scope();
+    let mut registry = ConnectorRegistry::default();
+    provider.script(
+        &mut registry,
+        vec![
+            (
+                "mergeQueue { id }",
+                json!({
+                    "data": {
+                        "viewer": {"id": "ACCOUNT"},
+                        "repository": {"id": "R1", "mergeQueue": {"id": "MQ_ENABLED"}}
+                    }
+                }),
+            ),
+            (
+                "mergeQueue { id }",
+                json!({
+                    "data": {
+                        "viewer": {"id": "ACCOUNT"},
+                        "repository": {"id": "R1", "mergeQueue": null}
+                    }
+                }),
+            ),
+            (
+                "mergeQueue { id }",
+                json!({
+                    "errors": [{"type": "FORBIDDEN", "message": "Resource not accessible by integration"}]
+                }),
+            ),
+        ],
+    );
+
+    let enabled = registry.capabilities(provider.id(), &scope).unwrap();
+    let enabled_entry = enabled
+        .entries
+        .iter()
+        .find(|entry| entry.capability == CapabilityKind::MergeQueue)
+        .unwrap();
+    assert_eq!(enabled_entry.support, CapabilitySupport::Native);
+
+    let disabled = registry.capabilities(provider.id(), &scope).unwrap();
+    let disabled_entry = disabled
+        .entries
+        .iter()
+        .find(|entry| entry.capability == CapabilityKind::MergeQueue)
+        .unwrap();
+    assert_eq!(disabled_entry.support, CapabilitySupport::Unsupported);
+    assert!(disabled_entry.reason.contains("disabled"));
+
+    let denied = registry.capabilities(provider.id(), &scope).unwrap();
+    let denied_entry = denied
+        .entries
+        .iter()
+        .find(|entry| entry.capability == CapabilityKind::MergeQueue)
+        .unwrap();
+    assert_eq!(denied_entry.support, CapabilitySupport::Unsupported);
+    assert!(denied_entry.reason.contains("Resource not accessible"));
 }

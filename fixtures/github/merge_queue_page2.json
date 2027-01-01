@@ -1,0 +1,45 @@
+{
+  "data": {
+    "rateLimit": {
+      "cost": 1,
+      "remaining": 4989,
+      "limit": 5000,
+      "resetAt": "2027-01-01T19:00:00Z"
+    },
+    "repository": {
+      "mergeQueue": {
+        "id": "MQ_kwDOExample1",
+        "url": "https://github.com/example/repo/queue/main",
+        "configuration": {
+          "mergeMethod": "SQUASH",
+          "mergingStrategy": "ALLGREEN",
+          "maximumEntriesToBuild": 5,
+          "maximumEntriesToMerge": 3,
+          "minimumEntriesToMerge": 1,
+          "minimumEntriesToMergeWaitTime": 5,
+          "checkResponseTimeout": 60
+        },
+        "entries": {
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": null
+          },
+          "nodes": [
+            {
+              "id": "MQE_3",
+              "position": 3,
+              "state": "QUEUED",
+              "enqueuedAt": "2027-01-01T18:02:00Z",
+              "estimatedTimeToMerge": 420,
+              "solo": false,
+              "jump": false,
+              "headCommit": { "oid": "3333333333333333333333333333333333333333" },
+              "baseCommit": { "oid": "2222222222222222222222222222222222222222" },
+              "pullRequest": { "id": "PR_103", "number": 103 }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -977,6 +977,8 @@ fn proposal(raw: &Value) -> Option<ProposalRecord> {
         base_ref: field(raw, "target_branch")?.into(),
         updated_at: field(raw, "updated_at")?.into(),
         head_oid: owned_field(raw, "sha").or_else(|| owned_field(&raw["diff_refs"], "head_sha")),
+        is_in_merge_queue: false,
+        merge_queue_entry: None,
         checks: Vec::new(),
         checks_complete: false,
         revisions: Vec::new(),

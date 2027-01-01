@@ -1,0 +1,13 @@
+{
+  "data": {
+    "rateLimit": {
+      "cost": 1,
+      "remaining": 4990,
+      "limit": 5000,
+      "resetAt": "2027-01-01T19:00:00Z"
+    },
+    "repository": {
+      "mergeQueue": null
+    }
+  }
+}
