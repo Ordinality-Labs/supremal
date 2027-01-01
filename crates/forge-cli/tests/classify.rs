@@ -191,7 +191,7 @@ fn handles_empty_input_and_reports_usage_read_and_schema_errors() {
         envelope(&unreadable)["data"]["error"],
         "cannot read check attempts"
     );
-    let usage = sup(&["classify", "--json"]);
+    let usage = sup(&["classify", "--input"]);
     assert_eq!(usage.status.code(), Some(64));
     assert!(String::from_utf8_lossy(&usage.stderr).contains("Usage: sup classify"));
 }

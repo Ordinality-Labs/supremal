@@ -1,3 +1,4 @@
 /target/
+/.supremal/
 __pycache__/
 *.py[cod]

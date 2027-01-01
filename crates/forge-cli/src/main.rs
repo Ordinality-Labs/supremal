@@ -1,14 +1,18 @@
 use std::env;
+use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 
 use forge_server::views::{self, redact_secrets};
 use forge_store::{SqliteStore, StorageConfig};
+use serde_json::json;
 
 mod auth;
 mod browse;
 mod budget;
 mod claim;
 mod classify;
+mod context;
 mod diff;
 mod export;
 mod fixture;
@@ -142,12 +146,53 @@ fn main() -> ExitCode {
     let mut input = None;
     let mut events = None;
     let mut html = None;
+    let mut repo = None;
+    let mut store = None;
+    let mut trunk = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--json" => json = true,
+            flag @ ("--repo" | "--store" | "--trunk")
+                if (flag != "--trunk" && matches!(command, "init" | "suggest" | "why"))
+                    || (flag == "--trunk" && command == "init") =>
+            {
+                let target = match flag {
+                    "--repo" => &mut repo,
+                    "--store" => &mut store,
+                    _ => &mut trunk,
+                };
+                let Some(val) = rest
+                    .get(i + 1)
+                    .filter(|val| !val.is_empty() && !val.starts_with('-'))
+                else {
+                    return match command {
+                        "suggest" => suggest::usage(),
+                        "why" => why::usage(),
+                        _ => {
+                            eprintln!(
+                                "Usage: sup init [--repo PATH] [--store PATH] [--trunk REV] [--json]"
+                            );
+                            ExitCode::from(EXIT_USAGE)
+                        }
+                    };
+                };
+                if target.replace(val.as_str()).is_some() {
+                    return match command {
+                        "suggest" => suggest::usage(),
+                        "why" => why::usage(),
+                        _ => {
+                            eprintln!(
+                                "Usage: sup init [--repo PATH] [--store PATH] [--trunk REV] [--json]"
+                            );
+                            ExitCode::from(EXIT_USAGE)
+                        }
+                    };
+                }
+                i += 1;
+            }
             flag @ ("--events" | "--html") if command == "why" => {
                 let target = if flag == "--events" {
                     &mut events
@@ -233,16 +278,19 @@ fn main() -> ExitCode {
     }
 
     match command {
-        "init" => cmd_init(json),
+        "init" if positional.is_empty() => cmd_init(json, repo, store, trunk),
+        "init" => {
+            eprintln!("Usage: sup init [--repo PATH] [--store PATH] [--trunk REV] [--json]");
+            ExitCode::from(EXIT_USAGE)
+        }
         "trunk" => cmd_trunk(json, fail_on_broken),
         "next" => cmd_next(json, limit),
-        "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
-        "why" => cmd_why(json, &positional),
+        "why" => why::run(json, &positional, events, html, repo, store),
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
         "rehearse" if positional.is_empty() => rehearse::run(json, input),
         "rehearse" => rehearse::usage(),
-        "suggest" if positional == ["order"] => suggest::run(json, input),
+        "suggest" if positional == ["order"] => suggest::run(json, input, repo, store),
         "suggest" => suggest::usage(),
         "report" if positional == ["landing"] => cmd_report_landing(json),
         "report" => {
@@ -284,15 +332,155 @@ fn emit_json(command: &str, ok: bool, data_json: &str) {
     println!(r#"{{"schema":"{SCHEMA}","command":"{command}","ok":{ok},"data":{data_json}}}"#);
 }
 
-fn cmd_init(json: bool) -> ExitCode {
-    if json {
-        emit_json(
-            "init",
-            true,
-            r#"{"status":"ready","store":"sqlite","telemetry":false}"#,
-        );
+fn cmd_init(
+    json_output: bool,
+    repo: Option<&str>,
+    store: Option<&str>,
+    trunk_override: Option<&str>,
+) -> ExitCode {
+    let resolved = match context::RepoContext::resolve(repo.map(Path::new), store.map(Path::new)) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            let error = redact_secrets(&error);
+            if json_output {
+                emit_json("init", false, &json!({ "error": error }).to_string());
+            } else {
+                eprintln!("sup init: {error}");
+            }
+            return ExitCode::from(EXIT_FAILED);
+        }
+    };
+
+    let already_initialized = resolved.store_path.exists()
+        || resolved.storage_config_path.exists()
+        || resolved.repo_config_path.exists();
+
+    if let Err(error) = fs::create_dir_all(&resolved.data_dir) {
+        let message = redact_secrets(&format!("cannot create data directory: {error}"));
+        if json_output {
+            emit_json("init", false, &json!({ "error": message }).to_string());
+        } else {
+            eprintln!("sup init: {message}");
+        }
+        return ExitCode::from(EXIT_FAILED);
+    }
+
+    if let Err(error) = SqliteStore::open(&resolved.store_path) {
+        let message = redact_secrets(&format!("cannot initialize SQLite store: {error}"));
+        if json_output {
+            emit_json("init", false, &json!({ "error": message }).to_string());
+        } else {
+            eprintln!("sup init: {message}");
+        }
+        return ExitCode::from(EXIT_FAILED);
+    }
+
+    let storage_config_created = if env::var_os("SUPREMAL_STORAGE_CONFIG")
+        .filter(|v| !v.is_empty())
+        .is_some()
+        || resolved.storage_config_path.exists()
+    {
+        if let Err(error) = StorageConfig::load(&resolved.data_dir) {
+            let message = redact_secrets(&format!("invalid storage configuration: {error}"));
+            if json_output {
+                emit_json("init", false, &json!({ "error": message }).to_string());
+            } else {
+                eprintln!("sup init: {message}");
+            }
+            return ExitCode::from(EXIT_FAILED);
+        }
+        false
     } else {
-        println!("Supremal initialized (local SQLite store, telemetry disabled).");
+        let config = StorageConfig::local_defaults();
+        if let Err(error) = config.validate() {
+            let message = redact_secrets(&format!("invalid default storage config: {error}"));
+            if json_output {
+                emit_json("init", false, &json!({ "error": message }).to_string());
+            } else {
+                eprintln!("sup init: {message}");
+            }
+            return ExitCode::from(EXIT_FAILED);
+        }
+        let rendered = match serde_json::to_string_pretty(&config.to_json_value()) {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                let message = redact_secrets(&format!("cannot serialize storage config: {error}"));
+                if json_output {
+                    emit_json("init", false, &json!({ "error": message }).to_string());
+                } else {
+                    eprintln!("sup init: {message}");
+                }
+                return ExitCode::from(EXIT_FAILED);
+            }
+        };
+        if let Err(error) = fs::write(&resolved.storage_config_path, format!("{rendered}\n")) {
+            let message = redact_secrets(&format!("cannot write storage config: {error}"));
+            if json_output {
+                emit_json("init", false, &json!({ "error": message }).to_string());
+            } else {
+                eprintln!("sup init: {message}");
+            }
+            return ExitCode::from(EXIT_FAILED);
+        }
+        true
+    };
+
+    if let Err(error) = resolved.write_repo_defaults_if_absent(trunk_override) {
+        let message = redact_secrets(&error);
+        if json_output {
+            emit_json("init", false, &json!({ "error": message }).to_string());
+        } else {
+            eprintln!("sup init: {message}");
+        }
+        return ExitCode::from(EXIT_FAILED);
+    }
+
+    let effective_trunk = trunk_override
+        .map(str::to_owned)
+        .or_else(|| resolved.default_trunk.clone());
+
+    if json_output {
+        let data = json!({
+            "status": "ready",
+            "already_initialized": already_initialized,
+            "store": "sqlite",
+            "telemetry": false,
+            "vcs": resolved.vcs.as_str(),
+            "repo_root": resolved.repo_root.as_ref().map(|p| redact_secrets(&p.to_string_lossy())),
+            "default_trunk": effective_trunk.as_deref().map(redact_secrets),
+            "head_commit": resolved.head_commit,
+            "data_dir": redact_secrets(&resolved.data_dir.to_string_lossy()),
+            "store_path": redact_secrets(&resolved.store_path.to_string_lossy()),
+            "storage_config": redact_secrets(&resolved.storage_config_path.to_string_lossy()),
+            "storage_config_created": storage_config_created,
+            "repo_config": redact_secrets(&resolved.repo_config_path.to_string_lossy()),
+        });
+        emit_json("init", true, &data.to_string());
+    } else {
+        let heading = if already_initialized {
+            "Supremal already initialized (local SQLite store, telemetry disabled)."
+        } else {
+            "Supremal initialized (local SQLite store, telemetry disabled)."
+        };
+        println!("{heading}");
+        if let Some(root) = &resolved.repo_root {
+            println!(
+                "  repository: {} ({})",
+                redact_secrets(&root.to_string_lossy()),
+                resolved.vcs.as_str()
+            );
+        }
+        if let Some(trunk) = &effective_trunk {
+            println!("  trunk: {}", redact_secrets(trunk));
+        }
+        println!(
+            "  store: {}",
+            redact_secrets(&resolved.store_path.to_string_lossy())
+        );
+        println!(
+            "  storage config: {}",
+            redact_secrets(&resolved.storage_config_path.to_string_lossy())
+        );
     }
     ExitCode::from(EXIT_OK)
 }
@@ -329,36 +517,6 @@ fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
     } else {
         EXIT_INCOMPLETE
     })
-}
-
-fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
-    let [raw_change] = changes else {
-        if json {
-            let data = if changes.is_empty() {
-                r#"{"error":"missing change identifier"}"#
-            } else {
-                r#"{"error":"expected exactly one change identifier"}"#
-            };
-            emit_json("why", false, data);
-        } else {
-            eprintln!("Usage: sup why <change> [--json]");
-        }
-        return ExitCode::from(EXIT_USAGE);
-    };
-
-    if raw_change.is_empty() {
-        return ExitCode::from(EXIT_UNREADABLE);
-    }
-
-    if json {
-        println!("{}", views::why(raw_change));
-    } else {
-        println!(
-            "Change {}: unknown (data_missing_or_stale — no observations recorded yet).",
-            redact_secrets(raw_change)
-        );
-    }
-    ExitCode::from(EXIT_OK)
 }
 
 fn cmd_incident(json: bool) -> ExitCode {

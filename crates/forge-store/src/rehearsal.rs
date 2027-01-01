@@ -2,7 +2,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::{SqliteStore, StoreError};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RehearsalKind {
     Trunk,
     Pair,
@@ -38,7 +38,7 @@ impl RehearsalKey<'_> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedMerge {
     pub clean: bool,
     /// Identity of the generated tree, not a promise it is available in Git.
@@ -47,7 +47,55 @@ pub struct CachedMerge {
     pub computed_at_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredRehearsal {
+    pub kind: RehearsalKind,
+    pub left_commit: String,
+    pub right_commit: String,
+    pub attributes: String,
+    pub merge: CachedMerge,
+}
+
 impl SqliteStore {
+    pub fn list_rehearsals(&self) -> Result<Vec<StoredRehearsal>, StoreError> {
+        if self.schema_version()? < 3 {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT kind, left_commit, right_commit, attributes, clean, tree_oid, conflict_paths, computed_at_ms
+             FROM rehearsal_cache
+             ORDER BY computed_at_ms DESC, kind ASC, left_commit ASC, right_commit ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let kind_str: String = row.get(0)?;
+            let kind = match kind_str.as_str() {
+                "trunk" => RehearsalKind::Trunk,
+                _ => RehearsalKind::Pair,
+            };
+            let json: String = row.get(6)?;
+            let conflict_paths = serde_json::from_str(&json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            Ok(StoredRehearsal {
+                kind,
+                left_commit: row.get(1)?,
+                right_commit: row.get(2)?,
+                attributes: row.get(3)?,
+                merge: CachedMerge {
+                    clean: row.get(4)?,
+                    tree_oid: row.get(5)?,
+                    conflict_paths,
+                    computed_at_ms: row.get(7)?,
+                },
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn get_rehearsal(&self, key: RehearsalKey<'_>) -> Result<Option<CachedMerge>, StoreError> {
         let (kind, left, right) = key.parts()?;
         let mut statement = self.conn.prepare(

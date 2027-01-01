@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub use automation::{AutomationFence, StopStoreSummary};
+pub use ci_evidence::StoredCiResult;
 pub use error::StoreError;
 pub use filesystem::FilesystemFileStore;
 pub use git_data::BareGitDataStore;
@@ -47,7 +48,7 @@ pub use records::{
     ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
     Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,
 };
-pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
+pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind, StoredRehearsal};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
 pub use storage_config::{RoleStatus, StorageConfig};
 

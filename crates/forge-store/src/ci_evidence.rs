@@ -24,7 +24,58 @@ impl<'a> CiScope<'a> {
     }
 }
 
+/// A stored CI result row with its sequence number and repository scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCiResult {
+    pub seq: i64,
+    pub provider: String,
+    pub instance: String,
+    pub repository: String,
+    pub result: CiResult,
+}
+
 impl SqliteStore {
+    /// List all recorded CI results across repositories in append order.
+    pub fn list_all_ci_results(&self) -> Result<Vec<StoredCiResult>, StoreError> {
+        if self.schema_version()? < CI_EVIDENCE_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut query = self.conn.prepare(
+            "SELECT seq, provider, instance, repository, tree_oid, commit_oid, base_oid, check_name,
+                    workflow_digest, environment, reporter, reporter_trust, attempt, conclusion
+             FROM ci_results
+             ORDER BY seq ASC",
+        )?;
+        let results = query.query_map([], |row| {
+            let reporter_trust = match row.get::<_, String>(11)?.as_str() {
+                "trusted" => ReporterTrust::Trusted,
+                "untrusted" => ReporterTrust::Untrusted,
+                _ => ReporterTrust::Unknown,
+            };
+            Ok(StoredCiResult {
+                seq: row.get(0)?,
+                provider: row.get(1)?,
+                instance: row.get(2)?,
+                repository: row.get(3)?,
+                result: CiResult {
+                    binding: CheckBinding {
+                        tree: row.get(4)?,
+                        commit: row.get(5)?,
+                        base: row.get(6)?,
+                        check: row.get(7)?,
+                        workflow_digest: row.get(8)?,
+                        environment: row.get(9)?,
+                        reporter: row.get(10)?,
+                    },
+                    reporter_trust,
+                    attempt: row.get(12)?,
+                    conclusion: row.get(13)?,
+                },
+            })
+        })?;
+        Ok(results.collect::<Result<_, _>>()?)
+    }
+
     /// Append the observation without replacing a prior attempt or dropping
     /// results that cannot satisfy a rule.
     pub fn append_ci_result(

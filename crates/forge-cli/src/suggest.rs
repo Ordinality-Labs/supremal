@@ -1,13 +1,16 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::BufReader;
+use std::path::Path;
 use std::process::ExitCode;
 
 use forge_core::landing_order::{
     ChangeInput, ConflictEdge, ConflictGraph, RehearsalState, suggest_landing_order,
 };
+use forge_store::{RecordKind, RehearsalKind};
 use serde_json::{Value, json};
 
+use crate::context::RepoContext;
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
 
 struct Snapshot {
@@ -85,11 +88,17 @@ fn parse_conflict(edge: &Value) -> Result<ConflictEdge, &'static str> {
 }
 
 pub(super) fn usage() -> ExitCode {
-    eprintln!("Usage: sup suggest order [--input FILE] [--json]");
+    eprintln!("Usage: sup suggest order [--input FILE] [--repo PATH] [--store PATH] [--json]");
     ExitCode::from(EXIT_USAGE)
 }
 
-pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
+pub(super) fn run(
+    json: bool,
+    input: Option<&str>,
+    repo: Option<&str>,
+    store: Option<&str>,
+) -> ExitCode {
+    let mut store_source: Option<String> = None;
     let (changes, graph) = if let Some(path) = input {
         let Ok(file) = File::open(path) else {
             return error(json, "cannot read rehearsal input", EXIT_UNREADABLE);
@@ -126,7 +135,13 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
         }
         (snapshot.changes, ConflictGraph::new(snapshot.conflicts))
     } else {
-        (Vec::new(), ConflictGraph::default())
+        match load_from_store(repo, store) {
+            Ok((changes, graph, source)) => {
+                store_source = Some(source);
+                (changes, graph)
+            }
+            Err((message, code)) => return error(json, &message, code),
+        }
     };
     let advice = suggest_landing_order(&changes, &graph);
     if json {
@@ -149,6 +164,11 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
         println!("{}", advice.notice);
         if changes.is_empty() {
             println!("No rehearsal observations available.");
+            if let Some(source) = store_source {
+                println!(
+                    "Next: run `sup init` and `sup rehearse --db {source}` to record local rehearsals, or pass `--input FILE`."
+                );
+            }
         } else if advice.ordered.is_empty() {
             println!("No rehearsed changes to order.");
         } else {
@@ -180,6 +200,179 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
         }
     }
     ExitCode::from(EXIT_OK)
+}
+
+fn load_from_store(
+    repo: Option<&str>,
+    store: Option<&str>,
+) -> Result<(Vec<ChangeInput>, ConflictGraph, String), (String, u8)> {
+    let resolved = RepoContext::resolve(repo.map(Path::new), store.map(Path::new))
+        .map_err(|err| (redact_secrets(&err), EXIT_FAILED))?;
+    let source = redact_secrets(&resolved.store_path.to_string_lossy());
+    let Some(db) = resolved.open_store_readonly().map_err(|err| {
+        (
+            redact_secrets(&format!("cannot open local store: {err}")),
+            EXIT_UNREADABLE,
+        )
+    })?
+    else {
+        return Ok((Vec::new(), ConflictGraph::default(), source));
+    };
+
+    let rehearsals = db.list_rehearsals().map_err(|err| {
+        (
+            redact_secrets(&format!("cannot read cached rehearsals: {err}")),
+            EXIT_UNREADABLE,
+        )
+    })?;
+    let view_changes = db.list_view_records(RecordKind::Change).unwrap_or_default();
+
+    let mut commit_labels: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(git_dir) = resolved.git_dir.as_deref()
+        && let Ok(heads) = forge_git::local_heads(git_dir, None)
+    {
+        for (ref_name, oid) in heads {
+            let short = ref_name.trim_start_matches("refs/heads/").to_owned();
+            commit_labels.entry(oid).or_insert(short);
+        }
+    }
+
+    struct Meta {
+        agent: Option<String>,
+        changed_lines: usize,
+        queue_position: usize,
+    }
+    let mut change_meta: BTreeMap<String, Meta> = BTreeMap::new();
+    let mut open_view_ids: BTreeSet<String> = BTreeSet::new();
+    for (idx, record) in view_changes.iter().enumerate() {
+        let parsed = serde_json::from_str::<Value>(&record.payload).ok();
+        let closed = parsed.as_ref().is_some_and(|v| {
+            matches!(
+                v["status"].as_str(),
+                Some("merged" | "landed" | "closed" | "abandoned")
+            )
+        });
+        if closed {
+            continue;
+        }
+        let id = parsed
+            .as_ref()
+            .and_then(|v| v["commit"].as_str().or_else(|| v["id"].as_str()))
+            .unwrap_or(&record.id)
+            .to_owned();
+        let label = commit_labels
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| id.clone());
+        open_view_ids.insert(label.clone());
+        change_meta.insert(
+            label,
+            Meta {
+                agent: parsed
+                    .as_ref()
+                    .and_then(|v| v["agent"].as_str())
+                    .map(str::to_owned),
+                changed_lines: parsed
+                    .as_ref()
+                    .and_then(|v| v["changed_lines"].as_u64())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0),
+                queue_position: parsed
+                    .as_ref()
+                    .and_then(|v| v["queue_position"].as_u64())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(idx + 1),
+            },
+        );
+    }
+
+    let label_for = |oid: &str| -> String {
+        commit_labels
+            .get(oid)
+            .cloned()
+            .unwrap_or_else(|| oid.to_owned())
+    };
+
+    let mut rehearsed_ids: BTreeSet<String> = BTreeSet::new();
+    let mut conflict_pairs: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for row in rehearsals {
+        match row.kind {
+            RehearsalKind::Trunk => {
+                rehearsed_ids.insert(label_for(&row.right_commit));
+            }
+            RehearsalKind::Pair => {
+                let left = label_for(&row.left_commit);
+                let right = label_for(&row.right_commit);
+                rehearsed_ids.insert(left.clone());
+                rehearsed_ids.insert(right.clone());
+                if !row.merge.clean && left != right {
+                    let key = if left < right {
+                        (left, right)
+                    } else {
+                        (right, left)
+                    };
+                    let entry = conflict_pairs.entry(key).or_default();
+                    for path in row.merge.conflict_paths {
+                        if !path.trim().is_empty() && !entry.contains(&path) {
+                            entry.push(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut changes = Vec::new();
+    let mut next_pos = 1usize;
+    for id in &rehearsed_ids {
+        let meta = change_meta.get(id);
+        let queue_position = meta.map_or(next_pos, |m| m.queue_position);
+        next_pos += 1;
+        changes.push(ChangeInput {
+            id: id.clone(),
+            agent: meta.and_then(|m| m.agent.clone()),
+            changed_lines: meta.map_or(0, |m| m.changed_lines),
+            queue_position,
+            rehearsal: RehearsalState::Rehearsed,
+        });
+    }
+    for id in &open_view_ids {
+        if rehearsed_ids.contains(id) {
+            continue;
+        }
+        let meta = change_meta.get(id);
+        let queue_position = meta.map_or(next_pos, |m| m.queue_position);
+        next_pos += 1;
+        changes.push(ChangeInput {
+            id: id.clone(),
+            agent: meta.and_then(|m| m.agent.clone()),
+            changed_lines: meta.map_or(0, |m| m.changed_lines),
+            queue_position,
+            rehearsal: RehearsalState::NotRehearsed {
+                reason: "not rehearsed yet".to_owned(),
+            },
+        });
+    }
+
+    let conflicts: Vec<ConflictEdge> = conflict_pairs
+        .into_iter()
+        .map(|((change_a, change_b), mut paths)| {
+            if paths.is_empty() {
+                paths.push("merge-conflict".to_owned());
+            }
+            let collision_count = paths.len();
+            ConflictEdge {
+                change_a,
+                change_b,
+                paths,
+                check: None,
+                derived_rule: None,
+                collision_count,
+            }
+        })
+        .collect();
+
+    Ok((changes, ConflictGraph::new(conflicts), source))
 }
 
 fn validate(snapshot: &Snapshot) -> Result<(), &'static str> {

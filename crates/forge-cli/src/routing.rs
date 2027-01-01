@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Cursor};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::process::ExitCode;
@@ -12,9 +12,9 @@ use forge_core::routing::{
 };
 use serde_json::{Value, json};
 
-use crate::{EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::context::RepoContext;
+use crate::{EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
 
-const DEFAULT_EVENTS: &str = "fixtures/ordinality-2026-12-28/events.jsonl.gz";
 const LINUX: &str = "github-linux-x64";
 const DIRECT_CHECKS: [&str; 2] = ["Gitleaks secret scan", "Privacy & hygiene guard"];
 const REQUIRED_CHECKS: [&str; 5] = [
@@ -28,12 +28,14 @@ const PLATFORM_GATES: usize = REQUIRED_CHECKS.len() - DIRECT_CHECKS.len();
 const LIMITS: &str = "PR runner placement and policy are inferred from check names; commit time substitutes for an unrecorded submission. Platform gates are used as readiness constraints, not priced as runner jobs. Missing PR starts use matching successful batch-check median run time (or elapsed time if unavailable). Prices are GitHub list rates, not invoices; capacity, startup, transfer, reliability and speed are assumptions. Landing changes model required-check readiness, not merge-queue, review or trunk delays.";
 
 fn usage() -> ExitCode {
-    eprintln!("Usage: sup route-sim [--events <path>] [--json]");
+    eprintln!("Usage: sup route-sim [--events <path>] [--repo <path>] [--store <path>] [--json]");
     ExitCode::from(EXIT_USAGE)
 }
 
 pub fn run(args: &[String]) -> ExitCode {
     let mut events = None;
+    let mut repo = None;
+    let mut store = None;
     let mut json = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -46,11 +48,131 @@ pub fn run(args: &[String]) -> ExitCode {
                 };
                 events = Some(path.as_str());
             }
+            "--repo" if repo.is_none() => {
+                let Some(path) = args.next().filter(|p| !p.is_empty() && !p.starts_with('-'))
+                else {
+                    return usage();
+                };
+                repo = Some(path.as_str());
+            }
+            "--store" if store.is_none() => {
+                let Some(path) = args.next().filter(|p| !p.is_empty() && !p.starts_with('-'))
+                else {
+                    return usage();
+                };
+                store = Some(path.as_str());
+            }
             _ => return usage(),
         }
     }
-    let path = Path::new(events.unwrap_or(DEFAULT_EVENTS));
-    match load(path) {
+    if let Some(path) = events {
+        return match load(Path::new(path)) {
+            Ok(replay) => {
+                let report = simulate_routing(&replay.jobs, &catalog());
+                if json {
+                    emit_json(
+                        "route-sim",
+                        true,
+                        &report_json(&replay, &report).to_string(),
+                    );
+                } else {
+                    print_report(&replay, &report);
+                }
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => {
+                let message = match error.kind() {
+                    io::ErrorKind::InvalidData => "invalid recorded events",
+                    _ => "could not read recorded events",
+                };
+                if json {
+                    emit_json("route-sim", false, &json!({"error": message}).to_string());
+                } else {
+                    eprintln!("sup route-sim: {message}");
+                }
+                ExitCode::from(EXIT_UNREADABLE)
+            }
+        };
+    }
+
+    run_from_store(json, repo, store)
+}
+
+fn run_from_store(json: bool, repo: Option<&str>, store: Option<&str>) -> ExitCode {
+    let resolved = match RepoContext::resolve(repo.map(Path::new), store.map(Path::new)) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            let message = redact_secrets(&error);
+            if json {
+                emit_json("route-sim", false, &json!({"error": message}).to_string());
+            } else {
+                eprintln!("sup route-sim: {message}");
+            }
+            return ExitCode::from(EXIT_UNREADABLE);
+        }
+    };
+    let source = redact_secrets(&resolved.store_path.to_string_lossy());
+    let next_step =
+        "Record routing observations in the local store or run `sup route-sim --events <path>`.";
+    let observations = match resolved.open_store_readonly() {
+        Ok(Some(db)) => match db.list_observations() {
+            Ok(rows) => rows,
+            Err(err) => {
+                let message =
+                    redact_secrets(&format!("could not read local store observations: {err}"));
+                if json {
+                    emit_json("route-sim", false, &json!({"error": message}).to_string());
+                } else {
+                    eprintln!("sup route-sim: {message}");
+                }
+                return ExitCode::from(EXIT_UNREADABLE);
+            }
+        },
+        Ok(None) => Vec::new(),
+        Err(err) => {
+            let message = redact_secrets(&format!("could not open local store: {err}"));
+            if json {
+                emit_json("route-sim", false, &json!({"error": message}).to_string());
+            } else {
+                eprintln!("sup route-sim: {message}");
+            }
+            return ExitCode::from(EXIT_UNREADABLE);
+        }
+    };
+
+    let mut lines = String::new();
+    for obs in observations {
+        if let Ok(value) = serde_json::from_str::<Value>(&obs.payload)
+            && matches!(
+                value["kind"].as_str(),
+                Some("revision" | "pr_check" | "pr_landed" | "batch_check")
+            )
+        {
+            lines.push_str(&obs.payload);
+            lines.push('\n');
+        }
+    }
+
+    if lines.is_empty() {
+        let replay = Replay::default();
+        let report = simulate_routing(&replay.jobs, &catalog());
+        if json {
+            let mut body = report_json(&replay, &report);
+            body["status"] = json!("unknown");
+            body["reason"] = json!("no_observations");
+            body["source"] = json!(source);
+            body["next_step"] = json!(next_step);
+            emit_json("route-sim", true, &body.to_string());
+        } else {
+            let (rec, rationale) = recommendation(&report);
+            println!("Routing simulation: unknown (no recorded observations in {source}).");
+            println!("Recommendation: {rec}. {rationale}");
+            println!("Next: {next_step}");
+        }
+        return ExitCode::from(EXIT_OK);
+    }
+
+    match read_events(BufReader::new(Cursor::new(lines.as_bytes()))) {
         Ok(replay) => {
             let report = simulate_routing(&replay.jobs, &catalog());
             if json {
@@ -64,11 +186,8 @@ pub fn run(args: &[String]) -> ExitCode {
             }
             ExitCode::from(EXIT_OK)
         }
-        Err(error) => {
-            let message = match error.kind() {
-                io::ErrorKind::InvalidData => "invalid recorded events",
-                _ => "could not read recorded events",
-            };
+        Err(_) => {
+            let message = "invalid recorded events";
             if json {
                 emit_json("route-sim", false, &json!({"error": message}).to_string());
             } else {

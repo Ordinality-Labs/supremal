@@ -20,7 +20,7 @@ fn json(output: &Output) -> Value {
 
 #[test]
 fn replays_the_recorded_fixture_as_text_and_json() {
-    let text = route(&[]);
+    let text = route(&["--events", "fixtures/ordinality-2026-12-28/events.jsonl.gz"]);
     assert!(text.status.success(), "{:?}", text.stderr);
     let text = String::from_utf8(text.stdout).unwrap();
     for expected in [

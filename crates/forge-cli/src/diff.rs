@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use forge_core::derived::DerivedRuleKind;
@@ -9,14 +9,15 @@ use forge_core::diff::{
 use forge_git::diff::{compare_revisions, compare_since_last_review, read_derived_config};
 use serde_json::{Value, json};
 
+use crate::context::RepoContext;
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
-const USAGE: &str = "Usage: sup diff --repo <PATH> --base <REV> --head <REV> [--since-base <REV> --since-head <REV>] [--mode unified|split] [--json]";
+const USAGE: &str = "Usage: sup diff [--repo <PATH>] [--base <REV>] [--head <REV>] [--since-base <REV> --since-head <REV>] [--mode unified|split] [--json]";
 
 struct Options<'a> {
-    repo: &'a Path,
-    base: &'a str,
-    head: &'a str,
+    repo: Option<&'a Path>,
+    base: Option<&'a str>,
+    head: Option<&'a str>,
     since: Option<(&'a str, &'a str)>,
     mode: DiffMode,
 }
@@ -49,9 +50,9 @@ impl<'a> Options<'a> {
             }
         }
         Some(Self {
-            repo: Path::new(repo?),
-            base: base?,
-            head: head?,
+            repo: repo.map(Path::new),
+            base,
+            head,
             since: match (since_base, since_head) {
                 (None, None) => None,
                 (Some(base), Some(head)) => Some((base, head)),
@@ -71,28 +72,44 @@ pub fn run(args: &[String]) -> ExitCode {
     let Some(options) = Options::parse(args) else {
         return failure(json, EXIT_USAGE, USAGE);
     };
+    let resolved = match RepoContext::resolve(options.repo, None) {
+        Ok(ctx) => ctx,
+        Err(error) => return failure(json, EXIT_FAILED, &error),
+    };
+    let Some(repo): Option<PathBuf> = options
+        .repo
+        .map(Path::to_path_buf)
+        .or(resolved.git_dir)
+        .or(resolved.repo_root)
+    else {
+        return failure(
+            json,
+            EXIT_FAILED,
+            "not inside a Git or Jujutsu repository; pass --repo <PATH>",
+        );
+    };
+    let Some(base) = options.base.map(str::to_owned).or(resolved.default_trunk) else {
+        return failure(
+            json,
+            EXIT_FAILED,
+            "could not determine default trunk; pass --base <REV>",
+        );
+    };
+    let head = options.head.unwrap_or("HEAD");
     let limits = DiffLimits::default();
-    let result =
-        read_derived_config(options.repo, options.base).and_then(|derived| match options.since {
-            Some((old_base, old_head)) => compare_since_last_review(
-                options.repo,
-                old_base,
-                old_head,
-                options.base,
-                options.head,
-                &derived,
-                &limits,
-                &[],
-            ),
-            None => compare_revisions(
-                options.repo,
-                options.base,
-                options.head,
-                &derived,
-                &limits,
-                &[],
-            ),
-        });
+    let result = read_derived_config(&repo, &base).and_then(|derived| match options.since {
+        Some((old_base, old_head)) => compare_since_last_review(
+            &repo,
+            old_base,
+            old_head,
+            &base,
+            head,
+            &derived,
+            &limits,
+            &[],
+        ),
+        None => compare_revisions(&repo, &base, head, &derived, &limits, &[]),
+    });
     let review = match result {
         Ok(review) => review,
         Err(error) => return failure(json, EXIT_FAILED, &error.to_string()),
