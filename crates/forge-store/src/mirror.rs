@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn migrates_runner_database_and_persists_one_authority() {
         let db = crate::tests::temp_db("mirror-migration");
-        let store = SqliteStore::open(&db).unwrap();
+        let store = SqliteStore::open_for_test(&db).unwrap();
         store
             .conn
             .execute_batch(
@@ -268,7 +268,7 @@ mod tests {
             .unwrap();
         drop(store);
 
-        let store = SqliteStore::open(&db).unwrap();
+        let store = SqliteStore::open_for_test(&db).unwrap();
         assert!(backup_path_for(&db, RUNNER_REPORT_SCHEMA_VERSION).exists());
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert!(store.latest_runner_delivery("preserved").unwrap().is_some());
@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn records_success_expiry_and_stops_without_losing_history() {
         let db = crate::tests::temp_db("mirror-retention");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         store
             .create_mirror(
                 "a",
@@ -336,7 +336,7 @@ mod tests {
     #[test]
     fn advances_outgoing_leases_only_on_success() {
         let db = crate::tests::temp_db("mirror-leases");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         store
             .create_mirror(
                 "a",
