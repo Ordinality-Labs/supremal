@@ -9,7 +9,7 @@ use forge_core::check_class::{
     CheckClass, CheckClassification, ClassChangeActor, ClassTransition, PairCheckObservation,
 };
 use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
-use forge_git::{ManagedMirror, QueuedHead, TrunkCheckCommand};
+use forge_git::{BatchRehearsalLimits, ManagedMirror, QueuedHead, TrunkCheckCommand};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -569,6 +569,385 @@ fn grandchild_holding_output_pipe_does_not_hang_past_timeout() {
         report_exit_zero.steps[0].checks[0].reason,
         Some(NotEvaluatedReason::TimedOut)
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn enforces_member_limit_and_skips_preprocessing_beyond_limit() {
+    let root = temp_dir("member-limit");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let trunk = init_ratchet_repo(&source);
+
+    git_ok(&source, &["checkout", "-b", "pr-1", &trunk]);
+    fs::write(source.join("a.txt"), "a1\na2\n").unwrap();
+    git_ok(&source, &["add", "a.txt"]);
+    git_ok(&source, &["commit", "-m", "pr 1"]);
+    let pr_1 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "pr-2", &trunk]);
+    fs::write(source.join("b.txt"), "b1\nb2\n").unwrap();
+    git_ok(&source, &["add", "b.txt"]);
+    git_ok(&source, &["commit", "-m", "pr 2"]);
+    let pr_2 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "member-limit", &source).unwrap();
+    let checks = vec![ratchet_check_cmd(
+        vec![String::from("scripts/check_ratchet.py")],
+        Duration::from_secs(15),
+    )];
+
+    // Third queued head is an unresolvable ref; because preprocessing is capped
+    // to max_members (2), rev_parse must not be called for it.
+    let queue = [
+        QueuedHead {
+            change_id: 1,
+            revision: pr_1,
+        },
+        QueuedHead {
+            change_id: 2,
+            revision: pr_2,
+        },
+        QueuedHead {
+            change_id: 3,
+            revision: String::from("refs/heads/does-not-exist-beyond-limit"),
+        },
+    ];
+
+    let report = mirror
+        .rehearse_next_batch_with_limits(
+            &trunk,
+            &queue,
+            &checks,
+            BatchRehearsalLimits {
+                max_members: 2,
+                max_duration: Duration::from_secs(60),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(report.covered_members, 2);
+    assert_eq!(report.total_members, 3);
+    assert_eq!(report.steps.len(), 2);
+    assert!(report.hit_member_limit);
+    assert!(!report.hit_time_limit);
+    assert!(!report.complete);
+    assert_eq!(
+        report.steps[0].status,
+        CandidateStatus::CleanTextMergeAndChecksPassed
+    );
+    assert_eq!(
+        report.steps[1].status,
+        CandidateStatus::CleanTextMergeAndChecksPassed
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn enforces_wall_clock_time_limit_and_clamps_check_timeout() {
+    let root = temp_dir("wall-clock-limit");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let trunk = init_ratchet_repo(&source);
+
+    git_ok(&source, &["checkout", "-b", "pr-1", &trunk]);
+    fs::write(source.join("a.txt"), "a1\na2\n").unwrap();
+    git_ok(&source, &["add", "a.txt"]);
+    git_ok(&source, &["commit", "-m", "pr 1"]);
+    let pr_1 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "pr-2", &trunk]);
+    fs::write(source.join("b.txt"), "b1\nb2\n").unwrap();
+    git_ok(&source, &["add", "b.txt"]);
+    git_ok(&source, &["commit", "-m", "pr 2"]);
+    let pr_2 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "wall-clock", &source).unwrap();
+    let queue = [
+        QueuedHead {
+            change_id: 1,
+            revision: pr_1,
+        },
+        QueuedHead {
+            change_id: 2,
+            revision: pr_2,
+        },
+    ];
+
+    // 1. Zero duration budget stops immediately before rehearsing any member.
+    let zero_report = mirror
+        .rehearse_next_batch_with_limits(
+            &trunk,
+            &queue,
+            &[ratchet_check_cmd(Vec::new(), Duration::from_secs(10))],
+            BatchRehearsalLimits {
+                max_members: 200,
+                max_duration: Duration::ZERO,
+            },
+        )
+        .unwrap();
+    assert_eq!(zero_report.covered_members, 0);
+    assert_eq!(zero_report.total_members, 2);
+    assert!(zero_report.hit_time_limit);
+    assert!(!zero_report.hit_member_limit);
+    assert!(!zero_report.complete);
+
+    // 2. Mid-step duration expiration clamps the first check's 10s timeout to
+    //    the 200ms budget and skips the second check and second queued member.
+    let marker = root.join("second-check-ran.txt");
+    let slow_first = TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("slow-first"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        },
+        program: String::from(python_exe()),
+        args: vec![
+            String::from("-c"),
+            String::from("import time; time.sleep(5)"),
+        ],
+        checker_paths: Vec::new(),
+        timeout: Duration::from_secs(10),
+        sandbox: None,
+    };
+    let never_second = TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("never-run-second"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        },
+        program: String::from(python_exe()),
+        args: vec![
+            String::from("-c"),
+            String::from("import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('ran')"),
+            marker.to_string_lossy().into_owned(),
+        ],
+        checker_paths: Vec::new(),
+        timeout: Duration::from_secs(10),
+        sandbox: None,
+    };
+
+    let started = std::time::Instant::now();
+    let report = mirror
+        .rehearse_next_batch_with_limits(
+            &trunk,
+            &queue,
+            &[slow_first, never_second],
+            BatchRehearsalLimits {
+                max_members: 200,
+                max_duration: Duration::from_millis(200),
+            },
+        )
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "rehearsal ran {elapsed:?} past 200ms duration limit"
+    );
+    assert!(report.hit_time_limit);
+    assert!(!report.hit_member_limit);
+    assert!(!report.complete);
+    assert!(
+        !marker.exists(),
+        "second check must not run after time limit"
+    );
+    assert_eq!(report.covered_members, 1);
+    assert_eq!(report.total_members, 2);
+    assert_eq!(report.steps[0].checks.len(), 1);
+    assert_eq!(
+        report.steps[0].checks[0].reason,
+        Some(NotEvaluatedReason::TimedOut)
+    );
+    assert_eq!(
+        report.steps[0].status,
+        CandidateStatus::Incomplete {
+            unevaluated_checks: vec![String::from("slow-first"), String::from("never-run-second"),]
+        }
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn reuses_single_candidate_tree_directory_across_steps() {
+    let root = temp_dir("single-tree-reuse");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let trunk = init_ratchet_repo(&source);
+
+    let mut queue = Vec::new();
+    for i in 1..=3_u64 {
+        git_ok(&source, &["checkout", "-b", &format!("pr-{i}"), &trunk]);
+        let fname = format!("p{i}.txt");
+        fs::write(source.join(&fname), format!("change {i}\n")).unwrap();
+        git_ok(&source, &["add", &fname]);
+        git_ok(&source, &["commit", "-m", &format!("add {fname}")]);
+        let oid = git_ok(&source, &["rev-parse", "HEAD"]);
+        queue.push(QueuedHead {
+            change_id: i,
+            revision: oid,
+        });
+    }
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "tree-reuse", &source).unwrap();
+    let log_file = root.join("tree-observations.txt");
+    let observer = TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("observe-trees"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        },
+        program: String::from(python_exe()),
+        args: vec![
+            String::from("-c"),
+            String::from(
+                "import pathlib, sys; \
+                 tree = pathlib.Path(sys.argv[1]); \
+                 log = pathlib.Path(sys.argv[2]); \
+                 siblings = sorted(p.name for p in tree.parent.iterdir()); \
+                 pfiles = sorted(p.name for p in tree.iterdir() if p.name.startswith('p')); \
+                 line = f'{tree}|{siblings}|{pfiles}\\n'; \
+                 log.open('a', encoding='utf-8').write(line)",
+            ),
+            String::from("{tree}"),
+            log_file.to_string_lossy().into_owned(),
+        ],
+        checker_paths: Vec::new(),
+        timeout: Duration::from_secs(15),
+        sandbox: None,
+    };
+
+    let report = mirror
+        .rehearse_next_batch(&trunk, &queue, &[observer])
+        .unwrap();
+    assert!(report.complete);
+    assert!(!report.is_flagged());
+    assert_eq!(report.steps.len(), 3);
+
+    let raw = fs::read_to_string(&log_file).unwrap();
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(lines.len(), 3);
+
+    let parsed: Vec<(&str, &str, &str)> = lines
+        .iter()
+        .map(|l| {
+            let mut parts = l.splitn(3, '|');
+            (
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+            )
+        })
+        .collect();
+
+    // Every step reuses the exact same candidate tree path and keeps only one
+    // entry under trees/.
+    assert_eq!(parsed[0].0, parsed[1].0);
+    assert_eq!(parsed[1].0, parsed[2].0);
+    for (idx, (_, siblings, _)) in parsed.iter().enumerate() {
+        assert_eq!(
+            *siblings, "['candidate']",
+            "step {idx} left extra tree directories: {siblings}"
+        );
+    }
+    assert_eq!(parsed[0].2, "['p1.txt']");
+    assert_eq!(parsed[1].2, "['p1.txt', 'p2.txt']");
+    assert_eq!(parsed[2].2, "['p1.txt', 'p2.txt', 'p3.txt']");
+
+    assert_eq!(fs::read_dir(mirror.scratch_dir()).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn preserves_non_ascii_and_leading_space_conflict_paths() {
+    let root = temp_dir("nul-conflict-paths");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    git_ok(&source, &["init", "-b", "main"]);
+    git_ok(&source, &["config", "user.name", "Test"]);
+    git_ok(&source, &["config", "user.email", "test@example.invalid"]);
+
+    let non_ascii_path = "café/naïve.txt";
+    let space_path = " leading space.txt";
+    fs::create_dir_all(source.join("café")).unwrap();
+    fs::write(source.join(non_ascii_path), "base\n").unwrap();
+    fs::write(source.join(space_path), "base\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(
+        &source,
+        &["commit", "-m", "base with non-ascii and leading space"],
+    );
+    let trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "pr-a", &trunk]);
+    fs::write(source.join(non_ascii_path), "side a\n").unwrap();
+    fs::write(source.join(space_path), "side a\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "side a"]);
+    let pr_a = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "pr-b", &trunk]);
+    fs::write(source.join(non_ascii_path), "side b\n").unwrap();
+    fs::write(source.join(space_path), "side b\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "side b"]);
+    let pr_b = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "nul-paths", &source).unwrap();
+    let report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 1,
+                    revision: pr_a,
+                },
+                QueuedHead {
+                    change_id: 2,
+                    revision: pr_b,
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+
+    assert!(report.is_flagged());
+    assert_eq!(report.steps[1].status, CandidateStatus::MergeConflict);
+    let breakage = report.first_breakage.as_ref().unwrap();
+    match &breakage.kind {
+        BreakageKind::MergeConflict { paths } => {
+            assert!(
+                paths.iter().any(|p| p == non_ascii_path),
+                "expected unquoted non-ASCII path {non_ascii_path:?}, got {paths:?}"
+            );
+            assert!(
+                paths.iter().any(|p| p == space_path),
+                "expected untrimmed leading-space path {space_path:?}, got {paths:?}"
+            );
+        }
+        other => panic!("expected MergeConflict, got {other:?}"),
+    }
 
     let _ = fs::remove_dir_all(&root);
 }

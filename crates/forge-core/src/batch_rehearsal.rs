@@ -8,9 +8,31 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use crate::check_class::CheckClass;
 use crate::trunk::{CheckVerdict, NotEvaluatedReason};
+
+/// Default maximum number of queued members rehearsed in one run (Design §8).
+pub const DEFAULT_MAX_MEMBERS: usize = 200;
+/// Default wall-clock duration budget for one batch rehearsal run (Design §8).
+pub const DEFAULT_MAX_DURATION: Duration = Duration::from_secs(60);
+
+/// Member-count and wall-clock limits for next-batch rehearsal (Design §8, R3.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchRehearsalLimits {
+    pub max_members: usize,
+    pub max_duration: Duration,
+}
+
+impl Default for BatchRehearsalLimits {
+    fn default() -> Self {
+        Self {
+            max_members: DEFAULT_MAX_MEMBERS,
+            max_duration: DEFAULT_MAX_DURATION,
+        }
+    }
+}
 
 /// A queued change awaiting landing, in queue order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,8 +136,14 @@ pub struct BatchRehearsalReport {
     pub first_breakage: Option<FirstBreakage>,
     pub covered_members: usize,
     pub total_members: usize,
-    /// True only when every queued member was rehearsed and no whole-tree check
-    /// was left `NotEvaluated`.
+    /// True when rehearsal stopped because `queue.len()` exceeded
+    /// `BatchRehearsalLimits::max_members`.
+    pub hit_member_limit: bool,
+    /// True when rehearsal stopped because the wall-clock duration budget
+    /// expired before all members and checks finished.
+    pub hit_time_limit: bool,
+    /// True only when every queued member was rehearsed, neither limit was hit,
+    /// and no whole-tree check was left `NotEvaluated`.
     pub complete: bool,
 }
 
@@ -126,26 +154,55 @@ impl BatchRehearsalReport {
     }
 }
 
-/// Build cumulative candidates in queue order (`[c0]`, `[c0, c1]`, ...) and run
-/// every fast whole-tree check on each clean candidate. The third callback
-/// argument tells the runner whether the check must be sandboxed.
+/// Build cumulative candidates in queue order (`[c0]`, `[c0, c1]`, ...) using
+/// default limits (`BatchRehearsalLimits::default()`) and run every fast
+/// whole-tree check on each clean candidate. The third callback argument tells
+/// the runner whether the check must be sandboxed.
 ///
 /// Invariants enforced by this function:
 /// - Fast whole-tree checks are never skipped and never reused across candidates.
 /// - A pass or fail needs a sandbox when the check requires one or any included
 ///   change modifies a checker. Otherwise only trusted trunk tools may run outside it.
-/// - A run with any `NotEvaluated` whole-tree check or unmerged trailing members
-///   is marked `complete = false` and never presented as clean.
+/// - A run with any `NotEvaluated` whole-tree check, hit limit, or unmerged
+///   trailing members is marked `complete = false` and never presented as clean.
 pub fn rehearse_next_batch<M, C>(
     trunk_commit: &str,
     queue: &[QueueMember],
     checks: &[CandidateCheckSpec],
+    merge_next: M,
+    run_check: C,
+) -> BatchRehearsalReport
+where
+    M: FnMut(&str, &QueueMember) -> CandidateMergeOutcome,
+    C: FnMut(&str, &CandidateCheckSpec, bool) -> CandidateCheckOutcome,
+{
+    rehearse_next_batch_with_limits(
+        trunk_commit,
+        queue,
+        checks,
+        BatchRehearsalLimits::default(),
+        || false,
+        merge_next,
+        run_check,
+    )
+}
+
+/// Build cumulative candidates in queue order (`[c0]`, `[c0, c1]`, ...) under
+/// explicit member and time budgets, stopping as soon as either limit is hit
+/// and marking `complete = false`.
+pub fn rehearse_next_batch_with_limits<M, C, T>(
+    trunk_commit: &str,
+    queue: &[QueueMember],
+    checks: &[CandidateCheckSpec],
+    limits: BatchRehearsalLimits,
+    mut time_exceeded: T,
     mut merge_next: M,
     mut run_check: C,
 ) -> BatchRehearsalReport
 where
     M: FnMut(&str, &QueueMember) -> CandidateMergeOutcome,
     C: FnMut(&str, &CandidateCheckSpec, bool) -> CandidateCheckOutcome,
+    T: FnMut() -> bool,
 {
     let fast_whole_tree: Vec<&CandidateCheckSpec> = checks
         .iter()
@@ -153,13 +210,27 @@ where
         .collect();
 
     let mut current_base = String::from(trunk_commit);
-    let mut included_changes = Vec::with_capacity(queue.len());
-    let mut steps = Vec::with_capacity(queue.len());
+    let initial_cap = queue.len().min(limits.max_members);
+    let mut included_changes = Vec::with_capacity(initial_cap);
+    let mut steps = Vec::with_capacity(initial_cap);
     let mut first_breakage: Option<FirstBreakage> = None;
     let mut any_member_edits_checker = false;
+    let mut hit_member_limit = false;
+    let mut hit_time_limit = false;
     let mut complete = true;
 
     for (position, member) in queue.iter().enumerate() {
+        if position >= limits.max_members {
+            hit_member_limit = true;
+            complete = false;
+            break;
+        }
+        if time_exceeded() {
+            hit_time_limit = true;
+            complete = false;
+            break;
+        }
+
         included_changes.push(member.change_id);
         any_member_edits_checker |= member.edits_checker;
 
@@ -194,8 +265,18 @@ where
                 let mut check_outcomes = Vec::with_capacity(fast_whole_tree.len());
                 let mut failing_checks = Vec::new();
                 let mut unevaluated_checks = Vec::new();
+                let mut step_hit_time_limit = false;
 
-                for spec in &fast_whole_tree {
+                for (check_idx, spec) in fast_whole_tree.iter().enumerate() {
+                    if time_exceeded() {
+                        hit_time_limit = true;
+                        step_hit_time_limit = true;
+                        complete = false;
+                        for remaining_spec in &fast_whole_tree[check_idx..] {
+                            unevaluated_checks.push(remaining_spec.name.clone());
+                        }
+                        break;
+                    }
                     let requires_sandbox = spec.requires_sandbox || any_member_edits_checker;
                     let mut outcome = run_check(&candidate_tree, spec, requires_sandbox);
                     outcome.class = spec.class;
@@ -216,6 +297,10 @@ where
                             outcome.reason = reason;
                         }
                     }
+
+                    let timed_out_at_budget = outcome.verdict == CheckVerdict::NotEvaluated
+                        && outcome.reason == Some(NotEvaluatedReason::TimedOut)
+                        && time_exceeded();
 
                     match outcome.verdict {
                         CheckVerdict::Pass => {}
@@ -238,6 +323,16 @@ where
                         }
                     }
                     check_outcomes.push(outcome);
+
+                    if timed_out_at_budget {
+                        hit_time_limit = true;
+                        step_hit_time_limit = true;
+                        complete = false;
+                        for remaining_spec in &fast_whole_tree[check_idx + 1..] {
+                            unevaluated_checks.push(remaining_spec.name.clone());
+                        }
+                        break;
+                    }
                 }
 
                 let status = if !failing_checks.is_empty() {
@@ -257,6 +352,9 @@ where
                     status,
                 });
                 current_base = candidate_tree;
+                if step_hit_time_limit {
+                    break;
+                }
             }
         }
     }
@@ -268,6 +366,8 @@ where
         first_breakage,
         covered_members,
         total_members: queue.len(),
+        hit_member_limit,
+        hit_time_limit,
         complete,
     }
 }
@@ -561,6 +661,188 @@ mod tests {
             report.steps[3].checks[0].reason,
             Some(NotEvaluatedReason::SandboxUnavailable)
         );
+        assert!(!report.complete);
+    }
+
+    #[test]
+    fn default_limits_match_design_spec() {
+        let limits = BatchRehearsalLimits::default();
+        assert_eq!(limits.max_members, 200);
+        assert_eq!(limits.max_duration, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn stops_at_member_limit_and_reports_full_queue_total() {
+        let queue = vec![member(1), member(2), member(3), member(4)];
+        let checks = vec![ratchet_spec()];
+        let mut merges = 0_usize;
+        let mut check_runs = 0_usize;
+
+        let report = rehearse_next_batch_with_limits(
+            "trunk-0",
+            &queue,
+            &checks,
+            BatchRehearsalLimits {
+                max_members: 2,
+                max_duration: Duration::from_secs(60),
+            },
+            || false,
+            |base, m| {
+                merges += 1;
+                CandidateMergeOutcome::CleanTextMerge {
+                    tree_oid: format!("{base}+{}", m.change_id),
+                }
+            },
+            |_tree, spec, _| {
+                check_runs += 1;
+                CandidateCheckOutcome {
+                    check: spec.name.clone(),
+                    class: spec.class,
+                    verdict: CheckVerdict::Pass,
+                    reason: None,
+                    used_trusted_trunk_tool: true,
+                    ran_in_sandbox: false,
+                    diagnostic: None,
+                }
+            },
+        );
+
+        assert_eq!(merges, 2);
+        assert_eq!(check_runs, 2);
+        assert_eq!(report.covered_members, 2);
+        assert_eq!(report.total_members, 4);
+        assert!(report.hit_member_limit);
+        assert!(!report.hit_time_limit);
+        assert!(!report.complete);
+    }
+
+    #[test]
+    fn stops_at_time_limit_before_next_member() {
+        let queue = vec![member(1), member(2), member(3)];
+        let checks = vec![ratchet_spec()];
+        let mut merges = 0_usize;
+        let expired = core::cell::Cell::new(false);
+
+        let report = rehearse_next_batch_with_limits(
+            "trunk-0",
+            &queue,
+            &checks,
+            BatchRehearsalLimits::default(),
+            || expired.get(),
+            |base, m| {
+                merges += 1;
+                CandidateMergeOutcome::CleanTextMerge {
+                    tree_oid: format!("{base}+{}", m.change_id),
+                }
+            },
+            |_tree, spec, _| {
+                expired.set(true);
+                CandidateCheckOutcome {
+                    check: spec.name.clone(),
+                    class: spec.class,
+                    verdict: CheckVerdict::Pass,
+                    reason: None,
+                    used_trusted_trunk_tool: true,
+                    ran_in_sandbox: false,
+                    diagnostic: None,
+                }
+            },
+        );
+
+        assert_eq!(merges, 1);
+        assert_eq!(report.covered_members, 1);
+        assert_eq!(report.total_members, 3);
+        assert!(!report.hit_member_limit);
+        assert!(report.hit_time_limit);
+        assert!(!report.complete);
+    }
+
+    #[test]
+    fn stops_remaining_checks_when_time_limit_expires_mid_step() {
+        let queue = vec![member(1), member(2)];
+        let checks = vec![
+            ratchet_spec(),
+            CandidateCheckSpec {
+                name: String::from("second-whole-tree"),
+                class: CheckClass::WholeTree,
+                fast: true,
+                requires_sandbox: false,
+            },
+        ];
+        let expired = core::cell::Cell::new(false);
+        let mut ran_checks = Vec::new();
+
+        let report = rehearse_next_batch_with_limits(
+            "trunk-0",
+            &queue,
+            &checks,
+            BatchRehearsalLimits::default(),
+            || expired.get(),
+            |base, m| CandidateMergeOutcome::CleanTextMerge {
+                tree_oid: format!("{base}+{}", m.change_id),
+            },
+            |_tree, spec, _| {
+                ran_checks.push(spec.name.clone());
+                expired.set(true);
+                CandidateCheckOutcome {
+                    check: spec.name.clone(),
+                    class: spec.class,
+                    verdict: CheckVerdict::Pass,
+                    reason: None,
+                    used_trusted_trunk_tool: true,
+                    ran_in_sandbox: false,
+                    diagnostic: None,
+                }
+            },
+        );
+
+        assert_eq!(ran_checks, vec![String::from("file-size-ratchet")]);
+        assert_eq!(report.covered_members, 1);
+        assert_eq!(report.total_members, 2);
+        assert!(report.hit_time_limit);
+        assert!(!report.hit_member_limit);
+        assert!(!report.complete);
+        assert_eq!(
+            report.steps[0].status,
+            CandidateStatus::Incomplete {
+                unevaluated_checks: vec![String::from("second-whole-tree")]
+            }
+        );
+    }
+
+    #[test]
+    fn marks_hit_time_limit_when_check_times_out_at_budget() {
+        let queue = vec![member(1)];
+        let checks = vec![ratchet_spec()];
+        let expired = core::cell::Cell::new(false);
+
+        let report = rehearse_next_batch_with_limits(
+            "trunk-0",
+            &queue,
+            &checks,
+            BatchRehearsalLimits::default(),
+            || expired.get(),
+            |base, m| CandidateMergeOutcome::CleanTextMerge {
+                tree_oid: format!("{base}+{}", m.change_id),
+            },
+            |_tree, spec, _| {
+                expired.set(true);
+                CandidateCheckOutcome {
+                    check: spec.name.clone(),
+                    class: spec.class,
+                    verdict: CheckVerdict::NotEvaluated,
+                    reason: Some(NotEvaluatedReason::TimedOut),
+                    used_trusted_trunk_tool: true,
+                    ran_in_sandbox: false,
+                    diagnostic: Some(String::from("timed out at budget")),
+                }
+            },
+        );
+
+        assert_eq!(report.covered_members, 1);
+        assert_eq!(report.total_members, 1);
+        assert!(report.hit_time_limit);
+        assert!(!report.hit_member_limit);
         assert!(!report.complete);
     }
 }

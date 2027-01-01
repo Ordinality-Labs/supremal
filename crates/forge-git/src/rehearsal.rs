@@ -3,16 +3,17 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub use forge_core::batch_rehearsal::BatchRehearsalLimits;
 use forge_core::batch_rehearsal::{
     BatchRehearsalReport, CandidateCheckOutcome, CandidateCheckSpec, CandidateMergeOutcome,
-    QueueMember, rehearse_next_batch as rehearse_batch_pure,
+    QueueMember, rehearse_next_batch_with_limits as rehearse_batch_pure_with_limits,
 };
 use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 
@@ -52,7 +53,8 @@ impl ManagedMirror {
     /// Build cumulative candidates in queue order (`[c0]`, `[c0, c1]`, ...) in a
     /// disposable scratch object directory and run every fast whole-tree check
     /// using the checker checked out from `trunk_commit` (`{tool}`) against
-    /// each materialized candidate tree (`{tree}`).
+    /// each materialized candidate tree (`{tree}`), using default limits
+    /// (`BatchRehearsalLimits::default()`).
     ///
     /// Neither the managed mirror nor the user's source repository is modified.
     pub fn rehearse_next_batch(
@@ -61,17 +63,34 @@ impl ManagedMirror {
         queue: &[QueuedHead],
         checks: &[TrunkCheckCommand],
     ) -> Result<BatchRehearsalReport, GitError> {
+        self.rehearse_next_batch_with_limits(
+            trunk_commit,
+            queue,
+            checks,
+            BatchRehearsalLimits::default(),
+        )
+    }
+
+    /// Build cumulative candidates in queue order (`[c0]`, `[c0, c1]`, ...) in a
+    /// disposable scratch object directory under explicit member and wall-clock
+    /// limits, reusing a single cleaned candidate directory across steps.
+    ///
+    /// Neither the managed mirror nor the user's source repository is modified.
+    pub fn rehearse_next_batch_with_limits(
+        &self,
+        trunk_commit: &str,
+        queue: &[QueuedHead],
+        checks: &[TrunkCheckCommand],
+        limits: BatchRehearsalLimits,
+    ) -> Result<BatchRehearsalReport, GitError> {
+        let deadline = Instant::now().checked_add(limits.max_duration);
+
         validate_safe_rev("trunk_commit", trunk_commit)?;
         for head in queue {
             validate_safe_rev("revision", &head.revision)?;
         }
 
         let trunk_oid = self.rev_parse(trunk_commit)?;
-        let mut resolved_heads = Vec::with_capacity(queue.len());
-        for head in queue {
-            let oid = self.rev_parse(&head.revision)?;
-            resolved_heads.push((head.change_id, oid));
-        }
 
         let fast_checker_paths: Vec<String> = checks
             .iter()
@@ -79,19 +98,29 @@ impl ManagedMirror {
             .flat_map(|c| c.checker_paths.iter().map(|p| normalize_repo_path(p)))
             .collect();
 
-        let mut members = Vec::with_capacity(resolved_heads.len());
-        for (change_id, oid) in &resolved_heads {
+        let preprocess_limit = queue.len().min(limits.max_members);
+        let mut members = Vec::with_capacity(queue.len());
+        for (idx, head) in queue.iter().enumerate() {
+            if idx >= preprocess_limit || deadline_exceeded(deadline) {
+                members.push(QueueMember {
+                    change_id: head.change_id,
+                    revision: String::new(),
+                    edits_checker: false,
+                });
+                continue;
+            }
+            let oid = self.rev_parse(&head.revision)?;
             let edits_checker = if fast_checker_paths.is_empty() {
                 false
             } else {
-                let changed = self.changed_paths_from_trunk(&trunk_oid, oid)?;
+                let changed = self.changed_paths_from_trunk(&trunk_oid, &oid)?;
                 changed
                     .iter()
                     .any(|p| matches_any_checker_path(p, &fast_checker_paths))
             };
             members.push(QueueMember {
-                change_id: *change_id,
-                revision: oid.clone(),
+                change_id: head.change_id,
+                revision: oid,
                 edits_checker,
             });
         }
@@ -116,7 +145,7 @@ impl ManagedMirror {
         let has_fast_whole_tree = checks
             .iter()
             .any(|c| c.spec.fast && c.spec.class.must_run_on_every_candidate());
-        if has_fast_whole_tree {
+        if has_fast_whole_tree && !deadline_exceeded(deadline) {
             materialize_tree(
                 &self.mirror_dir,
                 &scratch_objects,
@@ -132,13 +161,15 @@ impl ManagedMirror {
 
         let mut merge_error: Option<GitError> = None;
         let mut check_error: Option<GitError> = None;
-        let mut materialized_trees: HashMap<String, PathBuf> = HashMap::new();
-        let mut step_counter = 0_usize;
+        let candidate_dir = trees_dir.join("candidate");
+        let mut active_candidate_commit: Option<String> = None;
 
-        let report = rehearse_batch_pure(
+        let report = rehearse_batch_pure_with_limits(
             &trunk_oid,
             &members,
             &specs,
+            limits,
+            || deadline_exceeded(deadline),
             |base_commit, member| {
                 if merge_error.is_some() {
                     return CandidateMergeOutcome::Conflict { paths: Vec::new() };
@@ -181,18 +212,15 @@ impl ManagedMirror {
                     };
                 };
 
-                let tree_dir = if let Some(existing) = materialized_trees.get(candidate_commit) {
-                    existing.clone()
-                } else {
-                    let dir = trees_dir.join(format!("step-{step_counter}"));
-                    step_counter += 1;
+                if active_candidate_commit.as_deref() != Some(candidate_commit) {
                     if let Err(err) = materialize_tree(
                         &self.mirror_dir,
                         &scratch_objects,
                         &mirror_objects,
                         candidate_commit,
-                        &dir,
+                        &candidate_dir,
                     ) {
+                        active_candidate_commit = None;
                         check_error = Some(err);
                         return CandidateCheckOutcome {
                             check: spec.name.clone(),
@@ -204,13 +232,37 @@ impl ManagedMirror {
                             diagnostic: Some(String::from("failed to materialize candidate tree")),
                         };
                     }
-                    materialized_trees.insert(candidate_commit.to_owned(), dir.clone());
-                    dir
+                    active_candidate_commit = Some(candidate_commit.to_owned());
+                }
+
+                let effective_timeout = match deadline {
+                    Some(d) => {
+                        let remaining = d.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return CandidateCheckOutcome {
+                                check: spec.name.clone(),
+                                class: spec.class,
+                                verdict: CheckVerdict::NotEvaluated,
+                                reason: Some(NotEvaluatedReason::TimedOut),
+                                used_trusted_trunk_tool: !requires_sandbox,
+                                ran_in_sandbox: false,
+                                diagnostic: Some(String::from("rehearsal duration limit exceeded")),
+                            };
+                        }
+                        cmd_cfg.timeout.min(remaining)
+                    }
+                    None => cmd_cfg.timeout,
                 };
 
                 if requires_sandbox {
                     if let Some(config) = &cmd_cfg.sandbox {
-                        run_check_in_sandbox(config, cmd_cfg, &tool_dir, &tree_dir)
+                        if effective_timeout < cmd_cfg.timeout {
+                            let mut clamped = (*cmd_cfg).clone();
+                            clamped.timeout = effective_timeout;
+                            run_check_in_sandbox(config, &clamped, &tool_dir, &candidate_dir)
+                        } else {
+                            run_check_in_sandbox(config, cmd_cfg, &tool_dir, &candidate_dir)
+                        }
                     } else {
                         CandidateCheckOutcome {
                             check: spec.name.clone(),
@@ -227,7 +279,7 @@ impl ManagedMirror {
                         }
                     }
                 } else {
-                    run_trusted_check(cmd_cfg, &tool_dir, &tree_dir)
+                    run_trusted_check(cmd_cfg, &tool_dir, &candidate_dir, effective_timeout)
                 }
             },
         );
@@ -294,6 +346,10 @@ impl ManagedMirror {
     }
 }
 
+fn deadline_exceeded(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
 fn trial_merge_and_commit_in_scratch(
     mirror_dir: &Path,
     scratch_objects: &Path,
@@ -308,6 +364,7 @@ fn trial_merge_and_commit_in_scratch(
             "--write-tree",
             "--name-only",
             "--no-messages",
+            "-z",
             base,
             head,
         ],
@@ -315,15 +372,15 @@ fn trial_merge_and_commit_in_scratch(
         false,
     )?;
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
     let code = out.status.code().unwrap_or(-1);
     match code {
         0 => {
-            let Some(tree_oid) = stdout
-                .lines()
+            let Some(tree_oid) = out
+                .stdout
+                .split(|&byte| byte == b'\0')
                 .next()
-                .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
             else {
                 return Err(GitError::CommandFailed {
                     args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],
@@ -334,7 +391,7 @@ fn trial_merge_and_commit_in_scratch(
                 Some(mirror_dir),
                 &[
                     "commit-tree",
-                    tree_oid,
+                    &tree_oid,
                     "-p",
                     base,
                     "-p",
@@ -356,7 +413,7 @@ fn trial_merge_and_commit_in_scratch(
             let commit_out = commit_cmd.output()?;
             if !commit_out.status.success() {
                 return Err(GitError::CommandFailed {
-                    args: vec!["commit-tree".to_owned(), tree_oid.to_owned()],
+                    args: vec!["commit-tree".to_owned(), tree_oid],
                     stderr: String::from_utf8_lossy(&commit_out.stderr).into_owned(),
                 });
             }
@@ -368,16 +425,12 @@ fn trial_merge_and_commit_in_scratch(
             })
         }
         1 => {
-            let mut lines = stdout.lines();
-            let _tree_oid = lines.next();
-            let mut paths = Vec::new();
-            for line in lines {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    break;
-                }
-                paths.push(trimmed.to_owned());
-            }
+            let mut fields = out.stdout.split(|&byte| byte == b'\0');
+            let _tree_oid = fields.next();
+            let paths = fields
+                .take_while(|path| !path.is_empty())
+                .map(|path| String::from_utf8_lossy(path).into_owned())
+                .collect();
             Ok(CandidateMergeOutcome::Conflict { paths })
         }
         _ => Err(GitError::CommandFailed {
@@ -449,6 +502,7 @@ fn run_trusted_check(
     cfg: &TrunkCheckCommand,
     tool_dir: &Path,
     tree_dir: &Path,
+    timeout: Duration,
 ) -> CandidateCheckOutcome {
     if cfg.program.contains("{tree}") {
         return CandidateCheckOutcome {
@@ -543,7 +597,7 @@ fn run_trusted_check(
         let _ = stderr_tx.send(buf);
     });
 
-    let deadline = Instant::now() + cfg.timeout;
+    let deadline = Instant::now() + timeout;
     let (_tx, rx) = mpsc::channel::<()>();
     let status = loop {
         match child.try_wait() {
@@ -577,7 +631,7 @@ fn run_trusted_check(
             reason: Some(NotEvaluatedReason::TimedOut),
             used_trusted_trunk_tool: true,
             ran_in_sandbox: false,
-            diagnostic: Some(format!("timed out after {:?}", cfg.timeout)),
+            diagnostic: Some(format!("timed out after {timeout:?}")),
         };
     };
 
@@ -592,7 +646,7 @@ fn run_trusted_check(
                 reason: Some(NotEvaluatedReason::TimedOut),
                 used_trusted_trunk_tool: true,
                 ran_in_sandbox: false,
-                diagnostic: Some(format!("timed out draining stdout after {:?}", cfg.timeout)),
+                diagnostic: Some(format!("timed out draining stdout after {timeout:?}")),
             };
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
@@ -608,7 +662,7 @@ fn run_trusted_check(
                 reason: Some(NotEvaluatedReason::TimedOut),
                 used_trusted_trunk_tool: true,
                 ran_in_sandbox: false,
-                diagnostic: Some(format!("timed out draining stderr after {:?}", cfg.timeout)),
+                diagnostic: Some(format!("timed out draining stderr after {timeout:?}")),
             };
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),

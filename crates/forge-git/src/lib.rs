@@ -27,7 +27,7 @@ pub mod refresh;
 pub mod rehearsal;
 pub mod sandbox;
 pub mod vcs;
-pub use rehearsal::{QueuedHead, TrunkCheckCommand};
+pub use rehearsal::{BatchRehearsalLimits, QueuedHead, TrunkCheckCommand};
 
 pub(crate) static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 const LAST_REFRESHED_FILE: &str = "supremal-last-refreshed-at-ms";
