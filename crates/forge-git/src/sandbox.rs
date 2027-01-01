@@ -17,6 +17,16 @@ use crate::{NEXT_TEMP_ID, TrunkCheckCommand};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(15);
+const SANDBOX_GIT_CONFIG_OVERRIDES: &[(&str, &str)] = &[
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("diff.external", ""),
+    ("filter.lfs.clean", ""),
+    ("filter.lfs.smudge", ""),
+    ("filter.lfs.process", ""),
+    ("credential.helper", ""),
+    ("safe.directory", "/tree"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxRuntime {
@@ -221,8 +231,8 @@ fn build_container_args(
     name: &str,
     image_id: &str,
     check: &TrunkCheckCommand,
-    tool: &Path,
-    tree: &Path,
+    (tool, tree): (&Path, &Path),
+    base_ref: Option<&str>,
 ) -> Option<Vec<String>> {
     if check.program.is_empty()
         || limits.memory_bytes == 0
@@ -231,7 +241,14 @@ fn build_container_args(
     {
         return None;
     }
-    let substitute = |s: &str| s.replace("{tool}", "/tool").replace("{tree}", "/tree");
+    let substitute = |s: &str| {
+        let replaced = s.replace("{tool}", "/tool").replace("{tree}", "/tree");
+        if let Some(base_ref) = base_ref {
+            replaced.replace("{base_ref}", base_ref)
+        } else {
+            replaced
+        }
+    };
     let mut args = [
         "create",
         "--pull=never",
@@ -246,9 +263,20 @@ fn build_container_args(
         "--log-driver=none",
         "--env=HOME=/tmp",
         "--env=TMPDIR=/tmp",
+        "--env=GIT_CONFIG_NOSYSTEM=1",
+        "--env=GIT_CONFIG_GLOBAL=/dev/null",
+        "--env=GIT_TERMINAL_PROMPT=0",
     ]
     .map(String::from)
     .to_vec();
+    args.push(format!(
+        "--env=GIT_CONFIG_COUNT={}",
+        SANDBOX_GIT_CONFIG_OVERRIDES.len()
+    ));
+    for (idx, (key, value)) in SANDBOX_GIT_CONFIG_OVERRIDES.iter().enumerate() {
+        args.push(format!("--env=GIT_CONFIG_KEY_{idx}={key}"));
+        args.push(format!("--env=GIT_CONFIG_VALUE_{idx}={value}"));
+    }
     if runtime == SandboxRuntime::Podman {
         args.extend(
             [
@@ -291,7 +319,28 @@ pub fn run_check_in_sandbox(
     tool: &Path,
     tree: &Path,
 ) -> CandidateCheckOutcome {
-    run_check_in_sandbox_with_status(config, check, tool, tree, ScratchMode::DataOnly).0
+    run_check_in_sandbox_with_base_ref(config, check, tool, tree, None)
+}
+
+/// Evaluate a check inside a fresh container with an optional `{base_ref}`
+/// template substitution (typically the pinned trunk commit OID).
+pub fn run_check_in_sandbox_with_base_ref(
+    config: &SandboxConfig,
+    check: &TrunkCheckCommand,
+    tool: &Path,
+    tree: &Path,
+    base_ref: Option<&str>,
+) -> CandidateCheckOutcome {
+    let mut status = None;
+    run_check(
+        config,
+        check,
+        tool,
+        tree,
+        base_ref,
+        ScratchMode::DataOnly,
+        &mut status,
+    )
 }
 
 /// Retain the process status for protocols that distinguish a different result
@@ -304,7 +353,7 @@ pub fn run_check_in_sandbox_with_status(
     scratch: ScratchMode,
 ) -> (CandidateCheckOutcome, Option<u8>) {
     let mut status = None;
-    let result = run_check(config, check, tool, tree, scratch, &mut status);
+    let result = run_check(config, check, tool, tree, None, scratch, &mut status);
     (result, status)
 }
 
@@ -313,6 +362,7 @@ fn run_check(
     check: &TrunkCheckCommand,
     tool: &Path,
     tree: &Path,
+    base_ref: Option<&str>,
     scratch: ScratchMode,
     status: &mut Option<u8>,
 ) -> CandidateCheckOutcome {
@@ -338,8 +388,8 @@ fn run_check(
         &name,
         &image_id,
         check,
-        tool,
-        tree,
+        (tool, tree),
+        base_ref,
     ) else {
         return unavailable("invalid sandbox command, limits, or mount paths");
     };
@@ -529,7 +579,12 @@ mod tests {
                 requires_sandbox: true,
             },
             program: String::from("{tree}/check"),
-            args: vec![String::from("--privileged"), String::from("{tool}/data")],
+            args: vec![
+                String::from("--privileged"),
+                String::from("{tool}/data"),
+                String::from("--base-ref"),
+                String::from("{base_ref}"),
+            ],
             checker_paths: vec![],
             timeout: Duration::from_secs(10),
             sandbox: None,
@@ -545,8 +600,8 @@ mod tests {
             "test-name",
             "test-image",
             &cmd,
-            Path::new("tool directory"),
-            Path::new("tree directory"),
+            (Path::new("tool directory"), Path::new("tree directory")),
+            Some("deadbeef0123456789abcdef0123456789abcdef"),
         )
         .unwrap();
         for expected in [
@@ -562,6 +617,26 @@ mod tests {
             "--pids-limit=7",
             "--log-driver=none",
             "--tmpfs=/tmp:rw,noexec,nosuid,nodev,mode=1777,size=456",
+            "--env=GIT_CONFIG_NOSYSTEM=1",
+            "--env=GIT_CONFIG_GLOBAL=/dev/null",
+            "--env=GIT_TERMINAL_PROMPT=0",
+            "--env=GIT_CONFIG_COUNT=8",
+            "--env=GIT_CONFIG_KEY_0=core.hooksPath",
+            "--env=GIT_CONFIG_VALUE_0=/dev/null",
+            "--env=GIT_CONFIG_KEY_1=core.fsmonitor",
+            "--env=GIT_CONFIG_VALUE_1=false",
+            "--env=GIT_CONFIG_KEY_2=diff.external",
+            "--env=GIT_CONFIG_VALUE_2=",
+            "--env=GIT_CONFIG_KEY_3=filter.lfs.clean",
+            "--env=GIT_CONFIG_VALUE_3=",
+            "--env=GIT_CONFIG_KEY_4=filter.lfs.smudge",
+            "--env=GIT_CONFIG_VALUE_4=",
+            "--env=GIT_CONFIG_KEY_5=filter.lfs.process",
+            "--env=GIT_CONFIG_VALUE_5=",
+            "--env=GIT_CONFIG_KEY_6=credential.helper",
+            "--env=GIT_CONFIG_VALUE_6=",
+            "--env=GIT_CONFIG_KEY_7=safe.directory",
+            "--env=GIT_CONFIG_VALUE_7=/tree",
         ] {
             assert!(args.iter().any(|arg| arg == expected), "missing {expected}");
         }
@@ -577,8 +652,8 @@ mod tests {
             "test-name",
             "test-image",
             &cmd,
-            Path::new("tool directory"),
-            Path::new("tree directory"),
+            (Path::new("tool directory"), Path::new("tree directory")),
+            Some("deadbeef0123456789abcdef0123456789abcdef"),
         )
         .unwrap();
         assert!(
@@ -602,6 +677,8 @@ mod tests {
             String::from("test-image"),
             String::from("--privileged"),
             String::from("/tool/data"),
+            String::from("--base-ref"),
+            String::from("deadbeef0123456789abcdef0123456789abcdef"),
         ]));
         assert!(
             bind_arg(
@@ -624,8 +701,8 @@ mod tests {
                 "test-name",
                 "test-image",
                 &cmd,
-                Path::new("tool"),
-                Path::new("tree"),
+                (Path::new("tool"), Path::new("tree")),
+                None,
             )
             .is_none()
         );

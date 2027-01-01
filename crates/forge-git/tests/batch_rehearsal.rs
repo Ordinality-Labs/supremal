@@ -572,3 +572,319 @@ fn grandchild_holding_output_pipe_does_not_hang_past_timeout() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn candidate_trees_expose_minimal_git_metadata_and_base_ref_across_multi_change_batches() {
+    let root = temp_dir("minimal-git-metadata");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    // Create two commits on main so trunk has an ancestor commit.
+    let _ancestor = init_ratchet_repo(&source);
+    fs::write(source.join("baseline.txt"), "10\n").unwrap();
+    git_ok(&source, &["add", "baseline.txt"]);
+    git_ok(&source, &["commit", "-m", "advance trunk"]);
+    let trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // PR 1 modifies a.txt.
+    git_ok(&source, &["checkout", "-b", "pr-1", &trunk]);
+    fs::write(source.join("a.txt"), "a1\na2\n").unwrap();
+    git_ok(&source, &["add", "a.txt"]);
+    git_ok(&source, &["commit", "-m", "pr 1"]);
+    let pr_1 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // PR 2 modifies b.txt.
+    git_ok(&source, &["checkout", "-b", "pr-2", &trunk]);
+    fs::write(source.join("b.txt"), "b1\nb2\n").unwrap();
+    git_ok(&source, &["add", "b.txt"]);
+    git_ok(&source, &["commit", "-m", "pr 2"]);
+    let pr_2 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "metadata", &source).unwrap();
+    let mirror_refs_before = git_ok(mirror.mirror_dir(), &["for-each-ref"]);
+
+    let inspect_script = r#"
+import os, pathlib, subprocess, sys
+
+tree = pathlib.Path(sys.argv[1])
+base_ref = sys.argv[2]
+expected_trunk = sys.argv[3]
+
+def git(*args):
+    proc = subprocess.run(["git", *args], cwd=tree, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        print(f"git {args} failed: {proc.stderr}", file=sys.stderr)
+        sys.exit(1)
+    return proc.stdout.strip()
+
+assert base_ref == expected_trunk, f"base_ref mismatch: {base_ref} != {expected_trunk}"
+assert (tree / ".git").is_dir(), "missing .git directory"
+assert git("rev-parse", "--verify", "HEAD^1") == expected_trunk, "HEAD^1 != trunk"
+assert git("rev-parse", "--verify", "refs/remotes/origin/main") == expected_trunk, "origin/main != trunk"
+assert git("merge-base", "HEAD", "refs/remotes/origin/main") == expected_trunk, "merge-base != trunk"
+assert git("config", "core.bare") == "false", "core.bare != false"
+assert git("log", "origin/main..HEAD", "--format=%ae") == "supremal[bot]@users.noreply.github.com"
+
+ls_files = set(git("ls-files").splitlines())
+ls_tree = set(git("ls-tree", "-r", "--name-only", "HEAD").splitlines())
+assert ls_files == ls_tree, f"index/tree mismatch: {ls_files} != {ls_tree}"
+assert "a.txt" in ls_files and "b.txt" in ls_files
+
+changed = set(git("diff", "--name-only", base_ref, "--").splitlines())
+assert "a.txt" in changed, f"expected a.txt in diff against base_ref: {changed}"
+assert git("ls-files", "--others", "--exclude-standard") == "", "unexpected untracked files"
+
+assert os.environ.get("GIT_CONFIG_NOSYSTEM") == "1"
+assert os.environ.get("GIT_TERMINAL_PROMPT") == "0"
+assert int(os.environ.get("GIT_CONFIG_COUNT", "0")) >= 7
+"#;
+
+    let check = TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("git-metadata-contract"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        },
+        program: String::from(python_exe()),
+        args: vec![
+            String::from("-c"),
+            String::from(inspect_script),
+            String::from("{tree}"),
+            String::from("{base_ref}"),
+            trunk.clone(),
+        ],
+        checker_paths: Vec::new(),
+        timeout: Duration::from_secs(15),
+        sandbox: None,
+    };
+
+    let report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 1,
+                    revision: pr_1,
+                },
+                QueuedHead {
+                    change_id: 2,
+                    revision: pr_2,
+                },
+            ],
+            &[check],
+        )
+        .unwrap();
+
+    assert!(report.complete, "{report:?}");
+    assert!(!report.is_flagged(), "{report:?}");
+    assert_eq!(report.steps.len(), 2);
+    for step in &report.steps {
+        assert_eq!(
+            step.checks[0].verdict,
+            CheckVerdict::Pass,
+            "step {} failed: {:?}",
+            step.position,
+            step.checks[0]
+        );
+    }
+
+    // Mirror must remain immutable: no new refs and no registered worktrees.
+    assert_eq!(
+        git_ok(mirror.mirror_dir(), &["for-each-ref"]),
+        mirror_refs_before
+    );
+    assert!(!mirror.mirror_dir().join("worktrees").exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_backed_ratchet_rejects_in_slack_growth_and_cap_increases_in_default_and_explicit_modes() {
+    let root = temp_dir("git-backed-ratchet");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    git_ok(&source, &["init", "-b", "main"]);
+    git_ok(&source, &["config", "user.name", "Test"]);
+    git_ok(&source, &["config", "user.email", "test@example.invalid"]);
+    fs::create_dir_all(source.join("scripts")).unwrap();
+
+    // Ratchet script modeled on Ordinality's guard_git.py + check_file_size_ratchet.py:
+    // - Without --base-ref, resolves merge-base HEAD refs/remotes/origin/main (or fails open if .git absent).
+    // - With --base-ref, resolves the explicit ref (or fails closed if .git absent).
+    // - Enforces monotonic effective cap = min(baseline_cap, base_line_count) and rejects baseline increases.
+    fs::write(
+        source.join("scripts").join("monotonic_ratchet.py"),
+        r#"import argparse, pathlib, subprocess, sys
+
+def git(root, *args):
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=False)
+
+def resolve_base(root, requested):
+    if requested is not None:
+        proc = git(root, "rev-parse", "--verify", "--end-of-options", f"{requested}^{{commit}}")
+        if proc.returncode != 0:
+            print(f"Cannot resolve base ref {requested}", file=sys.stderr)
+            sys.exit(1)
+        return proc.stdout.strip()
+    if not (root / ".git").exists():
+        return None
+    for args in (("merge-base", "HEAD", "refs/remotes/origin/main"), ("rev-parse", "--verify", "HEAD^1")):
+        proc = git(root, *args)
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    return None
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--root", required=True)
+parser.add_argument("--base-ref", default=None)
+ns = parser.parse_args()
+
+root = pathlib.Path(ns.root)
+base = resolve_base(root, ns.base_ref)
+cap = int((root / "baseline.txt").read_text().strip())
+lines = len((root / "tracked.rs").read_text().splitlines())
+
+if base is not None:
+    prior_cap = int(git(root, "show", f"{base}:baseline.txt").stdout.strip())
+    if cap > prior_cap:
+        print(f"baseline cap increased: {prior_cap} -> {cap}", file=sys.stderr)
+        sys.exit(1)
+    prior_lines = len(git(root, "show", f"{base}:tracked.rs").stdout.splitlines())
+    cap = min(cap, prior_lines)
+
+if lines > cap:
+    print(f"in-slack growth rejected: {lines} > {cap}", file=sys.stderr)
+    sys.exit(1)
+"#,
+    )
+    .unwrap();
+    // Baseline cap is 10, while trunk's tracked.rs currently has 5 lines (5 lines of slack).
+    fs::write(source.join("baseline.txt"), "10\n").unwrap();
+    fs::write(source.join("tracked.rs"), "1\n2\n3\n4\n5\n").unwrap();
+    fs::write(source.join("readme.txt"), "ok\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "trunk"]);
+    let trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Clean PR: touches readme.txt only.
+    git_ok(&source, &["checkout", "-b", "pr-clean", &trunk]);
+    fs::write(source.join("readme.txt"), "ok\nupdated\n").unwrap();
+    git_ok(&source, &["add", "readme.txt"]);
+    git_ok(&source, &["commit", "-m", "clean change"]);
+    let pr_clean = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Violating PR 1: in-slack growth (5 -> 7 lines, still <= baseline 10).
+    git_ok(&source, &["checkout", "-b", "pr-slack-growth", &trunk]);
+    fs::write(source.join("tracked.rs"), "1\n2\n3\n4\n5\n6\n7\n").unwrap();
+    git_ok(&source, &["add", "tracked.rs"]);
+    git_ok(&source, &["commit", "-m", "in-slack growth"]);
+    let pr_slack_growth = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Violating PR 2: raises baseline cap from 10 to 12.
+    git_ok(&source, &["checkout", "-b", "pr-cap-bump", &trunk]);
+    fs::write(source.join("baseline.txt"), "12\n").unwrap();
+    git_ok(&source, &["add", "baseline.txt"]);
+    git_ok(&source, &["commit", "-m", "bump baseline cap"]);
+    let pr_cap_bump = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "main"]);
+    let mirror = ManagedMirror::ensure_from_local(&data, "monotonic-ratchet", &source).unwrap();
+
+    let make_check = |name: &str, extra_args: &[&str]| {
+        let mut args = vec![
+            String::from("{tool}/scripts/monotonic_ratchet.py"),
+            String::from("--root"),
+            String::from("{tree}"),
+        ];
+        args.extend(extra_args.iter().map(|s| (*s).to_owned()));
+        TrunkCheckCommand {
+            spec: CandidateCheckSpec {
+                name: name.to_owned(),
+                class: CheckClass::WholeTree,
+                fast: true,
+                requires_sandbox: false,
+            },
+            program: String::from(python_exe()),
+            args,
+            checker_paths: vec![String::from("scripts/monotonic_ratchet.py")],
+            timeout: Duration::from_secs(15),
+            sandbox: None,
+        }
+    };
+
+    let checks = vec![
+        make_check("default-mode", &[]),
+        make_check("head-parent-mode", &["--base-ref", "HEAD^1"]),
+        make_check("template-base-ref-mode", &["--base-ref", "{base_ref}"]),
+    ];
+
+    // Clean PR passes all three modes.
+    let clean_report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[QueuedHead {
+                change_id: 1,
+                revision: pr_clean,
+            }],
+            &checks,
+        )
+        .unwrap();
+    assert!(!clean_report.is_flagged(), "{clean_report:?}");
+    for outcome in &clean_report.steps[0].checks {
+        assert_eq!(outcome.verdict, CheckVerdict::Pass, "{outcome:?}");
+    }
+
+    // In-slack growth fails all three modes (no silent fail-open bypass!).
+    let growth_report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[QueuedHead {
+                change_id: 2,
+                revision: pr_slack_growth,
+            }],
+            &checks,
+        )
+        .unwrap();
+    assert!(growth_report.is_flagged(), "{growth_report:?}");
+    for outcome in &growth_report.steps[0].checks {
+        assert_eq!(outcome.verdict, CheckVerdict::Fail, "{outcome:?}");
+        assert!(
+            outcome
+                .diagnostic
+                .as_deref()
+                .is_some_and(|d| d.contains("in-slack growth rejected: 7 > 5")),
+            "{outcome:?}"
+        );
+    }
+
+    // Baseline cap increase fails all three modes.
+    let bump_report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[QueuedHead {
+                change_id: 3,
+                revision: pr_cap_bump,
+            }],
+            &checks,
+        )
+        .unwrap();
+    assert!(bump_report.is_flagged(), "{bump_report:?}");
+    for outcome in &bump_report.steps[0].checks {
+        assert_eq!(outcome.verdict, CheckVerdict::Fail, "{outcome:?}");
+        assert!(
+            outcome
+                .diagnostic
+                .as_deref()
+                .is_some_and(|d| d.contains("baseline cap increased: 10 -> 12")),
+            "{outcome:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -105,13 +105,13 @@ A repository's Supremal configuration names fast checks:
 ```toml
 [[trunk_check]]
 name = "file-size-ratchet"
-run = ["python", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack"]
+run = ["python", "{tool}/scripts/check-file-size-ratchet.py", "--root", "{tree}", "--base-ref", "{base_ref}"]
 subject = "{tree}"
 class = "whole-tree"
 timeout = "30s"
 ```
 
-`{tool}` is a checkout of the last trusted trunk commit. `{tree}` is the tree being judged and is treated as data. A change can therefore not rewrite the checker that judges it. If a check cannot separate the two, or a change edits the checker, it runs only in the sandbox of section 20 and says so. The ratchet has no option for judging another directory yet; adding one is part of the first Ordinality task.
+`{tool}` is a checkout of the last trusted trunk commit. `{tree}` is the tree being judged and is treated as data, populated with minimal self-contained `.git` metadata whose `HEAD^1` and `refs/remotes/origin/main` resolve to `{base_ref}` (the pinned trunk commit). A change can therefore not rewrite the checker that judges it, and `--check-slack` also works cleanly against the materialized metadata. If a check cannot separate the two, or a change edits the checker, it runs only in the sandbox of section 20 and says so.
 
 ## 5. Failure signatures and incidents
 
@@ -172,7 +172,7 @@ line-count baseline uses:
       "path": "scripts/file-size-ratchet-baseline.json",
       "rule": "add_differences",
       "format": "file_size_ratchet",
-      "check": ["python", "{tool}/scripts/check-file-size-ratchet.py", "--root", "{tree}", "--check-slack"]
+      "check": ["python", "{tool}/scripts/check-file-size-ratchet.py", "--root", "{tree}", "--base-ref", "{base_ref}"]
     }
   ]
 }
@@ -189,9 +189,10 @@ Commands run without a shell, with the pinned trunk checkout as their
 working directory. Start with `{tool}/path` for an executable, or a host
 interpreter name followed by `{tool}/path` for a script. Pass `{tree}`
 as the directory to inspect, not to execute from.
-`{path}` is the repository-relative derived path and `{trunk}` is the
-pinned trunk commit. A check must exit successfully and leave the
-candidate unchanged.
+`{path}` is the repository-relative derived path and `{trunk}` (also
+available as `{base_ref}`) is the pinned trunk commit; `--check-slack` also
+works cleanly against the materialized minimal `.git` metadata. A check must
+exit successfully and leave the candidate unchanged.
 
 `ManagedMirror::resolve_derived_files` returns a Git patch against the
 pinned trunk, including the clean source edits and the checked derived

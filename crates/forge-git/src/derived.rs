@@ -700,7 +700,8 @@ impl CandidateGit<'_> {
                     .replace("{tool}", &tool.to_string_lossy())
                     .replace("{tree}", &tree.to_string_lossy())
                     .replace("{path}", path)
-                    .replace("{trunk}", trunk);
+                    .replace("{trunk}", trunk)
+                    .replace("{base_ref}", trunk);
                 args.push(OsString::from(expanded));
             }
         }

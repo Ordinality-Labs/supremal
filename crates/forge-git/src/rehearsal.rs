@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
@@ -16,11 +16,30 @@ use forge_core::batch_rehearsal::{
 };
 use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 
-use crate::sandbox::{SandboxConfig, run_check_in_sandbox};
+use crate::sandbox::{SandboxConfig, run_check_in_sandbox_with_base_ref};
 use crate::{
-    GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, remove_dir_force, run_git,
+    GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, null_device, remove_dir_force, run_git,
     safe_git_command, validate_safe_rev,
 };
+
+const SYNTHETIC_AUTHOR_NAME: &str = "Supremal";
+const SYNTHETIC_AUTHOR_EMAIL: &str = "supremal[bot]@users.noreply.github.com";
+const SYNTHETIC_COMMIT_DATE: &str = "1970-01-01T00:00:00Z";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitObjectAccess {
+    /// Trusted host execution: point `.git/objects/info/alternates` read-only at
+    /// `scratch_objects` and `mirror_objects`.
+    Alternates,
+    /// Sandboxed container execution: pack `trunk_oid`, synthetic `HEAD`, and
+    /// their trees/blobs inside `dest_dir/.git/objects/pack` with no host paths.
+    SelfContainedPack,
+}
+
+struct CandidateGitMetadata<'a> {
+    trunk_oid: &'a str,
+    object_access: GitObjectAccess,
+}
 
 /// A queued change head to include in next-batch rehearsal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +55,7 @@ pub struct TrunkCheckCommand {
     pub spec: CandidateCheckSpec,
     /// Executable name or path; may contain `{tool}` or `{tree}`.
     pub program: String,
-    /// Arguments passed to `program`; `{tool}` and `{tree}` are substituted.
+    /// Arguments passed to `program`; `{tool}`, `{tree}`, and `{base_ref}` are substituted.
     pub args: Vec<String>,
     /// Repository-relative paths belonging to the checker itself. If a queued
     /// change modifies any of these paths, the check is refused outside a
@@ -123,6 +142,7 @@ impl ManagedMirror {
                 &mirror_objects,
                 &trunk_oid,
                 &tool_dir,
+                None,
             )?;
         }
 
@@ -132,7 +152,7 @@ impl ManagedMirror {
 
         let mut merge_error: Option<GitError> = None;
         let mut check_error: Option<GitError> = None;
-        let mut materialized_trees: HashMap<String, PathBuf> = HashMap::new();
+        let mut materialized_trees: HashMap<(String, bool), PathBuf> = HashMap::new();
         let mut step_counter = 0_usize;
 
         let report = rehearse_batch_pure(
@@ -181,17 +201,43 @@ impl ManagedMirror {
                     };
                 };
 
-                let tree_dir = if let Some(existing) = materialized_trees.get(candidate_commit) {
+                if requires_sandbox && cmd_cfg.sandbox.is_none() {
+                    return CandidateCheckOutcome {
+                        check: spec.name.clone(),
+                        class: spec.class,
+                        verdict: CheckVerdict::NotEvaluated,
+                        reason: Some(if spec.requires_sandbox {
+                            NotEvaluatedReason::SandboxUnavailable
+                        } else {
+                            NotEvaluatedReason::CheckerModifiedByChange
+                        }),
+                        used_trusted_trunk_tool: false,
+                        ran_in_sandbox: false,
+                        diagnostic: Some(String::from("no sandbox configured for check")),
+                    };
+                }
+
+                let cache_key = (candidate_commit.to_owned(), requires_sandbox);
+                let tree_dir = if let Some(existing) = materialized_trees.get(&cache_key) {
                     existing.clone()
                 } else {
                     let dir = trees_dir.join(format!("step-{step_counter}"));
                     step_counter += 1;
+                    let object_access = if requires_sandbox {
+                        GitObjectAccess::SelfContainedPack
+                    } else {
+                        GitObjectAccess::Alternates
+                    };
                     if let Err(err) = materialize_tree(
                         &self.mirror_dir,
                         &scratch_objects,
                         &mirror_objects,
                         candidate_commit,
                         &dir,
+                        Some(CandidateGitMetadata {
+                            trunk_oid: &trunk_oid,
+                            object_access,
+                        }),
                     ) {
                         check_error = Some(err);
                         return CandidateCheckOutcome {
@@ -204,30 +250,24 @@ impl ManagedMirror {
                             diagnostic: Some(String::from("failed to materialize candidate tree")),
                         };
                     }
-                    materialized_trees.insert(candidate_commit.to_owned(), dir.clone());
+                    materialized_trees.insert(cache_key, dir.clone());
                     dir
                 };
 
                 if requires_sandbox {
-                    if let Some(config) = &cmd_cfg.sandbox {
-                        run_check_in_sandbox(config, cmd_cfg, &tool_dir, &tree_dir)
-                    } else {
-                        CandidateCheckOutcome {
-                            check: spec.name.clone(),
-                            class: spec.class,
-                            verdict: CheckVerdict::NotEvaluated,
-                            reason: Some(if spec.requires_sandbox {
-                                NotEvaluatedReason::SandboxUnavailable
-                            } else {
-                                NotEvaluatedReason::CheckerModifiedByChange
-                            }),
-                            used_trusted_trunk_tool: false,
-                            ran_in_sandbox: false,
-                            diagnostic: Some(String::from("no sandbox configured for check")),
-                        }
-                    }
+                    let config = cmd_cfg
+                        .sandbox
+                        .as_ref()
+                        .expect("sandbox presence checked before materialization");
+                    run_check_in_sandbox_with_base_ref(
+                        config,
+                        cmd_cfg,
+                        &tool_dir,
+                        &tree_dir,
+                        Some(&trunk_oid),
+                    )
                 } else {
-                    run_trusted_check(cmd_cfg, &tool_dir, &tree_dir)
+                    run_trusted_check(cmd_cfg, &tool_dir, &tree_dir, &trunk_oid)
                 }
             },
         );
@@ -330,39 +370,13 @@ fn trial_merge_and_commit_in_scratch(
                     stderr: String::from("merge-tree returned exit 0 with no tree OID"),
                 });
             };
-            let mut commit_cmd = safe_git_command(
-                Some(mirror_dir),
-                &[
-                    "commit-tree",
-                    tree_oid,
-                    "-p",
-                    base,
-                    "-p",
-                    head,
-                    "-m",
-                    "supremal rehearsal candidate",
-                ],
-                Some((scratch_objects, mirror_objects)),
-                false,
-            );
-            commit_cmd
-                .env("GIT_AUTHOR_NAME", "Supremal")
-                .env("GIT_AUTHOR_EMAIL", "supremal@invalid")
-                .env("GIT_AUTHOR_DATE", "1970-01-01T00:00:00Z")
-                .env("GIT_COMMITTER_NAME", "Supremal")
-                .env("GIT_COMMITTER_EMAIL", "supremal@invalid")
-                .env("GIT_COMMITTER_DATE", "1970-01-01T00:00:00Z");
-
-            let commit_out = commit_cmd.output()?;
-            if !commit_out.status.success() {
-                return Err(GitError::CommandFailed {
-                    args: vec!["commit-tree".to_owned(), tree_oid.to_owned()],
-                    stderr: String::from_utf8_lossy(&commit_out.stderr).into_owned(),
-                });
-            }
-            let commit_oid = String::from_utf8_lossy(&commit_out.stdout)
-                .trim()
-                .to_owned();
+            let commit_oid = create_synthetic_commit(
+                mirror_dir,
+                scratch_objects,
+                mirror_objects,
+                tree_oid,
+                &[base, head],
+            )?;
             Ok(CandidateMergeOutcome::CleanTextMerge {
                 tree_oid: commit_oid,
             })
@@ -387,20 +401,119 @@ fn trial_merge_and_commit_in_scratch(
     }
 }
 
+fn create_synthetic_commit(
+    mirror_dir: &Path,
+    scratch_objects: &Path,
+    mirror_objects: &Path,
+    tree_oid: &str,
+    parents: &[&str],
+) -> Result<String, GitError> {
+    let mut args = vec!["commit-tree", tree_oid];
+    for parent in parents {
+        args.push("-p");
+        args.push(parent);
+    }
+    args.extend(["-m", "supremal rehearsal candidate"]);
+
+    let mut commit_cmd = safe_git_command(
+        Some(mirror_dir),
+        &args,
+        Some((scratch_objects, mirror_objects)),
+        false,
+    );
+    commit_cmd
+        .env("GIT_AUTHOR_NAME", SYNTHETIC_AUTHOR_NAME)
+        .env("GIT_AUTHOR_EMAIL", SYNTHETIC_AUTHOR_EMAIL)
+        .env("GIT_AUTHOR_DATE", SYNTHETIC_COMMIT_DATE)
+        .env("GIT_COMMITTER_NAME", SYNTHETIC_AUTHOR_NAME)
+        .env("GIT_COMMITTER_EMAIL", SYNTHETIC_AUTHOR_EMAIL)
+        .env("GIT_COMMITTER_DATE", SYNTHETIC_COMMIT_DATE);
+
+    let commit_out = commit_cmd.output()?;
+    if !commit_out.status.success() {
+        return Err(GitError::CommandFailed {
+            args: vec!["commit-tree".to_owned(), tree_oid.to_owned()],
+            stderr: String::from_utf8_lossy(&commit_out.stderr).into_owned(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&commit_out.stdout)
+        .trim()
+        .to_owned())
+}
+
+fn pack_minimal_objects(
+    mirror_dir: &Path,
+    scratch_objects: &Path,
+    mirror_objects: &Path,
+    commits: &[&str],
+    pack_prefix: &Path,
+) -> Result<(), GitError> {
+    let mut rev_list_args = vec!["rev-list", "--objects", "--no-walk"];
+    rev_list_args.extend_from_slice(commits);
+    let rev_list_out = run_git(
+        Some(mirror_dir),
+        &rev_list_args,
+        Some((scratch_objects, mirror_objects)),
+        false,
+    )?;
+    if !rev_list_out.status.success() {
+        return Err(GitError::CommandFailed {
+            args: rev_list_args.into_iter().map(str::to_owned).collect(),
+            stderr: String::from_utf8_lossy(&rev_list_out.stderr).into_owned(),
+        });
+    }
+
+    let pack_prefix_str = pack_prefix.to_string_lossy();
+    let mut pack_cmd = safe_git_command(
+        Some(mirror_dir),
+        &["pack-objects", "-q", &pack_prefix_str],
+        Some((scratch_objects, mirror_objects)),
+        false,
+    );
+    pack_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = pack_cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&rev_list_out.stdout)?;
+    }
+    let pack_out = child.wait_with_output()?;
+    if !pack_out.status.success() {
+        return Err(GitError::CommandFailed {
+            args: vec!["pack-objects".to_owned(), "-q".to_owned()],
+            stderr: String::from_utf8_lossy(&pack_out.stderr).into_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn materialize_tree(
     mirror_dir: &Path,
     scratch_objects: &Path,
     mirror_objects: &Path,
     tree_ish: &str,
     dest_dir: &Path,
+    git_metadata: Option<CandidateGitMetadata<'_>>,
 ) -> Result<(), GitError> {
     if dest_dir.exists() {
         remove_dir_force(dest_dir)?;
     }
     fs::create_dir_all(dest_dir)?;
 
-    let index_file = dest_dir.with_extension("idx");
-    let _ = fs::remove_file(&index_file);
+    let (git_dir, index_file) = if git_metadata.is_some() {
+        let git_dir = dest_dir.join(".git");
+        fs::create_dir_all(git_dir.join("objects").join("info"))?;
+        fs::create_dir_all(git_dir.join("objects").join("pack"))?;
+        fs::create_dir_all(git_dir.join("refs").join("remotes").join("origin"))?;
+        let index_file = git_dir.join("index");
+        (Some(git_dir), index_file)
+    } else {
+        let index_file = dest_dir.with_extension("idx");
+        let _ = fs::remove_file(&index_file);
+        (None, index_file)
+    };
 
     let mut read_tree = safe_git_command(
         Some(mirror_dir),
@@ -429,9 +542,9 @@ fn materialize_tree(
         .env("GIT_WORK_TREE", dest_dir)
         .env("GIT_INDEX_FILE", &index_file);
     let checkout_out = checkout.output()?;
-    let _ = fs::remove_file(&index_file);
 
     if !checkout_out.status.success() {
+        let _ = fs::remove_file(&index_file);
         return Err(GitError::CommandFailed {
             args: vec![
                 "checkout-index".to_owned(),
@@ -442,6 +555,96 @@ fn materialize_tree(
         });
     }
 
+    let Some(meta) = git_metadata else {
+        let _ = fs::remove_file(&index_file);
+        return Ok(());
+    };
+    let git_dir = git_dir.expect("git_dir created when git_metadata is Some");
+
+    let tree_spec = format!("{tree_ish}^{{tree}}");
+    let tree_rev = run_git(
+        Some(mirror_dir),
+        &["rev-parse", "--verify", "--end-of-options", &tree_spec],
+        Some((scratch_objects, mirror_objects)),
+        false,
+    )?;
+    if !tree_rev.status.success() {
+        return Err(GitError::CommandFailed {
+            args: vec!["rev-parse".to_owned(), tree_spec],
+            stderr: String::from_utf8_lossy(&tree_rev.stderr).into_owned(),
+        });
+    }
+    let candidate_tree_oid = String::from_utf8_lossy(&tree_rev.stdout).trim().to_owned();
+
+    // Always create a synthetic candidate commit whose first (and sole) parent is
+    // `trunk_oid`, so `HEAD^1` resolves to `trunk_oid` on both single-change and
+    // multi-change cumulative candidates.
+    let synthetic_head_oid = create_synthetic_commit(
+        mirror_dir,
+        scratch_objects,
+        mirror_objects,
+        &candidate_tree_oid,
+        &[meta.trunk_oid],
+    )?;
+
+    fs::write(git_dir.join("HEAD"), format!("{synthetic_head_oid}\n"))?;
+    fs::write(
+        git_dir
+            .join("refs")
+            .join("remotes")
+            .join("origin")
+            .join("main"),
+        format!("{}\n", meta.trunk_oid),
+    )?;
+    fs::write(
+        git_dir.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n",
+    )?;
+
+    match meta.object_access {
+        GitObjectAccess::Alternates => {
+            fs::write(
+                git_dir.join("objects").join("info").join("alternates"),
+                format!(
+                    "{}\n{}\n",
+                    scratch_objects.to_string_lossy(),
+                    mirror_objects.to_string_lossy()
+                ),
+            )?;
+        }
+        GitObjectAccess::SelfContainedPack => {
+            // Mark trunk_oid as the shallow boundary so commands such as
+            // `git merge-base HEAD refs/remotes/origin/main` never walk past
+            // `trunk_oid` into unpacked history.
+            fs::write(git_dir.join("shallow"), format!("{}\n", meta.trunk_oid))?;
+            pack_minimal_objects(
+                mirror_dir,
+                scratch_objects,
+                mirror_objects,
+                &[meta.trunk_oid, &synthetic_head_oid],
+                &git_dir.join("objects").join("pack").join("pack"),
+            )?;
+        }
+    }
+
+    // Refresh index stat cache against the materialized working tree so read-only
+    // container checks avoid re-hashing every tracked file.
+    let mut refresh = safe_git_command(None, &["update-index", "-q", "--refresh"], None, false);
+    refresh
+        .env("GIT_DIR", &git_dir)
+        .env("GIT_WORK_TREE", dest_dir);
+    let refresh_out = refresh.output()?;
+    if !refresh_out.status.success() {
+        return Err(GitError::CommandFailed {
+            args: vec![
+                "update-index".to_owned(),
+                "-q".to_owned(),
+                "--refresh".to_owned(),
+            ],
+            stderr: String::from_utf8_lossy(&refresh_out.stderr).into_owned(),
+        });
+    }
+
     Ok(())
 }
 
@@ -449,6 +652,7 @@ fn run_trusted_check(
     cfg: &TrunkCheckCommand,
     tool_dir: &Path,
     tree_dir: &Path,
+    base_ref: &str,
 ) -> CandidateCheckOutcome {
     if cfg.program.contains("{tree}") {
         return CandidateCheckOutcome {
@@ -495,8 +699,23 @@ fn run_trusted_check(
         };
     }
 
-    let substitute_arg = |s: &str| s.replace("{tool}", &tool_str).replace("{tree}", &tree_str);
+    let substitute_arg = |s: &str| {
+        s.replace("{tool}", &tool_str)
+            .replace("{tree}", &tree_str)
+            .replace("{base_ref}", base_ref)
+    };
     let args: Vec<String> = cfg.args.iter().map(|a| substitute_arg(a)).collect();
+
+    let null_dev = null_device();
+    let git_config_overrides = [
+        ("core.hooksPath", null_dev),
+        ("core.fsmonitor", "false"),
+        ("diff.external", ""),
+        ("filter.lfs.clean", ""),
+        ("filter.lfs.smudge", ""),
+        ("filter.lfs.process", ""),
+        ("credential.helper", ""),
+    ];
 
     let mut cmd = Command::new(&program);
     cmd.args(&args)
@@ -507,7 +726,21 @@ fn run_trusted_check(
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
         .env_remove("GIT_ASKPASS")
-        .env_remove("SSH_ASKPASS");
+        .env_remove("SSH_ASKPASS")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_COMMON_DIR")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_dev)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_COUNT", git_config_overrides.len().to_string());
+    for (idx, (key, value)) in git_config_overrides.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{idx}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{idx}"), value);
+    }
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -661,4 +894,137 @@ fn matches_any_checker_path(changed: &str, checker_paths: &[String]) -> bool {
             changed == pattern
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git_ok(dir: &Path, args: &[&str]) -> String {
+        let out = safe_git_command(Some(dir), args, None, false)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn self_contained_pack_materialization_resolves_git_refs_without_host_paths() {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "supremal-self-contained-pack-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let data = root.join("data");
+        let scratch = root.join("scratch");
+        let dest = root.join("candidate");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+
+        git_ok(&src, &["init", "-b", "main"]);
+        git_ok(&src, &["config", "user.name", "Test"]);
+        git_ok(&src, &["config", "user.email", "test@example.invalid"]);
+        fs::write(src.join("file.txt"), "v1\n").unwrap();
+        git_ok(&src, &["add", "."]);
+        git_ok(&src, &["commit", "-m", "ancestor"]);
+        fs::write(src.join("file.txt"), "v2\n").unwrap();
+        git_ok(&src, &["add", "."]);
+        git_ok(&src, &["commit", "-m", "trunk"]);
+        let trunk_oid = git_ok(&src, &["rev-parse", "HEAD"]);
+
+        git_ok(&src, &["checkout", "-b", "pr-1", &trunk_oid]);
+        fs::write(src.join("file.txt"), "v3\n").unwrap();
+        fs::write(src.join("added.txt"), "new\n").unwrap();
+        git_ok(&src, &["add", "."]);
+        git_ok(&src, &["commit", "-m", "pr 1"]);
+        let pr_oid = git_ok(&src, &["rev-parse", "HEAD"]);
+        git_ok(&src, &["checkout", "main"]);
+
+        let mirror = ManagedMirror::ensure_from_local(&data, "packtest", &src).unwrap();
+        let mirror_objects = mirror.mirror_dir().join("objects");
+
+        materialize_tree(
+            mirror.mirror_dir(),
+            &scratch,
+            &mirror_objects,
+            &pr_oid,
+            &dest,
+            Some(CandidateGitMetadata {
+                trunk_oid: &trunk_oid,
+                object_access: GitObjectAccess::SelfContainedPack,
+            }),
+        )
+        .unwrap();
+
+        let git_dir = dest.join(".git");
+        assert!(
+            !git_dir
+                .join("objects")
+                .join("info")
+                .join("alternates")
+                .exists()
+        );
+        assert!(git_dir.join("shallow").exists());
+        assert!(git_dir.join("index").exists());
+
+        // Confirm zero host path leaks in .git metadata files.
+        let mirror_str = mirror.mirror_dir().to_string_lossy();
+        let scratch_str = scratch.to_string_lossy();
+        for file in ["HEAD", "config", "shallow", "refs/remotes/origin/main"] {
+            let content = fs::read_to_string(git_dir.join(file)).unwrap();
+            assert!(
+                !content.contains(mirror_str.as_ref()),
+                "host mirror path leaked in {file}"
+            );
+            assert!(
+                !content.contains(scratch_str.as_ref()),
+                "host scratch path leaked in {file}"
+            );
+        }
+
+        // Remove source, mirror, and scratch completely to prove dest is 100% self-contained.
+        drop(mirror);
+        fs::remove_dir_all(&src).unwrap();
+        fs::remove_dir_all(&data).unwrap();
+        fs::remove_dir_all(&scratch).unwrap();
+
+        assert_eq!(
+            git_ok(&dest, &["rev-parse", "--verify", "HEAD^1"]),
+            trunk_oid
+        );
+        assert_eq!(
+            git_ok(
+                &dest,
+                &["rev-parse", "--verify", "refs/remotes/origin/main"]
+            ),
+            trunk_oid
+        );
+        assert_eq!(
+            git_ok(&dest, &["merge-base", "HEAD", "refs/remotes/origin/main"]),
+            trunk_oid
+        );
+        assert_eq!(
+            git_ok(&dest, &["log", "origin/main..HEAD", "--format=%ae"]),
+            SYNTHETIC_AUTHOR_EMAIL
+        );
+        let tracked = git_ok(&dest, &["ls-files"]);
+        assert_eq!(tracked, "added.txt\nfile.txt");
+        let head_files = git_ok(&dest, &["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert_eq!(head_files, "added.txt\nfile.txt");
+        let diff = git_ok(&dest, &["diff", "--name-only", &trunk_oid, "--"]);
+        assert_eq!(diff, "added.txt\nfile.txt");
+        assert_eq!(
+            git_ok(&dest, &["show", &format!("{trunk_oid}:file.txt")]),
+            "v2"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
