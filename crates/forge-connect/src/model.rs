@@ -160,6 +160,48 @@ pub trait RateBudgetStore {
     ) -> Result<(), Self::Error>;
 }
 
+impl RateBudgetStore for forge_store::SqliteStore {
+    type Error = forge_store::StoreError;
+
+    fn load_budget(&self, key: &RateBudgetKey) -> Result<Option<RateBudgetState>, Self::Error> {
+        Ok(self
+            .load_rate_budget(&key.provider, &key.instance, &key.account)?
+            .map(|rec| RateBudgetState {
+                hourly_limit: rec.hourly_limit,
+                window_start_ms: rec.window_start_ms,
+                spent: rec.spent,
+                last_remaining: rec.last_remaining,
+                remote_limit: rec.remote_limit,
+                reset_at_ms: rec.reset_at_ms,
+                reset_at_raw: rec.reset_at_raw,
+            }))
+    }
+
+    fn save_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        state: &RateBudgetState,
+        updated_at_ms: i64,
+    ) -> Result<(), Self::Error> {
+        let record = forge_store::RateBudgetRecord {
+            provider: key.provider.clone(),
+            instance: key.instance.clone(),
+            account: key.account.clone(),
+            hourly_limit: state.hourly_limit,
+            window_start_ms: state.window_start_ms,
+            spent: state.spent,
+            last_remaining: state.last_remaining,
+            remote_limit: state.remote_limit,
+            reset_at_ms: state.reset_at_ms,
+            reset_at_raw: state.reset_at_raw.clone(),
+            updated_at_ms,
+        };
+        self.upsert_rate_budget(&record)?;
+        self.record_contacted_endpoint(&key.instance, &key.provider, updated_at_ms)?;
+        Ok(())
+    }
+}
+
 /// Parse an RFC 3339 timestamp (e.g. `"2026-12-31T04:00:00Z"` or with fractional
 /// seconds / numeric UTC offset) into Unix epoch milliseconds.
 pub fn parse_rfc3339_ms(input: &str) -> Option<i64> {

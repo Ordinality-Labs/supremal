@@ -186,10 +186,17 @@ pub fn queue_pause_warnings() -> Result<Vec<String>, StoreError> {
 
 impl SqliteStore {
     /// Shared by the queue controller, startup and `sup doctor`.
+    ///
+    /// Resolves `SUP_STORE_PATH`, then `SUP_DATA_DIR/supremal.db`, and finally
+    /// `.supremal/supremal.db`.
     pub fn configured_path() -> Option<PathBuf> {
-        std::env::var_os("SUP_STORE_PATH")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
+        if let Some(path) = std::env::var_os("SUP_STORE_PATH").filter(|p| !p.is_empty()) {
+            return Some(PathBuf::from(path));
+        }
+        if let Some(dir) = std::env::var_os("SUP_DATA_DIR").filter(|p| !p.is_empty()) {
+            return Some(PathBuf::from(dir).join("supremal.db"));
+        }
+        Some(PathBuf::from(".supremal").join("supremal.db"))
     }
 }
 

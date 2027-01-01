@@ -1397,3 +1397,119 @@ fn rehearse_rejects_bad_arguments_and_unreadable_input() {
     let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["ok"], false);
 }
+
+#[test]
+fn doctor_discovers_default_store_pause_and_renders_live_endpoints_and_disk_use() {
+    let dir = std::env::temp_dir().join(format!("sup-doctor-default-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data_root = dir.join(".supremal");
+    std::fs::create_dir_all(data_root.join("mirrors")).unwrap();
+    std::fs::create_dir_all(data_root.join("files")).unwrap();
+    std::fs::create_dir_all(data_root.join("logs")).unwrap();
+    std::fs::write(data_root.join("mirrors").join("m.bin"), vec![0u8; 300]).unwrap();
+    std::fs::write(data_root.join("files").join("f.bin"), vec![0u8; 400]).unwrap();
+    std::fs::write(data_root.join("logs").join("l.log"), vec![0u8; 500]).unwrap();
+
+    let db_path = data_root.join("supremal.db");
+    {
+        let mut store = forge_store::SqliteStore::open(&db_path).unwrap();
+        store
+            .record_queue_pause("owner/default-repo", "incident", 9_999_999_999_999)
+            .unwrap();
+        store
+            .record_contacted_endpoint("api.github.com", "github", 1_000)
+            .unwrap();
+    }
+
+    // Run `sup doctor --json` with SUP_STORE_PATH and SUP_DATA_DIR unset from `dir`.
+    let json_out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir)
+        .args(["doctor", "--json"])
+        .env_remove("SUP_STORE_PATH")
+        .env_remove("SUP_DATA_DIR")
+        .env_remove("SUPREMAL_STORAGE_CONFIG")
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let doc: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(doc["ok"], true);
+    assert_eq!(
+        doc["data"]["endpoints_contacted"],
+        serde_json::json!(["api.github.com"])
+    );
+    assert_eq!(doc["data"]["disk_use"]["mirrors_bytes"], 300);
+    assert_eq!(doc["data"]["disk_use"]["files_bytes"], 400);
+    assert_eq!(doc["data"]["disk_use"]["logs_bytes"], 500);
+    assert!(doc["data"]["disk_use"]["store_bytes"].as_u64().unwrap() > 0);
+    assert!(
+        doc["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "queue_pause"
+                && f["status"] == "warning"
+                && f["value"].as_str().unwrap().contains("owner/default-repo"))
+    );
+
+    // Run human `sup doctor` and verify live endpoints and check name on warning.
+    let text_out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir)
+        .arg("doctor")
+        .env_remove("SUP_STORE_PATH")
+        .env_remove("SUP_DATA_DIR")
+        .env_remove("SUPREMAL_STORAGE_CONFIG")
+        .output()
+        .unwrap();
+    assert!(text_out.status.success());
+    let text = String::from_utf8(text_out.stdout).unwrap();
+    assert!(
+        text.contains("endpoints contacted: api.github.com"),
+        "{text}"
+    );
+    assert!(
+        text.contains("queue_pause: WARNING: owner/default-repo"),
+        "{text}"
+    );
+
+    // Startup warning on `sup trunk` also discovers default `.supremal/supremal.db`.
+    let trunk_out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir)
+        .arg("trunk")
+        .env_remove("SUP_STORE_PATH")
+        .env_remove("SUP_DATA_DIR")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(trunk_out.stderr).unwrap();
+    assert!(stderr.contains("WARNING: owner/default-repo"), "{stderr}");
+
+    // Corrupt backup.json -> ok: false and non-zero exit code.
+    std::fs::write(data_root.join("backup.json"), "{bad json").unwrap();
+    let bad_backup = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir)
+        .args(["doctor", "--json"])
+        .env_remove("SUP_STORE_PATH")
+        .env_remove("SUP_DATA_DIR")
+        .env_remove("SUPREMAL_STORAGE_CONFIG")
+        .output()
+        .unwrap();
+    assert!(!bad_backup.status.success());
+    let bad_backup_doc: serde_json::Value = serde_json::from_slice(&bad_backup.stdout).unwrap();
+    assert_eq!(bad_backup_doc["ok"], false);
+
+    // Remove corrupt backup, corrupt the SQLite database -> ok: false and non-zero exit code.
+    std::fs::remove_file(data_root.join("backup.json")).unwrap();
+    std::fs::write(&db_path, "corrupted-db-bytes").unwrap();
+    let bad_db = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir)
+        .args(["doctor", "--json"])
+        .env_remove("SUP_STORE_PATH")
+        .env_remove("SUP_DATA_DIR")
+        .env_remove("SUPREMAL_STORAGE_CONFIG")
+        .output()
+        .unwrap();
+    assert!(!bad_db.status.success());
+    let bad_db_doc: serde_json::Value = serde_json::from_slice(&bad_db.stdout).unwrap();
+    assert_eq!(bad_db_doc["ok"], false);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

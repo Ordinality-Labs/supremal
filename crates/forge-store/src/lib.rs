@@ -37,15 +37,16 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-pub use automation::{AutomationFence, StopStoreSummary};
+pub use automation::{AutomationFence, StopStoreSummary, has_stop_marker};
 pub use error::StoreError;
 pub use filesystem::FilesystemFileStore;
 pub use git_data::BareGitDataStore;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
 pub use records::{
-    ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
-    Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,
+    ActionLogEntry, ActionRecord, ContactedEndpoint, DerivedRecord, GrantRecord, NewAction,
+    NewActionLogEntry, Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta,
+    sha256_hex,
 };
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
@@ -684,6 +685,9 @@ impl SqliteStore {
 
     /// List all persisted per-account rate-budget records ordered by account identity.
     pub fn list_rate_budgets(&self) -> Result<Vec<RateBudgetRecord>, StoreError> {
+        if self.schema_version()? < migrations::RATE_BUDGET_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare(
             "SELECT provider, instance, account, hourly_limit, window_start_ms,
                     spent, last_remaining, remote_limit, reset_at_ms, reset_at_raw,
@@ -708,6 +712,125 @@ impl SqliteStore {
         })?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    /// Record an external endpoint host contacted by a connector.
+    pub fn record_contacted_endpoint(
+        &mut self,
+        host: &str,
+        provider: &str,
+        contacted_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let host = host.trim();
+        let provider = provider.trim();
+        if host.is_empty() || provider.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "contacted endpoint host and provider must not be empty".to_owned(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO contacted_endpoints (host, provider, last_contacted_at_ms, request_count)
+             VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT(host) DO UPDATE SET
+                provider = excluded.provider,
+                last_contacted_at_ms = MAX(contacted_endpoints.last_contacted_at_ms, excluded.last_contacted_at_ms),
+                request_count = contacted_endpoints.request_count + 1",
+            params![host, provider, contacted_at_ms],
+        )?;
+        Ok(())
+    }
+
+    /// List all persisted contacted endpoint hosts ordered by host name.
+    pub fn list_contacted_endpoints(&self) -> Result<Vec<ContactedEndpoint>, StoreError> {
+        if self.schema_version()? < migrations::CONTACTED_ENDPOINTS_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT host, provider, last_contacted_at_ms, request_count
+               FROM contacted_endpoints
+              ORDER BY host ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let count: i64 = row.get(3)?;
+            Ok(ContactedEndpoint {
+                host: row.get(0)?,
+                provider: row.get(1)?,
+                last_contacted_at_ms: row.get(2)?,
+                request_count: count.cast_unsigned(),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Return the latest `observed_at_ms` per `(provider, instance, account)` stream.
+    pub fn latest_observation_timestamps(
+        &self,
+    ) -> Result<Vec<(String, String, String, i64)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT provider, instance, account, MAX(observed_at_ms)
+               FROM observations
+              GROUP BY provider, instance, account
+              ORDER BY provider ASC, instance ASC, account ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Count CI results whose conclusion is missing/unevaluated or whose reporter is not trusted.
+    pub fn count_unevaluated_ci_results(&self) -> Result<usize, StoreError> {
+        if self.schema_version()? < migrations::CI_EVIDENCE_SCHEMA_VERSION {
+            return Ok(0);
+        }
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+               FROM ci_results
+              WHERE conclusion IS NULL
+                 OR trim(conclusion) = ''
+                 OR lower(trim(conclusion)) IN (
+                     'not-evaluated', 'not_evaluated', 'unevaluated',
+                     'timed_out', 'timeout', 'cancelled', 'canceled', 'unknown'
+                 )
+                 OR reporter_trust != 'trusted'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Return distinct non-empty external hosts recorded across connector tables.
+    pub fn distinct_contacted_hosts(&self) -> Result<Vec<String>, StoreError> {
+        let version = self.schema_version()?;
+        let mut hosts = std::collections::BTreeSet::new();
+        let mut collect = |sql: &str| -> Result<(), StoreError> {
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let host = row?;
+                let trimmed = host.trim();
+                if !trimmed.is_empty() {
+                    hosts.insert(trimmed.to_owned());
+                }
+            }
+            Ok(())
+        };
+        collect("SELECT DISTINCT instance FROM observations")?;
+        if version >= 12 {
+            collect("SELECT DISTINCT instance FROM credential_refs")?;
+        }
+        if version >= migrations::CI_EVIDENCE_SCHEMA_VERSION {
+            collect("SELECT DISTINCT instance FROM ci_results")?;
+        }
+        if version >= migrations::RATE_BUDGET_SCHEMA_VERSION {
+            collect("SELECT DISTINCT instance FROM rate_budgets")?;
+        }
+        if version >= migrations::CONTACTED_ENDPOINTS_SCHEMA_VERSION {
+            collect("SELECT DISTINCT host FROM contacted_endpoints")?;
+        }
+        Ok(hosts.into_iter().collect())
     }
 
     /// Run SQLite's `PRAGMA integrity_check` and return `Ok(true)` if `"ok"`.
@@ -1376,6 +1499,63 @@ mod tests {
 
         drop(reader);
         drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn migration_24_persists_contacted_endpoints_and_refuses_newer_schema() {
+        let db = temp_db("contacted-endpoints-v24");
+        let mut store = SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+
+        store
+            .record_contacted_endpoint("api.github.com", "github", 1_000)
+            .unwrap();
+        store
+            .record_contacted_endpoint("api.github.com", "github", 2_000)
+            .unwrap();
+        store
+            .record_contacted_endpoint("gitlab.example.com", "gitlab", 1_500)
+            .unwrap();
+
+        let reader = SqliteStore::open_readonly(&db).unwrap();
+        let endpoints = reader.list_contacted_endpoints().unwrap();
+        assert_eq!(endpoints.len(), 2);
+        assert_eq!(endpoints[0].host, "api.github.com");
+        assert_eq!(endpoints[0].last_contacted_at_ms, 2_000);
+        assert_eq!(endpoints[0].request_count, 2);
+        assert_eq!(endpoints[1].host, "gitlab.example.com");
+        assert_eq!(endpoints[1].request_count, 1);
+
+        let hosts = reader.distinct_contacted_hosts().unwrap();
+        assert_eq!(hosts, vec!["api.github.com", "gitlab.example.com"]);
+        drop(reader);
+
+        // Simulate a newer schema version (v25) and verify refusal without modification.
+        let newer = CURRENT_SCHEMA_VERSION + 1;
+        store
+            .conn
+            .execute_batch(&format!("PRAGMA user_version = {newer};"))
+            .unwrap();
+        drop(store);
+
+        let err = SqliteStore::open_readonly(&db).err().unwrap();
+        assert!(matches!(
+            err,
+            StoreError::SchemaTooNew {
+                found,
+                supported,
+            } if found == newer && supported == CURRENT_SCHEMA_VERSION
+        ));
+        let err = SqliteStore::open(&db).err().unwrap();
+        assert!(matches!(
+            err,
+            StoreError::SchemaTooNew {
+                found,
+                supported,
+            } if found == newer && supported == CURRENT_SCHEMA_VERSION
+        ));
+
         cleanup(&db);
     }
 }

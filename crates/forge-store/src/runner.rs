@@ -182,6 +182,9 @@ impl SqliteStore {
     }
 
     pub fn list_runner_jobs(&self) -> Result<Vec<RunnerJob>> {
+        if self.schema_version()? < crate::migrations::RUNNER_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare(&format!("{SELECT_JOBS} ORDER BY seq"))?;
         Ok(stmt
             .query_map([], read_job)?

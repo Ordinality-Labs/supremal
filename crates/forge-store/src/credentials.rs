@@ -31,6 +31,9 @@ fn read(row: &Row<'_>) -> rusqlite::Result<CredentialRef> {
 
 impl SqliteStore {
     pub fn credential_refs(&self) -> Result<Vec<CredentialRef>, StoreError> {
+        if self.schema_version()? < 12 {
+            return Ok(Vec::new());
+        }
         let mut query = self.conn.prepare(&format!(
             "SELECT {COLUMNS} FROM credential_refs ORDER BY provider, instance, provider_user_id"
         ))?;

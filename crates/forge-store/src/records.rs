@@ -182,6 +182,15 @@ pub struct RateBudgetRecord {
     pub updated_at_ms: i64,
 }
 
+/// Persisted external endpoint host contacted by a connector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactedEndpoint {
+    pub host: String,
+    pub provider: String,
+    pub last_contacted_at_ms: i64,
+    pub request_count: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantRecord {
     pub id: String,

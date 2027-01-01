@@ -2,7 +2,6 @@ use std::env;
 use std::process::ExitCode;
 
 use forge_server::views::{self, redact_secrets};
-use forge_store::{SqliteStore, StorageConfig};
 
 mod auth;
 mod browse;
@@ -371,14 +370,20 @@ fn cmd_incident(json: bool) -> ExitCode {
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {
-    let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
-    let config = StorageConfig::load(&data_root);
-    let backup = forge_store::backup::BackupState::load_optional(&data_root);
-    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
+    let response = forge_server::doctor::collect_default();
     if json {
         println!("{response}");
     } else {
-        println!("Doctor (telemetry: off, endpoints contacted: none)");
+        let endpoints: Vec<&str> = response["data"]["endpoints_contacted"]
+            .as_array()
+            .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        let endpoints_display = if endpoints.is_empty() {
+            "none".to_owned()
+        } else {
+            endpoints.join(", ")
+        };
+        println!("Doctor (telemetry: off, endpoints contacted: {endpoints_display})");
         for finding in response["data"]["findings"]
             .as_array()
             .expect("doctor findings")
@@ -386,7 +391,8 @@ fn cmd_doctor(json: bool) -> ExitCode {
             let field = |key: &str| finding[key].as_str().expect("doctor finding field");
             if field("status") == "warning" {
                 println!(
-                    "  WARNING: {} -> next: {}",
+                    "  {}: WARNING: {} -> next: {}",
+                    field("check"),
                     field("value"),
                     field("next_step")
                 );

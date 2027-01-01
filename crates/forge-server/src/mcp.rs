@@ -1,11 +1,13 @@
 //! Read-only Model Context Protocol (MCP) server over stdio (Design §17).
 //!
-//! Exposes `forge_trunk`, `forge_next`, `forge_why`, `forge_packet`, and `forge_rehearse`.
+//! Exposes `forge_trunk`, `forge_next`, `forge_why`, `forge_packet`, `forge_rehearse`,
+//! and `forge_doctor`.
 //! Every piece of repository, PR, branch, or log text is explicitly tagged as
 //! untrusted and kept separate from Supremal's own answer.
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
+use std::path::Path;
 
 use forge_core::claim::Actor;
 use forge_core::packet::redact_secrets;
@@ -26,12 +28,13 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_TEXT_BYTES: usize = 4_096;
 
 /// Read-only MCP tool names exposed in F1/F2.
-pub const READ_ONLY_TOOLS: [&str; 5] = [
+pub const READ_ONLY_TOOLS: [&str; 6] = [
     "forge_trunk",
     "forge_next",
     "forge_why",
     "forge_packet",
     "forge_rehearse",
+    "forge_doctor",
 ];
 
 /// Bounded text wrapper for output cut to a maximum byte size.
@@ -89,7 +92,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
         "notifications/initialized" => return None,
         "ping" => format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#),
         "tools/list" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}},{{"name":"forge_rehearse","description":"Read-only A0: advise deterministic conflict-graph landing order, derived-file rules, and combining suggestions with untrusted IDs and paths isolated.","inputSchema":{{"type":"object","properties":{{"changes":{{"type":"array"}},"conflicts":{{"type":"array"}},"derived_files":{{"type":"array"}},"small_change_threshold":{{"type":"integer"}}}}}}}}]}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}},{{"name":"forge_rehearse","description":"Read-only A0: advise deterministic conflict-graph landing order, derived-file rules, and combining suggestions with untrusted IDs and paths isolated.","inputSchema":{{"type":"object","properties":{{"changes":{{"type":"array"}},"conflicts":{{"type":"array"}},"derived_files":{{"type":"array"}},"small_change_threshold":{{"type":"integer"}}}}}}}},{{"name":"forge_doctor","description":"Read-only: inspect local Supremal health, storage, backups, pauses, stops, credentials, actions, runner jobs, disk use, and contacted endpoints.","inputSchema":{{"type":"object","properties":{{}}}}}}]}}}}"#
         ),
         "tools/call" => {
             let name = mcp_tool_name(trimmed).unwrap_or_default();
@@ -114,13 +117,14 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
 
 /// Dispatch one read-only MCP tool call and return its `ordinality.forge.v1` JSON.
 pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
-    dispatch_with_replay(name, request_json, None)
+    dispatch_with_replay(name, request_json, None, None)
 }
 
 fn dispatch_with_replay(
     name: &str,
     request_json: &str,
     replay: Option<&WhyReplay>,
+    doctor_db: Option<&Path>,
 ) -> Result<String, String> {
     match name {
         "forge_trunk" => Ok(format!(
@@ -146,6 +150,13 @@ fn dispatch_with_replay(
             ))
         }
         "forge_rehearse" => dispatch_rehearse(request_json),
+        "forge_doctor" => {
+            let envelope = match doctor_db {
+                Some(path) => crate::doctor::collect_for_store(path, None),
+                None => crate::doctor::collect_default(),
+            };
+            Ok(envelope.to_string())
+        }
         other => Err(format!("unknown or disallowed tool: {other}")),
     }
 }
@@ -234,7 +245,12 @@ impl<'a> ClaimSession<'a> {
                     let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
                     (envelope.to_string(), !ok)
                 } else {
-                    match dispatch_with_replay(name, line, self.why_replay.as_ref()) {
+                    match dispatch_with_replay(
+                        name,
+                        line,
+                        self.why_replay.as_ref(),
+                        Some(self.store.path()),
+                    ) {
                         Ok(data) => (data, false),
                         Err(error) => (error, true),
                     }
@@ -692,7 +708,7 @@ mod tests {
         let request = r#"{"params":{"arguments":{"nested":{"change":"99"},"change":"42","events":"not-a-host-configured-path"}}}"#;
         let without_replay = dispatch_tool("forge_why", request).unwrap();
         assert!(without_replay.contains("\"reason_text\":\"unknown\""));
-        let with_replay = dispatch_with_replay("forge_why", request, Some(&replay)).unwrap();
+        let with_replay = dispatch_with_replay("forge_why", request, Some(&replay), None).unwrap();
         assert!(with_replay.contains("\"reason_code\":\"landed\""));
         assert!(with_replay.contains("\"text\":\"#42\""));
     }
@@ -896,5 +912,27 @@ mod tests {
         assert!(packet.contains(r#""revision":null"#));
         assert!(packet.contains(r#""source":"change_id","truncated":true,"text":"pr-""#));
         assert!(!packet.contains("BAD"));
+    }
+
+    #[test]
+    fn forge_doctor_is_advertised_and_returns_valid_envelope() {
+        let list =
+            handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":20,"method":"tools/list"}"#).unwrap();
+        assert!(list.contains(r#""name":"forge_doctor""#));
+
+        let call = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"forge_doctor","arguments":{}}}"#,
+        )
+        .unwrap();
+        let rpc: Value = serde_json::from_str(&call).unwrap();
+        assert_eq!(rpc["result"]["isError"], false);
+        let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+        let doc: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(doc["schema"], SCHEMA);
+        assert_eq!(doc["command"], "doctor");
+        assert_eq!(doc["data"]["telemetry"], false);
+        assert!(doc["data"]["endpoints_contacted"].is_array());
+        assert!(doc["data"]["findings"].is_array());
+        assert!(doc["data"]["storage"].is_array());
     }
 }

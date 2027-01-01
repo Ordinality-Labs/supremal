@@ -34,6 +34,11 @@ fn marker(path: &Path) -> PathBuf {
     sidecar(path, ".stopped")
 }
 
+/// Return whether the emergency-stop sidecar marker exists for `path`.
+pub fn has_stop_marker(path: &Path) -> Result<bool, StoreError> {
+    Ok(marker(path).try_exists()?)
+}
+
 fn open_fence(path: &Path) -> Result<File, StoreError> {
     Ok(OpenOptions::new()
         .create(true)
@@ -177,7 +182,21 @@ impl SqliteStore {
     }
 
     pub fn is_automation_stopped(&self) -> Result<bool, StoreError> {
+        if self.schema_version()? < 7 {
+            return has_stop_marker(&self.path);
+        }
         is_stopped(&self.conn, &self.path)
+    }
+
+    pub fn automation_stop_reason(&self) -> Result<Option<String>, StoreError> {
+        if self.schema_version()? < 7 {
+            return Ok(None);
+        }
+        Ok(self.conn.query_row(
+            "SELECT reason FROM automation_state WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn automation_generation(&self) -> Result<i64, StoreError> {
