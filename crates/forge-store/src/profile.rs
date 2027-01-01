@@ -364,7 +364,7 @@ mod tests {
 
         let root = crate::tests::temp_db("profile-permissions");
         let profile = Profile::new(&root, "work").unwrap();
-        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let mut store = SqliteStore::open_for_test(profile.database()).unwrap();
         let account = AccountId::new("github", "github.com", "1").unwrap();
         store.activate_account(&account).unwrap();
         store
@@ -387,7 +387,7 @@ mod tests {
         drop(store);
         fs::set_permissions(&profile.directory, Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(profile.database(), Permissions::from_mode(0o644)).unwrap();
-        drop(SqliteStore::open(profile.database()).unwrap());
+        drop(SqliteStore::open_for_test(profile.database()).unwrap());
         assert_eq!(mode(&profile.directory), 0o700);
         assert_eq!(mode(&profile.database()), 0o600);
     }
@@ -402,8 +402,8 @@ mod tests {
         let second = AccountId::new("github", "github.com", "2").unwrap();
         assert_ne!(work.gh_config(&first), work.gh_config(&second));
         assert_ne!(work.gh_config(&first), personal.gh_config(&first));
-        let mut store = SqliteStore::open(work.database()).unwrap();
-        let mut other = SqliteStore::open(personal.database()).unwrap();
+        let mut store = SqliteStore::open_for_test(work.database()).unwrap();
+        let mut other = SqliteStore::open_for_test(personal.database()).unwrap();
         store.activate_account(&first).unwrap();
         let repository = "org/private";
         store
@@ -453,7 +453,7 @@ mod tests {
         );
         store.disconnect_account(&first).unwrap();
         drop(store);
-        let mut store = SqliteStore::open(work.database()).unwrap();
+        let mut store = SqliteStore::open_for_test(work.database()).unwrap();
         assert!(store.cached_repository(&second, repository).is_err());
         assert!(store.search_cached_repositories("").unwrap().is_empty());
         store.activate_account(&first).unwrap();
