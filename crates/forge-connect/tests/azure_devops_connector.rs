@@ -334,7 +334,14 @@ fn missing_login_and_unsupported_queue_never_dispatch_http() {
         matches!(connector.identify(&scope(), NOW), FetchOutcome::Denied { message, .. }
         if message.contains("az login") && !message.contains("mock secret"))
     );
-    let mut connector = AzureDevOpsConnector::new(Rest(VecDeque::new()));
+    let mut connector = AzureDevOpsConnector::new(Rest(
+        [reply(
+            format!("{BASE}/_apis/git/repositories/R%C3%A9sum%C3%A9?api-version=7.1"),
+            200,
+            json!({"id":"repo-id","name":"Résumé"}),
+        )]
+        .into(),
+    ));
     let scope = scope();
     let report = connector.capabilities(&scope);
     let queue = report

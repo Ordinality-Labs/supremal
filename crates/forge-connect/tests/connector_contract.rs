@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use forge_connect::azure_devops::{AzureDevOpsConnector, AzureHttpResponse, AzureHttpTransport};
-use forge_connect::contract::{CapabilityEntry, CapabilitySupport};
+use forge_connect::contract::{CapabilityEntry, CapabilitySupport, extend_unsupported_actions};
 use forge_connect::fixture::{FixtureError, record_github_fixture, record_mergify_fixture};
 use forge_connect::{
     ActionResult, CapabilityKind, CapabilityReport, ChangedPage, Connector, ConnectorAction,
@@ -74,6 +74,7 @@ impl AzureHttpTransport for Script {
         let status = match value["typeKey"].as_str() {
             Some("GitPullRequestNotFoundException") => 404,
             _ if value.is_null() => 204,
+            _ if value["message"] == "unauthorized" => 401,
             _ if value["message"] == "provider denied" => 403,
             _ if value["message"] == "unknown repository" => 404,
             _ => 200,
@@ -347,6 +348,14 @@ fn run_contract(provider: Provider) {
         steps.push(("/merge_requests?per_page=1", provider.list(vec![], None)));
     }
     steps.push((list, denied));
+    if matches!(provider, Provider::AzureDevOps) {
+        for _ in 0..2 {
+            steps.push((
+                "/_apis/git/repositories/old?api-version=7.1",
+                json!({"id":"repo-1","name":"old"}),
+            ));
+        }
+    }
     if matches!(provider, Provider::GitLab) {
         for _ in 0..2 {
             steps.extend([
@@ -444,6 +453,7 @@ fn run_contract(provider: Provider) {
     action.target.repository = provider.repo().to_owned();
     let report = registry.capabilities(id, &scope).unwrap();
     assert_eq!(report.scope, scope);
+    assert_complete_capability_report(&report);
     let denial = report.preflight_action(&action).unwrap_err();
     if matches!(provider, Provider::AzureDevOps) {
         assert!(denial.missing_permissions.is_empty());
@@ -909,14 +919,20 @@ impl Connector for Broken {
             self.invalid || scope.host == "github.example",
             "connector panic"
         );
-        CapabilityReport {
-            scope: scope.clone(),
-            entries: vec![CapabilityEntry {
-                capability: CapabilityKind::Act(ActionKind::AddLabel),
+        let mut entries: Vec<CapabilityEntry> = CapabilityKind::CORE
+            .into_iter()
+            .chain([CapabilityKind::Act(ActionKind::AddLabel)])
+            .map(|capability| CapabilityEntry {
+                capability,
                 support: CapabilitySupport::Native,
                 reason: "test capability".to_owned(),
                 missing_permissions: vec![],
-            }],
+            })
+            .collect();
+        extend_unsupported_actions(&mut entries, "test capability");
+        CapabilityReport {
+            scope: scope.clone(),
+            entries,
         }
     }
 
@@ -990,4 +1006,330 @@ fn run_isolation(provider: Provider) {
         .complete
     );
     assert_eq!(calls.get(), 1);
+}
+
+fn assert_complete_capability_report(report: &CapabilityReport) {
+    assert_eq!(
+        report.entries.len(),
+        CapabilityKind::CORE.len() + ActionKind::ALL_CONTROLLED.len()
+    );
+    for required in CapabilityKind::CORE {
+        assert!(
+            report
+                .entries
+                .iter()
+                .any(|entry| entry.capability == required),
+            "missing core capability {required:?}"
+        );
+    }
+    for action_kind in ActionKind::ALL_CONTROLLED {
+        assert!(
+            report
+                .entries
+                .iter()
+                .any(|entry| entry.capability == CapabilityKind::Act(action_kind)),
+            "missing action capability {action_kind:?}"
+        );
+    }
+}
+
+fn capability_entry(report: &CapabilityReport, capability: CapabilityKind) -> &CapabilityEntry {
+    report
+        .entries
+        .iter()
+        .find(|entry| entry.capability == capability)
+        .unwrap_or_else(|| panic!("missing capability {capability:?}"))
+}
+
+#[test]
+fn registry_rejects_incomplete_or_duplicate_capability_reports() {
+    struct CustomCapabilities {
+        id: &'static str,
+        entries: Vec<CapabilityEntry>,
+    }
+
+    impl Connector for CustomCapabilities {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn identify(
+            &mut self,
+            _scope: &ConnectorScope,
+            _now_ms: i64,
+        ) -> FetchOutcome<ConnectorIdentity> {
+            unreachable!()
+        }
+
+        fn list_changed(
+            &mut self,
+            _scope: &ConnectorScope,
+            _request: &ListChangedRequest,
+            _now_ms: i64,
+        ) -> FetchOutcome<ChangedPage> {
+            unreachable!()
+        }
+
+        fn read_one(
+            &mut self,
+            _scope: &ConnectorScope,
+            _target: &RecordRef,
+            _now_ms: i64,
+        ) -> FetchOutcome<ConnectorRecord> {
+            unreachable!()
+        }
+
+        fn capabilities(&mut self, scope: &ConnectorScope) -> CapabilityReport {
+            CapabilityReport {
+                scope: scope.clone(),
+                entries: self.entries.clone(),
+            }
+        }
+
+        fn act(&mut self, _scope: &ConnectorScope, _action: &ConnectorAction) -> ActionResult {
+            unreachable!()
+        }
+    }
+
+    let complete_entries = || {
+        let mut entries: Vec<CapabilityEntry> = CapabilityKind::CORE
+            .into_iter()
+            .map(|capability| CapabilityEntry {
+                capability,
+                support: CapabilitySupport::Native,
+                reason: "supported".to_owned(),
+                missing_permissions: vec![],
+            })
+            .collect();
+        extend_unsupported_actions(&mut entries, "unsupported");
+        entries
+    };
+
+    let mut missing_core = complete_entries();
+    missing_core.retain(|entry| entry.capability != CapabilityKind::Checks);
+
+    let mut missing_action = complete_entries();
+    missing_action.retain(|entry| entry.capability != CapabilityKind::Act(ActionKind::DispatchJob));
+
+    let mut duplicate_entry = complete_entries();
+    duplicate_entry.push(duplicate_entry[0].clone());
+
+    let mut registry = ConnectorRegistry::default();
+    let scope = Provider::GitHub.scope();
+    for (id, entries) in [
+        ("missing-core", missing_core),
+        ("missing-action", missing_action),
+        ("duplicate-entry", duplicate_entry),
+    ] {
+        registry
+            .register(CustomCapabilities { id, entries })
+            .unwrap();
+        assert_eq!(
+            registry.capabilities(id, &scope),
+            Err(ConnectorError::InvalidOutput {
+                operation: "capabilities",
+            })
+        );
+    }
+}
+
+#[test]
+fn gitlab_capabilities_empty_mr_project_and_missing_permissions() {
+    let scope = Provider::GitLab.scope();
+    let mut registry = ConnectorRegistry::default();
+    Provider::GitLab.script(
+        &mut registry,
+        vec![
+            (
+                "/merge_requests?scope=all&per_page=1",
+                Provider::GitLab.list(vec![], None),
+            ),
+            ("/pipelines?per_page=1", Provider::GitLab.list(vec![], None)),
+        ],
+    );
+    let report = registry
+        .capabilities(Provider::GitLab.id(), &scope)
+        .unwrap();
+    assert_complete_capability_report(&report);
+    for kind in [
+        CapabilityKind::ReadChanges,
+        CapabilityKind::Reviews,
+        CapabilityKind::InlineComments,
+        CapabilityKind::Checks,
+    ] {
+        let entry = capability_entry(&report, kind);
+        assert_eq!(entry.support, CapabilitySupport::Native);
+        assert!(entry.missing_permissions.is_empty());
+    }
+    assert_eq!(
+        capability_entry(&report, CapabilityKind::DiffAndEdit).support,
+        CapabilitySupport::LinkOnly
+    );
+    assert_eq!(
+        capability_entry(&report, CapabilityKind::MergeQueue).support,
+        CapabilitySupport::Unsupported
+    );
+    for action_kind in [ActionKind::DispatchJob, ActionKind::CancelJob] {
+        let entry = capability_entry(&report, CapabilityKind::Act(action_kind));
+        assert_eq!(entry.support, CapabilitySupport::Unsupported);
+    }
+
+    for status in [401, 403] {
+        let mut registry = ConnectorRegistry::default();
+        Provider::GitLab.script(
+            &mut registry,
+            vec![("/projects/example%2Fold", json!({"http_status": status}))],
+        );
+        let report = registry
+            .capabilities(Provider::GitLab.id(), &scope)
+            .unwrap();
+        assert_complete_capability_report(&report);
+        for kind in CapabilityKind::CORE {
+            let entry = capability_entry(&report, kind);
+            assert_eq!(entry.support, CapabilitySupport::Unsupported);
+            assert!(entry.reason.contains(&format!("HTTP {status}")));
+            assert_eq!(entry.missing_permissions, ["read_api"]);
+        }
+    }
+
+    for status in [401, 403] {
+        let mut registry = ConnectorRegistry::default();
+        Provider::GitLab.script(
+            &mut registry,
+            vec![
+                (
+                    "/projects/example%2Fold",
+                    json!({"id": 17, "path_with_namespace": REPO, "merge_trains_enabled": true}),
+                ),
+                (
+                    "/merge_requests?scope=all&per_page=1",
+                    Provider::GitLab.list(vec![json!({"iid": 5})], None),
+                ),
+                (
+                    "/merge_requests/5/approvals",
+                    json!({"http_status": status}),
+                ),
+                (
+                    "/merge_requests/5/discussions?per_page=1",
+                    Provider::GitLab.list(vec![], None),
+                ),
+                ("/pipelines?per_page=1", Provider::GitLab.list(vec![], None)),
+                (
+                    "/merge_trains?scope=active&per_page=1",
+                    json!({"http_status": status}),
+                ),
+            ],
+        );
+        let report = registry
+            .capabilities(Provider::GitLab.id(), &scope)
+            .unwrap();
+        assert_complete_capability_report(&report);
+        for kind in [CapabilityKind::Reviews, CapabilityKind::MergeQueue] {
+            let entry = capability_entry(&report, kind);
+            assert_eq!(entry.support, CapabilitySupport::Unsupported);
+            assert_eq!(entry.missing_permissions, ["read_api"]);
+        }
+        assert_eq!(
+            capability_entry(&report, CapabilityKind::InlineComments).support,
+            CapabilitySupport::Native
+        );
+    }
+}
+
+#[test]
+fn azure_devops_capabilities_validates_scopes_and_probes_credentials() {
+    let mut registry = ConnectorRegistry::default();
+    let calls = Provider::AzureDevOps.script(&mut registry, vec![]);
+
+    for bad_scope in [
+        ConnectorScope {
+            host: "evil.example.com".to_owned(),
+            account: Some("ACCOUNT".to_owned()),
+            repository: Some("example/team/old".to_owned()),
+        },
+        ConnectorScope {
+            host: "dev.azure.com".to_owned(),
+            account: Some("ACCOUNT".to_owned()),
+            repository: Some("example/only-two".to_owned()),
+        },
+        ConnectorScope {
+            host: "dev.azure.com".to_owned(),
+            account: Some("ACCOUNT".to_owned()),
+            repository: None,
+        },
+    ] {
+        let report = registry
+            .capabilities(Provider::AzureDevOps.id(), &bad_scope)
+            .unwrap();
+        assert_complete_capability_report(&report);
+        for kind in CapabilityKind::CORE {
+            let entry = capability_entry(&report, kind);
+            assert_eq!(entry.support, CapabilitySupport::Unsupported);
+            assert!(entry.missing_permissions.is_empty());
+        }
+    }
+    assert_eq!(calls.get(), 0);
+
+    let org_scope = ConnectorScope {
+        host: "https://dev.azure.com/example".to_owned(),
+        account: Some("ACCOUNT".to_owned()),
+        repository: None,
+    };
+    let mut registry = ConnectorRegistry::default();
+    let calls = Provider::AzureDevOps.script(
+        &mut registry,
+        vec![(
+            "/_apis/connectionData?api-version=7.1-preview.1",
+            json!({"authenticatedUser": {"id": "ACCOUNT"}}),
+        )],
+    );
+    let report = registry
+        .capabilities(Provider::AzureDevOps.id(), &org_scope)
+        .unwrap();
+    assert_complete_capability_report(&report);
+    assert_eq!(calls.get(), 1);
+    assert_eq!(
+        capability_entry(&report, CapabilityKind::ReadChanges).support,
+        CapabilitySupport::Native
+    );
+    for kind in [
+        CapabilityKind::Checks,
+        CapabilityKind::Reviews,
+        CapabilityKind::InlineComments,
+    ] {
+        let entry = capability_entry(&report, kind);
+        assert_eq!(entry.support, CapabilitySupport::Unsupported);
+        assert!(entry.reason.contains("org/project/repo"));
+    }
+
+    let repo_scope = Provider::AzureDevOps.scope();
+    for (message, status) in [("unauthorized", 401), ("provider denied", 403)] {
+        let mut registry = ConnectorRegistry::default();
+        let calls = Provider::AzureDevOps.script(
+            &mut registry,
+            vec![(
+                "/_apis/git/repositories/old?api-version=7.1",
+                json!({"message": message}),
+            )],
+        );
+        let report = registry
+            .capabilities(Provider::AzureDevOps.id(), &repo_scope)
+            .unwrap();
+        assert_complete_capability_report(&report);
+        assert_eq!(calls.get(), 1);
+        for kind in [
+            CapabilityKind::ReadChanges,
+            CapabilityKind::Checks,
+            CapabilityKind::Reviews,
+            CapabilityKind::InlineComments,
+        ] {
+            let entry = capability_entry(&report, kind);
+            assert_eq!(entry.support, CapabilitySupport::Unsupported);
+            assert!(entry.reason.contains(&format!("HTTP {status}")));
+            assert_eq!(entry.missing_permissions, ["vso.code"]);
+        }
+        let non_queue = capability_entry(&report, CapabilityKind::Act(ActionKind::AddLabel));
+        assert_eq!(non_queue.support, CapabilitySupport::Unsupported);
+        assert!(non_queue.reason.contains("does not dispatch writes"));
+    }
 }

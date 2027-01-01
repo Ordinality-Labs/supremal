@@ -43,6 +43,29 @@ named_enum! {
 }
 
 impl ActionKind {
+    pub const ALL_CONTROLLED: [Self; 20] = [
+        Self::AddLabel,
+        Self::Comment,
+        Self::ReplyReview,
+        Self::ResolveThread,
+        Self::ApproveReview,
+        Self::RequestChanges,
+        Self::PauseQueue,
+        Self::ResumeQueue,
+        Self::ChangePriority,
+        Self::RerunJob,
+        Self::DispatchJob,
+        Self::CancelJob,
+        Self::PushBranch,
+        Self::OpenOrEditPr,
+        Self::Merge,
+        Self::Publish,
+        Self::Spend,
+        Self::ChangePolicy,
+        Self::Delete,
+        Self::SwitchAuthority,
+    ];
+
     pub const fn class(self) -> ActionClass {
         match self {
             Self::Read | Self::Compute | Self::Rehearse => ActionClass::A0,
@@ -320,5 +343,75 @@ pub fn authorize_and_recheck(
         Some(reason) if current_revision.is_some() => Authorization::Superseded(reason),
         Some(reason) => Authorization::Refused(reason),
         None => Authorization::Allowed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActionClass, ActionKind};
+
+    #[test]
+    fn all_controlled_lists_every_non_a0_action_kind_without_duplicates() {
+        assert_eq!(ActionKind::ALL_CONTROLLED.len(), 20);
+        for (index, &kind) in ActionKind::ALL_CONTROLLED.iter().enumerate() {
+            assert_ne!(kind.class(), ActionClass::A0);
+            assert!(!ActionKind::ALL_CONTROLLED[..index].contains(&kind));
+        }
+
+        let all_variants = [
+            ActionKind::Read,
+            ActionKind::Compute,
+            ActionKind::Rehearse,
+            ActionKind::AddLabel,
+            ActionKind::Comment,
+            ActionKind::ReplyReview,
+            ActionKind::ResolveThread,
+            ActionKind::ApproveReview,
+            ActionKind::RequestChanges,
+            ActionKind::PauseQueue,
+            ActionKind::ResumeQueue,
+            ActionKind::ChangePriority,
+            ActionKind::RerunJob,
+            ActionKind::DispatchJob,
+            ActionKind::CancelJob,
+            ActionKind::PushBranch,
+            ActionKind::OpenOrEditPr,
+            ActionKind::Merge,
+            ActionKind::Publish,
+            ActionKind::Spend,
+            ActionKind::ChangePolicy,
+            ActionKind::Delete,
+            ActionKind::SwitchAuthority,
+        ];
+        for variant in all_variants {
+            let expected_controlled = match variant {
+                ActionKind::Read | ActionKind::Compute | ActionKind::Rehearse => false,
+                ActionKind::AddLabel
+                | ActionKind::Comment
+                | ActionKind::ReplyReview
+                | ActionKind::ResolveThread
+                | ActionKind::ApproveReview
+                | ActionKind::RequestChanges
+                | ActionKind::PauseQueue
+                | ActionKind::ResumeQueue
+                | ActionKind::ChangePriority
+                | ActionKind::RerunJob
+                | ActionKind::DispatchJob
+                | ActionKind::CancelJob
+                | ActionKind::PushBranch
+                | ActionKind::OpenOrEditPr
+                | ActionKind::Merge
+                | ActionKind::Publish
+                | ActionKind::Spend
+                | ActionKind::ChangePolicy
+                | ActionKind::Delete
+                | ActionKind::SwitchAuthority => true,
+            };
+            assert_eq!(variant.class() != ActionClass::A0, expected_controlled);
+            assert_eq!(
+                ActionKind::ALL_CONTROLLED.contains(&variant),
+                expected_controlled
+            );
+        }
     }
 }

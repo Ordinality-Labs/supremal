@@ -15,8 +15,8 @@ use crate::ci_evidence::{CommitObject, TestedCandidate, is_oid};
 use crate::contract::{
     ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
     ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
-    ListChangedRequest, RecordRef, denied_read, repository_parts, unsupported_action,
-    valid_identifier,
+    ListChangedRequest, RecordRef, denied_read, extend_unsupported_actions, repository_parts,
+    unsupported_action, valid_identifier,
 };
 use crate::model::{CheckEntry, FetchOutcome, TransportError};
 
@@ -617,59 +617,68 @@ impl<T: MergifyHttpTransport> Connector for MergifyConnector<T> {
         } else {
             &[]
         };
+        let mut entries: Vec<CapabilityEntry> = [
+            (ReadChanges, read_support, read_reason, reads),
+            (MergeQueue, read_support, read_reason, reads),
+            (
+                Checks,
+                Delegated,
+                "merge queue check history comes from the GitHub connector",
+                &[],
+            ),
+            (
+                Reviews,
+                Unsupported,
+                "Mergify does not provide reviews",
+                &[],
+            ),
+            (
+                InlineComments,
+                Unsupported,
+                "Mergify does not provide inline comments",
+                &[],
+            ),
+            (
+                DiffAndEdit,
+                Unsupported,
+                "Mergify does not provide diff or edit access",
+                &[],
+            ),
+            (
+                Act(ActionKind::PauseQueue),
+                Unsupported,
+                "pausing requires a separate queue write transport",
+                writes,
+            ),
+            (
+                Act(ActionKind::ResumeQueue),
+                Unsupported,
+                "resuming requires a separate queue write transport",
+                writes,
+            ),
+        ]
+        .into_iter()
+        .map(|(capability, support, reason, missing)| CapabilityEntry {
+            capability,
+            support: if scoped { support } else { Unsupported },
+            reason: if scoped { reason } else { read_reason }.to_owned(),
+            missing_permissions: missing
+                .iter()
+                .map(|permission| (*permission).to_owned())
+                .collect(),
+        })
+        .collect();
+        extend_unsupported_actions(
+            &mut entries,
+            if scoped {
+                "Mergify does not support this action"
+            } else {
+                read_reason
+            },
+        );
         CapabilityReport {
             scope: scope.clone(),
-            entries: [
-                (ReadChanges, read_support, read_reason, reads),
-                (MergeQueue, read_support, read_reason, reads),
-                (
-                    Checks,
-                    Delegated,
-                    "merge queue check history comes from the GitHub connector",
-                    &[],
-                ),
-                (
-                    Reviews,
-                    Unsupported,
-                    "Mergify does not provide reviews",
-                    &[],
-                ),
-                (
-                    InlineComments,
-                    Unsupported,
-                    "Mergify does not provide inline comments",
-                    &[],
-                ),
-                (
-                    DiffAndEdit,
-                    Unsupported,
-                    "Mergify does not provide diff or edit access",
-                    &[],
-                ),
-                (
-                    Act(ActionKind::PauseQueue),
-                    Unsupported,
-                    "pausing requires a separate queue write transport",
-                    writes,
-                ),
-                (
-                    Act(ActionKind::ResumeQueue),
-                    Unsupported,
-                    "resuming requires a separate queue write transport",
-                    writes,
-                ),
-            ]
-            .into_iter()
-            .map(|(capability, support, reason, missing)| CapabilityEntry {
-                capability,
-                support: if scoped { support } else { Unsupported },
-                reason: if scoped { reason } else { read_reason }.to_owned(),
-                missing_permissions: missing
-                    .iter()
-                    .map(|permission| (*permission).to_owned())
-                    .collect(),
-            })
-            .collect(),
+            entries,
         }
     }
 

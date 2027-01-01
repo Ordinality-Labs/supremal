@@ -12,7 +12,8 @@ use serde_json::Value;
 use crate::contract::{
     ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
     ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
-    ListChangedRequest, RecordRef, denied_read, unsupported_action, valid_identifier,
+    ListChangedRequest, RecordRef, denied_read, extend_unsupported_actions, unsupported_action,
+    valid_identifier,
 };
 use crate::{FetchOutcome, TransportError};
 
@@ -183,60 +184,177 @@ impl<T: AzureHttpTransport> Connector for AzureDevOpsConnector<T> {
     }
 
     fn capabilities(&mut self, scope: &ConnectorScope) -> CapabilityReport {
-        let native = [
-            (
-                CapabilityKind::ReadChanges,
-                "Azure DevOps projects and pull requests",
-            ),
-            (
-                CapabilityKind::Checks,
-                "Azure DevOps statuses, policy evaluations and builds",
-            ),
-            (
-                CapabilityKind::Reviews,
-                "Azure DevOps reviewer votes and threads",
-            ),
-            (
-                CapabilityKind::InlineComments,
-                "Azure DevOps pull request thread positions",
-            ),
-        ];
-        let unsupported = [
-            (CapabilityKind::MergeQueue, QUEUE_REASON),
-            (CapabilityKind::Act(ActionKind::PauseQueue), QUEUE_REASON),
-            (CapabilityKind::Act(ActionKind::ResumeQueue), QUEUE_REASON),
-            (
-                CapabilityKind::Act(ActionKind::ChangePriority),
-                QUEUE_REASON,
-            ),
-            (
-                CapabilityKind::DiffAndEdit,
-                "the Azure DevOps connector does not fetch diffs or edit pull requests",
-            ),
-        ];
+        let mut entries = Vec::new();
+        let entry = |capability, support, reason: String, missing_permissions| CapabilityEntry {
+            capability,
+            support,
+            reason,
+            missing_permissions,
+        };
+        match Locator::parse(scope) {
+            None => {
+                let reason =
+                    "expected an Azure DevOps Services scope with repository org/project/repo";
+                for capability in [
+                    CapabilityKind::ReadChanges,
+                    CapabilityKind::Checks,
+                    CapabilityKind::Reviews,
+                    CapabilityKind::InlineComments,
+                    CapabilityKind::DiffAndEdit,
+                ] {
+                    entries.push(entry(
+                        capability,
+                        CapabilitySupport::Unsupported,
+                        reason.to_owned(),
+                        vec![],
+                    ));
+                }
+            }
+            Some(locator) => {
+                if let Some(repo_url) = locator.repo_url() {
+                    let url = format!("{repo_url}?api-version=7.1");
+                    let probe = read(&mut self.transport, &url).and_then(|(value, _)| {
+                        value.is_object().then_some(()).ok_or(ReadError::Invalid)
+                    });
+                    match probe {
+                        Ok(()) => {
+                            for (capability, reason) in [
+                                (
+                                    CapabilityKind::ReadChanges,
+                                    "Azure DevOps projects and pull requests",
+                                ),
+                                (
+                                    CapabilityKind::Checks,
+                                    "Azure DevOps statuses, policy evaluations and builds",
+                                ),
+                                (
+                                    CapabilityKind::Reviews,
+                                    "Azure DevOps reviewer votes and threads",
+                                ),
+                                (
+                                    CapabilityKind::InlineComments,
+                                    "Azure DevOps pull request thread positions",
+                                ),
+                            ] {
+                                entries.push(entry(
+                                    capability,
+                                    CapabilitySupport::Native,
+                                    reason.to_owned(),
+                                    vec![],
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            let message = err.message();
+                            let missing = err.missing_permissions();
+                            for capability in [
+                                CapabilityKind::ReadChanges,
+                                CapabilityKind::Checks,
+                                CapabilityKind::Reviews,
+                                CapabilityKind::InlineComments,
+                            ] {
+                                entries.push(entry(
+                                    capability,
+                                    CapabilitySupport::Unsupported,
+                                    message.clone(),
+                                    missing.clone(),
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    let url = format!(
+                        "{}/_apis/connectionData?api-version=7.1-preview.1",
+                        locator.org_url()
+                    );
+                    let probe = read(&mut self.transport, &url).and_then(|(value, _)| {
+                        value.is_object().then_some(()).ok_or(ReadError::Invalid)
+                    });
+                    match probe {
+                        Ok(()) => {
+                            entries.push(entry(
+                                CapabilityKind::ReadChanges,
+                                CapabilitySupport::Native,
+                                "Azure DevOps projects".to_owned(),
+                                vec![],
+                            ));
+                        }
+                        Err(err) => {
+                            entries.push(entry(
+                                CapabilityKind::ReadChanges,
+                                CapabilitySupport::Unsupported,
+                                err.message(),
+                                err.missing_permissions(),
+                            ));
+                        }
+                    }
+                    for (capability, feature_name) in [
+                        (CapabilityKind::Checks, "checks"),
+                        (CapabilityKind::Reviews, "reviews"),
+                        (CapabilityKind::InlineComments, "inline comments"),
+                    ] {
+                        entries.push(entry(
+                            capability,
+                            CapabilitySupport::Unsupported,
+                            format!(
+                                "an Azure DevOps org/project/repo scope is required to read {feature_name}"
+                            ),
+                            vec![],
+                        ));
+                    }
+                }
+                entries.push(entry(
+                    CapabilityKind::DiffAndEdit,
+                    CapabilitySupport::Unsupported,
+                    "the Azure DevOps connector does not fetch diffs or edit pull requests"
+                        .to_owned(),
+                    vec![],
+                ));
+            }
+        }
+        entries.push(entry(
+            CapabilityKind::MergeQueue,
+            CapabilitySupport::Unsupported,
+            QUEUE_REASON.to_owned(),
+            vec![],
+        ));
+        entries.extend(action_entries());
         CapabilityReport {
             scope: scope.clone(),
-            entries: native
-                .into_iter()
-                .map(|(kind, reason)| (kind, CapabilitySupport::Native, reason))
-                .chain(
-                    unsupported
-                        .into_iter()
-                        .map(|(kind, reason)| (kind, CapabilitySupport::Unsupported, reason)),
-                )
-                .map(|(capability, support, reason)| CapabilityEntry {
-                    capability,
-                    support,
-                    reason: reason.to_owned(),
-                    missing_permissions: vec![],
-                })
-                .collect(),
+            entries,
         }
     }
 
     fn act(&mut self, scope: &ConnectorScope, action: &ConnectorAction) -> ActionResult {
-        unsupported_action(&self.capabilities(scope), action)
+        unsupported_action(
+            &CapabilityReport {
+                scope: scope.clone(),
+                entries: action_entries(),
+            },
+            action,
+        )
     }
+}
+
+fn action_entries() -> Vec<CapabilityEntry> {
+    let mut entries: Vec<CapabilityEntry> = [
+        ActionKind::PauseQueue,
+        ActionKind::ResumeQueue,
+        ActionKind::ChangePriority,
+    ]
+    .into_iter()
+    .map(|kind| CapabilityEntry {
+        capability: CapabilityKind::Act(kind),
+        support: CapabilitySupport::Unsupported,
+        reason: QUEUE_REASON.to_owned(),
+        missing_permissions: vec![],
+    })
+    .collect();
+    extend_unsupported_actions(
+        &mut entries,
+        "the Azure DevOps connector does not dispatch writes",
+    );
+    entries
 }
 
 struct Locator<'a> {
@@ -471,6 +589,13 @@ impl ReadError {
                 format!("Azure DevOps rate limited the request; retry after {seconds}s")
             }
             Self::RateLimit(None) => "Azure DevOps rate limited the request".to_owned(),
+        }
+    }
+
+    fn missing_permissions(&self) -> Vec<String> {
+        match self {
+            Self::Http(401 | 403) => vec!["vso.code".to_owned()],
+            _ => Vec::new(),
         }
     }
 }

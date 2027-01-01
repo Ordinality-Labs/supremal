@@ -18,8 +18,8 @@ use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate, is_oid};
 use crate::contract::{
     ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
     ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
-    ListChangedRequest, RecordRef, denied_read, repository_parts, unsupported_action,
-    valid_identifier,
+    ListChangedRequest, RecordRef, denied_read, extend_unsupported_actions, repository_parts,
+    unsupported_action, valid_identifier,
 };
 use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
 use crate::model::{
@@ -1945,67 +1945,76 @@ impl<T: GraphQlTransport> Connector for GitHubConnector<T> {
         };
         use CapabilitySupport::{LinkOnly, Native, Unsupported};
         let available = valid_github_host(&scope.host) && repository_parts(scope).is_some();
+        let mut entries: Vec<CapabilityEntry> = [
+            (
+                ReadChanges,
+                Native,
+                "GitHub GraphQL pull request reads",
+                &[][..],
+            ),
+            (Checks, Native, "GitHub commit status and checks", &[]),
+            (
+                Reviews,
+                LinkOnly,
+                "open the pull request on GitHub to review",
+                &[],
+            ),
+            (
+                InlineComments,
+                LinkOnly,
+                "open the pull request on GitHub to comment",
+                &[],
+            ),
+            (
+                DiffAndEdit,
+                LinkOnly,
+                "open the pull request on GitHub to view or edit the diff",
+                &[],
+            ),
+            (
+                MergeQueue,
+                Unsupported,
+                "GitHub's native merge queue is not wired into this connector",
+                &[],
+            ),
+            (
+                Act(ActionKind::AddLabel),
+                Unsupported,
+                "the read connector does not hold the separate action transport",
+                &["issues: write or pull requests: write"],
+            ),
+        ]
+        .into_iter()
+        .map(|(capability, support, reason, missing)| CapabilityEntry {
+            capability,
+            support: if available { support } else { Unsupported },
+            reason: if available {
+                reason
+            } else {
+                "a valid GitHub host and repository scope is required"
+            }
+            .to_owned(),
+            missing_permissions: if available {
+                missing
+                    .iter()
+                    .map(|permission| (*permission).to_owned())
+                    .collect()
+            } else {
+                vec![]
+            },
+        })
+        .collect();
+        extend_unsupported_actions(
+            &mut entries,
+            if available {
+                "the read connector does not hold the separate action transport"
+            } else {
+                "a valid GitHub host and repository scope is required"
+            },
+        );
         CapabilityReport {
             scope: scope.clone(),
-            entries: [
-                (
-                    ReadChanges,
-                    Native,
-                    "GitHub GraphQL pull request reads",
-                    &[][..],
-                ),
-                (Checks, Native, "GitHub commit status and checks", &[]),
-                (
-                    Reviews,
-                    LinkOnly,
-                    "open the pull request on GitHub to review",
-                    &[],
-                ),
-                (
-                    InlineComments,
-                    LinkOnly,
-                    "open the pull request on GitHub to comment",
-                    &[],
-                ),
-                (
-                    DiffAndEdit,
-                    LinkOnly,
-                    "open the pull request on GitHub to view or edit the diff",
-                    &[],
-                ),
-                (
-                    MergeQueue,
-                    Unsupported,
-                    "GitHub's native merge queue is not wired into this connector",
-                    &[],
-                ),
-                (
-                    Act(ActionKind::AddLabel),
-                    Unsupported,
-                    "the read connector does not hold the separate action transport",
-                    &["issues: write or pull requests: write"],
-                ),
-            ]
-            .into_iter()
-            .map(|(capability, support, reason, missing)| CapabilityEntry {
-                capability,
-                support: if available { support } else { Unsupported },
-                reason: if available {
-                    reason
-                } else {
-                    "a valid GitHub host and repository scope is required"
-                }
-                .to_owned(),
-                missing_permissions: if available {
-                    missing
-                        .iter()
-                        .map(|permission| (*permission).to_owned())
-                        .collect()
-                } else {
-                    vec![]
-                },
-            })
-            .collect(),
+            entries,
         }
     }
 

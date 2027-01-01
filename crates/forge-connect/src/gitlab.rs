@@ -6,13 +6,13 @@ mod http;
 use std::collections::{BTreeMap, BTreeSet};
 
 use forge_core::account::AccountId;
-use forge_core::action::ActionKind;
 use serde_json::Value;
 
 use crate::contract::{
     ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
     ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
-    ListChangedRequest, RecordRef, unsupported_action, valid_identifier,
+    ListChangedRequest, RecordRef, extend_unsupported_actions, unsupported_action,
+    valid_identifier,
 };
 use crate::github::outcome_from_transport;
 use crate::{
@@ -655,23 +655,35 @@ impl<T: GitLabHttpTransport> Connector for GitLabConnector<T> {
                 entries.push(feature(
                     CapabilityKind::ReadChanges,
                     "merge requests",
-                    related.as_ref().map(|_| ()).map_err(ReadError::message),
+                    related
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|err| (err.message(), err.missing_permissions())),
                 ));
-                let mr = related.map_err(|error| error.message()).and_then(|iid| {
-                    iid.map(|iid| format!("{project}/merge_requests/{iid}"))
-                        .ok_or_else(|| "no merge request is visible to verify this endpoint".into())
-                });
-                let reviews = mr.as_ref().map_err(Clone::clone).and_then(|mr| {
-                    self.object(&format!("{mr}/approvals"))
+                let reviews = match &related {
+                    Ok(Some(iid)) => self
+                        .object(&format!("{project}/merge_requests/{iid}/approvals"))
                         .map(|_| ())
-                        .map_err(|err| err.feature_message("approvals"))
-                });
+                        .map_err(|err| {
+                            (err.feature_message("approvals"), err.missing_permissions())
+                        }),
+                    Ok(None) => Ok(()),
+                    Err(err) => Err((err.message(), err.missing_permissions())),
+                };
                 entries.push(feature(CapabilityKind::Reviews, "approvals", reviews));
-                let comments = mr.as_ref().map_err(Clone::clone).and_then(|mr| {
-                    self.page(&format!("{mr}/discussions"), 1, 1)
+                let comments = match &related {
+                    Ok(Some(iid)) => self
+                        .page(&format!("{project}/merge_requests/{iid}/discussions"), 1, 1)
                         .map(|_| ())
-                        .map_err(|err| err.feature_message("discussions"))
-                });
+                        .map_err(|err| {
+                            (
+                                err.feature_message("discussions"),
+                                err.missing_permissions(),
+                            )
+                        }),
+                    Ok(None) => Ok(()),
+                    Err(err) => Err((err.message(), err.missing_permissions())),
+                };
                 entries.push(feature(
                     CapabilityKind::InlineComments,
                     "discussions",
@@ -689,18 +701,31 @@ impl<T: GitLabHttpTransport> Connector for GitLabConnector<T> {
                         }
                         None => Ok(()),
                     })
-                    .map_err(|err| err.feature_message("pipelines and jobs"));
+                    .map_err(|err| {
+                        (
+                            err.feature_message("pipelines and jobs"),
+                            err.missing_permissions(),
+                        )
+                    });
                 entries.push(feature(
                     CapabilityKind::Checks,
                     "pipelines and jobs",
                     checks,
                 ));
                 let queue = if data["merge_trains_enabled"] == false {
-                    Err("merge trains are disabled for this project".into())
+                    Err((
+                        "merge trains are disabled for this project".into(),
+                        Vec::new(),
+                    ))
                 } else {
                     self.page(&format!("{project}/merge_trains?scope=active"), 1, 1)
                         .map(|_| ())
-                        .map_err(|err| err.feature_message("merge trains"))
+                        .map_err(|err| {
+                            (
+                                err.feature_message("merge trains"),
+                                err.missing_permissions(),
+                            )
+                        })
                 };
                 entries.push(feature(CapabilityKind::MergeQueue, "merge trains", queue));
                 entries.push(CapabilityEntry {
@@ -711,6 +736,8 @@ impl<T: GitLabHttpTransport> Connector for GitLabConnector<T> {
                 });
             }
             Err(error) => {
+                let message = error.message();
+                let missing = error.missing_permissions();
                 for (kind, name) in [
                     (CapabilityKind::ReadChanges, "merge requests"),
                     (CapabilityKind::Reviews, "approvals"),
@@ -719,7 +746,7 @@ impl<T: GitLabHttpTransport> Connector for GitLabConnector<T> {
                     (CapabilityKind::MergeQueue, "merge trains"),
                     (CapabilityKind::DiffAndEdit, "diff and edit"),
                 ] {
-                    entries.push(feature(kind, name, Err(error.message())));
+                    entries.push(feature(kind, name, Err((message.clone(), missing.clone()))));
                 }
             }
         }
@@ -741,49 +768,34 @@ impl<T: GitLabHttpTransport> Connector for GitLabConnector<T> {
 }
 
 fn action_entries() -> Vec<CapabilityEntry> {
-    [
-        ActionKind::AddLabel,
-        ActionKind::Comment,
-        ActionKind::ReplyReview,
-        ActionKind::ResolveThread,
-        ActionKind::ApproveReview,
-        ActionKind::RequestChanges,
-        ActionKind::PauseQueue,
-        ActionKind::ResumeQueue,
-        ActionKind::ChangePriority,
-        ActionKind::RerunJob,
-        ActionKind::PushBranch,
-        ActionKind::OpenOrEditPr,
-        ActionKind::Merge,
-        ActionKind::Publish,
-        ActionKind::Spend,
-        ActionKind::ChangePolicy,
-        ActionKind::Delete,
-        ActionKind::SwitchAuthority,
-    ]
-    .into_iter()
-    .map(|kind| CapabilityEntry {
-        capability: CapabilityKind::Act(kind),
-        support: CapabilitySupport::Unsupported,
-        reason: "the GitLab connector does not dispatch writes".into(),
-        missing_permissions: Vec::new(),
-    })
-    .collect()
+    let mut entries = Vec::new();
+    extend_unsupported_actions(
+        &mut entries,
+        "the GitLab connector does not dispatch writes",
+    );
+    entries
 }
 
-fn feature(kind: CapabilityKind, feature: &str, result: Result<(), String>) -> CapabilityEntry {
-    let (support, reason) = match result {
+fn feature(
+    kind: CapabilityKind,
+    feature: &str,
+    result: Result<(), (String, Vec<String>)>,
+) -> CapabilityEntry {
+    let (support, reason, missing_permissions) = match result {
         Ok(()) => (
             CapabilitySupport::Native,
             format!("GitLab {feature} API is available"),
+            Vec::new(),
         ),
-        Err(reason) => (CapabilitySupport::Unsupported, reason),
+        Err((reason, missing_permissions)) => {
+            (CapabilitySupport::Unsupported, reason, missing_permissions)
+        }
     };
     CapabilityEntry {
         capability: kind,
         support,
         reason,
-        missing_permissions: Vec::new(),
+        missing_permissions,
     }
 }
 
@@ -817,6 +829,13 @@ impl ReadError {
                 self.message()
             ),
             _ => self.message(),
+        }
+    }
+
+    fn missing_permissions(&self) -> Vec<String> {
+        match self {
+            Self::Http(401 | 403) => vec!["read_api".into()],
+            _ => Vec::new(),
         }
     }
 

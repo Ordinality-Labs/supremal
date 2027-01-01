@@ -98,6 +98,32 @@ pub enum CapabilityKind {
     Act(ActionKind),
 }
 
+impl CapabilityKind {
+    pub const CORE: [Self; 6] = [
+        Self::ReadChanges,
+        Self::Checks,
+        Self::Reviews,
+        Self::InlineComments,
+        Self::DiffAndEdit,
+        Self::MergeQueue,
+    ];
+}
+
+pub fn extend_unsupported_actions(entries: &mut Vec<CapabilityEntry>, reason: impl Into<String>) {
+    let reason = reason.into();
+    for kind in ActionKind::ALL_CONTROLLED {
+        let capability = CapabilityKind::Act(kind);
+        if !entries.iter().any(|entry| entry.capability == capability) {
+            entries.push(CapabilityEntry {
+                capability,
+                support: CapabilitySupport::Unsupported,
+                reason: reason.clone(),
+                missing_permissions: Vec::new(),
+            });
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapabilitySupport {
     Native,
@@ -357,6 +383,18 @@ impl ConnectorRegistry {
                             && report.entries[..index]
                                 .iter()
                                 .all(|prior| prior.capability != entry.capability)
+                    })
+                    && CapabilityKind::CORE.iter().all(|required| {
+                        report
+                            .entries
+                            .iter()
+                            .any(|entry| entry.capability == *required)
+                    })
+                    && ActionKind::ALL_CONTROLLED.iter().all(|action| {
+                        report
+                            .entries
+                            .iter()
+                            .any(|entry| entry.capability == CapabilityKind::Act(*action))
                     })
             },
         )
