@@ -1108,6 +1108,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         let mut checks = Vec::new();
         let mut oid: Option<String> = None;
         let mut committed_at: Option<String> = None;
+        let mut raw_provider = Value::Null;
         let mut complete = true;
         let mut partial_reason: Option<String> = None;
 
@@ -1122,6 +1123,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                             committed_at,
                             checks,
                             checks_complete: false,
+                            raw_provider,
                         },
                         reason: self.budget_denied_message(priority, Some("trunk check pages")),
                         fetched_at_ms: now_ms,
@@ -1192,6 +1194,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             if oid.is_none() {
                 oid = target["oid"].as_str().map(ToOwned::to_owned);
                 committed_at = target["committedDate"].as_str().map(ToOwned::to_owned);
+                raw_provider = target.clone();
             }
 
             let contexts = &target["statusCheckRollup"]["contexts"];
@@ -1230,6 +1233,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             committed_at,
             checks,
             checks_complete: complete,
+            raw_provider,
         };
         if complete {
             FetchOutcome::Complete {
@@ -2300,18 +2304,21 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) -> Option<&'static
             name: name.to_owned(),
             title: node
                 .get("title")
+                .or_else(|| node.get("description"))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
             status,
             conclusion,
             started_at: node
                 .get("startedAt")
+                .or_else(|| node.get("createdAt"))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
             completed_at: node
                 .get("completedAt")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            raw_provider: node.clone(),
         });
     }
     dropped.then_some("dropped malformed check node")
@@ -2410,6 +2417,7 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ParsedProposal>
             checks,
             checks_complete,
             revisions,
+            raw_provider: node.clone(),
         },
         has_next_checks,
         dropped_checks_reason,
@@ -2427,7 +2435,7 @@ fn escape_gql(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name title status conclusion startedAt completedAt} ... on StatusContext{context state}}";
+const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name title status conclusion startedAt completedAt} ... on StatusContext{context state targetUrl description createdAt}}";
 
 fn trunk_query(owner: &str, repo: &str, branch: &str) -> String {
     format!(

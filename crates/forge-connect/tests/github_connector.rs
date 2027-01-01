@@ -404,6 +404,7 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
             conclusion: Some("FAILURE".to_owned()),
             started_at: None,
             completed_at: None,
+            raw_provider: serde_json::json!({"name": "check (linux)", "conclusion": "FAILURE"}),
         }],
         checks_complete: true,
     }];
@@ -421,6 +422,7 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
                 conclusion: Some("SUCCESS".to_owned()),
                 started_at: None,
                 completed_at: None,
+                raw_provider: serde_json::json!({"name": "check (linux)", "conclusion": "SUCCESS"}),
             }],
             checks_complete: true,
         },
@@ -1533,4 +1535,92 @@ fn page_errors_keep_checks_incomplete_even_when_follow_up_check_page_succeeds() 
     assert!(!value[0].revisions[0].checks_complete);
     assert!(reason.contains("partial error on page 1"));
     assert!(!reason.contains("endCursor"));
+}
+
+#[test]
+fn status_context_query_and_raw_provider_metadata_are_preserved() {
+    let status_node = serde_json::json!({
+        "__typename": "StatusContext",
+        "context": "ci/external",
+        "state": "SUCCESS",
+        "targetUrl": "https://ci.example.test/runs/42",
+        "description": "All external checks passed",
+        "createdAt": "2026-12-30T02:00:00Z",
+    });
+    let pr_node = serde_json::json!({
+        "id": "PR_kwDO_test",
+        "number": 77,
+        "title": "Status context PR",
+        "state": "OPEN",
+        "url": "https://github.com/o/r/pull/77",
+        "baseRefName": "main",
+        "updatedAt": "2026-12-30T02:05:00Z",
+        "commits": {"nodes": [{"commit": {
+            "oid": "abc123",
+            "committedDate": "2026-12-30T01:55:00Z",
+            "statusCheckRollup": {"contexts": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": [status_node]
+            }}
+        }}]}
+    });
+    let pr_response = serde_json::json!({
+        "data": {"repository": {"pullRequests": {
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": [pr_node]
+        }}}
+    });
+    let trunk_target = serde_json::json!({
+        "oid": "trunk-abc",
+        "committedDate": "2026-12-30T01:50:00Z",
+        "statusCheckRollup": {"contexts": {
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": [status_node]
+        }}
+    });
+    let trunk_response = serde_json::json!({
+        "data": {"repository": {"ref": {"target": trunk_target}}}
+    });
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(pr_response.to_string()),
+            Ok(trunk_response.to_string()),
+        ]),
+        RateBudget::default_at(0),
+    );
+
+    let FetchOutcome::Complete { value: prs, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Complete PR fetch");
+    };
+    assert_eq!(prs.len(), 1);
+    assert_eq!(prs[0].raw_provider, pr_node);
+    assert_eq!(prs[0].checks.len(), 1);
+    let check = &prs[0].checks[0];
+    assert_eq!(check.name, "ci/external");
+    assert_eq!(check.title.as_deref(), Some("All external checks passed"));
+    assert_eq!(check.status.as_deref(), Some("SUCCESS"));
+    assert_eq!(check.conclusion, None);
+    assert_eq!(check.started_at.as_deref(), Some("2026-12-30T02:00:00Z"));
+    assert_eq!(check.raw_provider, status_node);
+    assert_eq!(
+        check.raw_provider["targetUrl"].as_str(),
+        Some("https://ci.example.test/runs/42")
+    );
+
+    let FetchOutcome::Complete { value: tip, .. } =
+        connector.fetch_trunk_tip("o", "r", "main", 2_000)
+    else {
+        panic!("expected Complete trunk fetch");
+    };
+    assert_eq!(tip.raw_provider, trunk_target);
+    assert_eq!(tip.checks[0].raw_provider, status_node);
+
+    for query in &connector.into_inner().queries {
+        assert!(
+            query.contains("... on StatusContext{context state targetUrl description createdAt}"),
+            "expected expanded StatusContext fields in query: {query}"
+        );
+    }
 }

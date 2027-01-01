@@ -285,13 +285,15 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         let tip = self.read(&path).and_then(|(v, _)| {
             let commit = &v["commit"];
             let oid = field(commit, "id").ok_or(ReadError::Invalid("branch commit"))?;
+            let committed_at = field(commit, "timestamp");
             Ok(TrunkTip {
                 account: None,
                 branch: branch.to_owned(),
                 oid,
-                committed_at: field(commit, "timestamp"),
+                committed_at,
                 checks: Vec::new(),
                 checks_complete: false,
+                raw_provider: v,
             })
         });
         let mut tip = match tip {
@@ -951,6 +953,7 @@ fn proposal(v: &Value) -> Option<ProposalRecord> {
         checks: Vec::new(),
         checks_complete: false,
         revisions: Vec::new(),
+        raw_provider: v.clone(),
     })
 }
 
@@ -987,6 +990,7 @@ fn check(v: &Value) -> Option<CheckEntry> {
         conclusion: None,
         started_at: field(v, "created_at"),
         completed_at: None,
+        raw_provider: v.clone(),
     })
 }
 

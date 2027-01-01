@@ -85,9 +85,11 @@ pub struct QueueBatchRecord {
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
     pub outcome: BatchOutcome,
+    pub status_detail: Option<String>,
     pub jobs_ran: Vec<String>,
     pub jobs_failed: Vec<String>,
     pub jobs_skipped: Vec<String>,
+    pub raw_provider: Value,
 }
 
 /// One change's attempt through the merge queue.
@@ -99,6 +101,7 @@ pub struct QueueAttemptRecord {
     /// Mergify's stated reason, stored verbatim (including unknown reasons).
     pub reason_raw: String,
     pub batch_number: Option<u64>,
+    pub raw_provider: Value,
 }
 
 /// Live state returned by `GET /v1/repos/{owner}/{repo}/merge-queue/status`.
@@ -107,6 +110,7 @@ pub struct LiveQueueStatus {
     pub paused: bool,
     pub api_version: String,
     pub batches: Vec<QueueBatchRecord>,
+    pub raw_provider: Value,
 }
 
 /// Combined live + history queue snapshot.
@@ -389,9 +393,14 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
             Ok(raw) => raw,
             Err(reason) => return denied_read(reason, now_ms),
         };
-        match parse_live_status_json(&raw, &self.api_version) {
-            Ok(status) => FetchOutcome::Complete {
+        match parse_live_status_json_with_warnings(&raw, &self.api_version) {
+            Ok((status, warnings)) if warnings.is_empty() => FetchOutcome::Complete {
                 value: status,
+                fetched_at_ms: now_ms,
+            },
+            Ok((status, warnings)) => FetchOutcome::Partial {
+                value: status,
+                reason: warnings.join("; "),
                 fetched_at_ms: now_ms,
             },
             Err(reason) => denied_read(reason, now_ms),
@@ -764,7 +773,15 @@ pub fn classify_batch_jobs(
                 ran.push(check.name.clone());
                 failed.push(check.name.clone());
             }
-            None => has_pending = true,
+            None => match check.status.as_deref() {
+                Some("SUCCESS") => ran.push(check.name.clone()),
+                Some("FAILURE") | Some("ERROR") => {
+                    ran.push(check.name.clone());
+                    failed.push(check.name.clone());
+                }
+                Some("PENDING") | Some("EXPECTED") => has_pending = true,
+                _ => has_pending = true,
+            },
             Some(_) => ran.push(check.name.clone()),
         }
     }
@@ -801,6 +818,7 @@ pub fn parse_attempt_from_check(
         left_at: check.completed_at.clone(),
         reason_raw,
         batch_number,
+        raw_provider: check.raw_provider.clone(),
     })
 }
 
@@ -815,8 +833,18 @@ pub fn summarize_dequeue_reasons(attempts: &[QueueAttemptRecord]) -> BTreeMap<St
 
 /// Parse Mergify's `/v1/repos/{owner}/{repo}/merge-queue/status` JSON payload.
 pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueStatus, String> {
+    parse_live_status_json_with_warnings(raw, api_version).map(|(status, _)| status)
+}
+
+fn parse_live_status_json_with_warnings(
+    raw: &str,
+    api_version: &str,
+) -> Result<(LiveQueueStatus, Vec<String>), String> {
     let root: Value =
         serde_json::from_str(raw).map_err(|e| format!("invalid Mergify status JSON: {e}"))?;
+    if !root.is_object() {
+        return Err("invalid Mergify status response: expected an object".to_owned());
+    }
     let paused = root
         .get("pause")
         .and_then(|p| p.get("paused"))
@@ -825,72 +853,114 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
         .unwrap_or(false);
 
     let mut batches = Vec::new();
-    if let Some(items) = root.get("batches").and_then(Value::as_array) {
-        for item in items {
-            let number = item
-                .get("id")
-                .and_then(Value::as_u64)
-                .or_else(|| item.get("number").and_then(Value::as_u64));
-            let id = item
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let parents = item["parent_ids"].as_array().into_iter().flatten();
-            let stacked_on = parents.clone().filter_map(Value::as_u64).collect();
-            let parent_ids = parents
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect();
-            let members = item
-                .get("pull_requests")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| p.get("number").and_then(Value::as_u64))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let base_commit = item
-                .get("base_sha")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let status = &item["status"];
-            let status_raw = status
-                .as_str()
-                .or_else(|| status["code"].as_str())
-                .unwrap_or("pending");
-            let outcome = match status_raw {
-                "passed" | "merged" | "success" => BatchOutcome::Passed,
-                "failed" | "failure" => BatchOutcome::Failed,
-                "pending" | "queued" | "running" => BatchOutcome::Pending,
-                other => BatchOutcome::Unknown(other.to_owned()),
-            };
-            batches.push(QueueBatchRecord {
-                number,
-                id,
-                members,
-                base_commit,
-                stacked_on,
-                parent_ids,
-                started_at: item
-                    .get("started_at")
+    let mut warnings = Vec::new();
+    let mut skipped_batches = 0_usize;
+    let mut skipped_pull_requests = 0_usize;
+
+    match root.get("batches").and_then(Value::as_array) {
+        Some(items) => {
+            for item in items {
+                if !item.is_object() {
+                    skipped_batches += 1;
+                    continue;
+                }
+                let number = item
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .or_else(|| item.get("number").and_then(Value::as_u64));
+                let id = item
+                    .get("id")
                     .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                ended_at: item
-                    .get("ended_at")
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if number.is_none() && id.is_none() {
+                    skipped_batches += 1;
+                    continue;
+                }
+                let parents = item["parent_ids"].as_array().into_iter().flatten();
+                let stacked_on = parents.clone().filter_map(Value::as_u64).collect();
+                let parent_ids = parents
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect();
+                let mut members = Vec::new();
+                if let Some(prs) = item.get("pull_requests") {
+                    if let Some(arr) = prs.as_array() {
+                        for p in arr {
+                            if let Some(num) = p.get("number").and_then(Value::as_u64) {
+                                members.push(num);
+                            } else {
+                                skipped_pull_requests += 1;
+                            }
+                        }
+                    } else if !prs.is_null() {
+                        skipped_pull_requests += 1;
+                    }
+                }
+                let base_commit = item
+                    .get("base_sha")
                     .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                outcome,
-                jobs_ran: Vec::new(),
-                jobs_failed: Vec::new(),
-                jobs_skipped: Vec::new(),
-            });
+                    .map(ToOwned::to_owned);
+                let status = &item["status"];
+                let status_detail = status
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let outcome = match status
+                    .as_str()
+                    .or_else(|| status.get("code").and_then(Value::as_str))
+                {
+                    Some("passed" | "merged" | "success") => BatchOutcome::Passed,
+                    Some("failed" | "failure") => BatchOutcome::Failed,
+                    Some("pending" | "queued" | "running") => BatchOutcome::Pending,
+                    Some(other) => BatchOutcome::Unknown(other.to_owned()),
+                    None => BatchOutcome::Unknown("missing".to_owned()),
+                };
+                batches.push(QueueBatchRecord {
+                    number,
+                    id,
+                    members,
+                    base_commit,
+                    stacked_on,
+                    parent_ids,
+                    started_at: item
+                        .get("started_at")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    ended_at: item
+                        .get("ended_at")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    outcome,
+                    status_detail,
+                    jobs_ran: Vec::new(),
+                    jobs_failed: Vec::new(),
+                    jobs_skipped: Vec::new(),
+                    raw_provider: item.clone(),
+                });
+            }
+        }
+        None => {
+            warnings.push("missing or malformed batches array".to_owned());
         }
     }
 
-    Ok(LiveQueueStatus {
-        paused,
-        api_version: api_version.to_owned(),
-        batches,
-    })
+    if skipped_batches > 0 {
+        warnings.push(format!("skipped {skipped_batches} malformed batch entry"));
+    }
+    if skipped_pull_requests > 0 {
+        warnings.push(format!(
+            "skipped {skipped_pull_requests} malformed pull_request entry"
+        ));
+    }
+
+    Ok((
+        LiveQueueStatus {
+            paused,
+            api_version: api_version.to_owned(),
+            batches,
+            raw_provider: root,
+        },
+        warnings,
+    ))
 }

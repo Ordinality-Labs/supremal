@@ -3,6 +3,7 @@
 use std::fmt;
 
 use forge_core::account::AccountId;
+use serde_json::Value;
 
 /// Default hourly GraphQL point budget (20% of GitHub's 5,000 pts/hr).
 pub const DEFAULT_HOURLY_BUDGET: u32 = 1_000;
@@ -629,6 +630,7 @@ pub struct CheckEntry {
     pub conclusion: Option<String>,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+    pub raw_provider: Value,
 }
 
 /// A single revision (commit) of a proposal. Replaced revisions are kept with
@@ -673,6 +675,7 @@ pub struct ProposalRecord {
     pub checks: Vec<CheckEntry>,
     pub checks_complete: bool,
     pub revisions: Vec<RevisionRecord>,
+    pub raw_provider: Value,
 }
 
 /// Trunk tip snapshot.
@@ -684,6 +687,7 @@ pub struct TrunkTip {
     pub committed_at: Option<String>,
     pub checks: Vec<CheckEntry>,
     pub checks_complete: bool,
+    pub raw_provider: Value,
 }
 
 /// Error returned by a GraphQL transport.

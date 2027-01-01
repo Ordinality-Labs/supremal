@@ -106,7 +106,7 @@ fn live_batches_classify_status_codes_and_preserve_unknown_codes() {
             BatchOutcome::Failed,
             BatchOutcome::Pending,
             BatchOutcome::Unknown("future_queue_state".to_owned()),
-            BatchOutcome::Pending,
+            BatchOutcome::Unknown("missing".to_owned()),
         ]
     );
 }
@@ -147,6 +147,7 @@ fn breaking_batches_show_linux_static_and_automation_skipped() {
                 conclusion: c["conclusion"].as_str().map(ToOwned::to_owned),
                 started_at: None,
                 completed_at: None,
+                raw_provider: c.clone(),
             })
             .collect();
         let (_ran, failed, skipped, outcome) = classify_batch_jobs(&checks);
@@ -166,6 +167,7 @@ fn cancelled_jobs_count_as_run_but_not_as_batch_failures() {
         conclusion: Some(conclusion.to_owned()),
         started_at: None,
         completed_at: None,
+        raw_provider: serde_json::json!({"name": name, "conclusion": conclusion}),
     };
     let cancelled = check("cancelled", "CANCELLED");
     let (ran, failed, _, outcome) =
@@ -187,6 +189,12 @@ fn parses_batch_members_and_stack_and_preserves_unknown_dequeue_reasons() {
     assert_eq!(members, vec![4568, 4493]);
     assert_eq!(stacked, vec![4600]);
 
+    let manual_raw = serde_json::json!({
+        "name": MERGIFY_CHECK_NAME,
+        "title": "Pull request manually updated",
+        "status": "COMPLETED",
+        "conclusion": "NEUTRAL",
+    });
     let manual = parse_attempt_from_check(
         4568,
         &CheckEntry {
@@ -196,16 +204,19 @@ fn parses_batch_members_and_stack_and_preserves_unknown_dequeue_reasons() {
             conclusion: Some("NEUTRAL".to_owned()),
             started_at: Some("2026-12-30T01:00:00Z".to_owned()),
             completed_at: Some("2026-12-30T01:10:00Z".to_owned()),
+            raw_provider: manual_raw.clone(),
         },
         Some(4631),
     )
     .unwrap();
+    assert_eq!(manual.raw_provider, manual_raw);
     let custom = QueueAttemptRecord {
         pr_number: 5000,
         entered_at: None,
         left_at: None,
         reason_raw: "custom vendor reason from future Mergify".to_owned(),
         batch_number: None,
+        raw_provider: serde_json::json!({"reason": "custom vendor reason from future Mergify"}),
     };
     let counts = summarize_dequeue_reasons(&[manual, custom]);
     assert_eq!(counts.get("Pull request manually updated"), Some(&1));
@@ -221,4 +232,148 @@ fn recorded_window_reference_has_941_batches_and_659_failed() {
         serde_json::from_str(&fixture("ordinality-2026-12-28", "expected.json")).unwrap();
     assert_eq!(expected["queue"]["batches"].as_u64(), Some(941));
     assert_eq!(expected["queue"]["failed"].as_u64(), Some(659));
+}
+
+#[test]
+fn classify_batch_jobs_handles_status_context_checks_without_conclusion() {
+    let status_ctx = |name: &str, state: &str| CheckEntry {
+        name: name.to_owned(),
+        title: Some(format!("{name} description")),
+        status: Some(state.to_owned()),
+        conclusion: None,
+        started_at: Some("2026-12-30T01:00:00Z".to_owned()),
+        completed_at: None,
+        raw_provider: serde_json::json!({
+            "__typename": "StatusContext",
+            "context": name,
+            "state": state,
+        }),
+    };
+
+    let (ran, failed, skipped, outcome) = classify_batch_jobs(&[status_ctx("ci/lint", "SUCCESS")]);
+    assert_eq!(ran, vec!["ci/lint"]);
+    assert!(failed.is_empty());
+    assert!(skipped.is_empty());
+    assert_eq!(outcome, BatchOutcome::Passed);
+
+    let (ran, failed, _, outcome) = classify_batch_jobs(&[
+        status_ctx("ci/lint", "SUCCESS"),
+        status_ctx("ci/unit", "FAILURE"),
+    ]);
+    assert_eq!(ran, vec!["ci/lint", "ci/unit"]);
+    assert_eq!(failed, vec!["ci/unit"]);
+    assert_eq!(outcome, BatchOutcome::Failed);
+
+    let (ran, failed, _, outcome) = classify_batch_jobs(&[status_ctx("ci/deploy", "ERROR")]);
+    assert_eq!(ran, vec!["ci/deploy"]);
+    assert_eq!(failed, vec!["ci/deploy"]);
+    assert_eq!(outcome, BatchOutcome::Failed);
+
+    for state in ["PENDING", "EXPECTED"] {
+        let (ran, failed, _, outcome) = classify_batch_jobs(&[
+            status_ctx("ci/lint", "SUCCESS"),
+            status_ctx("ci/build", state),
+        ]);
+        assert_eq!(ran, vec!["ci/lint"]);
+        assert!(failed.is_empty());
+        assert_eq!(outcome, BatchOutcome::Pending);
+    }
+}
+
+#[test]
+fn parse_live_status_preserves_status_detail_and_raw_provider() {
+    let raw = serde_json::json!({
+        "paused": false,
+        "extra_root": "kept",
+        "batches": [
+            {
+                "id": 99,
+                "status": {
+                    "code": "failed",
+                    "detail": "Required check ci/test failed"
+                },
+                "pull_requests": [{"number": 42}],
+                "extra_batch": true
+            },
+            {
+                "id": 100,
+                "pull_requests": [{"number": 43}]
+            }
+        ]
+    });
+    let status = parse_live_status_json(&raw.to_string(), DEFAULT_MERGIFY_API_VERSION).unwrap();
+    assert_eq!(status.raw_provider, raw);
+    assert_eq!(status.batches.len(), 2);
+    assert_eq!(status.batches[0].outcome, BatchOutcome::Failed);
+    assert_eq!(
+        status.batches[0].status_detail.as_deref(),
+        Some("Required check ci/test failed")
+    );
+    assert_eq!(status.batches[0].raw_provider["extra_batch"], true);
+    assert_eq!(
+        status.batches[1].outcome,
+        BatchOutcome::Unknown("missing".to_owned())
+    );
+    assert_eq!(status.batches[1].status_detail, None);
+    assert_ne!(status.batches[1].outcome, BatchOutcome::Pending);
+}
+
+#[test]
+fn fetch_live_status_returns_partial_on_malformed_batch_or_pr_entries() {
+    let malformed_batch_payload = serde_json::json!({
+        "paused": false,
+        "batches": [
+            "not-an-object",
+            {"status": "running"},
+            {
+                "id": 10,
+                "status": {"code": "running", "detail": "Waiting for CI"},
+                "pull_requests": [{"number": 101}]
+            }
+        ]
+    });
+    let mut connector = MergifyConnector::with_transport(MockMergify {
+        expected_url: "https://api.mergify.com/v1/repos/o/r/merge-queue/status".to_owned(),
+        response: malformed_batch_payload.to_string(),
+        seen_version: None,
+    });
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_live_status("o", "r", 1_000)
+    else {
+        panic!("expected Partial when malformed batch entries are skipped");
+    };
+    assert_eq!(value.batches.len(), 1);
+    assert_eq!(value.batches[0].number, Some(10));
+    assert_eq!(
+        value.batches[0].status_detail.as_deref(),
+        Some("Waiting for CI")
+    );
+    assert_eq!(value.raw_provider, malformed_batch_payload);
+    assert!(reason.contains("malformed batch"));
+
+    let malformed_pr_payload = serde_json::json!({
+        "paused": false,
+        "batches": [
+            {
+                "id": 11,
+                "status": "running",
+                "pull_requests": [
+                    {"number": 201},
+                    {"title": "missing number"},
+                    "not-an-object"
+                ]
+            }
+        ]
+    });
+    let mut connector = MergifyConnector::with_transport(MockMergify {
+        expected_url: "https://api.mergify.com/v1/repos/o/r/merge-queue/status".to_owned(),
+        response: malformed_pr_payload.to_string(),
+        seen_version: None,
+    });
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_live_status("o", "r", 1_000)
+    else {
+        panic!("expected Partial when malformed pull_request entries are skipped");
+    };
+    assert_eq!(value.batches.len(), 1);
+    assert_eq!(value.batches[0].members, vec![201]);
+    assert!(reason.contains("malformed pull_request"));
 }

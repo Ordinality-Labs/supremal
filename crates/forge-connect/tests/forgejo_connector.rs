@@ -436,6 +436,7 @@ fn revisions_keep_force_pushed_heads_and_distinguish_ancestors() {
             conclusion: None,
             started_at: None,
             completed_at: None,
+            raw_provider: json!({"context": "old check", "status": "success"}),
         }],
         checks_complete: true,
     };
