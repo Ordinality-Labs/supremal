@@ -66,6 +66,8 @@ const messages = Object.freeze({
   expand: "Expand",
   beforeImage: "Before",
   afterImage: "After",
+  beforeImageAlt: "Before: {path}",
+  afterImageAlt: "After: {path}",
   noTextChanges: "No text changes.",
   binaryPreview: "Binary file ({bytes} bytes) — preview unavailable",
   reviewer: "Reviewer",

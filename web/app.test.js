@@ -949,6 +949,49 @@ test("Reviews announces both sides of unified context and the corresponding spli
   assert.deepEqual(labels().slice(0, 2), ["Context line 3: ", "Context line 5: "]);
 });
 
+test("Reviews target sizing, bidi isolate wrapping on renamed options, and path-aware image alt labels", () => {
+  assert.match(index, /<label class="command-toggle"><input id="character-shortcuts" type="checkbox" checked>/);
+  assert.match(css, /\.review-controls select\s*\{[^}]*min-height:\s*2\.75rem;[^}]*padding:[^}]*border:\s*1px solid var\(--border\);[^}]*border-radius:\s*var\(--corner\);/s);
+  assert.match(css, /#command-palette label\.command-toggle\s*\{[^}]*min-height:\s*2\.75rem;/s);
+  assert.match(css, /#character-shortcuts\s*\{[^}]*width:\s*1\.5rem;[^}]*height:\s*1\.5rem;/s);
+
+  const root = dom.createElement("main");
+  const png = { mime: "image/png", data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", byte_size: 68 };
+  renderReviews(root, comparison([
+    textFile("src/new.rs", movedLines, { old_path: "قديم/ملف\u202E.rs", similarity: 88 }),
+    textFile("plain.rs", movedLines),
+    { path: "assets/new.png", old_path: "قديم/old\u202E.png", file_kind: "image", image_old: png, image_new: png },
+    { path: "assets/same.png", file_kind: "image", image_old: png, image_new: png },
+  ]));
+
+  const options = nodes(root, el => el.tagName === "option");
+  assert.equal(options[0].attributes.get("dir"), undefined);
+  assert.equal(options[0].textContent, "\u2068قديم/ملف[Bidirectional control character U+202E (RLO)].rs\u2069 → \u2068src/new.rs\u2069 (88%)");
+  assert.doesNotMatch(options[0].textContent, /\u202E/);
+  assert.equal(options[1].attributes.get("dir"), "auto");
+  assert.equal(options[1].textContent, "plain.rs");
+  assert.doesNotMatch(options[1].textContent, /[\u2068\u2069]/);
+  assert.deepEqual(nodes(root.querySelector("h2"), el => el.tagName === "bdi").map(el => el.attributes.get("dir")), ["auto", "auto", "auto"]);
+
+  selectFile(root, 2);
+  const renamedFigures = withClass(root, "review-image");
+  assert.equal(renamedFigures.length, 2);
+  assert.equal(renamedFigures[0].querySelector("img").alt, "Before: قديم/old[Bidirectional control character U+202E (RLO)].png");
+  assert.equal(renamedFigures[0].querySelector("figcaption").textContent, "Before");
+  assert.notEqual(renamedFigures[0].querySelector("img").alt, renamedFigures[0].querySelector("figcaption").textContent);
+  assert.equal(renamedFigures[1].querySelector("img").alt, "After: assets/new.png");
+  assert.equal(renamedFigures[1].querySelector("figcaption").textContent, "After");
+  assert.notEqual(renamedFigures[1].querySelector("img").alt, renamedFigures[1].querySelector("figcaption").textContent);
+
+  selectFile(root, 3);
+  const sameFigures = withClass(root, "review-image");
+  assert.equal(sameFigures.length, 2);
+  assert.equal(sameFigures[0].querySelector("img").alt, "Before: assets/same.png");
+  assert.equal(sameFigures[0].querySelector("figcaption").textContent, "Before");
+  assert.equal(sameFigures[1].querySelector("img").alt, "After: assets/same.png");
+  assert.equal(sameFigures[1].querySelector("figcaption").textContent, "After");
+});
+
 test("500 files and 10,000 lines mount bounded windows in under one second p95", t => {
   const lines = Array.from({ length: 10_000 }, (_, i) => ({ kind: "added", new_line: i + 1, text: `line ${i + 1}` }));
   const cases = [
