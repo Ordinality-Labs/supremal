@@ -10,5 +10,8 @@ forge-core = { path = "../forge-core" }
 serde = "=1.0.230"
 serde_json = { version = "=1.0.158", features = ["raw_value"] }
 
+[dev-dependencies]
+flate2 = "=1.1.1"
+
 [lints]
 workspace = true

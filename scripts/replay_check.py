@@ -420,11 +420,39 @@ def evaluate_ordering(root):
     }
 
 
+DERIVED_BASELINE_PATH = "scripts/file-size-ratchet-baseline.json"
+
+
+def evaluate_derived_conflicts(root, derived_paths=(DERIVED_BASELINE_PATH,)):
+    """Classify recorded conflict_replay and pairwise_conflict events against derived-file rules."""
+    state = Replay()
+    for event in ReplayClock(read_events(root)):
+        state.observe(event)
+
+    derived_set = set(derived_paths)
+    is_derived_only = lambda paths: bool(paths) and all(path in derived_set for path in paths)
+
+    baseline_replays = [row for row in state.conflicts if is_derived_only(row.get("paths", []))]
+    baseline_prs = sorted({row["number"] for row in baseline_replays})
+    baseline_pairs = [
+        row for row in state.pairwise_conflicts if is_derived_only(row.get("paths", []))
+    ]
+    return {
+        "derived_paths": sorted(derived_set),
+        "conflict_replays_total": len(state.conflicts),
+        "derived_only_conflict_replays": len(baseline_replays),
+        "derived_only_conflict_replay_prs": baseline_prs,
+        "pairwise_conflicts_total": len(state.pairwise_conflicts),
+        "derived_only_pairwise_conflicts": len(baseline_pairs),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, nargs="?", default=WINDOW)
     parser.add_argument("--scan", action="store_true", help="scan all repository fixtures for emails and secrets")
     parser.add_argument("--ordering", action="store_true", help="evaluate real vs. suggested landing order offline")
+    parser.add_argument("--derived", action="store_true", help="classify recorded conflicts against derived-file rules offline")
     args = parser.parse_args()
     if args.scan:
         issues = scan(FIXTURES)
@@ -437,6 +465,10 @@ def main():
         print(json.dumps(report, indent=2))
         if not report["has_pairwise_conflicts"]:
             parser.exit(1, report["error"] + "\n")
+        return
+    if args.derived:
+        report = evaluate_derived_conflicts(args.directory)
+        print(json.dumps(report, indent=2))
         return
     actual = replay(args.directory)
     expected = json.loads((args.directory / "expected.json").read_text(encoding="utf-8"))

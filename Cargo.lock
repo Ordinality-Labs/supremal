@@ -194,6 +194,7 @@ version = "0.1.0"
 name = "forge-git"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "forge-core",
  "serde",
  "serde_json",
@@ -208,6 +209,7 @@ dependencies = [
  "flate2",
  "forge-connect",
  "forge-core",
+ "forge-git",
  "forge-store",
  "getrandom",
  "httparse",

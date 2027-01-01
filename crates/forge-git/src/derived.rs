@@ -22,10 +22,72 @@ use self::config::{CONFIG_PATH, Config, RuleTools, is_config_path};
 pub use self::format::CapKey;
 use self::format::{Format, Table};
 
+const MAX_CONFIG_BYTES: usize = 64 * 1024;
+
 pub(crate) fn parse_diff_rules(bytes: &[u8]) -> Result<forge_core::derived::DerivedFileConfig> {
     Config::parse(bytes)
         .map(|config| config.files)
         .map_err(DerivedMergeError::InvalidConfig)
+}
+
+/// Read and parse `.supremal.json` from a pinned trusted trunk commit without
+/// mutating refs, touching the working tree, or executing any tools.
+///
+/// Returns an empty [`forge_core::derived::DerivedFileConfig`] when
+/// `.supremal.json` is absent at `trusted_trunk`.
+pub fn load_derived_config(
+    repo: &Path,
+    trusted_trunk: &str,
+) -> Result<forge_core::derived::DerivedFileConfig> {
+    validate_safe_rev("commit", trusted_trunk)?;
+    let run_ro = |args: &[&str]| -> Result<Vec<u8>> {
+        let mut command = safe_git_command(Some(repo), args, None, false);
+        command
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "");
+        checked_output(command.output()?, args)
+    };
+    let rev = format!("{trusted_trunk}^{{commit}}");
+    let trunk_oid = text(&run_ro(&[
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &rev,
+    ])?)?
+    .trim()
+    .to_owned();
+    let entry = run_ro(&[
+        "ls-tree",
+        "--full-tree",
+        "-z",
+        &trunk_oid,
+        "--",
+        CONFIG_PATH,
+    ])?;
+    if entry.is_empty() {
+        return Ok(forge_core::derived::DerivedFileConfig::default());
+    }
+    let (mode, oid, _) = tree_entry(entry.strip_suffix(&[0]).unwrap_or(&entry))?;
+    if !matches!(mode, "100644" | "100755") {
+        return Err(DerivedMergeError::InvalidConfig(format!(
+            "{CONFIG_PATH} is not a regular file at {trunk_oid}"
+        )));
+    }
+    let size_bytes = run_ro(&["cat-file", "-s", oid])?;
+    let size: usize = text(&size_bytes)?
+        .trim()
+        .parse()
+        .map_err(|_| DerivedMergeError::InvalidConfig("invalid config blob size".into()))?;
+    if size > MAX_CONFIG_BYTES {
+        return Err(DerivedMergeError::InvalidConfig(format!(
+            "{CONFIG_PATH} exceeds the {MAX_CONFIG_BYTES}-byte limit"
+        )));
+    }
+    let bytes = run_ro(&["cat-file", "blob", oid])?;
+    parse_diff_rules(&bytes)
 }
 
 #[derive(Debug, PartialEq, Eq)]

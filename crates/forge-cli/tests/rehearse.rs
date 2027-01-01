@@ -474,3 +474,55 @@ fn rehearsal_distinguishes_clean_incomplete_and_errors() {
     }
     run(&repo.0.join("absent"), "rehearse", &[], 74);
 }
+
+#[test]
+fn live_rehearsal_loads_supremal_json_and_emits_derived_file_suggestions() {
+    let repo = Repo::new();
+    let baseline = "scripts/file-size-ratchet-baseline.json";
+    fs::create_dir_all(repo.0.join("scripts")).unwrap();
+    fs::write(
+        repo.0.join(".supremal.json"),
+        r#"{"derived_files":[{"path":"scripts/file-size-ratchet-baseline.json","rule":"add_differences","format":"file_size_ratchet","check":["{tool}/check"]}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join(baseline),
+        "{\"max_lines\":800,\"allowlist\":{\"a.txt\":900},\"test_allowlist\":{},\"inline_test_allowlist\":{}}\n",
+    )
+    .unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "Add derived config and baseline"]);
+
+    repo.git(&["checkout", "-b", "branch-a", "main"]);
+    fs::write(
+        repo.0.join(baseline),
+        "{\"max_lines\":800,\"allowlist\":{\"a.txt\":901},\"test_allowlist\":{},\"inline_test_allowlist\":{}}\n",
+    )
+    .unwrap();
+    repo.git(&["commit", "-am", "branch-a"]);
+
+    repo.git(&["checkout", "-b", "branch-b", "main"]);
+    fs::write(
+        repo.0.join(baseline),
+        "{\"max_lines\":800,\"allowlist\":{\"a.txt\":902},\"test_allowlist\":{},\"inline_test_allowlist\":{}}\n",
+    )
+    .unwrap();
+    repo.git(&["commit", "-am", "branch-b"]);
+    repo.git(&["checkout", "main"]);
+
+    let data = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
+    assert_eq!(data["status"], "conflicts");
+    let suggestions = data["derived_file_suggestions"].as_array().unwrap();
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0]["paths"], serde_json::json!([baseline]));
+    assert_eq!(
+        suggestions[0]["rules"],
+        serde_json::json!(["add_differences"])
+    );
+    assert_eq!(suggestions[0]["advisory"], true);
+
+    let text = String::from_utf8(repo.run("rehearse", &[], 0).stdout).unwrap();
+    assert!(text.contains("Derived-file suggestion"));
+    assert!(text.contains(baseline));
+    assert!(text.contains("add_differences"));
+}

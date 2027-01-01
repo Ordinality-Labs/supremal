@@ -6,6 +6,7 @@
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
+use std::path::Path;
 
 use forge_core::claim::Actor;
 use forge_core::packet::redact_secrets;
@@ -14,6 +15,8 @@ use forge_core::rehearsal::{
     DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
     UnrehearsedReason, advise_rehearsal,
 };
+use forge_git::derived::DerivedMergeError;
+use forge_git::{ManagedMirror, local_heads, resolve_commits};
 use forge_store::claim::ClaimStore;
 use serde_json::{Value, json};
 
@@ -26,12 +29,13 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_TEXT_BYTES: usize = 4_096;
 
 /// Read-only MCP tool names exposed in F1/F2.
-pub const READ_ONLY_TOOLS: [&str; 5] = [
+pub const READ_ONLY_TOOLS: [&str; 6] = [
     "forge_trunk",
     "forge_next",
     "forge_why",
     "forge_packet",
     "forge_rehearse",
+    "forge_derived_preview",
 ];
 
 /// Bounded text wrapper for output cut to a maximum byte size.
@@ -89,7 +93,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
         "notifications/initialized" => return None,
         "ping" => format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#),
         "tools/list" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}},{{"name":"forge_rehearse","description":"Read-only A0: advise deterministic conflict-graph landing order, derived-file rules, and combining suggestions with untrusted IDs and paths isolated.","inputSchema":{{"type":"object","properties":{{"changes":{{"type":"array"}},"conflicts":{{"type":"array"}},"derived_files":{{"type":"array"}},"small_change_threshold":{{"type":"integer"}}}}}}}}]}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}},{{"name":"forge_rehearse","description":"Read-only A0: advise deterministic conflict-graph landing order, derived-file rules, and combining suggestions with untrusted IDs and paths isolated.","inputSchema":{{"type":"object","properties":{{"changes":{{"type":"array"}},"conflicts":{{"type":"array"}},"derived_files":{{"type":"array"}},"small_change_threshold":{{"type":"integer"}}}}}}}},{{"name":"forge_derived_preview","description":"Read-only A0: preview multi-head derived-file rebuilds from trusted trunk rules and return a checked, bounded unified diff patch offer without mutating Git refs.","inputSchema":{{"type":"object","properties":{{"repo":{{"type":"string"}},"trunk":{{"type":"string"}},"heads":{{"type":"array","items":{{"type":"string"}}}},"data_dir":{{"type":"string"}}}},"required":["repo","heads"]}}}}]}}}}"#
         ),
         "tools/call" => {
             let name = mcp_tool_name(trimmed).unwrap_or_default();
@@ -146,6 +150,7 @@ fn dispatch_with_replay(
             ))
         }
         "forge_rehearse" => dispatch_rehearse(request_json),
+        "forge_derived_preview" => dispatch_derived_preview(request_json),
         other => Err(format!("unknown or disallowed tool: {other}")),
     }
 }
@@ -289,10 +294,217 @@ fn serve_lines<R: BufRead, W: Write>(
     Ok(())
 }
 
-fn untrusted_value(source: &str, raw_text: &str) -> Value {
+pub fn untrusted_value(source: &str, raw_text: &str) -> Value {
+    untrusted_value_bounded(source, raw_text, MAX_TEXT_BYTES)
+}
+
+pub fn untrusted_value_bounded(source: &str, raw_text: &str, max_bytes: usize) -> Value {
     let redacted = redact_secrets(raw_text);
-    let wrapped = untrusted_json(source, &redacted, MAX_TEXT_BYTES);
+    let wrapped = untrusted_json(source, &redacted, max_bytes);
     serde_json::from_str(&wrapped).expect("untrusted_json always produces valid JSON")
+}
+
+fn dispatch_derived_preview(request_json: &str) -> Result<String, String> {
+    let parsed: Value =
+        serde_json::from_str(request_json).map_err(|_| "invalid JSON arguments".to_owned())?;
+    let args = parsed
+        .get("params")
+        .and_then(|p| p.get("arguments"))
+        .unwrap_or(&parsed);
+
+    let repo = args
+        .get("repo")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing required string argument: repo".to_owned())?;
+    let trunk_arg = args
+        .get("trunk")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let data_dir_arg = args
+        .get("data_dir")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let heads_arr = args
+        .get("heads")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing required array argument: heads".to_owned())?;
+    let mut heads = Vec::with_capacity(heads_arr.len());
+    for item in heads_arr {
+        let head = item
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "each entry in heads must be a non-empty string".to_owned())?;
+        heads.push(head);
+    }
+    if heads.is_empty() {
+        return Err("heads must contain at least one revision".to_owned());
+    }
+
+    let untrusted_heads: Vec<Value> = heads
+        .iter()
+        .map(|h| untrusted_value("branch_name", h))
+        .collect();
+    let repo_path = Path::new(repo);
+
+    let resolved_trunk = (|| -> Result<(String, Vec<String>), DerivedMergeError> {
+        let trunk_ref = if let Some(trunk) = trunk_arg {
+            trunk
+        } else {
+            let branches = local_heads(repo_path, None)?;
+            if branches.iter().any(|(name, _)| name == "refs/heads/main") {
+                "refs/heads/main"
+            } else {
+                "HEAD"
+            }
+        };
+        let mut revs = Vec::with_capacity(heads.len() + 1);
+        revs.push(trunk_ref);
+        revs.extend(heads.iter().copied());
+        let mut commits = resolve_commits(repo_path, &revs)?.into_iter();
+        let trunk_oid = commits.next().expect("trunk commit");
+        let head_oids: Vec<String> = commits.collect();
+        Ok((trunk_oid, head_oids))
+    })();
+
+    let (trunk_oid, head_oids) = match resolved_trunk {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            let envelope = json!({
+                "schema": SCHEMA,
+                "command": "derived_preview",
+                "ok": false,
+                "data": {
+                    "mode": "read_only",
+                    "action_class": "A0",
+                    "status": "error",
+                    "trunk": Value::Null,
+                    "heads": untrusted_heads,
+                    "paths": [],
+                    "patch": Value::Null,
+                    "detail": untrusted_value("error_detail", &error.to_string()),
+                }
+            });
+            return Ok(envelope.to_string());
+        }
+    };
+
+    let temp_dir = if data_dir_arg.is_none() {
+        match tempfile::tempdir() {
+            Ok(dir) => Some(dir),
+            Err(error) => {
+                let envelope = json!({
+                    "schema": SCHEMA,
+                    "command": "derived_preview",
+                    "ok": false,
+                    "data": {
+                        "mode": "read_only",
+                        "action_class": "A0",
+                        "status": "error",
+                        "trunk": trunk_oid,
+                        "heads": untrusted_heads,
+                        "paths": [],
+                        "patch": Value::Null,
+                        "detail": untrusted_value("error_detail", &error.to_string()),
+                    }
+                });
+                return Ok(envelope.to_string());
+            }
+        }
+    } else {
+        None
+    };
+
+    let mirror_root = data_dir_arg
+        .map(Path::new)
+        .unwrap_or_else(|| temp_dir.as_ref().expect("tempdir").path());
+    let head_refs: Vec<&str> = head_oids.iter().map(String::as_str).collect();
+    let preview = ManagedMirror::ensure_from_local(mirror_root, "derived-preview", repo_path)
+        .map_err(DerivedMergeError::from)
+        .and_then(|mirror| mirror.resolve_derived_files(&trunk_oid, &head_refs));
+
+    let envelope = match preview {
+        Ok(None) => json!({
+            "schema": SCHEMA,
+            "command": "derived_preview",
+            "ok": true,
+            "data": {
+                "mode": "read_only",
+                "action_class": "A0",
+                "status": "clean_no_derived_changes",
+                "trunk": trunk_oid,
+                "heads": untrusted_heads,
+                "paths": [],
+                "patch": Value::Null,
+            }
+        }),
+        Ok(Some(derived_patch)) => {
+            let patch_text = String::from_utf8_lossy(&derived_patch.patch);
+            json!({
+                "schema": SCHEMA,
+                "command": "derived_preview",
+                "ok": true,
+                "data": {
+                    "mode": "read_only",
+                    "action_class": "A0",
+                    "status": "patch_ready",
+                    "trunk": derived_patch.trunk,
+                    "heads": untrusted_heads,
+                    "paths": derived_patch
+                        .paths
+                        .iter()
+                        .map(|p| untrusted_value("file_path", p))
+                        .collect::<Vec<_>>(),
+                    "patch": untrusted_value_bounded("unified_diff", &patch_text, MAX_TEXT_BYTES),
+                }
+            })
+        }
+        Err(
+            ref error @ DerivedMergeError::Refused {
+                ref path,
+                ref violations,
+            },
+        ) => json!({
+            "schema": SCHEMA,
+            "command": "derived_preview",
+            "ok": false,
+            "data": {
+                "mode": "read_only",
+                "action_class": "A0",
+                "status": "refused",
+                "trunk": trunk_oid,
+                "heads": untrusted_heads,
+                "paths": [untrusted_value("file_path", path)],
+                "patch": Value::Null,
+                "violations": violations
+                    .iter()
+                    .map(|v| json!({
+                        "key": untrusted_value("cap_key", &v.key.join(".")),
+                        "allowed": v.allowed,
+                        "proposed": v.proposed,
+                    }))
+                    .collect::<Vec<_>>(),
+                "detail": untrusted_value("error_detail", &error.to_string()),
+            }
+        }),
+        Err(error) => json!({
+            "schema": SCHEMA,
+            "command": "derived_preview",
+            "ok": false,
+            "data": {
+                "mode": "read_only",
+                "action_class": "A0",
+                "status": "error",
+                "trunk": trunk_oid,
+                "heads": untrusted_heads,
+                "paths": [],
+                "patch": Value::Null,
+                "detail": untrusted_value("error_detail", &error.to_string()),
+            }
+        }),
+    };
+
+    Ok(envelope.to_string())
 }
 
 fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
@@ -896,5 +1108,143 @@ mod tests {
         assert!(packet.contains(r#""revision":null"#));
         assert!(packet.contains(r#""source":"change_id","truncated":true,"text":"pr-""#));
         assert!(!packet.contains("BAD"));
+    }
+
+    #[test]
+    fn forge_derived_preview_is_advertised_and_returns_bounded_a0_envelope() {
+        let list =
+            handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":20,"method":"tools/list"}"#).unwrap();
+        assert!(list.contains(r#""name":"forge_derived_preview""#));
+
+        let python = ["python3", "python"]
+            .into_iter()
+            .find(|program| {
+                std::process::Command::new(program)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+            })
+            .expect("python3 or python is required");
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(repo_dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+
+        let baseline = "scripts/file-size-ratchet-baseline.json";
+        std::fs::create_dir_all(repo_dir.path().join("scripts")).unwrap();
+        let large_base: String = (0..900).map(|i| format!("line-{i}\n")).collect();
+        std::fs::write(repo_dir.path().join("large.txt"), &large_base).unwrap();
+        std::fs::write(
+            repo_dir.path().join("check.py"),
+            "import json, pathlib, sys\ntree = pathlib.Path(sys.argv[1])\ndata = json.loads((tree / sys.argv[2]).read_text())\nassert data['allowlist']['large.txt'] == len((tree / 'large.txt').read_text().splitlines())\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.path().join(".supremal.json"),
+            serde_json::to_string_pretty(&json!({
+                "derived_files": [{
+                    "path": baseline,
+                    "rule": "add_differences",
+                    "format": "file_size_ratchet",
+                    "check": [python, "{tool}/check.py", "{tree}", "{path}"]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let write_baseline = |lines: usize| {
+            std::fs::write(
+                repo_dir.path().join(baseline),
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&json!({
+                        "max_lines": 800,
+                        "allowlist": { "large.txt": lines },
+                        "test_allowlist": {},
+                        "inline_test_allowlist": {}
+                    }))
+                    .unwrap()
+                ),
+            )
+            .unwrap();
+        };
+        write_baseline(900);
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "base"]);
+        let trunk_oid = git(&["rev-parse", "HEAD"]);
+
+        git(&["switch", "-c", "left"]);
+        // Add a large block so the unified diff exceeds MAX_TEXT_BYTES to verify bounding.
+        let big_pad: String = (0..120)
+            .map(|i| format!("left-padding-line-{i:04}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"))
+            .collect();
+        std::fs::write(
+            repo_dir.path().join("large.txt"),
+            format!("{big_pad}{large_base}"),
+        )
+        .unwrap();
+        write_baseline(1020);
+        git(&["commit", "-am", "left"]);
+
+        git(&["switch", "-c", "right", "main"]);
+        std::fs::write(
+            repo_dir.path().join("large.txt"),
+            format!("{large_base}right-1\n"),
+        )
+        .unwrap();
+        write_baseline(901);
+        git(&["commit", "-am", "right"]);
+
+        git(&["switch", "main"]);
+        let refs_before = git(&["for-each-ref"]);
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "forge_derived_preview",
+                "arguments": {
+                    "repo": repo_dir.path().to_str().unwrap(),
+                    "trunk": "main",
+                    "heads": ["left", "right"]
+                }
+            }
+        });
+        let raw_rpc = handle_jsonrpc_line(&req.to_string()).unwrap();
+        let rpc: Value = serde_json::from_str(&raw_rpc).unwrap();
+        assert_eq!(rpc["result"]["isError"], false);
+        let envelope: Value =
+            serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(envelope["schema"], SCHEMA);
+        assert_eq!(envelope["command"], "derived_preview");
+        assert_eq!(envelope["ok"], true);
+        let data = &envelope["data"];
+        assert_eq!(data["mode"], "read_only");
+        assert_eq!(data["action_class"], "A0");
+        assert_eq!(data["status"], "patch_ready");
+        assert_eq!(data["trunk"], trunk_oid);
+        assert_eq!(data["paths"][0]["trust"], "untrusted");
+        assert_eq!(data["paths"][0]["source"], "file_path");
+        assert_eq!(data["paths"][0]["text"], baseline);
+        assert_eq!(data["patch"]["trust"], "untrusted");
+        assert_eq!(data["patch"]["source"], "unified_diff");
+        assert_eq!(data["patch"]["truncated"], true);
+        assert!(data["patch"]["text"].as_str().unwrap().len() <= MAX_TEXT_BYTES);
+        assert_eq!(git(&["for-each-ref"]), refs_before);
     }
 }

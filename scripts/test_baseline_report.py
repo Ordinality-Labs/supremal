@@ -12,7 +12,13 @@ from scripts.baseline_report import (
     parse_iso_utc,
     render_text,
 )
-from scripts.replay_check import REQUIRED, WINDOW, read_events
+from scripts.replay_check import (
+    DERIVED_BASELINE_PATH,
+    REQUIRED,
+    WINDOW,
+    evaluate_derived_conflicts,
+    read_events,
+)
 
 
 def _ev(seq: int, ts_s: int, kind: str, **fields) -> dict:
@@ -223,6 +229,22 @@ class BaselineReportTests(unittest.TestCase):
                 self.assertEqual(verified["count"], 1)
                 self.assertEqual(verified["median_minutes"], 2.0)
                 self.assertEqual(ttvl[f"unverified_at_end_{mode}"], 1)
+
+    def test_evaluate_derived_conflicts_classifies_recorded_baseline_events(self):
+        with patch("socket.socket", side_effect=AssertionError("opened a socket")), patch(
+            "subprocess.Popen", side_effect=AssertionError("spawned a process")
+        ):
+            report = evaluate_derived_conflicts(WINDOW)
+
+        self.assertEqual(report["derived_paths"], [DERIVED_BASELINE_PATH])
+        self.assertEqual(report["conflict_replays_total"], 96)
+        self.assertEqual(report["derived_only_conflict_replays"], 13)
+        self.assertEqual(
+            report["derived_only_conflict_replay_prs"],
+            [3337, 3956, 4030, 4379, 4421, 4485],
+        )
+        self.assertEqual(report["pairwise_conflicts_total"], 315)
+        self.assertEqual(report["derived_only_pairwise_conflicts"], 157)
 
 
 if __name__ == "__main__":

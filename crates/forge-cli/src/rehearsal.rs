@@ -5,6 +5,10 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use forge_core::next_step::{Actor, ChangeState, NextStep, NextStepEvidence, decide_next_step};
+use forge_core::rehearsal::{
+    ConflictEdge, ConflictGraph, DEFAULT_SMALL_CHANGE_THRESHOLD, DerivedFileSuggestion,
+    RehearsalChange, RehearsalConfig, RehearsalStatus, UnrehearsedReason, advise_rehearsal,
+};
 use forge_core::vcs::{
     DisagreementKind, GitBackendLoss, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
     UnsupportedOperation, compare_rehearsal_outcomes, describe_git_backend_losses, track_changes,
@@ -175,6 +179,11 @@ fn run_local(
     if command == "next" {
         return output_next(&options, &heads, &labels, &report, backend.as_ref());
     }
+    let derived_config = match forge_git::derived::load_derived_config(git_repo, &trunk) {
+        Ok(config) => config,
+        Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
+    };
+    let derived_suggestions = derived_file_suggestions(&heads, &labels, &report, &derived_config);
     let ord = match ord_rehearsal(options.repo, &trunk, &heads, &report, ord, remaining()) {
         Ok(ord) => ord,
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
@@ -184,6 +193,7 @@ fn run_local(
         &trunk,
         &labels,
         &report,
+        &derived_suggestions,
         ord.as_ref(),
         backend.as_ref(),
     )
@@ -417,11 +427,67 @@ fn failure(command: &str, json: bool, code: u8, error: &str) -> ExitCode {
     ExitCode::from(code)
 }
 
+fn derived_file_suggestions(
+    heads: &[String],
+    labels: &Labels,
+    report: &Rehearsal,
+    derived_config: &forge_core::derived::DerivedFileConfig,
+) -> Vec<DerivedFileSuggestion> {
+    let config =
+        RehearsalConfig::from_derived_config(derived_config, DEFAULT_SMALL_CHANGE_THRESHOLD);
+    if config.derived_files.is_empty() {
+        return Vec::new();
+    }
+    let trunk_conflicts: HashMap<&str, &[String]> = report
+        .trunk
+        .iter()
+        .filter(|row| !row.result.clean)
+        .map(|row| {
+            (
+                row.right_commit.as_str(),
+                row.result.conflict_paths.as_slice(),
+            )
+        })
+        .collect();
+    let changes: Vec<RehearsalChange> = heads
+        .iter()
+        .map(|head| {
+            let status = match trunk_conflicts.get(head.as_str()) {
+                Some(paths) => RehearsalStatus::Unrehearsed(UnrehearsedReason::TrunkConflict {
+                    paths: paths.to_vec(),
+                }),
+                None => RehearsalStatus::Rehearsed,
+            };
+            RehearsalChange {
+                id: labels[head].clone(),
+                agent: None,
+                diff_size: 0,
+                status,
+            }
+        })
+        .collect();
+    let edges: Vec<ConflictEdge> = report
+        .pairs
+        .iter()
+        .filter(|row| !row.result.clean)
+        .map(|row| ConflictEdge {
+            change_a: labels[&row.left_commit].clone(),
+            change_b: labels[&row.right_commit].clone(),
+            paths: row.result.conflict_paths.clone(),
+            derived_rule: None,
+            whole_tree_check: None,
+        })
+        .collect();
+    let graph = ConflictGraph::new(edges);
+    advise_rehearsal(&changes, &graph, &config).derived_file_suggestions
+}
+
 fn output_rehearsal(
     json: bool,
     trunk: &str,
     labels: &Labels,
     report: &Rehearsal,
+    derived_suggestions: &[DerivedFileSuggestion],
     ord: Option<&OrdRehearsal>,
     jj: Option<&JujutsuGitBackend>,
 ) -> ExitCode {
@@ -465,6 +531,14 @@ fn output_rehearsal(
             },
             "trunk": report.trunk.iter().map(|row| comparison(row, None, Some(&labels[&row.right_commit]))).collect::<Vec<_>>(),
             "pairs": report.pairs.iter().map(|row| comparison(row, Some(&labels[&row.left_commit]), Some(&labels[&row.right_commit]))).collect::<Vec<_>>(),
+            "derived_file_suggestions": derived_suggestions.iter().map(|row| json!({
+                "change_a": redact_secrets(&row.change_a),
+                "change_b": redact_secrets(&row.change_b),
+                "paths": row.paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
+                "rules": row.rules.iter().map(|r| redact_secrets(r)).collect::<Vec<_>>(),
+                "reason": redact_secrets(&row.reason),
+                "advisory": row.advisory,
+            })).collect::<Vec<_>>(),
         });
         if let Some(landing) = &report.landing_order {
             data["landing_order"] = json!({
@@ -536,6 +610,14 @@ fn output_rehearsal(
                 labels[&row.left_commit],
                 labels[&row.right_commit],
                 paths(row)
+            );
+        }
+        for row in derived_suggestions {
+            println!(
+                "Derived-file suggestion for {} & {}: {}",
+                redact_secrets(&row.change_a),
+                redact_secrets(&row.change_b),
+                redact_secrets(&row.reason),
             );
         }
         if let Some(landing) = &report.landing_order {
