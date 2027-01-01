@@ -18,6 +18,7 @@ use crate::contract::{
     ListChangedRequest, RecordRef, denied_read, repository_parts, unsupported_action,
     valid_identifier,
 };
+use crate::fixture::HttpFixtureEnvelope;
 use crate::model::{CheckEntry, FetchOutcome, TransportError};
 
 /// Pinned `Mergify-Version` header value sent on every live API request.
@@ -169,7 +170,15 @@ impl CurlMergifyQueuePauseTransport {
         dispatch: Dispatch<'_>,
     ) -> Result<String, TransportError> {
         let child = dispatch.start(|| {
-            start_queue_request(method, url, version, body, &self.application_key, "30")
+            start_queue_request(
+                method,
+                url,
+                version,
+                body,
+                &self.application_key,
+                "30",
+                QueueRequestMode::StrictBody,
+            )
         })?;
         let (status, stdout) = dispatch.wait_for_child(child)?;
         queue_response(method, status, stdout)
@@ -183,11 +192,26 @@ fn valid_application_key(key: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"'))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CapturedHttpResponse {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueRequestMode {
+    /// Strict `--fail` mode used for queue pause reads/writes.
+    StrictBody,
+    /// Capture HTTP status and response headers without `--fail` for fixture recording.
+    CaptureHeadersAndBody,
+}
+
 pub(crate) fn record_live_status(
     key: &str,
     owner: &str,
     repo: &str,
-) -> Result<String, TransportError> {
+) -> Result<CapturedHttpResponse, TransportError> {
     if !valid_application_key(key) {
         return Err(TransportError::Failed(
             "invalid Mergify application key".to_owned(),
@@ -200,16 +224,69 @@ pub(crate) fn record_live_status(
         None,
         key,
         "30",
+        QueueRequestMode::CaptureHeadersAndBody,
     )?
     .wait_with_output()
     .map_err(|_| TransportError::Offline("Mergify status read unavailable".to_owned()))?;
     if !output.status.success() {
-        return Err(TransportError::Failed(
-            "Mergify status request failed".to_owned(),
-        ));
+        return Err(match output.status.code() {
+            Some(code @ (5 | 6 | 7 | 28 | 52 | 55 | 56)) => {
+                TransportError::Offline(format!("curl exit code {code}"))
+            }
+            Some(code) => TransportError::Failed(format!("Mergify curl exit code {code}")),
+            None => TransportError::Failed("Mergify status request failed".to_owned()),
+        });
     }
-    String::from_utf8(output.stdout)
-        .map_err(|_| TransportError::Failed("Mergify status response was not UTF-8".to_owned()))
+    parse_recorded_http_response(&output.stdout)
+}
+
+fn parse_recorded_http_response(bytes: &[u8]) -> Result<CapturedHttpResponse, TransportError> {
+    let mut response = std::str::from_utf8(bytes)
+        .map_err(|_| TransportError::Failed("Mergify status response was not UTF-8".to_owned()))?;
+    while let Some((header_block, body)) = response.split_once("\r\n\r\n") {
+        let mut lines = header_block.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|line| {
+                let mut parts = line.split_ascii_whitespace();
+                parts.next()?.starts_with("HTTP/").then_some(())?;
+                parts
+                    .next()?
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|code| (100..600).contains(code))
+            })
+            .ok_or_else(|| {
+                TransportError::Failed("missing HTTP status in Mergify response".to_owned())
+            })?;
+        if status < 200 {
+            response = body;
+            continue;
+        }
+        let mut headers = BTreeMap::new();
+        for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+            let key = name.trim().to_ascii_lowercase();
+            let value = value.trim();
+            if key.is_empty() {
+                continue;
+            }
+            headers
+                .entry(key)
+                .and_modify(|existing: &mut String| {
+                    existing.push_str(", ");
+                    existing.push_str(value);
+                })
+                .or_insert_with(|| value.to_owned());
+        }
+        return Ok(CapturedHttpResponse {
+            status,
+            headers,
+            body: body.to_owned(),
+        });
+    }
+    Err(TransportError::Failed(
+        "missing HTTP response headers in Mergify response".to_owned(),
+    ))
 }
 
 pub(crate) fn read_configured_queue_pause(repository: &str) -> Result<HostPause, TransportError> {
@@ -224,6 +301,7 @@ pub(crate) fn read_configured_queue_pause(repository: &str) -> Result<HostPause,
         None,
         &credential.application_key,
         "2",
+        QueueRequestMode::StrictBody,
     )?
     .wait_with_output()
     .map_err(|_| TransportError::Offline("Mergify pause read unavailable".to_owned()))?;
@@ -237,13 +315,20 @@ fn start_queue_request(
     body: Option<&Value>,
     key: &str,
     timeout: &str,
+    mode: QueueRequestMode,
 ) -> Result<std::process::Child, TransportError> {
     let mut command = Command::new("curl");
+    command.args(["--disable", "--silent"]);
+    match mode {
+        QueueRequestMode::StrictBody => {
+            command.arg("--fail");
+        }
+        QueueRequestMode::CaptureHeadersAndBody => {
+            command.args(["--include", "--suppress-connect-headers"]);
+        }
+    }
     command
         .args([
-            "--disable",
-            "--silent",
-            "--fail",
             "--max-time",
             timeout,
             "--proto",
@@ -428,9 +513,64 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
         let raw = self
             .get_live_status(owner, repo)
             .map_err(|reason| denied_read(reason, now_ms))?;
-        let root: Value = serde_json::from_str(&raw).map_err(|error| {
+        let parsed: Value = serde_json::from_str(&raw).map_err(|error| {
             denied_read(format!("invalid Mergify status JSON: {error}"), now_ms)
         })?;
+        let root = if let Some(envelope) = HttpFixtureEnvelope::from_value(&parsed) {
+            let error_message = envelope.body["message"]
+                .as_str()
+                .or_else(|| envelope.body["detail"].as_str())
+                .map(str::trim)
+                .filter(|msg| !msg.is_empty());
+            match envelope.status {
+                200..=299 => envelope.body,
+                401 | 403 => {
+                    return Err(denied_read(
+                        error_message.map(str::to_owned).unwrap_or_else(|| {
+                            format!("Mergify API returned HTTP {}", envelope.status)
+                        }),
+                        now_ms,
+                    ));
+                }
+                404 | 410 => {
+                    return Err(FetchOutcome::Deleted {
+                        target: scope
+                            .repository
+                            .clone()
+                            .unwrap_or_else(|| format!("{owner}/{repo}")),
+                        message: error_message.map(str::to_owned).unwrap_or_else(|| {
+                            format!("Mergify API returned HTTP {}", envelope.status)
+                        }),
+                        fetched_at_ms: now_ms,
+                    });
+                }
+                429 => {
+                    let reset_at = envelope
+                        .header("retry-after")
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned);
+                    return Err(FetchOutcome::RateLimited {
+                        remaining: 0,
+                        reset_at,
+                        message: error_message
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| "Mergify API rate limit exceeded".to_owned()),
+                        fetched_at_ms: now_ms,
+                    });
+                }
+                status => {
+                    return Err(denied_read(
+                        error_message
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("Mergify API returned HTTP {status}")),
+                        now_ms,
+                    ));
+                }
+            }
+        } else {
+            parsed
+        };
         if !root.is_object() {
             return Err(denied_read(
                 "invalid Mergify status response: expected an object",
@@ -588,6 +728,26 @@ impl<T: MergifyHttpTransport> Connector for MergifyConnector<T> {
                 message,
                 fetched_at_ms,
             } => denied_read(message, fetched_at_ms),
+            FetchOutcome::Deleted {
+                target,
+                message,
+                fetched_at_ms,
+            } => FetchOutcome::Deleted {
+                target,
+                message,
+                fetched_at_ms,
+            },
+            FetchOutcome::RateLimited {
+                remaining,
+                reset_at,
+                message,
+                fetched_at_ms,
+            } => FetchOutcome::RateLimited {
+                remaining,
+                reset_at,
+                message,
+                fetched_at_ms,
+            },
             _ => denied_read("Mergify live queue snapshot unavailable", now_ms),
         }
     }
@@ -814,9 +974,25 @@ pub fn summarize_dequeue_reasons(attempts: &[QueueAttemptRecord]) -> BTreeMap<St
 }
 
 /// Parse Mergify's `/v1/repos/{owner}/{repo}/merge-queue/status` JSON payload.
+/// Accepts both raw JSON payloads and structured [`HttpFixtureEnvelope`] wrappers.
 pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueStatus, String> {
-    let root: Value =
+    let parsed: Value =
         serde_json::from_str(raw).map_err(|e| format!("invalid Mergify status JSON: {e}"))?;
+    let root = if let Some(envelope) = HttpFixtureEnvelope::from_value(&parsed) {
+        if !(200..300).contains(&envelope.status) {
+            let message = envelope.body["message"]
+                .as_str()
+                .or_else(|| envelope.body["detail"].as_str())
+                .unwrap_or("Mergify API error");
+            return Err(format!(
+                "Mergify API returned HTTP {}: {message}",
+                envelope.status
+            ));
+        }
+        envelope.body
+    } else {
+        parsed
+    };
     let paused = root
         .get("pause")
         .and_then(|p| p.get("paused"))
@@ -893,4 +1069,44 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
         api_version: api_version.to_owned(),
         batches,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_recorded_http_responses_including_error_statuses_and_headers() {
+        let rate_limited = parse_recorded_http_response(
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 429\r\nRetry-After: 60\r\nMergify-Version: 2026-11-16\r\nContent-Type: application/json\r\n\r\n{\"message\":\"API rate limit exceeded\"}",
+        )
+        .expect("429 response");
+        assert_eq!(rate_limited.status, 429);
+        assert_eq!(
+            rate_limited.headers.get("retry-after").map(String::as_str),
+            Some("60")
+        );
+        assert_eq!(
+            rate_limited
+                .headers
+                .get("mergify-version")
+                .map(String::as_str),
+            Some("2026-11-16")
+        );
+        assert_eq!(
+            rate_limited.body,
+            "{\"message\":\"API rate limit exceeded\"}"
+        );
+
+        for status in [401_u16, 403, 404, 410] {
+            let wire = format!(
+                "HTTP/1.1 {status} Error\r\nMergify-Version: 2026-11-16\r\n\r\n{{\"message\":\"http {status}\"}}"
+            );
+            let parsed = parse_recorded_http_response(wire.as_bytes()).expect("error response");
+            assert_eq!(parsed.status, status);
+            assert_eq!(parsed.body, format!("{{\"message\":\"http {status}\"}}"));
+        }
+
+        assert!(parse_recorded_http_response(b"raw json without headers").is_err());
+    }
 }

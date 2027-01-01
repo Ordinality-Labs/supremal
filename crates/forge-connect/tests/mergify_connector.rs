@@ -1,12 +1,15 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 
+use forge_connect::fixture::clean_fixture_json;
 use forge_connect::{
-    BatchOutcome, CheckEntry, DEFAULT_MERGIFY_API_VERSION, FetchOutcome, MERGIFY_CHECK_NAME,
-    MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, TransportError,
-    classify_batch_jobs, parse_attempt_from_check, parse_batch_members_and_stack,
-    parse_live_status_json, summarize_dequeue_reasons,
+    BatchOutcome, ChangedPage, CheckEntry, Connector, ConnectorScope, DEFAULT_MERGIFY_API_VERSION,
+    FetchOutcome, ListChangedRequest, MERGIFY_CHECK_NAME, MergifyConnector, MergifyHttpTransport,
+    QueueAttemptRecord, RecordRef, TransportError, classify_batch_jobs, parse_attempt_from_check,
+    parse_batch_members_and_stack, parse_live_status_json, summarize_dequeue_reasons,
+    with_offline_fallback,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 struct MockMergify {
     expected_url: String,
@@ -221,4 +224,176 @@ fn recorded_window_reference_has_941_batches_and_659_failed() {
         serde_json::from_str(&fixture("ordinality-2026-12-28", "expected.json")).unwrap();
     assert_eq!(expected["queue"]["batches"].as_u64(), Some(941));
     assert_eq!(expected["queue"]["failed"].as_u64(), Some(659));
+}
+
+struct SequenceMergify {
+    responses: VecDeque<Result<String, TransportError>>,
+}
+
+impl SequenceMergify {
+    fn from_responses(responses: impl IntoIterator<Item = Result<String, TransportError>>) -> Self {
+        Self {
+            responses: responses.into_iter().collect(),
+        }
+    }
+}
+
+impl MergifyHttpTransport for SequenceMergify {
+    fn get(&mut self, _url: &str, mergify_version: &str) -> Result<String, TransportError> {
+        assert_eq!(mergify_version, DEFAULT_MERGIFY_API_VERSION);
+        self.responses
+            .pop_front()
+            .unwrap_or_else(|| Err(TransportError::Failed("no mock response left".to_owned())))
+    }
+}
+
+#[test]
+fn contract_list_changed_replays_all_six_recorded_mergify_edge_case_fixtures() {
+    let scope = ConnectorScope {
+        host: "api.mergify.com".to_owned(),
+        account: None,
+        repository: Some("Ordinality-Labs/ordinality".to_owned()),
+    };
+    let request = ListChangedRequest::default();
+
+    // Verify all 6 edge-case fixtures are clean and idempotent under clean_fixture_json.
+    for name in [
+        "empty.json",
+        "partial.json",
+        "denied.json",
+        "deleted.json",
+        "rate_limited.json",
+        "stale.json",
+    ] {
+        let raw = fixture("mergify", name);
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            clean_fixture_json(&raw).unwrap(),
+            parsed,
+            "fixtures/mergify/{name} must be idempotent under clean_fixture_json"
+        );
+    }
+
+    // 1. Empty (Connector::list_changed returns a complete empty ChangedPage; read_one returns Empty)
+    let mut c = MergifyConnector::with_transport(SequenceMergify::from_responses([
+        Ok(fixture("mergify", "empty.json")),
+        Ok(fixture("mergify", "empty.json")),
+    ]));
+    assert_eq!(
+        c.list_changed(&scope, &request, 1_000),
+        FetchOutcome::Complete {
+            value: ChangedPage {
+                records: vec![],
+                complete: true,
+                next_cursor: None,
+            },
+            fetched_at_ms: 1_000,
+        }
+    );
+    assert_eq!(
+        c.read_one(
+            &scope,
+            &RecordRef {
+                provider_id: "5011".to_owned()
+            },
+            1_000
+        ),
+        FetchOutcome::Empty {
+            fetched_at_ms: 1_000
+        }
+    );
+
+    // 2. Partial
+    let mut c = MergifyConnector::with_transport(SequenceMergify::from_responses([Ok(fixture(
+        "mergify",
+        "partial.json",
+    ))]));
+    let out = c.list_changed(&scope, &request, 1_000);
+    let FetchOutcome::Partial { value, reason, .. } = out else {
+        panic!("expected Partial for fixtures/mergify/partial.json, got {out:?}");
+    };
+    assert!(!value.complete);
+    assert_eq!(value.records.len(), 1);
+    assert_eq!(value.records[0].provider_id, "5011");
+    assert!(reason.contains("missing valid batch data"));
+
+    // 3. Denied (403 fixture + 401 envelope)
+    let mut c = MergifyConnector::with_transport(SequenceMergify::from_responses([
+        Ok(fixture("mergify", "denied.json")),
+        Ok(json!({
+            "status": 401,
+            "headers": {"mergify-version": "2026-11-16"},
+            "body": {"message": "Unauthorized"}
+        })
+        .to_string()),
+    ]));
+    assert!(matches!(
+        c.list_changed(&scope, &request, 1_000),
+        FetchOutcome::Denied { ref message, .. } if message.contains("Invalid or missing Mergify API key")
+    ));
+    assert!(matches!(
+        c.list_changed(&scope, &request, 1_000),
+        FetchOutcome::Denied { ref message, .. } if message == "Unauthorized"
+    ));
+
+    // 4. Deleted (404 fixture + 410 envelope)
+    let mut c = MergifyConnector::with_transport(SequenceMergify::from_responses([
+        Ok(fixture("mergify", "deleted.json")),
+        Ok(json!({
+            "status": 410,
+            "headers": {"mergify-version": "2026-11-16"},
+            "body": {"message": "Repository gone"}
+        })
+        .to_string()),
+    ]));
+    assert!(matches!(
+        c.list_changed(&scope, &request, 1_000),
+        FetchOutcome::Deleted { ref target, ref message, .. }
+            if target == "Ordinality-Labs/ordinality" && message == "Repository not found"
+    ));
+    assert!(matches!(
+        c.list_changed(&scope, &request, 1_000),
+        FetchOutcome::Deleted { ref target, ref message, .. }
+            if target == "Ordinality-Labs/ordinality" && message == "Repository gone"
+    ));
+
+    // 5. Rate-limited (429 fixture with Retry-After header)
+    let mut c = MergifyConnector::with_transport(SequenceMergify::from_responses([Ok(fixture(
+        "mergify",
+        "rate_limited.json",
+    ))]));
+    assert!(matches!(
+        c.list_changed(&scope, &request, 1_000),
+        FetchOutcome::RateLimited {
+            remaining: 0,
+            reset_at: Some(ref retry_after),
+            ref message,
+            ..
+        } if retry_after == "60" && message == "API rate limit exceeded"
+    ));
+
+    // 6. Stale (cached page from stale.json paired with offline fallback)
+    let mut c = MergifyConnector::with_transport(SequenceMergify::from_responses([
+        Ok(fixture("mergify", "stale.json")),
+        Err(TransportError::Offline("network is unreachable".to_owned())),
+    ]));
+    let FetchOutcome::Complete {
+        value: cached_page,
+        fetched_at_ms: cached_at_ms,
+    } = c.list_changed(&scope, &request, 10_000)
+    else {
+        panic!("expected Complete cached page from fixtures/mergify/stale.json");
+    };
+    assert_eq!(cached_page.records.len(), 1);
+    assert_eq!(cached_page.records[0].provider_id, "5099");
+    let offline = c.list_changed(&scope, &request, 75_000);
+    let stale = with_offline_fallback(offline, Some((cached_page.clone(), cached_at_ms)), 75_000);
+    assert_eq!(
+        stale,
+        FetchOutcome::Stale {
+            value: cached_page,
+            age_ms: 65_000,
+            reason: "offline: network is unreachable".to_owned(),
+        }
+    );
 }

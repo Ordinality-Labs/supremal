@@ -1,13 +1,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
+use forge_connect::fixture::clean_fixture_json;
 use forge_connect::{
-    CheckEntry, Connector, ConnectorScope, DEFAULT_BACKGROUND_REMOTE_FLOOR,
+    ChangedPage, CheckEntry, Connector, ConnectorScope, DEFAULT_BACKGROUND_REMOTE_FLOOR,
     DEFAULT_FOREGROUND_REMOTE_FLOOR, DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector,
-    GraphQlTransport, OPEN_CHANGES_POLL_INTERVAL_MS, REMOTE_LOW_THRESHOLD, RateBudget,
-    RateBudgetKey, RateBudgetState, RateBudgetStore, RateLimitSnapshot, RecordRef, RequestPriority,
-    RevisionRecord, TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, parse_rfc3339_ms,
-    stale_from_cache, with_offline_fallback,
+    GraphQlTransport, ListChangedRequest, OPEN_CHANGES_POLL_INTERVAL_MS, REMOTE_LOW_THRESHOLD,
+    RateBudget, RateBudgetKey, RateBudgetState, RateBudgetStore, RateLimitSnapshot, RecordRef,
+    RequestPriority, RevisionRecord, TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions,
+    parse_rfc3339_ms, stale_from_cache, with_offline_fallback,
 };
 
 struct MockTransport {
@@ -1533,4 +1534,133 @@ fn page_errors_keep_checks_incomplete_even_when_follow_up_check_page_succeeds() 
     assert!(!value[0].revisions[0].checks_complete);
     assert!(reason.contains("partial error on page 1"));
     assert!(!reason.contains("endCursor"));
+}
+
+#[test]
+fn contract_list_changed_replays_all_six_recorded_github_edge_case_fixtures() {
+    let scope = ConnectorScope {
+        host: "github.com".to_owned(),
+        account: Some("1".to_owned()),
+        repository: Some("Ordinality-Labs/ordinality".to_owned()),
+    };
+    let request = ListChangedRequest::default();
+
+    // Verify all 6 edge-case fixtures are clean and idempotent under clean_fixture_json.
+    for name in [
+        "empty.json",
+        "partial.json",
+        "denied.json",
+        "deleted.json",
+        "rate_limited.json",
+        "stale.json",
+    ] {
+        let raw = fixture(name);
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            clean_fixture_json(&raw).unwrap(),
+            parsed,
+            "fixtures/github/{name} must be idempotent under clean_fixture_json"
+        );
+    }
+
+    // 1. Empty (Connector::list_changed returns a complete empty ChangedPage)
+    let mut c = GitHubConnector::new(
+        MockTransport::from_responses([Ok(fixture("empty.json"))]),
+        RateBudget::default_at(0),
+    );
+    let out = c.list_changed(&scope, &request, 1_000);
+    assert_eq!(
+        out,
+        FetchOutcome::Complete {
+            value: ChangedPage {
+                records: vec![],
+                complete: true,
+                next_cursor: None,
+            },
+            fetched_at_ms: 1_000,
+        }
+    );
+
+    // 2. Partial
+    let mut c = GitHubConnector::new(
+        MockTransport::from_responses([Ok(fixture("partial.json"))]),
+        RateBudget::default_at(0),
+    );
+    let out = c.list_changed(&scope, &request, 1_000);
+    let FetchOutcome::Partial { value, reason, .. } = out else {
+        panic!("expected Partial for fixtures/github/partial.json, got {out:?}");
+    };
+    assert!(!value.complete);
+    assert_eq!(value.records.len(), 1);
+    assert_eq!(value.records[0].provider_id, "PR_kwDO1");
+    assert_eq!(value.records[0].number, Some(101));
+    assert!(reason.contains("Something went wrong"));
+
+    // 3. Denied
+    let mut c = GitHubConnector::new(
+        MockTransport::from_responses([Ok(fixture("denied.json"))]),
+        RateBudget::default_at(0),
+    );
+    let out = c.list_changed(&scope, &request, 1_000);
+    assert!(
+        matches!(out, FetchOutcome::Denied { .. }),
+        "expected Denied for fixtures/github/denied.json, got {out:?}"
+    );
+
+    // 4. Deleted
+    let mut c = GitHubConnector::new(
+        MockTransport::from_responses([Ok(fixture("deleted.json"))]),
+        RateBudget::default_at(0),
+    );
+    let out = c.list_changed(&scope, &request, 1_000);
+    assert!(
+        matches!(out, FetchOutcome::Deleted { ref target, .. } if target == "Ordinality-Labs/ordinality"),
+        "expected Deleted for fixtures/github/deleted.json, got {out:?}"
+    );
+
+    // 5. Rate-limited
+    let mut c = GitHubConnector::new(
+        MockTransport::from_responses([Ok(fixture("rate_limited.json"))]),
+        RateBudget::default_at(0),
+    );
+    let out = c.list_changed(&scope, &request, 1_000);
+    assert!(
+        matches!(
+            out,
+            FetchOutcome::RateLimited {
+                remaining: 0,
+                reset_at: Some(ref reset),
+                ..
+            } if reset == "2026-12-31T04:00:00Z"
+        ),
+        "expected RateLimited for fixtures/github/rate_limited.json, got {out:?}"
+    );
+
+    // 6. Stale (cached page from stale.json paired with offline fallback)
+    let mut c = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(fixture("stale.json")),
+            Err(TransportError::Offline("network is unreachable".to_owned())),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete {
+        value: cached_page,
+        fetched_at_ms: cached_at_ms,
+    } = c.list_changed(&scope, &request, 10_000)
+    else {
+        panic!("expected Complete cached page from fixtures/github/stale.json");
+    };
+    assert_eq!(cached_page.records.len(), 1);
+    assert_eq!(cached_page.records[0].provider_id, "PR_kwDOStale1");
+    let offline = c.list_changed(&scope, &request, 75_000);
+    let stale = with_offline_fallback(offline, Some((cached_page.clone(), cached_at_ms)), 75_000);
+    assert_eq!(
+        stale,
+        FetchOutcome::Stale {
+            value: cached_page,
+            age_ms: 65_000,
+            reason: "offline: network is unreachable".to_owned(),
+        }
+    );
 }

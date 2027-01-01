@@ -31,6 +31,7 @@ pub use contract::{
     ConnectorAction, ConnectorError, ConnectorIdentity, ConnectorRecord, ConnectorRegistry,
     ConnectorScope, ListChangedRequest, RecordRef,
 };
+pub use fixture::HttpFixtureEnvelope;
 pub use forgejo::{
     CapabilityEntry, CapabilitySupport, CommentRecord, CommentSide, CurlForgejoTransport,
     ForgeFlavor, ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, HostCapabilities,

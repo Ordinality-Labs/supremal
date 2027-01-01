@@ -1,0 +1,11 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "application/json",
+    "mergify-version": "2026-11-16"
+  },
+  "body": {
+    "paused": false,
+    "batches": []
+  }
+}

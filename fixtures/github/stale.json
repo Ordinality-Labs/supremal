@@ -1,0 +1,41 @@
+{
+  "data": {
+    "rateLimit": {
+      "cost": 1,
+      "remaining": 4995,
+      "limit": 5000,
+      "resetAt": "2026-12-31T04:00:00Z"
+    },
+    "viewer": {
+      "id": "MDQ6VXNlcjE=",
+      "databaseId": 1,
+      "login": "supremal-fixture"
+    },
+    "repository": {
+      "id": "R_kgDOExample",
+      "nameWithOwner": "Ordinality-Labs/ordinality",
+      "pullRequests": {
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": null
+        },
+        "nodes": [
+          {
+            "id": "PR_kwDOStale1",
+            "number": 202,
+            "title": "Cached change before offline poll",
+            "state": "OPEN",
+            "url": "https://github.com/Ordinality-Labs/ordinality/pull/202",
+            "baseRefName": "main",
+            "headRefOid": "def456",
+            "updatedAt": "2026-12-30T21:00:00Z",
+            "repository": {
+              "id": "R_kgDOExample",
+              "nameWithOwner": "Ordinality-Labs/ordinality"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

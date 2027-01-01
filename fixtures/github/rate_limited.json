@@ -1,1 +1,22 @@
-{"data":{"rateLimit":{"cost":0,"remaining":0,"limit":5000,"resetAt":"2026-12-31T04:00:00Z"},"repository":null},"errors":[{"type":"RATE_LIMITED","message":"API rate limit already exceeded"}]}
+{
+  "data": {
+    "rateLimit": {
+      "cost": 0,
+      "remaining": 0,
+      "limit": 5000,
+      "resetAt": "2026-12-31T04:00:00Z"
+    },
+    "viewer": {
+      "id": "MDQ6VXNlcjE=",
+      "databaseId": 1,
+      "login": "supremal-fixture"
+    },
+    "repository": null
+  },
+  "errors": [
+    {
+      "type": "RATE_LIMITED",
+      "message": "API rate limit already exceeded"
+    }
+  ]
+}

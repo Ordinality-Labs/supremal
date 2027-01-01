@@ -1,0 +1,23 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "application/json",
+    "mergify-version": "2026-11-16"
+  },
+  "body": {
+    "paused": false,
+    "batches": [
+      {
+        "id": 5099,
+        "base_sha": "628e9a62e3edff15302dc28a9d4418ae164aaa2c",
+        "status": "running",
+        "started_at": "2026-12-30T14:00:00Z",
+        "pull_requests": [
+          {
+            "number": 4950
+          }
+        ]
+      }
+    ]
+  }
+}

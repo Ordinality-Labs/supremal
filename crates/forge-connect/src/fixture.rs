@@ -1,15 +1,18 @@
 //! Clean provider responses before saving them as replay fixtures.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::github::{
     contract_list_query, execute_scoped_graphql, valid_github_host, viewer_matches_account,
 };
-use crate::mergify::{live_status_url, mergify_repository, record_live_status};
+use crate::mergify::{
+    CapturedHttpResponse, live_status_url, mergify_repository, record_live_status,
+};
 use crate::{
     ConnectorScope, DEFAULT_MERGIFY_API_VERSION, GraphQlTransport, ListChangedRequest,
     MergifyHttpTransport,
@@ -62,6 +65,62 @@ impl fmt::Display for FixtureError {
 }
 
 impl std::error::Error for FixtureError {}
+
+/// Structured HTTP fixture envelope capturing HTTP status, redacted response
+/// headers, and parsed JSON body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpFixtureEnvelope {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: Value,
+}
+
+impl HttpFixtureEnvelope {
+    /// Convert this envelope into its canonical JSON object representation.
+    pub fn to_value(&self) -> Value {
+        let mut headers = Map::with_capacity(self.headers.len());
+        for (name, value) in &self.headers {
+            headers.insert(name.clone(), Value::String(value.clone()));
+        }
+        let mut root = Map::with_capacity(3);
+        root.insert("status".to_owned(), Value::from(self.status));
+        root.insert("headers".to_owned(), Value::Object(headers));
+        root.insert("body".to_owned(), self.body.clone());
+        Value::Object(root)
+    }
+
+    /// Parse a structured HTTP fixture envelope if `value` matches the schema
+    /// (`{"status": <100..600>, "headers": {<string>: <string>}, "body": <json>}`).
+    /// Returns `None` for raw JSON body fixtures so existing fixtures remain compatible.
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        if obj.len() != 3 {
+            return None;
+        }
+        let status = u16::try_from(obj.get("status")?.as_u64()?)
+            .ok()
+            .filter(|code| (100..600).contains(code))?;
+        let raw_headers = obj.get("headers")?.as_object()?;
+        let mut headers = BTreeMap::new();
+        for (name, val) in raw_headers {
+            headers.insert(name.clone(), val.as_str()?.to_owned());
+        }
+        let body = obj.get("body")?.clone();
+        Some(Self {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    /// Look up a response header value by ASCII case-insensitive name.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
 
 /// Clean a JSON document without writing or logging the unredacted input.
 pub fn clean_fixture_json(raw: &str) -> Result<Value, FixtureError> {
@@ -153,7 +212,12 @@ pub fn record_github_fixture(
     if !value.is_object() {
         return Err(FixtureError::InvalidResponse);
     }
-    if transport.account_id().is_none()
+    let is_null_data_error = value["data"].is_null()
+        && value["errors"]
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty());
+    if !is_null_data_error
+        && transport.account_id().is_none()
         && let Some(account) = &scope.account
         && !viewer_matches_account(&value["data"]["viewer"], account)
     {
@@ -184,9 +248,9 @@ pub fn record_mergify_fixture_with_key(
     scope: &ConnectorScope,
 ) -> Result<Value, FixtureError> {
     let (owner, repo) = fixture_mergify_repository(scope)?;
-    let raw =
+    let response =
         record_live_status(key, owner, repo).map_err(|_| FixtureError::Transport("Mergify"))?;
-    clean_mergify_response(&raw, Some(key))
+    clean_mergify_http_response(response, Some(key))
 }
 
 fn fixture_mergify_repository(scope: &ConnectorScope) -> Result<(&str, &str), FixtureError> {
@@ -200,6 +264,25 @@ fn clean_mergify_response(raw: &str, credential: Option<&str>) -> Result<Value, 
     if !value.is_object() {
         return Err(FixtureError::InvalidResponse);
     }
+    clean(&mut value, credential, false);
+    Ok(value)
+}
+
+pub(crate) fn clean_mergify_http_response(
+    response: CapturedHttpResponse,
+    credential: Option<&str>,
+) -> Result<Value, FixtureError> {
+    let body = if response.body.trim().is_empty() {
+        Value::Null
+    } else {
+        parse(&response.body)?
+    };
+    let mut value = HttpFixtureEnvelope {
+        status: response.status,
+        headers: response.headers,
+        body,
+    }
+    .to_value();
     clean(&mut value, credential, false);
     Ok(value)
 }
@@ -390,5 +473,104 @@ mod tests {
         );
         let second = clean_fixture_json(&value.to_string()).unwrap();
         assert_eq!(second, value);
+    }
+
+    #[test]
+    fn http_fixture_envelope_round_trips_and_ignores_raw_payloads() {
+        let mut headers = BTreeMap::new();
+        headers.insert("mergify-version".to_owned(), "2026-11-16".to_owned());
+        headers.insert("retry-after".to_owned(), "60".to_owned());
+        let envelope = HttpFixtureEnvelope {
+            status: 429,
+            headers,
+            body: json!({"message": "API rate limit exceeded"}),
+        };
+        let value = envelope.to_value();
+        let parsed = HttpFixtureEnvelope::from_value(&value).expect("valid envelope");
+        assert_eq!(parsed, envelope);
+        assert_eq!(parsed.header("Retry-After"), Some("60"));
+        assert_eq!(parsed.header("Mergify-Version"), Some("2026-11-16"));
+
+        let raw = json!({"paused": false, "batches": []});
+        assert_eq!(HttpFixtureEnvelope::from_value(&raw), None);
+    }
+
+    #[test]
+    fn clean_mergify_http_response_captures_error_statuses_and_redacts_secrets() {
+        let secret = "opaque-mergify-read-key";
+        for status in [401_u16, 403, 404, 410, 429] {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".to_owned(), format!("Bearer {secret}"));
+            headers.insert("cookie".to_owned(), "session=abc".to_owned());
+            headers.insert("set-cookie".to_owned(), "sid=xyz".to_owned());
+            headers.insert("x-api-key".to_owned(), "api-key-value".to_owned());
+            headers.insert("mergify-version".to_owned(), "2026-11-16".to_owned());
+            headers.insert("x-echo".to_owned(), format!("echoed {secret}"));
+            if status == 429 {
+                headers.insert("retry-after".to_owned(), "60".to_owned());
+            }
+            let response = CapturedHttpResponse {
+                status,
+                headers,
+                body: json!({
+                    "message": format!("status {status} with {secret} and user@example.test")
+                })
+                .to_string(),
+            };
+            let cleaned = clean_mergify_http_response(response, Some(secret)).unwrap();
+            let envelope = HttpFixtureEnvelope::from_value(&cleaned).expect("envelope");
+            assert_eq!(envelope.status, status);
+            assert_eq!(envelope.header("authorization"), Some(REDACTED));
+            assert_eq!(envelope.header("cookie"), Some(REDACTED));
+            assert_eq!(envelope.header("set-cookie"), Some(REDACTED));
+            assert_eq!(envelope.header("x-api-key"), Some(REDACTED));
+            assert_eq!(envelope.header("x-echo"), Some("echoed [REDACTED]"));
+            assert_eq!(envelope.header("mergify-version"), Some("2026-11-16"));
+            if status == 429 {
+                assert_eq!(envelope.header("retry-after"), Some("60"));
+            }
+            assert_eq!(
+                envelope.body["message"],
+                format!("status {status} with [REDACTED] and [REDACTED]")
+            );
+            assert_eq!(clean_fixture_json(&cleaned.to_string()).unwrap(), cleaned);
+        }
+    }
+
+    #[test]
+    fn record_github_fixture_allows_null_data_errors_but_rejects_mismatched_viewer() {
+        struct StaticTransport(String);
+        impl GraphQlTransport for StaticTransport {
+            fn execute(&mut self, _query: &str) -> Result<String, crate::TransportError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let scope = ConnectorScope {
+            host: "github.com".to_owned(),
+            account: Some("42".to_owned()),
+            repository: Some("Ordinality-Labs/ordinality".to_owned()),
+        };
+        let request = ListChangedRequest::default();
+
+        let error_envelope = json!({
+            "data": null,
+            "errors": [{"type": "FORBIDDEN", "message": "Resource not accessible by token"}]
+        });
+        let mut transport = StaticTransport(error_envelope.to_string());
+        let recorded = record_github_fixture(&mut transport, &scope, &request).unwrap();
+        assert_eq!(recorded, error_envelope);
+
+        let wrong_viewer = json!({
+            "data": {
+                "viewer": {"id": "WRONG", "databaseId": 99},
+                "repository": {"id": "R1", "nameWithOwner": "Ordinality-Labs/ordinality", "pullRequests": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": []}}
+            }
+        });
+        let mut transport = StaticTransport(wrong_viewer.to_string());
+        assert!(matches!(
+            record_github_fixture(&mut transport, &scope, &request),
+            Err(FixtureError::InvalidScope(_))
+        ));
     }
 }

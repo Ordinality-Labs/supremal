@@ -6,7 +6,14 @@
       "limit": 5000,
       "resetAt": "2026-12-31T04:00:00Z"
     },
+    "viewer": {
+      "id": "MDQ6VXNlcjE=",
+      "databaseId": 1,
+      "login": "supremal-fixture"
+    },
     "repository": {
+      "id": "R_kgDOExample",
+      "nameWithOwner": "Ordinality-Labs/ordinality",
       "pullRequests": {
         "pageInfo": {
           "hasNextPage": false,
@@ -20,7 +27,12 @@
             "state": "OPEN",
             "url": "https://github.com/Ordinality-Labs/ordinality/pull/101",
             "baseRefName": "main",
+            "headRefOid": "abc123",
             "updatedAt": "2026-12-30T22:00:00Z",
+            "repository": {
+              "id": "R_kgDOExample",
+              "nameWithOwner": "Ordinality-Labs/ordinality"
+            },
             "commits": {
               "nodes": [
                 {
