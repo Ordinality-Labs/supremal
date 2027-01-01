@@ -221,9 +221,92 @@ fn filesystem_publishes_once_and_detects_corruption() {
     assert!(files.verify_checksum(&digest).unwrap());
     fs::write(root.0.join(digest.as_str()), b"bad").unwrap();
     assert!(!files.verify_checksum(&digest).unwrap());
-    assert!(files.put_once(b"abc").is_err());
-    assert!(files.get(&digest).is_err());
-    assert!(files.read_range(&digest, 0, 1).is_err());
+    assert!(matches!(
+        files.put_once(b"abc"),
+        Err(StoreError::Backend { .. })
+    ));
+    assert!(matches!(
+        files.get(&digest),
+        Err(StoreError::Backend { .. })
+    ));
+    assert!(matches!(
+        files.read_range(&digest, 0, 1),
+        Err(StoreError::Backend { .. })
+    ));
+}
+
+#[test]
+fn filesystem_verifies_multi_chunk_checksums() {
+    let root = TestRoot::new("files-multichunk");
+    let files = FilesystemFileStore::open(&root.0).unwrap();
+    let payload: Vec<u8> = (0..(150 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+    let digest = files.put_once(&payload).unwrap();
+    assert!(files.verify_checksum(&digest).unwrap());
+    assert_eq!(files.put_once(&payload).unwrap(), digest);
+    assert_eq!(
+        files.read_range(&digest, 65_530, 32).unwrap(),
+        payload[65_530..65_562]
+    );
+
+    let mut tampered = payload.clone();
+    tampered[131_072] ^= 0xff;
+    fs::write(root.0.join(digest.as_str()), &tampered).unwrap();
+    assert!(!files.verify_checksum(&digest).unwrap());
+    assert!(matches!(
+        files.get(&digest),
+        Err(StoreError::Backend { .. })
+    ));
+    assert!(matches!(
+        files.read_range(&digest, 0, 16),
+        Err(StoreError::Backend { .. })
+    ));
+    assert!(matches!(
+        files.put_once(&payload),
+        Err(StoreError::Backend { .. })
+    ));
+}
+
+#[test]
+fn filesystem_open_sweeps_orphaned_staged_files_without_touching_live_ones() {
+    let root = TestRoot::new("files-orphans");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--help")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let dead_pid = child.id();
+    let _ = child.wait().unwrap();
+
+    let orphan = root.0.join(format!(".staged-{dead_pid}-0"));
+    let live = root.0.join(format!(".staged-{}-999", std::process::id()));
+    let unrelated = root.0.join(".staged-not-a-pid");
+    fs::write(&orphan, b"partial").unwrap();
+    fs::write(&live, b"in-flight").unwrap();
+    fs::write(&unrelated, b"keep").unwrap();
+
+    let _files = FilesystemFileStore::open(&root.0).unwrap();
+    assert!(!orphan.exists());
+    assert!(live.exists());
+    assert!(unrelated.exists());
+}
+
+#[test]
+fn storage_full_io_error_maps_to_disk_full() {
+    let err = StoreError::from(std::io::Error::new(
+        std::io::ErrorKind::StorageFull,
+        "no space left on device",
+    ));
+    assert!(matches!(
+        err,
+        StoreError::DiskFull { ref message } if message.contains("no space left on device")
+    ));
+
+    let other = StoreError::from(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "missing file",
+    ));
+    assert!(matches!(other, StoreError::Io(_)));
 }
 
 #[test]
