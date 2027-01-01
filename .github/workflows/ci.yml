@@ -7,6 +7,10 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -14,23 +18,63 @@ env:
   RUSTUP_TOOLCHAIN: stable
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - id: filter
+        name: Check if code or CI paths changed
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != pull_request ]]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed="$(git -c core.quotepath=false diff --name-only --no-renames "${BASE_SHA}...${HEAD_SHA}")"
+          printf 'Changed files:\n%s\n' "$changed"
+
+          if grep -Eq '^(crates/|fixtures/|scripts/|web/|docs/schemas/|docs/prototypes/|\.cargo/|\.config/|\.github/workflows/|Cargo\.toml$|Cargo\.lock$|clippy\.toml$|deny\.toml$|rust-toolchain(\.toml)?$)|\.rs$' <<< "$changed"; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
   linux:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     uses: ./.github/workflows/build.yml
     with:
       os: ubuntu-latest
 
   macos:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     uses: ./.github/workflows/build.yml
     with:
       os: macos-latest
 
   windows:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     uses: ./.github/workflows/build.yml
     with:
       os: windows-latest
 
   core-purity:
     name: Core purity
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,6 +92,8 @@ jobs:
 
   dependencies:
     name: Licenses and advisories
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,6 +128,8 @@ jobs:
 
   forgejo-gitea:
     name: Forgejo and Gitea integration
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -97,11 +145,13 @@ jobs:
   merge-gate:
     name: merge-gate
     if: ${{ always() }}
-    needs: [linux, macos, windows, core-purity, dependencies, secrets, forgejo-gitea]
+    needs: [changes, linux, macos, windows, core-purity, dependencies, secrets, forgejo-gitea]
     runs-on: ubuntu-latest
     steps:
-      - name: Require success from every job
+      - name: Require success from required jobs
         env:
+          CHANGES: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
           LINUX: ${{ needs.linux.result }}
           MACOS: ${{ needs.macos.result }}
           WINDOWS: ${{ needs.windows.result }}
@@ -112,10 +162,29 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
-          for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES SECRET_SCAN FORGEJO_GITEA; do
+          for job in CHANGES SECRET_SCAN; do
             if [[ "${!job}" != success ]]; then
               printf '%s: expected success, got %s\n' "$job" "${!job}" >&2
               failed=1
             fi
           done
+
+          if [[ "$CODE_CHANGED" == true ]]; then
+            for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES FORGEJO_GITEA; do
+              if [[ "${!job}" != success ]]; then
+                printf '%s: expected success, got %s\n' "$job" "${!job}" >&2
+                failed=1
+              fi
+            done
+          elif [[ "$CODE_CHANGED" == false ]]; then
+            for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES FORGEJO_GITEA; do
+              if [[ "${!job}" != skipped && "${!job}" != success ]]; then
+                printf '%s: expected skipped or success, got %s\n' "$job" "${!job}" >&2
+                failed=1
+              fi
+            done
+          else
+            printf 'CODE_CHANGED: expected true or false, got %s\n' "$CODE_CHANGED" >&2
+            failed=1
+          fi
           exit "$failed"
