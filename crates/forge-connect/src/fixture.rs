@@ -1,10 +1,11 @@
 //! Clean provider responses before saving them as replay fixtures.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 use crate::github::{
     contract_list_query, execute_scoped_graphql, valid_github_host, viewer_matches_account,
@@ -12,11 +13,145 @@ use crate::github::{
 use crate::mergify::{live_status_url, mergify_repository, record_live_status};
 use crate::{
     ConnectorScope, DEFAULT_MERGIFY_API_VERSION, GraphQlTransport, ListChangedRequest,
-    MergifyHttpTransport,
+    MergifyHttpResponse, MergifyHttpTransport,
 };
+
+/// Current schema version for recorded HTTP fixture envelopes.
+pub const FIXTURE_ENVELOPE_VERSION: u32 = 1;
 
 const REDACTED: &str = "[REDACTED]";
 const SENSITIVE_HEADERS: [&str; 4] = ["authorization", "cookie", "set-cookie", "x-api-key"];
+
+/// Versioned HTTP response envelope for recorded replay fixtures.
+///
+/// Stores HTTP status, selected non-secret headers, redacted JSON body, and
+/// optional offline-cache metadata (`cached_at_ms`, `offline_reason`) for
+/// deterministic `Stale` replay. Plain JSON payloads without
+/// `fixture_envelope_version` are transparently accepted as HTTP 200 envelopes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixtureEnvelope {
+    pub version: u32,
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: Value,
+    pub cached_at_ms: Option<i64>,
+    pub offline_reason: Option<String>,
+}
+
+impl FixtureEnvelope {
+    /// Construct a versioned fixture envelope from status, headers, and body.
+    pub fn new(status: u16, headers: BTreeMap<String, String>, body: Value) -> Self {
+        Self {
+            version: FIXTURE_ENVELOPE_VERSION,
+            status,
+            headers,
+            body,
+            cached_at_ms: None,
+            offline_reason: None,
+        }
+    }
+
+    /// Parse either a versioned fixture envelope or a legacy plain JSON payload.
+    pub fn parse_json(raw: &str) -> Result<Self, FixtureError> {
+        let value = parse(raw)?;
+        Self::from_value(&value)
+    }
+
+    /// Decode a versioned fixture envelope, or wrap a plain JSON payload as HTTP 200.
+    pub fn from_value(value: &Value) -> Result<Self, FixtureError> {
+        let Some(object) = value.as_object() else {
+            return Ok(Self::new(200, BTreeMap::new(), value.clone()));
+        };
+        let Some(version_value) = object.get("fixture_envelope_version") else {
+            return Ok(Self::new(200, BTreeMap::new(), value.clone()));
+        };
+        let version = version_value
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v == FIXTURE_ENVELOPE_VERSION)
+            .ok_or(FixtureError::InvalidResponse)?;
+        let status = object
+            .get("status")
+            .and_then(Value::as_u64)
+            .and_then(|s| u16::try_from(s).ok())
+            .filter(|s| (100..600).contains(s))
+            .ok_or(FixtureError::InvalidResponse)?;
+        let mut headers = BTreeMap::new();
+        if let Some(raw_headers) = object.get("headers") {
+            let map = raw_headers
+                .as_object()
+                .ok_or(FixtureError::InvalidResponse)?;
+            for (name, val) in map {
+                let text = val.as_str().ok_or(FixtureError::InvalidResponse)?;
+                if !sensitive_header(name) {
+                    headers.insert(name.to_ascii_lowercase(), text.to_owned());
+                }
+            }
+        }
+        let body = object
+            .get("body")
+            .cloned()
+            .ok_or(FixtureError::InvalidResponse)?;
+        let cached_at_ms = match object.get("cached_at_ms") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_i64().ok_or(FixtureError::InvalidResponse)?),
+        };
+        let offline_reason = match object.get("offline_reason") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().ok_or(FixtureError::InvalidResponse)?.to_owned()),
+        };
+        Ok(Self {
+            version,
+            status,
+            headers,
+            body,
+            cached_at_ms,
+            offline_reason,
+        })
+    }
+
+    /// Serialize this envelope as a JSON object.
+    pub fn to_value(&self) -> Value {
+        let mut headers = Map::new();
+        for (name, value) in &self.headers {
+            if !sensitive_header(name) {
+                headers.insert(name.to_ascii_lowercase(), Value::String(value.clone()));
+            }
+        }
+        let mut map = Map::new();
+        map.insert("fixture_envelope_version".to_owned(), json!(self.version));
+        map.insert("status".to_owned(), json!(self.status));
+        map.insert("headers".to_owned(), Value::Object(headers));
+        map.insert("body".to_owned(), self.body.clone());
+        if let Some(cached_at_ms) = self.cached_at_ms {
+            map.insert("cached_at_ms".to_owned(), json!(cached_at_ms));
+        }
+        if let Some(reason) = &self.offline_reason {
+            map.insert("offline_reason".to_owned(), Value::String(reason.clone()));
+        }
+        Value::Object(map)
+    }
+
+    /// Render the inner JSON body as a string for GraphQL or REST replay.
+    pub fn body_json(&self) -> String {
+        self.body.to_string()
+    }
+
+    /// Convert this envelope into a [`MergifyHttpResponse`] for offline replay.
+    pub fn to_mergify_response(&self) -> MergifyHttpResponse {
+        let retry_after_seconds = self
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+            .and_then(|(_, v)| v.trim().parse::<u64>().ok());
+        MergifyHttpResponse {
+            status: self.status,
+            body: self.body_json(),
+            headers: self.headers.clone(),
+            retry_after_seconds,
+        }
+    }
+}
 
 static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -170,16 +305,17 @@ pub fn record_github_fixture(
     Ok(value)
 }
 
-/// Record a Mergify live queue snapshot with a caller-provided read transport.
+/// Record a Mergify live queue snapshot (including HTTP 4xx/5xx JSON error
+/// responses) as a cleaned versioned fixture envelope.
 pub fn record_mergify_fixture(
     transport: &mut impl MergifyHttpTransport,
     scope: &ConnectorScope,
 ) -> Result<Value, FixtureError> {
     let (owner, repo) = fixture_mergify_repository(scope)?;
-    let raw = transport
+    let response = transport
         .get(&live_status_url(owner, repo), DEFAULT_MERGIFY_API_VERSION)
         .map_err(|_| FixtureError::Transport("Mergify"))?;
-    clean_mergify_response(&raw, None)
+    clean_mergify_response(&response, None)
 }
 
 /// Record the same snapshot over HTTPS using a queue-read key. The credential
@@ -189,9 +325,9 @@ pub fn record_mergify_fixture_with_key(
     scope: &ConnectorScope,
 ) -> Result<Value, FixtureError> {
     let (owner, repo) = fixture_mergify_repository(scope)?;
-    let raw =
+    let response =
         record_live_status(key, owner, repo).map_err(|_| FixtureError::Transport("Mergify"))?;
-    clean_mergify_response(&raw, Some(key))
+    clean_mergify_response(&response, Some(key))
 }
 
 fn fixture_mergify_repository(scope: &ConnectorScope) -> Result<(&str, &str), FixtureError> {
@@ -200,13 +336,32 @@ fn fixture_mergify_repository(scope: &ConnectorScope) -> Result<(&str, &str), Fi
     ))
 }
 
-fn clean_mergify_response(raw: &str, credential: Option<&str>) -> Result<Value, FixtureError> {
-    let mut value = parse(raw)?;
-    if !value.is_object() {
+fn clean_mergify_response(
+    response: &MergifyHttpResponse,
+    credential: Option<&str>,
+) -> Result<Value, FixtureError> {
+    if !(100..600).contains(&response.status) {
         return Err(FixtureError::InvalidResponse);
     }
-    clean(&mut value, credential, false);
-    Ok(value)
+    let body = parse(&response.body)?;
+    if !body.is_object() {
+        return Err(FixtureError::InvalidResponse);
+    }
+    let mut headers = BTreeMap::new();
+    for (name, value) in &response.headers {
+        let lower = name.trim().to_ascii_lowercase();
+        if !sensitive_header(&lower) {
+            headers.insert(lower, value.clone());
+        }
+    }
+    if let Some(seconds) = response.retry_after_seconds {
+        headers
+            .entry("retry-after".to_owned())
+            .or_insert_with(|| seconds.to_string());
+    }
+    let mut envelope = FixtureEnvelope::new(response.status, headers, body).to_value();
+    clean(&mut envelope, credential, false);
+    Ok(envelope)
 }
 
 #[cfg(test)]
@@ -325,11 +480,50 @@ mod tests {
 
     #[test]
     fn scrubs_an_echoed_opaque_read_key() {
-        let value = clean_mergify_response(
-            r#"{"batches":[],"message":"known opaque-secret-key in a response"}"#,
-            Some("opaque-secret-key"),
-        )
-        .unwrap();
-        assert_eq!(value["message"], "known [REDACTED] in a response");
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_owned(),
+            "Bearer opaque-read-key".to_owned(),
+        );
+        headers.insert("X-API-Key".to_owned(), "opaque-read-key".to_owned());
+        headers.insert("Retry-After".to_owned(), "30".to_owned());
+        headers.insert("x-echo".to_owned(), "opaque-read-key".to_owned());
+        let response = MergifyHttpResponse {
+            status: 429,
+            body: r#"{"batches":[],"message":"known opaque-read-key in a response"}"#.to_owned(),
+            headers,
+            retry_after_seconds: Some(30),
+        };
+        let value = clean_mergify_response(&response, Some("opaque-read-key")).unwrap();
+        assert_eq!(value["fixture_envelope_version"], FIXTURE_ENVELOPE_VERSION);
+        assert_eq!(value["status"], 429);
+        assert_eq!(value["headers"]["retry-after"], "30");
+        assert_eq!(value["headers"]["x-echo"], "[REDACTED]");
+        assert!(value["headers"].get("authorization").is_none());
+        assert!(value["headers"].get("x-api-key").is_none());
+        assert_eq!(value["body"]["message"], "known [REDACTED] in a response");
+    }
+
+    #[test]
+    fn fixture_envelope_roundtrips_and_remains_backward_compatible_with_plain_json() {
+        let plain = FixtureEnvelope::parse_json(r#"{"paused":false,"batches":[]}"#).unwrap();
+        assert_eq!(plain.version, FIXTURE_ENVELOPE_VERSION);
+        assert_eq!(plain.status, 200);
+        assert!(plain.headers.is_empty());
+        assert_eq!(plain.cached_at_ms, None);
+        assert_eq!(plain.offline_reason, None);
+        assert_eq!(plain.body["paused"], false);
+
+        let mut env = FixtureEnvelope::new(
+            200,
+            BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+            json!({"paused": false, "batches": []}),
+        );
+        env.cached_at_ms = Some(10_000);
+        env.offline_reason = Some("network is unreachable".to_owned());
+        let serialized = env.to_value().to_string();
+        let cleaned = clean_fixture_json(&serialized).unwrap();
+        let decoded = FixtureEnvelope::from_value(&cleaned).unwrap();
+        assert_eq!(decoded, env);
     }
 }

@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use forge_connect::{
     BatchOutcome, CheckEntry, DEFAULT_MERGIFY_API_VERSION, FetchOutcome, MERGIFY_CHECK_NAME,
-    MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, TransportError,
-    classify_batch_jobs, parse_attempt_from_check, parse_batch_members_and_stack,
+    MergifyConnector, MergifyHttpResponse, MergifyHttpTransport, QueueAttemptRecord,
+    TransportError, classify_batch_jobs, parse_attempt_from_check, parse_batch_members_and_stack,
     parse_live_status_json, summarize_dequeue_reasons,
 };
 use serde_json::Value;
@@ -15,17 +15,25 @@ struct MockMergify {
 }
 
 impl MergifyHttpTransport for MockMergify {
-    fn get(&mut self, url: &str, mergify_version: &str) -> Result<String, TransportError> {
+    fn get(
+        &mut self,
+        url: &str,
+        mergify_version: &str,
+    ) -> Result<MergifyHttpResponse, TransportError> {
         assert_eq!(url, self.expected_url);
         assert_eq!(mergify_version, "2026-11-16");
         self.seen_version = Some(mergify_version.to_owned());
-        Ok(self.response.clone())
+        Ok(MergifyHttpResponse::ok(self.response.clone()))
     }
 }
 
 struct NoTransport;
 impl MergifyHttpTransport for NoTransport {
-    fn get(&mut self, _url: &str, _mergify_version: &str) -> Result<String, TransportError> {
+    fn get(
+        &mut self,
+        _url: &str,
+        _mergify_version: &str,
+    ) -> Result<MergifyHttpResponse, TransportError> {
         unreachable!("history-only mode must never call HTTP")
     }
 }

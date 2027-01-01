@@ -1,1 +1,26 @@
-{"data":{"rateLimit":{"cost":1,"remaining":4999,"limit":5000,"resetAt":"2026-12-31T04:00:00Z"},"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}
+{
+  "data": {
+    "rateLimit": {
+      "cost": 1,
+      "remaining": 4999,
+      "limit": 5000,
+      "resetAt": "2026-12-31T04:00:00Z"
+    },
+    "viewer": {
+      "id": "U_kgDOExample",
+      "databaseId": 1001,
+      "login": "example-bot"
+    },
+    "repository": {
+      "id": "R_kgDOExample",
+      "nameWithOwner": "Ordinality-Labs/ordinality",
+      "pullRequests": {
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": null
+        },
+        "nodes": []
+      }
+    }
+  }
+}

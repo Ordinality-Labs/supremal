@@ -119,12 +119,53 @@ pub struct QueueSnapshot {
     pub fetched_at_ms: i64,
 }
 
+/// Structured HTTP response from a Mergify read endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergifyHttpResponse {
+    pub status: u16,
+    pub body: String,
+    pub headers: BTreeMap<String, String>,
+    pub retry_after_seconds: Option<u64>,
+}
+
+impl MergifyHttpResponse {
+    /// Construct a 200 OK response with no extra headers.
+    pub fn ok(body: impl Into<String>) -> Self {
+        Self {
+            status: 200,
+            body: body.into(),
+            headers: BTreeMap::new(),
+            retry_after_seconds: None,
+        }
+    }
+
+    pub(crate) fn retry_after(&self) -> Option<u64> {
+        self.retry_after_seconds.or_else(|| {
+            self.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                .and_then(|(_, v)| v.trim().parse().ok())
+        })
+    }
+
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
 /// Minimal read-only HTTP transport for Mergify API calls.
 ///
 /// The implementation injects a key scoped to `merge_queue: read` and passes
 /// the pinned `Mergify-Version` header. Supremal never logs or stores the key.
 pub trait MergifyHttpTransport {
-    fn get(&mut self, url: &str, mergify_version: &str) -> Result<String, TransportError>;
+    fn get(
+        &mut self,
+        url: &str,
+        mergify_version: &str,
+    ) -> Result<MergifyHttpResponse, TransportError>;
 }
 
 pub const QUEUE_PAUSE_API_VERSION: &str = "2026-11-20";
@@ -183,33 +224,147 @@ fn valid_application_key(key: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"'))
 }
 
+/// Allowlist of non-secret HTTP response headers preserved when recording
+/// or reading Mergify status responses.
+const SAFE_MERGIFY_HEADERS: &[&str] = &[
+    "content-type",
+    "date",
+    "mergify-version",
+    "retry-after",
+    "x-ratelimit-limit",
+    "x-ratelimit-remaining",
+    "x-ratelimit-reset",
+];
+
 pub(crate) fn record_live_status(
     key: &str,
     owner: &str,
     repo: &str,
-) -> Result<String, TransportError> {
+) -> Result<MergifyHttpResponse, TransportError> {
     if !valid_application_key(key) {
         return Err(TransportError::Failed(
             "invalid Mergify application key".to_owned(),
         ));
     }
-    let output = start_queue_request(
-        "GET",
+    let output = start_status_request(
         &live_status_url(owner, repo),
         DEFAULT_MERGIFY_API_VERSION,
-        None,
         key,
         "30",
     )?
     .wait_with_output()
     .map_err(|_| TransportError::Offline("Mergify status read unavailable".to_owned()))?;
     if !output.status.success() {
+        return Err(match output.status.code() {
+            Some(5 | 6 | 7 | 28 | 52 | 55 | 56) => {
+                TransportError::Offline("Mergify could not be reached".to_owned())
+            }
+            _ => TransportError::Failed("Mergify status request failed".to_owned()),
+        });
+    }
+    parse_mergify_http_response(&output.stdout)
+}
+
+fn start_status_request(
+    url: &str,
+    version: &str,
+    key: &str,
+    timeout: &str,
+) -> Result<std::process::Child, TransportError> {
+    let mut command = Command::new("curl");
+    command
+        .args([
+            "--disable",
+            "--silent",
+            "--globoff",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            timeout,
+            "--proto",
+            "=https",
+            "--include",
+            "--suppress-connect-headers",
+            "--request",
+            "GET",
+            "--config",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let config = format!(
+        "url = {}\nheader = {}\nheader = {}\n",
+        serde_json::json!(url),
+        serde_json::json!(format!("Authorization: Bearer {key}")),
+        serde_json::json!(format!("Mergify-Version: {version}")),
+    );
+    let mut child = command
+        .spawn()
+        .map_err(|_| TransportError::Offline("could not invoke curl for Mergify".to_owned()))?;
+    if child
+        .stdin
+        .take()
+        .expect("piped curl stdin")
+        .write_all(config.as_bytes())
+        .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
         return Err(TransportError::Failed(
-            "Mergify status request failed".to_owned(),
+            "could not configure Mergify status request".to_owned(),
         ));
     }
-    String::from_utf8(output.stdout)
-        .map_err(|_| TransportError::Failed("Mergify status response was not UTF-8".to_owned()))
+    Ok(child)
+}
+
+pub(crate) fn parse_mergify_http_response(
+    bytes: &[u8],
+) -> Result<MergifyHttpResponse, TransportError> {
+    let mut response = std::str::from_utf8(bytes)
+        .map_err(|_| TransportError::Failed("Mergify status response was not UTF-8".to_owned()))?;
+    while let Some((header_block, body)) = response.split_once("\r\n\r\n") {
+        let mut lines = header_block.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|line| {
+                let mut parts = line.split_ascii_whitespace();
+                parts.next()?.starts_with("HTTP/").then_some(())?;
+                parts
+                    .next()?
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|code| (100..600).contains(code))
+            })
+            .ok_or_else(|| {
+                TransportError::Failed("Mergify status response missing HTTP status".to_owned())
+            })?;
+        if status < 200 {
+            response = body;
+            continue;
+        }
+        let mut headers = BTreeMap::new();
+        let mut retry_after_seconds = None;
+        for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+            let lower = name.trim().to_ascii_lowercase();
+            let trimmed = value.trim();
+            if SAFE_MERGIFY_HEADERS.contains(&lower.as_str()) {
+                if lower == "retry-after" {
+                    retry_after_seconds = trimmed.parse::<u64>().ok();
+                }
+                headers.insert(lower, trimmed.to_owned());
+            }
+        }
+        return Ok(MergifyHttpResponse {
+            status,
+            body: body.to_owned(),
+            headers,
+            retry_after_seconds,
+        });
+    }
+    Err(TransportError::Failed(
+        "Mergify status response missing HTTP headers".to_owned(),
+    ))
 }
 
 pub(crate) fn read_configured_queue_pause(repository: &str) -> Result<HostPause, TransportError> {
@@ -385,20 +540,31 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
         repo: &str,
         now_ms: i64,
     ) -> FetchOutcome<LiveQueueStatus> {
-        let raw = match self.get_live_status(owner, repo) {
-            Ok(raw) => raw,
-            Err(reason) => return denied_read(reason, now_ms),
+        let target = format!("{owner}/{repo}");
+        let root = match self.read_status_json(owner, repo, &target, now_ms) {
+            Ok(root) => root,
+            Err(outcome) => return outcome,
         };
-        match parse_live_status_json(&raw, &self.api_version) {
-            Ok(status) => FetchOutcome::Complete {
+        let (status, complete) = parse_live_status_value(&root, &self.api_version);
+        if !complete {
+            return FetchOutcome::Partial {
                 value: status,
+                reason: "Mergify snapshot is missing valid batch data".to_owned(),
                 fetched_at_ms: now_ms,
-            },
-            Err(reason) => denied_read(reason, now_ms),
+            };
+        }
+        if status.batches.is_empty() && !status.paused {
+            return FetchOutcome::Empty {
+                fetched_at_ms: now_ms,
+            };
+        }
+        FetchOutcome::Complete {
+            value: status,
+            fetched_at_ms: now_ms,
         }
     }
 
-    fn get_live_status(&mut self, owner: &str, repo: &str) -> Result<String, String> {
+    fn get_live_status(&mut self, owner: &str, repo: &str) -> Result<MergifyHttpResponse, String> {
         let Some(ref mut transport) = self.transport else {
             return Err(
                 "live state is missing: no Mergify API key configured (merge_queue: read)"
@@ -414,6 +580,94 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
             })
     }
 
+    fn read_status_json<R>(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        target: &str,
+        now_ms: i64,
+    ) -> Result<Value, FetchOutcome<R>> {
+        let response = self
+            .get_live_status(owner, repo)
+            .map_err(|reason| denied_read(reason, now_ms))?;
+        let parsed = serde_json::from_str::<Value>(&response.body);
+        let body_message = parsed
+            .as_ref()
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("message")
+                    .or_else(|| value.get("detail"))
+                    .and_then(Value::as_str)
+            })
+            .map(ToOwned::to_owned);
+        match response.status {
+            200..=299 => {
+                let root = parsed.map_err(|error| {
+                    denied_read(format!("invalid Mergify status JSON: {error}"), now_ms)
+                })?;
+                if !root.is_object() {
+                    return Err(denied_read(
+                        "invalid Mergify status response: expected an object",
+                        now_ms,
+                    ));
+                }
+                if root["batches"].is_null()
+                    && let Some(message) = root["message"].as_str()
+                {
+                    return Err(denied_read(message, now_ms));
+                }
+                Ok(root)
+            }
+            401 | 403 => Err(denied_read(
+                body_message
+                    .unwrap_or_else(|| format!("Mergify API returned HTTP {}", response.status)),
+                now_ms,
+            )),
+            404 => Err(FetchOutcome::Deleted {
+                target: target.to_owned(),
+                message: body_message
+                    .unwrap_or_else(|| "Mergify repository or merge queue not found".to_owned()),
+                fetched_at_ms: now_ms,
+            }),
+            429 => {
+                let remaining = response
+                    .header("x-ratelimit-remaining")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let reset_at = response
+                    .header("x-ratelimit-reset")
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        parsed
+                            .as_ref()
+                            .ok()
+                            .and_then(|value| value.get("reset_at"))
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    });
+                let message = match (body_message, response.retry_after()) {
+                    (Some(msg), Some(seconds)) => format!("{msg} (retry after {seconds}s)"),
+                    (Some(msg), None) => msg,
+                    (None, Some(seconds)) => {
+                        format!("Mergify rate limited the request; retry after {seconds}s")
+                    }
+                    (None, None) => "Mergify rate limited the request".to_owned(),
+                };
+                Err(FetchOutcome::RateLimited {
+                    remaining,
+                    reset_at,
+                    message,
+                    fetched_at_ms: now_ms,
+                })
+            }
+            status => Err(denied_read(
+                body_message.unwrap_or_else(|| format!("Mergify API returned HTTP {status}")),
+                now_ms,
+            )),
+        }
+    }
+
     fn contract_status<R>(
         &mut self,
         scope: &ConnectorScope,
@@ -425,24 +679,11 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
                 now_ms,
             ));
         };
-        let raw = self
-            .get_live_status(owner, repo)
-            .map_err(|reason| denied_read(reason, now_ms))?;
-        let root: Value = serde_json::from_str(&raw).map_err(|error| {
-            denied_read(format!("invalid Mergify status JSON: {error}"), now_ms)
-        })?;
-        if !root.is_object() {
-            return Err(denied_read(
-                "invalid Mergify status response: expected an object",
-                now_ms,
-            ));
-        }
-        if root["batches"].is_null()
-            && let Some(message) = root["message"].as_str()
-        {
-            return Err(denied_read(message, now_ms));
-        }
-        Ok(root)
+        let target = scope
+            .repository
+            .clone()
+            .unwrap_or_else(|| format!("{owner}/{repo}"));
+        self.read_status_json(owner, repo, &target, now_ms)
     }
 
     /// Build a snapshot from history alone when no Mergify key is configured.
@@ -588,6 +829,26 @@ impl<T: MergifyHttpTransport> Connector for MergifyConnector<T> {
                 message,
                 fetched_at_ms,
             } => denied_read(message, fetched_at_ms),
+            FetchOutcome::Deleted {
+                target,
+                message,
+                fetched_at_ms,
+            } => FetchOutcome::Deleted {
+                target,
+                message,
+                fetched_at_ms,
+            },
+            FetchOutcome::RateLimited {
+                remaining,
+                reset_at,
+                message,
+                fetched_at_ms,
+            } => FetchOutcome::RateLimited {
+                remaining,
+                reset_at,
+                message,
+                fetched_at_ms,
+            },
             _ => denied_read("Mergify live queue snapshot unavailable", now_ms),
         }
     }
@@ -817,6 +1078,11 @@ pub fn summarize_dequeue_reasons(attempts: &[QueueAttemptRecord]) -> BTreeMap<St
 pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueStatus, String> {
     let root: Value =
         serde_json::from_str(raw).map_err(|e| format!("invalid Mergify status JSON: {e}"))?;
+    let (status, _) = parse_live_status_value(&root, api_version);
+    Ok(status)
+}
+
+fn parse_live_status_value(root: &Value, api_version: &str) -> (LiveQueueStatus, bool) {
     let paused = root
         .get("pause")
         .and_then(|p| p.get("paused"))
@@ -825,8 +1091,14 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
         .unwrap_or(false);
 
     let mut batches = Vec::new();
+    let mut complete = false;
     if let Some(items) = root.get("batches").and_then(Value::as_array) {
+        complete = true;
         for item in items {
+            if !item.is_object() {
+                complete = false;
+                continue;
+            }
             let number = item
                 .get("id")
                 .and_then(Value::as_u64)
@@ -835,6 +1107,9 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
                 .get("id")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
+            if number.is_none() && id.is_none() {
+                complete = false;
+            }
             let parents = item["parent_ids"].as_array().into_iter().flatten();
             let stacked_on = parents.clone().filter_map(Value::as_u64).collect();
             let parent_ids = parents
@@ -888,9 +1163,61 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
         }
     }
 
-    Ok(LiveQueueStatus {
-        paused,
-        api_version: api_version.to_owned(),
-        batches,
-    })
+    (
+        LiveQueueStatus {
+            paused,
+            api_version: api_version.to_owned(),
+            batches,
+        },
+        complete,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mergify_http_responses_including_4xx_and_strips_sensitive_headers() {
+        let raw = concat!(
+            "HTTP/1.1 100 Continue\r\n\r\n",
+            "HTTP/2 429\r\n",
+            "Content-Type: application/json\r\n",
+            "Retry-After: 45\r\n",
+            "X-RateLimit-Remaining: 0\r\n",
+            "X-RateLimit-Reset: 2026-12-31T04:00:00Z\r\n",
+            "Set-Cookie: session=opaque\r\n",
+            "Authorization: Bearer opaque\r\n",
+            "X-API-Key: opaque\r\n",
+            "\r\n",
+            r#"{"message":"API rate limit exceeded"}"#
+        );
+        let response = parse_mergify_http_response(raw.as_bytes()).unwrap();
+        assert_eq!(response.status, 429);
+        assert_eq!(response.retry_after_seconds, Some(45));
+        assert_eq!(response.header("retry-after"), Some("45"));
+        assert_eq!(response.header("x-ratelimit-remaining"), Some("0"));
+        assert_eq!(
+            response.header("x-ratelimit-reset"),
+            Some("2026-12-31T04:00:00Z")
+        );
+        assert_eq!(response.header("set-cookie"), None);
+        assert_eq!(response.header("authorization"), None);
+        assert_eq!(response.header("x-api-key"), None);
+        assert_eq!(response.body, r#"{"message":"API rate limit exceeded"}"#);
+
+        for (code, body) in [
+            (401, r#"{"message":"Unauthorized"}"#),
+            (403, r#"{"message":"Forbidden"}"#),
+            (404, r#"{"message":"Not Found"}"#),
+            (500, r#"{"message":"Internal Server Error"}"#),
+        ] {
+            let framed = format!("HTTP/2 {code}\r\nContent-Type: application/json\r\n\r\n{body}");
+            let parsed = parse_mergify_http_response(framed.as_bytes()).unwrap();
+            assert_eq!(parsed.status, code);
+            assert_eq!(parsed.body, body);
+        }
+
+        assert!(parse_mergify_http_response(b"unframed body").is_err());
+    }
 }

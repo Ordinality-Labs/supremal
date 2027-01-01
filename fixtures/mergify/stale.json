@@ -1,0 +1,26 @@
+{
+  "fixture_envelope_version": 1,
+  "status": 200,
+  "headers": {
+    "content-type": "application/json",
+    "mergify-version": "2026-11-16"
+  },
+  "body": {
+    "paused": false,
+    "batches": [
+      {
+        "id": 5011,
+        "base_sha": "628e9a62e3edff15302dc28a9d4418ae164aaa2c",
+        "status": "running",
+        "started_at": "2026-12-30T11:40:00Z",
+        "pull_requests": [
+          {
+            "number": 4918
+          }
+        ]
+      }
+    ]
+  },
+  "cached_at_ms": 10000,
+  "offline_reason": "network is unreachable"
+}

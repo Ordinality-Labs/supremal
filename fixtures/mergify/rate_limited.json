@@ -1,0 +1,14 @@
+{
+  "fixture_envelope_version": 1,
+  "status": 429,
+  "headers": {
+    "content-type": "application/json",
+    "mergify-version": "2026-11-16",
+    "retry-after": "60",
+    "x-ratelimit-remaining": "0",
+    "x-ratelimit-reset": "2026-12-31T04:00:00Z"
+  },
+  "body": {
+    "message": "API rate limit exceeded"
+  }
+}

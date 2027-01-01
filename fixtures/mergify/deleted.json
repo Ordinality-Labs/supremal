@@ -1,0 +1,11 @@
+{
+  "fixture_envelope_version": 1,
+  "status": 404,
+  "headers": {
+    "content-type": "application/json",
+    "mergify-version": "2026-11-16"
+  },
+  "body": {
+    "message": "Repository or merge queue not found"
+  }
+}

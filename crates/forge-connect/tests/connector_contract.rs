@@ -1,16 +1,21 @@
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use forge_connect::azure_devops::{AzureDevOpsConnector, AzureHttpResponse, AzureHttpTransport};
 use forge_connect::contract::{CapabilityEntry, CapabilitySupport};
-use forge_connect::fixture::{FixtureError, record_github_fixture, record_mergify_fixture};
+use forge_connect::fixture::{
+    FIXTURE_ENVELOPE_VERSION, FixtureEnvelope, FixtureError, record_github_fixture,
+    record_mergify_fixture,
+};
 use forge_connect::{
     ActionResult, CapabilityKind, CapabilityReport, ChangedPage, Connector, ConnectorAction,
     ConnectorError, ConnectorIdentity, ConnectorRecord, ConnectorRegistry, ConnectorScope,
     DEFAULT_MERGIFY_API_VERSION, FetchOutcome, GitHubConnector, GitLabConnector,
     GitLabHttpResponse, GitLabHttpTransport, GraphQlTransport, ListChangedRequest,
-    MergifyConnector, MergifyHttpTransport, RateBudget, RecordRef, TransportError,
+    MergifyConnector, MergifyHttpResponse, MergifyHttpTransport, RateBudget, RecordRef,
+    TransportError, with_offline_fallback,
 };
 use forge_core::account::AccountId;
 use forge_core::action::{ActionKind, ActionTarget};
@@ -56,13 +61,16 @@ impl GraphQlTransport for Script {
 }
 
 impl MergifyHttpTransport for Script {
-    fn get(&mut self, url: &str, version: &str) -> Result<String, TransportError> {
+    fn get(&mut self, url: &str, version: &str) -> Result<MergifyHttpResponse, TransportError> {
         assert_eq!(
             url,
             "https://api.mergify.com/v1/repos/example/old/merge-queue/status"
         );
         assert_eq!(version, DEFAULT_MERGIFY_API_VERSION);
-        Ok(self.reply(url))
+        let raw = self.reply(url);
+        let envelope = FixtureEnvelope::parse_json(&raw)
+            .unwrap_or_else(|_| FixtureEnvelope::new(200, BTreeMap::new(), Value::String(raw)));
+        Ok(envelope.to_mergify_response())
     }
 }
 
@@ -990,4 +998,479 @@ fn run_isolation(provider: Provider) {
         .complete
     );
     assert_eq!(calls.get(), 1);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R64Slot {
+    Empty,
+    Partial,
+    Denied,
+    Deleted,
+    RateLimited,
+    Stale,
+}
+
+impl R64Slot {
+    const ALL: [Self; 6] = [
+        Self::Empty,
+        Self::Partial,
+        Self::Denied,
+        Self::Deleted,
+        Self::RateLimited,
+        Self::Stale,
+    ];
+
+    const fn file_name(self) -> &'static str {
+        match self {
+            Self::Empty => "empty.json",
+            Self::Partial => "partial.json",
+            Self::Denied => "denied.json",
+            Self::Deleted => "deleted.json",
+            Self::RateLimited => "rate_limited.json",
+            Self::Stale => "stale.json",
+        }
+    }
+}
+
+fn load_recorded_fixture(provider_dir: &str, file_name: &str) -> FixtureEnvelope {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures")
+        .join(provider_dir)
+        .join(file_name);
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("missing recorded R6.4 fixture {}: {err}", path.display()));
+    FixtureEnvelope::parse_json(&raw)
+        .unwrap_or_else(|err| panic!("invalid fixture {}: {err}", path.display()))
+}
+
+struct ReplayGitHub(VecDeque<Result<String, TransportError>>);
+
+impl GraphQlTransport for ReplayGitHub {
+    fn execute(&mut self, _query: &str) -> Result<String, TransportError> {
+        self.0.pop_front().expect("unexpected GitHub replay call")
+    }
+}
+
+struct ReplayMergify(VecDeque<Result<MergifyHttpResponse, TransportError>>);
+
+impl MergifyHttpTransport for ReplayMergify {
+    fn get(
+        &mut self,
+        _url: &str,
+        mergify_version: &str,
+    ) -> Result<MergifyHttpResponse, TransportError> {
+        assert_eq!(mergify_version, DEFAULT_MERGIFY_API_VERSION);
+        self.0.pop_front().expect("unexpected Mergify replay call")
+    }
+}
+
+#[test]
+fn r6_4_recorded_fixture_matrix() {
+    let gh_scope = ConnectorScope {
+        host: "github.com".to_owned(),
+        account: Some("U_kgDOExample".to_owned()),
+        repository: Some("Ordinality-Labs/ordinality".to_owned()),
+    };
+    let mergify_scope = ConnectorScope {
+        host: "api.mergify.com".to_owned(),
+        account: None,
+        repository: Some("Ordinality-Labs/ordinality".to_owned()),
+    };
+    let request = ListChangedRequest::default();
+
+    for slot in R64Slot::ALL {
+        // --- GitHub slot ---
+        let gh_env = load_recorded_fixture("github", slot.file_name());
+        match slot {
+            R64Slot::Empty => {
+                let mut direct = GitHubConnector::new(
+                    ReplayGitHub(VecDeque::from([Ok(gh_env.body_json())])),
+                    RateBudget::default_at(NOW),
+                );
+                assert!(matches!(
+                    direct.fetch_open_changes("Ordinality-Labs", "ordinality", NOW),
+                    FetchOutcome::Empty { .. }
+                ));
+
+                let mut contract = GitHubConnector::new(
+                    ReplayGitHub(VecDeque::from([Ok(gh_env.body_json())])),
+                    RateBudget::default_at(NOW),
+                );
+                let FetchOutcome::Complete { value, .. } =
+                    contract.list_changed(&gh_scope, &request, NOW)
+                else {
+                    panic!("expected Complete empty page for GitHub empty.json");
+                };
+                assert!(value.records.is_empty());
+                assert!(value.complete);
+            }
+            R64Slot::Partial => {
+                let mut direct = GitHubConnector::new(
+                    ReplayGitHub(VecDeque::from([Ok(gh_env.body_json())])),
+                    RateBudget::default_at(NOW),
+                );
+                assert!(matches!(
+                    direct.fetch_open_changes("Ordinality-Labs", "ordinality", NOW),
+                    FetchOutcome::Partial { .. }
+                ));
+
+                let mut contract = GitHubConnector::new(
+                    ReplayGitHub(VecDeque::from([Ok(gh_env.body_json())])),
+                    RateBudget::default_at(NOW),
+                );
+                assert!(matches!(
+                    contract.list_changed(&gh_scope, &request, NOW),
+                    FetchOutcome::Partial { .. }
+                ));
+            }
+            R64Slot::Denied => {
+                let mut direct = GitHubConnector::new(
+                    ReplayGitHub(VecDeque::from([Ok(gh_env.body_json())])),
+                    RateBudget::default_at(NOW),
+                );
+                assert!(matches!(
+                    direct.fetch_open_changes("Ordinality-Labs", "ordinality", NOW),
+                    FetchOutcome::Denied { .. }
+                ));
+
+                let mut contract = GitHubConnector::new(
+                    ReplayGitHub(VecDeque::from([Ok(gh_env.body_json())])),
+                    RateBudget::default_at(NOW),
+                );
+                assert!(matches!(
+                    contract.list_changed(&gh_scope, &request, NOW),
+                    FetchOutcome::Denied { .. }
+                ));
+            }
+            R64Slot::Deleted => {
+                let mut direct = GitHubConnector::new(
+                    ReplayGitHub(VecDeque::from([Ok(gh_env.body_json())])),
+                    RateBudget::default_at(NOW),
+                );
+                assert!(matches!(
+                    direct.fetch_open_changes("Ordinality-Labs", "ordinality", NOW),
+                    FetchOutcome::Deleted { .. }
+                ));
+
+                let mut contract = GitHubConnector::new(
+                    ReplayGitHub(VecDeque::from([Ok(gh_env.body_json())])),
+                    RateBudget::default_at(NOW),
+                );
+                assert!(matches!(
+                    contract.list_changed(&gh_scope, &request, NOW),
+                    FetchOutcome::Deleted { .. }
+                ));
+            }
+            R64Slot::RateLimited => {
+                let mut direct = GitHubConnector::new(
+                    ReplayGitHub(VecDeque::from([Ok(gh_env.body_json())])),
+                    RateBudget::default_at(NOW),
+                );
+                assert!(matches!(
+                    direct.fetch_open_changes("Ordinality-Labs", "ordinality", NOW),
+                    FetchOutcome::RateLimited { remaining: 0, .. }
+                ));
+
+                let mut contract = GitHubConnector::new(
+                    ReplayGitHub(VecDeque::from([Ok(gh_env.body_json())])),
+                    RateBudget::default_at(NOW),
+                );
+                assert!(matches!(
+                    contract.list_changed(&gh_scope, &request, NOW),
+                    FetchOutcome::RateLimited { remaining: 0, .. }
+                ));
+            }
+            R64Slot::Stale => {
+                let cached_at = gh_env.cached_at_ms.expect("github stale.json cached_at_ms");
+                let reason = gh_env
+                    .offline_reason
+                    .clone()
+                    .expect("github stale.json offline_reason");
+                let replay_now = cached_at + 65_000;
+
+                let mut direct = GitHubConnector::new(
+                    ReplayGitHub(VecDeque::from([
+                        Ok(gh_env.body_json()),
+                        Err(TransportError::Offline(reason.clone())),
+                    ])),
+                    RateBudget::default_at(cached_at),
+                );
+                let FetchOutcome::Complete {
+                    value: cached_direct,
+                    fetched_at_ms,
+                } = direct.fetch_open_changes("Ordinality-Labs", "ordinality", cached_at)
+                else {
+                    panic!("expected cached GitHub snapshot from stale.json");
+                };
+                let offline =
+                    direct.fetch_open_changes("Ordinality-Labs", "ordinality", replay_now);
+                let stale = with_offline_fallback(
+                    offline,
+                    Some((cached_direct, fetched_at_ms)),
+                    replay_now,
+                );
+                assert!(matches!(stale, FetchOutcome::Stale { age_ms: 65_000, .. }));
+
+                let mut contract = GitHubConnector::new(
+                    ReplayGitHub(VecDeque::from([
+                        Ok(gh_env.body_json()),
+                        Err(TransportError::Offline(reason)),
+                    ])),
+                    RateBudget::default_at(cached_at),
+                );
+                let FetchOutcome::Complete {
+                    value: cached_page,
+                    fetched_at_ms,
+                } = contract.list_changed(&gh_scope, &request, cached_at)
+                else {
+                    panic!("expected cached GitHub ChangedPage from stale.json");
+                };
+                let offline = contract.list_changed(&gh_scope, &request, replay_now);
+                let stale =
+                    with_offline_fallback(offline, Some((cached_page, fetched_at_ms)), replay_now);
+                assert!(matches!(stale, FetchOutcome::Stale { age_ms: 65_000, .. }));
+            }
+        }
+
+        // --- Mergify slot ---
+        let mg_env = load_recorded_fixture("mergify", slot.file_name());
+        match slot {
+            R64Slot::Empty => {
+                let mut direct =
+                    MergifyConnector::with_transport(ReplayMergify(VecDeque::from([Ok(
+                        mg_env.to_mergify_response()
+                    )])));
+                assert!(matches!(
+                    direct.fetch_live_status("Ordinality-Labs", "ordinality", NOW),
+                    FetchOutcome::Empty { .. }
+                ));
+
+                let mut contract =
+                    MergifyConnector::with_transport(ReplayMergify(VecDeque::from([
+                        Ok(mg_env.to_mergify_response()),
+                        Ok(mg_env.to_mergify_response()),
+                    ])));
+                let FetchOutcome::Complete { value, .. } =
+                    contract.list_changed(&mergify_scope, &request, NOW)
+                else {
+                    panic!("expected Complete empty page for Mergify empty.json");
+                };
+                assert!(value.records.is_empty());
+                assert!(value.complete);
+                assert!(matches!(
+                    contract.read_one(
+                        &mergify_scope,
+                        &RecordRef {
+                            provider_id: "5011".to_owned(),
+                        },
+                        NOW,
+                    ),
+                    FetchOutcome::Empty { .. }
+                ));
+            }
+            R64Slot::Partial => {
+                let mut direct =
+                    MergifyConnector::with_transport(ReplayMergify(VecDeque::from([Ok(
+                        mg_env.to_mergify_response()
+                    )])));
+                assert!(matches!(
+                    direct.fetch_live_status("Ordinality-Labs", "ordinality", NOW),
+                    FetchOutcome::Partial { .. }
+                ));
+
+                let mut contract = MergifyConnector::with_transport(ReplayMergify(VecDeque::from(
+                    [Ok(mg_env.to_mergify_response())],
+                )));
+                assert!(matches!(
+                    contract.list_changed(&mergify_scope, &request, NOW),
+                    FetchOutcome::Partial { .. }
+                ));
+            }
+            R64Slot::Denied => {
+                let mut direct =
+                    MergifyConnector::with_transport(ReplayMergify(VecDeque::from([Ok(
+                        mg_env.to_mergify_response()
+                    )])));
+                assert!(matches!(
+                    direct.fetch_live_status("Ordinality-Labs", "ordinality", NOW),
+                    FetchOutcome::Denied { .. }
+                ));
+
+                let mut contract = MergifyConnector::with_transport(ReplayMergify(VecDeque::from(
+                    [Ok(mg_env.to_mergify_response())],
+                )));
+                assert!(matches!(
+                    contract.list_changed(&mergify_scope, &request, NOW),
+                    FetchOutcome::Denied { .. }
+                ));
+            }
+            R64Slot::Deleted => {
+                let mut direct =
+                    MergifyConnector::with_transport(ReplayMergify(VecDeque::from([Ok(
+                        mg_env.to_mergify_response()
+                    )])));
+                assert!(matches!(
+                    direct.fetch_live_status("Ordinality-Labs", "ordinality", NOW),
+                    FetchOutcome::Deleted { .. }
+                ));
+
+                let mut contract = MergifyConnector::with_transport(ReplayMergify(VecDeque::from(
+                    [Ok(mg_env.to_mergify_response())],
+                )));
+                assert!(matches!(
+                    contract.list_changed(&mergify_scope, &request, NOW),
+                    FetchOutcome::Deleted { .. }
+                ));
+            }
+            R64Slot::RateLimited => {
+                let mut direct =
+                    MergifyConnector::with_transport(ReplayMergify(VecDeque::from([Ok(
+                        mg_env.to_mergify_response()
+                    )])));
+                assert!(matches!(
+                    direct.fetch_live_status("Ordinality-Labs", "ordinality", NOW),
+                    FetchOutcome::RateLimited { remaining: 0, .. }
+                ));
+
+                let mut contract = MergifyConnector::with_transport(ReplayMergify(VecDeque::from(
+                    [Ok(mg_env.to_mergify_response())],
+                )));
+                assert!(matches!(
+                    contract.list_changed(&mergify_scope, &request, NOW),
+                    FetchOutcome::RateLimited { remaining: 0, .. }
+                ));
+            }
+            R64Slot::Stale => {
+                let cached_at = mg_env
+                    .cached_at_ms
+                    .expect("mergify stale.json cached_at_ms");
+                let reason = mg_env
+                    .offline_reason
+                    .clone()
+                    .expect("mergify stale.json offline_reason");
+                let replay_now = cached_at + 65_000;
+
+                let mut direct = MergifyConnector::with_transport(ReplayMergify(VecDeque::from([
+                    Ok(mg_env.to_mergify_response()),
+                    Err(TransportError::Offline(reason.clone())),
+                ])));
+                let FetchOutcome::Complete {
+                    value: cached_status,
+                    fetched_at_ms,
+                } = direct.fetch_live_status("Ordinality-Labs", "ordinality", cached_at)
+                else {
+                    panic!("expected cached Mergify status from stale.json");
+                };
+                let offline = direct.fetch_live_status("Ordinality-Labs", "ordinality", replay_now);
+                let stale = with_offline_fallback(
+                    offline,
+                    Some((cached_status, fetched_at_ms)),
+                    replay_now,
+                );
+                assert!(matches!(stale, FetchOutcome::Stale { age_ms: 65_000, .. }));
+
+                let mut contract =
+                    MergifyConnector::with_transport(ReplayMergify(VecDeque::from([
+                        Ok(mg_env.to_mergify_response()),
+                        Err(TransportError::Offline(reason)),
+                    ])));
+                let FetchOutcome::Complete {
+                    value: cached_page,
+                    fetched_at_ms,
+                } = contract.list_changed(&mergify_scope, &request, cached_at)
+                else {
+                    panic!("expected cached Mergify ChangedPage from stale.json");
+                };
+                let offline = contract.list_changed(&mergify_scope, &request, replay_now);
+                let stale =
+                    with_offline_fallback(offline, Some((cached_page, fetched_at_ms)), replay_now);
+                assert!(matches!(stale, FetchOutcome::Stale { age_ms: 65_000, .. }));
+            }
+        }
+    }
+
+    // Verify unknown_status.json also replays directly through Connector::list_changed.
+    let unknown_env = load_recorded_fixture("github", "unknown_status.json");
+    let mut contract = GitHubConnector::new(
+        ReplayGitHub(VecDeque::from([Ok(unknown_env.body_json())])),
+        RateBudget::default_at(NOW),
+    );
+    let FetchOutcome::Complete { value, .. } = contract.list_changed(&gh_scope, &request, NOW)
+    else {
+        panic!("expected Complete for github unknown_status.json");
+    };
+    assert_eq!(
+        value.records[0].state.as_deref(),
+        Some("AWAITING_AUTO_QUEUE")
+    );
+}
+
+#[test]
+fn mergify_fixture_recorder_captures_4xx_and_5xx_json_errors_and_rejects_non_json() {
+    let scope = ConnectorScope {
+        host: "api.mergify.com".to_owned(),
+        account: None,
+        repository: Some("Ordinality-Labs/ordinality".to_owned()),
+    };
+    for (status, message, expected_kind) in [
+        (401_u16, "Unauthorized", "denied"),
+        (403, "Forbidden", "denied"),
+        (404, "Not Found", "deleted"),
+        (429, "Rate limit exceeded", "rate_limited"),
+        (500, "Internal Server Error", "denied"),
+    ] {
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+        headers.insert(
+            "Authorization".to_owned(),
+            "Bearer synthetic-token".to_owned(),
+        );
+        if status == 429 {
+            headers.insert("retry-after".to_owned(), "60".to_owned());
+        }
+        let response = MergifyHttpResponse {
+            status,
+            body: json!({"message": message}).to_string(),
+            headers,
+            retry_after_seconds: (status == 429).then_some(60),
+        };
+        let mut transport = ReplayMergify(VecDeque::from([Ok(response)]));
+        let recorded = record_mergify_fixture(&mut transport, &scope).unwrap();
+        assert_eq!(
+            recorded["fixture_envelope_version"],
+            FIXTURE_ENVELOPE_VERSION
+        );
+        assert_eq!(recorded["status"], status);
+        assert!(recorded["headers"].get("authorization").is_none());
+        if status == 429 {
+            assert_eq!(recorded["headers"]["retry-after"], "60");
+        }
+        let envelope = FixtureEnvelope::from_value(&recorded).unwrap();
+        let mut connector = MergifyConnector::with_transport(ReplayMergify(VecDeque::from([Ok(
+            envelope.to_mergify_response(),
+        )])));
+        let outcome = connector.list_changed(&scope, &ListChangedRequest::default(), NOW);
+        assert_eq!(outcome.kind(), expected_kind);
+    }
+
+    // Transport failure is rejected.
+    let mut offline_transport = ReplayMergify(VecDeque::from([Err(TransportError::Offline(
+        "network down".to_owned(),
+    ))]));
+    assert_eq!(
+        record_mergify_fixture(&mut offline_transport, &scope),
+        Err(FixtureError::Transport("Mergify"))
+    );
+
+    // Non-JSON response body is rejected.
+    let mut html_transport = ReplayMergify(VecDeque::from([Ok(MergifyHttpResponse {
+        status: 502,
+        body: "<html>Bad Gateway</html>".to_owned(),
+        headers: BTreeMap::new(),
+        retry_after_seconds: None,
+    })]));
+    assert!(matches!(
+        record_mergify_fixture(&mut html_transport, &scope),
+        Err(FixtureError::InvalidJson { .. })
+    ));
 }

@@ -10,9 +10,60 @@ sup fixture clean raw-response.json --output cleaned.json
 ```
 
 Without `--output`, the cleaned provider response is written to stdout. The
-recorders only read from the host. Feed the cleaned JSON directly to a scripted
-provider transport to replay it. Cleaning removes known credentials and email
-addresses; review the remaining provider content before publishing a fixture.
+recorders only read from the host. `sup fixture record mergify` captures HTTP
+status codes, selected non-secret headers (such as `retry-after` and
+`x-ratelimit-*`), and JSON response bodies — including HTTP 4xx and 5xx JSON
+error responses — inside a versioned fixture envelope (`fixture_envelope_version: 1`),
+rejecting only transport failures or non-JSON responses. Cleaning removes known
+credentials, sensitive headers (`Authorization`, `X-API-Key`, `Cookie`,
+`Set-Cookie`), and email addresses; review the remaining provider content before
+publishing a fixture.
+
+## R6.4 Connector Fixture Inventory
+
+R6.4 requires distinguishing `empty`, `partial`, `denied`, `deleted`,
+`rate_limited`, and `stale` outcomes with recorded fixtures for each provider.
+All 12 slots are verified offline by `r6_4_recorded_fixture_matrix` in
+`crates/forge-connect/tests/connector_contract.rs`:
+
+| Outcome | GitHub (`fixtures/github/`) | Mergify (`fixtures/mergify/`) |
+| -- | -- | -- |
+| `empty` | `empty.json` | `empty.json` |
+| `partial` | `partial.json` | `partial.json` |
+| `denied` | `denied.json` | `denied.json` |
+| `deleted` | `deleted.json` | `deleted.json` |
+| `rate_limited` | `rate_limited.json` | `rate_limited.json` |
+| `stale` | `stale.json` | `stale.json` |
+
+Additional provider fixtures:
+
+- `fixtures/github/unknown_status.json`: preserves unfamiliar PR states and check
+  conclusions verbatim across both `fetch_open_changes` and `Connector::list_changed`.
+- `fixtures/mergify/live_status.json`: plain JSON live queue snapshot with an
+  unfamiliar batch status preserved verbatim.
+- `fixtures/mergify/breaking_batches.json`: sampled batches with skipped
+  static/automation checks.
+
+### Recording and Replaying Error and Stale Fixtures
+
+- **Error fixtures (`401`, `403`, `404`, `429`, `5xx`)**: Run
+  `sup fixture record mergify owner/repo --output fixtures/mergify/<case>.json`
+  with `SUP_MERGIFY_READ_KEY`. The recorder omits `curl --fail`, parses the
+  HTTP status and safe response headers (`retry-after`, `x-ratelimit-*`,
+  `content-type`, `mergify-version`), scrubs credentials, and writes a versioned
+  `FixtureEnvelope`. Plain JSON fixtures without `fixture_envelope_version`
+  remain backward compatible and replay as HTTP 200.
+- **Stale offline fixtures (`stale.json`)**: Store a cleaned snapshot in `body`
+  alongside `"cached_at_ms"` and `"offline_reason"` in a versioned
+  `FixtureEnvelope`. Replay loads the cached snapshot at `cached_at_ms`, injects
+  `TransportError::Offline(offline_reason)` at a later timestamp, and passes the
+  result through `with_offline_fallback` to verify `FetchOutcome::Stale` with
+  deterministic `age_ms`.
+- **Run offline replay verification**:
+
+```sh
+cargo test --locked -p forge-connect -p forge-cli
+```
 
 `ordinality-2026-12-28/` records the pinned Ordinality window in
 [Evidence](../docs/evidence.md):

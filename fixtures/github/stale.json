@@ -1,0 +1,68 @@
+{
+  "fixture_envelope_version": 1,
+  "status": 200,
+  "headers": {
+    "content-type": "application/json"
+  },
+  "body": {
+    "data": {
+      "rateLimit": {
+        "cost": 1,
+        "remaining": 4994,
+        "limit": 5000,
+        "resetAt": "2026-12-31T04:00:00Z"
+      },
+      "viewer": {
+        "id": "U_kgDOExample",
+        "databaseId": 1001,
+        "login": "example-bot"
+      },
+      "repository": {
+        "id": "R_kgDOExample",
+        "nameWithOwner": "Ordinality-Labs/ordinality",
+        "pullRequests": {
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": null
+          },
+          "nodes": [
+            {
+              "id": "PR_kwDO3",
+              "number": 303,
+              "title": "Cached change before offline fault",
+              "state": "OPEN",
+              "url": "https://github.com/Ordinality-Labs/ordinality/pull/303",
+              "baseRefName": "main",
+              "updatedAt": "2026-12-30T22:00:00Z",
+              "repository": {
+                "id": "R_kgDOExample",
+                "nameWithOwner": "Ordinality-Labs/ordinality"
+              },
+              "commits": {
+                "nodes": [
+                  {
+                    "commit": {
+                      "oid": "0123456789abcdef",
+                      "committedDate": "2026-12-30T21:55:00Z",
+                      "statusCheckRollup": {
+                        "contexts": {
+                          "pageInfo": {
+                            "hasNextPage": false,
+                            "endCursor": null
+                          },
+                          "nodes": []
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "cached_at_ms": 10000,
+  "offline_reason": "network is unreachable"
+}

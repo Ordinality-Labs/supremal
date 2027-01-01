@@ -1,1 +1,25 @@
-{"data":{"rateLimit":{"cost":0,"remaining":0,"limit":5000,"resetAt":"2026-12-31T04:00:00Z"},"repository":null},"errors":[{"type":"RATE_LIMITED","message":"API rate limit already exceeded"}]}
+{
+  "data": {
+    "rateLimit": {
+      "cost": 0,
+      "remaining": 0,
+      "limit": 5000,
+      "resetAt": "2026-12-31T04:00:00Z"
+    },
+    "viewer": {
+      "id": "U_kgDOExample",
+      "databaseId": 1001,
+      "login": "example-bot"
+    },
+    "repository": {
+      "id": "R_kgDOExample",
+      "nameWithOwner": "Ordinality-Labs/ordinality"
+    }
+  },
+  "errors": [
+    {
+      "type": "RATE_LIMITED",
+      "message": "API rate limit already exceeded"
+    }
+  ]
+}

@@ -6,7 +6,7 @@ use forge_connect::{
     DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector, GraphQlTransport,
     OPEN_CHANGES_POLL_INTERVAL_MS, REMOTE_LOW_THRESHOLD, RateBudget, RateBudgetKey,
     RateBudgetState, RateBudgetStore, RateLimitSnapshot, RequestPriority, RevisionRecord,
-    TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, parse_rfc3339_ms, stale_from_cache,
+    TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, parse_rfc3339_ms,
     with_offline_fallback,
 };
 
@@ -282,8 +282,31 @@ fn recorded_fixtures_classify_all_six_outcomes() {
         FetchOutcome::RateLimited { remaining: 0, .. }
     ));
 
-    // 6. Stale (offline cache with age)
-    let stale = stale_from_cache(vec!["cached"], 10_000, 75_000, "network is unreachable");
+    // 6. Stale (recorded offline cache fixture with deterministic age)
+    let stale_envelope =
+        forge_connect::fixture::FixtureEnvelope::parse_json(&fixture("stale.json")).unwrap();
+    let cached_at_ms = stale_envelope.cached_at_ms.unwrap();
+    let offline_reason = stale_envelope.offline_reason.clone().unwrap();
+    let mut c = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(stale_envelope.body_json()),
+            Err(TransportError::Offline(offline_reason)),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete {
+        value: cached,
+        fetched_at_ms,
+    } = c.fetch_open_changes("Ordinality-Labs", "ordinality", cached_at_ms)
+    else {
+        panic!("expected cached snapshot from stale.json");
+    };
+    let offline = c.fetch_open_changes("Ordinality-Labs", "ordinality", cached_at_ms + 65_000);
+    let stale = with_offline_fallback(
+        offline,
+        Some((cached, fetched_at_ms)),
+        cached_at_ms + 65_000,
+    );
     assert!(matches!(stale, FetchOutcome::Stale { age_ms: 65_000, .. }));
 }
 
