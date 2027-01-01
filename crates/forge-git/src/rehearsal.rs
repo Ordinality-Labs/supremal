@@ -348,6 +348,7 @@ fn trial_merge_and_commit_in_scratch(
             "--write-tree",
             "--name-only",
             "--no-messages",
+            "-z",
             base,
             head,
         ],
@@ -355,15 +356,15 @@ fn trial_merge_and_commit_in_scratch(
         false,
     )?;
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
     let code = out.status.code().unwrap_or(-1);
     match code {
         0 => {
-            let Some(tree_oid) = stdout
-                .lines()
+            let Some(tree_oid) = out
+                .stdout
+                .split(|byte| *byte == 0)
                 .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|tree| !tree.is_empty())
+                .map(|tree| String::from_utf8_lossy(tree).into_owned())
             else {
                 return Err(GitError::CommandFailed {
                     args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],
@@ -374,7 +375,7 @@ fn trial_merge_and_commit_in_scratch(
                 mirror_dir,
                 scratch_objects,
                 mirror_objects,
-                tree_oid,
+                &tree_oid,
                 &[base, head],
             )?;
             Ok(CandidateMergeOutcome::CleanTextMerge {
@@ -382,16 +383,12 @@ fn trial_merge_and_commit_in_scratch(
             })
         }
         1 => {
-            let mut lines = stdout.lines();
-            let _tree_oid = lines.next();
-            let mut paths = Vec::new();
-            for line in lines {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    break;
-                }
-                paths.push(trimmed.to_owned());
-            }
+            let mut fields = out.stdout.split(|byte| *byte == 0);
+            let _tree_oid = fields.next();
+            let paths = fields
+                .take_while(|path| !path.is_empty())
+                .map(|path| String::from_utf8_lossy(path).into_owned())
+                .collect();
             Ok(CandidateMergeOutcome::Conflict { paths })
         }
         _ => Err(GitError::CommandFailed {
