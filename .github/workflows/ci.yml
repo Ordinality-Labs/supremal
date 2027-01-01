@@ -117,13 +117,17 @@ jobs:
           path: |
             ~/.cache/web-diff-perf-playwright
             ~/.cache/ms-playwright
-          key: web-diff-perf-playwright-${{ runner.os }}-${{ runner.arch }}-node22-1.52.0
+          key: web-diff-perf-playwright-${{ runner.os }}-${{ runner.arch }}-node22-1.66.1
       - name: Install isolated Playwright and Chromium
         if: steps.playwright_cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          npm install --prefix "${HOME}/.cache/web-diff-perf-playwright" --no-save --no-audit --no-fund playwright-core@1.52.0
-          "${HOME}/.cache/web-diff-perf-playwright/node_modules/.bin/playwright-core" install --with-deps chromium
+          npm install --prefix "${HOME}/.cache/web-diff-perf-playwright" --no-save --no-audit --no-fund playwright-core@1.66.1
+          "${HOME}/.cache/web-diff-perf-playwright/node_modules/.bin/playwright-core" install chromium
+      - name: Ensure Chromium system dependencies
+        run: |
+          set -euo pipefail
+          "${HOME}/.cache/web-diff-perf-playwright/node_modules/.bin/playwright-core" install-deps chromium
       - name: Restore R19.3 baseline history
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
