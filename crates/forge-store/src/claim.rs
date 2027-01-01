@@ -96,6 +96,7 @@ impl ClaimStore {
         delegation.validate_issue(issuer, now_ms)?;
         let mut delegation = delegation.clone();
         delegation.work.repository = delegation.work.normalized_repository();
+        delegation.work.target = delegation.work.normalized_target();
         if tx.execute(
             "INSERT INTO delegations
              (id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms, max_attempts)
@@ -136,11 +137,13 @@ impl ClaimStore {
         }
         let mut work = work.clone();
         work.repository = work.normalized_repository();
+        work.target = work.normalized_target();
         let record = read_delegation(&tx, delegation_id)?;
         let record = record.as_ref().map(|r| (&r.delegation, r.attempts_used));
+        let expires_at_ms = expiry.min(authorize_agent(actor, &work, record, now)?);
         let held = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM claims WHERE scope = ?1 AND repository = ?2
-             AND target = ?3 AND expires_at_ms > ?4
+             AND lower(trim(target, char(9, 10, 11, 12, 13, 32))) = ?3 AND expires_at_ms > ?4
              AND (scope = 'incident' OR (owner = ?5 AND owner_role = 'agent')))",
             params![
                 work.scope.as_str(),
@@ -157,31 +160,28 @@ impl ClaimStore {
                 [now],
                 |row| row.get(0),
             )?;
-            let attempts = tx
-                .query_row(
-                    "SELECT attempts FROM incident_attempts WHERE repository = ?1 AND target = ?2",
-                    params![work.repository, work.target],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .unwrap_or(0);
-            let extra_attempts: i64 = tx.query_row(
-                "SELECT COALESCE(SUM(extra_attempts), 0) FROM incident_decisions
-                 WHERE repository = ?1 AND target = ?2",
+            let attempts: i64 = tx.query_row(
+                "SELECT COALESCE(SUM(attempts), 0) FROM incident_attempts
+                 WHERE repository = ?1 AND lower(trim(target, char(9, 10, 11, 12, 13, 32))) = ?2",
                 params![work.repository, work.target],
                 |row| row.get(0),
             )?;
-            let extra_attempts = u32::try_from(extra_attempts).unwrap_or(u32::MAX);
+            let extra_attempts: i64 = tx.query_row(
+                "SELECT COALESCE(SUM(extra_attempts), 0) FROM incident_decisions
+                 WHERE repository = ?1 AND lower(trim(target, char(9, 10, 11, 12, 13, 32))) = ?2",
+                params![work.repository, work.target],
+                |row| row.get(0),
+            )?;
+            let extra_attempts = u32::try_from(extra_attempts.max(0)).unwrap_or(u32::MAX);
             (
                 active,
-                attempts,
+                u32::try_from(attempts.max(0)).unwrap_or(u32::MAX),
                 effective_incident_attempt_limit(extra_attempts),
             )
         } else {
             (0, 0, DEFAULT_MAX_ATTEMPTS_PER_INCIDENT)
         };
         check_claim_limits(work.scope, held, active_repairs, attempts, max_attempts)?;
-        let expires_at_ms = expiry.min(authorize_agent(actor, &work, record, now)?);
         tx.execute(
             "INSERT INTO claims (scope, repository, target, owner, owner_role, delegation_id,
              expires_at_ms, heartbeat_at_ms) VALUES (?1, ?2, ?3, ?4, 'agent', ?5, ?6, ?7)",
@@ -320,27 +320,21 @@ impl ClaimStore {
             return Err(Refusal::InvalidInput.into());
         }
         let repository = work.normalized_repository();
+        let target = work.normalized_target();
         let tx = self.write()?;
         let now = clock();
         tx.execute(
             "INSERT INTO incident_decisions
              (repository, target, human, extra_attempts, reason, at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                repository,
-                work.target,
-                human.name,
-                extra_attempts,
-                reason,
-                now
-            ],
+            params![repository, target, human.name, extra_attempts, reason, now],
         )?;
         let seq = tx.last_insert_rowid();
         tx.commit()?;
         Ok(IncidentDecision {
             seq,
             repository,
-            target: work.target,
+            target,
             human: human.name.to_owned(),
             extra_attempts,
             reason: reason.to_owned(),
@@ -353,25 +347,24 @@ impl ClaimStore {
         repository: &str,
         target: &str,
     ) -> Result<IncidentDecisionSummary, StoreError> {
-        let repository = Work {
+        let work = Work {
             scope: Scope::Incident,
             repository: repository.to_owned(),
             target: target.to_owned(),
-        }
-        .normalized_repository();
-        let attempts = self
-            .0
-            .query_row(
-                "SELECT attempts FROM incident_attempts WHERE repository = ?1 AND target = ?2",
-                params![repository, target],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
+        };
+        let repository = work.normalized_repository();
+        let target = work.normalized_target();
+        let attempts: i64 = self.0.query_row(
+            "SELECT COALESCE(SUM(attempts), 0) FROM incident_attempts
+             WHERE repository = ?1 AND lower(trim(target, char(9, 10, 11, 12, 13, 32))) = ?2",
+            params![repository, target],
+            |row| row.get(0),
+        )?;
+        let attempts = u32::try_from(attempts.max(0)).unwrap_or(u32::MAX);
         let mut stmt = self.0.prepare(
             "SELECT seq, repository, target, human, extra_attempts, reason, at_ms
              FROM incident_decisions
-             WHERE repository = ?1 AND target = ?2
+             WHERE repository = ?1 AND lower(trim(target, char(9, 10, 11, 12, 13, 32))) = ?2
              ORDER BY seq ASC",
         )?;
         let decisions: Vec<IncidentDecision> = stmt
@@ -392,7 +385,7 @@ impl ClaimStore {
             .fold(0u32, |acc, d| acc.saturating_add(d.extra_attempts));
         Ok(IncidentDecisionSummary {
             repository,
-            target: target.to_owned(),
+            target,
             attempts,
             max_attempts: effective_incident_attempt_limit(extra_attempts),
             decisions,
@@ -691,6 +684,164 @@ mod tests {
     }
 
     #[test]
+    fn legacy_target_spelling_still_holds_the_normalized_incident_lock() {
+        let temp = TestDb::new("legacy-claim-target");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let target = work(Scope::Incident, "inc-42");
+        let a = agent("a");
+        let b = agent("b");
+        let da = issue(&mut store, a, &target, 3);
+        let db = issue(&mut store, b, &target, 3);
+        let first = store.claim(a, &target, &da, 10, || 1).unwrap();
+        // Simulate the spelling persisted by the pre-normalization version.
+        store
+            .0
+            .execute(
+                "UPDATE claims SET target = ' INC-42 ' WHERE id = ?1",
+                [first.id],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.claim(b, &target, &db, 10, || 2),
+            Err(ClaimError::Refused(Refusal::Held))
+        ));
+    }
+
+    #[test]
+    fn upgrade_preserves_legacy_incident_lock_and_colliding_attempt_budgets() {
+        let temp = TestDb::new("legacy-claim-upgrade");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let target = work(Scope::Incident, "inc-42");
+        let a = agent("a");
+        let b = agent("b");
+        let da = issue(&mut store, a, &target, 3);
+        let db = issue(&mut store, b, &target, 3);
+        let first = store.claim(a, &target, &da, 10, || 1).unwrap();
+        // Simulate a v23 database with unnormalized delegation/claim targets and colliding incident_attempts rows.
+        store
+            .0
+            .execute_batch(&format!(
+                "UPDATE delegations SET target = ' INC-42 ' WHERE id = '{da}';
+                 UPDATE claims SET target = ' INC-42 ' WHERE id = {};
+                 DELETE FROM incident_attempts;
+                 INSERT INTO incident_attempts (repository, target, attempts) VALUES
+                    ('org/repo', 'INC-42', 1),
+                    ('org/repo', ' inc-42 ', 1);
+                 DELETE FROM schema_migrations WHERE version > {};
+                 PRAGMA user_version = {};",
+                first.id,
+                crate::migrations::HOSTED_REPOS_SCHEMA_VERSION,
+                crate::migrations::HOSTED_REPOS_SCHEMA_VERSION
+            ))
+            .unwrap();
+        drop(store);
+
+        // Reopen to trigger the v24 upgrade migration.
+        let mut upgraded = SqliteStore::open_claims(&temp.0).unwrap();
+        let active = upgraded.list_claims(2).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].work, target);
+        assert!(matches!(
+            upgraded.claim(b, &target, &db, 10, || 2),
+            Err(ClaimError::Refused(Refusal::Held))
+        ));
+        upgraded.release(a, first.id, || 3).unwrap();
+        assert!(matches!(
+            upgraded.claim(b, &target, &db, 10, || 4),
+            Err(ClaimError::Refused(Refusal::IncidentAttemptLimit))
+        ));
+    }
+
+    #[test]
+    fn target_spellings_share_an_incident_lock_and_attempt_budget() {
+        let temp = TestDb::new("claim-target-case");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let upper = work(Scope::Incident, " INC-42 ");
+        let lower = work(Scope::Incident, "inc-42");
+        let a = agent("a");
+        let b = agent("b");
+        let da = issue(&mut store, a, &upper, 3);
+        let db = issue(&mut store, b, &lower, 3);
+        assert_eq!(
+            store.delegation(&da).unwrap().unwrap().delegation.work,
+            lower
+        );
+        let first = store.claim(a, &lower, &da, 10, || 1).unwrap();
+        assert_eq!(first.work, lower);
+        assert!(matches!(
+            store.claim(b, &upper, &db, 10, || 2),
+            Err(ClaimError::Refused(Refusal::Held))
+        ));
+        store.release(a, first.id, || 3).unwrap();
+        let second = store.claim(b, &upper, &db, 10, || 4).unwrap();
+        assert_eq!(second.work, lower);
+        store.release(b, second.id, || 5).unwrap();
+        assert!(matches!(
+            store.claim(a, &upper, &da, 10, || 6),
+            Err(ClaimError::Refused(Refusal::IncidentAttemptLimit))
+        ));
+    }
+
+    #[test]
+    fn delegation_refusals_precede_lock_and_limit_refusals() {
+        let temp = TestDb::new("claim-auth-first");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let target = work(Scope::Incident, "inc-99");
+        let owner = agent("a");
+        let intruder = agent("intruder");
+        let da = issue(&mut store, owner, &target, 3);
+        let mut expired = delegation(intruder, &target, 2);
+        expired.id = "expired-intruder".into();
+        expired.expires_at_ms = 5;
+        store.issue_delegation(HUMAN, &expired, || 0).unwrap();
+        let mut exhausted = delegation(intruder, &target, 1);
+        exhausted.id = "exhausted-intruder".into();
+        store.issue_delegation(HUMAN, &exhausted, || 0).unwrap();
+
+        // First claim held by owner: unauthorized callers must not observe Refusal::Held.
+        let first = store.claim(owner, &target, &da, 10, || 1).unwrap();
+        assert!(matches!(
+            store.claim(intruder, &target, "missing", 10, || 2),
+            Err(ClaimError::Refused(Refusal::DelegationRequired))
+        ));
+        assert!(matches!(
+            store.claim(intruder, &target, &da, 10, || 2),
+            Err(ClaimError::Refused(Refusal::DelegationMismatch))
+        ));
+        assert!(matches!(
+            store.claim(intruder, &target, &expired.id, 10, || 5),
+            Err(ClaimError::Refused(Refusal::DelegationExpired))
+        ));
+        store.release(owner, first.id, || 6).unwrap();
+
+        // Exhaust intruder's delegation and the incident's two-attempt budget.
+        let second = store
+            .claim(intruder, &target, &exhausted.id, 10, || 7)
+            .unwrap();
+        store.release(intruder, second.id, || 8).unwrap();
+        assert!(matches!(
+            store.claim(intruder, &target, "missing", 10, || 9),
+            Err(ClaimError::Refused(Refusal::DelegationRequired))
+        ));
+        assert!(matches!(
+            store.claim(intruder, &target, &exhausted.id, 10, || 9),
+            Err(ClaimError::Refused(Refusal::DelegationExhausted))
+        ));
+
+        // Fill concurrent repair limit (3 active incidents): unauthorized caller gets DelegationRequired.
+        for n in 1..=3 {
+            let incident = work(Scope::Incident, &format!("concurrent-{n}"));
+            let id = issue(&mut store, owner, &incident, 1);
+            store.claim(owner, &incident, &id, 50, || 10).unwrap();
+        }
+        let fourth = work(Scope::Incident, "concurrent-4");
+        assert!(matches!(
+            store.claim(intruder, &fourth, "missing", 10, || 11),
+            Err(ClaimError::Refused(Refusal::DelegationRequired))
+        ));
+    }
+
+    #[test]
     fn delegation_is_human_scoped_expiring_and_budgeted() {
         let temp = TestDb::new("claim-delegation");
         let mut store = SqliteStore::open_claims(&temp.0).unwrap();
@@ -796,7 +947,14 @@ mod tests {
         ));
 
         let decision = store
-            .record_incident_decision(HUMAN, " Org/Repo ", "inc-1", 1, " fixed flaky test ", || 6)
+            .record_incident_decision(
+                HUMAN,
+                " Org/Repo ",
+                " INC-1 ",
+                1,
+                " fixed flaky test ",
+                || 6,
+            )
             .unwrap();
         assert_eq!(decision.repository, "org/repo");
         assert_eq!(decision.target, "inc-1");
@@ -815,12 +973,15 @@ mod tests {
 
         // Grant another 2 attempts cumulatively (total limit 2 + 1 + 2 = 5).
         let second_decision = store
-            .record_incident_decision(HUMAN, "ORG/REPO", "inc-1", 2, "retry after hotfix", || 10)
+            .record_incident_decision(HUMAN, "ORG/REPO", "Inc-1", 2, "retry after hotfix", || 10)
             .unwrap();
         assert!(second_decision.seq > decision.seq);
 
-        let summary = store.list_incident_decisions("Org/Repo", "inc-1").unwrap();
+        let summary = store
+            .list_incident_decisions("Org/Repo", " INC-1 ")
+            .unwrap();
         assert_eq!(summary.repository, "org/repo");
+        assert_eq!(summary.target, "inc-1");
         assert_eq!(summary.attempts, 3);
         assert_eq!(summary.max_attempts, 5);
         assert_eq!(summary.decisions, vec![decision, second_decision]);
