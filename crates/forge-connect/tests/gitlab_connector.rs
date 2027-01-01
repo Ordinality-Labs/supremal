@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use forge_connect::contract::{CapabilityKind, CapabilitySupport, Connector, ConnectorScope};
 use forge_connect::{
     CheckEntry, FetchOutcome, GitLabConnector, GitLabHttpResponse, GitLabHttpTransport,
-    ListChangedRequest, RecordRef, TransportError,
+    ListChangedRequest, ProposalOrigin, RecordRef, TransportError,
 };
 use forge_core::incident::{IncidentThresholds, should_close_incident, should_open_incident};
 use forge_core::next_step::{ChangeState, NextStep, decide_next_step};
@@ -573,4 +573,111 @@ fn canonical_project_casing_does_not_indicate_a_move() {
         assert_eq!(record.renamed_from.as_deref(), renamed);
         assert_eq!(record.transferred_from.as_deref(), transferred);
     }
+}
+
+#[test]
+fn gitlab_proposal_origin_maps_same_project_fork_and_unknown() {
+    // 1. Cross-project fork via read_merge_request (ProposalRecord)
+    let mut script = Script::new(HOSTED);
+    script.change("opened", "candidate", "success", true);
+    let fork_mr = complete(
+        script
+            .connector()
+            .read_merge_request(&scope(HOSTED), 8, NOW),
+    );
+    assert_eq!(
+        fork_mr.proposal.origin,
+        ProposalOrigin::Fork {
+            head_repository: None,
+        }
+    );
+    assert!(fork_mr.proposal.origin.is_untrusted());
+
+    // 2. Same-project MR falling back to project.id when target_project_id is omitted
+    let mut script = Script::new(HOSTED);
+    script.project(None);
+    script.ok(
+        "/merge_requests/9",
+        json!({
+            "iid": 9,
+            "source_project_id": 42,
+            "title": "Internal MR",
+            "state": "opened",
+            "sha": "abc",
+            "target_branch": "main",
+            "updated_at": "2027-01-01T00:00:00Z",
+            "web_url": format!("{HOSTED}/{REPO}/-/merge_requests/9"),
+        }),
+    );
+    script.page("/merge_requests/9/versions", json!([]));
+    script.page("/merge_requests/9/discussions", json!([]));
+    script.ok("/merge_requests/9/approvals", json!({"approvals_left": 0}));
+    script.page("/merge_requests/9/pipelines", json!([]));
+    let same_mr = complete(
+        script
+            .connector()
+            .read_merge_request(&scope(HOSTED), 9, NOW),
+    );
+    assert_eq!(same_mr.proposal.origin, ProposalOrigin::SameRepository);
+    assert!(!same_mr.proposal.origin.is_untrusted());
+
+    // 3. Deleted/missing source_project_id fails closed to Unknown
+    let mut script = Script::new(HOSTED);
+    script.project(None);
+    script.ok(
+        "/merge_requests/10",
+        json!({
+            "iid": 10,
+            "target_project_id": 42,
+            "source_project_id": null,
+            "title": "Deleted fork MR",
+            "state": "opened",
+            "sha": "def",
+            "target_branch": "main",
+            "updated_at": "2027-01-01T00:00:00Z",
+            "web_url": format!("{HOSTED}/{REPO}/-/merge_requests/10"),
+        }),
+    );
+    script.page("/merge_requests/10/versions", json!([]));
+    script.page("/merge_requests/10/discussions", json!([]));
+    script.ok("/merge_requests/10/approvals", json!({"approvals_left": 0}));
+    script.page("/merge_requests/10/pipelines", json!([]));
+    let deleted_fork_mr = complete(
+        script
+            .connector()
+            .read_merge_request(&scope(HOSTED), 10, NOW),
+    );
+    assert_eq!(deleted_fork_mr.proposal.origin, ProposalOrigin::Unknown);
+    assert!(deleted_fork_mr.proposal.origin.is_untrusted());
+
+    // 4. Connector::list_changed preserves origin on ConnectorRecord and to_export_json
+    let mut script = Script::new(HOSTED);
+    script.project(None);
+    script.page(
+        "/merge_requests?scope=all&order_by=updated_at&sort=desc",
+        json!([
+            {"iid": 1, "target_project_id": 42, "source_project_id": 42, "title": "Same"},
+            {"iid": 2, "target_project_id": 42, "source_project_id": 99, "title": "Fork"},
+            {"iid": 3, "target_project_id": 42, "source_project_id": null, "title": "Deleted fork"}
+        ]),
+    );
+    let page = complete(script.connector().list_changed(
+        &scope(HOSTED),
+        &ListChangedRequest::default(),
+        NOW,
+    ));
+    assert_eq!(page.records.len(), 3);
+    assert_eq!(page.records[0].origin, Some(ProposalOrigin::SameRepository));
+    assert_eq!(
+        page.records[1].origin,
+        Some(ProposalOrigin::Fork {
+            head_repository: None,
+        })
+    );
+    assert_eq!(page.records[2].origin, Some(ProposalOrigin::Unknown));
+    assert!(page.records[2].origin.as_ref().unwrap().is_untrusted());
+    assert_eq!(
+        page.records[1].to_export_json()["summary"]["origin"],
+        json!({"kind": "fork", "head_repository": null, "untrusted": true})
+    );
 }

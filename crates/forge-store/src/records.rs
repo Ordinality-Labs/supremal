@@ -1,5 +1,118 @@
 //! Supremal storage records (independent of SQLite internals).
 
+pub use forge_core::proposal::ProposalOrigin;
+use serde_json::{Map, Value, json};
+
+/// Current derived view projection version.
+///
+/// Bumped to `2` when `view_proposals` began persisting normalized
+/// [`ProposalOrigin`] metadata so pre-existing v1 views rebuild cleanly.
+pub const CURRENT_VIEW_VERSION: u32 = 2;
+
+/// Serialize a [`ProposalOrigin`] into its normalized JSON representation.
+pub fn proposal_origin_to_json(origin: &ProposalOrigin) -> Value {
+    match origin {
+        ProposalOrigin::SameRepository => json!({
+            "kind": origin.kind(),
+            "untrusted": false,
+        }),
+        ProposalOrigin::Fork { head_repository } => json!({
+            "kind": origin.kind(),
+            "head_repository": head_repository,
+            "untrusted": true,
+        }),
+        ProposalOrigin::Unknown => json!({
+            "kind": origin.kind(),
+            "untrusted": true,
+        }),
+    }
+}
+
+/// Deserialize a [`ProposalOrigin`] from normalized JSON, failing closed to
+/// [`ProposalOrigin::Unknown`] when missing or unrecognized.
+pub fn proposal_origin_from_json(value: &Value) -> ProposalOrigin {
+    match value.get("kind").and_then(Value::as_str) {
+        Some("same_repository") => ProposalOrigin::SameRepository,
+        Some("fork") => ProposalOrigin::Fork {
+            head_repository: value
+                .get("head_repository")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
+        },
+        _ => ProposalOrigin::Unknown,
+    }
+}
+
+/// Project an observation log entry into a derived `view_proposals` record
+/// that retains normalized [`ProposalOrigin`] metadata without data loss.
+///
+/// Reads origin metadata from `summary.origin` (exported `ConnectorRecord`
+/// payloads) or top-level `origin`, defaulting fail-closed to
+/// [`ProposalOrigin::Unknown`] when omitted or malformed.
+pub fn project_proposal_observation(obs: &Observation) -> DerivedRecord {
+    let parsed = serde_json::from_str::<Value>(&obs.payload).ok();
+    let origin = parsed
+        .as_ref()
+        .and_then(|value| {
+            value
+                .get("summary")
+                .and_then(|summary| summary.get("origin"))
+                .or_else(|| value.get("origin"))
+        })
+        .map(proposal_origin_from_json)
+        .unwrap_or(ProposalOrigin::Unknown);
+    let origin_json = proposal_origin_to_json(&origin);
+
+    let projected = match parsed {
+        Some(Value::Object(mut map)) => {
+            if let Some(Value::Object(summary)) = map.get_mut("summary") {
+                summary.insert("origin".to_owned(), origin_json.clone());
+            }
+            map.insert("origin".to_owned(), origin_json);
+            Value::Object(map)
+        }
+        Some(other) => {
+            let mut map = Map::new();
+            map.insert("origin".to_owned(), origin_json);
+            map.insert("raw".to_owned(), other);
+            Value::Object(map)
+        }
+        None => json!({
+            "origin": origin_json,
+            "raw": obs.payload,
+        }),
+    };
+
+    DerivedRecord {
+        kind: RecordKind::Proposal,
+        id: obs.native_id.clone(),
+        source_seq: obs.seq,
+        payload: projected.to_string(),
+    }
+}
+
+/// Read the normalized [`ProposalOrigin`] from a derived `view_proposals`
+/// record, failing closed to [`ProposalOrigin::Unknown`] when missing or invalid.
+pub fn proposal_view_origin(record: &DerivedRecord) -> ProposalOrigin {
+    if record.kind != RecordKind::Proposal {
+        return ProposalOrigin::Unknown;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(&record.payload) else {
+        return ProposalOrigin::Unknown;
+    };
+    value
+        .get("origin")
+        .or_else(|| {
+            value
+                .get("summary")
+                .and_then(|summary| summary.get("origin"))
+        })
+        .map(proposal_origin_from_json)
+        .unwrap_or(ProposalOrigin::Unknown)
+}
+
 /// Every derived record kind from section 3 of the Design.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecordKind {

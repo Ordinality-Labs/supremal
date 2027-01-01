@@ -26,6 +26,7 @@ pub mod landing_order;
 pub mod mirror;
 pub mod next_step;
 pub mod packet;
+pub mod proposal;
 pub mod push;
 pub mod queue_control;
 pub mod refresh;

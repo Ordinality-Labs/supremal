@@ -378,6 +378,7 @@ fn signal(
             repository: scope.repository.clone(),
             renamed_from: None,
             transferred_from: None,
+            origin: None,
             raw_provider: raw.clone(),
         },
     ))

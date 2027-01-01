@@ -3,8 +3,8 @@ use std::fmt::Debug;
 
 use forge_connect::{
     CapabilitySupport, CommentSide, CurlForgejoTransport, FetchOutcome, ForgeFlavor,
-    ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, RevisionRecord, TransportError,
-    detect_flavor, with_offline_fallback,
+    ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, ProposalOrigin, RevisionRecord,
+    TransportError, detect_flavor, with_offline_fallback,
 };
 use serde_json::{Value, json};
 
@@ -871,4 +871,93 @@ fn fixture_post(
         response.body
     );
     serde_json::from_str(&response.body).expect("fixture JSON")
+}
+
+#[test]
+fn forgejo_proposal_origin_maps_id_fallback_name_deleted_fork_and_unknown() {
+    let mut transport = MockTransport::default();
+    let pr = |number: u64, head_repo: Value, base_repo: Value| {
+        json!({
+            "id": 100 + number,
+            "number": number,
+            "title": format!("PR {number}"),
+            "state": "open",
+            "merged": false,
+            "html_url": format!("{BASE}/{OWNER}/{NAME}/pulls/{number}"),
+            "updated_at": "2027-01-01T00:00:00Z",
+            "head": {"sha": "head-sha", "ref": "feature", "repo": head_repo},
+            "base": {"sha": "base-sha", "ref": "main", "repo": base_repo},
+        })
+    };
+
+    transport.get(
+        format!("{REPO}/pulls?state=open&page=1&limit=50"),
+        json!([
+            // Same repository by matching numeric IDs
+            pr(
+                1,
+                json!({"id": 77, "full_name": "integration/connector-lifecycle"}),
+                json!({"id": 77, "full_name": "integration/connector-lifecycle"})
+            ),
+            // Fork by distinct numeric IDs
+            pr(
+                2,
+                json!({"id": 88, "full_name": "contributor/connector-lifecycle"}),
+                json!({"id": 77, "full_name": "integration/connector-lifecycle"})
+            ),
+            // Same repository by full_name fallback when IDs are absent
+            pr(
+                3,
+                json!({"full_name": "Integration/Connector-Lifecycle"}),
+                json!({"full_name": "integration/connector-lifecycle"})
+            ),
+            // Fork by full_name fallback when IDs are absent
+            pr(
+                4,
+                json!({"full_name": "external/connector-lifecycle"}),
+                json!({"full_name": "integration/connector-lifecycle"})
+            ),
+            // Deleted fork: head.repo is null -> fail closed (Unknown / untrusted)
+            pr(
+                5,
+                Value::Null,
+                json!({"id": 77, "full_name": "integration/connector-lifecycle"})
+            ),
+            // Missing IDs and names -> Unknown (untrusted)
+            pr(6, json!({}), json!({}))
+        ]),
+        Some(6),
+    );
+
+    let mut connector = connect(transport, true);
+    let prs = complete(connector.list_pull_requests(OWNER, NAME, "open", 1, 50, NOW));
+    assert_eq!(prs.len(), 6);
+
+    assert_eq!(prs[0].origin, ProposalOrigin::SameRepository);
+    assert!(!prs[0].origin.is_untrusted());
+
+    assert_eq!(
+        prs[1].origin,
+        ProposalOrigin::Fork {
+            head_repository: Some("contributor/connector-lifecycle".to_owned()),
+        }
+    );
+    assert!(prs[1].origin.is_untrusted());
+
+    assert_eq!(prs[2].origin, ProposalOrigin::SameRepository);
+    assert!(!prs[2].origin.is_untrusted());
+
+    assert_eq!(
+        prs[3].origin,
+        ProposalOrigin::Fork {
+            head_repository: Some("external/connector-lifecycle".to_owned()),
+        }
+    );
+    assert!(prs[3].origin.is_untrusted());
+
+    assert_eq!(prs[4].origin, ProposalOrigin::Unknown);
+    assert!(prs[4].origin.is_untrusted());
+
+    assert_eq!(prs[5].origin, ProposalOrigin::Unknown);
+    assert!(prs[5].origin.is_untrusted());
 }

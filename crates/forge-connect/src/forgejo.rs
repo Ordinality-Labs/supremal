@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use crate::github::outcome_from_transport;
 use crate::model::{
-    CheckEntry, FetchOutcome, ProposalRecord, RevisionRecord, TransportError, TrunkTip,
-    merge_revisions,
+    CheckEntry, FetchOutcome, ProposalOrigin, ProposalRecord, RevisionRecord, TransportError,
+    TrunkTip, merge_revisions,
 };
 
 pub use http::{CurlForgejoTransport, ForgejoHttpResponse, ForgejoHttpTransport};
@@ -931,6 +931,44 @@ fn repository(v: &Value) -> Option<RepositoryRecord> {
     })
 }
 
+fn forgejo_proposal_origin(v: &Value) -> ProposalOrigin {
+    let head_repo = v.get("head").and_then(|head| head.get("repo"));
+    let base_repo = v.get("base").and_then(|base| base.get("repo"));
+    let (Some(head_repo), Some(base_repo)) = (head_repo, base_repo) else {
+        return ProposalOrigin::Unknown;
+    };
+    if !head_repo.is_object() || !base_repo.is_object() {
+        return ProposalOrigin::Unknown;
+    }
+    let head_name = field(head_repo, "full_name")
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    let base_name = field(base_repo, "full_name")
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    if let (Some(head_id), Some(base_id)) = (head_repo["id"].as_u64(), base_repo["id"].as_u64()) {
+        return if head_id == base_id {
+            ProposalOrigin::SameRepository
+        } else {
+            ProposalOrigin::Fork {
+                head_repository: head_name,
+            }
+        };
+    }
+    match (head_name, base_name) {
+        (Some(head), Some(base)) => {
+            if head.eq_ignore_ascii_case(&base) {
+                ProposalOrigin::SameRepository
+            } else {
+                ProposalOrigin::Fork {
+                    head_repository: Some(head),
+                }
+            }
+        }
+        _ => ProposalOrigin::Unknown,
+    }
+}
+
 fn proposal(v: &Value) -> Option<ProposalRecord> {
     let state = field(v, "state")?;
     let state = if state == "closed" && v["merged"].as_bool() == Some(true) {
@@ -948,6 +986,7 @@ fn proposal(v: &Value) -> Option<ProposalRecord> {
         head_oid: field(&v["head"], "sha").filter(|s| !s.is_empty()),
         base_ref: field(&v["base"], "ref")?,
         updated_at: field(v, "updated_at")?,
+        origin: forgejo_proposal_origin(v),
         checks: Vec::new(),
         checks_complete: false,
         revisions: Vec::new(),

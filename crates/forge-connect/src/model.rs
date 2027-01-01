@@ -3,6 +3,7 @@
 use std::fmt;
 
 use forge_core::account::AccountId;
+pub use forge_store::{ProposalOrigin, proposal_origin_from_json, proposal_origin_to_json};
 
 /// Default hourly GraphQL point budget (20% of GitHub's 5,000 pts/hr).
 pub const DEFAULT_HOURLY_BUDGET: u32 = 1_000;
@@ -670,6 +671,7 @@ pub struct ProposalRecord {
     pub head_oid: Option<String>,
     pub base_ref: String,
     pub updated_at: String,
+    pub origin: ProposalOrigin,
     pub checks: Vec<CheckEntry>,
     pub checks_complete: bool,
     pub revisions: Vec<RevisionRecord>,

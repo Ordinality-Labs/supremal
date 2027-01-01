@@ -23,8 +23,8 @@ use crate::contract::{
 };
 use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
 use crate::model::{
-    CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
-    RequestPriority, RevisionRecord, TransportError, TrunkTip,
+    CheckEntry, FetchOutcome, GraphQlTransport, ProposalOrigin, ProposalRecord, RateBudget,
+    RateLimitSnapshot, RequestPriority, RevisionRecord, TransportError, TrunkTip,
 };
 
 /// Resolve a GitHub `pull_request` test merge from the run's checkout
@@ -1760,8 +1760,7 @@ const OFFLINE_PREFIX: &str = "offline: ";
 
 const CONTRACT_RATE_FIELDS: &str = "rateLimit { cost remaining limit resetAt }";
 const CONTRACT_VIEWER_FIELDS: &str = "viewer { id databaseId login }";
-const CONTRACT_PR_FIELDS: &str =
-    "id number title state url baseRefName headRefOid updatedAt repository { id nameWithOwner }";
+const CONTRACT_PR_FIELDS: &str = "id number title state url baseRefName headRefOid updatedAt isCrossRepository headRepository { nameWithOwner } repository { id nameWithOwner }";
 
 impl<T: GraphQlTransport> Connector for GitHubConnector<T> {
     fn id(&self) -> &str {
@@ -2161,11 +2160,47 @@ fn provider_str(value: &Value, key: &str) -> Option<String> {
     value[key].as_str().map(ToOwned::to_owned)
 }
 
+fn github_proposal_origin(node: &Value) -> ProposalOrigin {
+    let head_repo = node
+        .get("headRepository")
+        .and_then(|repo| repo.get("nameWithOwner"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let base_repo = node
+        .get("repository")
+        .and_then(|repo| repo.get("nameWithOwner"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    match node.get("isCrossRepository").and_then(Value::as_bool) {
+        Some(true) => ProposalOrigin::Fork {
+            head_repository: head_repo,
+        },
+        Some(false) => {
+            let Some(head_name) = head_repo else {
+                return ProposalOrigin::Unknown;
+            };
+            if let Some(base_name) = base_repo
+                && !head_name.eq_ignore_ascii_case(base_name)
+            {
+                return ProposalOrigin::Fork {
+                    head_repository: Some(head_name),
+                };
+            }
+            ProposalOrigin::SameRepository
+        }
+        None => ProposalOrigin::Unknown,
+    }
+}
+
 fn contract_pr(node: Value, parent: &Value, scope: &ConnectorScope) -> Option<ConnectorRecord> {
     let provider_id = provider_str(&node, "id").filter(|id| valid_identifier(id))?;
     let number = node["number"].as_u64().filter(|number| *number > 0)?;
     let repository = provider_str(&node["repository"], "nameWithOwner")
         .or_else(|| provider_str(parent, "nameWithOwner"));
+    let origin = github_proposal_origin(&node);
     let mut renamed_from = None;
     let mut transferred_from = None;
     if let (Some(_), Some(previous), Some(current)) = (
@@ -2195,6 +2230,7 @@ fn contract_pr(node: Value, parent: &Value, scope: &ConnectorScope) -> Option<Co
         repository,
         renamed_from,
         transferred_from,
+        origin: Some(origin),
         raw_provider: node,
     })
 }
@@ -2345,6 +2381,8 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         })
         .unwrap_or_default();
 
+    let origin = github_proposal_origin(node);
+
     Some(ProposalRecord {
         account: None,
         provider_id,
@@ -2355,6 +2393,7 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         head_oid,
         base_ref,
         updated_at,
+        origin,
         checks,
         checks_complete,
         revisions,
@@ -2391,7 +2430,7 @@ fn prs_query(
     cursor: Option<&str>,
 ) -> String {
     format!(
-        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName updatedAt commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
+        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName updatedAt isCrossRepository headRepository{{nameWithOwner}} commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
         escape_gql(owner),
         escape_gql(repo),
         after_clause(cursor),

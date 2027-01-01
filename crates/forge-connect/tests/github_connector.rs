@@ -2,12 +2,12 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use forge_connect::{
-    CheckEntry, DEFAULT_BACKGROUND_REMOTE_FLOOR, DEFAULT_FOREGROUND_REMOTE_FLOOR,
-    DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector, GraphQlTransport,
-    OPEN_CHANGES_POLL_INTERVAL_MS, REMOTE_LOW_THRESHOLD, RateBudget, RateBudgetKey,
-    RateBudgetState, RateBudgetStore, RateLimitSnapshot, RequestPriority, RevisionRecord,
-    TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, parse_rfc3339_ms, stale_from_cache,
-    with_offline_fallback,
+    CheckEntry, Connector, ConnectorScope, DEFAULT_BACKGROUND_REMOTE_FLOOR,
+    DEFAULT_FOREGROUND_REMOTE_FLOOR, DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector,
+    GraphQlTransport, ListChangedRequest, OPEN_CHANGES_POLL_INTERVAL_MS, ProposalOrigin,
+    REMOTE_LOW_THRESHOLD, RateBudget, RateBudgetKey, RateBudgetState, RateBudgetStore,
+    RateLimitSnapshot, RequestPriority, RevisionRecord, TRUNK_POLL_INTERVAL_MS, TransportError,
+    merge_revisions, parse_rfc3339_ms, stale_from_cache, with_offline_fallback,
 };
 
 struct MockTransport {
@@ -1172,4 +1172,223 @@ fn steady_state_background_polling_stays_above_reserve_floors() {
     assert_eq!(budget.remaining_budget(), 640);
     assert!(budget.can_spend_for(1, RequestPriority::Background, 3_540_000));
     assert!(budget.can_spend_for(1, RequestPriority::History, 3_540_000));
+}
+
+#[test]
+fn github_proposal_origin_maps_same_repo_fork_deleted_fork_and_unknown() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct RecordingTransport {
+        responses: VecDeque<Result<String, TransportError>>,
+        queries: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl GraphQlTransport for RecordingTransport {
+        fn execute(&mut self, query: &str) -> Result<String, TransportError> {
+            self.queries.borrow_mut().push(query.to_owned());
+            self.responses
+                .pop_front()
+                .unwrap_or_else(|| Err(TransportError::Failed("no mock response left".to_owned())))
+        }
+    }
+
+    let prs_response = serde_json::json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4999, "limit": 5000, "resetAt": "2027-01-01T01:00:00Z"},
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [
+                        {
+                            "id": "PR_same",
+                            "number": 1,
+                            "title": "Internal branch",
+                            "state": "OPEN",
+                            "url": "https://github.com/org/repo/pull/1",
+                            "baseRefName": "main",
+                            "updatedAt": "2027-01-01T00:00:00Z",
+                            "isCrossRepository": false,
+                            "headRepository": {"nameWithOwner": "org/repo"},
+                            "commits": {"nodes": []}
+                        },
+                        {
+                            "id": "PR_fork",
+                            "number": 2,
+                            "title": "External fork",
+                            "state": "OPEN",
+                            "url": "https://github.com/org/repo/pull/2",
+                            "baseRefName": "main",
+                            "updatedAt": "2027-01-01T00:01:00Z",
+                            "isCrossRepository": true,
+                            "headRepository": {"nameWithOwner": "contrib/repo"},
+                            "commits": {"nodes": []}
+                        },
+                        {
+                            "id": "PR_deleted_fork",
+                            "number": 3,
+                            "title": "Deleted fork",
+                            "state": "OPEN",
+                            "url": "https://github.com/org/repo/pull/3",
+                            "baseRefName": "main",
+                            "updatedAt": "2027-01-01T00:02:00Z",
+                            "isCrossRepository": true,
+                            "headRepository": null,
+                            "commits": {"nodes": []}
+                        },
+                        {
+                            "id": "PR_unknown_missing",
+                            "number": 4,
+                            "title": "Missing origin fields",
+                            "state": "OPEN",
+                            "url": "https://github.com/org/repo/pull/4",
+                            "baseRefName": "main",
+                            "updatedAt": "2027-01-01T00:03:00Z",
+                            "commits": {"nodes": []}
+                        },
+                        {
+                            "id": "PR_null_head_repo",
+                            "number": 5,
+                            "title": "Null head repo despite same-repo flag",
+                            "state": "OPEN",
+                            "url": "https://github.com/org/repo/pull/5",
+                            "baseRefName": "main",
+                            "updatedAt": "2027-01-01T00:04:00Z",
+                            "isCrossRepository": false,
+                            "headRepository": null,
+                            "commits": {"nodes": []}
+                        }
+                    ]
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let queries = Rc::new(RefCell::new(Vec::new()));
+    let transport = RecordingTransport {
+        responses: VecDeque::from([Ok(prs_response)]),
+        queries: Rc::clone(&queries),
+    };
+    let mut connector = GitHubConnector::new(transport, RateBudget::default_at(0));
+    let FetchOutcome::Complete { value: prs, .. } = connector.fetch_open_changes("org", "repo", 0)
+    else {
+        panic!("expected Complete");
+    };
+    assert_eq!(queries.borrow().len(), 1);
+    assert!(
+        queries.borrow()[0].contains("isCrossRepository"),
+        "GraphQL query must request isCrossRepository"
+    );
+    assert!(
+        queries.borrow()[0].contains("headRepository{nameWithOwner}"),
+        "GraphQL query must request headRepository"
+    );
+    assert_eq!(prs.len(), 5);
+
+    assert_eq!(prs[0].origin, ProposalOrigin::SameRepository);
+    assert!(!prs[0].origin.is_untrusted());
+
+    assert_eq!(
+        prs[1].origin,
+        ProposalOrigin::Fork {
+            head_repository: Some("contrib/repo".to_owned()),
+        }
+    );
+    assert!(prs[1].origin.is_untrusted());
+
+    assert_eq!(
+        prs[2].origin,
+        ProposalOrigin::Fork {
+            head_repository: None,
+        }
+    );
+    assert!(prs[2].origin.is_untrusted());
+
+    assert_eq!(prs[3].origin, ProposalOrigin::Unknown);
+    assert!(prs[3].origin.is_untrusted());
+
+    assert_eq!(prs[4].origin, ProposalOrigin::Unknown);
+    assert!(prs[4].origin.is_untrusted());
+
+    // Also verify Connector::list_changed populates ConnectorRecord.origin and to_export_json.
+    let contract_response = serde_json::json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4998, "limit": 5000, "resetAt": "2027-01-01T01:00:00Z"},
+            "viewer": {"id": "U_1", "databaseId": 1, "login": "octocat"},
+            "repository": {
+                "id": "R_1",
+                "nameWithOwner": "org/repo",
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [
+                        {
+                            "id": "PR_c1",
+                            "number": 10,
+                            "title": "Same repo PR",
+                            "state": "OPEN",
+                            "url": "https://github.com/org/repo/pull/10",
+                            "baseRefName": "main",
+                            "headRefOid": "abc",
+                            "updatedAt": "2027-01-01T00:00:00Z",
+                            "isCrossRepository": false,
+                            "headRepository": {"nameWithOwner": "org/repo"},
+                            "repository": {"id": "R_1", "nameWithOwner": "org/repo"}
+                        },
+                        {
+                            "id": "PR_c2",
+                            "number": 11,
+                            "title": "Deleted fork PR",
+                            "state": "OPEN",
+                            "url": "https://github.com/org/repo/pull/11",
+                            "baseRefName": "main",
+                            "headRefOid": "def",
+                            "updatedAt": "2027-01-01T00:01:00Z",
+                            "isCrossRepository": true,
+                            "headRepository": null,
+                            "repository": {"id": "R_1", "nameWithOwner": "org/repo"}
+                        }
+                    ]
+                }
+            }
+        }
+    })
+    .to_string();
+    let contract_queries = Rc::new(RefCell::new(Vec::new()));
+    let mut connector = GitHubConnector::new(
+        RecordingTransport {
+            responses: VecDeque::from([Ok(contract_response)]),
+            queries: Rc::clone(&contract_queries),
+        },
+        RateBudget::default_at(0),
+    );
+    let scope = ConnectorScope {
+        host: "github.com".to_owned(),
+        account: Some("U_1".to_owned()),
+        repository: Some("org/repo".to_owned()),
+    };
+    let FetchOutcome::Complete { value: page, .. } =
+        connector.list_changed(&scope, &ListChangedRequest::default(), 0)
+    else {
+        panic!("expected Complete page");
+    };
+    assert_eq!(contract_queries.borrow().len(), 1);
+    assert!(contract_queries.borrow()[0].contains("isCrossRepository"));
+    assert!(contract_queries.borrow()[0].contains("headRepository { nameWithOwner }"));
+    assert_eq!(page.records[0].origin, Some(ProposalOrigin::SameRepository));
+    assert_eq!(
+        page.records[1].origin,
+        Some(ProposalOrigin::Fork {
+            head_repository: None,
+        })
+    );
+    assert!(page.records[1].origin.as_ref().unwrap().is_untrusted());
+    assert_eq!(
+        page.records[0].to_export_json()["summary"]["origin"],
+        serde_json::json!({"kind": "same_repository", "untrusted": false})
+    );
+    assert_eq!(
+        page.records[1].to_export_json()["summary"]["origin"],
+        serde_json::json!({"kind": "fork", "head_repository": null, "untrusted": true})
+    );
 }

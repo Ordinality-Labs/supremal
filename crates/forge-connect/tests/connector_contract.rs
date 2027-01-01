@@ -895,6 +895,7 @@ impl Connector for Broken {
             repository: Some(REPO.to_owned()),
             renamed_from: None,
             transferred_from: None,
+            origin: None,
             raw_provider: json!({"id":"123"}),
         };
         value.raw_provider = json!("not an object");
@@ -990,4 +991,53 @@ fn run_isolation(provider: Provider) {
         .complete
     );
     assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn export_json_includes_origin_for_proposals_and_omits_for_non_proposals() {
+    let pr_record = ConnectorRecord {
+        provider_id: "PR_1".to_owned(),
+        kind: "pull_request".to_owned(),
+        number: Some(1),
+        title: Some("Fork PR".to_owned()),
+        state: Some("OPEN".to_owned()),
+        url: None,
+        updated_at: None,
+        repository: Some(REPO.to_owned()),
+        renamed_from: None,
+        transferred_from: None,
+        origin: Some(forge_connect::ProposalOrigin::Fork {
+            head_repository: Some("contrib/old".to_owned()),
+        }),
+        raw_provider: json!({"id": "PR_1"}),
+    };
+    let pr_export = pr_record.to_export_json();
+    assert_eq!(
+        pr_export["summary"]["origin"],
+        json!({
+            "kind": "fork",
+            "head_repository": "contrib/old",
+            "untrusted": true
+        })
+    );
+
+    let batch_record = ConnectorRecord {
+        provider_id: "batch-1".to_owned(),
+        kind: "queue_batch".to_owned(),
+        number: Some(1),
+        title: None,
+        state: Some("running".to_owned()),
+        url: None,
+        updated_at: None,
+        repository: Some(REPO.to_owned()),
+        renamed_from: None,
+        transferred_from: None,
+        origin: None,
+        raw_provider: json!({"id": "batch-1"}),
+    };
+    let batch_export = batch_record.to_export_json();
+    assert!(
+        batch_export["summary"].get("origin").is_none(),
+        "non-proposal records must omit summary.origin"
+    );
 }

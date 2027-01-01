@@ -6,8 +6,8 @@ use forge_connect::azure_devops::{
 };
 use forge_connect::{
     ActionResult, AzureDevOpsConnector, CapabilityKind, Connector, ConnectorAction,
-    ConnectorCapabilitySupport, ConnectorScope, FetchOutcome, ListChangedRequest, RecordRef,
-    TransportError,
+    ConnectorCapabilitySupport, ConnectorScope, FetchOutcome, ListChangedRequest, ProposalOrigin,
+    RecordRef, TransportError,
 };
 use forge_core::action::{ActionKind, ActionTarget};
 use serde_json::{Value, json};
@@ -445,4 +445,119 @@ fn live_azure_devops_pr_lifecycle() {
         }
     }
     panic!("did not observe the Azure DevOps pull request complete within 15 minutes");
+}
+
+#[test]
+fn azure_devops_proposal_origin_maps_same_repo_fork_unknown_and_omits_projects() {
+    let prs_url = format!(
+        "{BASE}/_apis/git/repositories/R%C3%A9sum%C3%A9/pullrequests?api-version=7.1&searchCriteria.status=all&$top=100&$skip=0"
+    );
+    let projects_url = "https://dev.azure.com/acme/_apis/projects?api-version=7.1&$top=100";
+    let mut connector = AzureDevOpsConnector::new(Rest(VecDeque::from([
+        reply(
+            prs_url,
+            200,
+            list(vec![
+                // Same-repository PR (no forkSource)
+                json!({
+                    "pullRequestId": 1,
+                    "title": "Internal PR",
+                    "status": "active",
+                    "repository": {"id": "repo-guid-1", "name": "Résumé"}
+                }),
+                // Cross-repository fork PR
+                json!({
+                    "pullRequestId": 2,
+                    "title": "Fork PR",
+                    "status": "active",
+                    "repository": {"id": "repo-guid-1", "name": "Résumé"},
+                    "forkSource": {
+                        "repository": {
+                            "id": "repo-guid-fork",
+                            "name": "fork-repo",
+                            "project": {"name": "ExternalProject"}
+                        }
+                    }
+                }),
+                // Same-repository via matching forkSource.repository.id (case-insensitive GUID)
+                json!({
+                    "pullRequestId": 3,
+                    "title": "Same repo with forkSource",
+                    "status": "active",
+                    "repository": {"id": "repo-guid-1", "name": "Résumé"},
+                    "forkSource": {
+                        "repository": {"id": "REPO-GUID-1", "name": "Résumé"}
+                    }
+                }),
+                // Explicit null forkSource fails closed to Unknown
+                json!({
+                    "pullRequestId": 4,
+                    "title": "Null forkSource",
+                    "status": "active",
+                    "repository": {"id": "repo-guid-1", "name": "Résumé"},
+                    "forkSource": null
+                }),
+                // Null forkSource.repository fails closed to Unknown
+                json!({
+                    "pullRequestId": 5,
+                    "title": "Deleted fork repo",
+                    "status": "active",
+                    "repository": {"id": "repo-guid-1", "name": "Résumé"},
+                    "forkSource": {"repository": null}
+                }),
+                // Missing target repository.id fails closed to Unknown
+                json!({
+                    "pullRequestId": 6,
+                    "title": "Missing target repo id",
+                    "status": "active"
+                }),
+            ]),
+        ),
+        reply(
+            projects_url.to_owned(),
+            200,
+            list(vec![json!({
+                "id": "proj-1",
+                "name": "Project One",
+                "state": "wellFormed"
+            })]),
+        ),
+    ])));
+
+    let page = complete(connector.list_changed(&scope(), &ListChangedRequest::default(), NOW));
+    assert_eq!(page.records.len(), 6);
+
+    assert_eq!(page.records[0].origin, Some(ProposalOrigin::SameRepository));
+    assert!(!page.records[0].origin.as_ref().unwrap().is_untrusted());
+
+    assert_eq!(
+        page.records[1].origin,
+        Some(ProposalOrigin::Fork {
+            head_repository: Some("ExternalProject/fork-repo".to_owned()),
+        })
+    );
+    assert!(page.records[1].origin.as_ref().unwrap().is_untrusted());
+
+    assert_eq!(page.records[2].origin, Some(ProposalOrigin::SameRepository));
+    assert_eq!(page.records[3].origin, Some(ProposalOrigin::Unknown));
+    assert!(page.records[3].origin.as_ref().unwrap().is_untrusted());
+    assert_eq!(page.records[4].origin, Some(ProposalOrigin::Unknown));
+    assert!(page.records[4].origin.as_ref().unwrap().is_untrusted());
+    assert_eq!(page.records[5].origin, Some(ProposalOrigin::Unknown));
+    assert!(page.records[5].origin.as_ref().unwrap().is_untrusted());
+
+    // Non-proposal project records must set origin to None and omit it from export JSON.
+    let mut project_scope = scope();
+    project_scope.repository = None;
+    let projects =
+        complete(connector.list_changed(&project_scope, &ListChangedRequest::default(), NOW));
+    assert_eq!(projects.records.len(), 1);
+    assert_eq!(projects.records[0].kind, "project");
+    assert_eq!(projects.records[0].origin, None);
+    assert!(
+        projects.records[0].to_export_json()["summary"]
+            .get("origin")
+            .is_none(),
+        "non-proposal records must omit summary.origin from export JSON"
+    );
 }

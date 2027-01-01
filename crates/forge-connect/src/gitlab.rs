@@ -16,8 +16,8 @@ use crate::contract::{
 };
 use crate::github::outcome_from_transport;
 use crate::{
-    CheckEntry, FetchOutcome, ProposalRecord, QueueAttemptRecord, RevisionRecord, TransportError,
-    TrunkTip, merge_revisions,
+    CheckEntry, FetchOutcome, ProposalOrigin, ProposalRecord, QueueAttemptRecord, RevisionRecord,
+    TransportError, TrunkTip, merge_revisions,
 };
 
 pub use http::{CurlGitLabTransport, GitLabHttpResponse, GitLabHttpTransport};
@@ -276,7 +276,7 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
             Ok(value) => value,
             Err(error) => return error.outcome(now_ms),
         };
-        let Some(mut proposal) = proposal(&raw_provider) else {
+        let Some(mut proposal) = proposal(&raw_provider, data["id"].as_u64()) else {
             return ReadError::Invalid("invalid merge request summary").outcome(now_ms);
         };
         proposal.account = self.account.as_deref().and_then(AccountId::parse);
@@ -934,6 +934,18 @@ fn owned_field(value: &Value, key: &str) -> Option<String> {
     field(value, key).map(str::to_owned)
 }
 
+fn gitlab_proposal_origin(raw: &Value, project_id: Option<u64>) -> ProposalOrigin {
+    let target_project_id = raw["target_project_id"].as_u64().or(project_id);
+    let source_project_id = raw["source_project_id"].as_u64();
+    match (source_project_id, target_project_id) {
+        (Some(source), Some(target)) if source == target => ProposalOrigin::SameRepository,
+        (Some(_), Some(_)) => ProposalOrigin::Fork {
+            head_repository: field(&raw["source"], "path_with_namespace").map(str::to_owned),
+        },
+        _ => ProposalOrigin::Unknown,
+    }
+}
+
 fn connector_record(
     raw_provider: Value,
     project: &Value,
@@ -950,6 +962,7 @@ fn connector_record(
             (Some((old, _)), Some((new, _))) => !old.eq_ignore_ascii_case(new),
             _ => true,
         };
+    let origin = gitlab_proposal_origin(&raw_provider, project["id"].as_u64());
     Some(ConnectorRecord {
         provider_id: number.to_string(),
         kind: "merge_request".into(),
@@ -961,11 +974,12 @@ fn connector_record(
         repository: Some(repository.into()),
         renamed_from: (moved && !transferred).then(|| selected.to_owned()),
         transferred_from: transferred.then(|| selected.to_owned()),
+        origin: Some(origin),
         raw_provider,
     })
 }
 
-fn proposal(raw: &Value) -> Option<ProposalRecord> {
+fn proposal(raw: &Value, project_id: Option<u64>) -> Option<ProposalRecord> {
     let number = raw["iid"].as_u64()?;
     Some(ProposalRecord {
         account: None,
@@ -976,6 +990,7 @@ fn proposal(raw: &Value) -> Option<ProposalRecord> {
         url: field(raw, "web_url")?.into(),
         base_ref: field(raw, "target_branch")?.into(),
         updated_at: field(raw, "updated_at")?.into(),
+        origin: gitlab_proposal_origin(raw, project_id),
         head_oid: owned_field(raw, "sha").or_else(|| owned_field(&raw["diff_refs"], "head_sha")),
         checks: Vec::new(),
         checks_complete: false,

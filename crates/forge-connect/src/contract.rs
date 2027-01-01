@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use forge_core::action::{ActionKind, ActionPreview};
 use serde_json::{Value, json};
 
-use crate::FetchOutcome;
+use crate::{FetchOutcome, ProposalOrigin, proposal_origin_to_json};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectorScope {
@@ -42,24 +42,31 @@ pub struct ConnectorRecord {
     pub repository: Option<String>,
     pub renamed_from: Option<String>,
     pub transferred_from: Option<String>,
+    pub origin: Option<ProposalOrigin>,
     pub raw_provider: Value,
 }
 
 impl ConnectorRecord {
     pub fn to_export_json(&self) -> Value {
+        let mut summary = json!({
+            "provider_id": self.provider_id,
+            "kind": self.kind,
+            "number": self.number,
+            "title": self.title,
+            "state": self.state,
+            "url": self.url,
+            "updated_at": self.updated_at,
+            "repository": self.repository,
+            "renamed_from": self.renamed_from,
+            "transferred_from": self.transferred_from,
+        });
+        if let Some(origin) = &self.origin
+            && let Some(map) = summary.as_object_mut()
+        {
+            map.insert("origin".to_owned(), proposal_origin_to_json(origin));
+        }
         json!({
-            "summary": {
-                "provider_id": self.provider_id,
-                "kind": self.kind,
-                "number": self.number,
-                "title": self.title,
-                "state": self.state,
-                "url": self.url,
-                "updated_at": self.updated_at,
-                "repository": self.repository,
-                "renamed_from": self.renamed_from,
-                "transferred_from": self.transferred_from,
-            },
+            "summary": summary,
             "raw_provider": self.raw_provider,
         })
     }

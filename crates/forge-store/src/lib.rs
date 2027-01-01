@@ -44,8 +44,10 @@ pub use git_data::BareGitDataStore;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
 pub use records::{
-    ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
-    Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,
+    ActionLogEntry, ActionRecord, CURRENT_VIEW_VERSION, DerivedRecord, GrantRecord, NewAction,
+    NewActionLogEntry, Observation, ObservationInput, ProposalOrigin, RateBudgetRecord, RecordKind,
+    ViewMeta, project_proposal_observation, proposal_origin_from_json, proposal_origin_to_json,
+    proposal_view_origin, sha256_hex,
 };
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
@@ -417,6 +419,24 @@ impl SqliteStore {
     /// Metadata for the currently built derived views, if any.
     pub fn view_meta(&self) -> Result<Option<ViewMeta>, StoreError> {
         read_view_meta(&self.conn)
+    }
+
+    /// Returns `true` when derived views are absent, built with a different
+    /// `view_version` than `expected_view_version`, or behind the latest
+    /// observation sequence number.
+    pub fn views_need_rebuild(&self, expected_view_version: u32) -> Result<bool, StoreError> {
+        let Some(meta) = self.view_meta()? else {
+            return Ok(true);
+        };
+        if meta.view_version != expected_view_version {
+            return Ok(true);
+        }
+        let latest_seq: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM observations",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(meta.last_observation_seq < latest_seq)
     }
 
     /// List all derived view records of a given [`RecordKind`] ordered by ID.
@@ -984,6 +1004,116 @@ mod tests {
         assert_eq!(rows1, rows2);
         assert_eq!(store.list_actions().unwrap().len(), 1);
         assert_eq!(store.list_actions().unwrap()[0].id, "act-1");
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn view_proposals_retains_proposal_origin_and_rebuilds_across_view_version_bump() {
+        let db = temp_db("proposal-origin-view");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        let same_payload = serde_json::json!({
+            "summary": {
+                "provider_id": "PR_1",
+                "kind": "pull_request",
+                "origin": proposal_origin_to_json(&ProposalOrigin::SameRepository),
+            },
+            "raw_provider": {"id": "PR_1"}
+        })
+        .to_string();
+        let fork_payload = serde_json::json!({
+            "summary": {
+                "provider_id": "PR_2",
+                "kind": "pull_request",
+                "origin": proposal_origin_to_json(&ProposalOrigin::Fork {
+                    head_repository: Some("contrib/repo".to_owned()),
+                }),
+            },
+            "raw_provider": {"id": "PR_2"}
+        })
+        .to_string();
+        let deleted_fork_payload = serde_json::json!({
+            "summary": {
+                "provider_id": "PR_3",
+                "kind": "pull_request",
+                "origin": proposal_origin_to_json(&ProposalOrigin::Fork {
+                    head_repository: None,
+                }),
+            },
+            "raw_provider": {"id": "PR_3"}
+        })
+        .to_string();
+        let legacy_payload = serde_json::json!({
+            "summary": {
+                "provider_id": "PR_4",
+                "kind": "pull_request",
+            },
+            "raw_provider": {"id": "PR_4"}
+        })
+        .to_string();
+
+        store
+            .append_observation(&obs("pr/1", &same_payload, 10))
+            .unwrap();
+        store
+            .append_observation(&obs("pr/2", &fork_payload, 20))
+            .unwrap();
+        store
+            .append_observation(&obs("pr/3", &deleted_fork_payload, 30))
+            .unwrap();
+        store
+            .append_observation(&obs("pr/4", &legacy_payload, 40))
+            .unwrap();
+
+        // Simulate a stored v1 projection before the view version bump.
+        let v1_meta = store
+            .rebuild_views(1, |o| {
+                vec![DerivedRecord {
+                    kind: RecordKind::Proposal,
+                    id: o.native_id.clone(),
+                    source_seq: o.seq,
+                    payload: o.payload.clone(),
+                }]
+            })
+            .unwrap();
+        assert_eq!(v1_meta.view_version, 1);
+        assert!(store.views_need_rebuild(CURRENT_VIEW_VERSION).unwrap());
+
+        // Rebuild cleanly to CURRENT_VIEW_VERSION (2) with ProposalOrigin projection.
+        let v2_meta = store
+            .rebuild_views(CURRENT_VIEW_VERSION, |o| {
+                vec![project_proposal_observation(o)]
+            })
+            .unwrap();
+        assert_eq!(v2_meta.view_version, CURRENT_VIEW_VERSION);
+        assert_eq!(v2_meta.view_version, 2);
+        assert!(!store.views_need_rebuild(CURRENT_VIEW_VERSION).unwrap());
+
+        let rows = store.list_view_records(RecordKind::Proposal).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            proposal_view_origin(&rows[0]),
+            ProposalOrigin::SameRepository
+        );
+        assert!(!proposal_view_origin(&rows[0]).is_untrusted());
+        assert_eq!(
+            proposal_view_origin(&rows[1]),
+            ProposalOrigin::Fork {
+                head_repository: Some("contrib/repo".to_owned()),
+            }
+        );
+        assert!(proposal_view_origin(&rows[1]).is_untrusted());
+        assert_eq!(
+            proposal_view_origin(&rows[2]),
+            ProposalOrigin::Fork {
+                head_repository: None,
+            }
+        );
+        assert!(proposal_view_origin(&rows[2]).is_untrusted());
+        assert_eq!(proposal_view_origin(&rows[3]), ProposalOrigin::Unknown);
+        assert!(proposal_view_origin(&rows[3]).is_untrusted());
 
         drop(store);
         cleanup(&db);

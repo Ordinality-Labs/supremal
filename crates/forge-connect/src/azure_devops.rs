@@ -14,7 +14,7 @@ use crate::contract::{
     ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
     ListChangedRequest, RecordRef, denied_read, unsupported_action, valid_identifier,
 };
-use crate::{FetchOutcome, TransportError};
+use crate::{FetchOutcome, ProposalOrigin, TransportError};
 
 pub use evidence::{
     AzureInlineLocation, AzureIteration, AzurePolicyEvaluation, AzurePullRequestEvidence,
@@ -342,6 +342,39 @@ fn identifier(value: &Value, key: &str) -> Option<String> {
         .or_else(|| value[key].as_u64().map(|id| id.to_string()))
 }
 
+fn azure_proposal_origin(raw: &Value) -> ProposalOrigin {
+    let Some(target_repo_id) = identifier(&raw["repository"], "id") else {
+        return ProposalOrigin::Unknown;
+    };
+    match raw.get("forkSource") {
+        None => ProposalOrigin::SameRepository,
+        Some(Value::Object(fork_source)) => {
+            let Some(fork_repo) = fork_source.get("repository").filter(|v| v.is_object()) else {
+                return ProposalOrigin::Unknown;
+            };
+            let Some(fork_repo_id) = identifier(fork_repo, "id") else {
+                return ProposalOrigin::Unknown;
+            };
+            if fork_repo_id.eq_ignore_ascii_case(&target_repo_id) {
+                return ProposalOrigin::SameRepository;
+            }
+            let repo_name = field(fork_repo, "name")
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty());
+            let project_name = field(&fork_repo["project"], "name")
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty());
+            let head_repository = match (project_name, repo_name) {
+                (Some(project), Some(repo)) => Some(format!("{project}/{repo}")),
+                (None, Some(repo)) => Some(repo),
+                _ => None,
+            };
+            ProposalOrigin::Fork { head_repository }
+        }
+        Some(_) => ProposalOrigin::Unknown,
+    }
+}
+
 fn project_record(raw: &Value) -> Option<ConnectorRecord> {
     Some(ConnectorRecord {
         provider_id: identifier(raw, "id")?,
@@ -354,6 +387,7 @@ fn project_record(raw: &Value) -> Option<ConnectorRecord> {
         repository: None,
         renamed_from: None,
         transferred_from: None,
+        origin: None,
         raw_provider: raw.clone(),
     })
 }
@@ -371,6 +405,7 @@ fn pull_record(raw: &Value, scope: &ConnectorScope) -> Option<ConnectorRecord> {
         repository: scope.repository.clone(),
         renamed_from: None,
         transferred_from: None,
+        origin: Some(azure_proposal_origin(raw)),
         raw_provider: raw.clone(),
     })
 }
