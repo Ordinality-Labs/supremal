@@ -19,8 +19,26 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+pull_image() {
+  local image=$1 attempt
+  if docker image inspect "$image" >/dev/null 2>&1; then
+    return 0
+  fi
+  for attempt in 1 2 3; do
+    if docker pull "$image" >&2; then
+      return 0
+    fi
+    if (( attempt < 3 )); then
+      echo "Retrying docker pull $image (attempt $((attempt + 1))/3)..." >&2
+      sleep $((attempt * 5))
+    fi
+  done
+  return 1
+}
+
 start() {
   local binary=$1 image=$2 prefix=$3 container url token port
+  pull_image "$image"
   container=$(docker run --detach --publish 127.0.0.1::3000 \
     --env GITEA__database__DB_TYPE=sqlite3 \
     --env GITEA__security__INSTALL_LOCK=true \
