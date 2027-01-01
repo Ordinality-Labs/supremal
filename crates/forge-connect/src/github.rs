@@ -2240,23 +2240,75 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) {
         return;
     };
     for node in nodes {
+        let kind = node
+            .get("__typename")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let is_status_context = kind.as_deref() == Some("StatusContext")
+            || (kind.is_none() && node.get("name").is_none() && node.get("context").is_some());
+
         // Support both CheckRun (`name`, `status`, `conclusion`) and StatusContext (`context`, `state`).
-        let name = node
-            .get("name")
-            .or_else(|| node.get("context"))
-            .and_then(Value::as_str);
+        let name = if is_status_context {
+            node.get("context").or_else(|| node.get("name"))
+        } else {
+            node.get("name").or_else(|| node.get("context"))
+        }
+        .and_then(Value::as_str);
         let Some(name) = name else {
             continue;
         };
-        let status = node
-            .get("status")
-            .or_else(|| node.get("state"))
+
+        let (status, conclusion) = if is_status_context {
+            let state = node
+                .get("state")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let conclusion = match state.as_deref() {
+                Some("SUCCESS") => Some("SUCCESS".to_owned()),
+                Some("FAILURE") => Some("FAILURE".to_owned()),
+                Some("ERROR") => Some("ERROR".to_owned()),
+                _ => None,
+            };
+            (state, conclusion)
+        } else {
+            let status = node
+                .get("status")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let conclusion = node
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            (status, conclusion)
+        };
+
+        let check_suite = node.get("checkSuite");
+        let app = check_suite.and_then(|cs| cs.get("app"));
+        let app_slug = app
+            .and_then(|a| a.get("slug"))
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
-        let conclusion = node
-            .get("conclusion")
+        let app_id = app
+            .and_then(|a| a.get("id"))
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
+        let workflow = check_suite
+            .and_then(|cs| cs.get("workflowRun"))
+            .and_then(|wr| wr.get("workflow"));
+        let workflow_name = workflow
+            .and_then(|w| w.get("name"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let workflow_path = workflow
+            .and_then(|w| w.get("path"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let creator_login = node
+            .get("creator")
+            .and_then(|c| c.get("login"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+
         out.push(CheckEntry {
             name: name.to_owned(),
             title: node
@@ -2273,6 +2325,12 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) {
                 .get("completedAt")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            kind,
+            app_slug,
+            app_id,
+            workflow_name,
+            workflow_path,
+            creator_login,
         });
     }
 }
@@ -2372,7 +2430,7 @@ fn escape_gql(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name title status conclusion startedAt completedAt} ... on StatusContext{context state}}";
+const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name title status conclusion startedAt completedAt checkSuite{app{slug id} workflowRun{workflow{name path}}}} ... on StatusContext{context state creator{login}}}";
 
 fn trunk_query(owner: &str, repo: &str, branch: &str) -> String {
     format!(

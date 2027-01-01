@@ -621,7 +621,7 @@ impl RateBudget {
 ///
 /// Unfamiliar `status` and `conclusion` strings are kept verbatim so future
 /// GitHub statuses are stored and displayed without dropping or guessing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckEntry {
     pub name: String,
     pub title: Option<String>,
@@ -629,6 +629,18 @@ pub struct CheckEntry {
     pub conclusion: Option<String>,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+    /// Raw provider check node type (for example `"CheckRun"` or `"StatusContext"`).
+    pub kind: Option<String>,
+    /// GitHub App slug from `checkSuite.app.slug` on a `CheckRun`.
+    pub app_slug: Option<String>,
+    /// GitHub App node ID from `checkSuite.app.id` on a `CheckRun`.
+    pub app_id: Option<String>,
+    /// Workflow name from `checkSuite.workflowRun.workflow.name` on a `CheckRun`.
+    pub workflow_name: Option<String>,
+    /// Workflow file path from `checkSuite.workflowRun.workflow.path` on a `CheckRun`.
+    pub workflow_path: Option<String>,
+    /// Creator login from `creator.login` on a `StatusContext`.
+    pub creator_login: Option<String>,
 }
 
 /// A single revision (commit) of a proposal. Replaced revisions are kept with

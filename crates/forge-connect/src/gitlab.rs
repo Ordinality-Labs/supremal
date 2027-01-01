@@ -1059,6 +1059,7 @@ fn check(raw: &Value, fallback_name: Option<&str>) -> Option<CheckEntry> {
         conclusion: conclusion.map(str::to_owned),
         started_at: owned_field(raw, "started_at"),
         completed_at: owned_field(raw, "finished_at"),
+        ..CheckEntry::default()
     })
 }
 

@@ -2,12 +2,12 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use forge_connect::{
-    CheckEntry, DEFAULT_BACKGROUND_REMOTE_FLOOR, DEFAULT_FOREGROUND_REMOTE_FLOOR,
+    BatchOutcome, CheckEntry, DEFAULT_BACKGROUND_REMOTE_FLOOR, DEFAULT_FOREGROUND_REMOTE_FLOOR,
     DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector, GraphQlTransport,
     OPEN_CHANGES_POLL_INTERVAL_MS, REMOTE_LOW_THRESHOLD, RateBudget, RateBudgetKey,
     RateBudgetState, RateBudgetStore, RateLimitSnapshot, RequestPriority, RevisionRecord,
-    TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, parse_rfc3339_ms, stale_from_cache,
-    with_offline_fallback,
+    TRUNK_POLL_INTERVAL_MS, TransportError, classify_batch_jobs, merge_revisions, parse_rfc3339_ms,
+    stale_from_cache, with_offline_fallback,
 };
 
 struct MockTransport {
@@ -401,6 +401,7 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
             conclusion: Some("FAILURE".to_owned()),
             started_at: None,
             completed_at: None,
+            ..CheckEntry::default()
         }],
         checks_complete: true,
     }];
@@ -418,6 +419,7 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
                 conclusion: Some("SUCCESS".to_owned()),
                 started_at: None,
                 completed_at: None,
+                ..CheckEntry::default()
             }],
             checks_complete: true,
         },
@@ -1172,4 +1174,274 @@ fn steady_state_background_polling_stays_above_reserve_floors() {
     assert_eq!(budget.remaining_budget(), 640);
     assert!(budget.can_spend_for(1, RequestPriority::Background, 3_540_000));
     assert!(budget.can_spend_for(1, RequestPriority::History, 3_540_000));
+}
+
+#[test]
+fn queries_request_check_suite_provenance_and_status_context_creator() {
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(trunk_page(Some("trunk-next"))),
+            Ok(check_page("trunk-second", None)),
+            Ok(pr_page(check_rollup("pr-first", Some("pr-next")), None).to_string()),
+            Ok(check_page("pr-second", None)),
+        ]),
+        RateBudget::default_at(0),
+    );
+    assert!(connector.fetch_trunk_tip("o", "r", "main", 0).is_complete());
+    assert!(connector.fetch_open_changes("o", "r", 0).is_complete());
+
+    let queries = connector.into_inner().queries;
+    assert_eq!(queries.len(), 4);
+    for query in &queries {
+        assert!(
+            query.contains("checkSuite{app{slug id} workflowRun{workflow{name path}}}"),
+            "missing checkSuite provenance fields in query: {query}"
+        );
+        assert!(
+            query.contains("... on StatusContext{context state creator{login}}"),
+            "missing StatusContext creator field in query: {query}"
+        );
+    }
+}
+
+#[test]
+fn parses_check_run_provenance_and_handles_null_nested_objects() {
+    let response = serde_json::json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4999, "limit": 5000, "resetAt": "2026-12-31T04:00:00Z"},
+            "repository": {
+                "ref": {
+                    "target": {
+                        "oid": "abc123",
+                        "committedDate": "2026-12-30T10:00:00Z",
+                        "statusCheckRollup": {
+                            "contexts": {
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": [
+                                    {
+                                        "__typename": "CheckRun",
+                                        "name": "ci / unit",
+                                        "title": "All tests passed",
+                                        "status": "COMPLETED",
+                                        "conclusion": "SUCCESS",
+                                        "startedAt": "2026-12-30T10:00:05Z",
+                                        "completedAt": "2026-12-30T10:02:00Z",
+                                        "checkSuite": {
+                                            "app": {
+                                                "slug": "github-actions",
+                                                "id": "MDM6QXBwMTUzNjg="
+                                            },
+                                            "workflowRun": {
+                                                "workflow": {
+                                                    "name": "CI",
+                                                    "path": ".github/workflows/ci.yml"
+                                                }
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "__typename": "CheckRun",
+                                        "name": "standalone-check",
+                                        "status": "COMPLETED",
+                                        "conclusion": "FAILURE",
+                                        "checkSuite": {
+                                            "app": {
+                                                "slug": "third-party-ci",
+                                                "id": "MDM6QXBwOTk5"
+                                            },
+                                            "workflowRun": null
+                                        }
+                                    },
+                                    {
+                                        "__typename": "CheckRun",
+                                        "name": "null-suite-check",
+                                        "status": "IN_PROGRESS",
+                                        "conclusion": null,
+                                        "checkSuite": null
+                                    },
+                                    {
+                                        "__typename": "CheckRun",
+                                        "name": "null-app-and-workflow",
+                                        "status": "COMPLETED",
+                                        "conclusion": "NEUTRAL",
+                                        "checkSuite": {
+                                            "app": null,
+                                            "workflowRun": {
+                                                "workflow": null
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(response)]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete { value, .. } = connector.fetch_trunk_tip("o", "r", "main", 1_000)
+    else {
+        panic!("expected Complete trunk tip");
+    };
+    assert_eq!(value.checks.len(), 4);
+
+    let full = &value.checks[0];
+    assert_eq!(full.name, "ci / unit");
+    assert_eq!(full.kind.as_deref(), Some("CheckRun"));
+    assert_eq!(full.status.as_deref(), Some("COMPLETED"));
+    assert_eq!(full.conclusion.as_deref(), Some("SUCCESS"));
+    assert_eq!(full.app_slug.as_deref(), Some("github-actions"));
+    assert_eq!(full.app_id.as_deref(), Some("MDM6QXBwMTUzNjg="));
+    assert_eq!(full.workflow_name.as_deref(), Some("CI"));
+    assert_eq!(
+        full.workflow_path.as_deref(),
+        Some(".github/workflows/ci.yml")
+    );
+    assert_eq!(full.creator_login, None);
+
+    let standalone = &value.checks[1];
+    assert_eq!(standalone.kind.as_deref(), Some("CheckRun"));
+    assert_eq!(standalone.app_slug.as_deref(), Some("third-party-ci"));
+    assert_eq!(standalone.app_id.as_deref(), Some("MDM6QXBwOTk5"));
+    assert_eq!(standalone.workflow_name, None);
+    assert_eq!(standalone.workflow_path, None);
+    assert_eq!(standalone.creator_login, None);
+
+    let null_suite = &value.checks[2];
+    assert_eq!(null_suite.kind.as_deref(), Some("CheckRun"));
+    assert_eq!(null_suite.app_slug, None);
+    assert_eq!(null_suite.app_id, None);
+    assert_eq!(null_suite.workflow_name, None);
+    assert_eq!(null_suite.workflow_path, None);
+
+    let null_inner = &value.checks[3];
+    assert_eq!(null_inner.kind.as_deref(), Some("CheckRun"));
+    assert_eq!(null_inner.app_slug, None);
+    assert_eq!(null_inner.app_id, None);
+    assert_eq!(null_inner.workflow_name, None);
+    assert_eq!(null_inner.workflow_path, None);
+}
+
+#[test]
+fn normalizes_status_context_states_preserves_unknowns_and_parses_creator() {
+    let response = serde_json::json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4999, "limit": 5000, "resetAt": "2026-12-31T04:00:00Z"},
+            "repository": {
+                "ref": {
+                    "target": {
+                        "oid": "def456",
+                        "committedDate": "2026-12-30T10:00:00Z",
+                        "statusCheckRollup": {
+                            "contexts": {
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": [
+                                    {
+                                        "__typename": "StatusContext",
+                                        "context": "ci/pass",
+                                        "state": "SUCCESS",
+                                        "creator": {"login": "ci-bot"}
+                                    },
+                                    {
+                                        "__typename": "StatusContext",
+                                        "context": "ci/fail",
+                                        "state": "FAILURE",
+                                        "creator": {"login": "ci-bot"}
+                                    },
+                                    {
+                                        "__typename": "StatusContext",
+                                        "context": "ci/error",
+                                        "state": "ERROR",
+                                        "creator": null
+                                    },
+                                    {
+                                        "__typename": "StatusContext",
+                                        "context": "ci/pending",
+                                        "state": "PENDING",
+                                        "creator": {"login": "ci-bot"}
+                                    },
+                                    {
+                                        "__typename": "StatusContext",
+                                        "context": "ci/expected",
+                                        "state": "EXPECTED",
+                                        "creator": {"login": "ci-bot"}
+                                    },
+                                    {
+                                        "__typename": "StatusContext",
+                                        "context": "ci/future",
+                                        "state": "FUTURE_STATUS_STATE",
+                                        "creator": {"login": "future-bot"}
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(response)]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete { value, .. } = connector.fetch_trunk_tip("o", "r", "main", 1_000)
+    else {
+        panic!("expected Complete trunk tip");
+    };
+    assert_eq!(value.checks.len(), 6);
+
+    let expected = [
+        ("ci/pass", "SUCCESS", Some("SUCCESS"), Some("ci-bot")),
+        ("ci/fail", "FAILURE", Some("FAILURE"), Some("ci-bot")),
+        ("ci/error", "ERROR", Some("ERROR"), None),
+        ("ci/pending", "PENDING", None, Some("ci-bot")),
+        ("ci/expected", "EXPECTED", None, Some("ci-bot")),
+        ("ci/future", "FUTURE_STATUS_STATE", None, Some("future-bot")),
+    ];
+
+    for (check, (name, raw_state, conclusion, creator)) in value.checks.iter().zip(expected) {
+        assert_eq!(check.name, name);
+        assert_eq!(check.kind.as_deref(), Some("StatusContext"));
+        assert_eq!(check.status.as_deref(), Some(raw_state));
+        assert_eq!(check.conclusion.as_deref(), conclusion);
+        assert_eq!(check.creator_login.as_deref(), creator);
+        assert_eq!(check.app_slug, None);
+        assert_eq!(check.app_id, None);
+        assert_eq!(check.workflow_name, None);
+        assert_eq!(check.workflow_path, None);
+    }
+
+    // Completed StatusContext checks classify as Passed/Failed rather than Pending.
+    assert_eq!(
+        classify_batch_jobs(&value.checks[0..1]).3,
+        BatchOutcome::Passed
+    );
+    assert_eq!(
+        classify_batch_jobs(&value.checks[1..2]).3,
+        BatchOutcome::Failed
+    );
+    assert_eq!(
+        classify_batch_jobs(&value.checks[2..3]).3,
+        BatchOutcome::Failed
+    );
+    assert_eq!(
+        classify_batch_jobs(&value.checks[3..4]).3,
+        BatchOutcome::Pending
+    );
+    assert_eq!(
+        classify_batch_jobs(&value.checks[4..5]).3,
+        BatchOutcome::Pending
+    );
+    assert_eq!(
+        classify_batch_jobs(&value.checks[5..6]).3,
+        BatchOutcome::Pending
+    );
 }

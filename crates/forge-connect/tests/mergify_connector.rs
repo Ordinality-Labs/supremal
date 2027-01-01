@@ -147,6 +147,7 @@ fn breaking_batches_show_linux_static_and_automation_skipped() {
                 conclusion: c["conclusion"].as_str().map(ToOwned::to_owned),
                 started_at: None,
                 completed_at: None,
+                ..CheckEntry::default()
             })
             .collect();
         let (_ran, failed, skipped, outcome) = classify_batch_jobs(&checks);
@@ -166,6 +167,7 @@ fn cancelled_jobs_count_as_run_but_not_as_batch_failures() {
         conclusion: Some(conclusion.to_owned()),
         started_at: None,
         completed_at: None,
+        ..CheckEntry::default()
     };
     let cancelled = check("cancelled", "CANCELLED");
     let (ran, failed, _, outcome) =
@@ -196,6 +198,7 @@ fn parses_batch_members_and_stack_and_preserves_unknown_dequeue_reasons() {
             conclusion: Some("NEUTRAL".to_owned()),
             started_at: Some("2026-12-30T01:00:00Z".to_owned()),
             completed_at: Some("2026-12-30T01:10:00Z".to_owned()),
+            ..CheckEntry::default()
         },
         Some(4631),
     )
@@ -221,4 +224,44 @@ fn recorded_window_reference_has_941_batches_and_659_failed() {
         serde_json::from_str(&fixture("ordinality-2026-12-28", "expected.json")).unwrap();
     assert_eq!(expected["queue"]["batches"].as_u64(), Some(941));
     assert_eq!(expected["queue"]["failed"].as_u64(), Some(659));
+}
+
+#[test]
+fn classifies_status_context_checks_by_normalized_conclusion() {
+    let status_check = |name: &str, state: &str, conclusion: Option<&str>| CheckEntry {
+        name: name.to_owned(),
+        status: Some(state.to_owned()),
+        conclusion: conclusion.map(ToOwned::to_owned),
+        kind: Some("StatusContext".to_owned()),
+        creator_login: Some("ci-bot".to_owned()),
+        ..CheckEntry::default()
+    };
+
+    let (ran, failed, skipped, outcome) =
+        classify_batch_jobs(&[status_check("ci/legacy", "SUCCESS", Some("SUCCESS"))]);
+    assert_eq!(ran, vec!["ci/legacy"]);
+    assert!(failed.is_empty());
+    assert!(skipped.is_empty());
+    assert_eq!(outcome, BatchOutcome::Passed);
+
+    let (ran, failed, _, outcome) =
+        classify_batch_jobs(&[status_check("ci/legacy", "FAILURE", Some("FAILURE"))]);
+    assert_eq!(ran, vec!["ci/legacy"]);
+    assert_eq!(failed, vec!["ci/legacy"]);
+    assert_eq!(outcome, BatchOutcome::Failed);
+
+    let (ran, failed, _, outcome) =
+        classify_batch_jobs(&[status_check("ci/legacy", "ERROR", Some("ERROR"))]);
+    assert_eq!(ran, vec!["ci/legacy"]);
+    assert_eq!(failed, vec!["ci/legacy"]);
+    assert_eq!(outcome, BatchOutcome::Failed);
+
+    for non_terminal in ["PENDING", "EXPECTED", "FUTURE_CUSTOM_STATE"] {
+        let (ran, failed, skipped, outcome) =
+            classify_batch_jobs(&[status_check("ci/legacy", non_terminal, None)]);
+        assert!(ran.is_empty());
+        assert!(failed.is_empty());
+        assert!(skipped.is_empty());
+        assert_eq!(outcome, BatchOutcome::Pending);
+    }
 }

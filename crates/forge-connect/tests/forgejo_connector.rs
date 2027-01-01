@@ -436,6 +436,7 @@ fn revisions_keep_force_pushed_heads_and_distinguish_ancestors() {
             conclusion: None,
             started_at: None,
             completed_at: None,
+            ..forge_connect::CheckEntry::default()
         }],
         checks_complete: true,
     };
