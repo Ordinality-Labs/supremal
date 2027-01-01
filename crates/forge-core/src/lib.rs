@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod account;
 pub mod action;
 pub mod auth;
+pub mod authority_switch;
 pub mod batch_rehearsal;
 pub mod budget;
 pub mod check_class;
