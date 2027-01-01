@@ -563,3 +563,175 @@ fn scheduled_backups_retention_and_tested_restore_tracking() {
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&backups);
 }
+
+#[test]
+fn export_redacts_tokens_in_free_text_and_json_columns() {
+    let src = temp_dir("redact-src");
+    let bundle = temp_dir("redact-bundle");
+    let dst = temp_dir("redact-dst");
+
+    let db_path = src.join("supremal.db");
+    let mut store = SqliteStore::open(&db_path).unwrap();
+
+    // Dynamically construct synthetic tokens so static scanners do not treat test fixtures as live credentials.
+    let gh_tok = format!("{}{}", "ghp_", "ExportRedactionFixture0123456789abcd");
+    let gl_tok = format!("{}{}", "glpat-", "ExportRedactionFixture0123456789");
+    let bearer_tok = format!("{} {}", "Bearer", "export.redaction.fixture.token.42");
+    let truncated_pem = format!("-----{} RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA", "BEGIN");
+
+    let obs_payload = serde_json::json!({
+        "kind": "pr_comment",
+        "body": format!("leaked {gh_tok} and {truncated_pem}"),
+        "number": 7
+    })
+    .to_string();
+    let expected_obs_digest = sha256_hex(obs_payload.as_bytes());
+    store
+        .append_observation(&obs("obs-redact-1", 1_700_000_001_000, &obs_payload))
+        .unwrap();
+
+    let action_payload = serde_json::json!({
+        "kind": "sync",
+        "header": format!("token={gl_tok}")
+    })
+    .to_string();
+    let action_outcome = serde_json::json!({
+        "ok": false,
+        "error": format!("upstream rejected {bearer_tok}")
+    })
+    .to_string();
+    store
+        .record_action(&NewAction {
+            id: "act-redact-1".into(),
+            idempotency_key: "idem-redact-1".into(),
+            action_class: "local_write".into(),
+            state: "failed".into(),
+            actor: "human:daniel".into(),
+            account: "acct-1".into(),
+            grant_id: None,
+            claim_id: None,
+            payload: action_payload,
+            outcome: Some(action_outcome),
+            created_at_ms: 1_700_000_001_000,
+            updated_at_ms: 1_700_000_002_000,
+        })
+        .unwrap();
+
+    store
+        .append_action_log(&NewActionLogEntry {
+            action_id: "act-redact-1".into(),
+            idempotency_key: "idem-redact-1".into(),
+            event_kind: "failed".into(),
+            state: "failed".into(),
+            initiator: "human:daniel".into(),
+            agent: None,
+            executor: "local".into(),
+            account: "acct-1".into(),
+            grant_id: None,
+            detail: format!("http 401 with {gh_tok} and {bearer_tok}"),
+            created_at_ms: 1_700_000_002_000,
+        })
+        .unwrap();
+
+    store
+        .save_credential_ref(&CredentialRef {
+            id: "cred-redact-1".into(),
+            provider: Provider::GitLab,
+            instance: "gitlab.com".into(),
+            provider_user_id: "uid-77".into(),
+            login: "ci-bot".into(),
+            scopes: "api".into(),
+            store_backend: "os-keyring".into(),
+            status: CredentialStatus::Revoked,
+            expires_at_ms: None,
+            created_at_ms: 1_700_000_003_000,
+            updated_at_ms: 1_700_000_003_000,
+        })
+        .unwrap();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "UPDATE credential_refs SET status_message = ?1 WHERE id = 'cred-redact-1'",
+        rusqlite::params![format!("revoked {gl_tok} ({bearer_tok})")],
+    )
+    .unwrap();
+    drop(conn);
+
+    let source = ExportSource::from_data_root(&src);
+    let live_inventory = compute_inventory(&source).unwrap();
+    export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+
+    // No raw token bytes may appear anywhere in the bundle directory.
+    for needle in [&gh_tok, &gl_tok, &bearer_tok, &truncated_pem] {
+        assert!(
+            !dir_contains_bytes(&bundle, needle.as_bytes()),
+            "raw token leaked into export bundle"
+        );
+    }
+
+    // Verify exported JSONL records have [REDACTED] and preserve valid JSON payloads.
+    let read_first_row = |rel: &str| -> serde_json::Value {
+        let content = fs::read_to_string(bundle.join(rel)).unwrap();
+        let line = content.lines().next().expect("expected exported row");
+        serde_json::from_str(line).unwrap()
+    };
+
+    let obs_row = read_first_row("records/observations.jsonl");
+    assert_eq!(obs_row["payload_digest"], expected_obs_digest);
+    let obs_json: serde_json::Value =
+        serde_json::from_str(obs_row["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(obs_json["body"], "leaked [REDACTED] and [REDACTED]");
+    assert_eq!(obs_json["number"], 7);
+
+    let action_row = read_first_row("records/actions.jsonl");
+    let action_payload_json: serde_json::Value =
+        serde_json::from_str(action_row["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(action_payload_json["header"], "token=[REDACTED]");
+    let action_outcome_json: serde_json::Value =
+        serde_json::from_str(action_row["outcome"].as_str().unwrap()).unwrap();
+    assert_eq!(action_outcome_json["error"], "upstream rejected [REDACTED]");
+
+    let log_row = read_first_row("records/action_log.jsonl");
+    assert_eq!(log_row["detail"], "http 401 with [REDACTED] and [REDACTED]");
+
+    let cred_row = read_first_row("records/credential_refs.jsonl");
+    assert_eq!(
+        cred_row["status_message"],
+        "revoked [REDACTED] ([REDACTED])"
+    );
+
+    // Bundle verification and offline restore must succeed cleanly.
+    let verified = verify_bundle(&bundle).unwrap();
+    assert_eq!(verified.counts, live_inventory);
+
+    let report = restore_bundle(&bundle, &dst).unwrap();
+    assert!(report.inventory_matched);
+    assert_eq!(report.inventory, live_inventory);
+
+    let restored_conn = rusqlite::Connection::open(dst.join("supremal.db")).unwrap();
+    let (restored_digest, restored_payload): (String, String) = restored_conn
+        .query_row(
+            "SELECT payload_digest, payload FROM observations WHERE native_id = 'obs-redact-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(restored_digest, expected_obs_digest);
+    let restored_obs_json: serde_json::Value = serde_json::from_str(&restored_payload).unwrap();
+    assert_eq!(
+        restored_obs_json["body"],
+        "leaked [REDACTED] and [REDACTED]"
+    );
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&dst);
+}

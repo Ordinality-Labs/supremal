@@ -580,8 +580,13 @@ impl SqliteStore {
 
     pub fn count_grant_actions_since(&self, id: &str, since_ms: i64) -> Result<u64, StoreError> {
         let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM action_log
-              WHERE grant_id = ?1 AND state = 'sending' AND created_at_ms > ?2",
+            "SELECT COUNT(DISTINCT al.action_id)
+               FROM action_log AS al
+               JOIN actions AS a ON a.id = al.action_id
+              WHERE al.grant_id = ?1
+                AND al.state = 'sending'
+                AND al.created_at_ms > ?2
+                AND a.state IN ('sending', 'unconfirmed', 'confirmed')",
             params![id, since_ms],
             |row| row.get(0),
         )?;
@@ -1393,6 +1398,156 @@ mod tests {
         assert!(reader.integrity_check().unwrap());
 
         drop(reader);
+        drop(store);
+        cleanup(&db);
+    }
+
+    fn log_entry(
+        action_id: &str,
+        grant_id: &str,
+        state: &str,
+        created_at_ms: i64,
+    ) -> NewActionLogEntry {
+        NewActionLogEntry {
+            action_id: action_id.to_owned(),
+            idempotency_key: format!("idem-{action_id}"),
+            event_kind: state.to_owned(),
+            state: state.to_owned(),
+            initiator: "person".to_owned(),
+            agent: Some("agent".to_owned()),
+            executor: "local-process".to_owned(),
+            account: "acct-1".to_owned(),
+            grant_id: Some(grant_id.to_owned()),
+            detail: state.to_owned(),
+            created_at_ms,
+        }
+    }
+
+    fn record_sending_action(
+        store: &mut SqliteStore,
+        action_id: &str,
+        grant_id: &str,
+        created_at_ms: i64,
+    ) {
+        let action = NewAction {
+            id: action_id.to_owned(),
+            idempotency_key: format!("idem-{action_id}"),
+            action_class: "A1".to_owned(),
+            state: "sending".to_owned(),
+            actor: "agent".to_owned(),
+            account: "acct-1".to_owned(),
+            grant_id: Some(grant_id.to_owned()),
+            claim_id: None,
+            payload: "{}".to_owned(),
+            outcome: None,
+            created_at_ms,
+            updated_at_ms: created_at_ms,
+        };
+        store
+            .record_action_with_log(
+                &action,
+                &log_entry(action_id, grant_id, "sending", created_at_ms),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn count_grant_actions_since_filters_by_current_state_and_deduplicates_retries() {
+        let db = temp_db("grant-rate-limit-count");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        // Active states: sending, unconfirmed, confirmed.
+        record_sending_action(&mut store, "act-sending", "grant-1", 100);
+
+        record_sending_action(&mut store, "act-unconfirmed", "grant-1", 101);
+        store
+            .update_action_state(
+                "sending",
+                Some("reply lost"),
+                &log_entry("act-unconfirmed", "grant-1", "unconfirmed", 102),
+            )
+            .unwrap();
+
+        // Retried action: sending -> unconfirmed -> not_sent -> sending -> confirmed.
+        // Multiple sending rows for the same action_id must be counted once.
+        record_sending_action(&mut store, "act-confirmed-retry", "grant-1", 103);
+        store
+            .update_action_state(
+                "sending",
+                Some("reply lost"),
+                &log_entry("act-confirmed-retry", "grant-1", "unconfirmed", 104),
+            )
+            .unwrap();
+        store
+            .update_action_state(
+                "unconfirmed",
+                Some("absent"),
+                &log_entry("act-confirmed-retry", "grant-1", "not_sent", 105),
+            )
+            .unwrap();
+        store
+            .update_action_state(
+                "not_sent",
+                None,
+                &log_entry("act-confirmed-retry", "grant-1", "sending", 106),
+            )
+            .unwrap();
+        store
+            .update_action_state(
+                "sending",
+                Some("ok"),
+                &log_entry("act-confirmed-retry", "grant-1", "confirmed", 107),
+            )
+            .unwrap();
+
+        // Excluded states: not_sent and superseded.
+        record_sending_action(&mut store, "act-not-sent", "grant-1", 108);
+        store
+            .update_action_state(
+                "sending",
+                Some("reply lost"),
+                &log_entry("act-not-sent", "grant-1", "unconfirmed", 109),
+            )
+            .unwrap();
+        store
+            .update_action_state(
+                "unconfirmed",
+                Some("absent"),
+                &log_entry("act-not-sent", "grant-1", "not_sent", 110),
+            )
+            .unwrap();
+
+        record_sending_action(&mut store, "act-superseded", "grant-1", 111);
+        store
+            .update_action_state(
+                "sending",
+                Some("reply lost"),
+                &log_entry("act-superseded", "grant-1", "unconfirmed", 112),
+            )
+            .unwrap();
+        store
+            .update_action_state(
+                "unconfirmed",
+                Some("absent"),
+                &log_entry("act-superseded", "grant-1", "not_sent", 113),
+            )
+            .unwrap();
+        store
+            .update_action_state(
+                "not_sent",
+                Some("revision changed"),
+                &log_entry("act-superseded", "grant-1", "superseded", 114),
+            )
+            .unwrap();
+
+        // Outside time window and different grant must not be counted.
+        record_sending_action(&mut store, "act-old", "grant-1", 50);
+        record_sending_action(&mut store, "act-other-grant", "grant-2", 115);
+
+        assert_eq!(store.count_grant_actions_since("grant-1", 50).unwrap(), 3);
+        assert_eq!(store.count_grant_actions_since("grant-1", 100).unwrap(), 2);
+        assert_eq!(store.count_grant_actions_since("grant-2", 50).unwrap(), 1);
+
         drop(store);
         cleanup(&db);
     }
