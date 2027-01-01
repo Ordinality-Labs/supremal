@@ -368,7 +368,7 @@ mod tests {
     #[test]
     fn human_can_resume_without_releasing_the_service_writer() {
         let db = crate::tests::temp_db("resume-service-writer");
-        let store = SqliteStore::open(&db).unwrap();
+        let store = SqliteStore::open_for_test(&db).unwrap();
         SqliteStore::stop_at_path(&db, 42, "operator", "test")
             .unwrap()
             .unwrap();
@@ -429,7 +429,7 @@ mod tests {
     #[test]
     fn locked_sqlite_defers_cleanup_but_never_reenables_automation() {
         let db = crate::tests::temp_db("locked-stop");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         let tx = store
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -444,7 +444,7 @@ mod tests {
         drop(tx);
         assert!(store.is_automation_stopped().unwrap());
         drop(store);
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         assert!(store.is_automation_stopped().unwrap());
         let reason: String = store
             .conn
@@ -461,7 +461,7 @@ mod tests {
     #[test]
     fn a_revoked_claim_cannot_reappear_after_view_rebuild_and_resume() {
         let db = crate::tests::temp_db("revoked-claim");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         let add = |store: &mut SqliteStore, payload: &str| {
             store
                 .append_observation(&ObservationInput {

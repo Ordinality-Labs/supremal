@@ -232,12 +232,17 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
             false,
         )
     } else if decision.step == NextStep::Unknown {
+        let summary = if decision.do_not_push {
+            "The current reason is unknown; refresh the evidence before acting. Do not push; pushing loses its place in the queue."
+        } else {
+            "The current reason is unknown; refresh the evidence before acting."
+        };
         (
             decision.step,
             decision.reason_code,
             "unknown",
-            "The current reason is unknown; refresh the evidence before acting.".into(),
-            false,
+            summary.into(),
+            decision.do_not_push,
         )
     } else {
         let next = match decision.step {
@@ -412,5 +417,73 @@ mod tests {
         assert_eq!(result.queue_secs, 4);
         assert_eq!(result.total_secs, 11);
         assert_eq!(result.unknown_secs, 0);
+    }
+
+    #[test]
+    fn queued_unknown_states_preserve_push_hold_and_warning() {
+        let base = ChangeEvidence {
+            as_of_ms: 10,
+            timeline: vec![entry("current", 1, 0, TimelineKind::Revision)],
+            observations: vec![RevisionObservation {
+                oid: "current",
+                timestamp_ms: 2,
+                sequence: 1,
+                fact: RevisionFact::QueueAttempt {
+                    batch: 51,
+                    active: true,
+                },
+            }],
+            ..ChangeEvidence::default()
+        };
+
+        let mut stale = base.clone();
+        stale.stale = true;
+        let stale_result = explain_change(stale);
+        assert_eq!(stale_result.step, NextStep::Unknown);
+        assert_eq!(stale_result.reason_code, "data_missing_or_stale");
+        assert!(stale_result.do_not_push);
+        assert!(stale_result.summary.contains("Do not push"));
+
+        let mut uncompared_failure = base.clone();
+        uncompared_failure.observations.push(RevisionObservation {
+            oid: "current",
+            timestamp_ms: 3,
+            sequence: 2,
+            fact: RevisionFact::Check {
+                name: "test",
+                failed: true,
+                trunk_passes: None,
+            },
+        });
+        let uncompared_result = explain_change(uncompared_failure);
+        assert_eq!(uncompared_result.step, NextStep::Unknown);
+        assert_eq!(uncompared_result.reason_code, "data_missing_or_stale");
+        assert!(uncompared_result.do_not_push);
+        assert!(uncompared_result.summary.contains("Do not push"));
+
+        let mut landed = base;
+        landed.stale = true;
+        landed.incident_open = true;
+        landed.landed_ms = Some(9);
+        let landed_result = explain_change(landed);
+        assert_eq!(landed_result.reason_code, "landed");
+        assert!(!landed_result.do_not_push);
+        assert_eq!(
+            landed_result.summary,
+            "This change has landed; no action is needed."
+        );
+
+        let unqueued_stale = explain_change(ChangeEvidence {
+            as_of_ms: 10,
+            stale: true,
+            timeline: vec![entry("current", 1, 0, TimelineKind::Revision)],
+            ..ChangeEvidence::default()
+        });
+        assert_eq!(unqueued_stale.step, NextStep::Unknown);
+        assert!(!unqueued_stale.do_not_push);
+        assert_eq!(
+            unqueued_stale.summary,
+            "The current reason is unknown; refresh the evidence before acting."
+        );
     }
 }

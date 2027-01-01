@@ -184,5 +184,57 @@ fn invalid_usage_and_missing_trunk_input_have_structured_errors() {
         .output()
         .unwrap();
     assert!(default.status.success());
-    assert!(fixture.0.join(".supremal/supremal.db").exists());
+    let default_envelope: Value = serde_json::from_slice(&default.stdout).unwrap();
+    assert_eq!(default_envelope["data"], json!([]));
+    assert!(!fixture.0.join(".supremal/supremal.db").exists());
+}
+
+#[test]
+fn runner_list_reads_missing_readonly_and_writer_locked_databases() {
+    let fixture = Fixture::new();
+    let db = fixture.0.join("runner.db");
+
+    assert_eq!(fixture.run(&["list"], 0), json!([]));
+    assert!(!db.exists());
+
+    fixture.run(
+        &["register", "r1", "untrusted", "linux", "x86_64", "cargo"],
+        0,
+    );
+
+    let writer = forge_store::SqliteStore::open(&db).unwrap();
+    assert_eq!(fixture.run(&["list"], 0)[0]["id"], "r1");
+    drop(writer);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(&db).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&db, perms).unwrap();
+    }
+    assert_eq!(fixture.run(&["list"], 0)[0]["id"], "r1");
+    for suffix in ["", "-wal", "-shm"] {
+        let mut candidate = db.as_os_str().to_os_string();
+        candidate.push(suffix);
+        let candidate = PathBuf::from(candidate);
+        if candidate.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&candidate, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            #[cfg(not(unix))]
+            {
+                let mut perms = fs::metadata(&candidate).unwrap().permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                fs::set_permissions(&candidate, perms).unwrap();
+            }
+        }
+    }
 }

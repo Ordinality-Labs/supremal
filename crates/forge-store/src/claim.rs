@@ -45,6 +45,12 @@ impl SqliteStore {
         let path = path.as_ref();
         Ok(ClaimStore(Self::open_transactional(path)?, path.to_owned()))
     }
+
+    /// Open claims read-only without acquiring the writer lock or creating files.
+    pub fn open_claims_readonly(path: impl AsRef<Path>) -> Result<ClaimStore, StoreError> {
+        let store = Self::open_readonly(path)?;
+        Ok(ClaimStore(store.conn, store.path))
+    }
 }
 
 impl ClaimStore {
@@ -76,6 +82,7 @@ impl ClaimStore {
         delegation.validate_issue(issuer, now_ms)?;
         let mut delegation = delegation.clone();
         delegation.work.repository = delegation.work.normalized_repository();
+        delegation.work.target = delegation.work.normalized_target();
         if tx.execute(
             "INSERT INTO delegations
              (id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms, max_attempts)
@@ -116,11 +123,13 @@ impl ClaimStore {
         }
         let mut work = work.clone();
         work.repository = work.normalized_repository();
+        work.target = work.normalized_target();
         let record = read_delegation(&tx, delegation_id)?;
         let record = record.as_ref().map(|r| (&r.delegation, r.attempts_used));
+        let expires_at_ms = expiry.min(authorize_agent(actor, &work, record, now)?);
         let held = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM claims WHERE scope = ?1 AND repository = ?2
-             AND target = ?3 AND expires_at_ms > ?4
+             AND lower(trim(target, char(9, 10, 11, 12, 13, 32))) = ?3 AND expires_at_ms > ?4
              AND (scope = 'incident' OR (owner = ?5 AND owner_role = 'agent')))",
             params![
                 work.scope.as_str(),
@@ -131,23 +140,23 @@ impl ClaimStore {
             ],
             |row| row.get(0),
         )?;
-        let (active_repairs, attempts) =
-            if work.scope == Scope::Incident {
-                let active = tx.query_row(
-                    "SELECT count(*) FROM claims WHERE scope = 'incident' AND expires_at_ms > ?1",
-                    [now],
-                    |row| row.get(0),
-                )?;
-                let attempts = tx.query_row(
-                "SELECT attempts FROM incident_attempts WHERE repository = ?1 AND target = ?2",
-                params![work.repository, work.target], |row| row.get(0),
-            ).optional()?.unwrap_or(0);
-                (active, attempts)
-            } else {
-                (0, 0)
-            };
+        let (active_repairs, attempts) = if work.scope == Scope::Incident {
+            let active = tx.query_row(
+                "SELECT count(*) FROM claims WHERE scope = 'incident' AND expires_at_ms > ?1",
+                [now],
+                |row| row.get(0),
+            )?;
+            let attempts: i64 = tx.query_row(
+                "SELECT COALESCE(SUM(attempts), 0) FROM incident_attempts
+                 WHERE repository = ?1 AND lower(trim(target, char(9, 10, 11, 12, 13, 32))) = ?2",
+                params![work.repository, work.target],
+                |row| row.get(0),
+            )?;
+            (active, u32::try_from(attempts.max(0)).unwrap_or(u32::MAX))
+        } else {
+            (0, 0)
+        };
         check_claim_limits(work.scope, held, active_repairs, attempts)?;
-        let expires_at_ms = expiry.min(authorize_agent(actor, &work, record, now)?);
         tx.execute(
             "INSERT INTO claims (scope, repository, target, owner, owner_role, delegation_id,
              expires_at_ms, heartbeat_at_ms) VALUES (?1, ?2, ?3, ?4, 'agent', ?5, ?6, ?7)",
@@ -558,6 +567,164 @@ mod tests {
     }
 
     #[test]
+    fn legacy_target_spelling_still_holds_the_normalized_incident_lock() {
+        let temp = TestDb::new("legacy-claim-target");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let target = work(Scope::Incident, "inc-42");
+        let a = agent("a");
+        let b = agent("b");
+        let da = issue(&mut store, a, &target, 3);
+        let db = issue(&mut store, b, &target, 3);
+        let first = store.claim(a, &target, &da, 10, || 1).unwrap();
+        // Simulate the spelling persisted by the pre-normalization version.
+        store
+            .0
+            .execute(
+                "UPDATE claims SET target = ' INC-42 ' WHERE id = ?1",
+                [first.id],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.claim(b, &target, &db, 10, || 2),
+            Err(ClaimError::Refused(Refusal::Held))
+        ));
+    }
+
+    #[test]
+    fn upgrade_preserves_legacy_incident_lock_and_colliding_attempt_budgets() {
+        let temp = TestDb::new("legacy-claim-upgrade");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let target = work(Scope::Incident, "inc-42");
+        let a = agent("a");
+        let b = agent("b");
+        let da = issue(&mut store, a, &target, 3);
+        let db = issue(&mut store, b, &target, 3);
+        let first = store.claim(a, &target, &da, 10, || 1).unwrap();
+        // Simulate a v23 database with unnormalized delegation/claim targets and colliding incident_attempts rows.
+        store
+            .0
+            .execute_batch(&format!(
+                "UPDATE delegations SET target = ' INC-42 ' WHERE id = '{da}';
+                 UPDATE claims SET target = ' INC-42 ' WHERE id = {};
+                 DELETE FROM incident_attempts;
+                 INSERT INTO incident_attempts (repository, target, attempts) VALUES
+                    ('org/repo', 'INC-42', 1),
+                    ('org/repo', ' inc-42 ', 1);
+                 DELETE FROM schema_migrations WHERE version > {};
+                 PRAGMA user_version = {};",
+                first.id,
+                crate::migrations::HOSTED_REPOS_SCHEMA_VERSION,
+                crate::migrations::HOSTED_REPOS_SCHEMA_VERSION
+            ))
+            .unwrap();
+        drop(store);
+
+        // Reopen to trigger the v24 upgrade migration.
+        let mut upgraded = SqliteStore::open_claims(&temp.0).unwrap();
+        let active = upgraded.list_claims(2).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].work, target);
+        assert!(matches!(
+            upgraded.claim(b, &target, &db, 10, || 2),
+            Err(ClaimError::Refused(Refusal::Held))
+        ));
+        upgraded.release(a, first.id, || 3).unwrap();
+        assert!(matches!(
+            upgraded.claim(b, &target, &db, 10, || 4),
+            Err(ClaimError::Refused(Refusal::IncidentAttemptLimit))
+        ));
+    }
+
+    #[test]
+    fn target_spellings_share_an_incident_lock_and_attempt_budget() {
+        let temp = TestDb::new("claim-target-case");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let upper = work(Scope::Incident, " INC-42 ");
+        let lower = work(Scope::Incident, "inc-42");
+        let a = agent("a");
+        let b = agent("b");
+        let da = issue(&mut store, a, &upper, 3);
+        let db = issue(&mut store, b, &lower, 3);
+        assert_eq!(
+            store.delegation(&da).unwrap().unwrap().delegation.work,
+            lower
+        );
+        let first = store.claim(a, &lower, &da, 10, || 1).unwrap();
+        assert_eq!(first.work, lower);
+        assert!(matches!(
+            store.claim(b, &upper, &db, 10, || 2),
+            Err(ClaimError::Refused(Refusal::Held))
+        ));
+        store.release(a, first.id, || 3).unwrap();
+        let second = store.claim(b, &upper, &db, 10, || 4).unwrap();
+        assert_eq!(second.work, lower);
+        store.release(b, second.id, || 5).unwrap();
+        assert!(matches!(
+            store.claim(a, &upper, &da, 10, || 6),
+            Err(ClaimError::Refused(Refusal::IncidentAttemptLimit))
+        ));
+    }
+
+    #[test]
+    fn delegation_refusals_precede_lock_and_limit_refusals() {
+        let temp = TestDb::new("claim-auth-first");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let target = work(Scope::Incident, "inc-99");
+        let owner = agent("a");
+        let intruder = agent("intruder");
+        let da = issue(&mut store, owner, &target, 3);
+        let mut expired = delegation(intruder, &target, 2);
+        expired.id = "expired-intruder".into();
+        expired.expires_at_ms = 5;
+        store.issue_delegation(HUMAN, &expired, || 0).unwrap();
+        let mut exhausted = delegation(intruder, &target, 1);
+        exhausted.id = "exhausted-intruder".into();
+        store.issue_delegation(HUMAN, &exhausted, || 0).unwrap();
+
+        // First claim held by owner: unauthorized callers must not observe Refusal::Held.
+        let first = store.claim(owner, &target, &da, 10, || 1).unwrap();
+        assert!(matches!(
+            store.claim(intruder, &target, "missing", 10, || 2),
+            Err(ClaimError::Refused(Refusal::DelegationRequired))
+        ));
+        assert!(matches!(
+            store.claim(intruder, &target, &da, 10, || 2),
+            Err(ClaimError::Refused(Refusal::DelegationMismatch))
+        ));
+        assert!(matches!(
+            store.claim(intruder, &target, &expired.id, 10, || 5),
+            Err(ClaimError::Refused(Refusal::DelegationExpired))
+        ));
+        store.release(owner, first.id, || 6).unwrap();
+
+        // Exhaust intruder's delegation and the incident's two-attempt budget.
+        let second = store
+            .claim(intruder, &target, &exhausted.id, 10, || 7)
+            .unwrap();
+        store.release(intruder, second.id, || 8).unwrap();
+        assert!(matches!(
+            store.claim(intruder, &target, "missing", 10, || 9),
+            Err(ClaimError::Refused(Refusal::DelegationRequired))
+        ));
+        assert!(matches!(
+            store.claim(intruder, &target, &exhausted.id, 10, || 9),
+            Err(ClaimError::Refused(Refusal::DelegationExhausted))
+        ));
+
+        // Fill concurrent repair limit (3 active incidents): unauthorized caller gets DelegationRequired.
+        for n in 1..=3 {
+            let incident = work(Scope::Incident, &format!("concurrent-{n}"));
+            let id = issue(&mut store, owner, &incident, 1);
+            store.claim(owner, &incident, &id, 50, || 10).unwrap();
+        }
+        let fourth = work(Scope::Incident, "concurrent-4");
+        assert!(matches!(
+            store.claim(intruder, &fourth, "missing", 10, || 11),
+            Err(ClaimError::Refused(Refusal::DelegationRequired))
+        ));
+    }
+
+    #[test]
     fn delegation_is_human_scoped_expiring_and_budgeted() {
         let temp = TestDb::new("claim-delegation");
         let mut store = SqliteStore::open_claims(&temp.0).unwrap();
@@ -642,5 +809,74 @@ mod tests {
         ));
         store.release(owner, held[0].id, || 1).unwrap();
         assert!(store.claim(owner, &fourth, &id, 10, || 1).is_ok());
+    }
+
+    #[test]
+    fn open_claims_readonly_reads_readonly_and_writer_locked_db_and_rejects_newer_schema() {
+        let temp = TestDb::new("claim-readonly");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let owner = agent("a");
+        let item = work(Scope::Change, "1");
+        let delegation_id = issue(&mut store, owner, &item, 1);
+        let claimed = store
+            .claim(owner, &item, &delegation_id, 100, || 10)
+            .unwrap();
+        drop(store);
+
+        let writer = SqliteStore::open(&temp.0).unwrap();
+        let reader = SqliteStore::open_claims_readonly(&temp.0).unwrap();
+        assert_eq!(
+            reader.list_claims(20).unwrap(),
+            std::slice::from_ref(&claimed)
+        );
+        drop(reader);
+        drop(writer);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp.0, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = std::fs::metadata(&temp.0).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&temp.0, perms).unwrap();
+        }
+        let reader = SqliteStore::open_claims_readonly(&temp.0).unwrap();
+        assert_eq!(reader.list_claims(20).unwrap(), [claimed]);
+        drop(reader);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut candidate = temp.0.as_os_str().to_os_string();
+            candidate.push(suffix);
+            let candidate = PathBuf::from(candidate);
+            if candidate.exists() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                }
+                #[cfg(not(unix))]
+                {
+                    let mut perms = std::fs::metadata(&candidate).unwrap().permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    std::fs::set_permissions(&candidate, perms).unwrap();
+                }
+            }
+        }
+
+        let conn = Connection::open(&temp.0).unwrap();
+        conn.pragma_update(None, "user_version", crate::CURRENT_SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(conn);
+        assert!(matches!(
+            SqliteStore::open_claims_readonly(&temp.0),
+            Err(StoreError::SchemaTooNew {
+                found,
+                supported: crate::CURRENT_SCHEMA_VERSION,
+            }) if found == crate::CURRENT_SCHEMA_VERSION + 1
+        ));
     }
 }
