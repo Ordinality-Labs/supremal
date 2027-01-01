@@ -202,8 +202,94 @@ fn follows_a_pull_request_from_active_to_completed_with_host_evidence() {
     assert_eq!(completed.pull_request.state.as_deref(), Some("completed"));
     assert_eq!(completed.threads[0].raw_provider, fixture.threads[0]);
     assert_eq!(completed.policies[0].raw_provider, fixture.policies[0]);
+    assert_eq!(completed.builds[0].state.as_deref(), Some("succeeded"));
     assert_eq!(completed.builds[0].raw_provider, fixture.builds[0]);
     assert_eq!(completed.statuses[0].raw_provider, fixture.statuses[0]);
+}
+
+#[test]
+fn maps_azure_devops_build_state_from_completed_result_or_lifecycle_status() {
+    let cases = [
+        (
+            json!({"id": 1, "buildNumber": "1", "status": "completed", "result": "succeeded"}),
+            Some("succeeded"),
+        ),
+        (
+            json!({"id": 2, "buildNumber": "2", "status": "completed", "result": "partiallySucceeded"}),
+            Some("partiallySucceeded"),
+        ),
+        (
+            json!({"id": 3, "buildNumber": "3", "status": "completed", "result": "failed"}),
+            Some("failed"),
+        ),
+        (
+            json!({"id": 4, "buildNumber": "4", "status": "completed", "result": "canceled"}),
+            Some("canceled"),
+        ),
+        (
+            json!({"id": 5, "buildNumber": "5", "status": "completed", "result": "none"}),
+            Some("none"),
+        ),
+        (
+            json!({"id": 6, "buildNumber": "6", "status": "completed", "result": "futureOutcome"}),
+            Some("futureOutcome"),
+        ),
+        (
+            json!({"id": 7, "buildNumber": "7", "status": "Completed", "result": "failed"}),
+            Some("failed"),
+        ),
+        (
+            json!({"id": 8, "buildNumber": "8", "status": "completed"}),
+            Some("completed"),
+        ),
+        (
+            json!({"id": 9, "buildNumber": "9", "status": "completed", "result": null}),
+            Some("completed"),
+        ),
+        (
+            json!({"id": 10, "buildNumber": "10", "status": "completed", "result": ""}),
+            Some("completed"),
+        ),
+        (
+            json!({"id": 11, "buildNumber": "11", "status": "completed", "result": "   \t "}),
+            Some("completed"),
+        ),
+        (
+            json!({"id": 12, "buildNumber": "12", "status": "inProgress"}),
+            Some("inProgress"),
+        ),
+        (
+            json!({"id": 13, "buildNumber": "13", "status": "inProgress", "result": "none"}),
+            Some("inProgress"),
+        ),
+        (
+            json!({"id": 14, "buildNumber": "14", "status": "notStarted"}),
+            Some("notStarted"),
+        ),
+        (
+            json!({"id": 15, "buildNumber": "15", "status": "cancelling"}),
+            Some("cancelling"),
+        ),
+        (
+            json!({"id": 16, "buildNumber": "16", "status": "postponed"}),
+            Some("postponed"),
+        ),
+    ];
+    let fixture = EvidenceFixture {
+        iterations: vec![iteration(1, "old")],
+        threads: vec![],
+        votes: vec![],
+        statuses: vec![],
+        policies: vec![],
+        builds: cases.iter().map(|(raw, _)| raw.clone()).collect(),
+    };
+    let mut connector = AzureDevOpsConnector::new(Rest(fixture.steps("active").into()));
+    let evidence = complete(connector.read_pull_request_evidence(&scope(), 42, NOW));
+    assert_eq!(evidence.builds.len(), cases.len());
+    for (record, (raw, expected_state)) in evidence.builds.iter().zip(cases.iter()) {
+        assert_eq!(record.state.as_deref(), *expected_state);
+        assert_eq!(&record.raw_provider, raw);
+    }
 }
 
 #[test]
