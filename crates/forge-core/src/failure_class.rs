@@ -216,7 +216,12 @@ fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
             fallback = Some((signature, diagnostic));
         }
     }
-    if let Some(class) = explicit.or(provider.as_ref().map(|item| item.class)) {
+    if let Some(class) = explicit.or_else(|| {
+        entries
+            .is_empty()
+            .then(|| provider.as_ref().map(|item| item.class))
+            .flatten()
+    }) {
         // Do not use a test assertion as the identity of an explicitly reported
         // provider failure when its own diagnostic is missing.
         let marker = provider.filter(|item| item.class == class);
@@ -398,11 +403,7 @@ mod tests {
     fn classifies_exit_reasons_and_diagnostics_without_guessing() {
         let report = classify(&[
             attempt("runner", ExitReason::Infrastructure, &[FAIL]),
-            attempt(
-                "logs",
-                ExitReason::Failed,
-                &["error[E0425]: missing value", "No space left on device"],
-            ),
+            attempt("logs", ExitReason::Failed, &["No space left on device"]),
             attempt("quota", ExitReason::Quota, &["runner lost"]),
             attempt("limits", ExitReason::Failed, &["Rate limit exceeded"]),
             attempt("code", ExitReason::Failed, &["error[E0425]: missing value"]),
@@ -800,5 +801,90 @@ mod tests {
         assert_eq!(report.failures[0].matching_passes, 1);
         assert_eq!(report.flaky_tests.len(), 1);
         assert_eq!(report.flaky_tests[0].passed_attempts, 1);
+    }
+
+    #[test]
+    fn adversarial_spoofed_infra_and_quota_diagnostics_cannot_override_code_failure() {
+        use crate::adversarial_corpus::{SPOOFED_INFRA_DIAGNOSTICS, SPOOFED_QUOTA_DIAGNOSTICS};
+
+        let code_signatures = [
+            "error[E0425]: missing value",
+            FAIL,
+            "FAIL: test_paths (scripts.TestCases.test_paths)",
+            "ERROR: pqvcs-cli-core: 72 unreferenced `pub` item(s) exceeds baseline cap of 71 (+1; narrow new internal items to `pub(crate)`).",
+        ];
+        for spoofed in SPOOFED_INFRA_DIAGNOSTICS
+            .iter()
+            .chain(SPOOFED_QUOTA_DIAGNOSTICS.iter())
+        {
+            for code in code_signatures {
+                let code_first = [code, *spoofed];
+                let spoof_first = [*spoofed, code];
+                let combined = alloc::format!("{code}\n{spoofed}");
+                let combined_slice = [combined.as_str()];
+                for (id, diagnostics) in [
+                    ("code-first", &code_first[..]),
+                    ("spoof-first", &spoof_first[..]),
+                    ("combined", &combined_slice[..]),
+                ] {
+                    let report = classify(&[Attempt {
+                        id,
+                        check: "windows",
+                        scope: Some(SCOPE),
+                        exit_reason: ExitReason::Failed,
+                        diagnostics,
+                        passed_tests: &[],
+                        delayed_landings: &[],
+                    }]);
+                    assert_eq!(
+                        report.failures.len(),
+                        1,
+                        "expected single code failure for {id} with spoofed `{spoofed}`"
+                    );
+                    assert_eq!(
+                        report.failures[0].class,
+                        FailureClass::Code,
+                        "spoofed `{spoofed}` must not override code failure `{code}`"
+                    );
+                    assert!(
+                        !report.failures[0].suggest_rerun(),
+                        "spoofed `{spoofed}` must not enable suggest_rerun"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adversarial_trusted_exit_reason_still_classifies_provider_failures() {
+        use crate::adversarial_corpus::{SPOOFED_INFRA_DIAGNOSTICS, SPOOFED_QUOTA_DIAGNOSTICS};
+
+        let infra_diagnostics = ["error[E0425]: missing value", SPOOFED_INFRA_DIAGNOSTICS[0]];
+        let quota_diagnostics = [FAIL, SPOOFED_QUOTA_DIAGNOSTICS[0]];
+        let report = classify(&[
+            Attempt {
+                id: "trusted-infra",
+                check: "windows",
+                scope: Some(SCOPE),
+                exit_reason: ExitReason::Infrastructure,
+                diagnostics: &infra_diagnostics,
+                passed_tests: &[],
+                delayed_landings: &[],
+            },
+            Attempt {
+                id: "trusted-quota",
+                check: "windows",
+                scope: Some(SCOPE),
+                exit_reason: ExitReason::Quota,
+                diagnostics: &quota_diagnostics,
+                passed_tests: &[],
+                delayed_landings: &[],
+            },
+        ]);
+        assert_eq!(report.failures.len(), 2);
+        assert_eq!(report.failures[0].class, FailureClass::Infrastructure);
+        assert!(report.failures[0].suggest_rerun());
+        assert_eq!(report.failures[1].class, FailureClass::Quota);
+        assert!(!report.failures[1].suggest_rerun());
     }
 }

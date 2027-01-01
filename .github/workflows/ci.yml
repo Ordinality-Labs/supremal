@@ -91,6 +91,25 @@ jobs:
           bash scripts/forgejo_gitea_test_env.sh both -- \
             cargo nextest run --locked -p forge-connect --test forgejo_connector --no-tests fail --run-ignored only
 
+  adversarial-isolation:
+    name: Adversarial isolation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: nextest@0.9.152
+      - name: Run forge-core adversarial tests
+        run: cargo nextest run --locked -p forge-core --lib -E 'test(/adversarial_/)' --no-tests fail
+      - name: Run forge-server adversarial tests
+        run: cargo nextest run --locked -p forge-server --test adversarial_isolation --no-tests fail
+      - name: Run forge-connect adversarial tests
+        run: cargo nextest run --locked -p forge-connect --test action_pipeline -E 'test(/adversarial_/)' --no-tests fail
+      - name: Run forge-git adversarial tests
+        run: cargo nextest run --locked -p forge-git --test adversarial_isolation --no-tests fail
+      - name: Run forge-cli adversarial tests
+        run: cargo nextest run --locked -p forge-cli --test adversarial_isolation --no-tests fail
+
   web-tests:
     name: Web tests
     runs-on: ubuntu-latest
@@ -106,7 +125,7 @@ jobs:
   merge-gate:
     name: merge-gate
     if: ${{ always() }}
-    needs: [linux, macos, windows, core-purity, dependencies, secrets, forgejo-gitea, web-tests]
+    needs: [linux, macos, windows, core-purity, dependencies, secrets, forgejo-gitea, adversarial-isolation, web-tests]
     runs-on: ubuntu-latest
     steps:
       - name: Require success from every job
@@ -118,11 +137,12 @@ jobs:
           DEPENDENCIES: ${{ needs.dependencies.result }}
           SECRET_SCAN: ${{ needs.secrets.result }}
           FORGEJO_GITEA: ${{ needs.forgejo-gitea.result }}
+          ADVERSARIAL_ISOLATION: ${{ needs.adversarial-isolation.result }}
           WEB_TESTS: ${{ needs.web-tests.result }}
         run: |
           set -euo pipefail
           failed=0
-          for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES SECRET_SCAN FORGEJO_GITEA WEB_TESTS; do
+          for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES SECRET_SCAN FORGEJO_GITEA ADVERSARIAL_ISOLATION WEB_TESTS; do
             if [[ "${!job}" != success ]]; then
               printf '%s: expected success, got %s\n' "$job" "${!job}" >&2
               failed=1

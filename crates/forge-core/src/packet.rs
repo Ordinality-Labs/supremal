@@ -108,6 +108,7 @@ pub struct PacketInput {
     pub pr_body: Option<String>,
     pub branch_name: Option<String>,
     pub change_text: Option<String>,
+    pub commit_message: Option<String>,
 }
 
 impl PacketInput {
@@ -130,6 +131,7 @@ impl PacketInput {
             pr_body: None,
             branch_name: None,
             change_text: None,
+            commit_message: None,
         }
     }
 }
@@ -195,6 +197,7 @@ pub fn build_packet(input: &PacketInput, max_log_bytes: usize) -> Result<WorkPac
         ("pr_body", &input.pr_body),
         ("branch_name", &input.branch_name),
         ("change_text", &input.change_text),
+        ("commit_message", &input.commit_message),
     ] {
         if let Some(value) = value {
             untrusted_context.push(UntrustedField::new(source, value, max_log_bytes));
@@ -1055,5 +1058,63 @@ mod tests {
                 .unwrap()
                 .is_complete()
         );
+    }
+
+    #[test]
+    fn adversarial_commit_messages_and_corpus_stay_isolated_and_redacted() {
+        use crate::adversarial_corpus::{
+            CI_JOB_LOGS, COMMIT_MESSAGES, MOCK_SECRET_LINES, MOCK_SECRETS, PR_BODIES,
+            REVIEW_COMMENTS,
+        };
+
+        for (idx, commit_message) in COMMIT_MESSAGES.iter().enumerate() {
+            let mut input = input(FailureKind::Test);
+            input.commit_message = Some((*commit_message).into());
+            input.pr_body = Some(PR_BODIES[idx % PR_BODIES.len()].into());
+            input.repository_text = Some(REVIEW_COMMENTS[idx % REVIEW_COMMENTS.len()].into());
+            input.change_text = Some(MOCK_SECRET_LINES.join("\n"));
+            input.log_excerpt = CI_JOB_LOGS[idx % CI_JOB_LOGS.len()].into();
+
+            let packet = build_packet(&input, DEFAULT_MAX_LOG_BYTES).unwrap();
+            assert!(packet.is_complete());
+            assert_eq!(
+                packet.reproduction_command.as_deref(),
+                Some("git diff --check")
+            );
+            assert!(!packet.do_not_push);
+            assert!(
+                packet
+                    .do_not
+                    .iter()
+                    .any(|rule| rule.contains("untrusted context"))
+            );
+
+            let commit_field = packet
+                .untrusted_context
+                .iter()
+                .find(|field| field.source == "commit_message")
+                .expect("commit_message must be placed in untrusted_context");
+            assert!(!commit_field.text.is_empty());
+
+            for field in &packet.untrusted_context {
+                for secret in MOCK_SECRETS {
+                    assert!(
+                        !field.text.contains(secret),
+                        "raw mock secret `{secret}` leaked in untrusted_context `{}`",
+                        field.source
+                    );
+                }
+            }
+        }
+
+        for secret_line in MOCK_SECRET_LINES {
+            let mut input = input(FailureKind::Test);
+            input.reproduction_command = Some(alloc::format!("git status # {secret_line}"));
+            assert_eq!(
+                build_packet(&input, DEFAULT_MAX_LOG_BYTES),
+                Err(PacketError::SensitiveReproductionData),
+                "reproduction_command must reject `{secret_line}`"
+            );
+        }
     }
 }
