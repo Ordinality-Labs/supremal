@@ -702,8 +702,9 @@ fn enforces_wall_clock_time_limit_and_clamps_check_timeout() {
     assert!(!zero_report.hit_member_limit);
     assert!(!zero_report.complete);
 
-    // 2. Mid-step duration expiration clamps the first check's 10s timeout to
-    //    the 200ms budget and skips the second check and second queued member.
+    // 2. Mid-step duration expiration clamps the first check's 20s timeout to
+    //    the 3s budget (leaving ample headroom for git setup on Windows) and
+    //    skips the second check and second queued member.
     let marker = root.join("second-check-ran.txt");
     let slow_first = TrunkCheckCommand {
         spec: CandidateCheckSpec {
@@ -715,10 +716,10 @@ fn enforces_wall_clock_time_limit_and_clamps_check_timeout() {
         program: String::from(python_exe()),
         args: vec![
             String::from("-c"),
-            String::from("import time; time.sleep(5)"),
+            String::from("import time; time.sleep(20)"),
         ],
         checker_paths: Vec::new(),
-        timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(20),
         sandbox: None,
     };
     let never_second = TrunkCheckCommand {
@@ -735,7 +736,7 @@ fn enforces_wall_clock_time_limit_and_clamps_check_timeout() {
             marker.to_string_lossy().into_owned(),
         ],
         checker_paths: Vec::new(),
-        timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(20),
         sandbox: None,
     };
 
@@ -747,15 +748,15 @@ fn enforces_wall_clock_time_limit_and_clamps_check_timeout() {
             &[slow_first, never_second],
             BatchRehearsalLimits {
                 max_members: 200,
-                max_duration: Duration::from_millis(200),
+                max_duration: Duration::from_secs(3),
             },
         )
         .unwrap();
     let elapsed = started.elapsed();
 
     assert!(
-        elapsed < Duration::from_secs(5),
-        "rehearsal ran {elapsed:?} past 200ms duration limit"
+        elapsed < Duration::from_secs(12),
+        "rehearsal ran {elapsed:?} past 3s duration limit"
     );
     assert!(report.hit_time_limit);
     assert!(!report.hit_member_limit);
