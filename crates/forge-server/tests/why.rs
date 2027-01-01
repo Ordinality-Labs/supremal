@@ -314,3 +314,79 @@ fn render_change_text_collapses_newlines_and_html_marks_untrusted_text_without_b
         assert!(!html.contains(forbidden), "html leaked bidi {forbidden:?}");
     }
 }
+
+#[test]
+fn actively_queued_change_with_uncompared_failed_check_keeps_push_hold() {
+    let events = r#"
+{"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0}
+{"kind":"revision","number":42,"timestamp_ms":1000,"sequence":1,"oid":"head","index":0}
+{"kind":"batch_opened","number":51,"members":[42],"timestamp_ms":2000,"sequence":2}
+{"kind":"pr_check","number":42,"index":0,"timestamp_ms":3000,"sequence":3,"name":"check (linux)","conclusion":"FAILURE"}
+"#;
+    let change = WhyReplay::read(Cursor::new(events)).unwrap().explain("42");
+    assert_eq!(change.step, NextStep::Unknown);
+    assert_eq!(change.reason_code, "data_missing_or_stale");
+    assert!(change.do_not_push);
+    assert!(change.summary.contains("Do not push"));
+
+    let json: Value = serde_json::from_str(&render_change_json(&change)).unwrap();
+    assert_eq!(json["data"]["step"], "unknown");
+    assert_eq!(json["data"]["do_not_push"], true);
+    assert!(
+        json["data"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Do not push")
+    );
+    assert!(render_change_text(&change).contains("Do not push"));
+    assert!(render_change_page_html(&change).contains("Do not push"));
+}
+
+#[test]
+fn open_ratchet_broken_incident_is_flagged_even_without_pr_opened() {
+    let events = r#"
+{"kind":"main","timestamp_ms":1000,"sequence":0,"ratchet_broken":true,"ratchet_files":["old.rs"]}
+{"kind":"main","timestamp_ms":2000,"sequence":1,"ratchet_broken":false}
+{"kind":"revision","number":42,"timestamp_ms":3000,"sequence":2,"oid":"head","index":0}
+{"kind":"main","timestamp_ms":4000,"sequence":3,"ratchet_broken":true,"ratchet_files":["broken.rs"]}
+"#;
+    let change = WhyReplay::read(Cursor::new(events)).unwrap().explain("42");
+    assert_eq!(change.opened_ms, None);
+    assert_eq!(change.step, NextStep::Wait);
+    assert_eq!(change.reason_code, "open_incident");
+    assert!(change.do_not_push);
+    let incidents: Vec<_> = change
+        .timeline
+        .iter()
+        .filter(|entry| entry.kind == TimelineKind::Incident)
+        .collect();
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0].title, "Trunk ratchet broke");
+    assert_eq!(incidents[0].detail, "broken.rs");
+
+    let empty_timeline_events = r#"
+{"kind":"main","timestamp_ms":1000,"sequence":0,"ratchet_broken":true,"ratchet_files":["old.rs"]}
+{"kind":"main","timestamp_ms":2000,"sequence":1,"ratchet_broken":false}
+{"kind":"unrecognized_event","number":42,"timestamp_ms":3000,"sequence":2}
+{"kind":"main","timestamp_ms":4000,"sequence":3,"ratchet_broken":true,"ratchet_files":["broken.rs"]}
+"#;
+    let empty_timeline = WhyReplay::read(Cursor::new(empty_timeline_events))
+        .unwrap()
+        .explain("42");
+    let empty_incidents: Vec<_> = empty_timeline
+        .timeline
+        .iter()
+        .filter(|entry| entry.kind == TimelineKind::Incident)
+        .collect();
+    assert_eq!(empty_incidents.len(), 1);
+    assert_eq!(empty_incidents[0].detail, "broken.rs");
+
+    let landed_events = format!(
+        "{events}{{\"kind\":\"pr_landed\",\"number\":42,\"timestamp_ms\":5000,\"sequence\":4}}\n"
+    );
+    let landed = WhyReplay::read(Cursor::new(landed_events))
+        .unwrap()
+        .explain("42");
+    assert_eq!(landed.reason_code, "landed");
+    assert!(!landed.do_not_push);
+}
