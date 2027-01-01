@@ -792,10 +792,10 @@ fn generate_runner_token() -> Result<String> {
     {
         use std::collections::hash_map::RandomState;
         use std::hash::{BuildHasher, Hasher};
-        for chunk in bytes.chunks_exact_mut(8) {
+        for chunk in bytes.as_chunks_mut::<8>().0 {
             let mut hasher = RandomState::new().build_hasher();
             hasher.write_u32(std::process::id());
-            chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+            *chunk = hasher.finish().to_le_bytes();
         }
     }
     Ok(sha256_hex(&bytes))
