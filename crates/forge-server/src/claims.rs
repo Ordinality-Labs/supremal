@@ -1,5 +1,6 @@
 use forge_core::action::ActorRole;
 use forge_core::claim::{Actor, Claim, Delegation, Scope, Work};
+use forge_store::StoreError;
 use forge_store::claim::{ClaimError, ClaimStore, DelegationRecord};
 use serde_json::{Value, json};
 
@@ -54,7 +55,7 @@ pub fn now_ms() -> i64 {
 pub enum RequestError {
     Usage,
     Claim(ClaimError),
-    Store,
+    Store(StoreError),
 }
 
 impl From<ClaimError> for RequestError {
@@ -63,7 +64,20 @@ impl From<ClaimError> for RequestError {
     }
 }
 
+impl From<StoreError> for RequestError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
 impl RequestError {
+    pub fn store_error(&self) -> Option<&StoreError> {
+        match self {
+            Self::Store(error) | Self::Claim(ClaimError::Store(error)) => Some(error),
+            _ => None,
+        }
+    }
+
     pub fn data(&self) -> Value {
         match self {
             Self::Usage => json!({"reason_code":"invalid_arguments"}),
@@ -71,7 +85,17 @@ impl RequestError {
                 "reason_code":reason.code(),
                 "decision_required":reason.decision_required()
             }),
-            Self::Claim(ClaimError::Store(_)) | Self::Store => json!({"reason_code":"store_error"}),
+            Self::Claim(ClaimError::Store(StoreError::SchemaTooNew { found, supported }))
+            | Self::Store(StoreError::SchemaTooNew { found, supported }) => json!({
+                "reason_code": "schema_too_new",
+                "found_schema_version": found,
+                "supported_schema_version": supported,
+                "next_step": format!("upgrade Supremal to a version that supports schema v{found}"),
+            }),
+            Self::Claim(ClaimError::Store(err)) | Self::Store(err) => json!({
+                "reason_code": "store_error",
+                "error": crate::views::redact_secrets(&err.to_string()),
+            }),
         }
     }
 }
@@ -152,9 +176,7 @@ pub fn dispatch(
             Ok(json!({"claim_id":id,"released":true}))
         }
         "claims" => {
-            let claims = store
-                .list_claims(clock())
-                .map_err(|_| RequestError::Store)?;
+            let claims = store.list_claims(clock()).map_err(RequestError::Store)?;
             Ok(json!({"claims":claims.into_iter().map(claim_json).collect::<Vec<_>>()}))
         }
         "takeover" => Ok(claim_json(store.takeover(

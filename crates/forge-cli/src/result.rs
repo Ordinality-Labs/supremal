@@ -11,9 +11,9 @@ use forge_store::result_applicability::{
 use forge_store::{SqliteStore, StoreError};
 use serde_json::{Value, json};
 
+use crate::refusal::{CliRefusal, has_json_flag};
 use crate::{
-    DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE,
-    emit_json, redact_secrets,
+    DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, emit_json,
 };
 
 const USAGE: &str = "Usage: sup result explain --input FILE [--store PATH] [--json]\n\
@@ -248,28 +248,46 @@ fn explain(applicability: Applicability, verdict: &str) -> Outcome {
 }
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
-    let (name, json, (exit, data, message)) = if let Some(options) = parse(args) {
-        let outcome = options
-            .command
-            .execute(&options.store)
-            .unwrap_or_else(|error| {
-                let message = redact_secrets(&error.to_string());
-                (EXIT_UNREADABLE, json!({"error": message}), message)
-            });
-        (options.command.name(), options.json, outcome)
-    } else {
-        (
-            "result",
-            args.iter().any(|arg| arg == "--json"),
-            (EXIT_USAGE, json!({"error": USAGE}), USAGE.to_owned()),
-        )
+    let json_requested = has_json_flag(args);
+    let Some(options) = parse(args) else {
+        return CliRefusal::usage("result", "invalid arguments for sup result", USAGE)
+            .emit(json_requested);
     };
-    if json {
-        emit_json(name, exit == EXIT_OK, &data.to_string());
-    } else if matches!(exit, EXIT_USAGE | EXIT_UNREADABLE) {
-        eprintln!("{message}");
-    } else {
-        println!("{message}");
+    let name = options.command.name();
+    match options.command.execute(&options.store) {
+        Ok((EXIT_OK, data, message)) => {
+            if options.json {
+                emit_json(name, true, &data.to_string());
+            } else {
+                println!("{message}");
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Ok((exit, data, message)) if data.get("contradiction").is_some() => {
+            let mut refusal = CliRefusal::new(
+                name,
+                exit,
+                message,
+                options.store.display().to_string(),
+                "resolve the contradicting check input declaration against recorded history and retry",
+            );
+            if let Some(map) = data.as_object() {
+                refusal = refusal.with_extras(map.clone());
+            }
+            refusal.emit(options.json)
+        }
+        Ok((exit, data, message)) => {
+            if options.json {
+                emit_json(name, false, &data.to_string());
+            } else {
+                println!("{message}");
+            }
+            ExitCode::from(exit)
+        }
+        Err(error) => {
+            CliRefusal::from_store_error(name, options.store.display().to_string(), &error)
+                .with_exit_code(EXIT_UNREADABLE)
+                .emit(options.json)
+        }
     }
-    ExitCode::from(exit)
 }

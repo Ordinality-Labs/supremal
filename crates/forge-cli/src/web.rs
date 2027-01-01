@@ -5,11 +5,13 @@ use std::process::ExitCode;
 
 use forge_server::web::{Views, WebServer};
 use forge_store::SqliteStore;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::refusal::{CliRefusal, has_json_flag};
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, emit_json};
 
 pub(super) fn run(args: &[String]) -> ExitCode {
+    let json_flag = has_json_flag(args);
     let mut args = args.iter();
     let (mut port, mut input, mut store, mut json) = (None, None, None, false);
     while let Some(arg) = args.next() {
@@ -17,13 +19,13 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             "--port" if port.is_none() => {
                 port = args.next().and_then(|value| value.parse::<u16>().ok());
                 if port.is_none() {
-                    return usage();
+                    return usage(json_flag);
                 }
             }
             "--input" if input.is_none() => {
                 input = args.next().filter(|value| !value.starts_with('-'));
                 if input.is_none() {
-                    return usage();
+                    return usage(json_flag);
                 }
             }
             "--store" if store.is_none() => {
@@ -32,11 +34,11 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                     .filter(|value| !value.starts_with('-'))
                     .map(PathBuf::from);
                 if store.is_none() {
-                    return usage();
+                    return usage(json_flag);
                 }
             }
             "--json" if !json => json = true,
-            _ => return usage(),
+            _ => return usage(json_flag),
         }
     }
     let views = if let Some(path) = input {
@@ -67,28 +69,44 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         Ok(server) => {
             println!("Supremal is listening at {}", server.url());
             if let Err(error) = server.serve() {
-                eprintln!("Could not serve Supremal UI: {error}");
-                return ExitCode::from(EXIT_FAILED);
+                return CliRefusal::new(
+                    "ui",
+                    EXIT_FAILED,
+                    format!("Could not serve Supremal UI: {error}"),
+                    "sup ui server",
+                    "Check local listener state and retry `sup ui`.",
+                )
+                .emit(false);
             }
             ExitCode::from(EXIT_OK)
         }
-        Err(error) => {
-            eprintln!("Could not start Supremal UI: {error}");
-            ExitCode::from(EXIT_FAILED)
-        }
+        Err(error) => CliRefusal::new(
+            "ui",
+            EXIT_FAILED,
+            format!("Could not start Supremal UI: {error}"),
+            "sup ui server",
+            "Check the port availability and store path, then retry.",
+        )
+        .emit(false),
     }
 }
 
-fn usage() -> ExitCode {
-    eprintln!("Usage: sup ui [--port PORT] [--input FILE] [--store PATH] [--json]");
-    ExitCode::from(EXIT_USAGE)
+fn usage(json: bool) -> ExitCode {
+    CliRefusal::usage(
+        "ui",
+        "invalid arguments for ui",
+        "Usage: sup ui [--port PORT] [--input FILE] [--store PATH] [--json]",
+    )
+    .emit(json)
 }
 
 fn input_error(json_output: bool, message: &str, code: u8) -> ExitCode {
-    if json_output {
-        emit_json("ui", false, &json!({ "error": message }).to_string());
-    } else {
-        eprintln!("Supremal UI: {message}");
-    }
-    ExitCode::from(code)
+    CliRefusal::new(
+        "ui",
+        code,
+        message,
+        "view snapshot input",
+        "Provide a readable, valid view snapshot JSON file via --input FILE.",
+    )
+    .emit(json_output)
 }

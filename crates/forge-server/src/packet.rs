@@ -30,16 +30,64 @@ pub enum InputError {
 }
 
 impl InputError {
-    pub fn data_json(&self) -> String {
+    pub fn reason_code(&self) -> &'static str {
         match self {
-            Self::Invalid => r#"{"reason_code":"invalid_packet_input"}"#.to_owned(),
+            Self::Invalid => "invalid_packet_input",
+            Self::Packet(PacketError::SensitiveReproductionData) => "sensitive_reproduction_data",
+            Self::Packet(PacketError::RevisionReplaced { .. }) => "revision_replaced",
+        }
+    }
+
+    pub fn cause(&self) -> String {
+        match self {
+            Self::Invalid => "packet input is not a valid repair packet JSON object".to_owned(),
             Self::Packet(PacketError::SensitiveReproductionData) => {
-                r#"{"reason_code":"sensitive_reproduction_data"}"#.to_owned()
+                "packet input contains sensitive reproduction data that cannot be emitted"
+                    .to_owned()
             }
             Self::Packet(PacketError::RevisionReplaced { requested, current }) => format!(
-                r#"{{"reason_code":"revision_replaced","requested":{},"current":{}}}"#,
+                "requested revision {} was replaced by current revision {}",
+                requested.as_deref().unwrap_or("unknown"),
+                current.as_deref().unwrap_or("unknown"),
+            ),
+        }
+    }
+
+    pub fn next_step(&self) -> &'static str {
+        match self {
+            Self::Invalid => {
+                "check the packet JSON structure and target identifier, then retry sup packet"
+            }
+            Self::Packet(PacketError::SensitiveReproductionData) => {
+                "remove secrets or sensitive values from the reproduction input and retry"
+            }
+            Self::Packet(PacketError::RevisionReplaced { .. }) => {
+                "fetch the latest revision for this change and request a fresh packet"
+            }
+        }
+    }
+
+    pub fn data_json(&self) -> String {
+        match self {
+            Self::Invalid => format!(
+                r#"{{"reason_code":"{}","cause":"{}","next_step":"{}"}}"#,
+                self.reason_code(),
+                json_escape(&self.cause()),
+                json_escape(self.next_step()),
+            ),
+            Self::Packet(PacketError::SensitiveReproductionData) => format!(
+                r#"{{"reason_code":"{}","cause":"{}","next_step":"{}"}}"#,
+                self.reason_code(),
+                json_escape(&self.cause()),
+                json_escape(self.next_step()),
+            ),
+            Self::Packet(PacketError::RevisionReplaced { requested, current }) => format!(
+                r#"{{"reason_code":"{}","requested":{},"current":{},"cause":"{}","next_step":"{}"}}"#,
+                self.reason_code(),
                 optional(requested.as_deref()),
                 optional(current.as_deref()),
+                json_escape(&redact_secrets(&self.cause())),
+                json_escape(self.next_step()),
             ),
         }
     }

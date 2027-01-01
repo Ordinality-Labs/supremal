@@ -550,10 +550,10 @@ fn seeded_refresh_token_is_redacted_in_command_errors() {
     let out = run(&["trunk", "--fail-on", seeded]);
     assert_eq!(out.status.code(), Some(64));
     assert!(out.stdout.is_empty());
-    assert_eq!(
-        String::from_utf8(out.stderr).unwrap().trim(),
-        "Unsupported --fail-on value: [REDACTED]"
-    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("unsupported --fail-on value: [REDACTED]"));
+    assert!(stderr.contains("source:"));
+    assert!(stderr.contains("next:"));
 }
 
 #[test]
@@ -586,10 +586,10 @@ fn non_unicode_argument_exits_with_usage_error() {
         .unwrap();
     assert_eq!(out.status.code(), Some(64));
     assert!(out.stdout.is_empty());
-    assert_eq!(
-        String::from_utf8(out.stderr).unwrap().trim(),
-        "Invalid argument: arguments must be valid UTF-8"
-    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("arguments must be valid UTF-8"));
+    assert!(stderr.contains("source:"));
+    assert!(stderr.contains("next:"));
 }
 
 #[test]
@@ -675,7 +675,10 @@ fn flags_are_only_accepted_by_their_commands() {
         let out = run(&args);
         assert_eq!(out.status.code(), Some(64));
         assert!(out.stdout.is_empty());
-        assert_eq!(String::from_utf8(out.stderr).unwrap().trim(), message);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(message));
+        assert!(stderr.contains("source:"));
+        assert!(stderr.contains("next:"));
     }
     assert_eq!(run(&["next", "--limit", "1"]).status.code(), Some(0));
     assert_eq!(
@@ -776,11 +779,7 @@ fn suggest_order_renders_rehearsal_evidence_in_text_and_json() {
 
 #[test]
 fn suggest_order_rejects_bad_arguments_and_unreadable_or_invalid_input() {
-    for args in [
-        &["suggest"][..],
-        &["suggest", "order", "extra"][..],
-        &["suggest", "order", "--input", "--json"][..],
-    ] {
+    for args in [&["suggest"][..], &["suggest", "order", "extra"][..]] {
         let out = run(args);
         assert_eq!(out.status.code(), Some(64));
         assert!(
@@ -789,6 +788,16 @@ fn suggest_order_rejects_bad_arguments_and_unreadable_or_invalid_input() {
                 .contains("Usage: sup suggest order")
         );
     }
+    let json_usage = run(&["suggest", "order", "--input", "--json"]);
+    assert_eq!(json_usage.status.code(), Some(64));
+    let body: serde_json::Value = serde_json::from_slice(&json_usage.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert!(
+        body["data"]["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("Usage: sup suggest order")
+    );
     let missing = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/nonexistent.json");
     let out = run(&["suggest", "order", "--input", missing, "--json"]);
     assert_eq!(out.status.code(), Some(74));
@@ -1378,11 +1387,7 @@ fn rehearse_exits_2_when_unrehearsed_changes_exist_and_redacts_secrets() {
 
 #[test]
 fn rehearse_rejects_bad_arguments_and_unreadable_input() {
-    for args in [
-        &["rehearse", "extra"][..],
-        &["rehearse", "--input", "--json"][..],
-        &["rehearse", "--unknown"][..],
-    ] {
+    for args in [&["rehearse", "extra"][..], &["rehearse", "--unknown"][..]] {
         let out = run(args);
         assert_eq!(out.status.code(), Some(64));
         assert!(
@@ -1391,6 +1396,16 @@ fn rehearse_rejects_bad_arguments_and_unreadable_input() {
                 .contains("Usage: sup rehearse")
         );
     }
+    let json_usage = run(&["rehearse", "--input", "--json"]);
+    assert_eq!(json_usage.status.code(), Some(64));
+    let body: serde_json::Value = serde_json::from_slice(&json_usage.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert!(
+        body["data"]["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("Usage: sup rehearse")
+    );
     let missing = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/nonexistent.json");
     let out = run(&["rehearse", "--input", missing, "--json"]);
     assert_eq!(out.status.code(), Some(74));

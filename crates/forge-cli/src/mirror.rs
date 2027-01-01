@@ -12,6 +12,7 @@ use forge_store::mirror::{RepositoryMirror, RetainedCommit, mirror_repository_na
 use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
+use crate::refusal::{CliRefusal, has_json_flag};
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
 
 const USAGE: &str = "Usage: sup mirror <command> [--db PATH] [--json]
@@ -60,7 +61,7 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("{USAGE}");
         return ExitCode::from(EXIT_OK);
     }
-    let json_mode = args.iter().any(|arg| arg == "--json");
+    let json_mode = has_json_flag(args);
     let reply = parse(args).map_or_else(
         || Reply::error(EXIT_USAGE, USAGE),
         |(command, options)| {
@@ -68,17 +69,27 @@ pub fn run(args: &[String]) -> ExitCode {
                 .unwrap_or_else(|err| Reply::error(EXIT_FAILED, err.to_string()))
         },
     );
-    if json_mode {
-        println!(
-            "{}",
-            views::envelope("mirror", reply.code == EXIT_OK, reply.data)
-        );
-    } else if reply.code == EXIT_OK {
-        println!("{}", reply.text);
-    } else {
-        eprintln!("{}", reply.text);
+    if reply.code == EXIT_OK {
+        if json_mode {
+            println!("{}", views::envelope("mirror", true, reply.data));
+        } else {
+            println!("{}", reply.text);
+        }
+        return ExitCode::from(EXIT_OK);
     }
-    ExitCode::from(reply.code)
+    let (source, next_step) = if reply.code == EXIT_USAGE {
+        ("command arguments", USAGE)
+    } else {
+        (
+            "mirror store",
+            "check the mirror configuration, remote address, and store path, then retry",
+        )
+    };
+    let mut refusal = CliRefusal::new("mirror", reply.code, reply.text, source, next_step);
+    if let Some(map) = reply.data.as_object() {
+        refusal = refusal.with_extras(map.clone());
+    }
+    refusal.emit(json_mode)
 }
 
 fn parse(args: &[String]) -> Option<(&str, Options<'_>)> {

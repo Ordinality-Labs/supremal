@@ -16,6 +16,7 @@ mod mirror;
 mod packet;
 mod profile;
 mod refresh;
+mod refusal;
 mod rehearsal;
 mod rehearse;
 mod repo;
@@ -43,13 +44,20 @@ fn main() -> ExitCode {
     const NAME: &str = env!("CARGO_BIN_NAME");
     const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-    let Ok(args) = env::args_os()
-        .skip(1)
+    let raw_args: Vec<_> = env::args_os().skip(1).collect();
+    let Ok(args) = raw_args
+        .iter()
+        .cloned()
         .map(|arg| arg.into_string())
         .collect::<Result<Vec<_>, _>>()
     else {
-        eprintln!("Invalid argument: arguments must be valid UTF-8");
-        return ExitCode::from(EXIT_USAGE);
+        let json = raw_args.iter().any(|arg| arg == "--json");
+        return refusal::CliRefusal::usage(
+            "sup",
+            "arguments must be valid UTF-8",
+            "pass valid UTF-8 command-line arguments and retry",
+        )
+        .emit(json);
     };
     if args.is_empty() {
         println!("Usage: {NAME} --version [--json]");
@@ -136,7 +144,7 @@ fn main() -> ExitCode {
         return rehearsal::run(command, rest);
     }
 
-    let mut json = false;
+    let json = rest.iter().any(|a| a == "--json");
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
     let mut input = None;
@@ -147,7 +155,7 @@ fn main() -> ExitCode {
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
-            "--json" => json = true,
+            "--json" => {}
             flag @ ("--events" | "--html") if command == "why" => {
                 let target = if flag == "--events" {
                     &mut events
@@ -158,66 +166,102 @@ fn main() -> ExitCode {
                     !path.is_empty()
                         && (!path.starts_with('-') || (flag == "--html" && *path == "-"))
                 }) else {
-                    return why::usage();
+                    return why::usage(json);
                 };
                 if target.replace(path.as_str()).is_some() {
-                    return why::usage();
+                    return why::usage(json);
                 }
                 i += 1;
             }
             "--input" if matches!(command, "suggest" | "rehearse") && input.is_none() => {
                 let Some(path) = rest.get(i + 1).filter(|path| !path.starts_with('-')) else {
                     return if command == "rehearse" {
-                        rehearse::usage()
+                        rehearse::usage(json)
                     } else {
-                        suggest::usage()
+                        suggest::usage(json)
                     };
                 };
                 input = Some(path.as_str());
                 i += 1;
             }
-            "--input" if command == "suggest" => return suggest::usage(),
-            "--input" if command == "rehearse" => return rehearse::usage(),
+            "--input" if command == "suggest" => return suggest::usage(json),
+            "--input" if command == "rehearse" => return rehearse::usage(json),
             "--fail-on" => {
                 if command != "trunk" {
-                    eprintln!("--fail-on is only supported by trunk");
-                    return ExitCode::from(EXIT_USAGE);
+                    return refusal::CliRefusal::usage(
+                        command,
+                        "--fail-on is only supported by trunk",
+                        "remove --fail-on or run sup trunk --fail-on broken",
+                    )
+                    .emit(json);
                 }
                 let Some(val) = rest.get(i + 1) else {
-                    eprintln!("Missing value for --fail-on");
-                    return ExitCode::from(EXIT_USAGE);
+                    return refusal::CliRefusal::usage(
+                        "trunk",
+                        "missing value for --fail-on",
+                        "pass --fail-on broken",
+                    )
+                    .emit(json);
                 };
                 if val == "broken" {
                     fail_on_broken = true;
                 } else {
-                    eprintln!("Unsupported --fail-on value: {}", redact_secrets(val));
-                    return ExitCode::from(EXIT_USAGE);
+                    return refusal::CliRefusal::usage(
+                        "trunk",
+                        format!("unsupported --fail-on value: {}", redact_secrets(val)),
+                        "pass --fail-on broken",
+                    )
+                    .emit(json);
                 }
                 i += 1;
             }
             "--limit" => {
                 if command != "next" {
-                    eprintln!("--limit is only supported by next");
-                    return ExitCode::from(EXIT_USAGE);
+                    return refusal::CliRefusal::usage(
+                        command,
+                        "--limit is only supported by next",
+                        "remove --limit or run sup next --limit <positive integer>",
+                    )
+                    .emit(json);
                 }
                 let Some(val) = rest.get(i + 1) else {
-                    eprintln!("Missing value for --limit");
-                    return ExitCode::from(EXIT_USAGE);
+                    return refusal::CliRefusal::usage(
+                        "next",
+                        "missing value for --limit",
+                        "pass a positive integer after --limit, e.g. sup next --limit 10",
+                    )
+                    .emit(json);
                 };
                 match val.parse::<usize>() {
                     Ok(n) if n > 0 => limit = Some(n),
                     _ => {
-                        eprintln!("Invalid --limit value: {}", redact_secrets(val));
-                        return ExitCode::from(EXIT_USAGE);
+                        return refusal::CliRefusal::usage(
+                            "next",
+                            format!("invalid --limit value: {}", redact_secrets(val)),
+                            "pass a positive integer after --limit, e.g. sup next --limit 10",
+                        )
+                        .emit(json);
                     }
                 }
                 i += 1;
             }
-            other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
-            other if other.starts_with('-') && command == "rehearse" => return rehearse::usage(),
+            other if other.starts_with('-') && command == "suggest" => {
+                return suggest::usage(json);
+            }
+            other if other.starts_with('-') && command == "rehearse" => {
+                return rehearse::usage(json);
+            }
             other if other.starts_with('-') => {
-                eprintln!("Usage: {NAME} --version [--json]");
-                return ExitCode::from(EXIT_FAILED);
+                return refusal::CliRefusal::usage(
+                    command,
+                    format!("unknown flag: {}", redact_secrets(other)),
+                    format!(
+                        "remove {} and check the supported flags for sup {}",
+                        redact_secrets(other),
+                        redact_secrets(command)
+                    ),
+                )
+                .emit(json);
             }
             other => positional.push(other),
         }
@@ -241,18 +285,24 @@ fn main() -> ExitCode {
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
         "rehearse" if positional.is_empty() => rehearse::run(json, input),
-        "rehearse" => rehearse::usage(),
+        "rehearse" => rehearse::usage(json),
         "suggest" if positional == ["order"] => suggest::run(json, input),
-        "suggest" => suggest::usage(),
+        "suggest" => suggest::usage(json),
         "report" if positional == ["landing"] => cmd_report_landing(json),
-        "report" => {
-            eprintln!("Usage: {NAME} report landing [--json]");
-            ExitCode::from(EXIT_USAGE)
-        }
-        _ => {
-            eprintln!("Unknown command: {}", redact_secrets(command));
-            ExitCode::from(EXIT_USAGE)
-        }
+        "report" => refusal::CliRefusal::usage(
+            "report",
+            "expected report subcommand 'landing'",
+            format!("Usage: {NAME} report landing [--json]"),
+        )
+        .emit(json),
+        _ => refusal::CliRefusal::usage(
+            command,
+            format!("unknown command: {}", redact_secrets(command)),
+            format!(
+                "run {NAME} --version or a supported subcommand such as trunk, next, why, or doctor"
+            ),
+        )
+        .emit(json),
     }
 }
 
@@ -333,21 +383,24 @@ fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
 
 fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
     let [raw_change] = changes else {
-        if json {
-            let data = if changes.is_empty() {
-                r#"{"error":"missing change identifier"}"#
-            } else {
-                r#"{"error":"expected exactly one change identifier"}"#
-            };
-            emit_json("why", false, data);
+        let cause = if changes.is_empty() {
+            "missing change identifier"
         } else {
-            eprintln!("Usage: sup why <change> [--json]");
-        }
-        return ExitCode::from(EXIT_USAGE);
+            "expected exactly one change identifier"
+        };
+        return refusal::CliRefusal::usage("why", cause, "Usage: sup why <change> [--json]")
+            .emit(json);
     };
 
     if raw_change.is_empty() {
-        return ExitCode::from(EXIT_UNREADABLE);
+        return refusal::CliRefusal::new(
+            "why",
+            EXIT_UNREADABLE,
+            "change identifier is empty",
+            "command arguments",
+            "pass a non-empty change identifier such as 'sup why pr-42'",
+        )
+        .emit(json);
     }
 
     if json {

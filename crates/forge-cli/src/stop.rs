@@ -1,35 +1,38 @@
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_connect::stop::{StopReport, stop_all_automation};
 use forge_core::action::ActorRole;
+use forge_server::views::envelope;
 use forge_store::SqliteStore;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, SCHEMA, redact_secrets};
+use crate::refusal::{CliRefusal, has_json_flag, now_ms};
+
+use super::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, redact_secrets};
 
 fn automation_store_path() -> PathBuf {
     SqliteStore::configured_path().unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH))
 }
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
+    let json_requested = has_json_flag(args);
     let mut json = false;
     let mut reason = None;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--json" if !json => json = true,
             "--reason" if reason.is_none() => {
-                reason = args
+                reason = iter
                     .next()
                     .filter(|reason| !reason.trim().is_empty() && !reason.starts_with("--"));
                 if reason.is_none() {
-                    return usage();
+                    return usage(json_requested);
                 }
             }
-            _ => return usage(),
+            _ => return usage(json_requested),
         }
     }
     let path = automation_store_path();
@@ -42,24 +45,26 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             print_report(&report, json);
             ExitCode::from(EXIT_OK)
         }
-        Err(error) => {
-            let error = redact_secrets(&error.to_string());
-            if json {
-                println!(
-                    "{}",
-                    json!({"schema": SCHEMA, "command": "stop", "data": {"stopped": null, "error": error}})
-                );
-            } else {
-                eprintln!("Could not verify automation stopped: {error}");
-            }
-            ExitCode::from(EXIT_FAILED)
-        }
+        Err(error) => CliRefusal::new(
+            "stop",
+            EXIT_FAILED,
+            format!("could not verify automation stopped: {error}"),
+            path.display().to_string(),
+            "check store access and run sup stop again or inspect state with sup doctor",
+        )
+        .with_extra("stopped", Value::Null)
+        .with_extra("error", json!(error.to_string()))
+        .emit(json),
     }
 }
 
-fn usage() -> ExitCode {
-    eprintln!("Usage: sup stop [--json] [--reason <text>]");
-    ExitCode::from(EXIT_USAGE)
+fn usage(json: bool) -> ExitCode {
+    CliRefusal::usage(
+        "stop",
+        "invalid arguments for sup stop",
+        "Usage: sup stop [--json] [--reason <text>]",
+    )
+    .emit(json)
 }
 
 fn print_report(report: &StopReport, as_json: bool) {
@@ -80,16 +85,18 @@ fn print_report(report: &StopReport, as_json: bool) {
         })).collect();
         println!(
             "{}",
-            json!({
-                "schema": SCHEMA, "command": "stop",
-                "data": {
+            envelope(
+                "stop",
+                true,
+                json!({
                     "stopped": true,
                     "revoked_grants": report.revocations.as_ref().map(|summary| summary.revoked_grants),
                     "revoked_claims": report.revocations.as_ref().map(|summary| summary.revoked_claims),
-                    "actions": actions, "paused_queues": queues,
+                    "actions": actions,
+                    "paused_queues": queues,
                     "warnings": report.warnings.iter().map(|warning| redact_secrets(warning)).collect::<Vec<_>>(),
-                },
-            })
+                }),
+            )
         );
         return;
     }
@@ -130,9 +137,30 @@ fn print_report(report: &StopReport, as_json: bool) {
 }
 
 pub(crate) fn resume(args: &[String]) -> ExitCode {
-    if !args.is_empty() || !io::stdin().is_terminal() {
-        eprintln!("Usage: sup resume (requires interactive confirmation)");
-        return ExitCode::from(EXIT_USAGE);
+    let json_requested = has_json_flag(args);
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" if !json => json = true,
+            _ => {
+                return CliRefusal::usage(
+                    "resume",
+                    format!("unexpected argument: {}", redact_secrets(arg)),
+                    "Usage: sup resume [--json] (requires interactive confirmation)",
+                )
+                .emit(json_requested);
+            }
+        }
+    }
+    if !io::stdin().is_terminal() {
+        return CliRefusal::usage(
+            "resume",
+            "sup resume requires interactive terminal confirmation",
+            "run sup resume in an interactive terminal and type 'resume' to confirm",
+        )
+        .with_extra("resumed", json!(false))
+        .with_extra("interactive_required", json!(true))
+        .emit(json);
     }
     let path = automation_store_path();
     print!("Turn automation back on? Type 'resume' to confirm: ");
@@ -141,28 +169,39 @@ pub(crate) fn resume(args: &[String]) -> ExitCode {
         || io::stdin().read_line(&mut answer).is_err()
         || answer.trim() != "resume"
     {
-        eprintln!("Automation was not resumed.");
-        return ExitCode::from(EXIT_FAILED);
+        return CliRefusal::new(
+            "resume",
+            EXIT_FAILED,
+            "automation was not resumed because confirmation was not entered",
+            "interactive stdin",
+            "run sup resume and type 'resume' when prompted to enable automation",
+        )
+        .with_extra("resumed", json!(false))
+        .emit(json);
     }
     match SqliteStore::resume_at_path(&path, ActorRole::Human) {
         Ok(()) => {
-            println!("Automation enabled. Revoked grants and claims were not restored.");
+            if json {
+                println!(
+                    "{}",
+                    envelope(
+                        "resume",
+                        true,
+                        json!({
+                            "resumed": true,
+                            "grants_restored": false,
+                            "claims_restored": false,
+                        }),
+                    )
+                );
+            } else {
+                println!("Automation enabled. Revoked grants and claims were not restored.");
+            }
             ExitCode::from(EXIT_OK)
         }
-        Err(error) => {
-            eprintln!(
-                "Could not resume automation: {}",
-                redact_secrets(&error.to_string())
-            );
-            ExitCode::from(EXIT_FAILED)
-        }
+        Err(error) => CliRefusal::from_store_error("resume", path.display().to_string(), &error)
+            .with_exit_code(EXIT_FAILED)
+            .with_extra("resumed", json!(false))
+            .emit(json),
     }
-}
-
-#[allow(clippy::disallowed_methods)]
-fn now_ms() -> i64 {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }

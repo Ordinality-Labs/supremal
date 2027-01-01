@@ -105,12 +105,14 @@ fn sup_lists_claims_transfers_ownership_and_surfaces_incident_decision() {
     );
     let second = store.run("claim", CLAIM, 0)["claim_id"].to_string();
     store.run("release", &["--actor", "bot", "--claim-id", &second], 0);
-    assert_eq!(
-        store.run("claim", CLAIM, 1),
-        json!({
-            "reason_code":"incident_attempt_limit","decision_required":true
-        })
-    );
+    let refusal = store.run("claim", CLAIM, 1);
+    assert_eq!(refusal["reason_code"], "incident_attempt_limit");
+    assert_eq!(refusal["decision_required"], true);
+    assert!(refusal["cause"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(refusal["source"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(refusal["next_step"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(refusal["observed_at_ms"].is_u64());
+    assert!(refusal["age_ms"].is_u64());
 }
 
 #[test]

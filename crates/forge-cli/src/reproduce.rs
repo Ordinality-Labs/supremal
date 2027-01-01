@@ -15,6 +15,7 @@ use forge_git::sandbox::{
 use forge_git::{ManagedMirror, TrunkCheckCommand, safe_git_command};
 use serde_json::{Value, json};
 
+use crate::refusal::{CliRefusal, has_json_flag};
 use crate::{EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
 #[cfg(test)]
@@ -461,21 +462,30 @@ fn execute(options: &Options<'_>) -> Result<(u8, Value), &'static str> {
 }
 
 pub(super) fn run(args: &[String]) -> ExitCode {
+    let json_requested = has_json_flag(args);
     let Some(options) = options(args) else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(EXIT_USAGE);
+        return CliRefusal::usage("reproduce", "invalid arguments for sup reproduce", USAGE)
+            .emit(json_requested);
     };
-    let (exit, data) = match execute(&options) {
-        Ok(result) => result,
-        Err(error) => (
+    match execute(&options) {
+        Ok((exit, data)) => {
+            if options.json {
+                emit_json("reproduce", exit == EXIT_OK, &data.to_string());
+            } else {
+                println!("{data:#}");
+            }
+            ExitCode::from(exit)
+        }
+        Err(error) => CliRefusal::new(
+            "reproduce",
             EXIT_USAGE,
-            json!({"status":"cannot_reproduce", "reason":error, "fix_verified":false}),
-        ),
-    };
-    if options.json {
-        emit_json("reproduce", exit == EXIT_OK, &data.to_string());
-    } else {
-        println!("{data:#}");
+            error,
+            options.input,
+            "verify the recording file, repository path, and image arguments, then retry",
+        )
+        .with_extra("status", json!("cannot_reproduce"))
+        .with_extra("reason", json!(error))
+        .with_extra("fix_verified", json!(false))
+        .emit(options.json),
     }
-    ExitCode::from(exit)
 }

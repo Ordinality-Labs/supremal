@@ -6,49 +6,55 @@ use std::process::ExitCode;
 use forge_core::failure_class::{Attempt, ExitReason, Report, Scope, classify};
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
+use crate::refusal::{CliRefusal, has_json_flag};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, emit_json, redact_secrets};
 
 pub(super) fn run(args: &[String]) -> ExitCode {
+    let json_requested = has_json_flag(args);
     let mut path = None;
     let mut json = false;
-    let mut args = args.iter().map(String::as_str);
+    let mut iter = args.iter().map(String::as_str);
     loop {
-        match args.next() {
+        match iter.next() {
             Some("--input") if path.is_none() => {
-                path = args
+                path = iter
                     .next()
                     .filter(|arg| *arg == "-" || !arg.starts_with('-'));
                 if path.is_none() {
-                    return usage();
+                    return usage(json_requested);
                 }
             }
             Some("--json") if !json => json = true,
             None => break,
-            _ => return usage(),
+            _ => return usage(json_requested),
         }
     }
     let Some(path) = path else {
-        return usage();
+        return usage(json_requested);
     };
     if path == "-" {
-        return read_and_report(io::stdin().lock(), json);
+        return read_and_report(io::stdin().lock(), "stdin", json);
     }
     match File::open(path) {
-        Ok(file) => read_and_report(BufReader::new(file), json),
-        Err(_) => error(json, "cannot read check attempts", EXIT_UNREADABLE),
+        Ok(file) => read_and_report(BufReader::new(file), path, json),
+        Err(_) => error(json, "cannot read check attempts", path, EXIT_UNREADABLE),
     }
 }
 
-fn usage() -> ExitCode {
-    eprintln!("Usage: sup classify --input FILE [--json]");
-    ExitCode::from(EXIT_USAGE)
+fn usage(json: bool) -> ExitCode {
+    CliRefusal::usage(
+        "classify",
+        "invalid arguments for sup classify",
+        "Usage: sup classify --input FILE [--json]",
+    )
+    .emit(json)
 }
 
-fn read_and_report(input: impl Read, json: bool) -> ExitCode {
+fn read_and_report(input: impl Read, source: &str, json: bool) -> ExitCode {
     let value: Value = match serde_json::from_reader(input) {
         Ok(value) => value,
         Err(err) if err.is_io() => {
-            return error(json, "cannot read check attempts", EXIT_UNREADABLE);
+            return error(json, "cannot read check attempts", source, EXIT_UNREADABLE);
         }
         Err(err) => {
             return error(
@@ -58,12 +64,13 @@ fn read_and_report(input: impl Read, json: bool) -> ExitCode {
                     err.line(),
                     err.column()
                 ),
+                source,
                 EXIT_FAILED,
             );
         }
     };
     let Some(rows) = value["attempts"].as_array() else {
-        return error(json, "expected an attempts array", EXIT_FAILED);
+        return error(json, "expected an attempts array", source, EXIT_FAILED);
     };
     let mut attempts = Vec::with_capacity(rows.len());
     let mut data = Vec::with_capacity(rows.len());
@@ -75,6 +82,7 @@ fn read_and_report(input: impl Read, json: bool) -> ExitCode {
                 return error(
                     json,
                     &format!("attempt {}: {reason}", index + 1),
+                    source,
                     EXIT_FAILED,
                 );
             }
@@ -83,7 +91,12 @@ fn read_and_report(input: impl Read, json: bool) -> ExitCode {
     for fields in &data {
         let attempt = fields.as_attempt();
         if !seen.insert((attempt.check, attempt.id)) {
-            return error(json, "duplicate attempt ID for a check", EXIT_FAILED);
+            return error(
+                json,
+                "duplicate attempt ID for a check",
+                source,
+                EXIT_FAILED,
+            );
         }
         attempts.push(attempt);
     }
@@ -235,15 +248,11 @@ fn output(report: &Report<'_>, machine: bool) {
     }
 }
 
-fn error(json: bool, message: &str, code: u8) -> ExitCode {
-    if json {
-        emit_json(
-            "classify",
-            false,
-            &serde_json::json!({ "error": message }).to_string(),
-        );
+fn error(json: bool, message: &str, source: &str, code: u8) -> ExitCode {
+    let next_step = if code == EXIT_UNREADABLE {
+        "check that the --input file exists and is readable JSON"
     } else {
-        eprintln!("{message}");
-    }
-    ExitCode::from(code)
+        "fix the check attempts JSON input and retry sup classify"
+    };
+    CliRefusal::new("classify", code, message, source, next_step).emit(json)
 }

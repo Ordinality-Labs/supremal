@@ -7,16 +7,18 @@ use forge_store::profile::{CachedRepository, Profile};
 use forge_store::{CURRENT_SCHEMA_VERSION, SqliteStore};
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
+use crate::refusal::{CliRefusal, has_json_flag};
+use crate::{EXIT_FAILED, EXIT_OK, emit_json};
 
 const USAGE: &str = "Usage: sup profile <name> <gh-config|disconnect> <account> [--json]\n       sup profile <name> connect <account> [--gh-user <login>] [--json]\n       sup profile <name> bind <repository> <account> [--json]\n       sup profile <name> <fetch|open> <host> <repository> [--json]\n       sup profile <name> <search|suggest> <text> [--json]";
 
 pub fn run(args: &[String]) -> ExitCode {
+    let json_requested = has_json_flag(args);
     let json = args.last().is_some_and(|arg| arg == "--json");
     let args = &args[..args.len() - usize::from(json)];
     let [name, action, params @ ..] = args else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(EXIT_USAGE);
+        return CliRefusal::usage("profile", "invalid arguments for sup profile", USAGE)
+            .emit(json_requested);
     };
     let expected = match action.as_str() {
         "gh-config" | "connect" | "disconnect" | "search" | "suggest" => 1,
@@ -26,8 +28,8 @@ pub fn run(args: &[String]) -> ExitCode {
     let connect_login = action == "connect"
         && matches!(params, [_, flag, login] if flag == "--gh-user" && !login.is_empty() && !login.starts_with('-'));
     if expected == 0 || (params.len() != expected && !connect_login) {
-        eprintln!("{USAGE}");
-        return ExitCode::from(EXIT_USAGE);
+        return CliRefusal::usage("profile", "invalid arguments for sup profile", USAGE)
+            .emit(json_requested);
     }
     let command = format!("profile {action}");
     match execute(name, action, params) {
@@ -41,15 +43,14 @@ pub fn run(args: &[String]) -> ExitCode {
             }
             ExitCode::from(EXIT_OK)
         }
-        Err(err) => {
-            let error = redact_secrets(&err.to_string());
-            if json {
-                emit_json(&command, false, &json!({ "error": error }).to_string());
-            } else {
-                eprintln!("{error}");
-            }
-            ExitCode::from(EXIT_FAILED)
-        }
+        Err(err) => CliRefusal::new(
+            &command,
+            EXIT_FAILED,
+            err.to_string(),
+            format!("profile:{name}"),
+            "verify the profile name, account binding, and local store, then retry",
+        )
+        .emit(json),
     }
 }
 

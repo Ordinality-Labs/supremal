@@ -6,7 +6,8 @@ use forge_store::review::{parse_review_draft, review_draft_json, review_item_jso
 use forge_store::{SqliteStore, StoreError};
 use serde_json::{Map, Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::refusal::{CliRefusal, has_json_flag};
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, emit_json};
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -99,12 +100,13 @@ fn parse(args: &[String]) -> Option<Options> {
 }
 
 impl Options {
-    fn execute(&self) -> Result<(u8, Value), StoreError> {
+    fn execute(&self) -> Result<Result<Value, CliRefusal>, StoreError> {
         let store = if matches!(self.command, Command::Save | Command::Delete) {
             SqliteStore::open(&self.path)?
         } else {
             SqliteStore::open_readonly(&self.path)?
         };
+        let source = format!("sqlite store {}", self.path.display());
         let id = || self.values["id"].as_str().expect("parsed id");
         let result = match self.command {
             Command::Inbox => {
@@ -120,63 +122,82 @@ impl Options {
             }
             Command::Check => {
                 let Some(draft) = store.get_review_draft(id())? else {
-                    return Ok((EXIT_FAILED, json!({"error": "unknown review draft"})));
+                    return Ok(Err(CliRefusal::new(
+                        self.command.name(),
+                        EXIT_FAILED,
+                        "unknown review draft",
+                        source,
+                        "Run `sup reviews draft list` to inspect available review drafts.",
+                    )));
                 };
                 let revision = self.values["revision"].as_str().expect("parsed revision");
                 match check_draft_revision(&draft, revision) {
                     DraftRevisionStatus::Current => json!({"id": draft.id, "status": "current"}),
                     DraftRevisionStatus::Stale => {
-                        return Ok((
+                        let warning = "target revision changed; update the draft before sending";
+                        return Ok(Err(CliRefusal::new(
+                            self.command.name(),
                             EXIT_FAILED,
-                            json!({
-                                "id": draft.id, "status": "stale", "draft_revision": draft.revision,
-                                "current_revision": revision, "warning": "target revision changed; update the draft before sending"
-                            }),
-                        ));
+                            warning,
+                            source,
+                            "Update the saved review draft with `sup reviews draft save` for the current revision.",
+                        )
+                        .with_extra("id", json!(draft.id))
+                        .with_extra("status", json!("stale"))
+                        .with_extra("draft_revision", json!(draft.revision))
+                        .with_extra("current_revision", json!(revision))
+                        .with_extra("warning", json!(warning))));
                     }
                 }
             }
             Command::Delete => {
                 if !store.delete_review_draft(id())? {
-                    return Ok((EXIT_FAILED, json!({"error": "unknown review draft"})));
+                    return Ok(Err(CliRefusal::new(
+                        self.command.name(),
+                        EXIT_FAILED,
+                        "unknown review draft",
+                        source,
+                        "Run `sup reviews draft list` to inspect available review drafts.",
+                    )));
                 }
                 json!({"id": id(), "deleted": true})
             }
         };
-        Ok((EXIT_OK, result))
+        Ok(Ok(result))
     }
 }
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
-    let (command, exit, data, json) = match parse(args) {
-        Some(options) => {
-            let (exit, data) = options.execute().unwrap_or_else(|error| {
-                (
-                    EXIT_UNREADABLE,
-                    json!({"error": crate::redact_secrets(&error.to_string())}),
-                )
-            });
-            (options.command.name(), exit, data, options.json)
-        }
-        None => (
+    let Some(options) = parse(args) else {
+        return CliRefusal::usage(
             "reviews",
-            EXIT_USAGE,
-            json!({"error": concat!(
+            "invalid arguments for reviews",
+            concat!(
                 "Usage: sup reviews [--store PATH] [--json]\n",
                 "       sup reviews draft list|save|check|delete [--store PATH] [--json]\n",
                 "       save: --id ID --provider PROVIDER --instance HOST --account LOGIN ",
                 "--repository REPO --change CHANGE --revision REV --body TEXT\n",
                 "       check: --id ID --revision CURRENT_REV; delete: --id ID"
-            )}),
-            args.iter().any(|arg| arg == "--json"),
-        ),
+            ),
+        )
+        .emit(has_json_flag(args));
     };
-    if json {
-        emit_json(command, exit == EXIT_OK, &data.to_string());
-    } else if exit == EXIT_OK {
-        println!("{data:#}");
-    } else if let Some(error) = data["error"].as_str().or_else(|| data["warning"].as_str()) {
-        eprintln!("{command}: {error}");
+    let command = options.command.name();
+    match options.execute() {
+        Ok(Ok(data)) => {
+            if options.json {
+                emit_json(command, true, &data.to_string());
+            } else {
+                println!("{data:#}");
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Ok(Err(refusal)) => refusal.emit(options.json),
+        Err(error) => CliRefusal::from_store_error(
+            command,
+            format!("sqlite store {}", options.path.display()),
+            &error,
+        )
+        .emit(options.json),
     }
-    ExitCode::from(exit)
 }

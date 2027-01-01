@@ -10,9 +10,8 @@ use forge_core::rehearsal::{
 };
 use serde_json::{Value, json};
 
-use crate::{
-    EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
-};
+use crate::refusal::CliRefusal;
+use crate::{EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, emit_json, redact_secrets};
 
 struct RehearsalSnapshot {
     changes: Vec<RehearsalChange>,
@@ -169,20 +168,24 @@ fn parse_derived_rule(entry: &Value) -> Result<DerivedFileRuleEntry, &'static st
     })
 }
 
-pub(super) fn usage() -> ExitCode {
-    eprintln!("Usage: sup rehearse [--input FILE] [--json]");
-    ExitCode::from(EXIT_USAGE)
+pub(super) fn usage(json: bool) -> ExitCode {
+    CliRefusal::usage(
+        "rehearse",
+        "invalid arguments for sup rehearse",
+        "Usage: sup rehearse [--input FILE] [--json]",
+    )
+    .emit(json)
 }
 
 pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
     let (changes, graph, config) = if let Some(path) = input {
         let Ok(file) = File::open(path) else {
-            return error(json, "cannot read rehearsal input", EXIT_UNREADABLE);
+            return error(json, "cannot read rehearsal input", path, EXIT_UNREADABLE);
         };
         let value = match serde_json::from_reader(BufReader::new(file)) {
             Ok(value) => value,
             Err(err) if err.is_io() => {
-                return error(json, "cannot read rehearsal input", EXIT_UNREADABLE);
+                return error(json, "cannot read rehearsal input", path, EXIT_UNREADABLE);
             }
             Err(err) => {
                 return error(
@@ -192,6 +195,7 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
                         err.line(),
                         err.column()
                     ),
+                    path,
                     EXIT_FAILED,
                 );
             }
@@ -202,12 +206,13 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
                 return error(
                     json,
                     &format!("invalid rehearsal input: {reason}"),
+                    path,
                     EXIT_FAILED,
                 );
             }
         };
         if let Err(reason) = validate(&snapshot) {
-            return error(json, reason, EXIT_FAILED);
+            return error(json, reason, path, EXIT_FAILED);
         }
         (
             snapshot.changes,
@@ -363,15 +368,11 @@ fn display(text: &str) -> String {
     )
 }
 
-fn error(json: bool, message: &str, code: u8) -> ExitCode {
-    if json {
-        emit_json(
-            "rehearse",
-            false,
-            &json!({ "error": redact_secrets(message) }).to_string(),
-        );
+fn error(json: bool, message: &str, source: &str, code: u8) -> ExitCode {
+    let next_step = if code == EXIT_UNREADABLE {
+        "check that the --input file exists and is readable JSON"
     } else {
-        eprintln!("{}", redact_secrets(message));
-    }
-    ExitCode::from(code)
+        "fix the rehearsal snapshot JSON and retry sup rehearse"
+    };
+    CliRefusal::new("rehearse", code, message, source, next_step).emit(json)
 }

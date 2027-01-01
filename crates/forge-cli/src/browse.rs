@@ -5,9 +5,8 @@ use std::process::ExitCode;
 use forge_git::browse::{BrowseLimits, RepositoryReader, TreeEntry};
 use serde_json::{Value, json};
 
-use crate::{
-    EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
-};
+use crate::refusal::{CliRefusal, has_json_flag};
+use crate::{EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, emit_json, redact_secrets};
 
 const USAGE: &str = "Usage: sup browse <tree|file|history|blame> --repo PATH [--rev REV] [--path PATH | --path-hex HEX] [--limit N] [--max-bytes N] [--start-line N | --skip N] [--json | --raw]";
 
@@ -116,16 +115,24 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("{USAGE}");
         return ExitCode::from(EXIT_OK);
     }
+    let json_requested = has_json_flag(args);
     let Some(options) = options(args) else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(EXIT_USAGE);
+        return CliRefusal::usage("browse", "invalid arguments for sup browse", USAGE)
+            .emit(json_requested);
     };
     let result = read(&options);
     match result {
         Ok((data, raw, incomplete)) => {
             if options.raw {
                 if io::stdout().lock().write_all(&raw).is_err() {
-                    return ExitCode::from(EXIT_UNREADABLE);
+                    return CliRefusal::new(
+                        format!("browse {}", options.command),
+                        EXIT_UNREADABLE,
+                        "could not write raw file bytes to stdout",
+                        "stdout",
+                        "check stdout pipe and retry",
+                    )
+                    .emit(false);
                 }
             } else if options.json {
                 emit_json(
@@ -138,19 +145,14 @@ pub fn run(args: &[String]) -> ExitCode {
             }
             ExitCode::from(if incomplete { EXIT_INCOMPLETE } else { EXIT_OK })
         }
-        Err(error) => {
-            let message = redact_secrets(&error.to_string());
-            if options.json {
-                emit_json(
-                    &format!("browse {}", options.command),
-                    false,
-                    &json!({"error":message}).to_string(),
-                );
-            } else {
-                eprintln!("sup browse: {message}");
-            }
-            ExitCode::from(EXIT_FAILED)
-        }
+        Err(error) => CliRefusal::new(
+            format!("browse {}", options.command),
+            EXIT_FAILED,
+            error.to_string(),
+            options.repo.display().to_string(),
+            "verify the repository path, revision, and path arguments, then retry",
+        )
+        .emit(options.json),
     }
 }
 

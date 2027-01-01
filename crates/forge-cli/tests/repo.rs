@@ -43,10 +43,21 @@ fn repository_commands_share_lifecycle_output_and_limits() {
             .run(&["create", "local/Two", "--max-size-bytes", "0"])
             .0
     );
-    assert_eq!(
-        store.run(&["show", "local/One", "--actor", "bob"]),
-        store.run(&["show", "local/missing", "--actor", "bob"])
-    );
+    let (private_ok, mut private_data) = store.run(&["show", "local/One", "--actor", "bob"]);
+    let (missing_ok, mut missing_data) = store.run(&["show", "local/missing", "--actor", "bob"]);
+    assert!(!private_ok);
+    assert!(!missing_ok);
+    assert!(private_data["observed_at_ms"].is_u64());
+    assert!(missing_data["observed_at_ms"].is_u64());
+    private_data
+        .as_object_mut()
+        .unwrap()
+        .remove("observed_at_ms");
+    missing_data
+        .as_object_mut()
+        .unwrap()
+        .remove("observed_at_ms");
+    assert_eq!(private_data, missing_data);
     assert!(store.run(&["rename", "local/One", "Two"]).0);
     assert_eq!(
         store.run(&["show", "local/One"]).1["redirected_from"],

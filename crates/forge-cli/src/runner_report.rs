@@ -12,8 +12,9 @@ use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
+use crate::refusal::CliRefusal;
 use crate::runner::Options;
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json};
+use crate::{EXIT_FAILED, EXIT_OK, emit_json};
 
 const USAGE: &str = "Usage: sup runner report <target.json> <result.json> [--store PATH] [--json]";
 
@@ -42,25 +43,19 @@ pub(crate) fn run(options: Option<Options<'_>>, json: bool) -> ExitCode {
             }
             ExitCode::from(EXIT_OK)
         }
-        Err(error) => {
-            if json {
-                let error = forge_server::views::redact_secrets(&error.to_string());
-                emit_json("runner", false, &json!({"error": error}).to_string());
-            } else {
-                eprintln!("sup runner report: {error}");
-            }
-            ExitCode::from(EXIT_FAILED)
-        }
+        Err(error) => CliRefusal::new(
+            "runner",
+            EXIT_FAILED,
+            error.to_string(),
+            "runner report",
+            "Check target/result JSON files, git directory, store path, and credentials, then retry.",
+        )
+        .emit(json),
     }
 }
 
 fn usage(json: bool) -> ExitCode {
-    if json {
-        emit_json("runner", false, &json!({"error": USAGE}).to_string());
-    } else {
-        eprintln!("{USAGE}");
-    }
-    ExitCode::from(EXIT_USAGE)
+    CliRefusal::usage("runner", "invalid arguments for runner report", USAGE).emit(json)
 }
 
 fn report(

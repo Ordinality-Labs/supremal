@@ -10,7 +10,8 @@ use forge_store::runner::{LeaseClaim, RunnerStoreError, wire};
 use forge_store::{SqliteStore, sha256_hex};
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::refusal::CliRefusal;
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json};
 
 const USAGE: &str = "Usage: sup runner <command> [--store PATH] [--json]
   register ID TRUST PLATFORM ARCH [TOOL...]
@@ -50,30 +51,36 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("{USAGE}");
         return ExitCode::from(EXIT_OK);
     }
-    let (exit, data) = match execute(args) {
-        Ok(data) => (EXIT_OK, data),
-        Err(err) => {
-            let (exit, message) = match err {
-                Error::Usage => (EXIT_USAGE, USAGE.into()),
-                Error::Input(msg) => (EXIT_USAGE, msg.into()),
-                Error::Store(err) => (EXIT_UNREADABLE, err.to_string()),
-                Error::Runner(RunnerStoreError::Store(err)) => (EXIT_UNREADABLE, err.to_string()),
-                Error::Runner(err) => (EXIT_FAILED, err.to_string()),
-            };
-            (
-                exit,
-                json!({"error": forge_server::views::redact_secrets(&message)}),
-            )
+    match execute(args) {
+        Ok(data) => {
+            if json {
+                emit_json("runner", true, &data.to_string());
+            } else {
+                println!("{data:#}");
+            }
+            ExitCode::from(EXIT_OK)
         }
-    };
-    if json {
-        emit_json("runner", exit == EXIT_OK, &data.to_string());
-    } else if exit == EXIT_OK {
-        println!("{data:#}");
-    } else {
-        eprintln!("{}", data["error"].as_str().unwrap_or_default());
+        Err(err) => {
+            let refusal = match err {
+                Error::Usage => CliRefusal::usage("runner", "invalid arguments for runner", USAGE),
+                Error::Input(msg) => {
+                    CliRefusal::new("runner", EXIT_USAGE, msg, "runner CLI input", USAGE)
+                }
+                Error::Store(err) => CliRefusal::from_store_error("runner", "sqlite store", &err),
+                Error::Runner(RunnerStoreError::Store(err)) => {
+                    CliRefusal::from_store_error("runner", "sqlite store", &err)
+                }
+                Error::Runner(err) => CliRefusal::new(
+                    "runner",
+                    EXIT_FAILED,
+                    err.to_string(),
+                    "runner store",
+                    "Inspect runner and job state with `sup runner list` or `sup runner status`.",
+                ),
+            };
+            refusal.emit(json)
+        }
     }
-    ExitCode::from(exit)
 }
 
 pub(crate) struct Options<'a> {

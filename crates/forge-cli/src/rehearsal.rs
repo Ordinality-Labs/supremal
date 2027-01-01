@@ -19,6 +19,7 @@ use forge_git::{
 use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
 use serde_json::{Value, json};
 
+use crate::refusal::CliRefusal;
 use crate::{
     EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
     warn_on_startup_pause,
@@ -403,18 +404,33 @@ fn inputs(
 }
 
 fn failure(command: &str, json: bool, code: u8, error: &str) -> ExitCode {
-    let error = redact_secrets(error);
-    if json {
-        let data = if command == "next" {
-            json!({ "error": error, "items": [], "total": 0, "shown": 0, "partial": true })
-        } else {
-            json!({ "error": error })
-        };
-        emit_json(command, false, &data.to_string());
-    } else {
-        eprintln!("{error}");
+    let (source, next_step) = match code {
+        EXIT_USAGE => (
+            "command arguments",
+            "check the flags for sup rehearse / sup next and retry",
+        ),
+        EXIT_INCOMPLETE => (
+            "local repository",
+            "increase --timeout-secs or reduce the number of heads and retry",
+        ),
+        EXIT_UNREADABLE => (
+            "local repository",
+            "verify that --repo points to a readable Git or Jujutsu repository and valid revisions",
+        ),
+        _ => (
+            "local repository",
+            "check the repository state and cache database path, then retry",
+        ),
+    };
+    let mut refusal = CliRefusal::new(command, code, error, source, next_step);
+    if command == "next" {
+        refusal = refusal
+            .with_extra("items", json!([]))
+            .with_extra("total", json!(0))
+            .with_extra("shown", json!(0))
+            .with_extra("partial", json!(true));
     }
-    ExitCode::from(code)
+    refusal.emit(json)
 }
 
 fn output_rehearsal(

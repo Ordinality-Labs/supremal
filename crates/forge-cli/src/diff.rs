@@ -9,7 +9,8 @@ use forge_core::diff::{
 use forge_git::diff::{compare_revisions, compare_since_last_review, read_derived_config};
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
+use crate::refusal::{CliRefusal, has_json_flag};
+use crate::{EXIT_FAILED, EXIT_OK, emit_json, redact_secrets};
 
 const USAGE: &str = "Usage: sup diff --repo <PATH> --base <REV> --head <REV> [--since-base <REV> --since-head <REV>] [--mode unified|split] [--json]";
 
@@ -67,9 +68,9 @@ impl<'a> Options<'a> {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
-    let json = args.iter().any(|arg| arg == "--json");
+    let json = has_json_flag(args);
     let Some(options) = Options::parse(args) else {
-        return failure(json, EXIT_USAGE, USAGE);
+        return CliRefusal::usage("diff", "invalid arguments for sup diff", USAGE).emit(json);
     };
     let limits = DiffLimits::default();
     let result =
@@ -95,7 +96,16 @@ pub fn run(args: &[String]) -> ExitCode {
         });
     let review = match result {
         Ok(review) => review,
-        Err(error) => return failure(json, EXIT_FAILED, &error.to_string()),
+        Err(error) => {
+            return CliRefusal::new(
+                "diff",
+                EXIT_FAILED,
+                error.to_string(),
+                options.repo.display().to_string(),
+                "verify the repository path and base/head revisions, then retry sup diff",
+            )
+            .emit(json);
+        }
     };
     if json {
         emit_json(
@@ -107,16 +117,6 @@ pub fn run(args: &[String]) -> ExitCode {
         print_summary(&review);
     }
     ExitCode::from(EXIT_OK)
-}
-
-fn failure(json: bool, code: u8, message: &str) -> ExitCode {
-    let message = redact_secrets(message);
-    if json {
-        emit_json("diff", false, &json!({ "error": message }).to_string());
-    } else {
-        eprintln!("{message}");
-    }
-    ExitCode::from(code)
 }
 
 fn mode_name(mode: DiffMode) -> &'static str {

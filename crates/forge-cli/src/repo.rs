@@ -7,19 +7,21 @@ use forge_store::SqliteStore;
 use forge_store::hosted_repo::{HostedRepoError, NewHostedRepo, RestoreTarget};
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json};
+use crate::refusal::{CliRefusal, has_json_flag};
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, emit_json};
 
 pub(super) fn run(args: &[String]) -> ExitCode {
+    let json_requested = has_json_flag(args);
     let Some((command, args)) = args.split_first() else {
-        return usage();
+        return usage(json_requested);
     };
     let command = command.as_str();
-    let mut args = args.iter();
+    let mut iter = args.iter();
     let mut positionals = Vec::new();
     let (mut actor, mut store, mut description, mut new_name) = (None, None, None, None);
     let (mut max_repos, mut max_bytes, mut visibility) = (None, None, None);
     let (mut json_output, mut include_deleted) = (false, false);
-    while let Some(arg) = args.next() {
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--json" if !json_output => json_output = true,
             "--include-deleted" if command == "list" && !include_deleted => include_deleted = true,
@@ -31,15 +33,15 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                 });
             }
             "--max-repos" if command == "create" && max_repos.is_none() => {
-                max_repos = args.next().and_then(|value| value.parse().ok());
+                max_repos = iter.next().and_then(|value| value.parse().ok());
                 if max_repos.is_none() {
-                    return usage();
+                    return usage(json_requested);
                 }
             }
             "--max-size-bytes" if command == "create" && max_bytes.is_none() => {
-                max_bytes = args.next().and_then(|value| value.parse().ok());
+                max_bytes = iter.next().and_then(|value| value.parse().ok());
                 if max_bytes.is_none() {
-                    return usage();
+                    return usage(json_requested);
                 }
             }
             "--actor" | "--store" | "--description" | "--as" => {
@@ -48,36 +50,36 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                     "--store" => &mut store,
                     "--description" if command == "create" => &mut description,
                     "--as" if command == "restore" => &mut new_name,
-                    _ => return usage(),
+                    _ => return usage(json_requested),
                 };
                 if slot.is_some() {
-                    return usage();
+                    return usage(json_requested);
                 }
-                *slot = args
+                *slot = iter
                     .next()
                     .filter(|value| arg == "--description" || !value.starts_with("--"))
                     .map(String::as_str);
                 if slot.is_none() {
-                    return usage();
+                    return usage(json_requested);
                 }
             }
             value if !value.starts_with('-') => positionals.push(value),
-            _ => return usage(),
+            _ => return usage(json_requested),
         }
     }
     let target = match (command, positionals.as_slice()) {
         ("list", []) => None,
         ("create" | "show" | "archive" | "unarchive" | "delete" | "restore", [target])
         | ("rename", [target, _]) => Some(*target),
-        _ => return usage(),
+        _ => return usage(json_requested),
     };
     let actor = actor.unwrap_or("local");
     if validate_owner(actor).is_err() {
-        return usage();
+        return usage(json_requested);
     }
     let pair = target.and_then(|target| target.split_once('/'));
     if !matches!(command, "restore" | "list") && pair.is_none() {
-        return usage();
+        return usage(json_requested);
     }
     let db = store
         .map(PathBuf::from)
@@ -114,7 +116,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             };
         }
         let now = forge_server::claims::now_ms();
-        let mut store = SqliteStore::open(db)?;
+        let mut store = SqliteStore::open(&db)?;
         let repo = match command {
             "create" => store.create_hosted_repo(
                 actor,
@@ -164,16 +166,23 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             ExitCode::from(EXIT_OK)
         }
         Err(error) => {
-            if json_output {
-                emit_json(
-                    &format!("repo {command}"),
-                    false,
-                    &json!({"error": error.to_string()}).to_string(),
-                );
-            } else {
-                eprintln!("sup repo {command}: {error}");
+            let label = format!("repo {command}");
+            let source = db.display().to_string();
+            match error {
+                HostedRepoError::Store(store_err) => {
+                    CliRefusal::from_store_error(label, source, &store_err)
+                        .with_exit_code(EXIT_FAILED)
+                        .emit(json_output)
+                }
+                other => CliRefusal::new(
+                    label,
+                    EXIT_FAILED,
+                    other.to_string(),
+                    source,
+                    "check the repository name, actor permissions, and store state, then retry",
+                )
+                .emit(json_output),
             }
-            ExitCode::from(EXIT_FAILED)
         }
     }
 }
@@ -190,9 +199,11 @@ fn print_repo(repo: &Value) {
     );
 }
 
-fn usage() -> ExitCode {
-    eprintln!(
-        "Usage: sup repo <create|list|show|rename|archive|unarchive|delete|restore> [--actor NAME] [--store PATH] [--json]"
-    );
-    ExitCode::from(EXIT_USAGE)
+fn usage(json: bool) -> ExitCode {
+    CliRefusal::usage(
+        "repo",
+        "invalid arguments for sup repo",
+        "Usage: sup repo <create|list|show|rename|archive|unarchive|delete|restore> [--actor NAME] [--store PATH] [--json]",
+    )
+    .emit(json)
 }

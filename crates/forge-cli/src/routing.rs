@@ -12,7 +12,8 @@ use forge_core::routing::{
 };
 use serde_json::{Value, json};
 
-use crate::{EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::refusal::{CliRefusal, has_json_flag};
+use crate::{EXIT_OK, EXIT_UNREADABLE, emit_json};
 
 const DEFAULT_EVENTS: &str = "fixtures/ordinality-2026-12-28/events.jsonl.gz";
 const LINUX: &str = "github-linux-x64";
@@ -27,12 +28,17 @@ const REQUIRED_CHECKS: [&str; 5] = [
 const PLATFORM_GATES: usize = REQUIRED_CHECKS.len() - DIRECT_CHECKS.len();
 const LIMITS: &str = "PR runner placement and policy are inferred from check names; commit time substitutes for an unrecorded submission. Platform gates are used as readiness constraints, not priced as runner jobs. Missing PR starts use matching successful batch-check median run time (or elapsed time if unavailable). Prices are GitHub list rates, not invoices; capacity, startup, transfer, reliability and speed are assumptions. Landing changes model required-check readiness, not merge-queue, review or trunk delays.";
 
-fn usage() -> ExitCode {
-    eprintln!("Usage: sup route-sim [--events <path>] [--json]");
-    ExitCode::from(EXIT_USAGE)
+fn usage(json: bool) -> ExitCode {
+    CliRefusal::usage(
+        "route-sim",
+        "invalid arguments for route-sim",
+        "Usage: sup route-sim [--events <path>] [--json]",
+    )
+    .emit(json)
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    let json_flag = has_json_flag(args);
     let mut events = None;
     let mut json = false;
     let mut args = args.iter();
@@ -42,11 +48,11 @@ pub fn run(args: &[String]) -> ExitCode {
             "--events" if events.is_none() => {
                 let Some(path) = args.next().filter(|p| !p.is_empty() && !p.starts_with('-'))
                 else {
-                    return usage();
+                    return usage(json_flag);
                 };
                 events = Some(path.as_str());
             }
-            _ => return usage(),
+            _ => return usage(json_flag),
         }
     }
     let path = Path::new(events.unwrap_or(DEFAULT_EVENTS));
@@ -69,12 +75,14 @@ pub fn run(args: &[String]) -> ExitCode {
                 io::ErrorKind::InvalidData => "invalid recorded events",
                 _ => "could not read recorded events",
             };
-            if json {
-                emit_json("route-sim", false, &json!({"error": message}).to_string());
-            } else {
-                eprintln!("sup route-sim: {message}");
-            }
-            ExitCode::from(EXIT_UNREADABLE)
+            CliRefusal::new(
+                "route-sim",
+                EXIT_UNREADABLE,
+                message,
+                format!("events file {}", path.display()),
+                "Pass a readable recorded events JSONL/JSONL.GZ file with --events <path>.",
+            )
+            .emit(json)
         }
     }
 }

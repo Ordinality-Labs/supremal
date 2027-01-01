@@ -3,37 +3,133 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use forge_core::action::ActorRole;
-use forge_core::claim::Actor;
+use forge_core::claim::{Actor, Refusal};
 use forge_server::why::WhyReplay;
 use forge_server::{claims, mcp::ClaimSession};
-use forge_store::SqliteStore;
-use serde_json::{Map, Value};
+use forge_store::claim::ClaimError;
+use forge_store::{SqliteStore, StoreError};
+use serde_json::{Map, Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::refusal::{CliRefusal, has_json_flag};
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, emit_json};
 
 pub fn run(command: &str, args: &[String]) -> ExitCode {
-    let json = args.iter().any(|arg| arg == "--json");
+    let json = command != "mcp" && has_json_flag(args);
+    let store_path = extract_store_path(args).unwrap_or(DEFAULT_STORE_PATH);
     let result = parse_and_run(command, args);
-    let (exit, data) = match result {
-        Ok(Some(data)) => (EXIT_OK, data),
-        Ok(None) => return ExitCode::from(EXIT_OK),
-        Err(error) => {
-            let exit = match error {
-                claims::RequestError::Usage => EXIT_USAGE,
-                claims::RequestError::Store => EXIT_UNREADABLE,
-                claims::RequestError::Claim(_) => EXIT_FAILED,
-            };
-            (exit, error.data())
+    match result {
+        Ok(Some(data)) => {
+            if json {
+                emit_json(command, true, &data.to_string());
+            } else {
+                println!("{data:#}");
+            }
+            ExitCode::from(EXIT_OK)
         }
-    };
-    if json {
-        emit_json(command, exit == EXIT_OK, &data.to_string());
-    } else if exit == EXIT_OK {
-        println!("{data:#}");
-    } else {
-        eprintln!("{command}: {data}");
+        Ok(None) => ExitCode::from(EXIT_OK),
+        Err(error) => refusal_for_error(command, store_path, error).emit(json),
     }
-    ExitCode::from(exit)
+}
+
+fn extract_store_path(args: &[String]) -> Option<&str> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--store" {
+            return iter
+                .next()
+                .filter(|path| !path.is_empty() && !path.starts_with("--"))
+                .map(String::as_str);
+        }
+    }
+    None
+}
+
+fn refusal_for_error(command: &str, store_path: &str, error: claims::RequestError) -> CliRefusal {
+    match error {
+        claims::RequestError::Usage => CliRefusal::usage(
+            command,
+            format!("invalid or missing arguments for sup {command}"),
+            format!(
+                "check required flags for sup {command} (e.g. --actor/--human and required fields)"
+            ),
+        )
+        .with_extra("reason_code", json!("invalid_arguments")),
+        claims::RequestError::Store(err) => {
+            let mut refusal = CliRefusal::from_store_error(command, store_path, &err)
+                .with_exit_code(EXIT_UNREADABLE);
+            if !matches!(err, StoreError::SchemaTooNew { .. }) {
+                refusal = refusal.with_extra("reason_code", json!("store_error"));
+            }
+            refusal
+        }
+        claims::RequestError::Claim(ClaimError::Store(err)) => {
+            let mut refusal =
+                CliRefusal::from_store_error(command, store_path, &err).with_exit_code(EXIT_FAILED);
+            if !matches!(err, StoreError::SchemaTooNew { .. }) {
+                refusal = refusal.with_extra("reason_code", json!("store_error"));
+            }
+            refusal
+        }
+        claims::RequestError::Claim(ClaimError::Refused(reason)) => {
+            let (cause, next_step) = describe_claim_refusal(reason);
+            CliRefusal::new(command, EXIT_FAILED, cause, store_path, next_step)
+                .with_extra("reason_code", json!(reason.code()))
+                .with_extra("decision_required", json!(reason.decision_required()))
+        }
+    }
+}
+
+fn describe_claim_refusal(reason: Refusal) -> (&'static str, &'static str) {
+    match reason {
+        Refusal::InvalidInput => (
+            "claim request contains invalid actor or work input",
+            "provide a valid actor, repository, target, and positive TTL",
+        ),
+        Refusal::HumanRequired => (
+            "this operation requires a human actor",
+            "re-run the command with --human <name>",
+        ),
+        Refusal::DelegationRequired => (
+            "agent claim requires an active human delegation",
+            "have a human issue a delegation with sup delegate before claiming",
+        ),
+        Refusal::DelegationMismatch => (
+            "delegation does not match the requested agent or work scope",
+            "check the delegation ID, agent, repository, and target, then retry",
+        ),
+        Refusal::DelegationExpired => (
+            "delegation has expired",
+            "have a human issue a new delegation with sup delegate",
+        ),
+        Refusal::DelegationExhausted => (
+            "delegation has reached its maximum attempt count",
+            "have a human review the attempts and issue a new delegation if needed",
+        ),
+        Refusal::DelegationExists => (
+            "a delegation with this ID already exists",
+            "choose a unique --delegation-id and retry",
+        ),
+        Refusal::Held => (
+            "work is already claimed by another active owner",
+            "wait for the active claim to expire or have a human run sup takeover",
+        ),
+        Refusal::Inactive => (
+            "claim is not active or does not exist",
+            "run sup claims to inspect active claims before retrying",
+        ),
+        Refusal::NotOwner => (
+            "actor does not own this claim",
+            "use the owning actor or have a human run sup takeover",
+        ),
+        Refusal::ConcurrentRepairLimit => (
+            "concurrent repair claim limit has been reached",
+            "release or finish an existing repair claim before claiming another",
+        ),
+        Refusal::IncidentAttemptLimit => (
+            "incident attempt limit reached; human decision is required",
+            "escalate to a human operator to review the incident and decide the next step",
+        ),
+    }
 }
 
 fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims::RequestError> {
@@ -104,18 +200,19 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
     if values.len() != claims::arguments(command).len() {
         return Err(Usage);
     }
-    let mut store =
-        SqliteStore::open_claims(store.unwrap_or(DEFAULT_STORE_PATH)).map_err(|_| Store)?;
+    let mut store = SqliteStore::open_claims(store.unwrap_or(DEFAULT_STORE_PATH)).map_err(Store)?;
     if command == "mcp" {
         let session = ClaimSession::new(store, actor);
         let mut session = if let Some(path) = events {
-            session.with_why_replay(WhyReplay::load(Path::new(path)).map_err(|_| Store)?)
+            session.with_why_replay(
+                WhyReplay::load(Path::new(path)).map_err(|err| Store(StoreError::from(err)))?,
+            )
         } else {
             session
         };
         session
             .serve_stdio(io::stdin().lock(), io::stdout().lock())
-            .map_err(|_| Store)?;
+            .map_err(|err| Store(StoreError::from(err)))?;
         return Ok(None);
     }
     claims::dispatch(

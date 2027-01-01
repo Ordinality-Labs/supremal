@@ -13,12 +13,14 @@ use forge_server::git_http::{
 use forge_store::SqliteStore;
 use serde_json::json;
 
-use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::refusal::{CliRefusal, has_json_flag};
+use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, emit_json};
 
 pub fn run(args: &[String]) -> ExitCode {
     if args.iter().any(|arg| arg == "--git") {
         return run_git(args);
     }
+    let json_flag = has_json_flag(args);
     let mut bind = None;
     let mut db = None;
     let mut actor = None;
@@ -35,16 +37,16 @@ pub fn run(args: &[String]) -> ExitCode {
             "--db" => &mut db,
             "--actor" => &mut actor,
             "--account" => &mut account,
-            _ => return usage(),
+            _ => return usage(json_flag),
         };
         if slot.is_some() {
-            return usage();
+            return usage(json_flag);
         }
         let Some(value) = args
             .next()
             .filter(|arg| !arg.trim().is_empty() && !arg.starts_with("--"))
         else {
-            return usage();
+            return usage(json_flag);
         };
         *slot = Some(value);
     }
@@ -52,7 +54,7 @@ pub fn run(args: &[String]) -> ExitCode {
         .map_or("127.0.0.1:0", String::as_str)
         .parse::<SocketAddr>()
     else {
-        return usage();
+        return usage(json_flag);
     };
     let db = db
         .map(PathBuf::from)
@@ -68,21 +70,19 @@ pub fn run(args: &[String]) -> ExitCode {
                 account: account.clone(),
             },
         ),
-        _ => return usage(),
+        _ => return usage(json_flag),
     };
     let server = match server {
         Ok(server) => server,
         Err(error) => {
-            if json {
-                emit_json(
-                    "serve",
-                    false,
-                    &json!({"error":error.to_string()}).to_string(),
-                );
-            } else {
-                eprintln!("sup serve: {error}");
-            }
-            return ExitCode::from(EXIT_UNREADABLE);
+            return CliRefusal::new(
+                "serve",
+                EXIT_UNREADABLE,
+                error.to_string(),
+                "sup serve",
+                "Check the bind address and SQLite database path, then retry.",
+            )
+            .emit(json);
         }
     };
     let address = server.local_addr();
@@ -97,18 +97,27 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("Supremal API: http://{address}/api/v1\nSession token: {token}");
     }
     if let Err(error) = io::stdout().flush().and_then(|()| server.wait()) {
-        eprintln!("sup serve: {error}");
-        return ExitCode::from(EXIT_UNREADABLE);
+        return CliRefusal::new(
+            "serve",
+            EXIT_UNREADABLE,
+            error.to_string(),
+            "sup serve",
+            "Check server output stream and listener status, then retry.",
+        )
+        .emit(json);
     }
     ExitCode::from(EXIT_OK)
 }
 
 fn run_git(args: &[String]) -> ExitCode {
+    let json_flag = has_json_flag(args);
     let Some(options) = git_options(args) else {
-        eprintln!(
-            "Usage: sup serve --git --repos-dir PATH [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]"
-        );
-        return ExitCode::from(EXIT_USAGE);
+        return CliRefusal::usage(
+            "serve",
+            "invalid arguments for serve --git",
+            "Usage: sup serve --git --repos-dir PATH [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]",
+        )
+        .emit(json_flag);
     };
     let json = options.json;
     let https = options.tls.is_some();
@@ -129,16 +138,14 @@ fn run_git(args: &[String]) -> ExitCode {
         server.wait()
     });
     if let Err(error) = result {
-        if json {
-            emit_json(
-                "serve",
-                false,
-                &json!({"error": error.to_string()}).to_string(),
-            );
-        } else {
-            eprintln!("sup serve: {error}");
-        }
-        return ExitCode::from(EXIT_UNREADABLE);
+        return CliRefusal::new(
+            "serve",
+            EXIT_UNREADABLE,
+            error.to_string(),
+            "sup serve --git",
+            "Check the repos directory, bind address, TLS/token files, and permissions, then retry.",
+        )
+        .emit(json);
     }
     ExitCode::from(EXIT_OK)
 }
@@ -238,9 +245,11 @@ fn scaled(value: &str, factor: u64) -> Option<u64> {
         .checked_mul(factor)
 }
 
-fn usage() -> ExitCode {
-    eprintln!(
-        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
-    );
-    ExitCode::from(EXIT_USAGE)
+fn usage(json: bool) -> ExitCode {
+    CliRefusal::usage(
+        "serve",
+        "invalid arguments for serve",
+        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]",
+    )
+    .emit(json)
 }

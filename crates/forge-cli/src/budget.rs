@@ -9,10 +9,8 @@ use forge_store::{
 };
 use serde_json::{Value, json};
 
-use crate::{
-    DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json,
-    redact_secrets,
-};
+use crate::refusal::{CliRefusal, has_json_flag};
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, emit_json, redact_secrets};
 
 const USAGE: &str = "Usage: sup budget <command> [--store PATH] [--json]
   set [--day daily|YYYY-MM-DD] [--repository REPO] [--provider PROVIDER] [--agent AGENT]
@@ -43,38 +41,33 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("{USAGE}");
         return ExitCode::from(EXIT_OK);
     }
+    let json = has_json_flag(args);
     let Some((command, flags)) = args.split_first() else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(EXIT_USAGE);
+        return CliRefusal::usage("budget", "missing budget subcommand", USAGE).emit(json);
     };
-    let json = flags.iter().any(|flag| flag == "--json");
-    let (exit, value) = match parse(command, flags) {
+    match parse(command, flags) {
         Some((request, path)) => match execute(request, path) {
-            Ok(value) => (EXIT_OK, value),
-            Err(error) => (
-                if matches!(error, StoreError::InvalidInput(_)) {
+            Ok(value) => {
+                if json {
+                    emit_json(&format!("budget {command}"), true, &value.to_string());
+                } else {
+                    println!("{value:#}");
+                }
+                ExitCode::from(EXIT_OK)
+            }
+            Err(error) => {
+                let exit = if matches!(error, StoreError::InvalidInput(_)) {
                     EXIT_FAILED
                 } else {
                     EXIT_UNREADABLE
-                },
-                json!({ "error": redact_secrets(&error.to_string()) }),
-            ),
+                };
+                CliRefusal::from_store_error(format!("budget {command}"), path, &error)
+                    .with_exit_code(exit)
+                    .emit(json)
+            }
         },
-        None => (EXIT_USAGE, json!({ "error": USAGE })),
-    };
-    if json {
-        let label = if exit == EXIT_USAGE {
-            "budget".into()
-        } else {
-            format!("budget {command}")
-        };
-        emit_json(&label, exit == EXIT_OK, &value.to_string());
-    } else if exit == EXIT_OK {
-        println!("{value:#}");
-    } else {
-        eprintln!("{}", value["error"].as_str().unwrap_or_default());
+        None => CliRefusal::usage("budget", "invalid arguments for sup budget", USAGE).emit(json),
     }
-    ExitCode::from(exit)
 }
 
 fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str)> {
