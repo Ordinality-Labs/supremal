@@ -9,8 +9,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = RUNNER_PROVENANCE_SCHEMA_VERSION;
 
+pub(crate) const RUNNER_PROVENANCE_SCHEMA_VERSION: u32 = 25;
 pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
@@ -714,6 +715,7 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             tx.commit()
         }
         CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
+        RUNNER_PROVENANCE_SCHEMA_VERSION => migrate_runner_provenance(conn),
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -796,6 +798,39 @@ fn migrate_claim_targets(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.execute_batch(
         "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
          PRAGMA user_version = 24;",
+    )?;
+    tx.commit()
+}
+
+fn migrate_runner_provenance(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    let existing_columns: Vec<String> = {
+        let mut stmt = tx.prepare("PRAGMA table_info(runner_jobs)")?;
+        stmt.query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?
+    };
+    for (column, definition) in [
+        ("enqueued_at_ms", "INTEGER"),
+        ("completed_runner_id", "TEXT REFERENCES runners(id)"),
+        ("started_at_ms", "INTEGER"),
+        ("finished_at_ms", "INTEGER"),
+        ("commit_oid", "TEXT"),
+        ("tree_oid", "TEXT"),
+        ("base_oid", "TEXT"),
+        ("workflow_digest", "TEXT"),
+        ("budget_job_id", "TEXT"),
+        ("actual_cost_micro_usd", "INTEGER"),
+        ("actual_net_micro_usd", "INTEGER"),
+    ] {
+        if !existing_columns.iter().any(|existing| existing == column) {
+            tx.execute_batch(&format!(
+                "ALTER TABLE runner_jobs ADD COLUMN {column} {definition};"
+            ))?;
+        }
+    }
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+         PRAGMA user_version = 25;",
     )?;
     tx.commit()
 }
@@ -1359,6 +1394,84 @@ mod tests {
         assert_eq!(rows, vec![("inc-42".into(), 2), ("inc-99".into(), 1)]);
         drop(stmt);
         drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_five_extends_runner_jobs_preserving_existing_rows_and_backup() {
+        let db = crate::tests::temp_db("migration-runner-provenance");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO runners (id, status, trust_class, capabilities)
+             VALUES ('runner-1', 'approved', 'trusted', '{\"platform\":\"linux\",\"arch\":\"x86_64\",\"tools\":[\"cargo\"]}');
+             INSERT INTO runner_jobs (id, repository, policy, publishes, protected_approved, status)
+             VALUES ('job-legacy', 'owner/repo', '{\"effective\":{\"checks\":[\"test\"],\"trust_class\":\"trusted\",\"runner\":{\"platform\":\"linux\",\"arch\":\"x86_64\",\"tools\":[\"cargo\"]},\"budget\":{\"max_duration_secs\":60,\"max_cost_micro_usd\":100},\"secrets\":[]},\"ignored_overrides\":[]}', 0, 0, 'queued');
+             INSERT INTO spending_jobs
+                (id, day, repository, provider, agent, account, state, estimate_money, estimate_minutes, reserved_money, reserved_minutes)
+             VALUES
+                ('budget-legacy', 20270101, 'owner/repo', 'supremal', 'runner', 'local', 'reserved', 100, 2, 100, 2);
+             INSERT INTO ci_results (provider, instance, repository, reporter_trust, check_name, conclusion)
+             VALUES ('github', 'github.com', 'owner/repo', 'trusted', 'test', 'success');
+             INSERT INTO runner_report_deliveries (stream_id, attempt, payload_id, tries, delivered)
+             VALUES ('stream-1', 1, 'payload-1', 1, 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup = Connection::open(backup_path_for(
+            &db,
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION,
+        ))
+        .unwrap();
+        assert_eq!(
+            read_user_version(&backup).unwrap(),
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION
+        );
+        assert_eq!(
+            store.get_runner("runner-1").unwrap().unwrap().id,
+            "runner-1"
+        );
+        let job = store.get_runner_job("job-legacy").unwrap().unwrap();
+        assert_eq!(job.spec.id, "job-legacy");
+        assert_eq!(job.enqueued_at_ms, None);
+        assert_eq!(job.completed_runner_id, None);
+        assert_eq!(job.started_at_ms, None);
+        assert_eq!(job.finished_at_ms, None);
+        assert_eq!(job.spec.commit_oid, None);
+        assert_eq!(job.spec.budget_job_id, None);
+        assert_eq!(job.actual_cost_micro_usd, None);
+        assert_eq!(job.actual_net_micro_usd, None);
+        let spending_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM spending_jobs WHERE id = 'budget-legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(spending_count, 1);
+        let ci_count: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM ci_results", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ci_count, 1);
+        assert!(
+            store
+                .latest_runner_delivery("stream-1")
+                .unwrap()
+                .unwrap()
+                .delivered
+        );
+        drop((store, backup));
         crate::tests::cleanup(&db);
     }
 }

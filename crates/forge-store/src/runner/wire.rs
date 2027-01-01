@@ -135,9 +135,26 @@ pub(super) fn parse_resolved_policy(value: &Value) -> Option<ResolvedJobPolicy> 
     })
 }
 
+fn optional_nullable<T>(
+    value: &Value,
+    field: &str,
+    parse: impl FnOnce(&Value) -> Option<T>,
+) -> Option<Option<T>> {
+    match value.get(field) {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => Some(Some(parse(value)?)),
+    }
+}
+
 pub fn result(value: &JobResultSubmission) -> Value {
     let artifacts = value.artifacts.iter().map(artifact).collect::<Vec<_>>();
-    json!({"outcome": outcome(value.outcome), "artifacts": artifacts})
+    json!({
+        "outcome": outcome(value.outcome),
+        "artifacts": artifacts,
+        "actual_cost_micro_usd": value.actual_cost_micro_usd,
+        "actual_net_micro_usd": value.actual_net_micro_usd,
+        "log_url": value.log_url,
+    })
 }
 
 pub fn artifact(blob: &HashedBlobRef) -> Value {
@@ -162,6 +179,9 @@ pub fn parse_result(value: &Value) -> Option<JobResultSubmission> {
     Some(JobResultSubmission {
         outcome: parse_outcome(value.get("outcome")?.as_str()?)?,
         artifacts,
+        actual_cost_micro_usd: optional_nullable(value, "actual_cost_micro_usd", Value::as_u64)?,
+        actual_net_micro_usd: optional_nullable(value, "actual_net_micro_usd", Value::as_u64)?,
+        log_url: optional_nullable(value, "log_url", |v| v.as_str().map(String::from))?,
     })
 }
 
@@ -187,13 +207,33 @@ pub fn job(value: &RunnerJob) -> Value {
         forge_core::runner::IsolationKind::DedicatedContainerOrVm => "dedicated_container_or_vm",
     };
     json!({
-        "id": value.spec.id, "repository": value.spec.repository, "status": job_status(value.status),
-        "current_fence": value.current_fence, "lease": value.lease.as_ref().map(lease),
-        "publishes": value.spec.publishes, "protected_approved": value.spec.protected_approved,
-        "policy": resolved_policy(&value.spec.policy), "result": value.result.as_ref().map(result),
+        "id": value.spec.id,
+        "repository": value.spec.repository,
+        "status": job_status(value.status),
+        "current_fence": value.current_fence,
+        "lease": value.lease.as_ref().map(lease),
+        "publishes": value.spec.publishes,
+        "protected_approved": value.spec.protected_approved,
+        "commit_oid": value.spec.commit_oid,
+        "tree_oid": value.spec.tree_oid,
+        "base_oid": value.spec.base_oid,
+        "workflow_digest": value.spec.workflow_digest,
+        "budget_job_id": value.spec.budget_job_id,
+        "enqueued_at_ms": value.enqueued_at_ms,
+        "completed_runner_id": value.completed_runner_id,
+        "started_at_ms": value.started_at_ms,
+        "finished_at_ms": value.finished_at_ms,
+        "wait_time_ms": value.wait_time_ms(),
+        "run_duration_ms": value.run_duration_ms(),
+        "actual_cost_micro_usd": value.actual_cost_micro_usd,
+        "actual_net_micro_usd": value.actual_net_micro_usd,
+        "policy": resolved_policy(&value.spec.policy),
+        "result": value.result.as_ref().map(result),
         "isolation": {
-            "kind": kind, "allow_secrets": isolation.allow_secrets,
-            "requires_approval": isolation.requires_approval, "limited_network": isolation.limited_network
+            "kind": kind,
+            "allow_secrets": isolation.allow_secrets,
+            "requires_approval": isolation.requires_approval,
+            "limited_network": isolation.limited_network
         }
     })
 }

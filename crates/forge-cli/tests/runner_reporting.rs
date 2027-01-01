@@ -3,9 +3,92 @@ use std::process::Command;
 
 use forge_connect::runner_report::{Destination, Host};
 use forge_core::routing::TrustClass;
+use forge_core::runner::{
+    ChangeRequest, JobBudget, JobOutcome, JobResultSubmission, JobSpec, RunnerConstraints,
+    RunnerRecord, RunnerStatus, TrunkPolicy, resolve_job_policy,
+};
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
+
+fn seed_verified_job(
+    db: &Path,
+    job_id: &str,
+    commit: &str,
+    tree: &str,
+    trust_class: TrustClass,
+    check: &str,
+    log_url: &str,
+) -> u64 {
+    let mut store = SqliteStore::open(db).unwrap();
+    let runner_id = "cli-runner";
+    if store.get_runner(runner_id).unwrap().is_none() {
+        store
+            .register_runner(RunnerRecord {
+                id: runner_id.into(),
+                status: RunnerStatus::Pending,
+                trust_class,
+                capabilities: RunnerConstraints {
+                    platform: "linux".into(),
+                    arch: "x86_64".into(),
+                    tools: vec!["cargo".into()],
+                },
+            })
+            .unwrap();
+        store.approve_runner(runner_id).unwrap();
+    }
+    let policy = TrunkPolicy {
+        checks: vec![check.into()],
+        trust_class,
+        runner: RunnerConstraints {
+            platform: "linux".into(),
+            arch: "x86_64".into(),
+            tools: vec!["cargo".into()],
+        },
+        budget: JobBudget {
+            max_duration_secs: 600,
+            max_cost_micro_usd: 1_000,
+        },
+        secrets: vec![],
+    };
+    store
+        .enqueue_runner_job_at(
+            JobSpec {
+                id: job_id.into(),
+                repository: "owner/repo".into(),
+                policy: resolve_job_policy(&policy, &ChangeRequest::default(), false),
+                publishes: false,
+                protected_approved: trust_class == TrustClass::Protected,
+                commit_oid: Some(commit.into()),
+                tree_oid: Some(tree.into()),
+                base_oid: Some("cccccccccccccccccccccccccccccccccccccccc".into()),
+                workflow_digest: Some("wf-cli".into()),
+                budget_job_id: None,
+            },
+            100,
+        )
+        .unwrap();
+    let lease = store
+        .lease_runner_job(runner_id, 200, 10_000)
+        .unwrap()
+        .unwrap()
+        .lease
+        .unwrap();
+    store
+        .submit_runner_result(
+            (&lease).into(),
+            300,
+            JobResultSubmission {
+                outcome: JobOutcome::Passed,
+                artifacts: vec![],
+                actual_cost_micro_usd: Some(50),
+                actual_net_micro_usd: Some(50),
+                log_url: Some(log_url.into()),
+            },
+        )
+        .unwrap();
+    lease.fence
+}
 
 #[test]
 fn report_requires_the_live_commit_and_tree_and_uses_controller_supplied_class() {
@@ -72,9 +155,21 @@ fn report_requires_the_live_commit_and_tree_and_uses_controller_supplied_class()
     };
     let log = "https://logs.example/build";
     for (tested_commit, tested_tree) in [(&tree, &tree), (&commit, &commit), (&commit, &tree)] {
+        if (tested_commit, tested_tree) == (&commit, &tree) {
+            seed_verified_job(
+                &db,
+                "cli-job-1",
+                &commit,
+                &tree,
+                TrustClass::Untrusted,
+                "build",
+                log,
+            );
+        }
         std::fs::write(
             &result,
             json!({
+                "job_id": "cli-job-1", "fence": 1,
                 "commit": tested_commit, "tree": tested_tree, "attempt": 1, "conclusion": "success",
                 "log_url": log, "trust_class": "trusted", "check": "other",
             })
@@ -121,6 +216,15 @@ fn report_requires_the_live_commit_and_tree_and_uses_controller_supplied_class()
     drop(store);
 
     let alternate = dir.join("alternate store.db");
+    seed_verified_job(
+        &alternate,
+        "cli-job-1",
+        &commit,
+        &tree,
+        TrustClass::Untrusted,
+        "build",
+        log,
+    );
     let mut alternate_store = SqliteStore::open(&alternate).unwrap();
     let stream = dest.stream_id(&report);
     alternate_store
@@ -293,6 +397,8 @@ fn write_target_and_result(
     std::fs::write(
         &result,
         json!({
+            "job_id": "cli-job-1",
+            "fence": 1,
             "commit": commit,
             "tree": tree,
             "attempt": 1,
@@ -340,12 +446,21 @@ fn report_ignores_inherited_git_dir_pointing_at_another_repository() {
     );
     assert!(!db.exists());
 
-    let (target, result, _) = write_target_and_result(
+    let (target, result, db) = write_target_and_result(
         temp.path(),
         &trusted,
         reference,
         &trusted_commit,
         &trusted_tree,
+    );
+    seed_verified_job(
+        &db,
+        "cli-job-1",
+        &trusted_commit,
+        &trusted_tree,
+        TrustClass::Untrusted,
+        "build",
+        "https://logs.example/build",
     );
     let output = Command::new(env!("CARGO_BIN_EXE_sup"))
         .args(["runner", "report"])
@@ -369,8 +484,17 @@ fn report_ignores_malformed_git_config_global() {
     let bad_config = temp.path().join("malformed.gitconfig");
     std::fs::write(&bad_config, "[broken\n").unwrap();
 
-    let (target, result, _) =
+    let (target, result, db) =
         write_target_and_result(temp.path(), &repo, reference, &commit, &tree);
+    seed_verified_job(
+        &db,
+        "cli-job-1",
+        &commit,
+        &tree,
+        TrustClass::Untrusted,
+        "build",
+        "https://logs.example/build",
+    );
     let output = Command::new(env!("CARGO_BIN_EXE_sup"))
         .args(["runner", "report"])
         .arg(&target)
@@ -448,4 +572,261 @@ fn report_does_not_lazy_fetch_in_partial_clone() {
     );
     assert!(!db.exists());
     assert_eq!(pack_entries(), packs_before);
+}
+
+#[test]
+fn report_verifies_completed_job_and_rejects_unfinished_wrong_fence_or_mismatched_revision() {
+    let temp = TempDir::new("verify-runner-job");
+    let reference = "refs/heads/proposal";
+    let repo = temp.path().join("repo");
+    let (commit, tree) = init_repo_with_commit(&repo, "verified-job\n", reference);
+    let db = temp.path().join("supremal.db");
+    let target = temp.path().join("target.json");
+    std::fs::write(
+        &target,
+        json!({
+            "host": "forgejo",
+            "repository": "owner/repo",
+            "origin": "https://forge.example",
+            "git_dir": repo,
+            "current_ref": reference,
+            "store": db,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut store = SqliteStore::open(&db).unwrap();
+    store
+        .register_runner(RunnerRecord {
+            id: "r1".into(),
+            status: RunnerStatus::Pending,
+            trust_class: TrustClass::Trusted,
+            capabilities: RunnerConstraints {
+                platform: "linux".into(),
+                arch: "x86_64".into(),
+                tools: vec!["cargo".into()],
+            },
+        })
+        .unwrap();
+    store.approve_runner("r1").unwrap();
+    let policy = TrunkPolicy {
+        checks: vec!["build".into()],
+        trust_class: TrustClass::Trusted,
+        runner: RunnerConstraints {
+            platform: "linux".into(),
+            arch: "x86_64".into(),
+            tools: vec!["cargo".into()],
+        },
+        budget: JobBudget {
+            max_duration_secs: 600,
+            max_cost_micro_usd: 1_000,
+        },
+        secrets: vec![],
+    };
+
+    // 1. Unfinished job is rejected.
+    store
+        .enqueue_runner_job_at(
+            JobSpec {
+                id: "job-unfinished".into(),
+                repository: "owner/repo".into(),
+                policy: resolve_job_policy(&policy, &ChangeRequest::default(), false),
+                publishes: false,
+                protected_approved: false,
+                commit_oid: Some(commit.clone()),
+                tree_oid: Some(tree.clone()),
+                base_oid: Some("cccccccccccccccccccccccccccccccccccccccc".into()),
+                workflow_digest: Some("wf".into()),
+                budget_job_id: None,
+            },
+            10,
+        )
+        .unwrap();
+    let _ = store.lease_runner_job("r1", 20, 10_000).unwrap().unwrap();
+
+    // 2. Completed job without revision binding is rejected.
+    store
+        .enqueue_runner_job_at(
+            JobSpec {
+                id: "job-unbound".into(),
+                repository: "owner/repo".into(),
+                policy: resolve_job_policy(&policy, &ChangeRequest::default(), false),
+                publishes: false,
+                protected_approved: false,
+                commit_oid: None,
+                tree_oid: None,
+                base_oid: None,
+                workflow_digest: None,
+                budget_job_id: None,
+            },
+            30,
+        )
+        .unwrap();
+    let unbound_lease = store
+        .lease_runner_job("r1", 40, 10_000)
+        .unwrap()
+        .unwrap()
+        .lease
+        .unwrap();
+    store
+        .submit_runner_result(
+            (&unbound_lease).into(),
+            50,
+            JobResultSubmission {
+                outcome: JobOutcome::Passed,
+                artifacts: vec![],
+                actual_cost_micro_usd: None,
+                actual_net_micro_usd: None,
+                log_url: Some("https://logs.example/unbound".into()),
+            },
+        )
+        .unwrap();
+
+    // 3. Completed job with mismatched revision is rejected.
+    store
+        .enqueue_runner_job_at(
+            JobSpec {
+                id: "job-stale".into(),
+                repository: "owner/repo".into(),
+                policy: resolve_job_policy(&policy, &ChangeRequest::default(), false),
+                publishes: false,
+                protected_approved: false,
+                commit_oid: Some("dddddddddddddddddddddddddddddddddddddddd".into()),
+                tree_oid: Some(tree.clone()),
+                base_oid: Some("cccccccccccccccccccccccccccccccccccccccc".into()),
+                workflow_digest: Some("wf".into()),
+                budget_job_id: None,
+            },
+            60,
+        )
+        .unwrap();
+    let stale_lease = store
+        .lease_runner_job("r1", 70, 10_000)
+        .unwrap()
+        .unwrap()
+        .lease
+        .unwrap();
+    store
+        .submit_runner_result(
+            (&stale_lease).into(),
+            80,
+            JobResultSubmission {
+                outcome: JobOutcome::Passed,
+                artifacts: vec![],
+                actual_cost_micro_usd: None,
+                actual_net_micro_usd: None,
+                log_url: Some("https://logs.example/stale".into()),
+            },
+        )
+        .unwrap();
+
+    // 4. Valid completed job with verified revision binding.
+    store
+        .enqueue_runner_job_at(
+            JobSpec {
+                id: "job-valid".into(),
+                repository: "owner/repo".into(),
+                policy: resolve_job_policy(&policy, &ChangeRequest::default(), false),
+                publishes: false,
+                protected_approved: false,
+                commit_oid: Some(commit.clone()),
+                tree_oid: Some(tree.clone()),
+                base_oid: Some("cccccccccccccccccccccccccccccccccccccccc".into()),
+                workflow_digest: Some("wf".into()),
+                budget_job_id: None,
+            },
+            90,
+        )
+        .unwrap();
+    let valid_lease = store
+        .lease_runner_job("r1", 100, 10_000)
+        .unwrap()
+        .unwrap()
+        .lease
+        .unwrap();
+    store
+        .submit_runner_result(
+            (&valid_lease).into(),
+            110,
+            JobResultSubmission {
+                outcome: JobOutcome::Passed,
+                artifacts: vec![],
+                actual_cost_micro_usd: Some(25),
+                actual_net_micro_usd: Some(25),
+                log_url: Some("https://logs.example/valid".into()),
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let invoke = |job_id: &str, fence: &str| {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["runner", "report", "--json"])
+            .arg(&target)
+            .args([job_id, fence])
+            .env_remove("SUP_FORGEJO_REPORT_TOKEN")
+            .output()
+            .unwrap()
+    };
+
+    for (job_id, fence, expected_err) in [
+        ("job-unfinished", "1", "runner job is not finished"),
+        ("job-unbound", "1", "lacks verified revision binding"),
+        (
+            "job-stale",
+            "1",
+            "tested commit or tree is not the current revision",
+        ),
+        ("job-valid", "2", "runner job fence does not match"),
+    ] {
+        let output = invoke(job_id, fence);
+        assert!(!output.status.success(), "{job_id} should fail");
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(body["ok"], false);
+        assert!(
+            body["data"]["error"]
+                .as_str()
+                .unwrap()
+                .contains(expected_err),
+            "job={job_id}, got={body}"
+        );
+    }
+
+    // Valid completed job passes verification and proceeds to delivery (fails on missing token,
+    // recording the delivery attempt under the policy-derived trust class "trusted").
+    let output = invoke("job-valid", "1");
+    assert!(!output.status.success());
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        body["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid credentials"),
+        "{body}"
+    );
+    let store = SqliteStore::open_readonly(&db).unwrap();
+    let revision = Revision {
+        commit: &commit,
+        tree: &tree,
+    };
+    let report = RunnerReport::new(
+        RunnerResult {
+            tested: revision,
+            check: "build",
+            attempt: 1,
+            conclusion: Conclusion::Success,
+            log_url: "https://logs.example/valid",
+        },
+        revision,
+        TrustClass::Trusted,
+    )
+    .unwrap();
+    let dest = Destination::new(Host::Forgejo, "https://forge.example", "owner/repo").unwrap();
+    let delivery = store
+        .latest_runner_delivery(&dest.stream_id(&report))
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivery.attempt, 1);
+    assert_eq!(delivery.tries, 1);
 }

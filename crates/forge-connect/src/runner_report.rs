@@ -2,7 +2,11 @@
 
 use std::fmt;
 
+use forge_core::ci_evidence::ReporterTrust;
+use forge_core::runner::{JobOutcome, JobStatus};
 use forge_core::runner_report::{Conclusion, RunnerReport};
+use forge_store::ci_evidence::{CiScope, NATIVE_RUNNER_CI_INSTANCE, NATIVE_RUNNER_CI_PROVIDER};
+use forge_store::runner::RunnerStoreError;
 use forge_store::{SqliteStore, StoreError, runner_report::StartDelivery, sha256_hex};
 use serde_json::{Value, json};
 
@@ -63,6 +67,7 @@ pub enum Outcome {
 #[derive(Debug)]
 pub enum ReportError {
     InvalidPayload(&'static str),
+    UnverifiedJob(String),
     Store(StoreError),
     Delivery(TransportError),
     DeliveryAndStore(TransportError, StoreError),
@@ -72,6 +77,7 @@ impl fmt::Display for ReportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidPayload(error) => f.write_str(error),
+            Self::UnverifiedJob(error) => f.write_str(error),
             Self::Store(error) => write!(f, "{error}"),
             Self::Delivery(error) => write!(f, "{error}"),
             Self::DeliveryAndStore(delivery, store) => {
@@ -160,7 +166,10 @@ pub fn publish(
     destination: &Destination,
     authorization: Authorization<'_>,
     report: &RunnerReport<'_>,
+    job_id: &str,
+    fence: u64,
 ) -> Result<Outcome, ReportError> {
+    verify_finished_job(store, report, job_id, fence)?;
     let result = report.result();
     if destination.host == Host::GitLab && result.log_url.len() > 255 {
         return Err(ReportError::InvalidPayload(
@@ -194,6 +203,121 @@ pub fn publish(
         (Err(error), Ok(())) => Err(ReportError::Delivery(error)),
         (Err(delivery), Err(store)) => Err(ReportError::DeliveryAndStore(delivery, store)),
     }
+}
+
+fn verify_finished_job(
+    store: &SqliteStore,
+    report: &RunnerReport<'_>,
+    job_id: &str,
+    fence: u64,
+) -> Result<(), ReportError> {
+    if job_id.trim().is_empty() {
+        return Err(ReportError::UnverifiedJob("missing runner job_id".into()));
+    }
+    let job = store
+        .get_runner_job(job_id)
+        .map_err(|err| match err {
+            RunnerStoreError::Store(error) => ReportError::Store(error),
+            RunnerStoreError::Domain(error) => ReportError::UnverifiedJob(error.to_string()),
+        })?
+        .ok_or_else(|| ReportError::UnverifiedJob("unknown runner job".into()))?;
+    if !matches!(job.status, JobStatus::Completed | JobStatus::Failed)
+        || job.lease.is_some()
+        || job.completed_runner_id.is_none()
+    {
+        return Err(ReportError::UnverifiedJob(
+            "runner job is not finished".into(),
+        ));
+    }
+    if fence == 0 || job.current_fence != fence {
+        return Err(ReportError::UnverifiedJob(
+            "runner job fence does not match".into(),
+        ));
+    }
+    let result = report.result();
+    if u32::try_from(fence).ok() != Some(result.attempt) {
+        return Err(ReportError::UnverifiedJob(
+            "runner report attempt does not match job fence".into(),
+        ));
+    }
+    let (Some(commit_oid), Some(tree_oid)) =
+        (job.spec.commit_oid.as_deref(), job.spec.tree_oid.as_deref())
+    else {
+        return Err(ReportError::UnverifiedJob(
+            "runner job lacks verified revision binding".into(),
+        ));
+    };
+    if commit_oid != result.tested.commit || tree_oid != result.tested.tree {
+        return Err(ReportError::UnverifiedJob(
+            "runner job revision does not match report".into(),
+        ));
+    }
+    if job.spec.policy.effective.trust_class != report.trust_class() {
+        return Err(ReportError::UnverifiedJob(
+            "runner report trust class does not match verified job policy".into(),
+        ));
+    }
+    if !job
+        .spec
+        .policy
+        .effective
+        .checks
+        .iter()
+        .any(|check| check == result.check)
+    {
+        return Err(ReportError::UnverifiedJob(
+            "runner report check name is not authorized by job policy".into(),
+        ));
+    }
+    let submission = job
+        .result
+        .as_ref()
+        .ok_or_else(|| ReportError::UnverifiedJob("runner job has no recorded result".into()))?;
+    let expected_conclusion = match submission.outcome {
+        JobOutcome::Passed => Conclusion::Success,
+        JobOutcome::Failed | JobOutcome::Infrastructure | JobOutcome::Quota => Conclusion::Failure,
+        JobOutcome::Canceled => Conclusion::Cancelled,
+    };
+    if expected_conclusion != result.conclusion {
+        return Err(ReportError::UnverifiedJob(
+            "runner report conclusion does not match recorded job outcome".into(),
+        ));
+    }
+    if let Some(recorded_url) = submission.log_url.as_deref()
+        && recorded_url != result.log_url
+    {
+        return Err(ReportError::UnverifiedJob(
+            "runner report log_url does not match recorded job result".into(),
+        ));
+    }
+    let evidence = store
+        .list_ci_results(CiScope {
+            provider: NATIVE_RUNNER_CI_PROVIDER,
+            instance: NATIVE_RUNNER_CI_INSTANCE,
+            repository: &job.spec.repository,
+        })
+        .map_err(ReportError::Store)?;
+    let expected_ci_conclusion = match submission.outcome {
+        JobOutcome::Passed => "success",
+        JobOutcome::Failed => "failure",
+        JobOutcome::Canceled => "cancelled",
+        JobOutcome::Infrastructure => "infrastructure",
+        JobOutcome::Quota => "quota",
+    };
+    let has_bound_evidence = evidence.iter().any(|item| {
+        item.reporter_trust == ReporterTrust::Trusted
+            && item.binding.commit.as_deref() == Some(commit_oid)
+            && item.binding.tree.as_deref() == Some(tree_oid)
+            && item.binding.check.as_deref() == Some(result.check)
+            && item.attempt == Some(result.attempt)
+            && item.conclusion.as_deref() == Some(expected_ci_conclusion)
+    });
+    if !has_bound_evidence {
+        return Err(ReportError::UnverifiedJob(
+            "runner job has no matching bound CI evidence record".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn send(

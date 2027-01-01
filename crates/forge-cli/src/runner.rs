@@ -19,9 +19,9 @@ const USAGE: &str = "Usage: sup runner <command> [--store PATH] [--json]
   lease RUNNER DURATION_MS
   renew RUNNER JOB FENCE DURATION_MS
   log RUNNER JOB FENCE stdout|stderr TEXT
-  result RUNNER JOB FENCE OUTCOME [ARTIFACT_FILE...]
+  result RUNNER JOB FENCE OUTCOME [--cost-micro-usd N] [--net-micro-usd N] [--log-url URL] [ARTIFACT_FILE...]
   status [JOB]
-  report TARGET_JSON RESULT_JSON";
+  report TARGET_JSON (RESULT_JSON | JOB_ID FENCE)";
 
 enum Error {
     Usage,
@@ -78,11 +78,17 @@ pub fn run(args: &[String]) -> ExitCode {
 
 pub(crate) struct Options<'a> {
     pub(crate) store: Option<&'a str>,
+    pub(crate) cost_micro_usd: Option<u64>,
+    pub(crate) net_micro_usd: Option<u64>,
+    pub(crate) log_url: Option<&'a str>,
     pub(crate) positional: Vec<&'a str>,
 }
 
 fn parse_options(args: &[String]) -> Option<Options<'_>> {
     let mut path = None;
+    let mut cost_micro_usd = None;
+    let mut net_micro_usd = None;
+    let mut log_url = None;
     let mut positional = Vec::new();
     let mut flags = true;
     let mut args = args.iter().map(String::as_str);
@@ -96,19 +102,45 @@ fn parse_options(args: &[String]) -> Option<Options<'_>> {
                         .filter(|path| !path.is_empty() && !path.starts_with("--"))?,
                 );
             }
+            "--cost-micro-usd" if flags && cost_micro_usd.is_none() => {
+                cost_micro_usd = Some(args.next()?.parse().ok()?);
+            }
+            "--net-micro-usd" if flags && net_micro_usd.is_none() => {
+                net_micro_usd = Some(args.next()?.parse().ok()?);
+            }
+            "--log-url" if flags && log_url.is_none() => {
+                log_url = Some(
+                    args.next()
+                        .filter(|url| !url.is_empty() && !url.starts_with("--"))?,
+                );
+            }
             arg if flags && arg.starts_with("--") => return None,
             value => positional.push(value),
         }
     }
     Some(Options {
         store: path,
+        cost_micro_usd,
+        net_micro_usd,
+        log_url,
         positional,
     })
 }
 
 fn execute(args: &[String]) -> Result<Value, Error> {
     let (command, args) = args.split_first().ok_or(Error::Usage)?;
-    let Options { store, positional } = parse_options(args).ok_or(Error::Usage)?;
+    let Options {
+        store,
+        cost_micro_usd,
+        net_micro_usd,
+        log_url,
+        positional,
+    } = parse_options(args).ok_or(Error::Usage)?;
+    if command != "result"
+        && (cost_micro_usd.is_some() || net_micro_usd.is_some() || log_url.is_some())
+    {
+        return Err(Error::Usage);
+    }
     let path = store.unwrap_or(DEFAULT_STORE_PATH);
     let open = || SqliteStore::open(path).map_err(Error::Store);
     match (command.as_str(), positional.as_slice()) {
@@ -194,7 +226,13 @@ fn execute(args: &[String]) -> Result<Value, Error> {
             Ok(wire::job(&store.submit_runner_result(
                 claim,
                 now_ms()?,
-                JobResultSubmission { outcome, artifacts },
+                JobResultSubmission {
+                    outcome,
+                    artifacts,
+                    actual_cost_micro_usd: cost_micro_usd,
+                    actual_net_micro_usd: net_micro_usd,
+                    log_url: log_url.map(String::from),
+                },
             )?))
         }
         ("status", []) => {
@@ -230,6 +268,13 @@ fn enqueue(
             .map(String::from)
             .ok_or_else(invalid)
     };
+    let optional_field = |name| match input.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(|s| Some(s.to_owned()))
+            .ok_or_else(invalid),
+    };
     let flag = |name| match input.get(name) {
         Some(value) => value.as_bool().ok_or_else(invalid),
         None => Ok(false),
@@ -246,8 +291,13 @@ fn enqueue(
         policy: resolve_job_policy(&trunk, &change, flag("is_fork")?),
         publishes: flag("publishes")?,
         protected_approved: flag("protected_approved")?,
+        commit_oid: optional_field("commit_oid")?,
+        tree_oid: optional_field("tree_oid")?,
+        base_oid: optional_field("base_oid")?,
+        workflow_digest: optional_field("workflow_digest")?,
+        budget_job_id: optional_field("budget_job_id")?,
     };
-    Ok(wire::job(&store.enqueue_runner_job(spec)?))
+    Ok(wire::job(&store.enqueue_runner_job_at(spec, now_ms()?)?))
 }
 
 fn read_json(path: &str) -> Result<Value, Error> {

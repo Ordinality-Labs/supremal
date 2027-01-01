@@ -7,6 +7,10 @@ use forge_connect::runner_report::{
 };
 use forge_connect::{ForgejoHttpResponse, TransportError};
 use forge_core::routing::TrustClass;
+use forge_core::runner::{
+    ChangeRequest, JobBudget, JobOutcome, JobResultSubmission, JobSpec, RunnerConstraints,
+    RunnerRecord, RunnerStatus, TrunkPolicy, resolve_job_policy,
+};
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
@@ -89,6 +93,95 @@ fn report(attempt: u32, conclusion: Conclusion, class: TrustClass) -> RunnerRepo
         class,
     )
     .unwrap()
+}
+
+fn seed_finished_job(
+    store: &mut SqliteStore,
+    job_id: &str,
+    repository: &str,
+    report: &RunnerReport<'_>,
+    record_log_url: bool,
+) -> u64 {
+    let runner_id = format!("runner-{}", report.trust_label());
+    if store.get_runner(&runner_id).unwrap().is_none() {
+        store
+            .register_runner(RunnerRecord {
+                id: runner_id.clone(),
+                status: RunnerStatus::Pending,
+                trust_class: report.trust_class(),
+                capabilities: RunnerConstraints {
+                    platform: "linux".into(),
+                    arch: "x86_64".into(),
+                    tools: vec!["cargo".into()],
+                },
+            })
+            .unwrap();
+        store.approve_runner(&runner_id).unwrap();
+    }
+    let result = report.result();
+    let policy = TrunkPolicy {
+        checks: vec![result.check.into()],
+        trust_class: report.trust_class(),
+        runner: RunnerConstraints {
+            platform: "linux".into(),
+            arch: "x86_64".into(),
+            tools: vec!["cargo".into()],
+        },
+        budget: JobBudget {
+            max_duration_secs: 600,
+            max_cost_micro_usd: 1_000,
+        },
+        secrets: vec![],
+    };
+    store
+        .enqueue_runner_job_at(
+            JobSpec {
+                id: job_id.into(),
+                repository: repository.into(),
+                policy: resolve_job_policy(&policy, &ChangeRequest::default(), false),
+                publishes: false,
+                protected_approved: report.trust_class() == TrustClass::Protected,
+                commit_oid: Some(result.tested.commit.into()),
+                tree_oid: Some(result.tested.tree.into()),
+                base_oid: Some("cccccccccccccccccccccccccccccccccccccccc".into()),
+                workflow_digest: Some("wf-digest".into()),
+                budget_job_id: None,
+            },
+            100,
+        )
+        .unwrap();
+    let mut now = 200;
+    let mut lease = None;
+    for _ in 0..result.attempt {
+        let leased = store
+            .lease_runner_job(&runner_id, now, 50)
+            .unwrap()
+            .unwrap()
+            .lease
+            .unwrap();
+        lease = Some(leased);
+        now += 60;
+    }
+    let lease = lease.unwrap();
+    let outcome = match result.conclusion {
+        Conclusion::Success => JobOutcome::Passed,
+        Conclusion::Failure => JobOutcome::Failed,
+        Conclusion::Cancelled => JobOutcome::Canceled,
+    };
+    store
+        .submit_runner_result(
+            (&lease).into(),
+            lease.leased_at_ms + 10,
+            JobResultSubmission {
+                outcome,
+                artifacts: vec![],
+                actual_cost_micro_usd: Some(100),
+                actual_net_micro_usd: Some(100),
+                log_url: record_log_url.then(|| result.log_url.into()),
+            },
+        )
+        .unwrap();
+    lease.fence
 }
 
 #[test]
@@ -187,7 +280,18 @@ fn github_recovers_an_ambiguous_create_and_patches_the_same_app_run_on_new_attem
     };
     let mut transport = Script(exchanges);
     let mut store = db.open();
-    let error = publish(&mut store, &mut transport, &dest, auth(), &first).unwrap_err();
+    let first_fence = seed_finished_job(&mut store, "gh-job-1", "Org/Repo", &first, true);
+    let second_fence = seed_finished_job(&mut store, "gh-job-2", "Org/Repo", &second, true);
+    let error = publish(
+        &mut store,
+        &mut transport,
+        &dest,
+        auth(),
+        &first,
+        "gh-job-1",
+        first_fence,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("HTTP 502"));
     assert_eq!(
         store
@@ -200,7 +304,16 @@ fn github_recovers_an_ambiguous_create_and_patches_the_same_app_run_on_new_attem
     drop(store);
     let mut store = db.open();
     assert_eq!(
-        publish(&mut store, &mut transport, &dest, auth(), &first).unwrap(),
+        publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            auth(),
+            &first,
+            "gh-job-1",
+            first_fence
+        )
+        .unwrap(),
         Outcome::Delivered
     );
     assert_eq!(
@@ -212,15 +325,42 @@ fn github_recovers_an_ambiguous_create_and_patches_the_same_app_run_on_new_attem
         2
     );
     assert_eq!(
-        publish(&mut store, &mut transport, &dest, auth(), &second).unwrap(),
+        publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            auth(),
+            &second,
+            "gh-job-2",
+            second_fence
+        )
+        .unwrap(),
         Outcome::Delivered
     );
     assert_eq!(
-        publish(&mut store, &mut transport, &dest, auth(), &second).unwrap(),
+        publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            auth(),
+            &second,
+            "gh-job-2",
+            second_fence
+        )
+        .unwrap(),
         Outcome::AlreadyDelivered
     );
     assert_eq!(
-        publish(&mut store, &mut transport, &dest, auth(), &first).unwrap(),
+        publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            auth(),
+            &first,
+            "gh-job-1",
+            first_fence
+        )
+        .unwrap(),
         Outcome::Superseded
     );
     assert!(transport.0.is_empty());
@@ -291,18 +431,46 @@ fn status_hosts_use_the_correct_sha_namespace_and_reconcile_a_failed_response() 
             },
         ]));
         let stream = dest.stream_id(&report);
-        let error =
-            publish(&mut store, &mut transport, &dest, auth_variant(), &report).unwrap_err();
+        let job_id = format!("status-{key}");
+        let fence = seed_finished_job(&mut store, &job_id, repo, &report, true);
+        let error = publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            auth_variant(),
+            &report,
+            &job_id,
+            fence,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("HTTP 503"));
         let state = store.latest_runner_delivery(&stream).unwrap().unwrap();
         assert!(!state.delivered);
         assert!(state.last_error.unwrap().contains("HTTP 503"));
         assert_eq!(
-            publish(&mut store, &mut transport, &dest, auth_variant(), &report).unwrap(),
+            publish(
+                &mut store,
+                &mut transport,
+                &dest,
+                auth_variant(),
+                &report,
+                &job_id,
+                fence
+            )
+            .unwrap(),
             Outcome::Delivered
         );
         assert_eq!(
-            publish(&mut store, &mut transport, &dest, auth_variant(), &report).unwrap(),
+            publish(
+                &mut store,
+                &mut transport,
+                &dest,
+                auth_variant(),
+                &report,
+                &job_id,
+                fence
+            )
+            .unwrap(),
             Outcome::AlreadyDelivered
         );
         assert!(transport.0.is_empty());
@@ -349,13 +517,16 @@ fn gitlab_sends_source_ref_when_reading_and_writing_commit_status() {
             response: json!({}),
         },
     ]));
+    let fence = seed_finished_job(&mut store, "gitlab-ref-job", "123", &report, true);
     assert_eq!(
         publish(
             &mut store,
             &mut transport,
             &dest,
             Authorization::GitLabToken("fixture"),
-            &report
+            &report,
+            "gitlab-ref-job",
+            fence
         )
         .unwrap(),
         Outcome::Delivered
@@ -387,16 +558,45 @@ fn gitlab_changing_source_ref_does_not_allow_an_older_attempt_to_overwrite_a_new
                 "description": format!("tree={TREE} trust=trusted attempt=2"), "target_url": LOGS}]),
     }]));
     let auth = || Authorization::GitLabToken("fixture");
+    let older_fence = seed_finished_job(&mut store, "gitlab-old", "123", &older, true);
+    let newer_fence = seed_finished_job(&mut store, "gitlab-new", "123", &newer, true);
     assert_eq!(
-        publish(&mut store, &mut transport, &dest, auth(), &newer).unwrap(),
+        publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            auth(),
+            &newer,
+            "gitlab-new",
+            newer_fence
+        )
+        .unwrap(),
         Outcome::Delivered
     );
     assert_eq!(
-        publish(&mut store, &mut transport, &with_ref, auth(), &older).unwrap(),
+        publish(
+            &mut store,
+            &mut transport,
+            &with_ref,
+            auth(),
+            &older,
+            "gitlab-old",
+            older_fence
+        )
+        .unwrap(),
         Outcome::Superseded
     );
     assert_eq!(
-        publish(&mut store, &mut transport, &with_ref, auth(), &newer).unwrap(),
+        publish(
+            &mut store,
+            &mut transport,
+            &with_ref,
+            auth(),
+            &newer,
+            "gitlab-new",
+            newer_fence
+        )
+        .unwrap(),
         Outcome::AlreadyDelivered
     );
     assert!(transport.0.is_empty());
@@ -431,13 +631,16 @@ fn gitlab_rejects_an_oversized_log_link_without_reserving_the_attempt() {
     .unwrap();
     let stream = dest.stream_id(&too_long);
     assert_eq!(stream, dest.stream_id(&corrected));
+    let fence = seed_finished_job(&mut store, "gitlab-len", "123", &corrected, false);
     assert!(matches!(
         publish(
             &mut store,
             &mut Script(VecDeque::new()),
             &dest,
             Authorization::GitLabToken("fixture"),
-            &too_long
+            &too_long,
+            "gitlab-len",
+            fence
         ),
         Err(ReportError::InvalidPayload(_))
     ));
@@ -470,7 +673,9 @@ fn gitlab_rejects_an_oversized_log_link_without_reserving_the_attempt() {
             &mut transport,
             &dest,
             Authorization::GitLabToken("fixture"),
-            &corrected
+            &corrected,
+            "gitlab-len",
+            fence
         )
         .unwrap(),
         Outcome::Delivered
@@ -493,16 +698,200 @@ fn rejects_wrong_auth_and_invalid_destinations_without_a_host_call() {
     let report = report(1, Conclusion::Success, TrustClass::Protected);
     let mut transport = Script(VecDeque::new());
     let dest = Destination::new(Host::GitHub, "https://api.github.com", "org/repo").unwrap();
+    let fence = seed_finished_job(&mut store, "auth-job", "org/repo", &report, true);
     let error = publish(
         &mut store,
         &mut transport,
         &dest,
         Authorization::GitLabToken("fixture"),
         &report,
+        "auth-job",
+        fence,
     )
     .unwrap_err();
     assert!(error.to_string().contains("invalid credentials"));
     assert!(Destination::new(Host::GitHub, "https://forge.example", "org/repo").is_err());
     assert!(Destination::new(Host::GitLab, "https://forge.example", "org/../repo").is_err());
     assert!(Destination::new(Host::Forgejo, "https://user@forge.example", "org/repo").is_err());
+}
+
+#[test]
+fn publish_rejects_unfinished_wrong_fence_mismatched_revision_and_unbound_jobs() {
+    let db = Db::new();
+    let mut store = db.open();
+    let dest = Destination::new(Host::Forgejo, "https://forge.example", "owner/repo").unwrap();
+    let mut transport = Script(VecDeque::new());
+    let ok_report = report(1, Conclusion::Success, TrustClass::Trusted);
+    let auth = || Authorization::ForgejoToken("fixture");
+
+    // Unknown job ID is rejected.
+    assert!(matches!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            auth(),
+            &ok_report,
+            "missing",
+            1
+        ),
+        Err(ReportError::UnverifiedJob(_))
+    ));
+
+    // Seed an unfinished (leased) job.
+    store
+        .register_runner(RunnerRecord {
+            id: "r1".into(),
+            status: RunnerStatus::Pending,
+            trust_class: TrustClass::Trusted,
+            capabilities: RunnerConstraints {
+                platform: "linux".into(),
+                arch: "x86_64".into(),
+                tools: vec!["cargo".into()],
+            },
+        })
+        .unwrap();
+    store.approve_runner("r1").unwrap();
+    let policy = TrunkPolicy {
+        checks: vec!["build".into()],
+        trust_class: TrustClass::Trusted,
+        runner: RunnerConstraints {
+            platform: "linux".into(),
+            arch: "x86_64".into(),
+            tools: vec!["cargo".into()],
+        },
+        budget: JobBudget {
+            max_duration_secs: 600,
+            max_cost_micro_usd: 1_000,
+        },
+        secrets: vec![],
+    };
+    store
+        .enqueue_runner_job_at(
+            JobSpec {
+                id: "unfinished".into(),
+                repository: "owner/repo".into(),
+                policy: resolve_job_policy(&policy, &ChangeRequest::default(), false),
+                publishes: false,
+                protected_approved: false,
+                commit_oid: Some(SHA.into()),
+                tree_oid: Some(TREE.into()),
+                base_oid: Some("cccccccccccccccccccccccccccccccccccccccc".into()),
+                workflow_digest: Some("wf".into()),
+                budget_job_id: None,
+            },
+            10,
+        )
+        .unwrap();
+    let leased = store
+        .lease_runner_job("r1", 20, 100)
+        .unwrap()
+        .unwrap()
+        .lease
+        .unwrap();
+    assert!(matches!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            auth(),
+            &ok_report,
+            "unfinished",
+            leased.fence
+        ),
+        Err(ReportError::UnverifiedJob(_))
+    ));
+
+    // Seed a finished job WITHOUT revision binding -> rejected by publish.
+    store
+        .enqueue_runner_job_at(
+            JobSpec {
+                id: "unbound".into(),
+                repository: "owner/repo".into(),
+                policy: resolve_job_policy(&policy, &ChangeRequest::default(), false),
+                publishes: false,
+                protected_approved: false,
+                commit_oid: None,
+                tree_oid: None,
+                base_oid: None,
+                workflow_digest: None,
+                budget_job_id: None,
+            },
+            30,
+        )
+        .unwrap();
+    let unbound_lease = store
+        .lease_runner_job("r1", 40, 100)
+        .unwrap()
+        .unwrap()
+        .lease
+        .unwrap();
+    store
+        .submit_runner_result(
+            (&unbound_lease).into(),
+            50,
+            JobResultSubmission {
+                outcome: JobOutcome::Passed,
+                artifacts: vec![],
+                actual_cost_micro_usd: None,
+                actual_net_micro_usd: None,
+                log_url: Some(LOGS.into()),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            auth(),
+            &ok_report,
+            "unbound",
+            unbound_lease.fence
+        ),
+        Err(ReportError::UnverifiedJob(_))
+    ));
+
+    // Seed a finished bound job, then reject wrong fence and mismatched revision.
+    let fence = seed_finished_job(&mut store, "bound", "owner/repo", &ok_report, true);
+    assert!(matches!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            auth(),
+            &ok_report,
+            "bound",
+            fence + 1
+        ),
+        Err(ReportError::UnverifiedJob(_))
+    ));
+    let other_rev = Revision {
+        commit: "dddddddddddddddddddddddddddddddddddddddd",
+        tree: TREE,
+    };
+    let mismatched_report = RunnerReport::new(
+        RunnerResult {
+            tested: other_rev,
+            check: "build",
+            attempt: 1,
+            conclusion: Conclusion::Success,
+            log_url: LOGS,
+        },
+        other_rev,
+        TrustClass::Trusted,
+    )
+    .unwrap();
+    assert!(matches!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            auth(),
+            &mismatched_report,
+            "bound",
+            fence
+        ),
+        Err(ReportError::UnverifiedJob(_))
+    ));
 }

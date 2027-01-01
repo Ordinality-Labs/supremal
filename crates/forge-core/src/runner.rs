@@ -166,6 +166,11 @@ pub struct JobSpec {
     pub policy: ResolvedJobPolicy,
     pub publishes: bool,
     pub protected_approved: bool,
+    pub commit_oid: Option<String>,
+    pub tree_oid: Option<String>,
+    pub base_oid: Option<String>,
+    pub workflow_digest: Option<String>,
+    pub budget_job_id: Option<String>,
 }
 
 impl JobSpec {
@@ -223,6 +228,9 @@ pub struct HashedBlobRef {
 pub struct JobResultSubmission {
     pub outcome: JobOutcome,
     pub artifacts: Vec<HashedBlobRef>,
+    pub actual_cost_micro_usd: Option<u64>,
+    pub actual_net_micro_usd: Option<u64>,
+    pub log_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -422,6 +430,11 @@ mod tests {
             publishes: true,
             protected_approved: false,
             policy: resolve_job_policy(&trunk, &ChangeRequest::default(), false),
+            commit_oid: None,
+            tree_oid: None,
+            base_oid: None,
+            workflow_digest: None,
+            budget_job_id: None,
         };
         let mut runner = RunnerRecord {
             id: "r".into(),

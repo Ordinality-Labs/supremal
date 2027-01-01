@@ -117,9 +117,31 @@ fn lifecycle_fork_policy_and_fenced_runner_commands() {
         true
     );
     fs::write(fixture.0.join("result.txt"), b"verified").unwrap();
-    let complete = run(&["result", "r", "job", "1", "passed", "result.txt"]);
+    let complete = run(&[
+        "result",
+        "r",
+        "job",
+        "1",
+        "passed",
+        "--cost-micro-usd",
+        "3",
+        "--net-micro-usd",
+        "2",
+        "--log-url",
+        "https://logs.example/job/1",
+        "result.txt",
+    ]);
     assert_eq!(complete["status"], "completed");
     assert!(complete["lease"].is_null());
+    assert_eq!(complete["completed_runner_id"], "r");
+    assert!(complete["enqueued_at_ms"].as_u64().is_some());
+    assert!(complete["started_at_ms"].as_u64().is_some());
+    assert!(complete["finished_at_ms"].as_u64().is_some());
+    assert!(complete["wait_time_ms"].as_u64().is_some());
+    assert!(complete["run_duration_ms"].as_u64().is_some());
+    assert_eq!(complete["actual_cost_micro_usd"], 3);
+    assert_eq!(complete["actual_net_micro_usd"], 2);
+    assert_eq!(complete["result"]["log_url"], "https://logs.example/job/1");
     assert_eq!(
         complete["result"]["artifacts"][0]["sha256"],
         forge_store::sha256_hex(b"verified")

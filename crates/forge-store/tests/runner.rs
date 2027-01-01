@@ -2,12 +2,16 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use forge_core::budget::{Comparison, Credit, Limits, Scope};
 use forge_core::routing::TrustClass;
 use forge_core::runner::{
     CacheLookupOutcome, ChangeRequest, HashedBlobRef, JobBudget, JobLease, JobOutcome,
     JobResultSubmission, JobSpec, JobStatus, LogChunk, LogStream, RunnerConstraints, RunnerError,
     RunnerRecord, RunnerStatus, TrunkPolicy, resolve_job_policy,
 };
+use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
+use forge_store::budget::{BudgetStore, JobRequest, JobState, Period};
+use forge_store::ci_evidence::{CiScope, NATIVE_RUNNER_CI_INSTANCE, NATIVE_RUNNER_CI_PROVIDER};
 use forge_store::runner::{LeaseClaim, RunnerStoreError};
 use forge_store::{SqliteStore, sha256_hex};
 
@@ -84,6 +88,11 @@ fn job(id: &str, publishes: bool) -> JobSpec {
             &ChangeRequest::default(),
             false,
         ),
+        commit_oid: None,
+        tree_oid: None,
+        base_oid: None,
+        workflow_digest: None,
+        budget_job_id: None,
     }
 }
 
@@ -107,6 +116,9 @@ fn pass(artifacts: Vec<HashedBlobRef>) -> JobResultSubmission {
     JobResultSubmission {
         outcome: JobOutcome::Passed,
         artifacts,
+        actual_cost_micro_usd: None,
+        actual_net_micro_usd: None,
+        log_url: None,
     }
 }
 
@@ -297,6 +309,9 @@ fn jobs_cannot_read_one_anothers_workspace_cache_logs_or_artifacts() {
             JobResultSubmission {
                 outcome: JobOutcome::Failed,
                 artifacts: vec![],
+                actual_cost_micro_usd: None,
+                actual_net_micro_usd: None,
+                log_url: None,
             },
         )
         .unwrap();
@@ -504,4 +519,285 @@ fn corrupt_cache_is_removed_and_recomputation_produces_the_same_result() {
         store.submit_runner_result((&lease).into(), 2, pass(vec![reference])),
         Err(RunnerStoreError::Domain(RunnerError::InvalidBlob))
     ));
+}
+
+#[test]
+fn submit_runner_result_records_provenance_settles_budget_and_writes_satisfying_ci_evidence() {
+    let fixture = Fixture::new();
+    let db_path = fixture.0.join("store.db");
+    let mut store = fixture.store();
+    runner(&mut store, "runner-alpha", TrustClass::Trusted);
+    drop(store);
+
+    let mut budget = BudgetStore::open(&db_path).unwrap();
+    budget
+        .set_budget(
+            Scope {
+                period: Period::Daily,
+                repository: Some("owner/repo"),
+                provider: None,
+                agent: None,
+            },
+            Limits {
+                money: Some(10_000),
+                minutes: Some(60),
+            },
+        )
+        .unwrap();
+    budget
+        .set_credit(
+            "supremal",
+            "local",
+            Credit {
+                balance: 0,
+                expires_at_ms: 0,
+            },
+            &[],
+        )
+        .unwrap();
+    let reserved = budget
+        .reserve(
+            JobRequest {
+                id: "budget-1",
+                repository: "owner/repo",
+                provider: "supremal",
+                agent: "runner",
+                account: "local",
+                list_money: Some(1_000),
+                minutes: Some(3),
+                quota_minutes: Some(60),
+            },
+            || Ok(1_700_000_000_000),
+        )
+        .unwrap();
+    assert_eq!(reserved.state, JobState::Reserved);
+    drop(budget);
+
+    let commit = "1111111111111111111111111111111111111111";
+    let tree = "2222222222222222222222222222222222222222";
+    let base = "3333333333333333333333333333333333333333";
+    let workflow_digest = "wf-sha256-abc";
+
+    let mut store = fixture.store();
+    let mut trunk_policy = policy(TrustClass::Trusted);
+    trunk_policy.budget.max_duration_secs = 600;
+    trunk_policy.budget.max_cost_micro_usd = 2_000;
+    let spec = JobSpec {
+        id: "job-bound".into(),
+        repository: "owner/repo".into(),
+        policy: resolve_job_policy(&trunk_policy, &ChangeRequest::default(), false),
+        publishes: false,
+        protected_approved: false,
+        commit_oid: Some(commit.into()),
+        tree_oid: Some(tree.into()),
+        base_oid: Some(base.into()),
+        workflow_digest: Some(workflow_digest.into()),
+        budget_job_id: Some("budget-1".into()),
+    };
+    let queued = store.enqueue_runner_job_at(spec, 1_000).unwrap();
+    assert_eq!(queued.enqueued_at_ms, Some(1_000));
+
+    let leased = store
+        .lease_runner_job("runner-alpha", 6_000, 300_000)
+        .unwrap()
+        .unwrap();
+    let lease = leased.lease.unwrap();
+    assert_eq!(lease.fence, 1);
+
+    let finished = store
+        .submit_runner_result(
+            (&lease).into(),
+            126_000,
+            JobResultSubmission {
+                outcome: JobOutcome::Passed,
+                artifacts: vec![],
+                actual_cost_micro_usd: Some(850),
+                actual_net_micro_usd: Some(850),
+                log_url: Some("https://logs.example/jobs/job-bound/1".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(finished.status, JobStatus::Completed);
+    assert!(finished.lease.is_none());
+    assert_eq!(
+        finished.completed_runner_id.as_deref(),
+        Some("runner-alpha")
+    );
+    assert_eq!(finished.enqueued_at_ms, Some(1_000));
+    assert_eq!(finished.started_at_ms, Some(6_000));
+    assert_eq!(finished.finished_at_ms, Some(126_000));
+    assert_eq!(finished.wait_time_ms(), Some(5_000));
+    assert_eq!(finished.run_duration_ms(), Some(120_000));
+    assert_eq!(finished.actual_cost_micro_usd, Some(850));
+    assert_eq!(finished.actual_net_micro_usd, Some(850));
+
+    // Late write from finished lease must still be rejected.
+    assert!(matches!(
+        store.append_runner_log((&lease).into(), 126_001, &log("late")),
+        Err(RunnerStoreError::Domain(RunnerError::InactiveLease))
+    ));
+
+    // Verify bound CI evidence satisfies RunnerReport::satisfies.
+    let evidence_rows = store
+        .list_ci_results(CiScope {
+            provider: NATIVE_RUNNER_CI_PROVIDER,
+            instance: NATIVE_RUNNER_CI_INSTANCE,
+            repository: "owner/repo",
+        })
+        .unwrap();
+    assert_eq!(evidence_rows.len(), 1);
+    let evidence = &evidence_rows[0];
+    let revision = Revision { commit, tree };
+    let report = RunnerReport::new(
+        RunnerResult {
+            tested: revision,
+            check: "test",
+            attempt: 1,
+            conclusion: Conclusion::Success,
+            log_url: "https://logs.example/jobs/job-bound/1",
+        },
+        revision,
+        TrustClass::Trusted,
+    )
+    .unwrap();
+    assert!(report.satisfies(evidence, &evidence.binding, TrustClass::Trusted));
+    assert!(!report.satisfies(evidence, &evidence.binding, TrustClass::Protected));
+    drop(store);
+
+    // Verify linked spending_jobs row settled and Job::comparison returns predicted vs actual.
+    let budget = BudgetStore::open(&db_path).unwrap();
+    let settled = budget.status("budget-1").unwrap().unwrap();
+    assert_eq!(settled.state, JobState::Settled);
+    let comparison = settled.comparison().unwrap();
+    assert_eq!(
+        comparison,
+        Comparison {
+            list_money: Some(-150),
+            net_money: Some(-150),
+            minutes: Some(-1),
+        }
+    );
+}
+
+#[test]
+fn stale_fence_and_expired_lease_leave_spending_jobs_and_ci_results_unchanged() {
+    let fixture = Fixture::new();
+    let db_path = fixture.0.join("store.db");
+    let mut store = fixture.store();
+    runner(&mut store, "runner-1", TrustClass::Trusted);
+    runner(&mut store, "runner-2", TrustClass::Trusted);
+    drop(store);
+
+    let mut budget = BudgetStore::open(&db_path).unwrap();
+    budget
+        .set_budget(
+            Scope {
+                period: Period::Daily,
+                repository: Some("owner/repo"),
+                provider: None,
+                agent: None,
+            },
+            Limits {
+                money: Some(10_000),
+                minutes: Some(60),
+            },
+        )
+        .unwrap();
+    budget
+        .set_credit(
+            "supremal",
+            "local",
+            Credit {
+                balance: 0,
+                expires_at_ms: 0,
+            },
+            &[],
+        )
+        .unwrap();
+    budget
+        .reserve(
+            JobRequest {
+                id: "budget-fault",
+                repository: "owner/repo",
+                provider: "supremal",
+                agent: "runner",
+                account: "local",
+                list_money: Some(500),
+                minutes: Some(2),
+                quota_minutes: Some(60),
+            },
+            || Ok(1_700_000_000_000),
+        )
+        .unwrap();
+    drop(budget);
+
+    let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tree = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let mut store = fixture.store();
+    let spec = JobSpec {
+        id: "job-fault".into(),
+        repository: "owner/repo".into(),
+        policy: resolve_job_policy(
+            &policy(TrustClass::Trusted),
+            &ChangeRequest::default(),
+            false,
+        ),
+        publishes: false,
+        protected_approved: false,
+        commit_oid: Some(commit.into()),
+        tree_oid: Some(tree.into()),
+        base_oid: Some("cccccccccccccccccccccccccccccccccccccccc".into()),
+        workflow_digest: Some("wf-fault".into()),
+        budget_job_id: Some("budget-fault".into()),
+    };
+    store.enqueue_runner_job_at(spec, 0).unwrap();
+    let first = lease(&mut store, "runner-1", 0);
+
+    // Expired lease must fail and leave spending_jobs and ci_results untouched.
+    assert!(matches!(
+        store.submit_runner_result(
+            (&first).into(),
+            10,
+            JobResultSubmission {
+                outcome: JobOutcome::Passed,
+                artifacts: vec![],
+                actual_cost_micro_usd: Some(400),
+                actual_net_micro_usd: Some(400),
+                log_url: None,
+            },
+        ),
+        Err(RunnerStoreError::Domain(RunnerError::ExpiredLease))
+    ));
+
+    // Re-lease on runner-2 advances fence to 2; runner-1's stale fence must fail cleanly.
+    let second = lease(&mut store, "runner-2", 10);
+    assert_eq!(second.fence, 2);
+    assert!(matches!(
+        store.submit_runner_result(
+            (&first).into(),
+            11,
+            JobResultSubmission {
+                outcome: JobOutcome::Passed,
+                artifacts: vec![],
+                actual_cost_micro_usd: Some(400),
+                actual_net_micro_usd: Some(400),
+                log_url: None,
+            },
+        ),
+        Err(RunnerStoreError::Domain(RunnerError::StaleFence))
+    ));
+
+    let scope = CiScope {
+        provider: NATIVE_RUNNER_CI_PROVIDER,
+        instance: NATIVE_RUNNER_CI_INSTANCE,
+        repository: "owner/repo",
+    };
+    assert!(store.list_ci_results(scope).unwrap().is_empty());
+    drop(store);
+
+    let budget = BudgetStore::open(&db_path).unwrap();
+    assert_eq!(
+        budget.status("budget-fault").unwrap().unwrap().state,
+        JobState::Reserved
+    );
 }

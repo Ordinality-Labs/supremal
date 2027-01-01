@@ -337,31 +337,41 @@ impl BudgetStore {
     }
 
     pub fn settle(&mut self, id: &str, actual: Cost, net_money: u64) -> Result<Job, StoreError> {
-        let money = sql_amount(actual.money)?;
-        let minutes = sql_amount(actual.minutes)?;
-        if net_money > actual.money {
-            return Err(invalid("net money cannot exceed the actual list price"));
-        }
         let tx = self.write()?;
-        let job = require_state(&tx, id, JobState::Reserved)?;
-        tx.execute(
-            "UPDATE spending_jobs SET state = 'settled', actual_money = ?2,
-                 actual_minutes = ?3, actual_net = ?4 WHERE id = ?1",
-            params![id, money, minutes, sql_amount(net_money)?],
-        )?;
-        tx.execute(
-            "UPDATE spending_credits SET balance = MAX(0, balance - ?3)
-             WHERE provider = ?1 AND account = ?2
-               AND EXISTS (SELECT 1 FROM spending_jobs WHERE id = ?4 AND credit_billed = 0)",
-            params![
-                job.provider,
-                job.account,
-                sql_amount(actual.money - net_money)?,
-                id
-            ],
-        )?;
+        settle_in_connection(&tx, id, actual, net_money)?;
         finish(tx, id)
     }
+}
+
+pub(crate) fn settle_in_connection(
+    conn: &Connection,
+    id: &str,
+    actual: Cost,
+    net_money: u64,
+) -> Result<(), StoreError> {
+    let money = sql_amount(actual.money)?;
+    let minutes = sql_amount(actual.minutes)?;
+    if net_money > actual.money {
+        return Err(invalid("net money cannot exceed the actual list price"));
+    }
+    let job = require_state(conn, id, JobState::Reserved)?;
+    conn.execute(
+        "UPDATE spending_jobs SET state = 'settled', actual_money = ?2,
+             actual_minutes = ?3, actual_net = ?4 WHERE id = ?1",
+        params![id, money, minutes, sql_amount(net_money)?],
+    )?;
+    conn.execute(
+        "UPDATE spending_credits SET balance = MAX(0, balance - ?3)
+         WHERE provider = ?1 AND account = ?2
+           AND EXISTS (SELECT 1 FROM spending_jobs WHERE id = ?4 AND credit_billed = 0)",
+        params![
+            job.provider,
+            job.account,
+            sql_amount(actual.money - net_money)?,
+            id
+        ],
+    )?;
+    Ok(())
 }
 
 impl Budget {

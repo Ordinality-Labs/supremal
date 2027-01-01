@@ -127,6 +127,10 @@ impl<'a> RunnerReport<'a> {
         &self.name
     }
 
+    pub fn trust_class(&self) -> TrustClass {
+        self.trust
+    }
+
     pub fn trust_label(&self) -> &'static str {
         trust_label(self.trust)
     }

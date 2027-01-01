@@ -3,13 +3,17 @@
 mod blobs;
 pub mod wire;
 
+use forge_core::budget::Cost;
+use forge_core::ci_evidence::{CheckBinding, CiResult, ReporterTrust};
 use forge_core::runner::{
-    HashedBlobRef, JobLease, JobResultSubmission, JobSpec, JobStatus, LogChunk, RunnerError,
-    RunnerRecord, RunnerStatus, expired_job_status, lease_deadline, lease_eligible, validate_lease,
+    HashedBlobRef, JobLease, JobOutcome, JobResultSubmission, JobSpec, JobStatus, LogChunk,
+    RunnerError, RunnerRecord, RunnerStatus, expired_job_status, lease_deadline, lease_eligible,
+    validate_lease,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 pub use self::blobs::IsolatedBlobStore;
+use crate::ci_evidence::{CiScope, NATIVE_RUNNER_CI_INSTANCE, NATIVE_RUNNER_CI_PROVIDER};
 use crate::{SqliteStore, StoreError};
 
 #[derive(Debug)]
@@ -60,6 +64,30 @@ pub struct RunnerJob {
     pub current_fence: u64,
     pub lease: Option<JobLease>,
     pub result: Option<JobResultSubmission>,
+    pub enqueued_at_ms: Option<u64>,
+    pub completed_runner_id: Option<String>,
+    pub started_at_ms: Option<u64>,
+    pub finished_at_ms: Option<u64>,
+    pub actual_cost_micro_usd: Option<u64>,
+    pub actual_net_micro_usd: Option<u64>,
+}
+
+impl RunnerJob {
+    /// Queue wait time in milliseconds (`started_at_ms - enqueued_at_ms`).
+    pub fn wait_time_ms(&self) -> Option<u64> {
+        let enqueued = self.enqueued_at_ms?;
+        let started = self
+            .started_at_ms
+            .or_else(|| self.lease.as_ref().map(|lease| lease.leased_at_ms))?;
+        Some(started.saturating_sub(enqueued))
+    }
+
+    /// Execution duration in milliseconds (`finished_at_ms - started_at_ms`).
+    pub fn run_duration_ms(&self) -> Option<u64> {
+        let started = self.started_at_ms?;
+        let finished = self.finished_at_ms?;
+        Some(finished.saturating_sub(started))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -147,7 +175,25 @@ impl SqliteStore {
     }
 
     pub fn enqueue_runner_job(&mut self, spec: JobSpec) -> Result<RunnerJob> {
+        self.enqueue_runner_job_at(spec, 0)
+    }
+
+    pub fn enqueue_runner_job_at(
+        &mut self,
+        spec: JobSpec,
+        enqueued_at_ms: u64,
+    ) -> Result<RunnerJob> {
         let policy = &spec.policy.effective;
+        let has_empty_optional = [
+            spec.commit_oid.as_deref(),
+            spec.tree_oid.as_deref(),
+            spec.base_oid.as_deref(),
+            spec.workflow_digest.as_deref(),
+            spec.budget_job_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| value.trim().is_empty());
         if spec.id.is_empty()
             || spec.repository.is_empty()
             || policy.checks.is_empty()
@@ -157,13 +203,31 @@ impl SqliteStore {
             || !spec.has_required_publish_trust()
             || (policy.trust_class == forge_core::routing::TrustClass::Untrusted
                 && !policy.secrets.is_empty())
+            || has_empty_optional
+            || (spec.commit_oid.is_some() != spec.tree_oid.is_some())
         {
             return Err(RunnerError::InvalidJob.into());
         }
+        let enqueued_sql = sql_ms(enqueued_at_ms)?;
         let inserted = self.conn.execute(
-            "INSERT INTO runner_jobs (id, repository, policy, publishes, protected_approved, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'queued') ON CONFLICT (id) DO NOTHING",
-            params![spec.id, spec.repository, wire::resolved_policy(&spec.policy).to_string(), spec.publishes, spec.protected_approved],
+            "INSERT INTO runner_jobs (
+                id, repository, policy, publishes, protected_approved, status,
+                enqueued_at_ms, commit_oid, tree_oid, base_oid, workflow_digest, budget_job_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT (id) DO NOTHING",
+            params![
+                spec.id,
+                spec.repository,
+                wire::resolved_policy(&spec.policy).to_string(),
+                spec.publishes,
+                spec.protected_approved,
+                enqueued_sql,
+                spec.commit_oid,
+                spec.tree_oid,
+                spec.base_oid,
+                spec.workflow_digest,
+                spec.budget_job_id,
+            ],
         )?;
         if inserted == 0 {
             return Err(RunnerError::DuplicateJob.into());
@@ -174,6 +238,12 @@ impl SqliteStore {
             current_fence: 0,
             lease: None,
             result: None,
+            enqueued_at_ms: Some(enqueued_at_ms),
+            completed_runner_id: None,
+            started_at_ms: None,
+            finished_at_ms: None,
+            actual_cost_micro_usd: None,
+            actual_net_micro_usd: None,
         })
     }
 
@@ -335,7 +405,6 @@ impl SqliteStore {
         now_ms: u64,
         result: JobResultSubmission,
     ) -> Result<RunnerJob> {
-        use forge_core::runner::JobOutcome;
         let root = self.runner_blob_root();
         let tx = self.conn.transaction()?;
         let (mut job, lease) = active_lease(&tx, claim, now_ms)?;
@@ -343,6 +412,32 @@ impl SqliteStore {
         for artifact in &result.artifacts {
             blobs.read_artifact(artifact)?;
         }
+        let (actual_cost, actual_net) =
+            match (result.actual_cost_micro_usd, result.actual_net_micro_usd) {
+                (Some(cost), Some(net)) => {
+                    if net > cost {
+                        return Err(StoreError::InvalidInput(
+                            "net money cannot exceed the actual list price".into(),
+                        )
+                        .into());
+                    }
+                    (Some(cost), Some(net))
+                }
+                (Some(cost), None) => (Some(cost), Some(cost)),
+                (None, Some(net)) => {
+                    if net > 0 {
+                        return Err(StoreError::InvalidInput(
+                            "net money cannot exceed the actual list price".into(),
+                        )
+                        .into());
+                    }
+                    (Some(0), Some(0))
+                }
+                (None, None) if job.spec.budget_job_id.is_some() => (Some(0), Some(0)),
+                (None, None) => (None, None),
+            };
+        let actual_cost_sql = actual_cost.map(sql_cost).transpose()?;
+        let actual_net_sql = actual_net.map(sql_cost).transpose()?;
         job.status = match result.outcome {
             JobOutcome::Passed => JobStatus::Completed,
             JobOutcome::Failed => JobStatus::Failed,
@@ -350,15 +445,87 @@ impl SqliteStore {
             _ => JobStatus::Failed,
         };
         tx.execute(
-            "UPDATE runner_jobs SET status = ?1, result = ?2, runner_id = NULL,
-                    leased_at_ms = NULL, expires_at_ms = NULL WHERE id = ?3",
+            "UPDATE runner_jobs
+             SET status = ?1,
+                 result = ?2,
+                 runner_id = NULL,
+                 leased_at_ms = NULL,
+                 expires_at_ms = NULL,
+                 completed_runner_id = ?3,
+                 started_at_ms = ?4,
+                 finished_at_ms = ?5,
+                 actual_cost_micro_usd = ?6,
+                 actual_net_micro_usd = ?7
+             WHERE id = ?8",
             params![
                 wire::job_status(job.status),
                 wire::result(&result).to_string(),
+                lease.runner_id,
+                sql_ms(lease.leased_at_ms)?,
+                sql_ms(now_ms)?,
+                actual_cost_sql,
+                actual_net_sql,
                 claim.job_id
             ],
         )?;
+        if let Some(budget_job_id) = job.spec.budget_job_id.as_deref() {
+            let run_duration_ms = now_ms.saturating_sub(lease.leased_at_ms);
+            let actual_minutes = run_duration_ms.div_ceil(60_000);
+            let money = actual_cost.unwrap_or(0);
+            let net_money = actual_net.unwrap_or(money);
+            crate::budget::settle_in_connection(
+                &tx,
+                budget_job_id,
+                Cost {
+                    money,
+                    minutes: actual_minutes,
+                },
+                net_money,
+            )?;
+        }
+        if job.spec.commit_oid.is_some() && job.spec.tree_oid.is_some() {
+            let attempt = u32::try_from(lease.fence).map_err(|_| RunnerError::StaleFence)?;
+            let conclusion = match result.outcome {
+                JobOutcome::Passed => "success",
+                JobOutcome::Failed => "failure",
+                JobOutcome::Canceled => "cancelled",
+                JobOutcome::Infrastructure => "infrastructure",
+                JobOutcome::Quota => "quota",
+            };
+            let runner_env = format!(
+                "{}/{}",
+                job.spec.policy.effective.runner.platform, job.spec.policy.effective.runner.arch
+            );
+            let reporter = format!("supremal-runner:{}", lease.runner_id);
+            let scope = CiScope {
+                provider: NATIVE_RUNNER_CI_PROVIDER,
+                instance: NATIVE_RUNNER_CI_INSTANCE,
+                repository: &job.spec.repository,
+            };
+            for check in &job.spec.policy.effective.checks {
+                let evidence = CiResult {
+                    binding: CheckBinding {
+                        tree: job.spec.tree_oid.clone(),
+                        commit: job.spec.commit_oid.clone(),
+                        base: job.spec.base_oid.clone(),
+                        check: Some(check.clone()),
+                        workflow_digest: job.spec.workflow_digest.clone(),
+                        environment: Some(runner_env.clone()),
+                        reporter: Some(reporter.clone()),
+                    },
+                    reporter_trust: ReporterTrust::Trusted,
+                    attempt: Some(attempt),
+                    conclusion: Some(conclusion.into()),
+                };
+                crate::ci_evidence::append_ci_result_in_connection(&tx, scope, &evidence)?;
+            }
+        }
         tx.commit()?;
+        job.completed_runner_id = Some(lease.runner_id);
+        job.started_at_ms = Some(lease.leased_at_ms);
+        job.finished_at_ms = Some(now_ms);
+        job.actual_cost_micro_usd = actual_cost;
+        job.actual_net_micro_usd = actual_net;
         job.result = Some(result);
         Ok(job)
     }
@@ -397,6 +564,11 @@ fn valid_constraints(constraints: &forge_core::runner::RunnerConstraints) -> boo
 
 fn sql_ms(ms: u64) -> Result<i64> {
     i64::try_from(ms).map_err(|_| RunnerError::InvalidDuration.into())
+}
+
+fn sql_cost(value: u64) -> Result<i64> {
+    i64::try_from(value)
+        .map_err(|_| StoreError::InvalidInput("amount exceeds the storage range".into()).into())
 }
 
 fn signed_fence(fence: u64) -> Result<i64> {
@@ -459,7 +631,10 @@ fn active_lease(
 }
 
 const SELECT_JOBS: &str = "SELECT id, repository, policy, publishes, protected_approved, status,
-    current_fence, runner_id, leased_at_ms, expires_at_ms, result FROM runner_jobs";
+    current_fence, runner_id, leased_at_ms, expires_at_ms, result,
+    enqueued_at_ms, completed_runner_id, started_at_ms, finished_at_ms,
+    commit_oid, tree_oid, base_oid, workflow_digest, budget_job_id,
+    actual_cost_micro_usd, actual_net_micro_usd FROM runner_jobs";
 
 fn get_job(conn: &Connection, id: &str) -> Result<Option<RunnerJob>> {
     Ok(conn
@@ -518,17 +693,36 @@ fn read_job(row: &Row<'_>) -> rusqlite::Result<RunnerJob> {
             })?,
             publishes: row.get(3)?,
             protected_approved: row.get(4)?,
+            commit_oid: row.get(15)?,
+            tree_oid: row.get(16)?,
+            base_oid: row.get(17)?,
+            workflow_digest: row.get(18)?,
+            budget_job_id: row.get(19)?,
         },
         status: parse_text(row, 5, wire::parse_job_status)?,
         current_fence,
         lease,
         result,
+        enqueued_at_ms: optional_unsigned_integer(row, 11)?,
+        completed_runner_id: row.get(12)?,
+        started_at_ms: optional_unsigned_integer(row, 13)?,
+        finished_at_ms: optional_unsigned_integer(row, 14)?,
+        actual_cost_micro_usd: optional_unsigned_integer(row, 20)?,
+        actual_net_micro_usd: optional_unsigned_integer(row, 21)?,
     })
 }
 
 fn unsigned_integer(row: &Row<'_>, index: usize) -> rusqlite::Result<u64> {
     let value: i64 = row.get(index)?;
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+}
+
+fn optional_unsigned_integer(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<u64>> {
+    row.get::<_, Option<i64>>(index)?
+        .map(|value| {
+            u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+        })
+        .transpose()
 }
 
 fn parse_text<T>(
