@@ -324,6 +324,29 @@ impl GhCliTransport {
         &self.account
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_stub(mut self, executable: PathBuf, token: impl Into<String>) -> Self {
+        struct StaticCredential(String);
+
+        impl CredentialStore for StaticCredential {
+            fn get(&self, _key: &str) -> Result<String, TransportError> {
+                Ok(self.0.clone())
+            }
+
+            fn set(&self, _key: &str, _token: &str) -> Result<(), TransportError> {
+                Ok(())
+            }
+
+            fn delete(&self, _key: &str) -> Result<(), TransportError> {
+                Ok(())
+            }
+        }
+
+        self.executable = executable;
+        self.credentials = Arc::new(StaticCredential(token.into()));
+        self
+    }
+
     pub(crate) fn command(&self, args: &[&str]) -> Result<Command, TransportError> {
         let mut command = Command::new(&self.executable);
         command.args(args);

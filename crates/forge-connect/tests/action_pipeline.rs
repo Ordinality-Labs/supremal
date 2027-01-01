@@ -204,6 +204,7 @@ fn request(id: &str, kind: ActionKind) -> ActionRequest {
         },
         grant_id: Some("grant".to_owned()),
         approval: None,
+        refresh: None,
     }
 }
 

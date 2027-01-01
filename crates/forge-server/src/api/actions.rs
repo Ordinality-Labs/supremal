@@ -205,6 +205,7 @@ fn prepare(input: Input, identity: &ActionIdentity, key: &str) -> Result<ActionR
         preview,
         grant_id: input.grant_id,
         approval: None,
+        refresh: None,
         actors: ActionActors {
             initiator: identity.actor.clone(),
             agent: None,

@@ -713,6 +713,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             actors: request.actors.clone(),
             grant_id: request.grant_id.clone(),
             approval: None,
+            refresh: None,
         };
 
         let adapter = WorkflowDispatchActionAdapter {
@@ -1007,6 +1008,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 actors: actors.clone(),
                 grant_id: grant_id.map(str::to_owned),
                 approval: None,
+                refresh: None,
             };
             let adapter = CancelRunActionAdapter {
                 transport: self.transport,

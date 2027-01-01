@@ -278,6 +278,7 @@ fn request(preview: ActionPreview) -> ActionRequest {
         preview,
         grant_id: Some("review".into()),
         approval: None,
+        refresh: None,
     }
 }
 

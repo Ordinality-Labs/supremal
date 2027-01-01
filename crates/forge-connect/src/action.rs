@@ -4,13 +4,14 @@ mod github;
 
 use std::fmt;
 use std::io::Read;
+use std::path::PathBuf;
 use std::process::{Child, ExitStatus};
 use std::time::Duration;
 
 use forge_core::action::{
-    ActionActors, ActionClass, ActionDenial, ActionKind, ActionPreview, ActionState, ActorRole,
-    Authorization, AuthorizationCheck, Grant, GrantError, HumanApproval, authorize_and_recheck,
-    validate_grant_create, validate_grant_renew, validate_grant_widen,
+    ActionActors, ActionClass, ActionDenial, ActionKind, ActionPreview, ActionState, ActionTarget,
+    ActorRole, Authorization, AuthorizationCheck, Grant, GrantError, HumanApproval,
+    authorize_and_recheck, validate_grant_create, validate_grant_renew, validate_grant_widen,
 };
 use forge_store::{
     ActionRecord, GrantRecord, NewAction, NewActionLogEntry, SqliteStore, StoreError,
@@ -102,12 +103,23 @@ pub trait ActionTransport {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshActionMetadata {
+    pub head: String,
+    pub trunk: String,
+    pub candidate: String,
+    pub branch: String,
+    pub mirror_path: PathBuf,
+    pub anchor_ref: String,
+}
+
 pub struct ActionRequest {
     pub id: String,
     pub preview: ActionPreview,
     pub actors: ActionActors,
     pub grant_id: Option<String>,
     pub approval: Option<HumanApproval>,
+    pub refresh: Option<RefreshActionMetadata>,
 }
 
 impl ActionRequest {
@@ -116,6 +128,101 @@ impl ActionRequest {
             && record.idempotency_key == self.preview.idempotency_key
             && record.payload == intent_payload(self)
             && record.grant_id == self.grant_id
+    }
+
+    pub fn from_record(record: &ActionRecord) -> Result<Self, ActionError> {
+        let payload: serde_json::Value = serde_json::from_str(&record.payload)
+            .map_err(|_| ActionError::Invalid("invalid action payload JSON"))?;
+        let str_field = |key: &str| {
+            payload[key]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or(ActionError::Invalid("missing action payload field"))
+        };
+        let kind_str = str_field("kind")?;
+        let kind = ActionKind::parse(&kind_str)
+            .ok_or(ActionError::Invalid("unknown action kind in payload"))?;
+        let class_str = str_field("class")?;
+        let action_class = ActionClass::parse(&class_str)
+            .ok_or(ActionError::Invalid("unknown action class in payload"))?;
+        if action_class != kind.class() || record.action_class != action_class.as_str() {
+            return Err(ActionError::Invalid("mismatched action class in record"));
+        }
+        if !payload["approval"].is_null() {
+            return Err(ActionError::Invalid(
+                "cannot reconstruct human approval from persisted action record",
+            ));
+        }
+        let agent = match &payload["agent"] {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(value) => Some(value.clone()),
+            _ => return Err(ActionError::Invalid("invalid agent field in payload")),
+        };
+        let refresh = match payload.get("refresh") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(RefreshActionMetadata {
+                head: value["head"]
+                    .as_str()
+                    .ok_or(ActionError::Invalid("missing refresh head"))?
+                    .to_owned(),
+                trunk: value["trunk"]
+                    .as_str()
+                    .ok_or(ActionError::Invalid("missing refresh trunk"))?
+                    .to_owned(),
+                candidate: value["candidate"]
+                    .as_str()
+                    .ok_or(ActionError::Invalid("missing refresh candidate"))?
+                    .to_owned(),
+                branch: value["branch"]
+                    .as_str()
+                    .ok_or(ActionError::Invalid("missing refresh branch"))?
+                    .to_owned(),
+                mirror_path: PathBuf::from(
+                    value["mirror_path"]
+                        .as_str()
+                        .ok_or(ActionError::Invalid("missing refresh mirror_path"))?,
+                ),
+                anchor_ref: value["anchor_ref"]
+                    .as_str()
+                    .ok_or(ActionError::Invalid("missing refresh anchor_ref"))?
+                    .to_owned(),
+            }),
+        };
+        let actors = ActionActors {
+            initiator: str_field("initiator")?,
+            agent,
+            executor: str_field("executor")?,
+            account: str_field("actor_account")?,
+        };
+        if record.actor != actors.requesting_actor() || record.account != actors.account {
+            return Err(ActionError::Invalid("mismatched actor identity in record"));
+        }
+        let request = Self {
+            id: record.id.clone(),
+            preview: ActionPreview {
+                account: str_field("account")?,
+                target: ActionTarget {
+                    repository: str_field("repository")?,
+                    subject: str_field("subject")?,
+                },
+                expected_revision: str_field("expected_revision")?,
+                effect: str_field("effect")?,
+                cost: str_field("cost")?,
+                action_class,
+                action_kind: kind,
+                idempotency_key: record.idempotency_key.clone(),
+            },
+            actors,
+            grant_id: record.grant_id.clone(),
+            approval: None,
+            refresh,
+        };
+        if !request.matches_record(record) {
+            return Err(ActionError::Invalid(
+                "reconstructed action request does not match persisted record",
+            ));
+        }
+        Ok(request)
     }
 }
 
@@ -479,7 +586,7 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
 
 fn intent_payload(request: &ActionRequest) -> String {
     let preview = &request.preview;
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "kind": preview.action_kind.as_str(), "class": preview.action_class.as_str(),
         "repository": preview.target.repository, "subject": preview.target.subject,
         "expected_revision": preview.expected_revision, "effect": preview.effect, "cost": preview.cost,
@@ -490,7 +597,18 @@ fn intent_payload(request: &ActionRequest) -> String {
             "approver": approval.approver, "at_ms": approval.approved_at_ms,
             "human": approval.approver_role == ActorRole::Human, "same_preview": approval.preview == *preview,
         })),
-    }).to_string()
+    });
+    if let Some(refresh) = &request.refresh {
+        payload["refresh"] = serde_json::json!({
+            "head": refresh.head,
+            "trunk": refresh.trunk,
+            "candidate": refresh.candidate,
+            "branch": refresh.branch,
+            "mirror_path": refresh.mirror_path.to_string_lossy(),
+            "anchor_ref": refresh.anchor_ref,
+        });
+    }
+    payload.to_string()
 }
 
 fn event(

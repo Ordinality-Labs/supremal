@@ -101,8 +101,65 @@ fn refresh_resolves_only_derived_conflicts_and_checks_the_candidate() {
         trunk
     );
 
-    assert_eq!(mirror_refs(&mirror), refs);
+    let expected_anchor = format!("refs/supremal/refresh/{}", ready.candidate());
+    assert_eq!(ready.anchor_ref(), expected_anchor);
+    assert_eq!(
+        mirror.rev_parse(&expected_anchor).unwrap(),
+        ready.candidate()
+    );
+    let after = mirror_refs(&mirror);
+    let after_refs: Vec<&str> = after
+        .lines()
+        .filter(|line| !line.ends_with(&format!(" {expected_anchor}")))
+        .collect();
+    let before_refs: Vec<&str> = refs.lines().collect();
+    assert_eq!(after_refs, before_refs);
     assert_eq!(repo.git(&["rev-parse", "HEAD"]), trunk);
+}
+
+#[test]
+fn refresh_anchor_survives_mirror_sync_and_gc_until_removed() {
+    let (repo, trunk, head) = conflicting_ratchet();
+    let mirror = repo.mirror();
+    let check = refresh_check(vec![
+        "{tool}/check.py".into(),
+        "{tree}".into(),
+        BASELINE.into(),
+    ]);
+    let RefreshPreparation::Ready(ready) = mirror
+        .prepare_refresh(&trunk, &head, NEAR, std::slice::from_ref(&check))
+        .unwrap()
+    else {
+        panic!("expected the derived conflict to be resolved and rehearsed");
+    };
+
+    // Advance the source repo and re-sync the mirror with `git fetch --prune`.
+    repo.write("unrelated.txt", "sync\n");
+    let _ = repo.commit("advance trunk");
+    let synced =
+        ManagedMirror::ensure_from_local(repo.root.join("data"), "repo", &repo.source).unwrap();
+
+    // Run aggressive garbage collection on the mirror.
+    command(synced.mirror_dir(), "git", &["gc", "--prune=now"]);
+
+    assert_eq!(
+        synced.rev_parse(ready.anchor_ref()).unwrap(),
+        ready.candidate()
+    );
+    command(
+        synced.mirror_dir(),
+        "git",
+        &[
+            "cat-file",
+            "-e",
+            &format!("{}^{{commit}}", ready.candidate()),
+        ],
+    );
+
+    ready.remove_anchor().unwrap();
+    assert!(synced.rev_parse(ready.anchor_ref()).is_err());
+    // Removing an already-removed anchor ref is idempotent.
+    ready.remove_anchor().unwrap();
 }
 
 #[test]

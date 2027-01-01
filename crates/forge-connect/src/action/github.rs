@@ -1,6 +1,6 @@
 use std::process::{Command, Stdio};
 
-use forge_core::action::{ActionKind, ActionPreview, ActionTarget};
+use forge_core::action::{ActionActors, ActionKind, ActionPreview, ActionState, ActionTarget};
 use forge_git::refresh::RehearsedRefresh;
 use forge_git::safe_git_command;
 use forge_store::{ActionRecord, SqliteStore};
@@ -11,22 +11,35 @@ use crate::github::GhCliTransport;
 
 use super::{
     ActionConditions, ActionError, ActionPipeline, ActionRequest, ActionTransport, Dispatch,
+    RefreshActionMetadata,
 };
 
-pub struct GitHubRefresh<'a> {
-    github: GhCliActionTransport,
-    rehearsal: &'a RehearsedRefresh,
-    target: ActionTarget,
-    branch: String,
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestPushFault {
+    CrashBefore,
+    CrashAfter,
+    LostReply,
 }
 
-impl<'a> GitHubRefresh<'a> {
+pub struct GitHubRefresh {
+    github: GhCliActionTransport,
+    rehearsal: RehearsedRefresh,
+    target: ActionTarget,
+    branch: String,
+    #[cfg(test)]
+    remote_override: Option<String>,
+    #[cfg(test)]
+    test_send_fault: Option<TestPushFault>,
+}
+
+impl GitHubRefresh {
     pub fn new(
         transport: GhCliTransport,
         repo: &str,
         pull: u64,
         branch: &str,
-        rehearsal: &'a RehearsedRefresh,
+        rehearsal: RehearsedRefresh,
     ) -> Result<Self, TransportError> {
         repository(repo)?;
         if pull == 0 || !branch.starts_with("refs/heads/") {
@@ -46,7 +59,75 @@ impl<'a> GitHubRefresh<'a> {
                 subject: format!("pull/{pull}"),
             },
             branch: branch.to_owned(),
+            #[cfg(test)]
+            remote_override: None,
+            #[cfg(test)]
+            test_send_fault: None,
         })
+    }
+
+    pub fn from_record(
+        transport: GhCliTransport,
+        record: &ActionRecord,
+    ) -> Result<Self, TransportError> {
+        let request = ActionRequest::from_record(record).map_err(|err| failed(&err.to_string()))?;
+        if request.preview.action_kind != ActionKind::PushBranch {
+            return Err(failed("action record is not a branch refresh"));
+        }
+        if request.preview.account != transport.account().to_string() {
+            return Err(failed("action record belongs to a different account"));
+        }
+        let metadata = request
+            .refresh
+            .ok_or_else(|| failed("missing refresh metadata in action record"))?;
+        let (is_pull, pull) = subject(&request.preview.target.subject)?;
+        if !is_pull {
+            return Err(failed("refresh action target must be a pull request"));
+        }
+        let rehearsal = RehearsedRefresh::from_persisted(
+            metadata.head,
+            metadata.trunk,
+            metadata.candidate,
+            metadata.mirror_path,
+            metadata.anchor_ref,
+        )
+        .map_err(|err| failed(&err.to_string()))?;
+        let refresh = Self::new(
+            transport,
+            &request.preview.target.repository,
+            pull,
+            &metadata.branch,
+            rehearsal,
+        )?;
+        refresh.validate_preview(&request.preview)?;
+        Ok(refresh)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_remote_url(mut self, url: impl Into<String>) -> Self {
+        self.remote_override = Some(url.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_send_fault(mut self, fault: TestPushFault) -> Self {
+        self.test_send_fault = Some(fault);
+        self
+    }
+
+    pub fn rehearsal(&self) -> &RehearsedRefresh {
+        &self.rehearsal
+    }
+
+    pub fn metadata(&self) -> RefreshActionMetadata {
+        RefreshActionMetadata {
+            head: self.rehearsal.head().to_owned(),
+            trunk: self.rehearsal.trunk().to_owned(),
+            candidate: self.rehearsal.candidate().to_owned(),
+            branch: self.branch.clone(),
+            mirror_path: self.rehearsal.mirror().to_owned(),
+            anchor_ref: self.rehearsal.anchor_ref().to_owned(),
+        }
     }
 
     pub fn preview(&self, idempotency_key: &str) -> ActionPreview {
@@ -67,6 +148,27 @@ impl<'a> GitHubRefresh<'a> {
         }
     }
 
+    pub fn request(
+        &self,
+        id: &str,
+        idempotency_key: &str,
+        actors: ActionActors,
+        grant_id: Option<String>,
+    ) -> ActionRequest {
+        ActionRequest {
+            id: id.to_owned(),
+            preview: self.preview(idempotency_key),
+            actors,
+            grant_id,
+            approval: None,
+            refresh: Some(self.metadata()),
+        }
+    }
+
+    pub fn read_effect_applied(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
+        RefreshTransport(self).read_effect_applied(preview)
+    }
+
     pub fn execute(
         &self,
         store: &mut SqliteStore,
@@ -74,8 +176,30 @@ impl<'a> GitHubRefresh<'a> {
         conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
     ) -> Result<ActionRecord, ActionError> {
         self.github.transport.require_store(store)?;
+        self.validate_request(request)?;
+        let record =
+            ActionPipeline::new(store, &RefreshTransport(self)).execute(request, conditions)?;
+        if matches!(
+            ActionState::parse(&record.state),
+            Some(ActionState::Confirmed | ActionState::Superseded | ActionState::Refused)
+        ) {
+            self.rehearsal.remove_anchor().map_err(|err| {
+                ActionError::Transport(TransportError::Failed(format!(
+                    "failed to remove refresh anchor ref: {err}"
+                )))
+            })?;
+        }
+        Ok(record)
+    }
+
+    fn validate_request(&self, request: &ActionRequest) -> Result<(), TransportError> {
         self.validate_preview(&request.preview)?;
-        ActionPipeline::new(store, &RefreshTransport(self)).execute(request, conditions)
+        if request.refresh.as_ref() != Some(&self.metadata()) {
+            return Err(failed(
+                "refresh metadata does not match the rehearsed refresh",
+            ));
+        }
+        Ok(())
     }
 
     fn validate_preview(&self, preview: &ActionPreview) -> Result<(), TransportError> {
@@ -84,6 +208,14 @@ impl<'a> GitHubRefresh<'a> {
         } else {
             Err(failed("preview does not match the rehearsed refresh"))
         }
+    }
+
+    fn push_remote_url(&self, host: &str) -> String {
+        #[cfg(test)]
+        if let Some(url) = &self.remote_override {
+            return url.clone();
+        }
+        format!("https://{host}/{}.git", self.target.repository)
     }
 
     fn pull(&self) -> Result<Value, TransportError> {
@@ -111,10 +243,10 @@ impl<'a> GitHubRefresh<'a> {
     }
 }
 
-struct RefreshTransport<'a>(&'a GitHubRefresh<'a>);
+struct RefreshTransport<'a>(&'a GitHubRefresh);
 
-impl<'a> std::ops::Deref for RefreshTransport<'a> {
-    type Target = GitHubRefresh<'a>;
+impl std::ops::Deref for RefreshTransport<'_> {
+    type Target = GitHubRefresh;
 
     fn deref(&self) -> &Self::Target {
         self.0
@@ -169,7 +301,7 @@ impl ActionTransport for RefreshTransport<'_> {
             return Err(failed("pull request changed since rehearsal"));
         }
         let host = self.github.transport.account().instance();
-        let url = format!("https://{host}/{}.git", self.target.repository);
+        let url = self.push_remote_url(host);
         let credential_helper = format!("credential.https://{host}.helper=!gh auth git-credential");
         let lease = format!(
             "--force-with-lease={}:{}",
@@ -196,6 +328,10 @@ impl ActionTransport for RefreshTransport<'_> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(test)]
+        if self.test_send_fault == Some(TestPushFault::CrashBefore) {
+            std::process::exit(73);
+        }
         let child = dispatch.start(|| {
             command
                 .spawn()
@@ -204,6 +340,16 @@ impl ActionTransport for RefreshTransport<'_> {
         let (status, _) = dispatch.wait_for_child(child)?;
         if !status.success() {
             return Err(failed("refresh push was not confirmed"));
+        }
+        #[cfg(test)]
+        match self.test_send_fault {
+            Some(TestPushFault::CrashAfter) => std::process::exit(73),
+            Some(TestPushFault::LostReply) => {
+                return Err(TransportError::Offline(
+                    "refresh push reply lost".to_owned(),
+                ));
+            }
+            Some(TestPushFault::CrashBefore) | None => {}
         }
         Ok("branch refreshed to resolve rehearsal conflict".to_owned())
     }
@@ -454,6 +600,10 @@ fn parse_response(
 fn failed(reason: &str) -> TransportError {
     TransportError::Failed(reason.to_owned())
 }
+
+#[cfg(test)]
+#[path = "refresh_tests.rs"]
+mod refresh_tests;
 
 #[cfg(test)]
 mod tests {

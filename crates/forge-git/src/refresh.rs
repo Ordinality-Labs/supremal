@@ -51,15 +51,59 @@ impl RefreshPacket {
     }
 }
 
-#[derive(Debug)]
+pub const REFRESH_REF_PREFIX: &str = "refs/supremal/refresh/";
+
+pub fn refresh_anchor_ref(candidate: &str) -> String {
+    format!("{REFRESH_REF_PREFIX}{candidate}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RehearsedRefresh {
     head: String,
     trunk: String,
     candidate: String,
     mirror: std::path::PathBuf,
+    anchor_ref: String,
 }
 
 impl RehearsedRefresh {
+    pub fn from_persisted(
+        head: impl Into<String>,
+        trunk: impl Into<String>,
+        candidate: impl Into<String>,
+        mirror: impl Into<std::path::PathBuf>,
+        anchor_ref: impl Into<String>,
+    ) -> Result<Self, GitError> {
+        let head = head.into();
+        let trunk = trunk.into();
+        let candidate = candidate.into();
+        let mirror = mirror.into();
+        let anchor_ref = anchor_ref.into();
+        if !is_valid_oid(&head) || !is_valid_oid(&trunk) || !is_valid_oid(&candidate) {
+            return Err(GitError::InvalidArg(
+                "refresh metadata requires full hex commit OIDs".to_owned(),
+            ));
+        }
+        if mirror.as_os_str().is_empty() {
+            return Err(GitError::InvalidArg(
+                "refresh metadata requires a mirror path".to_owned(),
+            ));
+        }
+        let expected_anchor = refresh_anchor_ref(&candidate);
+        if anchor_ref != expected_anchor {
+            return Err(GitError::InvalidArg(format!(
+                "refresh anchor ref {anchor_ref} does not match {expected_anchor}"
+            )));
+        }
+        Ok(Self {
+            head,
+            trunk,
+            candidate,
+            mirror,
+            anchor_ref,
+        })
+    }
+
     pub fn head(&self) -> &str {
         &self.head
     }
@@ -72,6 +116,34 @@ impl RehearsedRefresh {
     pub fn mirror(&self) -> &Path {
         &self.mirror
     }
+    pub fn anchor_ref(&self) -> &str {
+        &self.anchor_ref
+    }
+    pub fn remove_anchor(&self) -> Result<(), GitError> {
+        remove_refresh_anchor(&self.mirror, &self.anchor_ref)
+    }
+}
+
+pub fn remove_refresh_anchor(mirror: &Path, anchor_ref: &str) -> Result<(), GitError> {
+    let Some(candidate) = anchor_ref.strip_prefix(REFRESH_REF_PREFIX) else {
+        return Err(GitError::InvalidArg(format!(
+            "invalid refresh anchor ref: {anchor_ref}"
+        )));
+    };
+    if !is_valid_oid(candidate) {
+        return Err(GitError::InvalidArg(format!(
+            "invalid refresh anchor ref: {anchor_ref}"
+        )));
+    }
+    if !mirror.exists() {
+        return Ok(());
+    }
+    git_text(mirror, &["update-ref", "-d", anchor_ref])?;
+    Ok(())
+}
+
+fn is_valid_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 impl ManagedMirror {
@@ -166,11 +238,14 @@ impl ManagedMirror {
         {
             return Ok(RefreshPreparation::RehearsalDidNotPass);
         }
+        let anchor_ref = refresh_anchor_ref(&candidate);
+        git_text(self.mirror_dir(), &["update-ref", &anchor_ref, &candidate])?;
         Ok(RefreshPreparation::Ready(RehearsedRefresh {
             head,
             trunk,
             candidate,
             mirror: self.mirror_dir().to_owned(),
+            anchor_ref,
         }))
     }
 }
