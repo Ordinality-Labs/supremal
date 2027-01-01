@@ -1091,59 +1091,6 @@ impl Drop for PersistentMergeWorker {
     }
 }
 
-fn heads_touching_gitattributes(
-    repo: &Repository,
-    trunk: &str,
-    heads: &[&str],
-) -> Result<HashSet<String>, GitError> {
-    const ARGS: &[&str] = &[
-        "diff-tree",
-        "--stdin",
-        "--name-only",
-        "--no-renames",
-        "-r",
-        "-z",
-    ];
-
-    let mut input = String::new();
-    let mut head_set = HashSet::with_capacity(heads.len());
-    for &head in heads {
-        head_set.insert(head);
-        input.push_str(head);
-        input.push(' ');
-        input.push_str(trunk);
-        input.push('\n');
-    }
-    let mut child = repo
-        .command(ARGS)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let writer = thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let out = child.wait_with_output();
-    writer.join().expect("Git stdin writer panicked")?;
-    let out = checked_output(ARGS, out?)?;
-
-    let mut touching = HashSet::new();
-    let mut current_head: Option<&str> = None;
-    for field in out.split(|&b| b == 0) {
-        if field.is_empty() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(field);
-        if is_oid(field) && head_set.contains(text.as_ref()) {
-            current_head = head_set.get(text.as_ref()).copied();
-        } else if is_gitattributes_path(&text)
-            && let Some(head) = current_head
-        {
-            touching.insert(head.to_owned());
-        }
-    }
-    Ok(touching)
-}
-
 fn landing_order(
     repo: &Repository,
     trunk: &str,
@@ -1167,19 +1114,11 @@ fn landing_order(
         let later = indices[pair.left_commit.as_str()].max(indices[pair.right_commit.as_str()]);
         direct[later] = true;
     }
-    let attr_heads = heads_touching_gitattributes(repo, trunk, heads)?;
     let mut counts = LandingComparison::default();
     let mut base = trunk.to_owned();
-    let mut worker: Option<PersistentMergeWorker> = None;
+    let mut worker = PersistentMergeWorker::spawn(repo, trunk)?;
     for (&head, direct_conflict) in heads.iter().zip(direct) {
-        if worker.is_none() {
-            worker = Some(PersistentMergeWorker::spawn(repo, &base)?);
-        }
-        let Some(result) = worker
-            .as_mut()
-            .expect("persistent worker active")
-            .merge_one(&base, head, budget)?
-        else {
+        let Some(result) = worker.merge_one(&base, head, budget)? else {
             return Ok(None);
         };
         counts.direct_conflicts += usize::from(direct_conflict);
@@ -1188,19 +1127,12 @@ fn landing_order(
         counts.only_in_direct += usize::from(result.clean && direct_conflict);
         if let Some(tree) = result.tree_oid.filter(|_| result.clean) {
             base = repo.commit(&tree, &base, head)?;
-            if attr_heads.contains(head)
-                && let Some(active) = worker.take()
-            {
-                active.finish()?;
-            }
         }
         if budget.remaining().is_none() {
             return Ok(None);
         }
     }
-    if let Some(active) = worker {
-        active.finish()?;
-    }
+    worker.finish()?;
     Ok(Some(counts))
 }
 
@@ -1430,7 +1362,7 @@ mod tests {
     }
 
     #[test]
-    fn persistent_landing_order_respects_gitattributes_updates() {
+    fn persistent_landing_order_pins_gitattributes_to_trusted_trunk() {
         let repo = TestRepo::new("landing-attrs");
         let trunk = repo.git(&["rev-parse", "HEAD"]);
         let h_attr = repo.branch_file(
@@ -1452,15 +1384,15 @@ mod tests {
         )
         .unwrap();
         assert!(report.coverage.complete());
-        // Direct pair (h_a, h_b) conflicts under trunk's attributes (no union driver),
-        // but in landing order h_attr lands first, enabling merge=union for h_b!
+        // Both direct and landing-order merges pin GIT_ATTR_SOURCE to trusted trunk,
+        // so an unmerged branch's .gitattributes edit does not alter subsequent merges.
         assert_eq!(
             report.landing_order,
             Some(LandingComparison {
                 direct_conflicts: 1,
-                landing_order_conflicts: 0,
+                landing_order_conflicts: 1,
                 only_in_landing_order: 0,
-                only_in_direct: 1,
+                only_in_direct: 0,
             })
         );
     }
