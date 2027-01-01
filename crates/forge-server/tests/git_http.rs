@@ -278,7 +278,10 @@ fn exchange(server: &GitHttpServer, request: &[u8]) -> Vec<u8> {
 }
 
 fn get(server: &GitHttpServer, target: &str, auth: &str) -> String {
-    let request = format!("GET {target} HTTP/1.1\r\nHost: test\r\n{auth}\r\n");
+    let request = format!(
+        "GET {target} HTTP/1.1\r\nHost: {}\r\n{auth}\r\n",
+        server.local_addr()
+    );
     String::from_utf8(exchange(server, request.as_bytes())).unwrap()
 }
 
@@ -373,7 +376,8 @@ fn repository_can_disable_receive_pack_for_write_tokens() {
     let discovery = "/repo.git/info/refs?service=git-receive-pack";
     assert!(get(&server, discovery, auth).starts_with("HTTP/1.1 403 "));
     let post = format!(
-        "POST /repo.git/git-receive-pack HTTP/1.1\r\nHost: test\r\n{auth}Content-Type: application/x-git-receive-pack-request\r\nContent-Length: 0\r\n\r\n"
+        "POST /repo.git/git-receive-pack HTTP/1.1\r\nHost: {}\r\n{auth}Content-Type: application/x-git-receive-pack-request\r\nContent-Length: 0\r\n\r\n",
+        server.local_addr()
     );
     assert!(exchange(&server, post.as_bytes()).starts_with(b"HTTP/1.1 403 "));
     assert!(
@@ -402,7 +406,11 @@ fn receive_pack_policy_is_rechecked_after_staging() {
     ))
     .unwrap();
     let mut stream = connect(&server);
-    stream.write_all(b"POST /repo.git/git-receive-pack HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer test-policy\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n").unwrap();
+    let request = format!(
+        "POST /repo.git/git-receive-pack HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer test-policy\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n",
+        server.local_addr()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
     let expected = b"HTTP/1.1 100 Continue\r\n\r\n";
     let mut interim = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
     stream.read_exact(&mut interim).unwrap();
@@ -435,7 +443,11 @@ fn deadline_releases_user_slot_without_blocking_other_git_clients() {
     }));
     let server = GitHttpServer::bind(configuration).unwrap();
     let mut held = BufReader::new(connect(&server));
-    held.get_mut().write_all(b"POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer test-held\r\nContent-Type: application/x-git-upload-pack-request\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n").unwrap();
+    let request = format!(
+        "POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer test-held\r\nContent-Type: application/x-git-upload-pack-request\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n",
+        server.local_addr()
+    );
+    held.get_mut().write_all(request.as_bytes()).unwrap();
     let mut line = String::new();
     held.read_line(&mut line).unwrap();
     assert_eq!(line, "HTTP/1.1 100 Continue\r\n");
@@ -472,13 +484,14 @@ fn incomplete_headers_release_the_pre_authentication_slots() {
         )]),
     ))
     .unwrap();
+    let stalled_head = format!(
+        "GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: {}\r\n",
+        server.local_addr()
+    );
     let _stalled: Vec<_> = (0..16)
         .map(|_| {
             let mut conn = connect(&server);
-            conn.write_all(
-                b"GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: test\r\n",
-            )
-            .unwrap();
+            conn.write_all(stalled_head.as_bytes()).unwrap();
             conn
         })
         .collect();
@@ -486,7 +499,11 @@ fn incomplete_headers_release_the_pre_authentication_slots() {
     admitted
         .set_read_timeout(Some(Duration::from_secs(7)))
         .unwrap();
-    admitted.write_all(b"GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer test-admit\r\n\r\n").unwrap();
+    let admitted_req = format!(
+        "GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer test-admit\r\n\r\n",
+        server.local_addr()
+    );
+    admitted.write_all(admitted_req.as_bytes()).unwrap();
     let mut response = String::new();
     admitted.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200 "));
@@ -515,7 +532,7 @@ fn stock_git_accepts_fetch_negotiation_larger_than_a_pipe_buffer() {
     }
     body.extend(b"0000");
     assert!(body.len() > 128 * 1024);
-    let mut request = format!("POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer test-large\r\nGit-Protocol: version=2\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    let mut request = format!("POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer test-large\r\nGit-Protocol: version=2\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Length: {}\r\n\r\n", server.local_addr(), body.len()).into_bytes();
     request.extend(body);
     let response = exchange(&server, &request);
     assert!(response.starts_with(b"HTTP/1.1 200 "));
@@ -539,7 +556,11 @@ fn chunked_gzip_rpc_bounds_wire_and_decompressed_requests() {
     );
     configuration.limits.max_request_body_bytes = 128;
     let server = GitHttpServer::bind(configuration).unwrap();
-    let prefix = b"POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer test-read\r\nGit-Protocol: version=2\r\nContent-Type: application/x-git-upload-pack-request\r\n";
+    let prefix = format!(
+        "POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer test-read\r\nGit-Protocol: version=2\r\nContent-Type: application/x-git-upload-pack-request\r\n",
+        server.local_addr()
+    )
+    .into_bytes();
     for (framing, body, status) in [
         (
             "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n",
@@ -584,4 +605,113 @@ fn chunked_gzip_rpc_bounds_wire_and_decompressed_requests() {
             String::from_utf8_lossy(&response)
         );
     }
+}
+
+#[test]
+fn loopback_security_guards_reject_cross_origin_rebinding_and_emit_defensive_headers() {
+    let temp = Temp::new();
+    init(&temp.0, "sha1");
+    let server = GitHttpServer::bind(config(
+        &temp.0,
+        json!([token(
+            "reader",
+            "reader",
+            "repo",
+            "test-guard",
+            "read",
+            u64::MAX
+        )]),
+    ))
+    .unwrap();
+    let addr = server.local_addr();
+    let port = addr.port();
+    let target = "/repo.git/info/refs?service=git-upload-pack";
+    let auth = "Authorization: Bearer test-guard\r\n";
+
+    let assert_defensive_headers = |response: &str| {
+        assert!(
+            response.contains("Cross-Origin-Resource-Policy: same-origin\r\n"),
+            "missing CORP header: {response}"
+        );
+        assert!(
+            response.contains("X-Content-Type-Options: nosniff\r\n"),
+            "missing nosniff header: {response}"
+        );
+    };
+
+    // Rejected requests: must return 403 Forbidden without WWW-Authenticate,
+    // even when unauthenticated or targeting an unknown route.
+    let wrong_port = if port == u16::MAX { 1 } else { port + 1 };
+    let rejected_requests = [
+        // DNS rebinding / invalid Host (unauthenticated -> still 403, no 401/WWW-Authenticate)
+        format!("GET {target} HTTP/1.1\r\nHost: evil.example\r\n\r\n"),
+        // Invalid Host with valid auth
+        format!("GET {target} HTTP/1.1\r\nHost: evil.example:{port}\r\n{auth}\r\n"),
+        // Missing Host header
+        format!("GET {target} HTTP/1.1\r\n{auth}\r\n"),
+        // Mismatched port on loopback Host
+        format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{wrong_port}\r\n{auth}\r\n"),
+        // Omitted port when bound to ephemeral non-80 port
+        format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n{auth}\r\n"),
+        // Cross-origin Origin header
+        format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\n\r\n"),
+        // Any Origin header (even loopback) is rejected
+        format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{auth}\r\n"),
+        // Cross-site and same-site Sec-Fetch-Site
+        format!(
+            "GET {target} HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: cross-site\r\n{auth}\r\n"
+        ),
+        format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: same-site\r\n{auth}\r\n"),
+        format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: CROSS-SITE\r\n\r\n"),
+        // OPTIONS preflight (even with valid Host and auth, and on non-git route)
+        format!("OPTIONS {target} HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n"),
+        format!("OPTIONS /not-a-git-route HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+    ];
+
+    for request in &rejected_requests {
+        let response = String::from_utf8(exchange(&server, request.as_bytes())).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected 403 for request:\n{request}\ngot:\n{response}"
+        );
+        assert!(
+            !response.contains("WWW-Authenticate"),
+            "403 must not include WWW-Authenticate:\n{response}"
+        );
+        assert_defensive_headers(&response);
+    }
+
+    // Accepted loopback Host variants and case-insensitive Sec-Fetch-Site values
+    let accepted_requests = [
+        format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}\r\n"),
+        format!("GET {target} HTTP/1.1\r\nHost: localhost:{port}\r\n{auth}\r\n"),
+        format!("GET {target} HTTP/1.1\r\nHost: LOCALHOST:{port}\r\n{auth}\r\n"),
+        format!("GET {target} HTTP/1.1\r\nHost: [::1]:{port}\r\n{auth}\r\n"),
+        format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: none\r\n{auth}\r\n"),
+        format!(
+            "GET {target} HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: same-origin\r\n{auth}\r\n"
+        ),
+        format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: NONE\r\n{auth}\r\n"),
+        format!(
+            "GET {target} HTTP/1.1\r\nHost: {addr}\r\nSec-Fetch-Site: Same-Origin\r\n{auth}\r\n"
+        ),
+    ];
+
+    for request in &accepted_requests {
+        let response = String::from_utf8(exchange(&server, request.as_bytes())).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 for request:\n{request}\ngot:\n{response}"
+        );
+        assert_defensive_headers(&response);
+    }
+
+    // Defensive headers are also present on 401 and 404 responses
+    let unauthorized = get(&server, target, "");
+    assert!(unauthorized.starts_with("HTTP/1.1 401 "));
+    assert_defensive_headers(&unauthorized);
+
+    let not_found = get(&server, "/not-a-git-route", auth);
+    assert!(not_found.starts_with("HTTP/1.1 404 "));
+    assert_defensive_headers(&not_found);
 }
