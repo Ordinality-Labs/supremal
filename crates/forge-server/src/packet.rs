@@ -20,7 +20,7 @@ pub(crate) const MCP_INPUT_SCHEMA: &str = concat!(
     r#""ord_repair_package":{"type":["object","string"]},"max_log_bytes":{"type":"integer","minimum":0},"#,
     r#""limits":{"type":"object","properties":{"max_attempts":{"type":"integer","minimum":0},"#,
     r#""max_time_secs":{"type":"integer","minimum":0},"max_concurrent_repairs":{"type":"integer","minimum":0}}},"#,
-    r#""repository_text":{"type":"string"},"pr_body":{"type":"string"},"branch_name":{"type":"string"},"change_text":{"type":"string"}}}"#,
+    r#""repository_text":{"type":"string"},"pr_body":{"type":"string"},"branch_name":{"type":"string"},"change_text":{"type":"string"},"commit_message":{"type":"string"}}}"#,
 );
 
 #[derive(Debug)]
@@ -77,7 +77,7 @@ fn packet_input(
             Some(_) => return Err(InputError::Invalid),
             None => PacketTarget::Change(id.to_owned()),
         },
-        (None, None, None) => PacketTarget::Change(String::new()),
+        (None, None, None) => return Err(InputError::Invalid),
         _ => return Err(InputError::Invalid),
     };
     let mut input = PacketInput::new(target);
@@ -114,6 +114,7 @@ fn packet_input(
     input.pr_body = string(args, "pr_body")?;
     input.branch_name = string(args, "branch_name")?;
     input.change_text = string(args, "change_text")?;
+    input.commit_message = string(args, "commit_message")?;
     let package = match args.get("ord_repair_package") {
         None | Some(Json::Null) => None,
         Some(Json::String(text)) => {
@@ -513,5 +514,16 @@ mod tests {
                 current: Some(current),
             }) if requested == "old-request" && current == "new"
         ));
+    }
+
+    #[test]
+    fn requires_a_target_unless_supplied_by_cli() {
+        let error = packet_json("{}", None, None).unwrap_err();
+        assert!(matches!(error, InputError::Invalid));
+
+        let cli_packet = packet_json("{}", Some("pr-42"), None).unwrap();
+        assert!(cli_packet.contains(r#""target_kind":"change""#));
+        assert!(cli_packet.contains(r#""source":"change_id""#));
+        assert!(cli_packet.contains(r#""text":"pr-42""#));
     }
 }

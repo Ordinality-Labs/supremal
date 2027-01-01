@@ -766,7 +766,7 @@ mod tests {
     #[test]
     fn redirects_are_private_and_released_only_on_successful_reuse() {
         let db = temp_db("hosted-redirect");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         let limits = RepoLimits::default();
         assert!(store.list_hosted_repos("Alice", true).unwrap().is_empty());
         let repo = create(&mut store, "Alpha", limits).unwrap();
@@ -837,7 +837,7 @@ mod tests {
     #[test]
     fn restore_keeps_git_history_settings_and_archive_state() {
         let db = temp_db("hosted-restore");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         let limits = RepoLimits::default();
         let repo = create(&mut store, "Alpha", limits).unwrap();
         let path = repo_path(&store.hosted_root(), &repo.id).unwrap();
@@ -916,7 +916,7 @@ mod tests {
     #[test]
     fn startup_resolves_interrupted_lifecycles_and_preserves_unknown_directories() {
         let db = temp_db("hosted-reconcile");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         let limits = RepoLimits::default();
         let creating = create(&mut store, "Creating", limits).unwrap();
         let deleting = create(&mut store, "Deleting", limits).unwrap();
@@ -944,7 +944,7 @@ mod tests {
                 .unwrap();
         }
         drop(store);
-        let store = SqliteStore::open(&db).unwrap();
+        let store = SqliteStore::open_for_test(&db).unwrap();
         assert!(!partial.exists());
         assert!(orphan.is_dir());
         assert!(!repo_path(&root, &purging.id).unwrap().exists());
@@ -967,7 +967,7 @@ mod tests {
     fn rolling_back_a_deletion_does_not_purge_restored_git_data() {
         let db = temp_db("hosted-restored-rollback");
         let backup = db.with_extension("deleted.db");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         let limits = RepoLimits::default();
         let repo = create(&mut store, "Restored", limits).unwrap();
         let root = store.hosted_root();
@@ -981,7 +981,7 @@ mod tests {
         drop(store);
         fs::copy(&db, &backup).unwrap();
 
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         store
             .restore_hosted_repo("Alice", RestoreTarget::Id(&repo.id), None, limits, now)
             .unwrap();
@@ -989,7 +989,7 @@ mod tests {
         drop(store);
         fs::copy(&backup, &db).unwrap();
 
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         assert_eq!(
             store
                 .purge_expired_hosted_repos(now + RECOVERY_WINDOW_MS + 1)
@@ -1005,16 +1005,16 @@ mod tests {
     fn restoring_an_older_database_preserves_newer_git_data() {
         let db = temp_db("hosted-rollback");
         let backup = db.with_extension("pre-create.db");
-        drop(SqliteStore::open(&db).unwrap());
+        drop(SqliteStore::open_for_test(&db).unwrap());
         fs::copy(&db, &backup).unwrap();
 
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         let repo = create(&mut store, "Newer", RepoLimits::default()).unwrap();
         let path = repo_path(&store.hosted_root(), &repo.id).unwrap();
         drop(store);
 
         fs::copy(&backup, &db).unwrap();
-        let store = SqliteStore::open(&db).unwrap();
+        let store = SqliteStore::open_for_test(&db).unwrap();
         assert!(store.list_hosted_repos("Alice", true).unwrap().is_empty());
         assert!(path.join("HEAD").is_file());
         drop(store);
@@ -1025,8 +1025,8 @@ mod tests {
     fn sibling_databases_can_host_repositories_independently() {
         let db = temp_db("hosted-siblings");
         let sibling = db.with_extension("sqlite");
-        let mut first = SqliteStore::open(&db).unwrap();
-        let mut second = SqliteStore::open(&sibling).unwrap();
+        let mut first = SqliteStore::open_for_test(&db).unwrap();
+        let mut second = SqliteStore::open_for_test(&sibling).unwrap();
         let limits = RepoLimits::default();
         let first_repo = create(&mut first, "Alpha", limits).unwrap();
         let second_repo = create(&mut second, "Alpha", limits).unwrap();
@@ -1060,7 +1060,7 @@ mod tests {
     #[test]
     fn startup_purges_expired_repositories_but_keeps_recoverable_ones() {
         let db = temp_db("hosted-expiry");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         let limits = RepoLimits::default();
         let now = now_ms();
         let expired = create(&mut store, "Expired", limits).unwrap();
@@ -1074,7 +1074,7 @@ mod tests {
             .unwrap();
         drop(store);
 
-        let store = SqliteStore::open(&db).unwrap();
+        let store = SqliteStore::open_for_test(&db).unwrap();
         assert!(!repo_path(&root, &expired.id).unwrap().exists());
         assert!(
             repo_path(&root, &recoverable.id)
@@ -1090,7 +1090,7 @@ mod tests {
     #[test]
     fn limits_cover_creation_and_measured_growth() {
         let db = temp_db("hosted-limits");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         let limits = RepoLimits {
             max_repos: 1,
             ..RepoLimits::default()
