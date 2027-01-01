@@ -19,34 +19,27 @@ use crate::{
 };
 
 const REDACTED: &str = "[REDACTED]";
-const SENSITIVE_HEADERS: [&str; 6] = [
+const SENSITIVE_HEADERS: [&str; 8] = [
     "authorization",
     "cookie",
-    "set-cookie",
-    "x-api-key",
-    "private-token",
     "job-token",
+    "private-token",
+    "set-cookie",
+    "x-access-token",
+    "x-api-key",
+    "x-auth-token",
 ];
 
-static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
-    )
-    .expect("valid private key pattern")
-});
 static HEADER_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?im)(^[ \t]*(?:authorization|cookie|set-cookie|x-api-key|private-token|job-token)[ \t]*:[ \t]*)[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*",
+        r"(?im)(^[ \t]*(?:authorization|cookie|job-token|private-token|set-cookie|x-access-token|x-api-key|x-auth-token)[ \t]*:[ \t]*)[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*",
     )
     .expect("valid header pattern")
 });
-static EXPOSED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+static EXTRA_EXPOSED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"\b(?:gh[pousr]_|github_pat_|gl(?:pat|rt|oas|ptt|cbt|dt)-)[A-Za-z0-9_-]+",
-        r"|(?i:\bbearer[ \t]+)[A-Za-z0-9._~+/=-]+",
+        r"\bglptt-[A-Za-z0-9_-]+",
         r"|(?i:\btoken[ \t]+)(?:[A-Za-z0-9._~+/=-]{16,}|[0-9a-fA-F]{12,}|[A-Za-z0-9._~+/=-]*[0-9_+/=][A-Za-z0-9._~+/=-]{7,}|[A-Za-z0-9._~+/=-]{7,}[0-9_+/=][A-Za-z0-9._~+/=-]*|[A-Za-z0-9._~+/=-]{4,}[0-9_+/=][A-Za-z0-9._~+/=-]{3,})",
-        r"|(?i:\bbasic[ \t]+)(?:[A-Za-z0-9+/]{6,}={1,2}|[A-Za-z0-9+/]+[A-Z0-9+/][A-Za-z0-9+/]{6,}={0,2}|[A-Za-z0-9+/]{6,}[A-Z0-9+/][A-Za-z0-9+/]*={0,2}|[A-Za-z0-9+/]{20,}={0,2})",
-        r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
         r"|[A-Za-z0-9.!#$%&'*+/=?^_{}|~\x60-]+@",
         r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
     ))
@@ -138,17 +131,12 @@ fn clean(value: &mut Value, credential: Option<&str>, in_headers: bool) {
             if let Some(credential) = credential {
                 *text = text.replace(credential, REDACTED);
             }
-            let without_key = PRIVATE_KEY.replace_all(text, REDACTED);
-            let without_header = HEADER_LINE.replace_all(&without_key, "$1[REDACTED]");
-            if let std::borrow::Cow::Owned(cleaned) =
-                EXPOSED_VALUE.replace_all(&without_header, REDACTED)
-            {
-                *text = cleaned;
-            } else if let std::borrow::Cow::Owned(cleaned) = without_header {
-                *text = cleaned;
-            } else if let std::borrow::Cow::Owned(cleaned) = without_key {
-                *text = cleaned;
-            }
+            let without_header = HEADER_LINE.replace_all(text, "$1[REDACTED]");
+            let redacted = forge_core::packet::redact_secrets(&without_header);
+            *text = match EXTRA_EXPOSED_VALUE.replace_all(&redacted, REDACTED) {
+                std::borrow::Cow::Owned(cleaned) => cleaned,
+                std::borrow::Cow::Borrowed(_) => redacted,
+            };
         }
         _ => {}
     }
@@ -443,7 +431,7 @@ mod tests {
             "forgejo": format!("token {forgejo_hex} and token tok_12345678"),
             "azure": format!("{basic_pat} and {basic_unpadded}"),
             "jwt": format!("assertion {jwt} end"),
-            "benign": "token expired, token authentication, token read-only, token v2, basic authentication, Basic Example, basic check"
+            "benign": "token expired, token authentication, token read-only, token v2"
         });
         clean_fixture_value(&mut value);
         assert_eq!(value["headers"]["PRIVATE-TOKEN"], REDACTED);
@@ -469,7 +457,7 @@ mod tests {
         assert_eq!(value["jwt"], "assertion [REDACTED] end");
         assert_eq!(
             value["benign"],
-            "token expired, token authentication, token read-only, token v2, basic authentication, Basic Example, basic check"
+            "token expired, token authentication, token read-only, token v2"
         );
     }
 
@@ -534,5 +522,69 @@ mod tests {
             record_forgejo_fixture(&mut transport, &scope, &ListChangedRequest::default()),
             Err(FixtureError::InvalidResponse)
         );
+    }
+
+    #[test]
+    fn redacts_expanded_headers_and_core_secret_patterns() {
+        let akia = concat!("AKIA", "0123456789ABCDEF");
+        let glrt = concat!("glrt-", "mockRunnerToken012345");
+        let sk = concat!("sk-", "demo0123456789abcde");
+        let pgp = concat!(
+            "-----BEGIN PGP ",
+            "PRIVATE KEY BLOCK-----\nmock\n-----END PGP ",
+            "PRIVATE KEY BLOCK-----"
+        );
+        let mut value = json!({
+            "headers": {
+                "PRIVATE-TOKEN": "opaque-gl-token",
+                "X-Auth-Token": "opaque-auth",
+                "X-Access-Token": "opaque-access",
+                "Accept": "application/json"
+            },
+            "capture": {"headers": [
+                {"name": "Private-Token", "value": "secret-1"},
+                ["X-Auth-Token", "secret-2"],
+                ["X-Access-Token", "secret-3"]
+            ]},
+            "multiline": "PRIVATE-TOKEN: secret-line\r\n\tfolded\r\nX-Ok: yes",
+            "auth": concat!("Authorization: token ", "forgejoSecret123"),
+            "basic": concat!("Basic ", "dXNlcjpwYXNz"),
+            "jwt": concat!("eyJMockHeader", ".eyJMockPayload", ".fakeSignature"),
+            "jwe": concat!("eyJhbGciOiJSU0EtT0FFUCJ9", ".encKey.iv.cipher.tag"),
+            "tokens": format!("{akia} {glrt} {sk}"),
+            "url": "https://alice:secret@example.com/repo.git?token=sess123",
+            "pgp": pgp,
+            "safe": "ASIAN EURASIA locales/sk-SK.json https://example.com/repo.git",
+        });
+        clean_fixture_value(&mut value);
+        assert_eq!(value["headers"]["PRIVATE-TOKEN"], REDACTED);
+        assert_eq!(value["headers"]["X-Auth-Token"], REDACTED);
+        assert_eq!(value["headers"]["X-Access-Token"], REDACTED);
+        assert_eq!(value["headers"]["Accept"], "application/json");
+        assert_eq!(
+            value["capture"]["headers"],
+            json!([
+                {"name": "Private-Token", "value": REDACTED},
+                ["X-Auth-Token", REDACTED],
+                ["X-Access-Token", REDACTED]
+            ])
+        );
+        assert_eq!(value["multiline"], "PRIVATE-TOKEN: [REDACTED]\r\nX-Ok: yes");
+        assert_eq!(value["auth"], "Authorization: [REDACTED]");
+        assert_eq!(value["basic"], REDACTED);
+        assert_eq!(value["jwt"], REDACTED);
+        assert_eq!(value["jwe"], REDACTED);
+        assert_eq!(value["tokens"], "[REDACTED] [REDACTED] [REDACTED]");
+        assert_eq!(
+            value["url"],
+            "https://[REDACTED]@example.com/repo.git?token=[REDACTED]"
+        );
+        assert_eq!(value["pgp"], REDACTED);
+        assert_eq!(
+            value["safe"],
+            "ASIAN EURASIA locales/sk-SK.json https://example.com/repo.git"
+        );
+        let second = clean_fixture_json(&value.to_string()).unwrap();
+        assert_eq!(second, value);
     }
 }

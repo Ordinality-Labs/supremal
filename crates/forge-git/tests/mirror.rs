@@ -1,7 +1,9 @@
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use forge_core::mirror::{DEFAULT_RETENTION_SECS, MirrorConfig, PushDecision, Refs};
 use forge_git::mirror::{
@@ -10,24 +12,48 @@ use forge_git::mirror::{
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+static ENV_LOCK: RwLock<()> = RwLock::new(());
 
-struct Sandbox(PathBuf);
+struct Sandbox {
+    root: PathBuf,
+    _env_read_guard: Option<RwLockReadGuard<'static, ()>>,
+}
+
+impl std::ops::Deref for Sandbox {
+    type Target = PathBuf;
+
+    fn deref(&self) -> &Self::Target {
+        &self.root
+    }
+}
 
 impl Sandbox {
     fn new() -> Self {
+        let guard = ENV_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        Self::new_inner(Some(guard))
+    }
+
+    fn new_without_env_lock() -> Self {
+        Self::new_inner(None)
+    }
+
+    fn new_inner(guard: Option<RwLockReadGuard<'static, ()>>) -> Self {
         let root = std::env::temp_dir().join(format!(
             "sup-one-way-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed),
         ));
         fs::create_dir_all(&root).unwrap();
-        Self(root)
+        Self {
+            root,
+            _env_read_guard: guard,
+        }
     }
 
     fn repos(&self) -> (PathBuf, PathBuf, PathBuf) {
-        let work = self.0.join("work");
-        let source = self.0.join("source.git");
-        let mirror = self.0.join("mirror.git");
+        let work = self.root.join("work");
+        let source = self.root.join("source.git");
+        let mirror = self.root.join("mirror.git");
         fs::create_dir(&work).unwrap();
         git(&work, &["init", "-b", "main"]);
         git(&work, &["config", "user.name", "Test"]);
@@ -40,7 +66,66 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<OsString>)>,
+    _write_guard: RwLockWriteGuard<'static, ()>,
+}
+
+impl EnvGuard {
+    fn lock() -> Self {
+        let write_guard = ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        Self {
+            saved: Vec::new(),
+            _write_guard: write_guard,
+        }
+    }
+
+    fn set(&mut self, key: &'static str, value: impl AsRef<std::ffi::OsStr>) {
+        if !self.saved.iter().any(|(saved_key, _)| *saved_key == key) {
+            self.saved.push((key, std::env::var_os(key)));
+        }
+        // SAFETY: Serialized against all other tests in this binary via `ENV_LOCK`.
+        unsafe {
+            std::env::set_var(key, value);
+        }
+    }
+
+    fn remove(&mut self, key: &'static str) {
+        if !self.saved.iter().any(|(saved_key, _)| *saved_key == key) {
+            self.saved.push((key, std::env::var_os(key)));
+        }
+        // SAFETY: Serialized against all other tests in this binary via `ENV_LOCK`.
+        unsafe {
+            std::env::remove_var(key);
+        }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, value) in self.saved.drain(..).rev() {
+            // SAFETY: Serialized against all other tests in this binary via `ENV_LOCK`.
+            unsafe {
+                match value {
+                    Some(previous) => std::env::set_var(key, previous),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+fn write_executable_hook(path: &Path, script: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
 
@@ -217,7 +302,7 @@ fn lost_access_does_not_change_refs_or_objects() {
     sync_incoming(&mirror, address, DEFAULT_RETENTION_SECS, 1).unwrap();
     let before = git(&mirror, &["show-ref"]);
     let objects = git(&mirror, &["count-objects", "-v"]);
-    fs::rename(&source, sandbox.0.join("offline")).unwrap();
+    fs::rename(&source, sandbox.join("offline")).unwrap();
     let error = sync_incoming(&mirror, address, DEFAULT_RETENTION_SECS, 2).unwrap_err();
     assert!(error.reason.contains("lost access to mirror remote"));
     assert_eq!(error.refs_behind, None);
@@ -314,9 +399,9 @@ fn incoming_clone_checks_out_the_source_default_branch() {
         &["symbolic-ref", "HEAD", "refs/heads/project-default"],
     );
     sync_incoming(&mirror, source.to_str().unwrap(), DEFAULT_RETENTION_SECS, 1).unwrap();
-    let clone = sandbox.0.join("clone");
+    let clone = sandbox.join("clone");
     git(
-        &sandbox.0,
+        &sandbox,
         &["clone", mirror.to_str().unwrap(), clone.to_str().unwrap()],
     );
     assert_eq!(
@@ -415,20 +500,119 @@ fn outgoing_local_push_honors_destination_hook() {
     let (work, source, mirror) = sandbox.repos();
     git(&work, &["commit", "--allow-empty", "-m", "source"]);
     git(&work, &["push", source.to_str().unwrap(), "main"]);
-    let hook = mirror.join("hooks/pre-receive");
-    fs::write(
-        &hook,
+    write_executable_hook(
+        &mirror.join("hooks/pre-receive"),
         "#!/bin/sh\necho 'destination hook refused' >&2\nexit 1\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let error = sync_outgoing(&source, mirror.to_str().unwrap(), &Refs::new()).unwrap_err();
     assert!(error.reason.contains("destination hook refused"), "{error}");
     assert!(refs(&mirror).is_empty());
+}
+
+#[test]
+fn outgoing_local_push_ignores_global_hooks_and_honors_destination_hooks() {
+    let mut env = EnvGuard::lock();
+    let sandbox = Sandbox::new_without_env_lock();
+    let (work, source, plain_destination) = sandbox.repos();
+    let hooked_destination = sandbox.join("hooked.git");
+    let custom_hooks_destination = sandbox.join("custom-hooks.git");
+    init_bare_mirror(&hooked_destination).unwrap();
+    init_bare_mirror(&custom_hooks_destination).unwrap();
+
+    git(&work, &["commit", "--allow-empty", "-m", "source"]);
+    git(&work, &["push", source.to_str().unwrap(), "main"]);
+
+    write_executable_hook(
+        &hooked_destination.join("hooks/pre-receive"),
+        "#!/bin/sh\necho 'destination hook refused' >&2\nexit 1\n",
+    );
+
+    let local_hooks_dir = sandbox.join("repo-local-hooks");
+    write_executable_hook(
+        &local_hooks_dir.join("pre-receive"),
+        "#!/bin/sh\necho 'repo-local hooksPath refused' >&2\nexit 1\n",
+    );
+    let local_hooks_path = local_hooks_dir.to_str().unwrap().replace('\\', "/");
+    git(
+        &custom_hooks_destination,
+        &["config", "--local", "core.hooksPath", &local_hooks_path],
+    );
+
+    let fake_home = sandbox.join("home");
+    let global_hooks_dir = fake_home.join("global-hooks");
+    write_executable_hook(
+        &global_hooks_dir.join("pre-receive"),
+        "#!/bin/sh\necho 'global hook refused' >&2\nexit 1\n",
+    );
+    let global_hooks_path = global_hooks_dir.to_str().unwrap().replace('\\', "/");
+    fs::write(
+        fake_home.join(".gitconfig"),
+        format!("[core]\n\thooksPath = {global_hooks_path}\n"),
+    )
+    .unwrap();
+
+    env.set("HOME", &fake_home);
+    env.remove("XDG_CONFIG_HOME");
+    env.remove("GIT_CONFIG_GLOBAL");
+
+    // 1. Plain destination succeeds: global core.hooksPath must not run.
+    let pushed = sync_outgoing(&source, plain_destination.to_str().unwrap(), &Refs::new()).unwrap();
+    assert_eq!(pushed.updated_refs, 1);
+
+    // 2. Destination with hooks/pre-receive runs its own hook, not the global one.
+    let error =
+        sync_outgoing(&source, hooked_destination.to_str().unwrap(), &Refs::new()).unwrap_err();
+    assert!(
+        error.reason.contains("destination hook refused"),
+        "expected destination hook error, got: {error}"
+    );
+    assert!(
+        !error.reason.contains("global hook refused"),
+        "global hook should not run: {error}"
+    );
+
+    // 3. Destination with file:// URL and repo-local core.hooksPath runs its local hook.
+    let custom_path = custom_hooks_destination
+        .to_str()
+        .unwrap()
+        .replace('\\', "/");
+    let file_url = if custom_path.starts_with('/') {
+        format!("file://{custom_path}")
+    } else {
+        format!("file:///{custom_path}")
+    };
+    let error = sync_outgoing(&source, &file_url, &Refs::new()).unwrap_err();
+    assert!(
+        error.reason.contains("repo-local hooksPath refused"),
+        "expected repo-local hooksPath error, got: {error}"
+    );
+    assert!(
+        !error.reason.contains("global hook refused"),
+        "global hook should not run: {error}"
+    );
+
+    drop(env);
+    assert_eq!(refs(&source), refs(&plain_destination));
+    assert!(refs(&hooked_destination).is_empty());
+    assert!(refs(&custom_hooks_destination).is_empty());
+}
+
+#[test]
+fn init_bare_mirror_ignores_git_template_dir() {
+    let mut env = EnvGuard::lock();
+    let sandbox = Sandbox::new_without_env_lock();
+    let template_dir = sandbox.join("template");
+    write_executable_hook(
+        &template_dir.join("hooks/pre-receive"),
+        "#!/bin/sh\necho 'template hook should not be copied' >&2\nexit 1\n",
+    );
+
+    env.set("GIT_TEMPLATE_DIR", &template_dir);
+
+    let mirror = sandbox.join("fresh-mirror.git");
+    init_bare_mirror(&mirror).unwrap();
+    assert!(!mirror.join("hooks/pre-receive").exists());
+    assert!(!mirror.join("hooks").exists());
 }
 
 #[test]
