@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup classify",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "classify" },
+    "ok": { "type": "boolean" },
+    "data": { "type": "object" }
+  },
+  "if": { "properties": { "ok": { "const": true } } },
+  "then": { "properties": { "data": { "$ref": "#/$defs/report" } } },
+  "else": { "properties": { "data": { "$ref": "#/$defs/error" } } },
+  "$defs": {
+    "count": { "type": "integer", "minimum": 0 },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["check", "kind", "subject"],
+      "properties": {
+        "check": { "type": "string" },
+        "kind": { "type": "string" },
+        "subject": { "type": "string" }
+      }
+    },
+    "failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "attempt",
+        "check",
+        "class",
+        "signature",
+        "diagnostic",
+        "matching_passes",
+        "matching_failures",
+        "suggest_rerun"
+      ],
+      "properties": {
+        "attempt": { "type": "string" },
+        "check": { "type": "string" },
+        "class": { "enum": ["code", "flaky", "infrastructure", "quota", "unknown"] },
+        "signature": { "anyOf": [{ "$ref": "#/$defs/signature" }, { "type": "null" }] },
+        "diagnostic": { "type": ["string", "null"] },
+        "matching_passes": { "$ref": "#/$defs/count" },
+        "matching_failures": { "$ref": "#/$defs/count" },
+        "suggest_rerun": { "type": "boolean" }
+      }
+    },
+    "flaky_test": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["check", "test", "failed_attempts", "passed_attempts", "delayed_landings"],
+      "properties": {
+        "check": { "type": "string" },
+        "test": { "type": "string" },
+        "failed_attempts": { "$ref": "#/$defs/count" },
+        "passed_attempts": { "$ref": "#/$defs/count" },
+        "delayed_landings": { "$ref": "#/$defs/count" }
+      }
+    },
+    "report": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["failures", "flaky_tests"],
+      "properties": {
+        "failures": { "type": "array", "items": { "$ref": "#/$defs/failure" } },
+        "flaky_tests": { "type": "array", "items": { "$ref": "#/$defs/flaky_test" } }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
+        "error": { "type": "string" }
+      }
+    }
+  }
+}

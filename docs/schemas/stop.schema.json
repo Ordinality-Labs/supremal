@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup stop",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "stop" },
+    "ok": { "type": "boolean" },
+    "data": { "type": "object" }
+  },
+  "if": { "properties": { "ok": { "const": true } } },
+  "then": { "properties": { "data": { "$ref": "#/$defs/stopped" } } },
+  "else": { "properties": { "data": { "$ref": "#/$defs/error" } } },
+  "$defs": {
+    "countOrNull": { "type": ["integer", "null"], "minimum": 0 },
+    "stopped": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stopped",
+        "revoked_grants",
+        "revoked_claims",
+        "actions",
+        "paused_queues",
+        "warnings"
+      ],
+      "properties": {
+        "stopped": { "const": true },
+        "revoked_grants": { "$ref": "#/$defs/countOrNull" },
+        "revoked_claims": { "$ref": "#/$defs/countOrNull" },
+        "actions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "outcome"],
+            "properties": {
+              "id": { "type": "string" },
+              "outcome": { "type": "string" }
+            }
+          }
+        },
+        "paused_queues": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["repository", "offer_resume", "status"],
+            "properties": {
+              "repository": { "type": "string" },
+              "offer_resume": { "type": "boolean" },
+              "status": { "enum": ["pause_recorded", "unknown"] }
+            }
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stopped", "error"],
+      "properties": {
+        "stopped": { "const": null },
+        "error": { "type": "string" }
+      }
+    }
+  }
+}

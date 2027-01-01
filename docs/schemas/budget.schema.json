@@ -1,0 +1,219 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup budget",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": {
+      "enum": [
+        "budget",
+        "budget set",
+        "budget list",
+        "budget credit",
+        "budget reserve",
+        "budget status",
+        "budget approve",
+        "budget deny",
+        "budget cancel",
+        "budget settle"
+      ]
+    },
+    "ok": { "type": "boolean" },
+    "data": { "type": "object" }
+  },
+  "if": { "properties": { "ok": { "const": true } } },
+  "then": {
+    "properties": {
+      "data": {
+        "oneOf": [
+          { "$ref": "#/$defs/set_result" },
+          { "$ref": "#/$defs/list_result" },
+          { "$ref": "#/$defs/credit_result" },
+          { "$ref": "#/$defs/job" }
+        ]
+      }
+    }
+  },
+  "else": { "properties": { "data": { "$ref": "#/$defs/error" } } },
+  "$defs": {
+    "count": { "type": "integer", "minimum": 0 },
+    "countOrNull": { "type": ["integer", "null"], "minimum": 0 },
+    "textOrNull": { "type": ["string", "null"] },
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["usd_micros", "minutes"],
+      "properties": {
+        "usd_micros": { "type": "string" },
+        "minutes": { "type": "string" }
+      }
+    },
+    "set_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "list_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["budgets"],
+      "properties": {
+        "budgets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "period",
+              "utc_day_since_epoch",
+              "repository",
+              "provider",
+              "agent",
+              "limits",
+              "spent",
+              "reserved"
+            ],
+            "properties": {
+              "id": { "type": "integer", "minimum": 1 },
+              "period": { "enum": ["all_time", "daily", "day"] },
+              "utc_day_since_epoch": { "type": ["integer", "null"] },
+              "repository": { "$ref": "#/$defs/textOrNull" },
+              "provider": { "$ref": "#/$defs/textOrNull" },
+              "agent": { "$ref": "#/$defs/textOrNull" },
+              "limits": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["usd_micros", "minutes"],
+                "properties": {
+                  "usd_micros": { "$ref": "#/$defs/countOrNull" },
+                  "minutes": { "$ref": "#/$defs/countOrNull" }
+                }
+              },
+              "spent": { "$ref": "#/$defs/usage" },
+              "reserved": { "$ref": "#/$defs/usage" }
+            }
+          }
+        }
+      }
+    },
+    "credit_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["credit"],
+      "properties": {
+        "credit": {
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["balance_usd_micros", "expires_at_ms", "expired"],
+              "properties": {
+                "balance_usd_micros": { "$ref": "#/$defs/count" },
+                "expires_at_ms": { "type": "integer" },
+                "expired": { "type": "boolean" }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "job": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "utc_day_since_epoch",
+        "repository",
+        "provider",
+        "agent",
+        "account",
+        "state",
+        "reason",
+        "estimate",
+        "authorization",
+        "actual",
+        "actual_minus_estimate"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "utc_day_since_epoch": { "type": "integer" },
+        "repository": { "type": "string" },
+        "provider": { "type": "string" },
+        "agent": { "type": "string" },
+        "account": { "type": "string" },
+        "state": { "type": "string" },
+        "reason": { "$ref": "#/$defs/textOrNull" },
+        "estimate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["list_usd_micros", "net_usd_micros", "minutes", "credit_expires_at_ms"],
+          "properties": {
+            "list_usd_micros": { "$ref": "#/$defs/countOrNull" },
+            "net_usd_micros": { "$ref": "#/$defs/countOrNull" },
+            "minutes": { "$ref": "#/$defs/countOrNull" },
+            "credit_expires_at_ms": { "type": ["integer", "null"] }
+          }
+        },
+        "authorization": {
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["list_usd_micros", "minutes"],
+              "properties": {
+                "list_usd_micros": { "$ref": "#/$defs/count" },
+                "minutes": { "$ref": "#/$defs/count" }
+              }
+            }
+          ]
+        },
+        "actual": {
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["list_usd_micros", "net_usd_micros", "minutes"],
+              "properties": {
+                "list_usd_micros": { "$ref": "#/$defs/count" },
+                "net_usd_micros": { "$ref": "#/$defs/countOrNull" },
+                "minutes": { "$ref": "#/$defs/count" }
+              }
+            }
+          ]
+        },
+        "actual_minus_estimate": {
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["list_usd_micros", "net_usd_micros", "minutes"],
+              "properties": {
+                "list_usd_micros": { "type": ["integer", "null"] },
+                "net_usd_micros": { "type": ["integer", "null"] },
+                "minutes": { "type": ["integer", "null"] }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
+        "error": { "type": "string" }
+      }
+    }
+  }
+}

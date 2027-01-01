@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup refresh",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "refresh" },
+    "ok": { "type": "boolean" },
+    "data": { "type": "object" }
+  },
+  "if": { "properties": { "ok": { "const": true } } },
+  "then": {
+    "properties": {
+      "data": {
+        "oneOf": [
+          { "$ref": "#/$defs/avoided" },
+          { "$ref": "#/$defs/agent_packet" },
+          { "$ref": "#/$defs/rehearsed" }
+        ]
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "data": {
+        "oneOf": [
+          { "$ref": "#/$defs/blocked" },
+          { "$ref": "#/$defs/error" }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "avoided": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reason"],
+      "properties": {
+        "status": { "const": "avoided" },
+        "reason": { "type": "string" }
+      }
+    },
+    "agent_packet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "reason",
+        "trunk",
+        "head",
+        "do_not_push",
+        "paths_truncated",
+        "untrusted_conflict_paths"
+      ],
+      "properties": {
+        "status": { "const": "agent_packet" },
+        "reason": { "const": "source_conflict" },
+        "trunk": { "type": "string" },
+        "head": { "type": "string" },
+        "do_not_push": { "type": "boolean" },
+        "paths_truncated": { "type": "boolean" },
+        "untrusted_conflict_paths": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "rehearsed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reason", "trunk", "head", "candidate", "checks"],
+      "properties": {
+        "status": { "const": "rehearsed" },
+        "reason": { "const": "derived_conflict" },
+        "trunk": { "type": "string" },
+        "head": { "type": "string" },
+        "candidate": { "type": "string" },
+        "checks": { "type": "string" }
+      }
+    },
+    "blocked": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reason"],
+      "properties": {
+        "status": { "const": "blocked" },
+        "reason": { "const": "rehearsal_did_not_pass" }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reason", "detail"],
+      "properties": {
+        "status": { "const": "error" },
+        "reason": { "type": "string" },
+        "detail": { "type": "string" }
+      }
+    }
+  }
+}

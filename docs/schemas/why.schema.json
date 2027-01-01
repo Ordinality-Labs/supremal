@@ -2,18 +2,180 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "sup why",
   "type": "object",
+  "additionalProperties": false,
   "required": ["schema", "command", "ok", "data"],
   "properties": {
     "schema": { "const": "ordinality.forge.v1" },
     "command": { "const": "why" },
     "ok": { "type": "boolean" },
-    "data": {
+    "data": { "type": "object" }
+  },
+  "if": { "properties": { "ok": { "const": true } } },
+  "then": {
+    "properties": {
+      "data": {
+        "oneOf": [
+          { "$ref": "#/$defs/why_summary" },
+          { "$ref": "#/$defs/why_full" }
+        ]
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "data": { "$ref": "#/$defs/error" }
+    }
+  },
+  "$defs": {
+    "step": { "enum": ["wait", "repair", "decide", "unknown"] },
+    "count": { "type": "integer", "minimum": 0 },
+    "countOrNull": { "type": ["integer", "null"], "minimum": 0 },
+    "textOrNull": { "type": ["string", "null"] },
+    "untrusted_text": {
       "type": "object",
+      "additionalProperties": false,
+      "required": ["trust", "source", "truncated", "text"],
+      "properties": {
+        "trust": { "const": "untrusted" },
+        "source": { "type": "string" },
+        "truncated": { "type": "boolean" },
+        "text": { "type": "string" }
+      }
+    },
+    "why_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["change", "step", "reason_code", "do_not_push"],
       "properties": {
         "change": { "type": "string" },
-        "step": { "enum": ["wait", "repair", "decide", "unknown"] },
+        "step": { "$ref": "#/$defs/step" },
         "reason_code": { "type": "string" },
+        "do_not_push": { "type": "boolean" }
+      }
+    },
+    "why_full": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "untrusted_context",
+        "step",
+        "reason_code",
+        "reason_text",
+        "summary",
+        "do_not_push",
+        "evidence_age_ms",
+        "current_revision",
+        "opened_ms",
+        "first_green_ms",
+        "landed_ms",
+        "revisions",
+        "timeline",
+        "state_durations",
+        "links"
+      ],
+      "properties": {
+        "untrusted_context": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/untrusted_text" }
+        },
+        "step": { "$ref": "#/$defs/step" },
+        "reason_code": { "type": "string" },
+        "reason_text": { "type": "string" },
+        "summary": { "type": "string" },
         "do_not_push": { "type": "boolean" },
+        "evidence_age_ms": { "$ref": "#/$defs/countOrNull" },
+        "current_revision": { "$ref": "#/$defs/countOrNull" },
+        "opened_ms": { "$ref": "#/$defs/countOrNull" },
+        "first_green_ms": { "$ref": "#/$defs/countOrNull" },
+        "landed_ms": { "$ref": "#/$defs/countOrNull" },
+        "revisions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["oid", "timestamp_ms", "status"],
+            "properties": {
+              "oid": { "$ref": "#/$defs/count" },
+              "timestamp_ms": { "$ref": "#/$defs/count" },
+              "status": { "enum": ["current", "replaced"] }
+            }
+          }
+        },
+        "timeline": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "timestamp_ms",
+              "sequence",
+              "kind",
+              "title",
+              "detail",
+              "is_old_revision",
+              "revision_oid",
+              "url"
+            ],
+            "properties": {
+              "timestamp_ms": { "$ref": "#/$defs/count" },
+              "sequence": { "$ref": "#/$defs/count" },
+              "kind": {
+                "enum": [
+                  "revision",
+                  "check",
+                  "queue_attempt",
+                  "incident",
+                  "review",
+                  "action"
+                ]
+              },
+              "title": { "$ref": "#/$defs/count" },
+              "detail": { "$ref": "#/$defs/count" },
+              "is_old_revision": { "type": "boolean" },
+              "revision_oid": { "$ref": "#/$defs/countOrNull" },
+              "url": { "$ref": "#/$defs/textOrNull" }
+            }
+          }
+        },
+        "state_durations": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "waiting_on_broken_trunk_secs",
+            "queue_secs",
+            "ci_secs",
+            "repair_secs",
+            "review_secs",
+            "unknown_secs",
+            "total_secs"
+          ],
+          "properties": {
+            "waiting_on_broken_trunk_secs": { "$ref": "#/$defs/count" },
+            "queue_secs": { "$ref": "#/$defs/count" },
+            "ci_secs": { "$ref": "#/$defs/count" },
+            "repair_secs": { "$ref": "#/$defs/count" },
+            "review_secs": { "$ref": "#/$defs/count" },
+            "unknown_secs": { "$ref": "#/$defs/count" },
+            "total_secs": { "$ref": "#/$defs/count" }
+          }
+        },
+        "links": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["host_url", "latest_job_url", "latest_batch_url"],
+          "properties": {
+            "host_url": { "$ref": "#/$defs/textOrNull" },
+            "latest_job_url": { "$ref": "#/$defs/textOrNull" },
+            "latest_batch_url": { "$ref": "#/$defs/textOrNull" }
+          }
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
         "error": { "type": "string" }
       }
     }

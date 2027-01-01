@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup release",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "release" },
+    "ok": { "type": "boolean" },
+    "data": { "type": "object" }
+  },
+  "if": { "properties": { "ok": { "const": true } } },
+  "then": { "properties": { "data": { "$ref": "#/$defs/released" } } },
+  "else": { "properties": { "data": { "$ref": "#/$defs/error" } } },
+  "$defs": {
+    "released": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["claim_id", "released"],
+      "properties": {
+        "claim_id": { "type": "integer", "minimum": 1 },
+        "released": { "const": true }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason_code"],
+      "properties": {
+        "reason_code": { "type": "string" },
+        "decision_required": { "type": "boolean" }
+      }
+    }
+  }
+}

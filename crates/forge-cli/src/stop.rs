@@ -8,13 +8,16 @@ use forge_core::action::ActorRole;
 use forge_store::SqliteStore;
 use serde_json::json;
 
-use super::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, SCHEMA, redact_secrets};
+use super::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
+
+const USAGE: &str = "Usage: sup stop [--json] [--reason <text>]";
 
 fn automation_store_path() -> PathBuf {
     SqliteStore::configured_path().unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH))
 }
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
+    let has_json = args.iter().any(|arg| arg == "--json");
     let mut json = false;
     let mut reason = None;
     let mut args = args.iter();
@@ -26,10 +29,10 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
                     .next()
                     .filter(|reason| !reason.trim().is_empty() && !reason.starts_with("--"));
                 if reason.is_none() {
-                    return usage();
+                    return usage(has_json);
                 }
             }
-            _ => return usage(),
+            _ => return usage(has_json),
         }
     }
     let path = automation_store_path();
@@ -45,9 +48,10 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         Err(error) => {
             let error = redact_secrets(&error.to_string());
             if json {
-                println!(
-                    "{}",
-                    json!({"schema": SCHEMA, "command": "stop", "data": {"stopped": null, "error": error}})
+                emit_json(
+                    "stop",
+                    false,
+                    &json!({"stopped": null, "error": error}).to_string(),
                 );
             } else {
                 eprintln!("Could not verify automation stopped: {error}");
@@ -57,8 +61,16 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     }
 }
 
-fn usage() -> ExitCode {
-    eprintln!("Usage: sup stop [--json] [--reason <text>]");
+fn usage(json: bool) -> ExitCode {
+    if json {
+        emit_json(
+            "stop",
+            false,
+            &json!({"stopped": null, "error": USAGE}).to_string(),
+        );
+    } else {
+        eprintln!("{USAGE}");
+    }
     ExitCode::from(EXIT_USAGE)
 }
 
@@ -78,18 +90,17 @@ fn print_report(report: &StopReport, as_json: bool) {
             "offer_resume": pause.host_paused_at.is_some(),
             "status": if pause.host_paused_at.is_some() { "pause_recorded" } else { "unknown" },
         })).collect();
-        println!(
-            "{}",
-            json!({
-                "schema": SCHEMA, "command": "stop",
-                "data": {
-                    "stopped": true,
-                    "revoked_grants": report.revocations.as_ref().map(|summary| summary.revoked_grants),
-                    "revoked_claims": report.revocations.as_ref().map(|summary| summary.revoked_claims),
-                    "actions": actions, "paused_queues": queues,
-                    "warnings": report.warnings.iter().map(|warning| redact_secrets(warning)).collect::<Vec<_>>(),
-                },
+        emit_json(
+            "stop",
+            true,
+            &json!({
+                "stopped": true,
+                "revoked_grants": report.revocations.as_ref().map(|summary| summary.revoked_grants),
+                "revoked_claims": report.revocations.as_ref().map(|summary| summary.revoked_claims),
+                "actions": actions, "paused_queues": queues,
+                "warnings": report.warnings.iter().map(|warning| redact_secrets(warning)).collect::<Vec<_>>(),
             })
+            .to_string(),
         );
         return;
     }

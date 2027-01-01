@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup route-sim",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "route-sim" },
+    "ok": { "type": "boolean" },
+    "data": { "type": "object" }
+  },
+  "if": { "properties": { "ok": { "const": true } } },
+  "then": { "properties": { "data": { "$ref": "#/$defs/report" } } },
+  "else": { "properties": { "data": { "$ref": "#/$defs/error" } } },
+  "$defs": {
+    "count": { "type": "integer", "minimum": 0 },
+    "scenario_totals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "jobs",
+        "wait_secs",
+        "run_secs",
+        "cost_micro_usd",
+        "unpriced_jobs",
+        "landing_delta_secs"
+      ],
+      "properties": {
+        "jobs": { "$ref": "#/$defs/count" },
+        "wait_secs": { "$ref": "#/$defs/count" },
+        "run_secs": { "$ref": "#/$defs/count" },
+        "cost_micro_usd": { "$ref": "#/$defs/count" },
+        "unpriced_jobs": { "$ref": "#/$defs/count" },
+        "landing_delta_secs": { "type": "integer" }
+      }
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "destination_id",
+        "predicted_wait_secs",
+        "predicted_startup_secs",
+        "predicted_run_secs",
+        "predicted_artifact_secs",
+        "predicted_total_secs",
+        "predicted_landing_delta_secs",
+        "reliability_bps",
+        "predicted_cost_micro_usd"
+      ],
+      "properties": {
+        "destination_id": { "type": "string" },
+        "predicted_wait_secs": { "$ref": "#/$defs/count" },
+        "predicted_startup_secs": { "$ref": "#/$defs/count" },
+        "predicted_run_secs": { "$ref": "#/$defs/count" },
+        "predicted_artifact_secs": { "$ref": "#/$defs/count" },
+        "predicted_total_secs": { "$ref": "#/$defs/count" },
+        "predicted_landing_delta_secs": { "type": "integer" },
+        "reliability_bps": { "$ref": "#/$defs/count" },
+        "predicted_cost_micro_usd": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "rejected_destination": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["destination_id", "reasons"],
+      "properties": {
+        "destination_id": { "type": "string" },
+        "reasons": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "job_id",
+        "check_name",
+        "actual_destination_id",
+        "chosen_destination_id",
+        "explanation",
+        "ranked_candidates",
+        "rejected_destinations"
+      ],
+      "properties": {
+        "job_id": { "type": "string" },
+        "check_name": { "type": "string" },
+        "actual_destination_id": { "type": "string" },
+        "chosen_destination_id": { "type": ["string", "null"] },
+        "explanation": { "type": "string" },
+        "ranked_candidates": { "type": "array", "items": { "$ref": "#/$defs/candidate" } },
+        "rejected_destinations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/rejected_destination" }
+        }
+      }
+    },
+    "report": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "recorded_placement",
+        "estimated_timing_jobs",
+        "excluded_checks",
+        "current_placement_replay",
+        "routed_replay",
+        "landing_time_saved_secs",
+        "recommendation",
+        "limits",
+        "decisions"
+      ],
+      "properties": {
+        "recorded_placement": { "$ref": "#/$defs/scenario_totals" },
+        "estimated_timing_jobs": { "$ref": "#/$defs/count" },
+        "excluded_checks": { "$ref": "#/$defs/count" },
+        "current_placement_replay": { "$ref": "#/$defs/scenario_totals" },
+        "routed_replay": { "$ref": "#/$defs/scenario_totals" },
+        "landing_time_saved_secs": { "type": "integer" },
+        "recommendation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["decision", "rationale"],
+          "properties": {
+            "decision": { "enum": ["Continue", "Stop"] },
+            "rationale": { "type": "string" }
+          }
+        },
+        "limits": { "type": "string" },
+        "decisions": { "type": "array", "items": { "$ref": "#/$defs/decision" } }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
+        "error": { "type": "string" }
+      }
+    }
+  }
+}

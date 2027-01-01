@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup profile",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": {
+      "enum": [
+        "profile",
+        "profile gh-config",
+        "profile connect",
+        "profile disconnect",
+        "profile bind",
+        "profile fetch",
+        "profile open",
+        "profile search",
+        "profile suggest"
+      ]
+    },
+    "ok": { "type": "boolean" },
+    "data": { "type": "object" }
+  },
+  "if": { "properties": { "ok": { "const": true } } },
+  "then": {
+    "properties": {
+      "data": {
+        "oneOf": [
+          { "$ref": "#/$defs/account_state" },
+          { "$ref": "#/$defs/gh_config" },
+          { "$ref": "#/$defs/binding" },
+          { "$ref": "#/$defs/repository_row" },
+          { "$ref": "#/$defs/search_results" }
+        ]
+      }
+    }
+  },
+  "else": { "properties": { "data": { "$ref": "#/$defs/error" } } },
+  "$defs": {
+    "account_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["account", "active"],
+      "properties": {
+        "account": { "type": "string" },
+        "active": { "type": "boolean" }
+      }
+    },
+    "gh_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["account", "path"],
+      "properties": {
+        "account": { "type": "string" },
+        "path": { "type": "string" }
+      }
+    },
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["account", "repository"],
+      "properties": {
+        "account": { "type": "string" },
+        "repository": { "type": "string" }
+      }
+    },
+    "repository_row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["account", "repository", "payload"],
+      "properties": {
+        "account": { "type": "string" },
+        "repository": { "type": "string" },
+        "payload": {}
+      }
+    },
+    "search_results": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["count", "rows"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 0 },
+        "rows": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/binding" },
+              { "$ref": "#/$defs/repository_row" }
+            ]
+          }
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
+        "error": { "type": "string" }
+      }
+    }
+  }
+}

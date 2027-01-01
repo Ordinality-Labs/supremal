@@ -2,59 +2,60 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "sup rehearse",
   "type": "object",
+  "additionalProperties": false,
   "required": ["schema", "command", "ok", "data"],
   "properties": {
     "schema": { "const": "ordinality.forge.v1" },
     "command": { "const": "rehearse" },
     "ok": { "type": "boolean" },
-    "data": {
-      "oneOf": [
-        {
-          "type": "object",
-          "required": ["status", "trunk_commit", "coverage", "trunk", "pairs"],
-          "properties": {
-            "status": { "enum": ["clean_text_merge", "conflicts", "incomplete"] },
-            "trunk_commit": { "$ref": "#/$defs/oid" },
-            "coverage": {
-              "type": "object",
-              "required": ["heads_total", "heads_checked", "pairs_total", "pairs_checked", "hit_head_limit", "hit_time_limit", "complete"],
-              "properties": {
-                "heads_total": { "$ref": "#/$defs/count" },
-                "heads_checked": { "$ref": "#/$defs/count" },
-                "pairs_total": { "$ref": "#/$defs/count" },
-                "pairs_checked": { "$ref": "#/$defs/count" },
-                "hit_head_limit": { "type": "boolean" },
-                "hit_time_limit": { "type": "boolean" },
-                "complete": { "type": "boolean" }
-              }
-            },
-            "trunk": { "type": "array", "items": { "$ref": "#/$defs/comparison" } },
-            "pairs": { "type": "array", "items": { "$ref": "#/$defs/comparison" } },
-            "landing_order": {
-              "type": "object",
-              "required": ["direct_conflicts", "landing_order_conflicts", "only_in_landing_order", "only_in_direct"],
-              "properties": {
-                "direct_conflicts": { "$ref": "#/$defs/count" },
-                "landing_order_conflicts": { "$ref": "#/$defs/count" },
-                "only_in_landing_order": { "$ref": "#/$defs/count" },
-                "only_in_direct": { "$ref": "#/$defs/count" }
-              }
-            }
-          }
-        },
-        {
-          "type": "object",
-          "required": ["error"],
-          "properties": { "error": { "type": "string" } }
-        }
-      ]
+    "data": { "type": "object" }
+  },
+  "if": { "properties": { "ok": { "const": true } } },
+  "then": {
+    "properties": {
+      "data": {
+        "oneOf": [
+          { "$ref": "#/$defs/git_rehearsal" },
+          { "$ref": "#/$defs/cli_advice" },
+          { "$ref": "#/$defs/mcp_advice" }
+        ]
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "data": {
+        "oneOf": [
+          { "$ref": "#/$defs/git_rehearsal" },
+          { "$ref": "#/$defs/cli_advice" },
+          { "$ref": "#/$defs/mcp_advice" },
+          { "$ref": "#/$defs/error" }
+        ]
+      }
     }
   },
   "$defs": {
     "count": { "type": "integer", "minimum": 0 },
     "oid": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+    "textList": { "type": "array", "items": { "type": "string" } },
+    "untrusted_text": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trust", "source", "truncated", "text"],
+      "properties": {
+        "trust": { "const": "untrusted" },
+        "source": { "type": "string" },
+        "truncated": { "type": "boolean" },
+        "text": { "type": "string" }
+      }
+    },
+    "untrustedList": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/untrusted_text" }
+    },
     "comparison": {
       "type": "object",
+      "additionalProperties": false,
       "required": ["left_commit", "right_commit", "left", "right", "clean", "tree_oid", "conflict_paths"],
       "properties": {
         "left_commit": { "$ref": "#/$defs/oid" },
@@ -63,7 +64,335 @@
         "right": { "type": "string" },
         "clean": { "type": "boolean" },
         "tree_oid": { "anyOf": [{ "$ref": "#/$defs/oid" }, { "type": "null" }] },
-        "conflict_paths": { "type": "array", "items": { "type": "string" } }
+        "conflict_paths": { "$ref": "#/$defs/textList" }
+      }
+    },
+    "ord_outcome": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": { "enum": ["clean", "conflict", "error"] },
+        "paths": { "$ref": "#/$defs/textList" },
+        "message": { "type": "string" }
+      }
+    },
+    "git_rehearsal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "trunk_commit", "coverage", "trunk", "pairs"],
+      "properties": {
+        "status": { "enum": ["clean_text_merge", "conflicts", "incomplete"] },
+        "trunk_commit": { "$ref": "#/$defs/oid" },
+        "coverage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "heads_total",
+            "heads_checked",
+            "pairs_total",
+            "pairs_checked",
+            "hit_head_limit",
+            "hit_time_limit",
+            "complete"
+          ],
+          "properties": {
+            "heads_total": { "$ref": "#/$defs/count" },
+            "heads_checked": { "$ref": "#/$defs/count" },
+            "pairs_total": { "$ref": "#/$defs/count" },
+            "pairs_checked": { "$ref": "#/$defs/count" },
+            "hit_head_limit": { "type": "boolean" },
+            "hit_time_limit": { "type": "boolean" },
+            "complete": { "type": "boolean" }
+          }
+        },
+        "trunk": { "type": "array", "items": { "$ref": "#/$defs/comparison" } },
+        "pairs": { "type": "array", "items": { "$ref": "#/$defs/comparison" } },
+        "landing_order": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "direct_conflicts",
+            "landing_order_conflicts",
+            "only_in_landing_order",
+            "only_in_direct"
+          ],
+          "properties": {
+            "direct_conflicts": { "$ref": "#/$defs/count" },
+            "landing_order_conflicts": { "$ref": "#/$defs/count" },
+            "only_in_landing_order": { "$ref": "#/$defs/count" },
+            "only_in_direct": { "$ref": "#/$defs/count" }
+          }
+        },
+        "ord_rehearsal_incomplete_reason": { "type": "string" },
+        "ord_rehearsal": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["left_commit", "right_commit", "left", "right", "outcome"],
+            "properties": {
+              "left_commit": { "$ref": "#/$defs/oid" },
+              "right_commit": { "$ref": "#/$defs/oid" },
+              "left": { "type": "string" },
+              "right": { "type": "string" },
+              "outcome": { "$ref": "#/$defs/ord_outcome" }
+            }
+          }
+        },
+        "disagreements": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["left_commit", "right_commit", "left", "right", "engine", "kind", "git", "ord"],
+            "properties": {
+              "left_commit": { "$ref": "#/$defs/oid" },
+              "right_commit": { "$ref": "#/$defs/oid" },
+              "left": { "type": "string" },
+              "right": { "type": "string" },
+              "engine": { "type": "string" },
+              "kind": {
+                "enum": [
+                  "git_clean_vcs_conflict",
+                  "git_conflict_vcs_clean",
+                  "conflict_paths_differ",
+                  "engine_error"
+                ]
+              },
+              "git": { "$ref": "#/$defs/ord_outcome" },
+              "ord": { "$ref": "#/$defs/ord_outcome" }
+            }
+          }
+        },
+        "jujutsu_git_backend": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["losses", "unsupported_operations"],
+          "properties": {
+            "losses": { "type": "array" },
+            "unsupported_operations": { "type": "array" }
+          }
+        }
+      }
+    },
+    "cli_advice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "advisory",
+        "notice",
+        "incomplete",
+        "independent",
+        "ordered",
+        "derived_file_suggestions",
+        "combine_suggestions",
+        "unrehearsed"
+      ],
+      "properties": {
+        "advisory": { "type": "boolean" },
+        "notice": { "type": "string" },
+        "incomplete": { "type": "boolean" },
+        "independent": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "delay", "reason", "advisory"],
+            "properties": {
+              "id": { "type": "string" },
+              "delay": { "$ref": "#/$defs/count" },
+              "reason": { "type": "string" },
+              "advisory": { "type": "boolean" }
+            }
+          }
+        },
+        "ordered": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "active_blocks", "avoided_paths", "avoided_checks", "reason", "advisory"],
+            "properties": {
+              "id": { "type": "string" },
+              "active_blocks": { "$ref": "#/$defs/count" },
+              "avoided_paths": { "$ref": "#/$defs/textList" },
+              "avoided_checks": { "$ref": "#/$defs/textList" },
+              "reason": { "type": "string" },
+              "advisory": { "type": "boolean" }
+            }
+          }
+        },
+        "derived_file_suggestions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["change_a", "change_b", "paths", "rules", "reason", "advisory"],
+            "properties": {
+              "change_a": { "type": "string" },
+              "change_b": { "type": "string" },
+              "paths": { "$ref": "#/$defs/textList" },
+              "rules": { "$ref": "#/$defs/textList" },
+              "reason": { "type": "string" },
+              "advisory": { "type": "boolean" }
+            }
+          }
+        },
+        "combine_suggestions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "change_a",
+              "change_b",
+              "agent",
+              "combined_diff_size",
+              "shared_paths",
+              "shared_checks",
+              "reason",
+              "advisory"
+            ],
+            "properties": {
+              "change_a": { "type": "string" },
+              "change_b": { "type": "string" },
+              "agent": { "type": "string" },
+              "combined_diff_size": { "$ref": "#/$defs/count" },
+              "shared_paths": { "$ref": "#/$defs/textList" },
+              "shared_checks": { "$ref": "#/$defs/textList" },
+              "reason": { "type": "string" },
+              "advisory": { "type": "boolean" }
+            }
+          }
+        },
+        "unrehearsed": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "reason_code", "reason"],
+            "properties": {
+              "id": { "type": "string" },
+              "reason_code": { "type": "string" },
+              "reason": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "mcp_advice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "action_class",
+        "advisory",
+        "notice",
+        "incomplete",
+        "independent",
+        "ordered",
+        "derived_file_suggestions",
+        "combine_suggestions",
+        "unrehearsed"
+      ],
+      "properties": {
+        "mode": { "const": "read_only" },
+        "action_class": { "const": "A0" },
+        "advisory": { "type": "boolean" },
+        "notice": { "type": "string" },
+        "incomplete": { "type": "boolean" },
+        "independent": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["change_id", "delay", "reason", "advisory"],
+            "properties": {
+              "change_id": { "$ref": "#/$defs/untrusted_text" },
+              "delay": { "$ref": "#/$defs/count" },
+              "reason": { "type": "string" },
+              "advisory": { "type": "boolean" }
+            }
+          }
+        },
+        "ordered": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["change_id", "active_blocks", "avoided_paths", "avoided_checks", "reason", "advisory"],
+            "properties": {
+              "change_id": { "$ref": "#/$defs/untrusted_text" },
+              "active_blocks": { "$ref": "#/$defs/count" },
+              "avoided_paths": { "$ref": "#/$defs/untrustedList" },
+              "avoided_checks": { "$ref": "#/$defs/untrustedList" },
+              "reason": { "$ref": "#/$defs/untrusted_text" },
+              "advisory": { "type": "boolean" }
+            }
+          }
+        },
+        "derived_file_suggestions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["change_a", "change_b", "paths", "rules", "reason", "advisory"],
+            "properties": {
+              "change_a": { "$ref": "#/$defs/untrusted_text" },
+              "change_b": { "$ref": "#/$defs/untrusted_text" },
+              "paths": { "$ref": "#/$defs/untrustedList" },
+              "rules": { "$ref": "#/$defs/untrustedList" },
+              "reason": { "$ref": "#/$defs/untrusted_text" },
+              "advisory": { "type": "boolean" }
+            }
+          }
+        },
+        "combine_suggestions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "change_a",
+              "change_b",
+              "agent",
+              "combined_diff_size",
+              "shared_paths",
+              "shared_checks",
+              "reason",
+              "advisory"
+            ],
+            "properties": {
+              "change_a": { "$ref": "#/$defs/untrusted_text" },
+              "change_b": { "$ref": "#/$defs/untrusted_text" },
+              "agent": { "$ref": "#/$defs/untrusted_text" },
+              "combined_diff_size": { "$ref": "#/$defs/count" },
+              "shared_paths": { "$ref": "#/$defs/untrustedList" },
+              "shared_checks": { "$ref": "#/$defs/untrustedList" },
+              "reason": { "$ref": "#/$defs/untrusted_text" },
+              "advisory": { "type": "boolean" }
+            }
+          }
+        },
+        "unrehearsed": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["change_id", "reason_code", "reason"],
+            "properties": {
+              "change_id": { "$ref": "#/$defs/untrusted_text" },
+              "reason_code": { "type": "string" },
+              "reason": { "$ref": "#/$defs/untrusted_text" }
+            }
+          }
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
+        "error": { "type": "string" }
       }
     }
   }

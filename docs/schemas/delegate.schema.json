@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup delegate",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "delegate" },
+    "ok": { "type": "boolean" },
+    "data": { "type": "object" }
+  },
+  "if": { "properties": { "ok": { "const": true } } },
+  "then": { "properties": { "data": { "$ref": "#/$defs/delegation" } } },
+  "else": { "properties": { "data": { "$ref": "#/$defs/error" } } },
+  "$defs": {
+    "delegation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "delegation_id",
+        "agent",
+        "scope",
+        "repository",
+        "target",
+        "issued_by",
+        "issued_at_ms",
+        "expires_at_ms",
+        "max_attempts",
+        "attempts_used"
+      ],
+      "properties": {
+        "delegation_id": { "type": "string" },
+        "agent": { "type": "string" },
+        "scope": { "type": "string" },
+        "repository": { "type": "string" },
+        "target": { "type": "string" },
+        "issued_by": { "type": "string" },
+        "issued_at_ms": { "type": "integer" },
+        "expires_at_ms": { "type": "integer" },
+        "max_attempts": { "type": "integer", "minimum": 1 },
+        "attempts_used": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason_code"],
+      "properties": {
+        "reason_code": { "type": "string" },
+        "decision_required": { "type": "boolean" }
+      }
+    }
+  }
+}

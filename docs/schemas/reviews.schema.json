@@ -1,0 +1,193 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup reviews",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": {
+      "enum": [
+        "reviews",
+        "reviews draft list",
+        "reviews draft save",
+        "reviews draft check",
+        "reviews draft delete"
+      ]
+    },
+    "ok": { "type": "boolean" },
+    "data": { "type": "object" }
+  },
+  "if": { "properties": { "ok": { "const": true } } },
+  "then": {
+    "properties": {
+      "data": {
+        "oneOf": [
+          { "$ref": "#/$defs/items_list" },
+          { "$ref": "#/$defs/review_draft" },
+          { "$ref": "#/$defs/draft_current" },
+          { "$ref": "#/$defs/draft_deleted" }
+        ]
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "data": {
+        "oneOf": [
+          { "$ref": "#/$defs/draft_stale" },
+          { "$ref": "#/$defs/error" }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "textOrNull": { "type": ["string", "null"] },
+    "host_approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "instance", "repository", "change", "reviewer", "decision"],
+      "properties": {
+        "provider": { "type": "string" },
+        "instance": { "type": "string" },
+        "repository": { "type": "string" },
+        "change": { "type": "string" },
+        "reviewer": { "type": "string" },
+        "decision": { "type": "string" }
+      }
+    },
+    "review_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "instance",
+        "account",
+        "repository",
+        "change",
+        "id",
+        "title",
+        "kind",
+        "next_action",
+        "host_says",
+        "supremal_saw",
+        "proof_verifies",
+        "allowed_now",
+        "context_only"
+      ],
+      "properties": {
+        "provider": { "type": "string" },
+        "instance": { "type": "string" },
+        "account": { "type": "string" },
+        "repository": { "type": "string" },
+        "change": { "type": "string" },
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "kind": { "type": "string" },
+        "next_action": { "type": "string" },
+        "host_says": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["approval_state", "approval_rules", "approvals"],
+          "properties": {
+            "approval_state": { "$ref": "#/$defs/textOrNull" },
+            "approval_rules": { "$ref": "#/$defs/textOrNull" },
+            "approvals": { "type": "array", "items": { "$ref": "#/$defs/host_approval" } }
+          }
+        },
+        "supremal_saw": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["revision", "trunk", "rehearsal", "observed_at_ms"],
+          "properties": {
+            "revision": { "type": "string" },
+            "trunk": { "$ref": "#/$defs/textOrNull" },
+            "rehearsal": { "$ref": "#/$defs/textOrNull" },
+            "observed_at_ms": { "type": "integer" }
+          }
+        },
+        "proof_verifies": { "type": "string" },
+        "allowed_now": { "type": "array", "items": { "type": "string" } },
+        "context_only": { "type": "array", "items": { "$ref": "#/$defs/host_approval" } }
+      }
+    },
+    "review_draft": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "instance",
+        "account",
+        "repository",
+        "change",
+        "id",
+        "revision",
+        "body"
+      ],
+      "properties": {
+        "provider": { "type": "string" },
+        "instance": { "type": "string" },
+        "account": { "type": "string" },
+        "repository": { "type": "string" },
+        "change": { "type": "string" },
+        "id": { "type": "string" },
+        "revision": { "type": "string" },
+        "body": { "type": "string" }
+      }
+    },
+    "items_list": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/review_item" },
+              { "$ref": "#/$defs/review_draft" }
+            ]
+          }
+        }
+      }
+    },
+    "draft_current": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "status"],
+      "properties": {
+        "id": { "type": "string" },
+        "status": { "const": "current" }
+      }
+    },
+    "draft_deleted": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "deleted"],
+      "properties": {
+        "id": { "type": "string" },
+        "deleted": { "const": true }
+      }
+    },
+    "draft_stale": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "status", "draft_revision", "current_revision", "warning"],
+      "properties": {
+        "id": { "type": "string" },
+        "status": { "const": "stale" },
+        "draft_revision": { "type": "string" },
+        "current_revision": { "type": "string" },
+        "warning": { "type": "string" }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
+        "error": { "type": "string" }
+      }
+    }
+  }
+}

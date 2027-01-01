@@ -8,16 +8,28 @@ use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
+const USAGE: &str = "Usage: sup refresh REPO DATA_DIR TRUNK HEAD <near|waiting> <no-incident|incident-open> [--json]";
+
 pub(super) fn run(args: &[String]) -> ExitCode {
-    let [repo, data_dir, trunk, head, proximity, incident] = args else {
-        return usage();
+    let json = args.iter().any(|arg| arg == "--json");
+    let mut positional = Vec::with_capacity(args.len());
+    let mut seen_json = false;
+    for arg in args {
+        if arg == "--json" && !seen_json {
+            seen_json = true;
+        } else {
+            positional.push(arg.as_str());
+        }
+    }
+    let [repo, data_dir, trunk, head, proximity, incident] = positional.as_slice() else {
+        return usage(json);
     };
-    let context = match (proximity.as_str(), incident.as_str()) {
+    let context = match (*proximity, *incident) {
         ("near" | "waiting", "incident-open" | "no-incident") => RefreshContext {
-            near_landing: proximity == "near",
-            incident_open: incident == "incident-open",
+            near_landing: *proximity == "near",
+            incident_open: *incident == "incident-open",
         },
-        _ => return usage(),
+        _ => return usage(json),
     };
     let preparation = (|| {
         let mirror = ManagedMirror::ensure_from_local(data_dir, "refresh", repo)?;
@@ -69,9 +81,15 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     ExitCode::from(if ok { EXIT_OK } else { EXIT_FAILED })
 }
 
-fn usage() -> ExitCode {
-    eprintln!(
-        "Usage: sup refresh REPO DATA_DIR TRUNK HEAD <near|waiting> <no-incident|incident-open>"
-    );
+fn usage(json: bool) -> ExitCode {
+    if json {
+        emit_json(
+            "refresh",
+            false,
+            &json!({"status": "error", "reason": "invalid_arguments", "detail": USAGE}).to_string(),
+        );
+    } else {
+        eprintln!("{USAGE}");
+    }
     ExitCode::from(EXIT_USAGE)
 }

@@ -12,11 +12,11 @@ use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 const USAGE: &str = "Usage: sup profile <name> <gh-config|disconnect> <account> [--json]\n       sup profile <name> connect <account> [--gh-user <login>] [--json]\n       sup profile <name> bind <repository> <account> [--json]\n       sup profile <name> <fetch|open> <host> <repository> [--json]\n       sup profile <name> <search|suggest> <text> [--json]";
 
 pub fn run(args: &[String]) -> ExitCode {
+    let has_json = args.iter().any(|arg| arg == "--json");
     let json = args.last().is_some_and(|arg| arg == "--json");
     let args = &args[..args.len() - usize::from(json)];
     let [name, action, params @ ..] = args else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(EXIT_USAGE);
+        return usage(has_json);
     };
     let expected = match action.as_str() {
         "gh-config" | "connect" | "disconnect" | "search" | "suggest" => 1,
@@ -26,8 +26,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let connect_login = action == "connect"
         && matches!(params, [_, flag, login] if flag == "--gh-user" && !login.is_empty() && !login.starts_with('-'));
     if expected == 0 || (params.len() != expected && !connect_login) {
-        eprintln!("{USAGE}");
-        return ExitCode::from(EXIT_USAGE);
+        return usage(has_json);
     }
     let command = format!("profile {action}");
     match execute(name, action, params) {
@@ -51,6 +50,15 @@ pub fn run(args: &[String]) -> ExitCode {
             ExitCode::from(EXIT_FAILED)
         }
     }
+}
+
+fn usage(json: bool) -> ExitCode {
+    if json {
+        emit_json("profile", false, &json!({ "error": USAGE }).to_string());
+    } else {
+        eprintln!("{USAGE}");
+    }
+    ExitCode::from(EXIT_USAGE)
 }
 
 fn execute(

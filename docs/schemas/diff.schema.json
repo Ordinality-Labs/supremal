@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup diff",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "diff" },
+    "ok": { "type": "boolean" },
+    "data": { "type": "object" }
+  },
+  "if": { "properties": { "ok": { "const": true } } },
+  "then": { "properties": { "data": { "$ref": "#/$defs/review_diff" } } },
+  "else": { "properties": { "data": { "$ref": "#/$defs/error" } } },
+  "$defs": {
+    "count": { "type": "integer", "minimum": 0 },
+    "countOrNull": { "type": ["integer", "null"], "minimum": 0 },
+    "textOrNull": { "type": ["string", "null"] },
+    "diff_line": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "group_id", "old_line", "new_line", "text", "no_newline_at_eof"],
+      "properties": {
+        "kind": { "enum": ["context", "added", "removed", "moved_from", "moved_to"] },
+        "group_id": { "$ref": "#/$defs/countOrNull" },
+        "old_line": { "$ref": "#/$defs/countOrNull" },
+        "new_line": { "$ref": "#/$defs/countOrNull" },
+        "text": { "type": "string" },
+        "no_newline_at_eof": { "type": "boolean" }
+      }
+    },
+    "split_row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["left", "right"],
+      "properties": {
+        "left": { "anyOf": [{ "$ref": "#/$defs/diff_line" }, { "type": "null" }] },
+        "right": { "anyOf": [{ "$ref": "#/$defs/diff_line" }, { "type": "null" }] }
+      }
+    },
+    "hunk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["old_start", "old_count", "new_start", "new_count", "header"],
+      "properties": {
+        "old_start": { "$ref": "#/$defs/count" },
+        "old_count": { "$ref": "#/$defs/count" },
+        "new_start": { "$ref": "#/$defs/count" },
+        "new_count": { "$ref": "#/$defs/count" },
+        "header": { "type": "string" },
+        "lines": { "type": "array", "items": { "$ref": "#/$defs/diff_line" } },
+        "rows": { "type": "array", "items": { "$ref": "#/$defs/split_row" } }
+      }
+    },
+    "image_blob": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mime", "byte_size", "data_base64", "truncated"],
+      "properties": {
+        "mime": { "type": "string" },
+        "byte_size": { "$ref": "#/$defs/count" },
+        "data_base64": { "$ref": "#/$defs/textOrNull" },
+        "truncated": { "type": "boolean" }
+      }
+    },
+    "file_diff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "old_path",
+        "change_kind",
+        "similarity",
+        "file_kind",
+        "mime",
+        "derived_rule",
+        "collapsed_by_default",
+        "additions",
+        "deletions",
+        "hunks",
+        "truncated",
+        "truncation_reason",
+        "image_old",
+        "image_new",
+        "byte_size"
+      ],
+      "properties": {
+        "path": { "type": "string" },
+        "old_path": { "$ref": "#/$defs/textOrNull" },
+        "change_kind": { "enum": ["added", "deleted", "modified", "renamed", "copied"] },
+        "similarity": { "$ref": "#/$defs/countOrNull" },
+        "file_kind": { "enum": ["text", "binary", "image"] },
+        "mime": { "$ref": "#/$defs/textOrNull" },
+        "derived_rule": { "enum": ["regenerate", "add_differences", null] },
+        "collapsed_by_default": { "type": "boolean" },
+        "additions": { "$ref": "#/$defs/count" },
+        "deletions": { "$ref": "#/$defs/count" },
+        "hunks": { "type": "array", "items": { "$ref": "#/$defs/hunk" } },
+        "truncated": { "type": "boolean" },
+        "truncation_reason": { "$ref": "#/$defs/textOrNull" },
+        "image_old": { "anyOf": [{ "$ref": "#/$defs/image_blob" }, { "type": "null" }] },
+        "image_new": { "anyOf": [{ "$ref": "#/$defs/image_blob" }, { "type": "null" }] },
+        "byte_size": { "$ref": "#/$defs/countOrNull" }
+      }
+    },
+    "review_diff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "base_rev",
+        "head_rev",
+        "compared_against_rev",
+        "trunk_changes_removed",
+        "total_files",
+        "total_additions",
+        "total_deletions",
+        "files",
+        "comments"
+      ],
+      "properties": {
+        "mode": { "enum": ["unified", "split"] },
+        "base_rev": { "type": "string" },
+        "head_rev": { "type": "string" },
+        "compared_against_rev": { "$ref": "#/$defs/textOrNull" },
+        "trunk_changes_removed": { "type": "boolean" },
+        "total_files": { "$ref": "#/$defs/count" },
+        "total_additions": { "$ref": "#/$defs/count" },
+        "total_deletions": { "$ref": "#/$defs/count" },
+        "files": { "type": "array", "items": { "$ref": "#/$defs/file_diff" } },
+        "comments": { "type": "array" }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
+        "error": { "type": "string" }
+      }
+    }
+  }
+}

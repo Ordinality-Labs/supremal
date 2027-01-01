@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup report landing",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "report landing" },
+    "ok": { "type": "boolean" },
+    "data": { "type": "object" }
+  },
+  "if": { "properties": { "ok": { "const": true } } },
+  "then": { "properties": { "data": { "$ref": "#/$defs/report" } } },
+  "else": { "properties": { "data": { "$ref": "#/$defs/error" } } },
+  "$defs": {
+    "count": { "type": "integer", "minimum": 0 },
+    "minutesOrNull": { "type": ["number", "null"], "minimum": 0 },
+    "bucket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["count", "median_minutes", "p90_minutes"],
+      "properties": {
+        "count": { "$ref": "#/$defs/count" },
+        "median_minutes": { "$ref": "#/$defs/minutesOrNull" },
+        "p90_minutes": { "$ref": "#/$defs/minutesOrNull" }
+      }
+    },
+    "report": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "merged",
+        "open",
+        "abandoned",
+        "breakdown",
+        "largest_cause",
+        "caveat",
+        "data_limits"
+      ],
+      "properties": {
+        "merged": { "$ref": "#/$defs/bucket" },
+        "open": { "$ref": "#/$defs/bucket" },
+        "abandoned": { "$ref": "#/$defs/bucket" },
+        "breakdown": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "broken_trunk_secs",
+            "queue_secs",
+            "ci_secs",
+            "repair_secs",
+            "review_secs"
+          ],
+          "properties": {
+            "broken_trunk_secs": { "$ref": "#/$defs/count" },
+            "queue_secs": { "$ref": "#/$defs/count" },
+            "ci_secs": { "$ref": "#/$defs/count" },
+            "repair_secs": { "$ref": "#/$defs/count" },
+            "review_secs": { "$ref": "#/$defs/count" }
+          }
+        },
+        "largest_cause": { "type": "string" },
+        "caveat": { "type": "string" },
+        "data_limits": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error"],
+      "properties": {
+        "error": { "type": "string" }
+      }
+    }
+  }
+}

@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
 
+const USAGE: &str = "Usage: sup classify --input FILE [--json]";
+
 pub(super) fn run(args: &[String]) -> ExitCode {
+    let has_json = args.iter().any(|arg| arg == "--json");
     let mut path = None;
     let mut json = false;
     let mut args = args.iter().map(String::as_str);
@@ -19,16 +22,16 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                     .next()
                     .filter(|arg| *arg == "-" || !arg.starts_with('-'));
                 if path.is_none() {
-                    return usage();
+                    return usage(has_json);
                 }
             }
             Some("--json") if !json => json = true,
             None => break,
-            _ => return usage(),
+            _ => return usage(has_json),
         }
     }
     let Some(path) = path else {
-        return usage();
+        return usage(has_json);
     };
     if path == "-" {
         return read_and_report(io::stdin().lock(), json);
@@ -39,8 +42,12 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     }
 }
 
-fn usage() -> ExitCode {
-    eprintln!("Usage: sup classify --input FILE [--json]");
+fn usage(json: bool) -> ExitCode {
+    if json {
+        emit_json("classify", false, &json!({ "error": USAGE }).to_string());
+    } else {
+        eprintln!("{USAGE}");
+    }
     ExitCode::from(EXIT_USAGE)
 }
 
