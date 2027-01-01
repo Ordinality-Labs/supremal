@@ -592,6 +592,7 @@ fn user_checkout_and_hooks_stay_byte_identical_and_hostile_hooks_never_run() {
     // 3. Trial merge on the managed mirror.
     let merge = reopened.trial_merge(&commit_a, &commit_b).unwrap();
     assert!(merge.result().clean);
+    drop(merge);
 
     // 4. Rehearsal on both the hostile dirty source repo and the managed mirror.
     let source_rehearsal = rehearse(
