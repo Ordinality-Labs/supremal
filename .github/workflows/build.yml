@@ -10,22 +10,12 @@ on:
 permissions:
   contents: read
 
-env:
-  RUSTUP_TOOLCHAIN: stable
-
 jobs:
   build:
     name: Build and test (${{ inputs.os }})
     runs-on: ${{ inputs.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Ensure stable Rust toolchain with rustfmt and clippy
-        shell: bash
-        run: |
-          if ! rustc --version; then
-            rustup toolchain install stable --profile minimal
-          fi
-          rustup component add rustfmt clippy
       - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: nextest@0.9.152
@@ -37,7 +27,7 @@ jobs:
       - run: cargo build --locked --workspace
       - name: Verify recorded landing baseline
         run: python -m unittest scripts.test_baseline_report -v
-      - run: cargo nextest run --locked --workspace --no-tests fail
+      - run: cargo nextest run --locked --workspace --no-tests fail --profile ${{ inputs.os == 'windows-latest' && 'ci-windows' || 'default' }}
       - name: Reproduce recorded failures in isolated containers
         if: inputs.os == 'ubuntu-latest'
         env:
