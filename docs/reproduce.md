@@ -68,6 +68,7 @@ The status and exit code are:
 | `different_failure` | 1 | Exit or signature differs |
 | `cannot_reproduce` | 2 | Missing runtime, image, tool, service, or resource limit |
 | `cannot_reproduce` | 64 | Invalid input or unavailable source revision |
+| `cannot_reproduce` | 74 | Unreadable recording file or local host/Git setup failure |
 
 `fix_verified` is always false. A reproduction is evidence from this local
 environment, not a replacement for CI evidence bound to the landing candidate.

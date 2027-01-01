@@ -111,3 +111,85 @@ fn wrapper_distinguishes_pass_wrong_failure_missing_tool_and_literal_signature()
     assert_eq!(output.status.code(), Some(3));
     assert!(!scratch.0.join("injected").exists());
 }
+
+#[test]
+fn sandbox_reason_names_are_stable_snake_case() {
+    let cases = [
+        (NotEvaluatedReason::Skipped, "skipped"),
+        (NotEvaluatedReason::Neutral, "neutral"),
+        (NotEvaluatedReason::Cancelled, "cancelled"),
+        (NotEvaluatedReason::Absent, "absent"),
+        (NotEvaluatedReason::TimedOut, "timed_out"),
+        (NotEvaluatedReason::MemoryLimit, "memory_limit"),
+        (NotEvaluatedReason::DiskLimit, "disk_limit"),
+        (NotEvaluatedReason::ProcessLimit, "process_limit"),
+        (NotEvaluatedReason::NetworkBlocked, "network_blocked"),
+        (
+            NotEvaluatedReason::SandboxUnavailable,
+            "sandbox_unavailable",
+        ),
+        (
+            NotEvaluatedReason::CheckerModifiedByChange,
+            "checker_modified_by_change",
+        ),
+        (NotEvaluatedReason::InputsChanged, "inputs_changed"),
+        (NotEvaluatedReason::UntrustedReporter, "untrusted_reporter"),
+    ];
+    for (variant, expected) in cases {
+        let actual = sandbox_reason_name(variant);
+        assert_eq!(actual, expected);
+        assert!(
+            actual.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "expected snake_case for {variant:?}, got {actual}"
+        );
+    }
+}
+
+#[test]
+fn reproduce_error_classifies_exit_codes_and_redacts_secrets() {
+    let synthetic_pat = format!("{}{}", "ghp_", "syntheticsecretvalue1234");
+    let usage = ReproduceError::invalid_input(format!("bad token {synthetic_pat}"));
+    assert_eq!(usage.exit_code(), EXIT_USAGE);
+    assert!(!usage.message().contains(&synthetic_pat));
+
+    let io_err = ReproduceError::unreadable("cannot open Bearer synthetic-token-value");
+    assert_eq!(io_err.exit_code(), EXIT_UNREADABLE);
+    assert!(!io_err.message().contains("synthetic-token-value"));
+}
+
+#[test]
+fn probe_and_cannot_reproduce_reasons_are_specific() {
+    assert_eq!(probe_failure_reason(false, &[]), None);
+    let arch_only = probe_failure_reason(true, &[]).unwrap();
+    assert!(arch_only.contains("architecture probe"));
+
+    let tools_only =
+        probe_failure_reason(false, &[String::from("python3"), String::from("rustc")]).unwrap();
+    assert!(tools_only.contains("python3"));
+    assert!(tools_only.contains("rustc"));
+
+    let both = probe_failure_reason(true, &[String::from("cargo")]).unwrap();
+    assert!(both.contains("architecture probe"));
+    assert!(both.contains("cargo"));
+
+    assert!(
+        cannot_reproduce_reason(Some(NotEvaluatedReason::TimedOut), None).contains("timed out")
+    );
+    assert!(
+        cannot_reproduce_reason(Some(NotEvaluatedReason::MemoryLimit), None).contains("memory")
+    );
+    assert!(cannot_reproduce_reason(Some(NotEvaluatedReason::DiskLimit), None).contains("disk"));
+    assert!(
+        cannot_reproduce_reason(Some(NotEvaluatedReason::ProcessLimit), None).contains("process")
+    );
+    assert!(
+        cannot_reproduce_reason(Some(NotEvaluatedReason::NetworkBlocked), None).contains("network")
+    );
+    assert!(
+        cannot_reproduce_reason(Some(NotEvaluatedReason::SandboxUnavailable), None)
+            .contains("sandbox runtime")
+    );
+    assert!(cannot_reproduce_reason(None, Some(3)).contains("unavailable"));
+    assert!(cannot_reproduce_reason(None, Some(99)).contains("unexpected status"));
+    assert!(cannot_reproduce_reason(None, None).contains("without an exit status"));
+}

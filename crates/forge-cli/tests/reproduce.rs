@@ -183,6 +183,81 @@ fn unavailable_runtime_or_image_and_external_services_are_explicit() {
 }
 
 #[test]
+fn unreadable_recording_invalid_json_and_mirror_failures_preserve_details_and_exit_codes() {
+    let fixture = Fixture::new();
+
+    // 1. Unreadable / missing recording file -> exit 74 with path and OS error detail.
+    let missing_input = fixture.0.join("does-not-exist.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["reproduce", "job-42", "--input"])
+        .arg(&missing_input)
+        .arg("--repo")
+        .arg(fixture.repo())
+        .args(["--image", "absent-test-image", "--json"])
+        .output()
+        .unwrap();
+    let result = data(&output, 74);
+    assert_eq!(result["status"], "cannot_reproduce");
+    let reason = result["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("does-not-exist.json"),
+        "expected missing path in reason, got: {reason}"
+    );
+    assert!(
+        reason.contains("cannot read job recording"),
+        "expected read failure prefix in reason, got: {reason}"
+    );
+
+    // 2. Invalid JSON recording -> exit 64 with serde_json parse details.
+    let bad_json = fixture.0.join("malformed.json");
+    fs::write(&bad_json, "{not valid json").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["reproduce", "job-42", "--input"])
+        .arg(&bad_json)
+        .arg("--repo")
+        .arg(fixture.repo())
+        .args(["--image", "absent-test-image", "--json"])
+        .output()
+        .unwrap();
+    let result = data(&output, 64);
+    assert_eq!(result["status"], "cannot_reproduce");
+    let reason = result["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("invalid job recording JSON"),
+        "expected invalid JSON prefix in reason, got: {reason}"
+    );
+    assert!(
+        reason.contains("line 1"),
+        "expected serde_json line detail in reason, got: {reason}"
+    );
+
+    // 3. Mirror failure (non-git repo directory) -> exit 74 with GitError cause.
+    let valid_input = fixture.0.join("valid.json");
+    fs::write(&valid_input, fixture.recording().to_string()).unwrap();
+    let not_a_repo = fixture.0.join("not-a-git-repo");
+    fs::create_dir(&not_a_repo).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["reproduce", "job-42", "--input"])
+        .arg(&valid_input)
+        .arg("--repo")
+        .arg(&not_a_repo)
+        .args(["--image", "absent-test-image", "--json"])
+        .output()
+        .unwrap();
+    let result = data(&output, 74);
+    assert_eq!(result["status"], "cannot_reproduce");
+    let reason = result["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("cannot prepare isolated local Git mirror"),
+        "expected mirror failure prefix in reason, got: {reason}"
+    );
+    assert!(
+        reason.contains("not-a-git-repo"),
+        "expected repo path in reason, got: {reason}"
+    );
+}
+
+#[test]
 #[ignore = "requires local Docker and scripts/reproduction/Dockerfile image"]
 fn live_recorded_failures_and_a_local_pass() {
     let image = std::env::var("SUP_REPRODUCTION_TEST_IMAGE")

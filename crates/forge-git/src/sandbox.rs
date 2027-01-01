@@ -1,6 +1,7 @@
 //! Local container execution for checks that may run candidate code.
 
 use std::env;
+use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -48,6 +49,135 @@ pub struct SandboxConfig {
     pub limits: SandboxLimits,
 }
 
+/// Typed error explaining why a local sandbox runtime or image could not be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxImageError {
+    Disabled,
+    UnsupportedPlatform(SandboxRuntime),
+    NoRuntimeFound,
+    RuntimeBinaryNotFound(SandboxRuntime),
+    ConfigSetupFailed {
+        runtime: SandboxRuntime,
+        detail: String,
+    },
+    RuntimeUnavailable {
+        runtime: SandboxRuntime,
+        detail: String,
+    },
+    UnsupportedRuntimeLimits {
+        runtime: SandboxRuntime,
+        detail: String,
+    },
+    ImageNotFound {
+        runtime: SandboxRuntime,
+        image: String,
+        detail: String,
+    },
+    ImageHasVolumes {
+        image: String,
+    },
+    NonLinuxImage {
+        image: String,
+        os: String,
+    },
+    InvalidImageId {
+        image: String,
+    },
+}
+
+fn runtime_name(runtime: SandboxRuntime) -> &'static str {
+    match runtime {
+        SandboxRuntime::Auto => "auto",
+        SandboxRuntime::Docker => "docker",
+        SandboxRuntime::Podman => "podman",
+        SandboxRuntime::Disabled => "disabled",
+    }
+}
+
+impl SandboxImageError {
+    fn specificity(&self) -> u8 {
+        match self {
+            Self::Disabled => 0,
+            Self::UnsupportedPlatform(_) => 1,
+            Self::NoRuntimeFound => 2,
+            Self::RuntimeBinaryNotFound(_) => 3,
+            Self::ConfigSetupFailed { .. } => 4,
+            Self::RuntimeUnavailable { .. } => 5,
+            Self::UnsupportedRuntimeLimits { .. } => 6,
+            Self::ImageNotFound { .. }
+            | Self::ImageHasVolumes { .. }
+            | Self::NonLinuxImage { .. }
+            | Self::InvalidImageId { .. } => 7,
+        }
+    }
+}
+
+impl fmt::Display for SandboxImageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => write!(f, "sandbox runtime is disabled"),
+            Self::UnsupportedPlatform(SandboxRuntime::Auto) => {
+                write!(
+                    f,
+                    "no supported local Linux container runtime is available on this platform"
+                )
+            }
+            Self::UnsupportedPlatform(runtime) => write!(
+                f,
+                "local sandbox runtime '{}' is not supported on this platform",
+                runtime_name(*runtime)
+            ),
+            Self::NoRuntimeFound => write!(
+                f,
+                "no supported local container runtime (docker or podman) found on PATH"
+            ),
+            Self::RuntimeBinaryNotFound(runtime) => write!(
+                f,
+                "container runtime binary '{}' not found on PATH",
+                runtime_name(*runtime)
+            ),
+            Self::ConfigSetupFailed { runtime, detail } => write!(
+                f,
+                "failed to prepare '{}' config directory: {detail}",
+                runtime_name(*runtime)
+            ),
+            Self::RuntimeUnavailable { runtime, detail } => write!(
+                f,
+                "{} daemon or runtime is unavailable: {detail}",
+                runtime_name(*runtime)
+            ),
+            Self::UnsupportedRuntimeLimits { runtime, detail } => write!(
+                f,
+                "{} runtime does not support required Linux cgroup memory and PID limits: {detail}",
+                runtime_name(*runtime)
+            ),
+            Self::ImageNotFound {
+                runtime,
+                image,
+                detail,
+            } => write!(
+                f,
+                "local image '{image}' is not available in {}: {detail}",
+                runtime_name(*runtime)
+            ),
+            Self::ImageHasVolumes { image } => write!(
+                f,
+                "local image '{image}' declares volumes, which are disallowed by the sandbox"
+            ),
+            Self::NonLinuxImage { image, os } => write!(
+                f,
+                "local image '{image}' targets '{os}', but the sandbox requires a linux image"
+            ),
+            Self::InvalidImageId { image } => write!(
+                f,
+                "local image '{image}' returned an invalid image ID from inspect"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SandboxImageError {}
+
 struct Engine {
     kind: SandboxRuntime,
     executable: PathBuf,
@@ -63,25 +193,31 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    fn new(kind: SandboxRuntime) -> Option<Self> {
+    fn new(kind: SandboxRuntime) -> Result<Self, SandboxImageError> {
         let name = match kind {
             SandboxRuntime::Docker if cfg!(windows) => "docker.exe",
             SandboxRuntime::Docker if cfg!(target_os = "linux") => "docker",
             SandboxRuntime::Podman if cfg!(target_os = "linux") => "podman",
-            _ => return None,
+            SandboxRuntime::Disabled => return Err(SandboxImageError::Disabled),
+            _ => return Err(SandboxImageError::UnsupportedPlatform(kind)),
         };
-        let executable = env::split_paths(&env::var_os("PATH")?)
+        let path_var = env::var_os("PATH").ok_or(SandboxImageError::RuntimeBinaryNotFound(kind))?;
+        let executable = env::split_paths(&path_var)
             .filter(|path| path.is_absolute())
             .map(|path| path.join(name))
-            .find(|path| path.is_file())?;
+            .find(|path| path.is_file())
+            .ok_or(SandboxImageError::RuntimeBinaryNotFound(kind))?;
         let docker_config = if kind == SandboxRuntime::Docker {
             let path = env::temp_dir().join(unique_name());
-            fs::create_dir(&path).ok()?;
+            fs::create_dir(&path).map_err(|err| SandboxImageError::ConfigSetupFailed {
+                runtime: kind,
+                detail: err.to_string(),
+            })?;
             Some(path)
         } else {
             None
         };
-        Some(Self {
+        Ok(Self {
             kind,
             executable,
             docker_config,
@@ -112,75 +248,174 @@ impl Engine {
         cmd
     }
 
-    fn control(&self, args: &[&str]) -> Option<String> {
-        run_cli(self.command().args(args), CONTROL_TIMEOUT)
-            .ok()
-            .map(|output| output.trim().to_owned())
+    fn control_result(&self, args: &[&str]) -> Result<String, CliError> {
+        run_cli(self.command().args(args), CONTROL_TIMEOUT).map(|output| output.trim().to_owned())
     }
 
-    fn available(&self) -> bool {
+    fn control(&self, args: &[&str]) -> Option<String> {
+        self.control_result(args).ok()
+    }
+
+    fn available(&self) -> Result<(), SandboxImageError> {
         match self.kind {
             SandboxRuntime::Docker => {
-                self.control(&[
-                    "info",
-                    "--format",
-                    "{{.OSType}} {{.MemoryLimit}} {{.SwapLimit}} {{.PidsLimit}}",
-                ])
-                .as_deref()
-                    == Some("linux true true true")
+                let info = self
+                    .control_result(&[
+                        "info",
+                        "--format",
+                        "{{.OSType}} {{.MemoryLimit}} {{.SwapLimit}} {{.PidsLimit}}",
+                    ])
+                    .map_err(|err| SandboxImageError::RuntimeUnavailable {
+                        runtime: self.kind,
+                        detail: err.describe(),
+                    })?;
+                parse_docker_info(&info)
             }
-            SandboxRuntime::Podman => self
-                .control(&[
-                    "info",
-                    "--format",
-                    "{{.Host.CgroupVersion}} {{range .Host.CgroupControllers}}{{.}} {{end}}",
-                ])
-                .is_some_and(|info| {
-                    let mut fields = info.split_whitespace();
-                    fields.next() == Some("v2") && {
-                        let controllers: Vec<_> = fields.collect();
-                        controllers.contains(&"memory") && controllers.contains(&"pids")
-                    }
-                }),
-            _ => false,
+            SandboxRuntime::Podman => {
+                let info = self
+                    .control_result(&[
+                        "info",
+                        "--format",
+                        "{{.Host.CgroupVersion}} {{range .Host.CgroupControllers}}{{.}} {{end}}",
+                    ])
+                    .map_err(|err| SandboxImageError::RuntimeUnavailable {
+                        runtime: self.kind,
+                        detail: err.describe(),
+                    })?;
+                parse_podman_info(&info)
+            }
+            SandboxRuntime::Disabled => Err(SandboxImageError::Disabled),
+            other => Err(SandboxImageError::UnsupportedPlatform(other)),
         }
     }
 
-    fn image_id(&self, image: &str) -> Option<String> {
+    fn image_id(&self, image: &str) -> Result<String, SandboxImageError> {
         let format = if self.kind == SandboxRuntime::Docker {
             "{{if index .Config \"Volumes\"}}volumes{{else}}empty{{end}} {{.Os}} {{.Id}}"
         } else {
             "{{if .Config.Volumes}}volumes{{else}}empty{{end}} {{.Os}} {{.Id}}"
         };
-        let info = self.control(&["image", "inspect", "--format", format, "--", image])?;
-        let mut fields = info.split_whitespace();
-        if fields.next()? != "empty" || fields.next()? != "linux" {
-            return None;
-        }
-        let id = fields.next()?;
-        let hex = id.strip_prefix("sha256:").unwrap_or(id);
-        (hex.len() == 64
-            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && fields.next().is_none())
-        .then(|| id.to_owned())
+        let info = self
+            .control_result(&["image", "inspect", "--format", format, "--", image])
+            .map_err(|err| SandboxImageError::ImageNotFound {
+                runtime: self.kind,
+                image: image.to_owned(),
+                detail: err.describe(),
+            })?;
+        parse_image_inspect(image, &info)
     }
 }
 
-fn local_engine(runtime: SandboxRuntime) -> Option<Engine> {
-    let kinds = match runtime {
-        SandboxRuntime::Auto => &[SandboxRuntime::Docker, SandboxRuntime::Podman][..],
-        SandboxRuntime::Disabled => &[],
-        _ => std::slice::from_ref(&runtime),
+fn parse_docker_info(info: &str) -> Result<(), SandboxImageError> {
+    if info == "linux true true true" {
+        return Ok(());
+    }
+    Err(SandboxImageError::UnsupportedRuntimeLimits {
+        runtime: SandboxRuntime::Docker,
+        detail: format!("expected 'linux true true true', got '{info}'"),
+    })
+}
+
+fn parse_podman_info(info: &str) -> Result<(), SandboxImageError> {
+    let mut fields = info.split_whitespace();
+    let version = fields.next();
+    let controllers: Vec<_> = fields.collect();
+    if version == Some("v2") && controllers.contains(&"memory") && controllers.contains(&"pids") {
+        return Ok(());
+    }
+    Err(SandboxImageError::UnsupportedRuntimeLimits {
+        runtime: SandboxRuntime::Podman,
+        detail: format!("expected cgroup v2 with memory and pids controllers, got '{info}'"),
+    })
+}
+
+fn parse_image_inspect(image: &str, info: &str) -> Result<String, SandboxImageError> {
+    let mut fields = info.split_whitespace();
+    let Some(volumes) = fields.next() else {
+        return Err(SandboxImageError::InvalidImageId {
+            image: image.to_owned(),
+        });
     };
-    kinds
+    let Some(os) = fields.next() else {
+        return Err(SandboxImageError::InvalidImageId {
+            image: image.to_owned(),
+        });
+    };
+    let Some(id) = fields.next() else {
+        return Err(SandboxImageError::InvalidImageId {
+            image: image.to_owned(),
+        });
+    };
+    if os != "linux" {
+        return Err(SandboxImageError::NonLinuxImage {
+            image: image.to_owned(),
+            os: os.to_owned(),
+        });
+    }
+    if volumes != "empty" {
+        return Err(SandboxImageError::ImageHasVolumes {
+            image: image.to_owned(),
+        });
+    }
+    let hex = id.strip_prefix("sha256:").unwrap_or(id);
+    if hex.len() == 64
+        && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && fields.next().is_none()
+    {
+        Ok(id.to_owned())
+    } else {
+        Err(SandboxImageError::InvalidImageId {
+            image: image.to_owned(),
+        })
+    }
+}
+
+fn select_auto_error(errors: Vec<SandboxImageError>) -> SandboxImageError {
+    if errors.is_empty() {
+        return SandboxImageError::NoRuntimeFound;
+    }
+    if errors
         .iter()
-        .filter_map(|kind| Engine::new(*kind))
-        .find(Engine::available)
+        .all(|err| matches!(err, SandboxImageError::RuntimeBinaryNotFound(_)))
+    {
+        return SandboxImageError::NoRuntimeFound;
+    }
+    if errors
+        .iter()
+        .all(|err| matches!(err, SandboxImageError::UnsupportedPlatform(_)))
+    {
+        return SandboxImageError::UnsupportedPlatform(SandboxRuntime::Auto);
+    }
+    errors
+        .into_iter()
+        .max_by_key(SandboxImageError::specificity)
+        .unwrap_or(SandboxImageError::NoRuntimeFound)
+}
+
+fn local_engine(runtime: SandboxRuntime) -> Result<Engine, SandboxImageError> {
+    match runtime {
+        SandboxRuntime::Disabled => Err(SandboxImageError::Disabled),
+        SandboxRuntime::Auto => {
+            let mut errors = Vec::new();
+            for kind in [SandboxRuntime::Docker, SandboxRuntime::Podman] {
+                match Engine::new(kind).and_then(|engine| engine.available().map(|()| engine)) {
+                    Ok(engine) => return Ok(engine),
+                    Err(err) => errors.push(err),
+                }
+            }
+            Err(select_auto_error(errors))
+        }
+        kind => {
+            let engine = Engine::new(kind)?;
+            engine.available()?;
+            Ok(engine)
+        }
+    }
 }
 
 /// Detect a local Linux container runtime able to apply memory and PID limits.
 pub fn probe_sandbox_runtime(runtime: SandboxRuntime) -> Option<SandboxRuntime> {
-    local_engine(runtime).map(|engine| engine.kind)
+    local_engine(runtime).ok().map(|engine| engine.kind)
 }
 
 /// Resolve one local image to immutable content before a multi-step operation.
@@ -188,9 +423,10 @@ pub fn probe_sandbox_runtime(runtime: SandboxRuntime) -> Option<SandboxRuntime> 
 pub fn resolve_local_sandbox_image(
     runtime: SandboxRuntime,
     image: &str,
-) -> Option<(SandboxRuntime, String)> {
+) -> Result<(SandboxRuntime, String), SandboxImageError> {
     let engine = local_engine(runtime)?;
-    Some((engine.kind, engine.image_id(image)?))
+    let image_id = engine.image_id(image)?;
+    Ok((engine.kind, image_id))
 }
 
 fn unique_name() -> String {
@@ -325,11 +561,13 @@ fn run_check(
             Some(diagnostic.to_owned()),
         )
     };
-    let Some(engine) = local_engine(config.runtime) else {
-        return unavailable("no supported local container runtime");
+    let engine = match local_engine(config.runtime) {
+        Ok(engine) => engine,
+        Err(error) => return unavailable(&error.to_string()),
     };
-    let Some(image_id) = engine.image_id(&config.image) else {
-        return unavailable("sandbox needs a local Linux image with no declared volumes");
+    let image_id = match engine.image_id(&config.image) {
+        Ok(image_id) => image_id,
+        Err(error) => return unavailable(&error.to_string()),
     };
     let name = unique_name();
     let Some(args) = build_container_args(
@@ -463,6 +701,16 @@ enum CliError {
     Timeout,
     Exit(ExitStatus),
     Failed,
+}
+
+impl CliError {
+    fn describe(&self) -> String {
+        match self {
+            Self::Timeout => String::from("command timed out"),
+            Self::Exit(status) => format!("command exited with {status}"),
+            Self::Failed => String::from("failed to invoke command"),
+        }
+    }
 }
 
 fn run_cli(cmd: &mut Command, timeout: Duration) -> Result<String, CliError> {
@@ -666,5 +914,108 @@ mod tests {
             }
         }
         assert_eq!(probe_sandbox_runtime(SandboxRuntime::Disabled), None);
+    }
+
+    #[test]
+    fn sandbox_image_errors_distinguish_runtime_and_image_failure_modes() {
+        assert_eq!(
+            resolve_local_sandbox_image(SandboxRuntime::Disabled, "img:latest"),
+            Err(SandboxImageError::Disabled)
+        );
+        assert!(SandboxImageError::Disabled.to_string().contains("disabled"));
+
+        assert_eq!(parse_docker_info("linux true true true"), Ok(()));
+        let docker_err = parse_docker_info("linux true false true").unwrap_err();
+        assert!(matches!(
+            docker_err,
+            SandboxImageError::UnsupportedRuntimeLimits {
+                runtime: SandboxRuntime::Docker,
+                ..
+            }
+        ));
+        assert!(docker_err.to_string().contains("cgroup"));
+
+        assert_eq!(parse_podman_info("v2 cpu memory pids"), Ok(()));
+        let podman_err = parse_podman_info("v1 memory pids").unwrap_err();
+        assert!(matches!(
+            podman_err,
+            SandboxImageError::UnsupportedRuntimeLimits {
+                runtime: SandboxRuntime::Podman,
+                ..
+            }
+        ));
+        assert!(parse_podman_info("v2 memory").is_err());
+
+        let valid_id = format!("sha256:{}", "a".repeat(64));
+        assert_eq!(
+            parse_image_inspect("img:latest", &format!("empty linux {valid_id}")),
+            Ok(valid_id.clone())
+        );
+        let volumes_err =
+            parse_image_inspect("img:latest", &format!("volumes linux {valid_id}")).unwrap_err();
+        assert_eq!(
+            volumes_err,
+            SandboxImageError::ImageHasVolumes {
+                image: String::from("img:latest"),
+            }
+        );
+        assert!(volumes_err.to_string().contains("volumes"));
+
+        let os_err =
+            parse_image_inspect("img:latest", &format!("empty windows {valid_id}")).unwrap_err();
+        assert_eq!(
+            os_err,
+            SandboxImageError::NonLinuxImage {
+                image: String::from("img:latest"),
+                os: String::from("windows"),
+            }
+        );
+        assert!(os_err.to_string().contains("windows"));
+
+        let invalid_id_err =
+            parse_image_inspect("img:latest", "empty linux not-a-sha").unwrap_err();
+        assert_eq!(
+            invalid_id_err,
+            SandboxImageError::InvalidImageId {
+                image: String::from("img:latest"),
+            }
+        );
+    }
+
+    #[test]
+    fn auto_runtime_selects_most_specific_error() {
+        assert_eq!(
+            select_auto_error(vec![
+                SandboxImageError::RuntimeBinaryNotFound(SandboxRuntime::Docker),
+                SandboxImageError::RuntimeBinaryNotFound(SandboxRuntime::Podman),
+            ]),
+            SandboxImageError::NoRuntimeFound
+        );
+        assert_eq!(
+            select_auto_error(vec![
+                SandboxImageError::UnsupportedPlatform(SandboxRuntime::Docker),
+                SandboxImageError::UnsupportedPlatform(SandboxRuntime::Podman),
+            ]),
+            SandboxImageError::UnsupportedPlatform(SandboxRuntime::Auto)
+        );
+        let daemon_err = SandboxImageError::RuntimeUnavailable {
+            runtime: SandboxRuntime::Docker,
+            detail: String::from("command exited with exit status: 1"),
+        };
+        assert_eq!(
+            select_auto_error(vec![
+                daemon_err.clone(),
+                SandboxImageError::RuntimeBinaryNotFound(SandboxRuntime::Podman),
+            ]),
+            daemon_err
+        );
+        let limits_err = SandboxImageError::UnsupportedRuntimeLimits {
+            runtime: SandboxRuntime::Podman,
+            detail: String::from("expected cgroup v2"),
+        };
+        assert_eq!(
+            select_auto_error(vec![daemon_err, limits_err.clone()]),
+            limits_err
+        );
     }
 }

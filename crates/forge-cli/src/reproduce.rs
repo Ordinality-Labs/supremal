@@ -8,6 +8,7 @@ use std::time::Duration;
 use forge_core::batch_rehearsal::CandidateCheckSpec;
 use forge_core::check_class::CheckClass;
 use forge_core::reproduce::{ReproductionOutcome, classify_wrapper_status};
+use forge_core::trunk::NotEvaluatedReason;
 use forge_git::sandbox::{
     SandboxConfig, SandboxLimits, SandboxRuntime, ScratchMode, resolve_local_sandbox_image,
     run_check_in_sandbox_with_status,
@@ -15,7 +16,9 @@ use forge_git::sandbox::{
 use forge_git::{ManagedMirror, TrunkCheckCommand, safe_git_command};
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
+use crate::{
+    EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
+};
 
 #[cfg(test)]
 #[path = "reproduce_tests.rs"]
@@ -114,71 +117,182 @@ struct Recording {
     secrets: Vec<String>,
 }
 
-fn string(value: &Value) -> Result<String, &'static str> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReproduceError {
+    InvalidInput(String),
+    Unreadable(String),
+}
+
+impl ReproduceError {
+    fn invalid_input(message: impl Into<String>) -> Self {
+        Self::InvalidInput(redact_secrets(&message.into()))
+    }
+
+    fn unreadable(message: impl Into<String>) -> Self {
+        Self::Unreadable(redact_secrets(&message.into()))
+    }
+
+    fn exit_code(&self) -> u8 {
+        match self {
+            Self::InvalidInput(_) => EXIT_USAGE,
+            Self::Unreadable(_) => EXIT_UNREADABLE,
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::InvalidInput(msg) | Self::Unreadable(msg) => msg,
+        }
+    }
+}
+
+fn sandbox_reason_name(reason: NotEvaluatedReason) -> &'static str {
+    match reason {
+        NotEvaluatedReason::Skipped => "skipped",
+        NotEvaluatedReason::Neutral => "neutral",
+        NotEvaluatedReason::Cancelled => "cancelled",
+        NotEvaluatedReason::Absent => "absent",
+        NotEvaluatedReason::TimedOut => "timed_out",
+        NotEvaluatedReason::MemoryLimit => "memory_limit",
+        NotEvaluatedReason::DiskLimit => "disk_limit",
+        NotEvaluatedReason::ProcessLimit => "process_limit",
+        NotEvaluatedReason::NetworkBlocked => "network_blocked",
+        NotEvaluatedReason::SandboxUnavailable => "sandbox_unavailable",
+        NotEvaluatedReason::CheckerModifiedByChange => "checker_modified_by_change",
+        NotEvaluatedReason::InputsChanged => "inputs_changed",
+        NotEvaluatedReason::UntrustedReporter => "untrusted_reporter",
+    }
+}
+
+fn probe_failure_reason(arch_failed: bool, unavailable_tools: &[String]) -> Option<String> {
+    match (arch_failed, unavailable_tools.is_empty()) {
+        (false, true) => None,
+        (true, true) => Some(String::from(
+            "architecture probe failed inside the selected sandbox image",
+        )),
+        (false, false) => Some(format!(
+            "required tool(s) unavailable in the selected sandbox image: {}",
+            unavailable_tools.join(", ")
+        )),
+        (true, false) => Some(format!(
+            "architecture probe failed and required tool(s) unavailable in the selected sandbox image: {}",
+            unavailable_tools.join(", ")
+        )),
+    }
+}
+
+fn cannot_reproduce_reason(reason: Option<NotEvaluatedReason>, status: Option<u8>) -> &'static str {
+    match (reason, status) {
+        (Some(NotEvaluatedReason::TimedOut), _) => "reproduction command timed out in the sandbox",
+        (Some(NotEvaluatedReason::MemoryLimit), _) => {
+            "reproduction command exceeded the sandbox memory limit"
+        }
+        (Some(NotEvaluatedReason::DiskLimit), _) => {
+            "reproduction command exceeded the sandbox disk limit"
+        }
+        (Some(NotEvaluatedReason::ProcessLimit), _) => {
+            "reproduction command exceeded the sandbox process limit"
+        }
+        (Some(NotEvaluatedReason::NetworkBlocked), _) => {
+            "reproduction command was blocked from network access in the sandbox"
+        }
+        (Some(NotEvaluatedReason::SandboxUnavailable), _) => {
+            "sandbox runtime failed during reproduction"
+        }
+        (Some(_), _) => "reproduction could not be evaluated in the sandbox",
+        (None, Some(3)) => {
+            "recorded command is unavailable or could not be executed in the sandbox"
+        }
+        (None, Some(_)) => "reproduction wrapper exited with an unexpected status",
+        (None, None) => "sandbox execution ended without an exit status",
+    }
+}
+
+fn string(value: &Value) -> Result<String, ReproduceError> {
     value
         .as_str()
         .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
         .map(String::from)
-        .ok_or("recording needs nonempty string fields")
+        .ok_or_else(|| ReproduceError::invalid_input("recording needs nonempty string fields"))
 }
 
-fn strings(value: &Value) -> Result<Vec<String>, &'static str> {
+fn strings(value: &Value) -> Result<Vec<String>, ReproduceError> {
     value
         .as_array()
-        .ok_or("recording needs an array")?
+        .ok_or_else(|| ReproduceError::invalid_input("recording needs an array"))?
         .iter()
         .map(string)
         .collect()
 }
 
 impl Recording {
-    fn load(path: &str, job: &str) -> Result<Self, &'static str> {
+    fn load(path: &str, job: &str) -> Result<Self, ReproduceError> {
         let mut raw = Vec::new();
         fs::File::open(path)
-            .map_err(|_| "cannot read job recording")?
+            .map_err(|err| {
+                ReproduceError::unreadable(format!("cannot read job recording '{path}': {err}"))
+            })?
             .take(1_048_577)
             .read_to_end(&mut raw)
-            .map_err(|_| "cannot read job recording")?;
+            .map_err(|err| {
+                ReproduceError::unreadable(format!("cannot read job recording '{path}': {err}"))
+            })?;
         if raw.len() > 1_048_576 {
-            return Err("job recording exceeds 1 MiB");
+            return Err(ReproduceError::invalid_input(format!(
+                "job recording '{path}' exceeds 1 MiB"
+            )));
         }
-        let value: Value =
-            serde_json::from_slice(&raw).map_err(|_| "invalid job recording JSON")?;
+        let value: Value = serde_json::from_slice(&raw).map_err(|err| {
+            ReproduceError::invalid_input(format!("invalid job recording JSON in '{path}': {err}"))
+        })?;
         if value["schema"] != "supremal.reproduction.v1" || value["job"] != job {
-            return Err("job or recording schema does not match");
+            return Err(ReproduceError::invalid_input(
+                "job or recording schema does not match",
+            ));
         }
         let commit = string(&value["commit"])?;
         let tree = string(&value["tree"])?;
         let oid = |s: &str| [40, 64].contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
         if !oid(&commit) || !oid(&tree) {
-            return Err("recording requires full commit and tree OIDs");
+            return Err(ReproduceError::invalid_input(
+                "recording requires full commit and tree OIDs",
+            ));
         }
         let command = strings(&value["command"])?;
         if command.is_empty() || command[0].starts_with('-') {
-            return Err("recording requires a command argument array");
+            return Err(ReproduceError::invalid_input(
+                "recording requires a command argument array",
+            ));
         }
         let signature = string(&value["signature"])?;
         if signature.contains(['\r', '\n']) {
-            return Err("signature must be one literal line");
+            return Err(ReproduceError::invalid_input(
+                "signature must be one literal line",
+            ));
         }
         let expected_exit = value["exit_code"]
             .as_u64()
             .filter(|n| (1..=125).contains(n))
-            .ok_or("recorded failure exit code must be between 1 and 125")?
-            as u8;
+            .ok_or_else(|| {
+                ReproduceError::invalid_input(
+                    "recorded failure exit code must be between 1 and 125",
+                )
+            })? as u8;
         let timeout = value["timeout_secs"]
             .as_u64()
             .filter(|n| (1..=3600).contains(n))
-            .ok_or("timeout_secs must be between 1 and 3600")?;
+            .ok_or_else(|| {
+                ReproduceError::invalid_input("timeout_secs must be between 1 and 3600")
+            })?;
         let env = &value["environment"];
         let tools = env["tools"]
             .as_array()
-            .ok_or("environment.tools must be an array")?
+            .ok_or_else(|| ReproduceError::invalid_input("environment.tools must be an array"))?
             .iter()
             .map(|tool| {
                 let program = string(&tool["program"])?;
                 if program.starts_with('-') {
-                    return Err("invalid tool program");
+                    return Err(ReproduceError::invalid_input("invalid tool program"));
                 }
                 Ok((
                     program,
@@ -186,7 +300,7 @@ impl Recording {
                     string(&tool["version"])?,
                 ))
             })
-            .collect::<Result<Vec<_>, &'static str>>()?;
+            .collect::<Result<Vec<_>, ReproduceError>>()?;
         let secrets = strings(&value["secrets"])?;
         for name in &secrets {
             if !name
@@ -205,9 +319,9 @@ impl Recording {
                 ]
                 .contains(&name.as_str())
             {
-                return Err(
+                return Err(ReproduceError::invalid_input(
                     "secret names must be uppercase environment identifiers, excluding runtime settings",
-                );
+                ));
             }
         }
         Ok(Self {
@@ -229,14 +343,19 @@ impl Recording {
 
 struct Scratch(PathBuf);
 impl Scratch {
-    fn new() -> Result<Self, &'static str> {
+    fn new() -> Result<Self, ReproduceError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "sup-reproduce-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir(&path).map_err(|_| "cannot create reproduction directory")?;
+        fs::create_dir(&path).map_err(|err| {
+            ReproduceError::unreadable(format!(
+                "cannot create reproduction directory '{}': {err}",
+                path.display()
+            ))
+        })?;
         Ok(Self(path))
     }
 }
@@ -246,7 +365,7 @@ impl Drop for Scratch {
     }
 }
 
-fn git_identity(repo: &Path, revision: &str, kind: &str) -> Result<String, &'static str> {
+fn git_identity(repo: &Path, revision: &str, kind: &str) -> Result<String, ReproduceError> {
     let out = safe_git_command(
         Some(repo),
         &["rev-parse", "--verify", &format!("{revision}^{{{kind}}}")],
@@ -254,13 +373,29 @@ fn git_identity(repo: &Path, revision: &str, kind: &str) -> Result<String, &'sta
         false,
     )
     .output()
-    .map_err(|_| "cannot run Git")?;
+    .map_err(|err| {
+        ReproduceError::unreadable(format!("cannot run Git in '{}': {err}", repo.display()))
+    })?;
     if !out.status.success() {
-        return Err("recorded revision is not available locally");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        let message = if detail.is_empty() {
+            format!(
+                "recorded {kind} '{revision}' is not available locally (git exited with {})",
+                out.status
+            )
+        } else {
+            format!("recorded {kind} '{revision}' is not available locally: {detail}")
+        };
+        return Err(ReproduceError::invalid_input(message));
     }
     String::from_utf8(out.stdout)
         .map(|s| s.trim().to_owned())
-        .map_err(|_| "invalid Git response")
+        .map_err(|err| {
+            ReproduceError::unreadable(format!(
+                "invalid UTF-8 in Git response for {kind} '{revision}': {err}"
+            ))
+        })
 }
 
 fn check(script: &str, args: Vec<String>, timeout: u64) -> TrunkCheckCommand {
@@ -296,29 +431,41 @@ fn sanitize(value: &mut Value) {
     }
 }
 
-fn preflight(plan: &Value) -> Result<(), &'static str> {
+fn preflight(plan: &Value) -> Result<(), ReproduceError> {
     let mut stderr = std::io::stderr().lock();
     writeln!(
         stderr,
         "Reproduction preflight (before job execution):\n{plan:#}"
     )
     .and_then(|_| stderr.flush())
-    .map_err(|_| "cannot write reproduction preflight")
+    .map_err(|err| {
+        ReproduceError::unreadable(format!("cannot write reproduction preflight: {err}"))
+    })
 }
 
-fn execute(options: &Options<'_>) -> Result<(u8, Value), &'static str> {
+fn execute(options: &Options<'_>) -> Result<(u8, Value), ReproduceError> {
     let recording = Recording::load(options.input, options.job)?;
     let scratch = Scratch::new()?;
     let mirror = ManagedMirror::ensure_from_local(scratch.0.join("git"), "job", options.repo)
-        .map_err(|_| "cannot prepare isolated local Git mirror")?;
+        .map_err(|err| {
+            ReproduceError::unreadable(format!(
+                "cannot prepare isolated local Git mirror for '{}': {err}",
+                options.repo
+            ))
+        })?;
     let commit = git_identity(mirror.mirror_dir(), &recording.commit, "commit")?;
     let tree = git_identity(mirror.mirror_dir(), &commit, "tree")?;
     if tree != recording.tree {
-        return Err("recorded tree does not match the commit");
+        return Err(ReproduceError::invalid_input(format!(
+            "recorded tree '{}' does not match commit '{commit}' (actual tree '{tree}')",
+            recording.tree
+        )));
     }
-    let checkout = mirror
-        .create_worktree(&commit)
-        .map_err(|_| "cannot prepare exact checkout")?;
+    let checkout = mirror.create_worktree(&commit).map_err(|err| {
+        ReproduceError::unreadable(format!(
+            "cannot prepare exact checkout for commit '{commit}': {err}"
+        ))
+    })?;
     let mut config = SandboxConfig {
         runtime: SandboxRuntime::Auto,
         image: options.image.into(),
@@ -357,11 +504,14 @@ fn execute(options: &Options<'_>) -> Result<(u8, Value), &'static str> {
         preflight(&plan)?;
         return Ok((EXIT_INCOMPLETE, plan));
     }
-    let Some((runtime, image)) = resolve_local_sandbox_image(config.runtime, &config.image) else {
-        plan["status"] = json!("cannot_reproduce");
-        plan["reason"] = json!("sandbox or selected local image unavailable");
-        preflight(&plan)?;
-        return Ok((EXIT_INCOMPLETE, plan));
+    let (runtime, image) = match resolve_local_sandbox_image(config.runtime, &config.image) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            plan["status"] = json!("cannot_reproduce");
+            plan["reason"] = json!(redact_secrets(&error.to_string()));
+            preflight(&plan)?;
+            return Ok((EXIT_INCOMPLETE, plan));
+        }
     };
     config.runtime = runtime;
     config.image = image;
@@ -383,7 +533,8 @@ fn execute(options: &Options<'_>) -> Result<(u8, Value), &'static str> {
         ScratchMode::DataOnly,
     );
     plan["differences"][1]["diagnostic"] =
-        json!(arch_result.diagnostic.map(|s| redact_secrets(&s)));
+        json!(arch_result.diagnostic.as_deref().map(redact_secrets));
+    plan["differences"][1]["sandbox_reason"] = json!(arch_result.reason.map(sandbox_reason_name));
     plan["differences"][1]["matches"] = match arch_status {
         Some(0) => json!(true),
         Some(1) => json!(false),
@@ -392,7 +543,7 @@ fn execute(options: &Options<'_>) -> Result<(u8, Value), &'static str> {
     for (i, (program, version_args, version)) in recording.tools.iter().enumerate() {
         let mut args = vec![literal(version), program.clone()];
         args.extend(version_args.iter().cloned());
-        let (_, status) = run_check_in_sandbox_with_status(
+        let (tool_result, status) = run_check_in_sandbox_with_status(
             &config,
             &check(VERSION_PROBE, args, 10),
             checkout.path(),
@@ -404,18 +555,22 @@ fn execute(options: &Options<'_>) -> Result<(u8, Value), &'static str> {
             Some(1) => "different_version",
             _ => "unavailable",
         });
+        plan["tools"][i]["diagnostic"] =
+            json!(tool_result.diagnostic.as_deref().map(redact_secrets));
+        plan["tools"][i]["sandbox_reason"] = json!(tool_result.reason.map(sandbox_reason_name));
     }
     preflight(&plan)?;
-    if !matches!(arch_status, Some(0 | 1))
-        || plan["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["status"] == "unavailable")
-    {
+    let arch_failed = !matches!(arch_status, Some(0 | 1));
+    let unavailable_tools: Vec<String> = plan["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["status"] == "unavailable")
+        .filter_map(|t| t["program"].as_str().map(str::to_owned))
+        .collect();
+    if let Some(reason) = probe_failure_reason(arch_failed, &unavailable_tools) {
         plan["status"] = json!("cannot_reproduce");
-        plan["reason"] =
-            json!("sandbox, selected image, architecture probe, or required tool unavailable");
+        plan["reason"] = json!(redact_secrets(&reason));
         return Ok((EXIT_INCOMPLETE, plan));
     }
     let mut args = vec![
@@ -451,12 +606,13 @@ fn execute(options: &Options<'_>) -> Result<(u8, Value), &'static str> {
         ReproductionOutcome::CannotReproduce => (
             EXIT_INCOMPLETE,
             "cannot_reproduce",
-            "command unavailable, runtime failure, or resource limit",
+            cannot_reproduce_reason(result.reason, status),
         ),
     };
     plan["status"] = json!(outcome);
     plan["reason"] = json!(reason);
-    plan["sandbox_reason"] = json!(result.reason.map(|r| format!("{r:?}")));
+    plan["diagnostic"] = json!(result.diagnostic.as_deref().map(redact_secrets));
+    plan["sandbox_reason"] = json!(result.reason.map(sandbox_reason_name));
     Ok((exit, plan))
 }
 
@@ -468,8 +624,12 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     let (exit, data) = match execute(&options) {
         Ok(result) => result,
         Err(error) => (
-            EXIT_USAGE,
-            json!({"status":"cannot_reproduce", "reason":error, "fix_verified":false}),
+            error.exit_code(),
+            json!({
+                "status": "cannot_reproduce",
+                "reason": error.message(),
+                "fix_verified": false,
+            }),
         ),
     };
     if options.json {
