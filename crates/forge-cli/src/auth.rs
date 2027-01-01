@@ -70,7 +70,10 @@ pub fn run(args: &[String]) -> ExitCode {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("SUP_STORE_PATH").map(PathBuf::from))
         .unwrap_or_else(|| DEFAULT_STORE_PATH.into());
-    let mut secrets = OsCredentialStore;
+    let mut secrets = match OsCredentialStore::new() {
+        Ok(secrets) => secrets,
+        Err(err) => return failure(&err),
+    };
     let mut http = CurlOAuthTransport;
     let result = match command.as_str() {
         "login" => {

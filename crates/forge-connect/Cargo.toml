@@ -9,6 +9,7 @@ repository.workspace = true
 forge-core = { path = "../forge-core" }
 forge-git = { path = "../forge-git" }
 forge-store = { path = "../forge-store" }
+getrandom = "=0.4.3"
 regex = "=1.12.2"
 serde_json = "=1.0.158"
 

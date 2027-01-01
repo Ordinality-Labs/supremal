@@ -518,11 +518,231 @@ fn signing_in_again_reuses_the_reference_even_when_deleting_it_would_fail() {
 #[test]
 fn windows_credential_manager_round_trips_a_generic_credential() {
     let id = format!("cred_{}", loopback::random_id().unwrap());
-    let mut store = OsCredentialStore;
+    let mut store = OsCredentialStore::new().unwrap();
     let data = SecretString::new("sample credential".to_owned());
     store.put(&id, &data).unwrap();
     let loaded = store.get(&id);
     store.delete(&id).unwrap();
     assert_eq!(loaded.unwrap(), data);
     assert!(matches!(store.get(&id), Err(AuthError::SecretMissing)));
+}
+
+#[test]
+fn os_credential_store_delegates_round_trip_missing_and_error_mapping() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use crate::SystemSecretStore;
+    use crate::credentials::{OAUTH_SERVICE, SecretBackend, unavailable};
+
+    #[derive(Default)]
+    struct MockBackend {
+        entries: Mutex<BTreeMap<(String, String), String>>,
+        fail_with: Mutex<Option<StoreError>>,
+    }
+
+    impl SecretBackend for MockBackend {
+        fn load_secret(&self, service: &str, key: &str) -> Result<Option<String>, StoreError> {
+            if let Some(err) = self.fail_with.lock().unwrap().take() {
+                return Err(err);
+            }
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .get(&(service.to_owned(), key.to_owned()))
+                .cloned())
+        }
+
+        fn store_secret(
+            &self,
+            service: &str,
+            _label: &str,
+            key: &str,
+            token: &str,
+        ) -> Result<(), StoreError> {
+            if let Some(err) = self.fail_with.lock().unwrap().take() {
+                return Err(err);
+            }
+            self.entries
+                .lock()
+                .unwrap()
+                .insert((service.to_owned(), key.to_owned()), token.to_owned());
+            Ok(())
+        }
+
+        fn delete_secret(&self, service: &str, key: &str) -> Result<(), StoreError> {
+            if let Some(err) = self.fail_with.lock().unwrap().take() {
+                return Err(err);
+            }
+            self.entries
+                .lock()
+                .unwrap()
+                .remove(&(service.to_owned(), key.to_owned()));
+            Ok(())
+        }
+    }
+
+    let backend = Arc::new(MockBackend::default());
+    let system =
+        SystemSecretStore::with_backend(OAUTH_SERVICE, "Supremal OAuth", Arc::clone(&backend) as _)
+            .unwrap();
+    let mut store = OsCredentialStore::with_store(system);
+    let credential_id = format!("cred_{}", loopback::random_id().unwrap());
+    let payload = SecretString::new(format!("github\nhttps://github.com\ncid\n{ACCESS}\n\n-"));
+
+    // Invalid credential reference IDs are rejected before calling the backend.
+    assert!(matches!(
+        store.get("invalid-id"),
+        Err(AuthError::StoreFailure)
+    ));
+    assert!(matches!(
+        store.put("invalid-id", &payload),
+        Err(AuthError::StoreFailure)
+    ));
+    assert!(matches!(
+        store.delete("invalid-id"),
+        Err(AuthError::StoreFailure)
+    ));
+
+    // Missing entry maps None to AuthError::SecretMissing.
+    assert!(matches!(
+        store.get(&credential_id),
+        Err(AuthError::SecretMissing)
+    ));
+
+    // Round-trip put / get / delete under the OAuth service namespace.
+    store.put(&credential_id, &payload).unwrap();
+    assert!(
+        backend
+            .entries
+            .lock()
+            .unwrap()
+            .contains_key(&(OAUTH_SERVICE.to_owned(), credential_id.clone()))
+    );
+    assert_eq!(store.get(&credential_id).unwrap(), payload);
+    store.delete(&credential_id).unwrap();
+    assert!(matches!(
+        store.get(&credential_id),
+        Err(AuthError::SecretMissing)
+    ));
+
+    // Empty stored payload maps to AuthError::StoreFailure.
+    backend.entries.lock().unwrap().insert(
+        (OAUTH_SERVICE.to_owned(), credential_id.clone()),
+        String::new(),
+    );
+    assert!(matches!(
+        store.get(&credential_id),
+        Err(AuthError::StoreFailure)
+    ));
+
+    // Backend unavailable errors map to AuthError::StoreUnavailable.
+    *backend.fail_with.lock().unwrap() = Some(unavailable());
+    assert!(matches!(
+        store.get(&credential_id),
+        Err(AuthError::StoreUnavailable)
+    ));
+    *backend.fail_with.lock().unwrap() = Some(unavailable());
+    assert!(matches!(
+        store.put(&credential_id, &payload),
+        Err(AuthError::StoreUnavailable)
+    ));
+    *backend.fail_with.lock().unwrap() = Some(unavailable());
+    assert!(matches!(
+        store.delete(&credential_id),
+        Err(AuthError::StoreUnavailable)
+    ));
+
+    // Invalid input (e.g. non-UTF8) maps to AuthError::StoreFailure.
+    *backend.fail_with.lock().unwrap() = Some(StoreError::InvalidInput("corrupt".into()));
+    assert!(matches!(
+        store.get(&credential_id),
+        Err(AuthError::StoreFailure)
+    ));
+}
+
+#[test]
+fn os_credential_store_new_preserves_platform_backend_name() {
+    let store = OsCredentialStore::new().unwrap();
+    #[cfg(target_os = "windows")]
+    assert_eq!(store.backend(), "windows-credential-manager");
+    #[cfg(target_os = "macos")]
+    assert_eq!(store.backend(), "macos-keychain");
+    #[cfg(target_os = "linux")]
+    assert_eq!(store.backend(), "secret-service");
+}
+
+#[test]
+fn os_credential_store_maps_secret_tool_verification_failure_and_missing_token_flow() {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use crate::SystemSecretStore;
+    use crate::credentials::OAUTH_SERVICE;
+    use crate::credentials::secret_tool::{CommandOutput, SecretToolBackend, SecretToolRunner};
+
+    struct ScriptedRunner(Mutex<VecDeque<Result<CommandOutput, StoreError>>>);
+
+    impl SecretToolRunner for ScriptedRunner {
+        fn run(&self, _args: &[&str], _stdin: Option<&[u8]>) -> Result<CommandOutput, StoreError> {
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted command output")
+        }
+    }
+
+    let runner = Arc::new(ScriptedRunner(Mutex::new(VecDeque::from([
+        // lookup returns exit 1 with empty stderr -> SecretMissing -> CredentialStatus::Missing
+        Ok(CommandOutput {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }),
+        // clear succeeds, but search --all still finds an item -> StoreUnavailable
+        Ok(CommandOutput {
+            code: Some(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }),
+        Ok(CommandOutput {
+            code: Some(0),
+            stdout: b"[/org/freedesktop/secrets/item/9]\n".to_vec(),
+            stderr: Vec::new(),
+        }),
+    ]))));
+    let system = SystemSecretStore::with_backend(
+        OAUTH_SERVICE,
+        "Supremal OAuth",
+        Arc::new(SecretToolBackend::new(runner)),
+    )
+    .unwrap();
+    let mut store = OsCredentialStore::with_store(system);
+    let credential_id = format!("cred_{}", loopback::random_id().unwrap());
+    let mut row = CredentialRef {
+        id: credential_id.clone(),
+        provider: Provider::GitHub,
+        instance: "https://github.com".to_owned(),
+        provider_user_id: "42".to_owned(),
+        login: "octocat".to_owned(),
+        scopes: "read:user".to_owned(),
+        store_backend: store.backend().to_owned(),
+        status: CredentialStatus::Active,
+        expires_at_ms: None,
+        created_at_ms: 1000,
+        updated_at_ms: 1000,
+    };
+    let mut http = Script::default();
+    let clock = Clock::default();
+
+    let token = ensure_valid_token(&mut row, &mut http, &mut store, &clock).unwrap();
+    assert!(token.is_none());
+    assert_eq!(row.status, CredentialStatus::Missing);
+
+    assert!(matches!(
+        store.delete(&credential_id),
+        Err(AuthError::StoreUnavailable)
+    ));
 }

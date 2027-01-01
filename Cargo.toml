@@ -15,5 +15,8 @@ edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/Ordinality-Labs/supremal"
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [workspace.lints.clippy]
 disallowed_methods = "deny"

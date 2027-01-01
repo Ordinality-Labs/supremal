@@ -181,6 +181,7 @@ dependencies = [
  "forge-core",
  "forge-git",
  "forge-store",
+ "getrandom",
  "keyring",
  "regex",
  "serde_json",
