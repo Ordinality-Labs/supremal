@@ -946,6 +946,7 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
     let anon_args = args_of(&anon);
     assert!(anon_args.contains(&"credential.helper=".to_owned()));
     assert!(!anon_args.contains(&"credential.helper=!gh auth git-credential".to_owned()));
+    assert!(anon_args.contains(&"core.alternateRefsCommand=".to_owned()));
     assert!(anon_args.contains(&"core.fsmonitor=false".to_owned()));
     assert!(anon_args.contains(&"submodule.recurse=false".to_owned()));
     let anon_envs = env_map(&anon);
@@ -956,6 +957,26 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
     assert_eq!(
         anon_envs.get("GIT_TERMINAL_PROMPT"),
         Some(&Some("0".to_owned()))
+    );
+    assert_eq!(
+        anon_envs.get("GIT_OPTIONAL_LOCKS"),
+        Some(&Some("0".to_owned()))
+    );
+    assert_eq!(
+        anon_envs.get("GIT_NO_LAZY_FETCH"),
+        Some(&Some("1".to_owned()))
+    );
+    assert_eq!(
+        anon_envs.get("GIT_NO_REPLACE_OBJECTS"),
+        Some(&Some("1".to_owned()))
+    );
+    assert_eq!(
+        anon_envs.get("GIT_ATTR_NOSYSTEM"),
+        Some(&Some("1".to_owned()))
+    );
+    assert_eq!(
+        anon_envs.get("GIT_ALLOW_PROTOCOL"),
+        Some(&Some(String::new()))
     );
     assert_eq!(anon_envs.get("GH_TOKEN"), Some(&None));
     assert_eq!(anon_envs.get("GITHUB_TOKEN"), Some(&None));
@@ -968,9 +989,14 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
     let inherit_args = args_of(&inherit);
     assert!(inherit_args.contains(&"credential.helper=".to_owned()));
     assert!(!inherit_args.contains(&"credential.helper=!gh auth git-credential".to_owned()));
+    assert!(inherit_args.contains(&"core.alternateRefsCommand=".to_owned()));
     let inherit_envs = env_map(&inherit);
     assert!(!inherit_envs.contains_key("GH_TOKEN"));
     assert!(!inherit_envs.contains_key("GITHUB_TOKEN"));
+    assert_eq!(
+        inherit_envs.get("GIT_ALLOW_PROTOCOL"),
+        Some(&Some("https".to_owned()))
+    );
 
     // GhCli without explicit config_dir enables the gh credential helper and keeps hardening.
     let gh_default = safe_git_command_with_auth(
@@ -989,6 +1015,7 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
         .position(|a| a == "credential.helper=!gh auth git-credential")
         .expect("gh credential helper must be configured");
     assert!(reset_pos < gh_pos);
+    assert!(gh_default_args.contains(&"core.alternateRefsCommand=".to_owned()));
     assert!(gh_default_args.contains(&"filter.lfs.clean=".to_owned()));
     assert!(gh_default_args.contains(&"submodule.recurse=false".to_owned()));
     let gh_default_envs = env_map(&gh_default);
@@ -997,6 +1024,10 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
         Some(&Some("1".to_owned()))
     );
     assert!(gh_default_envs.contains_key("GIT_CONFIG_GLOBAL"));
+    assert_eq!(
+        gh_default_envs.get("GIT_ALLOW_PROTOCOL"),
+        Some(&Some("https".to_owned()))
+    );
     assert!(!gh_default_envs.contains_key("GH_CONFIG_DIR"));
     assert_eq!(gh_default_envs.get("GIT_ASKPASS"), Some(&None));
     assert_eq!(gh_default_envs.get("SSH_ASKPASS"), Some(&None));

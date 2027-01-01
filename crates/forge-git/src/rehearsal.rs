@@ -499,6 +499,7 @@ fn run_trusted_check(
     let args: Vec<String> = cfg.args.iter().map(|a| substitute_arg(a)).collect();
 
     let mut cmd = Command::new(&program);
+    crate::strip_git_env(&mut cmd);
     cmd.args(&args)
         .current_dir(tool_dir)
         .stdin(Stdio::null())
@@ -507,7 +508,10 @@ fn run_trusted_check(
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
         .env_remove("GIT_ASKPASS")
-        .env_remove("SSH_ASKPASS");
+        .env_remove("SSH_ASKPASS")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,

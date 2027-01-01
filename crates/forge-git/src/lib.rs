@@ -146,7 +146,7 @@ impl ManagedMirror {
             let source_objects = common_dir.join("objects");
             remove_dir_force(&mirror_dir)?;
 
-            let out = run_git(
+            let mut clone_cmd = safe_git_command(
                 None,
                 &[
                     "clone",
@@ -159,8 +159,10 @@ impl ManagedMirror {
                     &mirror_dir.to_string_lossy(),
                 ],
                 None,
-                true,
-            )?;
+                false,
+            );
+            clone_cmd.env("GIT_ALLOW_PROTOCOL", "file");
+            let out = clone_cmd.output()?;
             if !out.status.success() {
                 return Err(GitError::CommandFailed {
                     args: vec!["clone".to_owned(), "--mirror".to_owned()],
@@ -178,7 +180,7 @@ impl ManagedMirror {
                 )?;
             }
         } else {
-            let out = run_git(
+            let mut fetch_cmd = safe_git_command(
                 Some(&mirror_dir),
                 &[
                     "fetch",
@@ -191,7 +193,9 @@ impl ManagedMirror {
                 ],
                 None,
                 false,
-            )?;
+            );
+            fetch_cmd.env("GIT_ALLOW_PROTOCOL", "file");
+            let out = fetch_cmd.output()?;
             if !out.status.success() {
                 return Err(GitError::CommandFailed {
                     args: vec!["fetch".to_owned()],
@@ -509,6 +513,9 @@ impl ManagedMirror {
         args.extend(["fetch", "--no-tags", "--no-auto-maintenance", "--", remote]);
         args.extend(refspecs.iter().map(String::as_str));
         let mut cmd = safe_git_command_with_auth(Some(&self.mirror_dir), &args, None, auth);
+        if matches!(auth, RemoteAuth::Anonymous) {
+            cmd.env("GIT_ALLOW_PROTOCOL", "file:https");
+        }
         cmd.env("LC_ALL", "C");
         cmd.output().map_err(GitError::from)
     }
@@ -652,6 +659,18 @@ fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
+pub(crate) fn strip_git_env(cmd: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 /// Build a hardened `git` command with hooks, filters, external diff tools,
 /// fsmonitor, and submodule recursion disabled, and credentials stripped unless
 /// `allow_credentials` is true.
@@ -686,6 +705,8 @@ pub fn safe_git_command_with_auth(
         "-c",
         &format!("core.hooksPath={}", null_device()),
         "-c",
+        "core.alternateRefsCommand=",
+        "-c",
         "core.fsmonitor=false",
         "-c",
         "core.untrackedCache=false",
@@ -715,11 +736,14 @@ pub fn safe_git_command_with_auth(
     }
     cmd.args(args);
 
+    strip_git_env(&mut cmd);
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.env("GIT_CONFIG_GLOBAL", null_device());
     cmd.env("GIT_TERMINAL_PROMPT", "0");
-    cmd.env_remove("GIT_DIR");
-    cmd.env_remove("GIT_WORK_TREE");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd.env("GIT_ATTR_NOSYSTEM", "1");
 
     match auth {
         RemoteAuth::Anonymous => {
@@ -728,11 +752,15 @@ pub fn safe_git_command_with_auth(
             cmd.env_remove("GH_CONFIG_DIR");
             cmd.env_remove("GIT_ASKPASS");
             cmd.env_remove("SSH_ASKPASS");
+            cmd.env("GIT_ALLOW_PROTOCOL", "");
         }
-        RemoteAuth::InheritEnv => {}
+        RemoteAuth::InheritEnv => {
+            cmd.env("GIT_ALLOW_PROTOCOL", "https");
+        }
         RemoteAuth::GhCli { config_dir } => {
             cmd.env_remove("GIT_ASKPASS");
             cmd.env_remove("SSH_ASKPASS");
+            cmd.env("GIT_ALLOW_PROTOCOL", "https");
             if let Some(dir) = config_dir {
                 cmd.env("GH_CONFIG_DIR", dir);
                 cmd.env_remove("GH_TOKEN");

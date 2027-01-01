@@ -938,6 +938,7 @@ mod tests {
 
         fn git(path: &Path, args: &[&str]) -> String {
             let out = safe_git_command(Some(path), args, None, false)
+                .env("GIT_ALLOW_PROTOCOL", "file")
                 .output()
                 .unwrap();
             assert!(

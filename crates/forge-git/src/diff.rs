@@ -182,10 +182,7 @@ pub fn read_derived_config(repo: &Path, revision: &str) -> Result<DerivedFileCon
 }
 
 fn git(repo: &Path, args: &[&str]) -> Command {
-    let mut cmd = safe_git_command(Some(repo), args, None, false);
-    cmd.env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "");
-    cmd
+    safe_git_command(Some(repo), args, None, false)
 }
 
 fn checked(args: &[&str], output: Output) -> Result<Vec<u8>, DiffError> {

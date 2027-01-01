@@ -31,6 +31,7 @@ impl Repo {
     fn fixture(&self, standalone: bool) -> [String; 3] {
         let git = |args: &[&str]| {
             let output = forge_git::safe_git_command(Some(&self.0), args, None, false)
+                .env("GIT_ALLOW_PROTOCOL", "file")
                 .output()
                 .unwrap();
             assert!(

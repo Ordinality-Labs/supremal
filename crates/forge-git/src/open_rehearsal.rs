@@ -409,21 +409,12 @@ impl Repository {
     }
 
     fn command(&self, args: &[&str]) -> std::process::Command {
-        let mut command = safe_git_command(
+        safe_git_command(
             Some(&self.scratch.path),
             args,
             Some((&self.scratch.path.join("objects"), &self.alternate)),
             false,
-        );
-        command
-            .env_remove("GIT_NAMESPACE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_ATTR_NOSYSTEM", "1")
-            .env_remove("GIT_ATTR_SOURCE");
-        command
+        )
     }
 
     fn merge<'a>(
