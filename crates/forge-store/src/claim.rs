@@ -123,7 +123,7 @@ impl ClaimStore {
         let expires_at_ms = expiry.min(authorize_agent(actor, &work, record, now)?);
         let held = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM claims WHERE scope = ?1 AND repository = ?2
-             AND target = ?3 AND expires_at_ms > ?4
+             AND lower(trim(target, char(9, 10, 11, 12, 13, 32))) = ?3 AND expires_at_ms > ?4
              AND (scope = 'incident' OR (owner = ?5 AND owner_role = 'agent')))",
             params![
                 work.scope.as_str(),
@@ -134,21 +134,22 @@ impl ClaimStore {
             ],
             |row| row.get(0),
         )?;
-        let (active_repairs, attempts) =
-            if work.scope == Scope::Incident {
-                let active = tx.query_row(
-                    "SELECT count(*) FROM claims WHERE scope = 'incident' AND expires_at_ms > ?1",
-                    [now],
-                    |row| row.get(0),
-                )?;
-                let attempts = tx.query_row(
-                "SELECT attempts FROM incident_attempts WHERE repository = ?1 AND target = ?2",
-                params![work.repository, work.target], |row| row.get(0),
-            ).optional()?.unwrap_or(0);
-                (active, attempts)
-            } else {
-                (0, 0)
-            };
+        let (active_repairs, attempts) = if work.scope == Scope::Incident {
+            let active = tx.query_row(
+                "SELECT count(*) FROM claims WHERE scope = 'incident' AND expires_at_ms > ?1",
+                [now],
+                |row| row.get(0),
+            )?;
+            let attempts: i64 = tx.query_row(
+                "SELECT COALESCE(SUM(attempts), 0) FROM incident_attempts
+                 WHERE repository = ?1 AND lower(trim(target, char(9, 10, 11, 12, 13, 32))) = ?2",
+                params![work.repository, work.target],
+                |row| row.get(0),
+            )?;
+            (active, u32::try_from(attempts.max(0)).unwrap_or(u32::MAX))
+        } else {
+            (0, 0)
+        };
         check_claim_limits(work.scope, held, active_repairs, attempts)?;
         tx.execute(
             "INSERT INTO claims (scope, repository, target, owner, owner_role, delegation_id,
@@ -555,6 +556,75 @@ mod tests {
         store.release(b, second.id, || 5).unwrap();
         assert!(matches!(
             store.claim(a, &upper, &da, 10, || 6),
+            Err(ClaimError::Refused(Refusal::IncidentAttemptLimit))
+        ));
+    }
+
+    #[test]
+    fn legacy_target_spelling_still_holds_the_normalized_incident_lock() {
+        let temp = TestDb::new("legacy-claim-target");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let target = work(Scope::Incident, "inc-42");
+        let a = agent("a");
+        let b = agent("b");
+        let da = issue(&mut store, a, &target, 3);
+        let db = issue(&mut store, b, &target, 3);
+        let first = store.claim(a, &target, &da, 10, || 1).unwrap();
+        // Simulate the spelling persisted by the pre-normalization version.
+        store
+            .0
+            .execute(
+                "UPDATE claims SET target = ' INC-42 ' WHERE id = ?1",
+                [first.id],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.claim(b, &target, &db, 10, || 2),
+            Err(ClaimError::Refused(Refusal::Held))
+        ));
+    }
+
+    #[test]
+    fn upgrade_preserves_legacy_incident_lock_and_colliding_attempt_budgets() {
+        let temp = TestDb::new("legacy-claim-upgrade");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let target = work(Scope::Incident, "inc-42");
+        let a = agent("a");
+        let b = agent("b");
+        let da = issue(&mut store, a, &target, 3);
+        let db = issue(&mut store, b, &target, 3);
+        let first = store.claim(a, &target, &da, 10, || 1).unwrap();
+        // Simulate a v23 database with unnormalized delegation/claim targets and colliding incident_attempts rows.
+        store
+            .0
+            .execute_batch(&format!(
+                "UPDATE delegations SET target = ' INC-42 ' WHERE id = '{da}';
+                 UPDATE claims SET target = ' INC-42 ' WHERE id = {};
+                 DELETE FROM incident_attempts;
+                 INSERT INTO incident_attempts (repository, target, attempts) VALUES
+                    ('org/repo', 'INC-42', 1),
+                    ('org/repo', ' inc-42 ', 1);
+                 DELETE FROM schema_migrations WHERE version > {};
+                 PRAGMA user_version = {};",
+                first.id,
+                crate::migrations::HOSTED_REPOS_SCHEMA_VERSION,
+                crate::migrations::HOSTED_REPOS_SCHEMA_VERSION
+            ))
+            .unwrap();
+        drop(store);
+
+        // Reopen to trigger the v24 upgrade migration.
+        let mut upgraded = SqliteStore::open_claims(&temp.0).unwrap();
+        let active = upgraded.list_claims(2).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].work, target);
+        assert!(matches!(
+            upgraded.claim(b, &target, &db, 10, || 2),
+            Err(ClaimError::Refused(Refusal::Held))
+        ));
+        upgraded.release(a, first.id, || 3).unwrap();
+        assert!(matches!(
+            upgraded.claim(b, &target, &db, 10, || 4),
             Err(ClaimError::Refused(Refusal::IncidentAttemptLimit))
         ));
     }
