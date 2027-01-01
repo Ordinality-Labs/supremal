@@ -45,7 +45,8 @@ pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
 pub use records::{
     ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
-    Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,
+    NotificationGateRecord, Observation, ObservationInput, RateBudgetRecord, RecordKind,
+    ServiceCheckpointRecord, ViewMeta, sha256_hex,
 };
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
@@ -710,6 +711,142 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
+    /// Return the highest observation sequence number, or 0 if no observations exist.
+    pub fn latest_observation_seq(&self) -> Result<i64, StoreError> {
+        let seq: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM observations",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(seq)
+    }
+
+    /// Load the persisted singleton service checkpoint, if present.
+    ///
+    /// Safe on read-only handles and pre-v24 schemas (returns `Ok(None)` without mutating).
+    pub fn load_service_checkpoint(&self) -> Result<Option<ServiceCheckpointRecord>, StoreError> {
+        if self.schema_version()? < migrations::SERVICE_STATE_SCHEMA_VERSION {
+            return Ok(None);
+        }
+        read_service_checkpoint(&self.conn)
+    }
+
+    /// Persist a service checkpoint monotonically so `last_poll_ms` and
+    /// `last_observation_seq` never regress.
+    pub fn save_service_checkpoint(
+        &mut self,
+        checkpoint: &ServiceCheckpointRecord,
+    ) -> Result<ServiceCheckpointRecord, StoreError> {
+        let tx = self.conn.transaction()?;
+        let saved = upsert_service_checkpoint(&tx, checkpoint)?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    /// Persist a service checkpoint using a short transactional write without
+    /// holding the long-lived `WriterLock`.
+    pub fn save_service_checkpoint_transactional(
+        path: impl AsRef<Path>,
+        checkpoint: &ServiceCheckpointRecord,
+    ) -> Result<ServiceCheckpointRecord, StoreError> {
+        let mut conn = Self::open_transactional(path.as_ref())?;
+        let tx = conn.transaction()?;
+        let saved = upsert_service_checkpoint(&tx, checkpoint)?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    /// Load all persisted notification gate rows for `account_id`.
+    ///
+    /// Safe on read-only handles and pre-v24 schemas (returns an empty vec without mutating).
+    pub fn load_notification_gates(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<NotificationGateRecord>, StoreError> {
+        if self.schema_version()? < migrations::SERVICE_STATE_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT account_id, kind, notification_key, sent_at_ms
+               FROM notification_gate
+              WHERE account_id = ?1
+              ORDER BY kind ASC, notification_key ASC",
+        )?;
+        let rows = stmt.query_map([account_id], |row| {
+            Ok(NotificationGateRecord {
+                account_id: row.get(0)?,
+                kind: row.get(1)?,
+                notification_key: row.get(2)?,
+                sent_at_ms: row.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Record a notification key for `(account_id, kind, notification_key)`.
+    ///
+    /// Returns `Ok(true)` if newly recorded, or `Ok(false)` if already present.
+    pub fn record_notification_gate(
+        &mut self,
+        account_id: &str,
+        kind: &str,
+        notification_key: &str,
+        sent_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction()?;
+        let inserted =
+            insert_notification_gate(&tx, account_id, kind, notification_key, sent_at_ms)?;
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// Record a notification key using a short transactional write without
+    /// holding the long-lived `WriterLock`.
+    pub fn record_notification_gate_transactional(
+        path: impl AsRef<Path>,
+        account_id: &str,
+        kind: &str,
+        notification_key: &str,
+        sent_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let mut conn = Self::open_transactional(path.as_ref())?;
+        let tx = conn.transaction()?;
+        let inserted =
+            insert_notification_gate(&tx, account_id, kind, notification_key, sent_at_ms)?;
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// Clear a resolved notification key so a future recurrence can notify again.
+    ///
+    /// Returns `Ok(true)` if a row was removed.
+    pub fn clear_notification_gate(
+        &mut self,
+        account_id: &str,
+        kind: &str,
+        notification_key: &str,
+    ) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction()?;
+        let removed = delete_notification_gate(&tx, account_id, kind, notification_key)?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Clear a resolved notification key using a short transactional write.
+    pub fn clear_notification_gate_transactional(
+        path: impl AsRef<Path>,
+        account_id: &str,
+        kind: &str,
+        notification_key: &str,
+    ) -> Result<bool, StoreError> {
+        let mut conn = Self::open_transactional(path.as_ref())?;
+        let tx = conn.transaction()?;
+        let removed = delete_notification_gate(&tx, account_id, kind, notification_key)?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
     /// Run SQLite's `PRAGMA integrity_check` and return `Ok(true)` if `"ok"`.
     pub fn integrity_check(&self) -> Result<bool, StoreError> {
         let result: String = self
@@ -749,6 +886,115 @@ fn read_view_meta(conn: &Connection) -> Result<Option<ViewMeta>, StoreError> {
             },
         )
         .optional()?)
+}
+
+/// Read the persisted service checkpoint from `SUP_STORE_PATH` without creating
+/// a database or taking the writer lock.
+pub fn configured_service_checkpoint() -> Result<Option<ServiceCheckpointRecord>, StoreError> {
+    let Some(path) = SqliteStore::configured_path() else {
+        return Ok(None);
+    };
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    SqliteStore::open_readonly(path)?.load_service_checkpoint()
+}
+
+fn read_service_checkpoint(
+    conn: &Connection,
+) -> Result<Option<ServiceCheckpointRecord>, StoreError> {
+    conn.query_row(
+        "SELECT last_poll_ms, last_observation_seq, last_catch_up_ms,
+                last_catch_up_gap_ms, last_catch_up_status
+           FROM service_checkpoints
+          WHERE singleton = 1",
+        [],
+        |row| {
+            let last_poll_ms: i64 = row.get(0)?;
+            let last_observation_seq: i64 = row.get(1)?;
+            let last_catch_up_ms: Option<i64> = row.get(2)?;
+            let last_catch_up_gap_ms: Option<i64> = row.get(3)?;
+            let last_catch_up_status: Option<String> = row.get(4)?;
+            Ok(ServiceCheckpointRecord {
+                last_poll_ms: u64::try_from(last_poll_ms).unwrap_or(0),
+                last_observation_seq,
+                last_catch_up_ms: last_catch_up_ms.map(|v| u64::try_from(v).unwrap_or(0)),
+                last_catch_up_gap_ms: last_catch_up_gap_ms.map(|v| u64::try_from(v).unwrap_or(0)),
+                last_catch_up_status,
+            })
+        },
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn upsert_service_checkpoint(
+    conn: &Connection,
+    checkpoint: &ServiceCheckpointRecord,
+) -> Result<ServiceCheckpointRecord, StoreError> {
+    let last_poll_ms = i64::try_from(checkpoint.last_poll_ms).unwrap_or(i64::MAX);
+    let last_catch_up_ms = checkpoint
+        .last_catch_up_ms
+        .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+    let last_catch_up_gap_ms = checkpoint
+        .last_catch_up_gap_ms
+        .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+    conn.execute(
+        "INSERT INTO service_checkpoints
+            (singleton, last_poll_ms, last_observation_seq, last_catch_up_ms,
+             last_catch_up_gap_ms, last_catch_up_status)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(singleton) DO UPDATE SET
+            last_poll_ms = MAX(service_checkpoints.last_poll_ms, excluded.last_poll_ms),
+            last_observation_seq = MAX(service_checkpoints.last_observation_seq, excluded.last_observation_seq),
+            last_catch_up_ms = COALESCE(excluded.last_catch_up_ms, service_checkpoints.last_catch_up_ms),
+            last_catch_up_gap_ms = COALESCE(excluded.last_catch_up_gap_ms, service_checkpoints.last_catch_up_gap_ms),
+            last_catch_up_status = COALESCE(excluded.last_catch_up_status, service_checkpoints.last_catch_up_status)",
+        params![
+            last_poll_ms,
+            checkpoint.last_observation_seq,
+            last_catch_up_ms,
+            last_catch_up_gap_ms,
+            checkpoint.last_catch_up_status,
+        ],
+    )?;
+    read_service_checkpoint(conn)?
+        .ok_or_else(|| StoreError::InvalidInput("missing saved service checkpoint".to_owned()))
+}
+
+fn insert_notification_gate(
+    conn: &Connection,
+    account_id: &str,
+    kind: &str,
+    notification_key: &str,
+    sent_at_ms: i64,
+) -> Result<bool, StoreError> {
+    if account_id.is_empty() || kind.is_empty() || notification_key.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "notification gate account_id, kind, and notification_key must not be empty".to_owned(),
+        ));
+    }
+    let changed = conn.execute(
+        "INSERT OR IGNORE INTO notification_gate
+            (account_id, kind, notification_key, sent_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![account_id, kind, notification_key, sent_at_ms],
+    )?;
+    Ok(changed == 1)
+}
+
+fn delete_notification_gate(
+    conn: &Connection,
+    account_id: &str,
+    kind: &str,
+    notification_key: &str,
+) -> Result<bool, StoreError> {
+    let changed = conn.execute(
+        "DELETE FROM notification_gate
+          WHERE account_id = ?1 AND kind = ?2 AND notification_key = ?3",
+        params![account_id, kind, notification_key],
+    )?;
+    Ok(changed > 0)
 }
 
 fn action_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActionRecord> {

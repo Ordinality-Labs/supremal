@@ -740,6 +740,7 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
                 },
                 Box::new(Mock(Arc::clone(&sends))),
             )),
+            ServerOptions::default(),
         )
         .unwrap()
     };
@@ -817,4 +818,199 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn background_host_poll_runs_catch_up_evaluates_notifications_and_reports_in_doctor() {
+    let db = Database::new();
+    let profile = Profile::new(db.0.parent().unwrap(), "work").unwrap();
+    let account = AccountId::new("github", "github.com", "99").unwrap();
+    let stale_poll_ms = current_time_ms().saturating_sub(3_600_000);
+    {
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        store.activate_account(&account).unwrap();
+        let seq = store
+            .append_observation(&ObservationInput {
+                provider: "github".into(),
+                instance: "github.com".into(),
+                account: account.to_string(),
+                native_id: "trunk/main".into(),
+                observed_at_ms: stale_poll_ms as i64,
+                occurred_at_ms: stale_poll_ms as i64,
+                payload_digest: "d1".into(),
+                payload: r#"{"status":"green"}"#.into(),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(seq, 1);
+        store
+            .save_service_checkpoint(&ServiceCheckpointRecord {
+                last_poll_ms: stale_poll_ms,
+                last_observation_seq: 1,
+                last_catch_up_ms: None,
+                last_catch_up_gap_ms: None,
+                last_catch_up_status: None,
+            })
+            .unwrap();
+    }
+
+    let hook_runs = Arc::new(AtomicUsize::new(0));
+    let saw_catch_up = Arc::new(AtomicBool::new(false));
+    let hook_runs_clone = Arc::clone(&hook_runs);
+    let saw_catch_up_clone = Arc::clone(&saw_catch_up);
+    let account_clone = account.clone();
+    let hook: HostSyncHook = Arc::new(move |db_path, plan, _stop| {
+        if plan.needs_catch_up {
+            saw_catch_up_clone.store(true, Ordering::Release);
+            assert_eq!(plan.resume_after_seq, 1);
+            let mut store = SqliteStore::open(db_path).map_err(io::Error::other)?;
+            let now = claims::now_ms();
+            let _ = store
+                .append_observation(&ObservationInput {
+                    provider: "github".into(),
+                    instance: "github.com".into(),
+                    account: account_clone.to_string(),
+                    native_id: "trunk/main".into(),
+                    observed_at_ms: now,
+                    occurred_at_ms: now,
+                    payload_digest: "d2".into(),
+                    payload: r#"{"status":"red"}"#.into(),
+                })
+                .map_err(io::Error::other)?;
+        }
+        hook_runs_clone.fetch_add(1, Ordering::AcqRel);
+        Ok(HostSyncOutcome {
+            notifications: vec![HostNotificationCandidate {
+                account: account_clone.clone(),
+                kind: NotifyKind::NewIncident,
+                key: "trunk:broken-1".into(),
+                summary: "Main broken".into(),
+            }],
+            cleared: Vec::new(),
+        })
+    });
+
+    let server = Server::bind_with_options(
+        "127.0.0.1:0".parse().unwrap(),
+        profile.database(),
+        None,
+        ServerOptions {
+            poll_interval_ms: forge_connect::TRUNK_POLL_INTERVAL_MS,
+            shutdown_drain_timeout: Duration::from_secs(2),
+            host_sync: Some(hook),
+        },
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Some(cp)) =
+            SqliteStore::open_readonly(profile.database()).and_then(|s| s.load_service_checkpoint())
+            && cp.last_catch_up_status.as_deref() == Some("ok")
+        {
+            break;
+        }
+        thread::park_timeout(Duration::from_millis(20));
+    }
+
+    assert!(saw_catch_up.load(Ordering::Acquire));
+    assert!(hook_runs.load(Ordering::Acquire) >= 1);
+
+    let doctor = get(&server, "/api/v1/doctor");
+    assert_eq!(doctor["data"]["checkpoint"]["freshness"], "fresh");
+    assert_eq!(doctor["data"]["checkpoint"]["last_catch_up_status"], "ok");
+    assert!(
+        doctor["data"]["checkpoint"]["last_observation_seq"]
+            .as_i64()
+            .unwrap()
+            >= 2
+    );
+    let finding = doctor["data"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["check"] == "service_checkpoint")
+        .unwrap();
+    assert_eq!(finding["status"], "ok");
+
+    // Notification key was persisted in SQLite, so a recreated notifier emits zero duplicates.
+    let mut notifier = ProfileNotifications::new(profile);
+    assert!(
+        notifier
+            .consider(
+                &account,
+                NotifyKind::NewIncident,
+                "trunk:broken-1",
+                "Main broken"
+            )
+            .unwrap()
+            .is_none()
+    );
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn shutdown_handle_stops_wait_and_enforces_bounded_drain_timeout() {
+    let db = Database::new();
+    let server = db.bind();
+    let handle = server.shutdown_handle();
+    assert!(!handle.is_triggered());
+
+    let trigger_thread = thread::spawn(move || {
+        thread::park_timeout(Duration::from_millis(50));
+        handle.trigger();
+    });
+    server.wait().unwrap();
+    trigger_thread.join().unwrap();
+
+    // Verify bounded drain timeout stops even if a host sync hook hangs.
+    let db2 = Database::new();
+    let stale_poll_ms = current_time_ms().saturating_sub(3_600_000);
+    {
+        let mut store = SqliteStore::open(&db2.0).unwrap();
+        store
+            .save_service_checkpoint(&ServiceCheckpointRecord {
+                last_poll_ms: stale_poll_ms,
+                last_observation_seq: 0,
+                last_catch_up_ms: None,
+                last_catch_up_gap_ms: None,
+                last_catch_up_status: None,
+            })
+            .unwrap();
+    }
+    let started_hook = Arc::new(AtomicBool::new(false));
+    let started_clone = Arc::clone(&started_hook);
+    let release_hook = Arc::new(AtomicBool::new(false));
+    let release_clone = Arc::clone(&release_hook);
+    let hung_hook: HostSyncHook = Arc::new(move |_db, _plan, _stop| {
+        started_clone.store(true, Ordering::Release);
+        while !release_clone.load(Ordering::Acquire) {
+            thread::park_timeout(Duration::from_millis(20));
+        }
+        Ok(HostSyncOutcome::default())
+    });
+    let server2 = Server::bind_with_options(
+        "127.0.0.1:0".parse().unwrap(),
+        &db2.0,
+        None,
+        ServerOptions {
+            poll_interval_ms: 50,
+            shutdown_drain_timeout: Duration::from_millis(150),
+            host_sync: Some(hung_hook),
+        },
+    )
+    .unwrap();
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while !started_hook.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+        thread::park_timeout(Duration::from_millis(10));
+    }
+    assert!(started_hook.load(Ordering::Acquire));
+    let shutdown_started = Instant::now();
+    server2.shutdown().unwrap();
+    let elapsed = shutdown_started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "shutdown should respect bounded drain timeout, took {elapsed:?}"
+    );
+    release_hook.store(true, Ordering::Release);
 }

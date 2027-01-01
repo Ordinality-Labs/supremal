@@ -5,10 +5,11 @@
 //! the 3-consecutive-run 20% performance regression rule.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use forge_core::account::AccountId;
 use forge_store::profile::Profile;
-use forge_store::{SqliteStore, StoreError};
+use forge_store::{ServiceCheckpointRecord, SqliteStore, StoreError};
 
 /// Design §19 idle memory budget: 150 MB.
 pub const IDLE_MEMORY_BUDGET_BYTES: u64 = 150 * 1024 * 1024;
@@ -23,6 +24,25 @@ pub enum NotifyKind {
     NewIncident,
     ChangedBlocker,
     NewDecision,
+}
+
+impl NotifyKind {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::NewIncident => "new_incident",
+            Self::ChangedBlocker => "changed_blocker",
+            Self::NewDecision => "new_decision",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "new_incident" => Some(Self::NewIncident),
+            "changed_blocker" => Some(Self::ChangedBlocker),
+            "new_decision" => Some(Self::NewDecision),
+            _ => None,
+        }
+    }
 }
 
 /// A user-facing notification emitted by the local service.
@@ -65,6 +85,11 @@ impl NotificationGate {
         self.sent.remove(&(kind, key.to_owned()));
     }
 
+    /// Seed an already-sent key loaded from persistent storage.
+    pub fn seed(&mut self, kind: NotifyKind, key: impl Into<String>) {
+        self.sent.insert((kind, key.into()));
+    }
+
     pub fn sent_count(&self) -> usize {
         self.sent.len()
     }
@@ -100,15 +125,61 @@ impl ProfileNotifications {
             self.gates.remove(account);
             return Ok(None);
         }
-        let notification = self
-            .gates
-            .entry(account.clone())
-            .or_default()
-            .consider(kind, key, summary);
-        Ok(notification.map(|notification| AccountNotification {
+        let inserted = SqliteStore::record_notification_gate_transactional(
+            self.profile.database(),
+            &account.to_string(),
+            kind.as_str(),
+            key,
+            crate::claims::now_ms(),
+        )?;
+        let gate = self.gates.entry(account.clone()).or_default();
+        if !inserted {
+            gate.seed(kind, key);
+            return Ok(None);
+        }
+        gate.seed(kind.clone(), key);
+        Ok(Some(AccountNotification {
             account: account.clone(),
-            notification,
+            notification: Notification {
+                kind,
+                key: key.to_owned(),
+                summary: summary.to_owned(),
+            },
         }))
+    }
+
+    /// Clear a resolved notification key for `account` in memory and SQLite so
+    /// a future recurrence can notify again.
+    pub fn clear(
+        &mut self,
+        account: &AccountId,
+        kind: NotifyKind,
+        key: &str,
+    ) -> Result<bool, StoreError> {
+        if let Some(gate) = self.gates.get_mut(account) {
+            gate.clear(kind.clone(), key);
+        }
+        SqliteStore::clear_notification_gate_transactional(
+            self.profile.database(),
+            &account.to_string(),
+            kind.as_str(),
+            key,
+        )
+    }
+
+    /// Hydrate the in-memory gate for `account` from persisted SQLite rows.
+    pub fn load_account(&mut self, account: &AccountId) -> Result<usize, StoreError> {
+        let rows = SqliteStore::open_readonly(self.profile.database())?
+            .load_notification_gates(&account.to_string())?;
+        let gate = self.gates.entry(account.clone()).or_default();
+        let mut loaded = 0;
+        for row in rows {
+            if let Some(kind) = NotifyKind::parse(&row.kind) {
+                gate.seed(kind, row.notification_key);
+                loaded += 1;
+            }
+        }
+        Ok(loaded)
     }
 }
 
@@ -150,6 +221,48 @@ impl ServiceCheckpoint {
     pub fn advance(&mut self, now_ms: u64, committed_seq: i64) {
         self.last_poll_ms = self.last_poll_ms.max(now_ms);
         self.last_observation_seq = self.last_observation_seq.max(committed_seq);
+    }
+
+    pub fn from_record(record: &ServiceCheckpointRecord) -> Self {
+        Self {
+            last_poll_ms: record.last_poll_ms,
+            last_observation_seq: record.last_observation_seq,
+        }
+    }
+
+    pub fn to_record(&self) -> ServiceCheckpointRecord {
+        ServiceCheckpointRecord {
+            last_poll_ms: self.last_poll_ms,
+            last_observation_seq: self.last_observation_seq,
+            last_catch_up_ms: None,
+            last_catch_up_gap_ms: None,
+            last_catch_up_status: None,
+        }
+    }
+
+    /// Load the persisted checkpoint from an open store.
+    pub fn load(store: &SqliteStore) -> Result<Option<Self>, StoreError> {
+        Ok(store
+            .load_service_checkpoint()?
+            .as_ref()
+            .map(Self::from_record))
+    }
+
+    /// Load the persisted checkpoint read-only from `db`.
+    pub fn load_from_path(db: &Path) -> Result<Option<Self>, StoreError> {
+        Self::load(&SqliteStore::open_readonly(db)?)
+    }
+
+    /// Save this checkpoint monotonically to an open store.
+    pub fn save(&self, store: &mut SqliteStore) -> Result<Self, StoreError> {
+        let saved = store.save_service_checkpoint(&self.to_record())?;
+        Ok(Self::from_record(&saved))
+    }
+
+    /// Save this checkpoint monotonically via a short transactional write.
+    pub fn save_transactional(&self, db: &Path) -> Result<Self, StoreError> {
+        let saved = SqliteStore::save_service_checkpoint_transactional(db, &self.to_record())?;
+        Ok(Self::from_record(&saved))
     }
 }
 
@@ -287,5 +400,101 @@ mod tests {
                 consecutive_slow: 3
             }
         );
+    }
+
+    #[test]
+    fn checkpoint_survives_restart_and_detects_one_hour_sleep_gap() {
+        let root =
+            std::env::temp_dir().join(format!("sup-checkpoint-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("sup.db");
+
+        // Initial run persists checkpoint at t=10_000, seq=42.
+        {
+            let mut store = SqliteStore::open(&db).unwrap();
+            let cp = ServiceCheckpoint::new(10_000, 42);
+            let saved = cp.save(&mut store).unwrap();
+            assert_eq!(saved, cp);
+            // Attempting to regress must keep monotonic max.
+            let regressed = ServiceCheckpoint::new(5_000, 12).save(&mut store).unwrap();
+            assert_eq!(regressed, ServiceCheckpoint::new(10_000, 42));
+        }
+
+        // Simulated restart loads checkpoint from SQLite and detects 1-hour sleep gap.
+        let mut reloaded = ServiceCheckpoint::load_from_path(&db).unwrap().unwrap();
+        assert_eq!(reloaded, ServiceCheckpoint::new(10_000, 42));
+        let one_hour_later = 10_000 + 3_600_000;
+        let plan = reloaded.plan_catch_up(one_hour_later, forge_connect::TRUNK_POLL_INTERVAL_MS);
+        assert!(plan.needs_catch_up);
+        assert_eq!(plan.gap_ms, 3_600_000);
+        assert_eq!(plan.resume_after_seq, 42);
+
+        reloaded.advance(one_hour_later, 99);
+        let persisted = reloaded.save_transactional(&db).unwrap();
+        assert_eq!(persisted, ServiceCheckpoint::new(one_hour_later, 99));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn profile_notifications_deduplicate_across_restarts_and_reemit_after_clear() {
+        let root = std::env::temp_dir().join(format!("sup-notify-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let profile = Profile::new(&root, "work").unwrap();
+        let account = AccountId::new("github", "github.com", "77").unwrap();
+        {
+            let mut store = SqliteStore::open(profile.database()).unwrap();
+            store.activate_account(&account).unwrap();
+        }
+
+        // First process emits once and suppresses repeats.
+        {
+            let mut notifier = ProfileNotifications::new(profile.clone());
+            let first = notifier
+                .consider(&account, NotifyKind::NewIncident, "trunk:123", "Main red")
+                .unwrap();
+            assert!(first.is_some());
+            assert!(
+                notifier
+                    .consider(&account, NotifyKind::NewIncident, "trunk:123", "Main red")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // Recreated ProfileNotifications (simulated restart) emits zero duplicates.
+        {
+            let mut notifier = ProfileNotifications::new(profile.clone());
+            assert_eq!(notifier.load_account(&account).unwrap(), 1);
+            assert!(
+                notifier
+                    .consider(&account, NotifyKind::NewIncident, "trunk:123", "Main red")
+                    .unwrap()
+                    .is_none()
+            );
+            // Clearing the resolved incident key allows a future recurrence to notify again.
+            assert!(
+                notifier
+                    .clear(&account, NotifyKind::NewIncident, "trunk:123")
+                    .unwrap()
+            );
+        }
+
+        // Another restart after clearing sees the key is gone and emits once.
+        {
+            let mut notifier = ProfileNotifications::new(profile);
+            let recurring = notifier
+                .consider(
+                    &account,
+                    NotifyKind::NewIncident,
+                    "trunk:123",
+                    "Main red again",
+                )
+                .unwrap();
+            assert_eq!(recurring.unwrap().notification.summary, "Main red again");
+        }
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -4,9 +4,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use forge_core::git_http::GitTransferLimits;
-use forge_server::api::{ActionIdentity, Server};
+use forge_server::api::{ActionIdentity, Server, ShutdownHandle};
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
 };
@@ -96,12 +99,121 @@ pub fn run(args: &[String]) -> ExitCode {
     } else {
         println!("Supremal API: http://{address}/api/v1\nSession token: {token}");
     }
-    if let Err(error) = io::stdout().flush().and_then(|()| server.wait()) {
+    let signal_guard = install_signal_handlers(server.shutdown_handle());
+    let wait_result = io::stdout().flush().and_then(|()| server.wait());
+    drop(signal_guard);
+    if let Err(error) = wait_result {
         eprintln!("sup serve: {error}");
         return ExitCode::from(EXIT_UNREADABLE);
     }
     ExitCode::from(EXIT_OK)
 }
+
+static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
+static SIGINT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+struct SignalGuard {
+    done: Arc<AtomicBool>,
+    watcher: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+    }
+}
+
+fn install_signal_handlers(shutdown: ShutdownHandle) -> SignalGuard {
+    SHUTDOWN_SIGNALED.store(false, Ordering::SeqCst);
+    SIGINT_COUNT.store(0, Ordering::SeqCst);
+    register_os_signal_handlers();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let watcher_done = Arc::clone(&done);
+    let watcher = thread::Builder::new()
+        .name("sup-signal-watch".into())
+        .spawn(move || {
+            while !watcher_done.load(Ordering::Acquire) {
+                if SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
+                    shutdown.trigger();
+                    break;
+                }
+                thread::park_timeout(Duration::from_millis(20));
+            }
+        })
+        .ok();
+    SignalGuard { done, watcher }
+}
+
+#[cfg(unix)]
+fn register_os_signal_handlers() {
+    use std::ffi::c_int;
+
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
+
+    unsafe extern "C" {
+        fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+        fn _exit(status: c_int) -> !;
+    }
+
+    extern "C" fn handle_unix_signal(sig: c_int) {
+        SHUTDOWN_SIGNALED.store(true, Ordering::SeqCst);
+        if sig == SIGINT {
+            let count = SIGINT_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+            if count >= 2 {
+                // SAFETY: `_exit` is async-signal-safe and immediately terminates on second SIGINT.
+                unsafe { _exit(130) };
+            }
+        }
+    }
+
+    // SAFETY: `handle_unix_signal` only performs atomic operations and async-signal-safe `_exit`.
+    unsafe {
+        let _ = signal(SIGINT, handle_unix_signal);
+        let _ = signal(SIGTERM, handle_unix_signal);
+    }
+}
+
+#[cfg(windows)]
+fn register_os_signal_handlers() {
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    const CTRL_CLOSE_EVENT: u32 = 2;
+
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    unsafe extern "system" fn handle_windows_ctrl(ctrl_type: u32) -> i32 {
+        match ctrl_type {
+            CTRL_C_EVENT => {
+                SHUTDOWN_SIGNALED.store(true, Ordering::SeqCst);
+                let count = SIGINT_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+                if count >= 2 { 0 } else { 1 }
+            }
+            CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT => {
+                SHUTDOWN_SIGNALED.store(true, Ordering::SeqCst);
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    // SAFETY: `handle_windows_ctrl` uses only atomic operations and matches the Win32 callback ABI.
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(handle_windows_ctrl), 1);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn register_os_signal_handlers() {}
 
 fn run_git(args: &[String]) -> ExitCode {
     let Some(options) = git_options(args) else {

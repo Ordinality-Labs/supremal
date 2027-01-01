@@ -16,10 +16,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ctutils::CtEq;
+use forge_core::account::AccountId;
+use forge_store::profile::Profile;
 use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
-use forge_store::{SqliteStore, StorageConfig};
+use forge_store::{ServiceCheckpointRecord, SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
+use crate::service::{
+    CatchUpPlan, HOST_SYNC_BUDGET_MS, NotifyKind, ProfileNotifications, ServiceCheckpoint,
+};
 use crate::{claims, views};
 use http::{Fault, Request, Result, decode};
 
@@ -31,6 +36,70 @@ const BACKUP_POLL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 32;
 const MAX_PAGE: usize = 100;
+/// Bounded timeout for draining in-flight worker threads during graceful shutdown.
+pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Thread-safe trigger to initiate graceful [`Server`] shutdown without taking ownership.
+#[derive(Clone)]
+pub struct ShutdownHandle {
+    stop: Arc<AtomicBool>,
+}
+
+impl ShutdownHandle {
+    pub fn trigger(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    pub fn is_triggered(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+}
+
+/// Notification candidate surfaced by a host sync pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostNotificationCandidate {
+    pub account: AccountId,
+    pub kind: NotifyKind,
+    pub key: String,
+    pub summary: String,
+}
+
+/// Notification key cleared when a host sync pass observes a resolved incident.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostNotificationClear {
+    pub account: AccountId,
+    pub kind: NotifyKind,
+    pub key: String,
+}
+
+/// Result returned by a [`HostSyncHook`] pass.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HostSyncOutcome {
+    pub notifications: Vec<HostNotificationCandidate>,
+    pub cleared: Vec<HostNotificationClear>,
+}
+
+/// Callback invoked by the background host poll and catch-up scheduler.
+pub type HostSyncHook =
+    Arc<dyn Fn(&Path, &CatchUpPlan, &AtomicBool) -> io::Result<HostSyncOutcome> + Send + Sync>;
+
+/// Optional configuration for [`Server::bind_with_options`].
+#[derive(Clone)]
+pub struct ServerOptions {
+    pub poll_interval_ms: u64,
+    pub shutdown_drain_timeout: Duration,
+    pub host_sync: Option<HostSyncHook>,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            poll_interval_ms: forge_connect::TRUNK_POLL_INTERVAL_MS,
+            shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
+            host_sync: None,
+        }
+    }
+}
 
 pub struct Server {
     addr: SocketAddr,
@@ -44,13 +113,16 @@ struct State {
     token: String,
     db: PathBuf,
     storage: StorageConfig,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     actions: Option<actions::Actions>,
+    poll_interval_ms: u64,
+    shutdown_drain_timeout: Duration,
+    host_sync: Option<HostSyncHook>,
 }
 
 impl Server {
     pub fn bind(addr: SocketAddr, db: impl AsRef<Path>) -> io::Result<Self> {
-        Self::start(addr, db.as_ref(), None)
+        Self::start(addr, db.as_ref(), None, ServerOptions::default())
     }
 
     /// Bind a write-enabled session to a trusted, launch-time actor and account.
@@ -60,10 +132,34 @@ impl Server {
         identity: ActionIdentity,
     ) -> io::Result<Self> {
         let db = db.as_ref();
-        Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
+        Self::start(
+            addr,
+            db,
+            Some(actions::Actions::github(identity, db)?),
+            ServerOptions::default(),
+        )
     }
 
-    fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
+    /// Bind a session with custom background poll cadence, host sync hook, or shutdown timeout.
+    pub fn bind_with_options(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        identity: Option<ActionIdentity>,
+        options: ServerOptions,
+    ) -> io::Result<Self> {
+        let db = db.as_ref();
+        let actions = identity
+            .map(|id| actions::Actions::github(id, db))
+            .transpose()?;
+        Self::start(addr, db, actions, options)
+    }
+
+    fn start(
+        addr: SocketAddr,
+        db: &Path,
+        actions: Option<actions::Actions>,
+        options: ServerOptions,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -90,8 +186,11 @@ impl Server {
             token,
             db: db.to_owned(),
             storage,
-            stop: AtomicBool::new(false),
+            stop: Arc::new(AtomicBool::new(false)),
             actions,
+            poll_interval_ms: options.poll_interval_ms.max(1),
+            shutdown_drain_timeout: options.shutdown_drain_timeout,
+            host_sync: options.host_sync,
         });
         let thread = {
             let state = Arc::clone(&state);
@@ -114,12 +213,20 @@ impl Server {
         &self.state.token
     }
 
+    /// Return a cloneable, thread-safe handle that can trigger graceful shutdown
+    /// from another thread or OS signal watcher without owning [`Server`].
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        ShutdownHandle {
+            stop: Arc::clone(&self.state.stop),
+        }
+    }
+
     pub fn wait(mut self) -> io::Result<()> {
         self.join()
     }
 
     pub fn shutdown(mut self) -> io::Result<()> {
-        self.state.stop.store(true, Ordering::Relaxed);
+        self.state.stop.store(true, Ordering::Release);
         self.join()
     }
 
@@ -134,21 +241,63 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.state.stop.store(true, Ordering::Relaxed);
+        self.state.stop.store(true, Ordering::Release);
         let _ = self.join();
     }
+}
+
+fn current_time_ms() -> u64 {
+    u64::try_from(claims::now_ms()).unwrap_or(0)
 }
 
 fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let backup_running = Arc::new(AtomicBool::new(false));
     let mut last_backup_check: Option<Instant> = None;
+    let poll_running = Arc::new(AtomicBool::new(false));
+    let poll_interval = Duration::from_millis(state.poll_interval_ms);
+    let initial_catch_up_due = SqliteStore::open_readonly(&state.db)
+        .and_then(|store| store.load_service_checkpoint())
+        .ok()
+        .flatten()
+        .is_some_and(|record| {
+            ServiceCheckpoint::from_record(&record)
+                .plan_catch_up(current_time_ms(), state.poll_interval_ms)
+                .needs_catch_up
+        });
+    let mut last_host_poll: Option<Instant> = if initial_catch_up_due {
+        None
+    } else {
+        Some(Instant::now())
+    };
     let result = loop {
         workers.retain(|worker| !worker.is_finished());
-        if state.stop.load(Ordering::Relaxed) {
+        if state.stop.load(Ordering::Acquire) {
             break Ok(());
         }
-        if !backup_running.load(Ordering::Relaxed)
+        if !poll_running.load(Ordering::Acquire)
+            && last_host_poll.is_none_or(|t| t.elapsed() >= poll_interval)
+            && poll_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            last_host_poll = Some(Instant::now());
+            let state = Arc::clone(state);
+            let flag = Arc::clone(&poll_running);
+            if let Ok(worker) =
+                thread::Builder::new()
+                    .name("sup-host-poll".into())
+                    .spawn(move || {
+                        run_host_poll_pass(&state);
+                        flag.store(false, Ordering::Release);
+                    })
+            {
+                workers.push(worker);
+            } else {
+                poll_running.store(false, Ordering::Release);
+            }
+        }
+        if !backup_running.load(Ordering::Acquire)
             && last_backup_check.is_none_or(|t| t.elapsed() >= BACKUP_POLL)
         {
             last_backup_check = Some(Instant::now());
@@ -199,11 +348,113 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
             Err(e) => break Err(e),
         }
     };
-    state.stop.store(true, Ordering::Relaxed);
-    for worker in workers {
-        let _ = worker.join();
-    }
+    state.stop.store(true, Ordering::Release);
+    drain_workers(workers, state.shutdown_drain_timeout);
+    flush_checkpoint_on_shutdown(&state.db);
     result
+}
+
+fn drain_workers(mut workers: Vec<JoinHandle<()>>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !workers.is_empty() {
+        let mut remaining = Vec::with_capacity(workers.len());
+        for worker in workers {
+            if worker.is_finished() {
+                let _ = worker.join();
+            } else {
+                remaining.push(worker);
+            }
+        }
+        workers = remaining;
+        if workers.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        let step =
+            Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now()));
+        if !step.is_zero() {
+            thread::park_timeout(step);
+        }
+    }
+}
+
+fn run_host_poll_pass(state: &State) {
+    let started = Instant::now();
+    let now_ms = current_time_ms();
+    let (existing, latest_seq) = match SqliteStore::open_readonly(&state.db) {
+        Ok(store) => {
+            let existing = store.load_service_checkpoint().ok().flatten();
+            let latest_seq = store.latest_observation_seq().unwrap_or(0);
+            (existing, latest_seq)
+        }
+        Err(_) => return,
+    };
+    let mut checkpoint = existing
+        .as_ref()
+        .map(ServiceCheckpoint::from_record)
+        .unwrap_or_else(|| ServiceCheckpoint::new(now_ms, latest_seq));
+    let plan = checkpoint.plan_catch_up(now_ms, state.poll_interval_ms);
+
+    let sync_result = match &state.host_sync {
+        Some(hook) => hook(&state.db, &plan, &state.stop),
+        None => Ok(HostSyncOutcome::default()),
+    };
+
+    let catch_up_status = match &sync_result {
+        Ok(outcome) => {
+            if let Some(profile) = Profile::from_database(&state.db) {
+                let mut notifier = ProfileNotifications::new(profile);
+                for clear in &outcome.cleared {
+                    let _ = notifier.clear(&clear.account, clear.kind.clone(), &clear.key);
+                }
+                for candidate in &outcome.notifications {
+                    let _ = notifier.consider(
+                        &candidate.account,
+                        candidate.kind.clone(),
+                        &candidate.key,
+                        &candidate.summary,
+                    );
+                }
+            }
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if elapsed_ms > HOST_SYNC_BUDGET_MS {
+                "budget_exceeded".to_owned()
+            } else {
+                "ok".to_owned()
+            }
+        }
+        Err(err) => format!("error: {}", views::redact_secrets(&err.to_string())),
+    };
+
+    let committed_seq = SqliteStore::open_readonly(&state.db)
+        .and_then(|store| store.latest_observation_seq())
+        .unwrap_or(latest_seq);
+    let finished_ms = current_time_ms();
+    checkpoint.advance(finished_ms, committed_seq);
+    let record = ServiceCheckpointRecord {
+        last_poll_ms: checkpoint.last_poll_ms,
+        last_observation_seq: checkpoint.last_observation_seq,
+        last_catch_up_ms: plan.needs_catch_up.then_some(finished_ms),
+        last_catch_up_gap_ms: plan.needs_catch_up.then_some(plan.gap_ms),
+        last_catch_up_status: plan.needs_catch_up.then_some(catch_up_status),
+    };
+    let _ = SqliteStore::save_service_checkpoint_transactional(&state.db, &record);
+}
+
+fn flush_checkpoint_on_shutdown(db: &Path) {
+    let Ok(store) = SqliteStore::open_readonly(db) else {
+        return;
+    };
+    let Ok(Some(mut record)) = store.load_service_checkpoint() else {
+        return;
+    };
+    let latest_seq = store
+        .latest_observation_seq()
+        .unwrap_or(record.last_observation_seq);
+    if latest_seq > record.last_observation_seq {
+        record.last_observation_seq = latest_seq;
+        record.last_poll_ms = record.last_poll_ms.max(current_time_ms());
+        let _ = SqliteStore::save_service_checkpoint_transactional(db, &record);
+    }
 }
 
 fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
@@ -321,6 +572,7 @@ fn reply(
             forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
                 &state.db,
             ))),
+            SqliteStore::open_readonly(&state.db).and_then(|s| s.load_service_checkpoint()),
         ),
         Landing => views::landing_report(),
         OpenApi => openapi_document(),
@@ -462,7 +714,7 @@ fn events(
 ) -> io::Result<()> {
     http::headers(stream, 200, "text/event-stream", None)?;
     let mut last_write = Instant::now();
-    while !state.stop.load(Ordering::Relaxed) {
+    while !state.stop.load(Ordering::Acquire) {
         let batch = store
             .api_events_after(after, MAX_PAGE as u32)
             .map_err(io::Error::other)?;

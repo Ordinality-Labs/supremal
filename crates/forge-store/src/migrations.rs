@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = SERVICE_STATE_SCHEMA_VERSION;
 
+pub const SERVICE_STATE_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -711,6 +712,29 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        SERVICE_STATE_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS service_checkpoints (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    last_poll_ms INTEGER NOT NULL,
+                    last_observation_seq INTEGER NOT NULL,
+                    last_catch_up_ms INTEGER,
+                    last_catch_up_gap_ms INTEGER,
+                    last_catch_up_status TEXT
+                );
+                CREATE TABLE IF NOT EXISTS notification_gate (
+                    account_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    notification_key TEXT NOT NULL,
+                    sent_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, kind, notification_key)
+                );
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -1212,5 +1236,100 @@ mod tests {
         }
         drop((store, backup));
         crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_to_service_state_preserves_v19_and_v23_rows_with_backups() {
+        // Test v19 -> current (verifies .bak-v19 backup and row preservation)
+        let db19 = crate::tests::temp_db("migration-v19-service-state");
+        let mut conn = Connection::open(&db19).unwrap();
+        for version in 1..=RUNNER_REPORT_SCHEMA_VERSION {
+            if version == 10 {
+                let canonical = std::fs::canonicalize(&db19).unwrap();
+                migrate_credential_keys(&mut conn, &canonical).unwrap();
+            } else {
+                apply_migration(&mut conn, version).unwrap();
+            }
+        }
+        conn.execute_batch(
+            "INSERT INTO observations (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+             VALUES ('github', 'github.com', 'acct-1', 'pr/19', 100, 100, 'digest19', '{\"v\":19}');",
+        )
+        .unwrap();
+        drop(conn);
+
+        // Read-only open on v19 must succeed without mutating schema version or file.
+        {
+            let ro = crate::SqliteStore::open_readonly(&db19).unwrap();
+            assert_eq!(ro.schema_version().unwrap(), RUNNER_REPORT_SCHEMA_VERSION);
+            assert!(ro.load_service_checkpoint().unwrap().is_none());
+            assert!(ro.load_notification_gates("acct-1").unwrap().is_empty());
+        }
+
+        // Upgrading v19 migrates cleanly to CURRENT_SCHEMA_VERSION and creates .bak-v19.
+        let mut store = crate::SqliteStore::open(&db19).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup19 =
+            Connection::open(backup_path_for(&db19, RUNNER_REPORT_SCHEMA_VERSION)).unwrap();
+        assert_eq!(
+            read_user_version(&backup19).unwrap(),
+            RUNNER_REPORT_SCHEMA_VERSION
+        );
+        assert_eq!(store.observation_count().unwrap(), 1);
+        assert!(store.load_service_checkpoint().unwrap().is_none());
+        let saved = store
+            .save_service_checkpoint(&crate::ServiceCheckpointRecord {
+                last_poll_ms: 50_000,
+                last_observation_seq: 1,
+                last_catch_up_ms: None,
+                last_catch_up_gap_ms: None,
+                last_catch_up_status: None,
+            })
+            .unwrap();
+        assert_eq!(saved.last_poll_ms, 50_000);
+        assert!(
+            store
+                .record_notification_gate("acct-1", "new_incident", "trunk:1", 50_000)
+                .unwrap()
+        );
+        drop((store, backup19));
+        crate::tests::cleanup(&db19);
+
+        // Test v23 -> v24 (verifies .bak-v23 backup and read-only compatibility)
+        let db23 = crate::tests::temp_db("migration-v23-service-state");
+        let mut conn = Connection::open(&db23).unwrap();
+        for version in 1..=HOSTED_REPOS_SCHEMA_VERSION {
+            if version == 10 {
+                let canonical = std::fs::canonicalize(&db23).unwrap();
+                migrate_credential_keys(&mut conn, &canonical).unwrap();
+            } else {
+                apply_migration(&mut conn, version).unwrap();
+            }
+        }
+        conn.execute_batch(
+            "INSERT INTO observations (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+             VALUES ('github', 'github.com', 'acct-1', 'pr/23', 200, 200, 'digest23', '{\"v\":23}');",
+        )
+        .unwrap();
+        drop(conn);
+
+        {
+            let ro = crate::SqliteStore::open_readonly(&db23).unwrap();
+            assert_eq!(ro.schema_version().unwrap(), HOSTED_REPOS_SCHEMA_VERSION);
+            assert!(ro.load_service_checkpoint().unwrap().is_none());
+            assert!(ro.load_notification_gates("acct-1").unwrap().is_empty());
+        }
+
+        let store = crate::SqliteStore::open(&db23).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup23 =
+            Connection::open(backup_path_for(&db23, HOSTED_REPOS_SCHEMA_VERSION)).unwrap();
+        assert_eq!(
+            read_user_version(&backup23).unwrap(),
+            HOSTED_REPOS_SCHEMA_VERSION
+        );
+        assert_eq!(store.observation_count().unwrap(), 1);
+        drop((store, backup23));
+        crate::tests::cleanup(&db23);
     }
 }

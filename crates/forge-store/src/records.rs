@@ -217,6 +217,25 @@ pub struct ActionLogEntry {
     pub entry: NewActionLogEntry,
 }
 
+/// Persisted background service checkpoint state for `sup serve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceCheckpointRecord {
+    pub last_poll_ms: u64,
+    pub last_observation_seq: i64,
+    pub last_catch_up_ms: Option<u64>,
+    pub last_catch_up_gap_ms: Option<u64>,
+    pub last_catch_up_status: Option<String>,
+}
+
+/// Persisted notification deduplication gate entry for a single account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationGateRecord {
+    pub account_id: String,
+    pub kind: String,
+    pub notification_key: String,
+    pub sent_at_ms: i64,
+}
+
 /// Compute a lowercase hex SHA-256 digest of `bytes` without external crates.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hash = crate::sha256::Sha256::new();

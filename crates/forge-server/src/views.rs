@@ -1,10 +1,11 @@
 //! JSON responses shared by the CLI and the local API.
 
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
-use forge_store::{StorageConfig, StoreError};
+use forge_store::{ServiceCheckpointRecord, StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
+use crate::service::ServiceCheckpoint;
 
 pub fn envelope(command: &str, ok: bool, data: Value) -> Value {
     json!({"schema": SCHEMA, "command": command, "ok": ok, "data": data})
@@ -59,6 +60,7 @@ pub fn doctor(
     warnings: Result<Vec<String>, StoreError>,
     config: Result<&StorageConfig, &StoreError>,
     backup: Result<Option<BackupState>, StoreError>,
+    checkpoint: Result<Option<ServiceCheckpointRecord>, StoreError>,
 ) -> Value {
     let mut findings = vec![
         json!({"check":"stalled_reads","status":"ok","value":"0","next_step":"none"}),
@@ -159,12 +161,67 @@ pub fn doctor(
             Value::Null
         }
     };
+    let checkpoint_json = match checkpoint {
+        Ok(Some(cp)) => {
+            let now_ms = u64::try_from(crate::claims::now_ms()).unwrap_or(0);
+            let plan = ServiceCheckpoint::from_record(&cp)
+                .plan_catch_up(now_ms, forge_connect::TRUNK_POLL_INTERVAL_MS);
+            let freshness = if plan.needs_catch_up {
+                "stale"
+            } else {
+                "fresh"
+            };
+            let (status, next_step) = if plan.needs_catch_up {
+                (
+                    "warning",
+                    "ensure sup serve is running to catch up missed updates",
+                )
+            } else {
+                ("ok", "none")
+            };
+            let catch_up_status = cp.last_catch_up_status.as_deref().unwrap_or("none");
+            let last_poll =
+                format_utc_timestamp(i64::try_from(cp.last_poll_ms).unwrap_or(i64::MAX));
+            findings.push(json!({
+                "check": "service_checkpoint",
+                "status": status,
+                "value": format!("{freshness}, last poll: {last_poll}, seq: {}, last catch-up: {catch_up_status}", cp.last_observation_seq),
+                "next_step": next_step,
+            }));
+            json!({
+                "freshness": freshness,
+                "last_poll_ms": cp.last_poll_ms,
+                "last_observation_seq": cp.last_observation_seq,
+                "last_catch_up_ms": cp.last_catch_up_ms,
+                "last_catch_up_gap_ms": cp.last_catch_up_gap_ms,
+                "last_catch_up_status": cp.last_catch_up_status,
+            })
+        }
+        Ok(None) => {
+            findings.push(json!({
+                "check": "service_checkpoint",
+                "status": "unknown",
+                "value": "never polled, last catch-up: none",
+                "next_step": "run sup serve to start background host polling",
+            }));
+            Value::Null
+        }
+        Err(err) => {
+            findings.push(json!({
+                "check": "service_checkpoint",
+                "status": "error",
+                "value": redact_secrets(&err.to_string()),
+                "next_step": "check access to the Supremal store",
+            }));
+            Value::Null
+        }
+    };
     envelope(
         "doctor",
         ok,
         json!({
             "telemetry": false, "endpoints_contacted": [], "findings": findings,
-            "storage": storage, "backup": backup_json
+            "storage": storage, "backup": backup_json, "checkpoint": checkpoint_json
         }),
     )
 }

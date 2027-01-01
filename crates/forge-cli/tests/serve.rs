@@ -192,3 +192,163 @@ fn git_mode_rejects_malformed_options_and_plaintext_remote_bind() {
             .contains("requires TLS")
     );
 }
+
+#[test]
+fn serve_runs_background_catch_up_for_stale_checkpoint_and_surfaces_in_doctor() {
+    let root = std::env::temp_dir().join(format!("sup-cli-catchup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let path = root.join("sup.db");
+    let now_ms = u64::try_from(forge_server::claims::now_ms()).unwrap_or(0);
+    let one_hour_ago = now_ms.saturating_sub(3_600_000);
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        store
+            .save_service_checkpoint(&forge_store::ServiceCheckpointRecord {
+                last_poll_ms: one_hour_ago,
+                last_observation_seq: 1,
+                last_catch_up_ms: None,
+                last_catch_up_gap_ms: None,
+                last_catch_up_status: None,
+            })
+            .unwrap();
+    }
+
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+            .arg(&path)
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut output = BufReader::new(child.0.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let startup: Value = serde_json::from_str(&line).unwrap();
+    let addr = startup["data"]["address"].as_str().unwrap();
+    let token = startup["data"]["session_token"].as_str().unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut caught_up = false;
+    while std::time::Instant::now() < deadline {
+        let mut conn = TcpStream::connect(addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            conn,
+            "GET /api/v1/doctor HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = String::new();
+        conn.read_to_string(&mut raw).unwrap();
+        let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+        let doctor: Value = serde_json::from_str(body).unwrap();
+        if doctor["data"]["checkpoint"]["freshness"] == "fresh"
+            && doctor["data"]["checkpoint"]["last_catch_up_status"] == "ok"
+        {
+            caught_up = true;
+            break;
+        }
+        std::thread::park_timeout(Duration::from_millis(25));
+    }
+    assert!(
+        caught_up,
+        "expected sup serve to run background catch-up for stale checkpoint"
+    );
+
+    drop(child);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_drains_active_workers_and_exits_cleanly_on_sigint_and_sigterm() {
+    for (label, sig_flag) in [("sigint", "-INT"), ("sigterm", "-TERM")] {
+        let root =
+            std::env::temp_dir().join(format!("sup-cli-signal-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("sup.db");
+        let backup_dest = root.join("backups");
+        std::fs::create_dir_all(&backup_dest).unwrap();
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            drop(store);
+            // Schedule an immediately-due backup so a backup worker runs alongside SSE.
+            let backup_state = forge_store::backup::BackupState {
+                schedule: Some(forge_store::backup::BackupSchedule {
+                    destination: backup_dest.clone(),
+                    interval_secs: 60,
+                    retain: Some(2),
+                    configured_at_ms: 1,
+                }),
+                ..forge_store::backup::BackupState::default()
+            };
+            backup_state.save(&root).unwrap();
+        }
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+            .arg(&path)
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let startup: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(startup["ok"], true);
+        let addr = startup["data"]["address"].as_str().unwrap().to_owned();
+        let token = startup["data"]["session_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Open a streaming SSE worker so an active worker must drain cleanly on signal.
+        let mut sse = TcpStream::connect(&addr).unwrap();
+        sse.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            sse,
+            "GET /api/v1/events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        )
+        .unwrap();
+        let mut sse_reader = BufReader::new(sse);
+        let mut status_line = String::new();
+        sse_reader.read_line(&mut status_line).unwrap();
+        assert!(
+            status_line.starts_with("HTTP/1.1 200 "),
+            "unexpected SSE status: {status_line}"
+        );
+
+        // Send SIGINT or SIGTERM to sup serve.
+        let kill = Command::new("kill")
+            .args([sig_flag, &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(kill.success(), "failed to send {sig_flag}");
+
+        let status = child.wait().unwrap();
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "sup serve should exit with code 0 on {label}, got {status:?}"
+        );
+
+        // SSE stream must have been closed cleanly by server shutdown.
+        let mut tail = String::new();
+        let _ = sse_reader.read_to_string(&mut tail);
+
+        // Scheduled backup worker must have completed without corruption.
+        let entries: Vec<_> = std::fs::read_dir(&backup_dest)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            !entries.is_empty(),
+            "expected due backup worker to complete before exit on {label}"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
