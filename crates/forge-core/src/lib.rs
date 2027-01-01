@@ -20,6 +20,7 @@ pub mod failure_class;
 pub mod fork_maintenance;
 pub mod git_http;
 pub mod git_ssh;
+pub mod hosted_repo;
 pub mod incident;
 pub mod landing_order;
 pub mod mirror;
