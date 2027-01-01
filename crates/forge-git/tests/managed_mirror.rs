@@ -279,6 +279,217 @@ fn rehearsal_reports_empty_limited_and_failed_runs() {
 }
 
 #[test]
+fn rehearsal_parallel_sharding_is_deterministic_and_leaves_source_untouched() {
+    let dir = temp_dir("rehearsal-parallel-deterministic");
+    let trunk = init_repo(&dir);
+    let mut heads = Vec::new();
+    for i in 0..16 {
+        let head = if i % 4 == 0 {
+            edit_from(&dir, &trunk, "contested.txt", &format!("branch-{i}\n"))
+        } else {
+            edit_from(
+                &dir,
+                &trunk,
+                &format!("file-{i}.txt"),
+                &format!("val-{i}\n"),
+            )
+        };
+        heads.push(head);
+    }
+
+    let mut cache = MemoryCache::default();
+    let cold = rehearse(
+        &dir,
+        &trunk,
+        &heads,
+        RehearsalLimits::default(),
+        Some(&mut cache),
+        true,
+    )
+    .unwrap();
+    assert!(cold.coverage.complete());
+    assert_eq!(cold.coverage.heads_checked, 16);
+    assert_eq!(cold.coverage.pairs_checked, 120);
+    // 4 heads edit contested.txt -> C(4, 2) = 6 conflicting pairs, 3 later heads have direct conflicts.
+    assert_eq!(cold.pairs.iter().filter(|row| !row.result.clean).count(), 6);
+    assert_eq!(
+        cold.landing_order.as_ref().unwrap(),
+        &LandingComparison {
+            direct_conflicts: 3,
+            landing_order_conflicts: 3,
+            only_in_landing_order: 0,
+            only_in_direct: 0,
+        }
+    );
+
+    // Source repository must remain completely untouched (none of the synthetic tree OIDs exist).
+    for row in &cold.pairs {
+        let tree_oid = row.result.tree_oid.as_ref().unwrap();
+        assert!(
+            !Command::new("git")
+                .current_dir(&dir)
+                .args(["cat-file", "-e", tree_oid])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    // Re-running with a warm cache produces identical ordering, tree OIDs, and zero new writes.
+    cache.writes.clear();
+    let warm = rehearse(
+        &dir,
+        &trunk,
+        &heads,
+        RehearsalLimits::default(),
+        Some(&mut cache),
+        true,
+    )
+    .unwrap();
+    assert!(cache.writes.is_empty());
+    assert_eq!(warm.pairs.len(), cold.pairs.len());
+    for (a, b) in warm.pairs.iter().zip(cold.pairs.iter()) {
+        assert_eq!(a.left_commit, b.left_commit);
+        assert_eq!(a.right_commit, b.right_commit);
+        assert_eq!(a.result, b.result);
+    }
+    assert_eq!(warm.landing_order, cold.landing_order);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rehearsal_timeout_terminates_workers_promptly_and_caches_completed_pairs() {
+    let dir = temp_dir("rehearsal-timeout-workers");
+    let trunk = init_repo(&dir);
+    let mut heads = Vec::new();
+    for i in 0..24 {
+        heads.push(edit_from(
+            &dir,
+            &trunk,
+            &format!("f-{i}.txt"),
+            &format!("body-{i}\n"),
+        ));
+    }
+
+    // Compute ground truth first.
+    let full = rehearse(
+        &dir,
+        &trunk,
+        &heads,
+        RehearsalLimits::default(),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(full.coverage.complete());
+    let truth: HashMap<(String, String), TrialMergeResult> = full
+        .pairs
+        .into_iter()
+        .map(|row| ((row.left_commit, row.right_commit), row.result))
+        .collect();
+
+    // Run with a very tight budget so workers are interrupted promptly.
+    let mut cache = MemoryCache::default();
+    let started = std::time::Instant::now();
+    let timed = rehearse(
+        &dir,
+        &trunk,
+        &heads,
+        RehearsalLimits {
+            max_duration: Duration::from_millis(5),
+            ..Default::default()
+        },
+        Some(&mut cache),
+        false,
+    )
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "timed-out rehearsal took {elapsed:?} instead of terminating promptly"
+    );
+    assert!(timed.coverage.hit_time_limit);
+    assert!(!timed.coverage.complete());
+
+    // Every cached pair entry written before timeout must match ground truth exactly.
+    for ((kind, left, right, _), result) in &cache.entries {
+        if *kind == MergeKind::Pair {
+            assert_eq!(
+                truth.get(&(left.clone(), right.clone())),
+                Some(result),
+                "cached partial result mismatch for ({left}, {right})"
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn landing_order_reloads_gitattributes_when_landed_head_changes_rules() {
+    // Case 1: Root .gitattributes added by head 1 enables merge=union for later heads.
+    let dir = temp_dir("landing-attrs-add");
+    let trunk = init_repo(&dir);
+    let add_union = edit_from(&dir, &trunk, ".gitattributes", "hello.txt merge=union\n");
+    let edit_a = edit_from(&dir, &trunk, "hello.txt", "line-a\n");
+    let edit_b = edit_from(&dir, &trunk, "hello.txt", "line-b\n");
+    let report = rehearse(
+        &dir,
+        &trunk,
+        &[add_union, edit_a, edit_b],
+        RehearsalLimits::default(),
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(report.coverage.complete());
+    assert_eq!(
+        report.landing_order.unwrap(),
+        LandingComparison {
+            direct_conflicts: 1,
+            landing_order_conflicts: 0,
+            only_in_landing_order: 0,
+            only_in_direct: 1,
+        }
+    );
+    fs::remove_dir_all(dir).unwrap();
+
+    // Case 2: Nested sub/.gitattributes disabled by head 1 causes a landing-order-only conflict.
+    let dir = temp_dir("landing-attrs-nested-remove");
+    let base = init_repo(&dir);
+    git_ok(&dir, &["checkout", "--detach", &base]);
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("sub/.gitattributes"), "item.txt merge=union\n").unwrap();
+    fs::write(dir.join("sub/item.txt"), "base\n").unwrap();
+    git_ok(&dir, &["add", "sub"]);
+    git_ok(&dir, &["commit", "-m", "add nested gitattributes"]);
+    let trunk = git_ok(&dir, &["rev-parse", "HEAD"]);
+
+    let remove_union = edit_from(&dir, &trunk, "sub/.gitattributes", "# removed\n");
+    let edit_a = edit_from(&dir, &trunk, "sub/item.txt", "a\n");
+    let edit_b = edit_from(&dir, &trunk, "sub/item.txt", "b\n");
+    let report = rehearse(
+        &dir,
+        &trunk,
+        &[remove_union, edit_a, edit_b],
+        RehearsalLimits::default(),
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(report.coverage.complete());
+    assert_eq!(
+        report.landing_order.unwrap(),
+        LandingComparison {
+            direct_conflicts: 0,
+            landing_order_conflicts: 1,
+            only_in_landing_order: 1,
+            only_in_direct: 0,
+        }
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn relative_storage_and_source_paths_work_from_git_subdirectories() {
     let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
     let root =

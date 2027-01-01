@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::{Child, ChildStdin, Output, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
@@ -74,7 +75,7 @@ impl Default for RehearsalLimits {
     fn default() -> Self {
         Self {
             max_heads: 200,
-            max_duration: Duration::from_secs(60),
+            max_duration: Duration::from_secs(45),
         }
     }
 }
@@ -357,10 +358,12 @@ fn compare<'a>(
         let (results, timed_out) = repo.merge(input, attribute_source, budget)?;
         expired = timed_out;
         for ((slot, key), result) in missing.into_iter().zip(results) {
-            if let Some(cache) = cache.as_mut() {
-                cache.put(key, &result).map_err(RehearsalError::Cache)?;
+            if let Some(result) = result {
+                if let Some(cache) = cache.as_mut() {
+                    cache.put(key, &result).map_err(RehearsalError::Cache)?;
+                }
+                slots[slot].1 = Some(result);
             }
-            slots[slot].1 = Some(result);
         }
     }
     Ok((
@@ -385,14 +388,48 @@ impl Budget {
     }
 }
 
+const MAX_MERGE_WORKERS: usize = 16;
+const MIN_PAIRS_PER_WORKER: usize = 4;
+const MERGE_TREE_ARGS: &[&str] = &[
+    "merge-tree",
+    "--write-tree",
+    "--name-only",
+    "--no-messages",
+    "--stdin",
+    "-z",
+];
+const FAST_IMPORT_ARGS: &[&str] = &["fast-import", "--quiet", "--force", "--done"];
+
+fn merge_worker_count(pair_count: usize, parallelism: usize) -> usize {
+    if pair_count == 0 {
+        return 0;
+    }
+    let max_for_batch = (pair_count / MIN_PAIRS_PER_WORKER).max(1);
+    parallelism
+        .clamp(1, MAX_MERGE_WORKERS)
+        .min(pair_count)
+        .min(max_for_batch)
+}
+
+fn default_parallelism() -> usize {
+    thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(1)
+}
+
 struct Repository {
     scratch: ScratchGuard,
     alternate: PathBuf,
+    oid_len: usize,
 }
 
 impl Repository {
     fn new(source: &Path, oid_len: usize) -> Result<Self, GitError> {
         let alternate = resolve_common_dir(source)?.join("objects");
+        Self::with_alternate(alternate, oid_len)
+    }
+
+    fn with_alternate(alternate: PathBuf, oid_len: usize) -> Result<Self, GitError> {
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("supremal-rehearse-{}-{id}", std::process::id()));
@@ -405,7 +442,15 @@ impl Repository {
         };
         let args = ["init", "--bare", "--template=", format];
         checked_output(&args, run_git(Some(&scratch.path), &args, None, false)?)?;
-        Ok(Self { scratch, alternate })
+        Ok(Self {
+            scratch,
+            alternate,
+            oid_len,
+        })
+    }
+
+    fn new_worker(&self) -> Result<Self, GitError> {
+        Self::with_alternate(self.alternate.clone(), self.oid_len)
     }
 
     fn command(&self, args: &[&str]) -> std::process::Command {
@@ -431,69 +476,200 @@ impl Repository {
         pairs: impl Iterator<Item = (&'a str, &'a str)>,
         attribute_source: &str,
         budget: &Budget,
-    ) -> Result<(Vec<TrialMergeResult>, bool), GitError> {
-        const ARGS: &[&str] = &[
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "--no-messages",
-            "--stdin",
-            "-z",
-        ];
-        let mut input = String::new();
-        let mut count = 0;
-        for (left, right) in pairs {
-            input.push_str(left);
-            input.push(' ');
-            input.push_str(right);
-            input.push('\n');
-            count += 1;
+    ) -> Result<(Vec<Option<TrialMergeResult>>, bool), GitError> {
+        let pairs: Vec<_> = pairs.collect();
+        let worker_count = merge_worker_count(pairs.len(), default_parallelism());
+        self.merge_with_workers(&pairs, attribute_source, budget, worker_count)
+    }
+
+    fn merge_with_workers(
+        &self,
+        pairs: &[(&str, &str)],
+        attribute_source: &str,
+        budget: &Budget,
+        worker_count: usize,
+    ) -> Result<(Vec<Option<TrialMergeResult>>, bool), GitError> {
+        let total_pairs = pairs.len();
+        if total_pairs == 0 {
+            return Ok((Vec::new(), false));
         }
         if budget.remaining().is_none() {
-            return Ok((Vec::new(), true));
+            return Ok((vec![None; total_pairs], true));
         }
-        let mut child = self
-            .command(ARGS)
-            .env("GIT_ATTR_SOURCE", attribute_source)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let (mut stdin, stdout, mut stderr) = (
-            child.stdin.take().expect("piped stdin"),
-            child.stdout.take().expect("piped stdout"),
-            child.stderr.take().expect("piped stderr"),
-        );
-        let writer = thread::spawn(move || stdin.write_all(input.as_bytes()));
-        let errors = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stderr.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let (send, receive) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            let mut stdout = BufReader::new(stdout);
-            loop {
-                match read_result(&mut stdout) {
-                    Ok(Some(result)) => {
-                        if send.send(Ok(result)).is_err() {
-                            break;
-                        }
+        let worker_count = worker_count.clamp(1, total_pairs.min(MAX_MERGE_WORKERS));
+        let mut shards: Vec<Vec<(usize, String, String)>> =
+            (0..worker_count).map(|_| Vec::new()).collect();
+        for (index, &(left, right)) in pairs.iter().enumerate() {
+            shards[index % worker_count].push((index, left.to_owned(), right.to_owned()));
+        }
+
+        enum WorkerEvent {
+            Result {
+                index: usize,
+                result: TrialMergeResult,
+            },
+            ParseError(std::io::Error),
+            Done,
+        }
+
+        struct MergeWorker {
+            _repo: Option<Repository>,
+            child: Child,
+            writer: Option<thread::JoinHandle<std::io::Result<()>>>,
+            errors: Option<thread::JoinHandle<std::io::Result<Vec<u8>>>>,
+            reader: Option<thread::JoinHandle<()>>,
+        }
+
+        impl MergeWorker {
+            fn kill(&mut self) {
+                let _ = self.child.kill();
+            }
+
+            fn reap(
+                mut self,
+            ) -> Result<(std::process::ExitStatus, std::io::Result<()>, Vec<u8>), GitError>
+            {
+                let status = self.child.wait()?;
+                let written = self
+                    .writer
+                    .take()
+                    .expect("writer handle")
+                    .join()
+                    .expect("Git stdin writer panicked");
+                let stderr = self
+                    .errors
+                    .take()
+                    .expect("stderr handle")
+                    .join()
+                    .expect("Git stderr reader panicked")?;
+                self.reader
+                    .take()
+                    .expect("reader handle")
+                    .join()
+                    .expect("Git stdout reader panicked");
+                Ok((status, written, stderr))
+            }
+        }
+
+        impl Drop for MergeWorker {
+            fn drop(&mut self) {
+                if self.writer.is_some() || self.errors.is_some() || self.reader.is_some() {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    if let Some(handle) = self.writer.take() {
+                        let _ = handle.join();
                     }
-                    Ok(None) => break,
-                    Err(error) => {
-                        let _ = send.send(Err(error));
-                        break;
+                    if let Some(handle) = self.errors.take() {
+                        let _ = handle.join();
+                    }
+                    if let Some(handle) = self.reader.take() {
+                        let _ = handle.join();
                     }
                 }
             }
-        });
-        let mut results = Vec::new();
+        }
+
+        let (send, receive) = mpsc::channel::<WorkerEvent>();
+        let mut workers: Vec<MergeWorker> = Vec::with_capacity(worker_count);
+        for shard in shards {
+            if budget.remaining().is_none() {
+                drop(receive);
+                for worker in &mut workers {
+                    worker.kill();
+                }
+                drop(workers);
+                return Ok((vec![None; total_pairs], true));
+            }
+            let owned_repo = if worker_count > 1 {
+                Some(self.new_worker()?)
+            } else {
+                None
+            };
+            let target_repo = owned_repo.as_ref().unwrap_or(self);
+            let mut child = target_repo
+                .command(MERGE_TREE_ARGS)
+                .env("GIT_ATTR_SOURCE", attribute_source)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let (stdin, stdout, mut stderr) = (
+                child.stdin.take().expect("piped stdin"),
+                child.stdout.take().expect("piped stdout"),
+                child.stderr.take().expect("piped stderr"),
+            );
+            let indices: Vec<usize> = shard.iter().map(|(index, _, _)| *index).collect();
+            let writer = thread::spawn(move || {
+                let mut stdin = BufWriter::new(stdin);
+                for (_, left, right) in shard {
+                    stdin.write_all(left.as_bytes())?;
+                    stdin.write_all(b" ")?;
+                    stdin.write_all(right.as_bytes())?;
+                    stdin.write_all(b"\n")?;
+                }
+                stdin.flush()
+            });
+            let errors = thread::spawn(move || {
+                let mut bytes = Vec::new();
+                stderr.read_to_end(&mut bytes).map(|_| bytes)
+            });
+            let send_worker = send.clone();
+            let reader = thread::spawn(move || {
+                let mut stdout = BufReader::new(stdout);
+                let mut next_index = indices.into_iter();
+                loop {
+                    match read_result(&mut stdout) {
+                        Ok(Some(result)) => {
+                            let Some(index) = next_index.next() else {
+                                let _ = send_worker.send(WorkerEvent::ParseError(
+                                    std::io::Error::other("unexpected extra merge-tree result"),
+                                ));
+                                break;
+                            };
+                            if send_worker
+                                .send(WorkerEvent::Result { index, result })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            let _ = send_worker.send(WorkerEvent::Done);
+                            break;
+                        }
+                        Err(error) => {
+                            let _ = send_worker.send(WorkerEvent::ParseError(error));
+                            break;
+                        }
+                    }
+                }
+            });
+            workers.push(MergeWorker {
+                _repo: owned_repo,
+                child,
+                writer: Some(writer),
+                errors: Some(errors),
+                reader: Some(reader),
+            });
+        }
+        drop(send);
+
+        let mut results = vec![None; total_pairs];
+        let mut completed = 0usize;
+        let mut active_workers = workers.len();
         let mut timed_out = false;
         let mut parse_error = None;
-        loop {
+        while active_workers > 0 {
             match budget.remaining().map(|time| receive.recv_timeout(time)) {
-                Some(Ok(Ok(result))) => results.push(result),
-                Some(Ok(Err(error))) => {
+                Some(Ok(WorkerEvent::Result { index, result })) => {
+                    if results[index].replace(result).is_none() {
+                        completed += 1;
+                    }
+                }
+                Some(Ok(WorkerEvent::Done)) => {
+                    active_workers -= 1;
+                }
+                Some(Ok(WorkerEvent::ParseError(error))) => {
                     parse_error = Some(error);
                     break;
                 }
@@ -504,33 +680,60 @@ impl Repository {
                 }
             }
         }
-        drop(receive);
         if timed_out || parse_error.is_some() {
-            let _ = child.kill();
+            for worker in &mut workers {
+                worker.kill();
+            }
+            if timed_out {
+                while let Ok(event) = receive.try_recv() {
+                    if let WorkerEvent::Result { index, result } = event
+                        && results[index].replace(result).is_none()
+                    {
+                        completed += 1;
+                    }
+                }
+            }
         }
-        let status = child.wait()?;
-        let written = writer.join().expect("Git stdin writer panicked");
-        let stderr = errors.join().expect("Git stderr reader panicked")?;
-        reader.join().expect("Git stdout reader panicked");
+        drop(receive);
+
+        let mut first_stderr: Option<Vec<u8>> = None;
+        let mut all_success = true;
+        let mut first_write_err: Option<std::io::Error> = None;
+        for worker in workers {
+            let (status, written, stderr) = worker.reap()?;
+            if !status.success() {
+                all_success = false;
+                if !stderr.is_empty() && first_stderr.is_none() {
+                    first_stderr = Some(stderr);
+                }
+            }
+            if let Err(err) = written
+                && first_write_err.is_none()
+            {
+                first_write_err = Some(err);
+            }
+        }
         if timed_out {
             return Ok((results, true));
         }
-        if !stderr.is_empty() && !status.success() {
+        if let Some(stderr) = first_stderr {
             return Err(command_error(
-                ARGS,
+                MERGE_TREE_ARGS,
                 String::from_utf8_lossy(&stderr).into_owned(),
             ));
         }
         if let Some(error) = parse_error {
-            return Err(command_error(ARGS, error.to_string()));
+            return Err(command_error(MERGE_TREE_ARGS, error.to_string()));
         }
-        if !status.success() || results.len() != count {
+        if !all_success || completed != total_pairs {
             return Err(command_error(
-                ARGS,
+                MERGE_TREE_ARGS,
                 "batch ended without a result for each pair",
             ));
         }
-        written?;
+        if let Some(err) = first_write_err {
+            return Err(err.into());
+        }
         Ok((results, false))
     }
 
@@ -556,31 +759,402 @@ impl Repository {
             .join("\n"))
     }
 
-    fn commit(&self, tree: &str, left: &str, right: &str) -> Result<String, GitError> {
-        let args = [
-            "commit-tree",
-            tree,
-            "-p",
-            left,
-            "-p",
-            right,
-            "-m",
-            "Rehearsal",
+    fn heads_differing_in_attributes<'a>(
+        &self,
+        trunk: &str,
+        heads: &[&'a str],
+    ) -> Result<HashSet<&'a str>, GitError> {
+        const ARGS: &[&str] = &[
+            "diff-tree",
+            "--stdin",
+            "-r",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "--",
+            ".gitattributes",
+            "*/.gitattributes",
         ];
-        let out = self
-            .command(&args)
-            .env("GIT_AUTHOR_NAME", "Supremal")
-            .env("GIT_AUTHOR_EMAIL", "rehearsal@supremal.invalid")
-            .env("GIT_COMMITTER_NAME", "Supremal")
-            .env("GIT_COMMITTER_EMAIL", "rehearsal@supremal.invalid")
-            .output()?;
-        let oid = String::from_utf8_lossy(&checked_output(&args, out)?)
-            .trim()
-            .to_owned();
-        if !is_oid(oid.as_bytes()) {
-            return Err(command_error(&args, "invalid synthetic commit ID"));
+        if heads.is_empty() {
+            return Ok(HashSet::new());
         }
-        Ok(oid)
+        let mut input = String::with_capacity(heads.len() * (trunk.len() * 2 + 2));
+        for &head in heads {
+            input.push_str(head);
+            input.push(' ');
+            input.push_str(trunk);
+            input.push('\n');
+        }
+        let mut child = self
+            .command(ARGS)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let writer = thread::spawn(move || stdin.write_all(input.as_bytes()));
+        let out = child.wait_with_output();
+        writer.join().expect("Git stdin writer panicked")?;
+        let out = checked_output(ARGS, out?)?;
+        let head_set: HashSet<&'a str> = heads.iter().copied().collect();
+        let mut differing = HashSet::new();
+        for token in out.split(|&b| b == 0) {
+            if is_oid(token)
+                && let Ok(oid) = std::str::from_utf8(token)
+                && let Some(&head) = head_set.get(oid)
+            {
+                differing.insert(head);
+            }
+        }
+        Ok(differing)
+    }
+
+    fn attributes_changed_between(&self, old_base: &str, new_base: &str) -> Result<bool, GitError> {
+        let args = [
+            "diff-tree",
+            "--quiet",
+            "-r",
+            "--no-renames",
+            old_base,
+            new_base,
+            "--",
+            ".gitattributes",
+            "*/.gitattributes",
+        ];
+        let out = self.command(&args).output()?;
+        match out.status.code() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(command_error(
+                &args,
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )),
+        }
+    }
+}
+
+struct PersistentMergeTree {
+    child: Child,
+    stdin: Option<BufWriter<ChildStdin>>,
+    receive: Option<mpsc::Receiver<std::io::Result<TrialMergeResult>>>,
+    reader: Option<thread::JoinHandle<()>>,
+    errors: Option<thread::JoinHandle<std::io::Result<Vec<u8>>>>,
+}
+
+impl PersistentMergeTree {
+    fn spawn(repo: &Repository, attribute_source: &str) -> Result<Self, GitError> {
+        let mut child = repo
+            .command(MERGE_TREE_ARGS)
+            .env("GIT_ATTR_SOURCE", attribute_source)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let (stdin, stdout, mut stderr) = (
+            child.stdin.take().expect("piped stdin"),
+            child.stdout.take().expect("piped stdout"),
+            child.stderr.take().expect("piped stderr"),
+        );
+        let errors = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let (send, receive) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut stdout = BufReader::new(stdout);
+            loop {
+                match read_result(&mut stdout) {
+                    Ok(Some(result)) => {
+                        if send.send(Ok(result)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = send.send(Err(error));
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            stdin: Some(BufWriter::new(stdin)),
+            receive: Some(receive),
+            reader: Some(reader),
+            errors: Some(errors),
+        })
+    }
+
+    fn merge_one(
+        &mut self,
+        left: &str,
+        right: &str,
+        budget: &Budget,
+    ) -> Result<Option<TrialMergeResult>, GitError> {
+        let Some(remaining) = budget.remaining() else {
+            return Ok(None);
+        };
+        let stdin = self.stdin.as_mut().expect("merge-tree stdin open");
+        if stdin
+            .write_all(format!("{left} {right}\n").as_bytes())
+            .and_then(|()| stdin.flush())
+            .is_err()
+        {
+            return Err(self.fail_with_stderr("failed writing to merge-tree worker"));
+        }
+        let receive = self.receive.as_ref().expect("merge-tree receiver open");
+        match receive.recv_timeout(remaining) {
+            Ok(Ok(result)) => Ok(Some(result)),
+            Ok(Err(error)) => Err(self.fail_with_stderr(&error.to_string())),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(self.fail_with_stderr("merge-tree worker exited unexpectedly"))
+            }
+        }
+    }
+
+    fn fail_with_stderr(&mut self, fallback: &str) -> GitError {
+        self.stdin.take();
+        self.receive.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        let stderr = self
+            .errors
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        if !stderr.is_empty() {
+            command_error(
+                MERGE_TREE_ARGS,
+                String::from_utf8_lossy(&stderr).into_owned(),
+            )
+        } else {
+            command_error(MERGE_TREE_ARGS, fallback)
+        }
+    }
+
+    fn finish(mut self) -> Result<(), GitError> {
+        self.stdin.take();
+        self.receive.take();
+        let status = self.child.wait()?;
+        let stderr = self
+            .errors
+            .take()
+            .expect("stderr handle")
+            .join()
+            .expect("Git stderr reader panicked")?;
+        self.reader
+            .take()
+            .expect("reader handle")
+            .join()
+            .expect("Git stdout reader panicked");
+        if !status.success() {
+            return Err(command_error(
+                MERGE_TREE_ARGS,
+                String::from_utf8_lossy(&stderr).into_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PersistentMergeTree {
+    fn drop(&mut self) {
+        if self.reader.is_some() || self.errors.is_some() {
+            self.stdin.take();
+            self.receive.take();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
+            if let Some(errors) = self.errors.take() {
+                let _ = errors.join();
+            }
+        }
+    }
+}
+
+struct FastImportCommitter {
+    child: Child,
+    stdin: Option<BufWriter<ChildStdin>>,
+    receive: Option<mpsc::Receiver<std::io::Result<String>>>,
+    reader: Option<thread::JoinHandle<()>>,
+    errors: Option<thread::JoinHandle<std::io::Result<Vec<u8>>>>,
+    next_mark: u64,
+}
+
+impl FastImportCommitter {
+    fn spawn(repo: &Repository) -> Result<Self, GitError> {
+        let mut child = repo
+            .command(FAST_IMPORT_ARGS)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let (stdin, stdout, mut stderr) = (
+            child.stdin.take().expect("piped stdin"),
+            child.stdout.take().expect("piped stdout"),
+            child.stderr.take().expect("piped stderr"),
+        );
+        let errors = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let (send, receive) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut stdout = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match stdout.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let oid = line.trim().to_owned();
+                        if send.send(Ok(oid)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = send.send(Err(error));
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            stdin: Some(BufWriter::new(stdin)),
+            receive: Some(receive),
+            reader: Some(reader),
+            errors: Some(errors),
+            next_mark: 1,
+        })
+    }
+
+    fn commit(
+        &mut self,
+        tree: &str,
+        left: &str,
+        right: &str,
+        budget: &Budget,
+    ) -> Result<Option<String>, GitError> {
+        let Some(remaining) = budget.remaining() else {
+            return Ok(None);
+        };
+        let mark = self.next_mark;
+        self.next_mark += 1;
+        let stdin = self.stdin.as_mut().expect("fast-import stdin open");
+        let write_result = (|| -> std::io::Result<()> {
+            writeln!(stdin, "commit refs/supremal/landing")?;
+            writeln!(stdin, "mark :{mark}")?;
+            writeln!(
+                stdin,
+                "author Supremal <rehearsal@supremal.invalid> 0 +0000"
+            )?;
+            writeln!(
+                stdin,
+                "committer Supremal <rehearsal@supremal.invalid> 0 +0000"
+            )?;
+            writeln!(stdin, "data 9")?;
+            writeln!(stdin, "Rehearsal")?;
+            writeln!(stdin, "from {left}")?;
+            if right != left {
+                writeln!(stdin, "merge {right}")?;
+            }
+            writeln!(stdin, "deleteall")?;
+            writeln!(stdin, "M 040000 {tree} \"\"")?;
+            writeln!(stdin)?;
+            writeln!(stdin, "checkpoint")?;
+            writeln!(stdin, "get-mark :{mark}")?;
+            stdin.flush()
+        })();
+        if write_result.is_err() {
+            return Err(self.fail_with_stderr("failed writing to fast-import worker"));
+        }
+        let receive = self.receive.as_ref().expect("fast-import receiver open");
+        match receive.recv_timeout(remaining) {
+            Ok(Ok(oid)) if is_oid(oid.as_bytes()) => Ok(Some(oid)),
+            Ok(Ok(_)) => Err(self.fail_with_stderr("invalid synthetic commit ID")),
+            Ok(Err(error)) => Err(self.fail_with_stderr(&error.to_string())),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(self.fail_with_stderr("fast-import worker exited unexpectedly"))
+            }
+        }
+    }
+
+    fn fail_with_stderr(&mut self, fallback: &str) -> GitError {
+        self.stdin.take();
+        self.receive.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        let stderr = self
+            .errors
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        if !stderr.is_empty() {
+            command_error(
+                FAST_IMPORT_ARGS,
+                String::from_utf8_lossy(&stderr).into_owned(),
+            )
+        } else {
+            command_error(FAST_IMPORT_ARGS, fallback)
+        }
+    }
+
+    fn finish(mut self) -> Result<(), GitError> {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = writeln!(stdin, "done");
+            let _ = stdin.flush();
+        }
+        self.receive.take();
+        let status = self.child.wait()?;
+        let stderr = self
+            .errors
+            .take()
+            .expect("stderr handle")
+            .join()
+            .expect("Git stderr reader panicked")?;
+        self.reader
+            .take()
+            .expect("reader handle")
+            .join()
+            .expect("Git stdout reader panicked");
+        if !status.success() {
+            return Err(command_error(
+                FAST_IMPORT_ARGS,
+                String::from_utf8_lossy(&stderr).into_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FastImportCommitter {
+    fn drop(&mut self) {
+        if self.reader.is_some() || self.errors.is_some() {
+            self.stdin.take();
+            self.receive.take();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
+            if let Some(errors) = self.errors.take() {
+                let _ = errors.join();
+            }
+        }
     }
 }
 
@@ -662,6 +1236,12 @@ fn landing_order(
     pairs: &[Comparison],
     budget: &Budget,
 ) -> Result<Option<LandingComparison>, GitError> {
+    if heads.is_empty() {
+        return Ok(Some(LandingComparison::default()));
+    }
+    if budget.remaining().is_none() {
+        return Ok(None);
+    }
     let indices: std::collections::HashMap<_, _> = heads
         .iter()
         .enumerate()
@@ -672,25 +1252,153 @@ fn landing_order(
         let later = indices[pair.left_commit.as_str()].max(indices[pair.right_commit.as_str()]);
         direct[later] = true;
     }
+    let heads_with_attr_diff = repo.heads_differing_in_attributes(trunk, heads)?;
+    if budget.remaining().is_none() {
+        return Ok(None);
+    }
+
     let mut counts = LandingComparison::default();
     let mut base = trunk.to_owned();
-    for (&head, direct_conflict) in heads.iter().zip(direct) {
-        let (mut results, timed_out) =
-            repo.merge(std::iter::once((base.as_str(), head)), &base, budget)?;
-        if timed_out {
-            return Ok(None);
+    let mut base_attrs_diverged = false;
+    let mut attr_source_dirty = false;
+    let mut merger = Some(PersistentMergeTree::spawn(repo, &base)?);
+    let mut committer = FastImportCommitter::spawn(repo)?;
+
+    for (position, (&head, direct_conflict)) in heads.iter().zip(direct).enumerate() {
+        if attr_source_dirty {
+            if let Some(old_merger) = merger.take() {
+                old_merger.finish()?;
+            }
+            if budget.remaining().is_none() {
+                return Ok(None);
+            }
+            merger = Some(PersistentMergeTree::spawn(repo, &base)?);
+            attr_source_dirty = false;
         }
-        let result = results.pop().expect("one result");
+        let Some(result) = merger
+            .as_mut()
+            .expect("persistent merge-tree active")
+            .merge_one(&base, head, budget)?
+        else {
+            return Ok(None);
+        };
         counts.direct_conflicts += usize::from(direct_conflict);
         counts.landing_order_conflicts += usize::from(!result.clean);
         counts.only_in_landing_order += usize::from(!result.clean && !direct_conflict);
         counts.only_in_direct += usize::from(result.clean && direct_conflict);
         if let Some(tree) = result.tree_oid.filter(|_| result.clean) {
-            base = repo.commit(&tree, &base, head)?;
+            let old_base = base;
+            let Some(new_base) = committer.commit(&tree, &old_base, head, budget)? else {
+                return Ok(None);
+            };
+            base = new_base;
+            let has_more_heads = position + 1 < heads.len();
+            if has_more_heads
+                && (base_attrs_diverged || heads_with_attr_diff.contains(head))
+                && repo.attributes_changed_between(&old_base, &base)?
+            {
+                base_attrs_diverged = true;
+                attr_source_dirty = true;
+            }
         }
         if budget.remaining().is_none() {
             return Ok(None);
         }
     }
+    if let Some(merger) = merger {
+        merger.finish()?;
+    }
+    committer.finish()?;
     Ok(Some(counts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_rehearsal_limits_match_design_budget() {
+        let limits = RehearsalLimits::default();
+        assert_eq!(limits.max_heads, 200);
+        assert_eq!(limits.max_duration, Duration::from_secs(45));
+    }
+
+    #[test]
+    fn merge_worker_count_clamps_for_small_and_large_batches() {
+        assert_eq!(merge_worker_count(0, 8), 0);
+        assert_eq!(merge_worker_count(1, 8), 1);
+        assert_eq!(merge_worker_count(3, 8), 1);
+        assert_eq!(merge_worker_count(4, 8), 1);
+        assert_eq!(merge_worker_count(8, 8), 2);
+        assert_eq!(merge_worker_count(16, 4), 4);
+        assert_eq!(merge_worker_count(200, 8), 8);
+        assert_eq!(merge_worker_count(19_900, 64), MAX_MERGE_WORKERS);
+        assert_eq!(merge_worker_count(10, 0), 1);
+    }
+
+    #[test]
+    fn parallel_merge_matches_single_worker_order_and_oids() {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("supremal-par-merge-{}-{id}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let _guard = ScratchGuard {
+            path: dir.clone(),
+            _lease: None,
+        };
+        let git = |args: &[&str]| {
+            let out = run_git(Some(&dir), args, None, false).unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        fs::write(dir.join("shared.txt"), "base\n").unwrap();
+        git(&["add", "shared.txt"]);
+        git(&["commit", "-m", "base"]);
+        let trunk = git(&["rev-parse", "HEAD"]);
+
+        let mut heads = Vec::new();
+        for i in 0..10 {
+            git(&["checkout", "--detach", &trunk]);
+            if i % 3 == 0 {
+                fs::write(dir.join("shared.txt"), format!("conflict-{i}\n")).unwrap();
+                git(&["add", "shared.txt"]);
+            } else {
+                let file = format!("unique-{i}.txt");
+                fs::write(dir.join(&file), format!("content-{i}\n")).unwrap();
+                git(&["add", &file]);
+            }
+            git(&["commit", "-m", &format!("head-{i}")]);
+            heads.push(git(&["rev-parse", "HEAD"]));
+        }
+
+        let mut pairs = Vec::new();
+        for (i, a) in heads.iter().enumerate() {
+            for b in &heads[i + 1..] {
+                pairs.push((a.as_str(), b.as_str()));
+            }
+        }
+        assert_eq!(pairs.len(), 45);
+
+        let repo = Repository::new(&dir, trunk.len()).unwrap();
+        let budget = Budget {
+            start: Instant::now(),
+            duration: Duration::from_secs(30),
+        };
+        let (single, single_timed_out) =
+            repo.merge_with_workers(&pairs, &trunk, &budget, 1).unwrap();
+        let (parallel, parallel_timed_out) =
+            repo.merge_with_workers(&pairs, &trunk, &budget, 4).unwrap();
+        assert!(!single_timed_out);
+        assert!(!parallel_timed_out);
+        assert_eq!(single.len(), pairs.len());
+        assert_eq!(parallel, single);
+    }
 }
