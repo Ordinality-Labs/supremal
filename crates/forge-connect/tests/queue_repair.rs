@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use forge_connect::TransportError;
 use forge_connect::action::Dispatch;
 use forge_connect::github::GitHubPrLabelTransport;
-use forge_connect::mergify::{MergifyHttpTransport, MergifyQueuePauseTransport};
+use forge_connect::mergify::{
+    MergifyHttpResponse, MergifyHttpTransport, MergifyQueuePauseTransport,
+};
 use forge_connect::queue_control::{QueueController, QueueObservation, QueueOutcome};
 use forge_connect::stop::{StopActionOutcome, stop_with_read_back};
 use forge_core::queue_control::{
@@ -80,9 +82,15 @@ impl Host {
 struct Transport(Rc<RefCell<Host>>);
 
 impl MergifyHttpTransport for Transport {
-    fn get(&mut self, url: &str, version: &str) -> Result<String, TransportError> {
+    fn get(&mut self, url: &str, version: &str) -> Result<MergifyHttpResponse, TransportError> {
         assert_eq!((url, version), (URL, VERSION));
-        Ok(self.0.borrow().pause_json())
+        Ok(MergifyHttpResponse {
+            status: 200,
+            body: self.0.borrow().pause_json(),
+            retry_after_seconds: None,
+            rate_limit_remaining: None,
+            rate_limit_reset: None,
+        })
     }
 }
 
