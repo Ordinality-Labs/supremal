@@ -641,6 +641,63 @@ fn list_comments_paginates_inline_review_comments() {
 }
 
 #[test]
+fn list_comments_handles_unpaginated_inline_review_comments_without_total_header() {
+    let reviews = reviews_path();
+    let inline_path = format!("{reviews}/5/comments");
+    let inline = json!({
+        "id": 21, "body": "single inline", "user": {"login": OWNER},
+        "path": "src/lib.rs", "position": 10, "original_position": 0, "commit_id": "new"
+    });
+    let mut http = MockTransport::default();
+    http.page(ISSUES, 1, json!([]), 0);
+    http.page(&reviews, 1, json!([review_json()]), 1);
+    http.get(
+        format!("{inline_path}?page=1&limit=50"),
+        json!([inline]),
+        None,
+    );
+
+    let mut connector = connect(http, false);
+    let comments = complete(connector.list_comments(OWNER, NAME, 7, NOW));
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].id, 21);
+    assert!(comments[0].is_inline);
+
+    // Exact page-size unpaginated response where page 2 repeats page 1 without X-Total-Count.
+    let full_page: Vec<Value> = (1..=50)
+        .map(|id| {
+            json!({
+                "id": id,
+                "body": format!("inline {id}"),
+                "user": {"login": OWNER},
+                "path": "src/lib.rs",
+                "position": id,
+                "original_position": 0,
+                "commit_id": "new"
+            })
+        })
+        .collect();
+    let mut http = MockTransport::default();
+    http.page(ISSUES, 1, json!([]), 0);
+    http.page(&reviews, 1, json!([review_json()]), 1);
+    http.get(
+        format!("{inline_path}?page=1&limit=50"),
+        json!(full_page),
+        None,
+    );
+    http.get(
+        format!("{inline_path}?page=2&limit=50"),
+        json!(full_page),
+        None,
+    );
+    let mut connector = connect(http, false);
+    let comments = complete(connector.list_comments(OWNER, NAME, 7, NOW));
+    assert_eq!(comments.len(), 50);
+    assert_eq!(comments[0].id, 1);
+    assert_eq!(comments[49].id, 50);
+}
+
+#[test]
 fn populates_bound_account_on_proposal_records_and_trunk_tips() {
     let mut http = MockTransport::default();
     http.get(

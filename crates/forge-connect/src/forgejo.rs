@@ -703,7 +703,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         })
     }
 
-    fn read_pages<V>(
+    fn read_pages<V: PartialEq>(
         &mut self,
         path: &str,
         parse: impl Fn(&Value) -> Option<V>,
@@ -713,6 +713,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         let mut reason = None;
         let mut read = 0;
         let mut total = None;
+        let mut last_page_len = 0;
         for page in 1..=MAX_PAGES {
             let paged_path = format!("{path}?page={page}&limit={PAGE_LIMIT}");
             let batch = match self.read_page(&paged_path, &parse) {
@@ -733,12 +734,23 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
                 );
             }
             total = batch.total.or(total);
+            if total.is_none()
+                && last_page_len > 0
+                && !batch.items.is_empty()
+                && batch.items.as_slice() == &items[items.len() - last_page_len..]
+            {
+                return Ok((items, reason));
+            }
             read += batch.read;
+            last_page_len = batch.items.len();
             items.extend(batch.items);
             if let Some(malformed) = batch.reason {
                 add_reason(&mut reason, &malformed);
             }
             if total.is_some_and(|total| read >= total) {
+                return Ok((items, reason));
+            }
+            if total.is_none() && batch.read != u64::from(PAGE_LIMIT) {
                 return Ok((items, reason));
             }
             if batch.read == 0 {
@@ -761,7 +773,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         Ok((items, reason))
     }
 
-    fn list<V>(
+    fn list<V: PartialEq>(
         &mut self,
         path: &str,
         parse: impl Fn(&Value) -> Option<V>,
