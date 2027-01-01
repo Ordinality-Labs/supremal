@@ -30,7 +30,7 @@ impl SqliteStore {
         {
             return Err(invalid());
         }
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         tx.execute(
             "DELETE FROM review_items WHERE provider = ?1 AND instance = ?2 AND account = ?3",
             params![source.provider, source.instance, source.account],

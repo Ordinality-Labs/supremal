@@ -99,6 +99,29 @@ impl std::error::Error for StoreError {
 
 impl From<std::io::Error> for StoreError {
     fn from(err: std::io::Error) -> Self {
+        if err.kind() == std::io::ErrorKind::StorageFull {
+            return Self::DiskFull {
+                message: err.to_string(),
+            };
+        }
         Self::Io(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_storage_full_maps_to_disk_full() {
+        let full = std::io::Error::new(std::io::ErrorKind::StorageFull, "no space left on device");
+        let mapped = StoreError::from(full);
+        assert!(
+            matches!(mapped, StoreError::DiskFull { ref message } if message.contains("no space left")),
+            "expected DiskFull, got {mapped:?}"
+        );
+
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
+        assert!(matches!(StoreError::from(denied), StoreError::Io(_)));
     }
 }

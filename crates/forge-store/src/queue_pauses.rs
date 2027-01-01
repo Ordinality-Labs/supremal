@@ -47,7 +47,7 @@ impl SqliteStore {
         entry: &NewActionLogEntry,
         update: QueuePauseUpdate<'_>,
     ) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         update_action_with_log(&tx, previous_state, outcome, entry)?;
         match update {
             QueuePauseUpdate::Confirm {

@@ -35,7 +35,12 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
 pub use automation::{AutomationFence, StopStoreSummary};
 pub use error::StoreError;
@@ -89,7 +94,7 @@ impl WriterLock {
             Err(std::fs::TryLockError::WouldBlock) => {
                 Err(StoreError::WriterLocked { path: lock_path })
             }
-            Err(std::fs::TryLockError::Error(err)) => Err(StoreError::Io(err)),
+            Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
         }
     }
 }
@@ -112,7 +117,7 @@ pub struct ApiEvent {
 
 impl SqliteStore {
     fn open_transactional(path: &Path) -> Result<Connection, StoreError> {
-        let timeout = Duration::from_secs(5);
+        let timeout = BUSY_TIMEOUT;
         let started = Instant::now();
         loop {
             if path.exists() {
@@ -120,7 +125,11 @@ impl SqliteStore {
                 conn.busy_timeout(timeout)?;
                 let found = migrations::read_user_version(&conn)?;
                 if found == CURRENT_SCHEMA_VERSION {
-                    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
+                    conn.execute_batch(&format!(
+                        "PRAGMA synchronous = FULL;
+                         PRAGMA foreign_keys = ON;
+                         PRAGMA journal_size_limit = {JOURNAL_SIZE_LIMIT_BYTES};"
+                    ))?;
                     return Ok(conn);
                 }
                 if found > CURRENT_SCHEMA_VERSION {
@@ -162,6 +171,7 @@ impl SqliteStore {
         // database is never touched (not even WAL headers or backups).
         if path.exists() && std::fs::metadata(&path)?.len() > 0 {
             let probe = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            probe.busy_timeout(BUSY_TIMEOUT)?;
             let found = migrations::read_user_version(&probe)?;
             if found > CURRENT_SCHEMA_VERSION {
                 return Err(StoreError::SchemaTooNew {
@@ -176,11 +186,13 @@ impl SqliteStore {
             profile.secure_database_files()?;
         }
         let mut conn = Connection::open(&path)?;
-        conn.execute_batch(
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.execute_batch(&format!(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
-             PRAGMA foreign_keys = ON;",
-        )?;
+             PRAGMA foreign_keys = ON;
+             PRAGMA journal_size_limit = {JOURNAL_SIZE_LIMIT_BYTES};"
+        ))?;
         migrations::migrate(&mut conn, &path)?;
 
         let mut store = Self {
@@ -201,6 +213,7 @@ impl SqliteStore {
         Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
         let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         let found = migrations::read_user_version(&conn)?;
         if found > CURRENT_SCHEMA_VERSION {
             return Err(StoreError::SchemaTooNew {
@@ -213,6 +226,12 @@ impl SqliteStore {
             path,
             _writer_lock: None,
         })
+    }
+
+    pub(crate) fn write_tx(&mut self) -> Result<Transaction<'_>, StoreError> {
+        Ok(self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
     }
 
     /// Path to the SQLite database file.
@@ -253,7 +272,7 @@ impl SqliteStore {
             ));
         }
 
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let latest_digest: Option<String> = tx
             .query_row(
                 "SELECT payload_digest
@@ -373,7 +392,8 @@ impl SqliteStore {
         let observations = self.list_observations()?;
         let last_seq = observations.last().map_or(0, |o| o.seq);
 
-        let tx = self.conn.transaction()?;
+        let path = self.path.clone();
+        let tx = self.write_tx()?;
         for kind in RecordKind::ALL {
             tx.execute(&format!("DELETE FROM {}", kind.table_name()), [])?;
         }
@@ -382,7 +402,7 @@ impl SqliteStore {
         for obs in &observations {
             for record in projector(obs) {
                 if record.kind == RecordKind::Claim
-                    && !automation::claim_is_current(&tx, &self.path, obs.seq)?
+                    && !automation::claim_is_current(&tx, &path, obs.seq)?
                 {
                     continue;
                 }
@@ -405,7 +425,7 @@ impl SqliteStore {
 
     /// Delete every derived view table and metadata without rebuilding.
     pub fn clear_views(&mut self) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         for kind in RecordKind::ALL {
             tx.execute(&format!("DELETE FROM {}", kind.table_name()), [])?;
         }
@@ -451,7 +471,7 @@ impl SqliteStore {
         action: &NewAction,
         entry: &NewActionLogEntry,
     ) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         insert_action(&tx, action)?;
         insert_action_log(&tx, entry)?;
         tx.commit()?;
@@ -486,7 +506,7 @@ impl SqliteStore {
         outcome: Option<&str>,
         entry: &NewActionLogEntry,
     ) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         update_action_with_log(&tx, previous_state, outcome, entry)?;
         tx.commit()?;
         Ok(())
@@ -1375,6 +1395,79 @@ mod tests {
         assert!(reader.integrity_check().unwrap());
 
         drop(reader);
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn configures_busy_timeout_and_journal_size_limit() {
+        let db = temp_db("pragmas");
+        let store = SqliteStore::open(&db).unwrap();
+        let busy_ms: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        let journal_limit: i64 = store
+            .conn
+            .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy_ms, BUSY_TIMEOUT.as_millis() as i64);
+        assert_eq!(journal_limit, JOURNAL_SIZE_LIMIT_BYTES);
+
+        let ro = SqliteStore::open_readonly(&db).unwrap();
+        let ro_busy_ms: i64 = ro
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ro_busy_ms, BUSY_TIMEOUT.as_millis() as i64);
+        drop(ro);
+
+        let tx_conn = SqliteStore::open_transactional(&db).unwrap();
+        let tx_busy_ms: i64 = tx_conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        let tx_journal_limit: i64 = tx_conn
+            .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tx_busy_ms, BUSY_TIMEOUT.as_millis() as i64);
+        assert_eq!(tx_journal_limit, JOURNAL_SIZE_LIMIT_BYTES);
+
+        drop(tx_conn);
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn write_transaction_waits_for_concurrent_writer_via_busy_timeout() {
+        let db = temp_db("busy-timeout");
+        let mut store = SqliteStore::open(&db).unwrap();
+        store.append_observation(&obs("pr/1", "seed", 1)).unwrap();
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let db_bg = db.clone();
+        let handle = std::thread::spawn(move || {
+            let conn = SqliteStore::open_transactional(&db_bg).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            conn.execute(
+                "INSERT INTO observations
+                    (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+                 VALUES ('github', 'github.com', 'acct', 'pr/bg', 2, 2, 'bg-digest', 'bg')",
+                [],
+            )
+            .unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::park_timeout(Duration::from_millis(150));
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+
+        locked_rx.recv().unwrap();
+        // With IMMEDIATE + 5s busy_timeout, this waits for the background writer to commit
+        // rather than failing immediately with SQLITE_BUSY / SQLITE_BUSY_SNAPSHOT.
+        let seq = store.append_observation(&obs("pr/2", "fg", 3)).unwrap();
+        assert!(seq.is_some());
+        handle.join().unwrap();
+
+        assert_eq!(store.observation_count().unwrap(), 3);
         drop(store);
         cleanup(&db);
     }

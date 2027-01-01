@@ -11,10 +11,36 @@ use crate::{
     SqliteStore, StoreError, ViewMeta, automation,
 };
 
+fn is_sqlite_disk_full(inner: &rusqlite::ffi::Error, msg: Option<&str>) -> bool {
+    if inner.code == rusqlite::ErrorCode::DiskFull {
+        return true;
+    }
+    if matches!(
+        inner.extended_code.get(),
+        rusqlite::ffi::SQLITE_IOERR_WRITE
+            | rusqlite::ffi::SQLITE_IOERR_FSYNC
+            | rusqlite::ffi::SQLITE_IOERR_SHMSIZE
+    ) {
+        return true;
+    }
+    if inner.code == rusqlite::ErrorCode::CannotOpen
+        && let Some(msg) = msg
+    {
+        let lower = msg.to_ascii_lowercase();
+        return lower.contains("enospc")
+            || lower.contains("no space left on device")
+            || lower.contains("not enough space on the disk")
+            || lower.contains("disk full")
+            || lower.contains("disk is full")
+            || lower.contains("storage full");
+    }
+    false
+}
+
 impl From<rusqlite::Error> for StoreError {
     fn from(err: rusqlite::Error) -> Self {
         if let rusqlite::Error::SqliteFailure(inner, msg) = &err
-            && inner.code == rusqlite::ErrorCode::DiskFull
+            && is_sqlite_disk_full(inner, msg.as_deref())
         {
             return Self::DiskFull {
                 message: msg.clone().unwrap_or_else(|| inner.to_string()),
@@ -68,9 +94,10 @@ impl RecordsStore for SqliteStore {
     }
 
     fn upsert_view(&mut self, record: &DerivedRecord) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
+        let path = self.path.clone();
+        let tx = self.write_tx()?;
         if record.kind != RecordKind::Claim
-            || automation::claim_is_current(&tx, &self.path, record.source_seq)?
+            || automation::claim_is_current(&tx, &path, record.source_seq)?
         {
             upsert_derived(&tx, record)?;
         }
@@ -134,15 +161,14 @@ impl SqliteStore {
                 "a derived commit must change the view revision".into(),
             ));
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let path = self.path.clone();
+        let tx = self.write_tx()?;
         if super::read_view_meta(&tx)?.as_ref() != expected {
             return Ok(false);
         }
         for record in records {
             if record.kind != RecordKind::Claim
-                || automation::claim_is_current(&tx, &self.path, record.source_seq)?
+                || automation::claim_is_current(&tx, &path, record.source_seq)?
             {
                 upsert_derived(&tx, record)?;
             }
@@ -395,5 +421,56 @@ mod tests {
         assert_eq!(records.view_meta().unwrap(), None);
         drop(store);
         crate::tests::cleanup(&path);
+    }
+
+    #[test]
+    fn sqlite_wal_and_enospc_errors_map_to_disk_full() {
+        let make = |extended_code: std::ffi::c_int, msg: Option<&str>| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(extended_code),
+                msg.map(str::to_owned),
+            )
+        };
+
+        for err in [
+            make(rusqlite::ffi::SQLITE_FULL, Some("database or disk is full")),
+            make(rusqlite::ffi::SQLITE_IOERR_WRITE, Some("disk I/O error")),
+            make(rusqlite::ffi::SQLITE_IOERR_FSYNC, None),
+            make(rusqlite::ffi::SQLITE_IOERR_SHMSIZE, Some("shm size error")),
+            make(
+                rusqlite::ffi::SQLITE_CANTOPEN,
+                Some("unable to open database file: No space left on device"),
+            ),
+            make(rusqlite::ffi::SQLITE_CANTOPEN, Some("open failed (ENOSPC)")),
+            make(
+                rusqlite::ffi::SQLITE_CANTOPEN,
+                Some("There is not enough space on the disk"),
+            ),
+        ] {
+            let mapped = StoreError::from(err);
+            assert!(
+                matches!(mapped, StoreError::DiskFull { .. }),
+                "expected DiskFull, got {mapped:?}"
+            );
+        }
+
+        for err in [
+            make(
+                rusqlite::ffi::SQLITE_CANTOPEN,
+                Some("unable to open database file: No such file or directory"),
+            ),
+            make(
+                rusqlite::ffi::SQLITE_CANTOPEN,
+                Some("unable to open database file: Permission denied"),
+            ),
+            make(rusqlite::ffi::SQLITE_CANTOPEN, None),
+            make(rusqlite::ffi::SQLITE_IOERR_READ, Some("short read")),
+        ] {
+            let mapped = StoreError::from(err);
+            assert!(
+                matches!(mapped, StoreError::Backend { ref backend, .. } if backend == "sqlite"),
+                "expected Backend, got {mapped:?}"
+            );
+        }
     }
 }

@@ -116,7 +116,7 @@ impl SqliteStore {
     }
 
     fn transition_runner(&mut self, id: &str, next: RunnerStatus) -> Result<RunnerRecord> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let mut runner = get_runner(&tx, id)?.ok_or(RunnerError::UnknownRunner)?;
         if !runner.status.permits_transition(next) {
             return Err(RunnerError::InvalidTransition.into());
@@ -198,7 +198,7 @@ impl SqliteStore {
         now_ms: u64,
         duration_ms: u64,
     ) -> Result<Option<RunnerJob>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let runner = get_runner(&tx, runner_id)?.ok_or(RunnerError::UnknownRunner)?;
         if runner.status != RunnerStatus::Approved {
             return Err(RunnerError::IneligibleRunner.into());
@@ -262,7 +262,7 @@ impl SqliteStore {
         now_ms: u64,
         duration_ms: u64,
     ) -> Result<JobLease> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let (job, mut lease) = active_lease(&tx, claim, now_ms)?;
         let expires = lease_deadline(
             lease.leased_at_ms,
@@ -285,7 +285,7 @@ impl SqliteStore {
         now_ms: u64,
         chunk: &LogChunk,
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         active_lease(&tx, claim, now_ms)?;
         tx.execute(
             "INSERT INTO runner_job_logs (job_id, fence, stream, text) VALUES (?1, ?2, ?3, ?4)",
@@ -337,7 +337,7 @@ impl SqliteStore {
     ) -> Result<RunnerJob> {
         use forge_core::runner::JobOutcome;
         let root = self.runner_blob_root();
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let (mut job, lease) = active_lease(&tx, claim, now_ms)?;
         let blobs = IsolatedBlobStore::new(root, &job.spec, lease.fence);
         for artifact in &result.artifacts {

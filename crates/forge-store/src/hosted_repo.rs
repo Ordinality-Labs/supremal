@@ -140,7 +140,7 @@ impl SqliteStore {
                 return Err(error);
             }
         };
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         remove_redirect(&tx, &owner, &name)?;
         tx.execute(
             "UPDATE hosted_repos SET state = 'active', size_bytes = ?2 WHERE id = ?1",
@@ -198,7 +198,7 @@ impl SqliteStore {
         let owner = canonical_key(owner);
         let key = canonical_key(new_name);
         ensure_available(&self.conn, &owner, &key)?;
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         remove_redirect(&tx, &owner, &key)?;
         tx.execute(
             "UPDATE hosted_repos SET name = ?2, canonical_name = ?3, updated_at_ms = ?4 WHERE id = ?1",
@@ -243,7 +243,7 @@ impl SqliteStore {
         self.require_hosted_writer()?;
         let repo = self.owned_hosted_repo(actor, owner, name)?;
         let marker = deletion_marker(&self.ensure_hosted_root()?, &repo.id)?;
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         tx.execute(
             "UPDATE hosted_repos SET restore_state = state, state = 'deleting',
              updated_at_ms = ?2, deleted_at_ms = ?2, purge_after_ms = ?3 WHERE id = ?1",
@@ -305,7 +305,7 @@ impl SqliteStore {
         if marker.try_exists().map_err(StoreError::from)? && !self.owns_hosted_root()? {
             return Err(root_conflict().into());
         }
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         remove_redirect(&tx, &owner, &key)?;
         tx.execute(
             "UPDATE hosted_repos SET name = ?2, canonical_name = ?3, state = restore_state,

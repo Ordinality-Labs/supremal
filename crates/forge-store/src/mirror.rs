@@ -99,7 +99,7 @@ impl SqliteStore {
         retained: &[RetainedCommit],
         outgoing_remote_refs: Option<&Refs>,
     ) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let updated = tx.execute(
             "UPDATE repository_mirrors SET state = 'active', stopped_reason = NULL, lag_reason = NULL,
                 refs_behind = 0, last_attempt_at_ms = ?2, last_success_at_ms = ?2,

@@ -78,7 +78,7 @@ impl SqliteStore {
         &mut self,
         entries: impl IntoIterator<Item = (RehearsalKey<'a>, &'a CachedMerge)>,
     ) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         {
             let mut statement = tx.prepare(
                 "INSERT INTO rehearsal_cache

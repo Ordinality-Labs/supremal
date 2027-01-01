@@ -175,7 +175,7 @@ impl SqliteStore {
 
     pub fn disconnect_account(&mut self, account: &AccountId) -> Result<(), StoreError> {
         let id = account.to_string();
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         if tx.execute(
             "UPDATE profile_accounts SET active = 0 WHERE id = ?1",
             [&id],

@@ -1908,7 +1908,13 @@ fn import_table_jsonl(
             params.push(json_to_sql_value(v, rel, idx + 1)?);
         }
         stmt.execute(rusqlite::params_from_iter(params))
-            .map_err(|err| damaged(rel, &format!("line {}: insert failed: {err}", idx + 1)))?;
+            .map_err(|err| {
+                let raw = err.to_string();
+                match StoreError::from(err) {
+                    disk_full @ StoreError::DiskFull { .. } => disk_full,
+                    _ => damaged(rel, &format!("line {}: insert failed: {raw}", idx + 1)),
+                }
+            })?;
         count += 1;
     }
 
@@ -2125,7 +2131,7 @@ fn restore_mirror_paths(
 ) -> Result<(), StoreError> {
     let mut store = SqliteStore::open(db)?;
     let mirrors = store.list_mirrors()?;
-    let tx = store.conn.transaction()?;
+    let tx = store.write_tx()?;
     for mirror in mirrors {
         let name = mirror_repository_name(&mirror.repo_id);
         if mirror.local_path != name || !repositories.iter().any(|repo| repo.name == name) {
@@ -2303,4 +2309,89 @@ fn hex_decode(hex: &str) -> Option<Vec<u8>> {
         out.push(u8::from_str_radix(s, 16).ok()?);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_table_jsonl_preserves_disk_full_and_maps_other_errors_to_invalid_input() {
+        let spec = TableSpec {
+            name: "observations",
+            order_by: "seq ASC",
+            autoincrement_col: Some("seq"),
+            columns: &[
+                "seq",
+                "provider",
+                "instance",
+                "account",
+                "native_id",
+                "observed_at_ms",
+                "occurred_at_ms",
+                "payload_digest",
+                "payload",
+            ],
+        };
+        let db = crate::tests::temp_db("export-disk-full");
+        let mut store = SqliteStore::open(&db).unwrap();
+        let dir = db.with_extension("jsonl-test");
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. DiskFull during restore insert is preserved as StoreError::DiskFull.
+        let big_payload = "x".repeat(256 * 1024);
+        let big_file = dir.join("big.jsonl");
+        let big_line = json!({
+            "seq": 1,
+            "provider": "github",
+            "instance": "github.com",
+            "account": "acct",
+            "native_id": "pr/1",
+            "observed_at_ms": 1,
+            "occurred_at_ms": 1,
+            "payload_digest": "digest-1",
+            "payload": big_payload,
+        });
+        fs::write(&big_file, format!("{big_line}\n")).unwrap();
+
+        let current_pages: i64 = store
+            .conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        store.set_max_page_count(current_pages).unwrap();
+
+        let err = import_table_jsonl(&store.conn, &big_file, "records/observations.jsonl", &spec)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::DiskFull { .. }),
+            "expected DiskFull, got {err:?}"
+        );
+
+        // 2. Non-full-disk insert errors (e.g. duplicate primary key) still map to InvalidInput.
+        store.set_max_page_count(1_000_000).unwrap();
+        let dup_file = dir.join("dup.jsonl");
+        let row = json!({
+            "seq": 1,
+            "provider": "github",
+            "instance": "github.com",
+            "account": "acct",
+            "native_id": "pr/1",
+            "observed_at_ms": 1,
+            "occurred_at_ms": 1,
+            "payload_digest": "digest-1",
+            "payload": "{}",
+        });
+        fs::write(&dup_file, format!("{row}\n{row}\n")).unwrap();
+
+        let err = import_table_jsonl(&store.conn, &dup_file, "records/observations.jsonl", &spec)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidInput(ref msg) if msg.contains("insert failed")),
+            "expected InvalidInput, got {err:?}"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+        crate::tests::cleanup(&db);
+    }
 }
