@@ -7,7 +7,7 @@ use forge_core::claim::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::{SqliteStore, StoreError, automation::is_stopped};
+use crate::{PageSlice, SqliteStore, StoreError, automation::is_stopped};
 
 pub struct ClaimStore(Connection, PathBuf);
 
@@ -44,6 +44,16 @@ impl SqliteStore {
         Self::descriptor().validate()?;
         let path = path.as_ref();
         Ok(ClaimStore(Self::open_transactional(path)?, path.to_owned()))
+    }
+
+    /// List a bounded keyset page of active claims ordered by `id ASC`.
+    pub fn list_claims_page(
+        &self,
+        now_ms: i64,
+        after_id: Option<i64>,
+        limit: usize,
+    ) -> Result<PageSlice<Claim>, StoreError> {
+        query_claims_page(&self.conn, &self.path, now_ms, after_id, limit)
     }
 }
 
@@ -277,6 +287,43 @@ impl ClaimStore {
             .query_map([now_ms], read_claim)?
             .collect::<Result<_, _>>()?)
     }
+
+    pub fn list_claims_page(
+        &self,
+        now_ms: i64,
+        after_id: Option<i64>,
+        limit: usize,
+    ) -> Result<PageSlice<Claim>, StoreError> {
+        query_claims_page(&self.0, &self.1, now_ms, after_id, limit)
+    }
+}
+
+fn query_claims_page(
+    conn: &Connection,
+    path: &Path,
+    now_ms: i64,
+    after_id: Option<i64>,
+    limit: usize,
+) -> Result<PageSlice<Claim>, StoreError> {
+    if limit == 0 || is_stopped(conn, path)? {
+        return Ok(PageSlice {
+            items: Vec::new(),
+            has_more: false,
+        });
+    }
+    let fetch_limit = i64::try_from(limit)
+        .unwrap_or(i64::MAX - 1)
+        .saturating_add(1);
+    let after_id = after_id.unwrap_or(0);
+    let mut stmt = conn.prepare(&format!(
+        "{CLAIM_SELECT} WHERE id > ?1 AND expires_at_ms > ?2 ORDER BY id ASC LIMIT ?3"
+    ))?;
+    let mut items = stmt
+        .query_map(params![after_id, now_ms, fetch_limit], read_claim)?
+        .collect::<Result<Vec<_>, _>>()?;
+    let has_more = items.len() > limit;
+    items.truncate(limit);
+    Ok(PageSlice { items, has_more })
 }
 
 const CLAIM_SELECT: &str = "SELECT id, scope, repository, target, owner, owner_role, delegation_id,
@@ -642,5 +689,74 @@ mod tests {
         ));
         store.release(owner, held[0].id, || 1).unwrap();
         assert!(store.claim(owner, &fourth, &id, 10, || 1).is_ok());
+    }
+
+    #[test]
+    fn list_claims_page_paginates_active_claims_respects_stop_and_uses_indexed_plan() {
+        let temp = TestDb::new("claim-keyset-page");
+        let mut claims = SqliteStore::open_claims(&temp.0).unwrap();
+        let owner = agent("bot");
+        for n in 1..=7 {
+            let work = work(Scope::Change, &n.to_string());
+            let id = issue(&mut claims, owner, &work, 1);
+            let ttl = if n % 2 == 0 { 5 } else { 50 };
+            claims.claim(owner, &work, &id, ttl, || 1).unwrap();
+        }
+
+        let reader = SqliteStore::open_readonly(&temp.0).unwrap();
+        let plan: Vec<String> = {
+            let mut stmt = reader
+                .conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {CLAIM_SELECT}
+                      WHERE id > ?1 AND expires_at_ms > ?2
+                      ORDER BY id ASC LIMIT ?3"
+                ))
+                .unwrap();
+            stmt.query_map(params![0_i64, 10_i64, 3_i64], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("USING INTEGER PRIMARY KEY")
+                    || detail.contains("USING INDEX")),
+            "expected indexed plan, got {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .all(|detail| !detail.contains("TEMP B-TREE") && !detail.starts_with("SCAN claims")),
+            "unexpected sort or full scan in plan: {plan:?}"
+        );
+
+        let first = reader.list_claims_page(10, None, 2).unwrap();
+        assert!(first.has_more);
+        assert_eq!(
+            first.items.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+
+        let second = reader
+            .list_claims_page(10, Some(first.items.last().unwrap().id), 2)
+            .unwrap();
+        assert!(!second.has_more);
+        assert_eq!(
+            second.items.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![5, 7]
+        );
+
+        let empty = reader
+            .list_claims_page(10, Some(second.items.last().unwrap().id), 2)
+            .unwrap();
+        assert!(!empty.has_more);
+        assert!(empty.items.is_empty());
+
+        SqliteStore::stop_at_path(&temp.0, 10, "oncall", "halt")
+            .unwrap()
+            .unwrap();
+        let stopped = reader.list_claims_page(10, None, 10).unwrap();
+        assert!(!stopped.has_more);
+        assert!(stopped.items.is_empty());
     }
 }

@@ -818,3 +818,388 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+fn paginated_endpoints_reuse_read_pool_without_extra_opens_and_preserve_cursors() {
+    let db = Database::new();
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    let source = ReviewAccount {
+        provider: "github".into(),
+        instance: "github.com".into(),
+        account: "alice".into(),
+    };
+    let make_review = |id: &str, kind: ReviewItemKind| ReviewInboxItem {
+        id: id.into(),
+        kind,
+        target: ReviewTarget {
+            source: source.clone(),
+            repository: "org/repo".into(),
+            change: id.into(),
+        },
+        title: format!("Title {id}"),
+        facts: FourFacts {
+            host_says: HostSays {
+                approval_state: None,
+                approval_rules: None,
+            },
+            supremal_saw: SupremalSaw {
+                revision: "rev-1".into(),
+                trunk: None,
+                rehearsal: None,
+                observed_at_ms: 1,
+            },
+            proof_verifies: ProofVerifies::NotRequired,
+            allowed_now: AllowedNow {
+                actions: vec![ActionKind::Comment],
+            },
+        },
+        approvals: Vec::new(),
+    };
+    store
+        .replace_review_items(
+            &source,
+            &[
+                make_review("m-1", ReviewItemKind::Mention),
+                make_review("r-2", ReviewItemKind::ReviewRequest),
+                make_review("t-1", ReviewItemKind::OpenThread),
+                make_review("r-1", ReviewItemKind::ReviewRequest),
+            ],
+        )
+        .unwrap();
+    for id in ["draft-c", "draft-a", "draft-b"] {
+        store
+            .save_review_draft(&forge_core::review::ReviewDraft {
+                id: id.into(),
+                target: ReviewTarget {
+                    source: source.clone(),
+                    repository: "org/repo".into(),
+                    change: "1".into(),
+                },
+                revision: "rev-1".into(),
+                body: format!("body {id}"),
+            })
+            .unwrap();
+    }
+    drop(store);
+
+    let server = db.bind();
+    let initial_opens = server.state.readers.open_count();
+    assert_eq!(initial_opens, READ_POOL_SIZE);
+
+    // Traverse /api/v1/reviews with limit=2 and verify exact inbox order.
+    let r1 = get(&server, "/api/v1/reviews?limit=2");
+    assert_eq!(r1["data"]["has_more"], true);
+    let r_cursor = r1["data"]["next_cursor"].as_str().unwrap();
+    let r2 = get(
+        &server,
+        &format!("/api/v1/reviews?limit=2&cursor={r_cursor}"),
+    );
+    assert_eq!(r2["data"]["has_more"], false);
+    assert!(r2["data"]["next_cursor"].is_null());
+    let review_ids: Vec<&str> = r1["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(r2["data"]["items"].as_array().unwrap())
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(review_ids, vec!["r-1", "r-2", "t-1", "m-1"]);
+
+    // Traverse /api/v1/reviews/drafts with limit=2.
+    let d1 = get(&server, "/api/v1/reviews/drafts?limit=2");
+    assert_eq!(d1["data"]["has_more"], true);
+    let d_cursor = d1["data"]["next_cursor"].as_str().unwrap();
+    let d2 = get(
+        &server,
+        &format!("/api/v1/reviews/drafts?limit=2&cursor={d_cursor}"),
+    );
+    assert_eq!(d2["data"]["has_more"], false);
+    let draft_ids: Vec<&str> = d1["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(d2["data"]["items"].as_array().unwrap())
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(draft_ids, vec!["draft-a", "draft-b", "draft-c"]);
+
+    // Malformed claim and review cursors return 400.
+    for bad in [
+        format!("/api/v1/claims?cursor={}", encode_cursor("not-a-number")),
+        format!(
+            "/api/v1/reviews?cursor={}",
+            encode_cursor("[9,\"a\",\"b\",\"c\",\"d\"]")
+        ),
+    ] {
+        assert_eq!(
+            request(&server, &format!("{}\r\n", head(&server, "GET", &bad))).0,
+            400
+        );
+    }
+
+    // Doctor and one-shot events reuse the pool.
+    let _ = get(&server, "/api/v1/doctor");
+    let _ = request(
+        &server,
+        &format!("{}\r\n", head(&server, "GET", "/api/v1/events?once=1")),
+    );
+    assert_eq!(server.state.readers.open_count(), initial_opens);
+
+    // Live SSE stream must not pin a pooled reader while parked.
+    let mut sse = BufReader::new(connect(
+        &server,
+        &format!("{}\r\n", head(&server, "GET", "/api/v1/events")),
+    ));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(sse.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while server.state.readers.checked_out_count() != 0 && Instant::now() < deadline {
+        thread::park_timeout(Duration::from_millis(5));
+    }
+    assert_eq!(server.state.readers.checked_out_count(), 0);
+    let held: Vec<_> = (0..READ_POOL_SIZE)
+        .map(|_| server.state.readers.checkout().unwrap())
+        .collect();
+    assert_eq!(held.len(), READ_POOL_SIZE);
+    drop(held);
+    assert_eq!(server.state.readers.open_count(), initial_opens);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn concurrent_http_writes_reads_and_external_cli_open_succeed_without_lock_errors() {
+    let db = Database::new();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let server = Arc::new(
+        Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            &db.0,
+            Some(actions::Actions::new(
+                ActionIdentity {
+                    actor: "bot".into(),
+                    account: "login".into(),
+                },
+                Box::new(Mock(Arc::clone(&sends))),
+            )),
+        )
+        .unwrap(),
+    );
+
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    forge_connect::action::ActionPipeline::new(&mut store, &Mock(Arc::clone(&sends)))
+        .create_grant(
+            &Grant {
+                id: "grant-concurrent".into(),
+                actor: "bot".into(),
+                repository: "org/repo".into(),
+                max_class: ActionClass::A1,
+                kinds: vec![ActionKind::AddLabel],
+                expires_at_ms: i64::MAX,
+                rate_limit_count: 100,
+                rate_limit_window_ms: 60000,
+                issued_by: "alice".into(),
+                issued_by_role: ActorRole::Human,
+            },
+            claims::now_ms(),
+        )
+        .unwrap();
+    drop(store);
+
+    let initial_opens = server.state.readers.open_count();
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+
+    let s1 = Arc::clone(&server);
+    let b1 = Arc::clone(&barrier);
+    let draft_writer = thread::spawn(move || {
+        b1.wait();
+        for i in 0..8 {
+            let id = format!("draft-{i}");
+            let body = json!({
+                "id": id,
+                "provider": "github",
+                "instance": "github.com",
+                "account": "alice",
+                "repository": "org/repo",
+                "change": "42",
+                "revision": "rev",
+                "body": "note"
+            })
+            .to_string();
+            let (status, _, resp) = request(
+                &s1,
+                &format!(
+                    "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    head(&s1, "POST", "/api/v1/reviews/drafts"),
+                    body.len()
+                ),
+            );
+            assert_eq!(status, 200, "{resp}");
+            let (del_status, _, del_resp) = request(
+                &s1,
+                &format!(
+                    "{}\r\n",
+                    head(&s1, "DELETE", &format!("/api/v1/reviews/drafts?id={id}"))
+                ),
+            );
+            assert_eq!(del_status, 200, "{del_resp}");
+        }
+    });
+
+    let s2 = Arc::clone(&server);
+    let b2 = Arc::clone(&barrier);
+    let action_writer = thread::spawn(move || {
+        b2.wait();
+        for i in 0..6 {
+            let body = json!({
+                "kind": "add_label",
+                "repository": "org/repo",
+                "subject": "pull/42",
+                "expected_revision": "head",
+                "label": format!("lbl-{i}"),
+                "grant_id": "grant-concurrent"
+            })
+            .to_string();
+            let (status, _, resp) = request(
+                &s2,
+                &format!(
+                    "{}Idempotency-Key: conc-{i}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    head(&s2, "POST", "/api/v1/actions"),
+                    body.len()
+                ),
+            );
+            assert_eq!(status, 200, "{resp}");
+        }
+    });
+
+    let s3 = Arc::clone(&server);
+    let b3 = Arc::clone(&barrier);
+    let reader = thread::spawn(move || {
+        b3.wait();
+        for _ in 0..12 {
+            let _ = get(&s3, "/api/v1/claims?limit=20");
+            let _ = get(&s3, "/api/v1/reviews?limit=20");
+            let _ = get(&s3, "/api/v1/reviews/drafts?limit=20");
+            let _ = get(&s3, "/api/v1/actions?limit=20");
+        }
+    });
+
+    let db_path = db.0.clone();
+    let b4 = Arc::clone(&barrier);
+    let cli_writer = thread::spawn(move || {
+        b4.wait();
+        for i in 0..5 {
+            let mut cli = SqliteStore::open(&db_path).unwrap();
+            append(&mut cli, &format!("cli-obs-{i}"));
+        }
+    });
+
+    draft_writer.join().unwrap();
+    action_writer.join().unwrap();
+    reader.join().unwrap();
+    cli_writer.join().unwrap();
+
+    assert_eq!(server.state.readers.open_count(), initial_opens);
+    assert_eq!(
+        get(&server, "/api/v1/actions?limit=20")["data"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+}
+
+#[test]
+fn emergency_stop_hides_claims_and_blocks_actions_with_pooled_handles() {
+    let db = Database::new();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(actions::Actions::new(
+            ActionIdentity {
+                actor: "bot".into(),
+                account: "login".into(),
+            },
+            Box::new(Mock(Arc::clone(&sends))),
+        )),
+    )
+    .unwrap();
+
+    let mut claims = SqliteStore::open_claims(&db.0).unwrap();
+    let work = Work {
+        repository: "org/repo".into(),
+        scope: Scope::Change,
+        target: "1".into(),
+    };
+    let delegation = Delegation {
+        id: "del-stop".into(),
+        agent: "bot".into(),
+        work: work.clone(),
+        expires_at_ms: i64::MAX,
+        max_attempts: 1,
+    };
+    claims
+        .issue_delegation(
+            Actor {
+                name: "owner",
+                role: ActorRole::Human,
+            },
+            &delegation,
+            claims::now_ms,
+        )
+        .unwrap();
+    claims
+        .claim(
+            Actor {
+                name: "bot",
+                role: ActorRole::Agent,
+            },
+            &work,
+            &delegation.id,
+            30_000,
+            claims::now_ms,
+        )
+        .unwrap();
+    drop(claims);
+
+    assert_eq!(
+        get(&server, "/api/v1/claims?limit=20")["data"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    SqliteStore::stop_at_path(&db.0, claims::now_ms(), "oncall", "emergency")
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        get(&server, "/api/v1/claims?limit=20")["data"]["items"],
+        json!([])
+    );
+    let body = json!({
+        "kind": "add_label",
+        "repository": "org/repo",
+        "subject": "pull/42",
+        "expected_revision": "head",
+        "label": "ready"
+    })
+    .to_string();
+    let (status, _, _) = request(
+        &server,
+        &format!(
+            "{}Idempotency-Key: stopped-1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            head(&server, "POST", "/api/v1/actions"),
+            body.len()
+        ),
+    );
+    assert_eq!(status, 503);
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+}

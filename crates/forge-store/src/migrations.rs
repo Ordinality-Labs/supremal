@@ -2,14 +2,16 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use forge_core::review::{ReviewItemKind, ReviewNextAction};
+use rusqlite::{Connection, params};
 
 use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = PAGINATION_INDEXES_SCHEMA_VERSION;
 
+pub(crate) const PAGINATION_INDEXES_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -711,10 +713,74 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        PAGINATION_INDEXES_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_claims_expires_id
+                    ON claims (expires_at_ms, id);",
+            )?;
+            let has_next_action_rank: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('review_items') WHERE name = 'next_action_rank')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_next_action_rank {
+                tx.execute_batch(
+                    "ALTER TABLE review_items ADD COLUMN next_action_rank INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            let rows = {
+                let mut stmt = tx
+                    .prepare("SELECT provider, instance, account, id, payload FROM review_items")?;
+                stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+            };
+            for (provider, instance, account, id, payload) in rows {
+                let rank = review_next_action_rank_from_payload(&payload)?;
+                tx.execute(
+                    "UPDATE review_items
+                        SET next_action_rank = ?1
+                      WHERE provider = ?2 AND instance = ?3 AND account = ?4 AND id = ?5",
+                    params![rank, provider, instance, account, id],
+                )?;
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_review_items_inbox
+                    ON review_items (next_action_rank, provider, instance, account, id);
+                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                 PRAGMA user_version = 24;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
     }
+}
+
+fn review_next_action_rank_from_payload(payload: &str) -> rusqlite::Result<i64> {
+    let value: serde_json::Value =
+        serde_json::from_str(payload).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let rank = value["kind"]
+        .as_str()
+        .and_then(ReviewItemKind::parse)
+        .map(|kind| kind.next_action() as u8)
+        .or_else(|| {
+            value["next_action"]
+                .as_str()
+                .and_then(ReviewNextAction::parse)
+                .map(|action| action as u8)
+        })
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    Ok(i64::from(rank))
 }
 
 fn create_api_events(conn: &Connection) -> rusqlite::Result<()> {
@@ -1210,6 +1276,138 @@ mod tests {
                 7
             );
         }
+        drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_backfills_review_rank_creates_indexes_and_backs_up_v23() {
+        use forge_core::action::ActionKind;
+        use forge_core::review::{
+            AllowedNow, FourFacts, HostSays, ProofVerifies, ReviewAccount, ReviewInboxItem,
+            ReviewTarget, SupremalSaw, build_review_inbox,
+        };
+
+        let db = crate::tests::temp_db("migration-twenty-four");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=HOSTED_REPOS_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+
+        let make_item = |account: &str, id: &str, kind: ReviewItemKind| ReviewInboxItem {
+            id: id.into(),
+            kind,
+            target: ReviewTarget {
+                source: ReviewAccount {
+                    provider: "github".into(),
+                    instance: "github.com".into(),
+                    account: account.into(),
+                },
+                repository: "org/repo".into(),
+                change: id.into(),
+            },
+            title: format!("Item {id}"),
+            facts: FourFacts {
+                host_says: HostSays {
+                    approval_state: None,
+                    approval_rules: None,
+                },
+                supremal_saw: SupremalSaw {
+                    revision: "rev-1".into(),
+                    trunk: None,
+                    rehearsal: None,
+                    observed_at_ms: 1,
+                },
+                proof_verifies: ProofVerifies::NotRequired,
+                allowed_now: AllowedNow {
+                    actions: vec![ActionKind::Comment],
+                },
+            },
+            approvals: Vec::new(),
+        };
+
+        let seeded = vec![
+            make_item("acct-b", "m-1", ReviewItemKind::Mention),
+            make_item("acct-a", "t-1", ReviewItemKind::OpenThread),
+            make_item("acct-b", "r-2", ReviewItemKind::ReviewRequest),
+            make_item("acct-a", "r-1", ReviewItemKind::ReviewRequest),
+        ];
+        for item in &seeded {
+            let source = &item.target.source;
+            conn.execute(
+                "INSERT INTO review_items (provider, instance, account, id, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    source.provider,
+                    source.instance,
+                    source.account,
+                    item.id,
+                    crate::review::review_item_json(item).to_string(),
+                ],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup = Connection::open(backup_path_for(&db, HOSTED_REPOS_SCHEMA_VERSION)).unwrap();
+        assert_eq!(
+            read_user_version(&backup).unwrap(),
+            HOSTED_REPOS_SCHEMA_VERSION
+        );
+
+        let indexes: Vec<String> = {
+            let mut stmt = store
+                .conn
+                .prepare(
+                    "SELECT name FROM sqlite_schema
+                      WHERE type = 'index' AND name IN ('idx_claims_expires_id', 'idx_review_items_inbox')
+                      ORDER BY name",
+                )
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            indexes,
+            vec!["idx_claims_expires_id", "idx_review_items_inbox"]
+        );
+
+        let ranks: Vec<(String, i64)> = {
+            let mut stmt = store
+                .conn
+                .prepare(
+                    "SELECT id, next_action_rank FROM review_items
+                      ORDER BY next_action_rank, provider, instance, account, id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            ranks,
+            vec![
+                ("r-1".to_owned(), 0),
+                ("r-2".to_owned(), 0),
+                ("t-1".to_owned(), 1),
+                ("m-1".to_owned(), 2),
+            ]
+        );
+
+        let expected = build_review_inbox(seeded);
+        let page = store.list_review_items_page(None, 10).unwrap();
+        assert!(!page.has_more);
+        assert_eq!(page.items, expected);
+
         drop((store, backup));
         crate::tests::cleanup(&db);
     }

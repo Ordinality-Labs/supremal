@@ -3,6 +3,7 @@
 mod actions;
 mod contract;
 pub(crate) mod http;
+mod pool;
 #[cfg(test)]
 mod tests;
 
@@ -10,13 +11,13 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ctutils::CtEq;
-use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
+use forge_store::review::{ReviewCursor, parse_review_draft, review_draft_json, review_item_json};
 use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
@@ -30,6 +31,7 @@ const POLL: Duration = Duration::from_millis(50);
 const BACKUP_POLL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 32;
+const READ_POOL_SIZE: usize = 8;
 const MAX_PAGE: usize = 100;
 
 pub struct Server {
@@ -44,6 +46,8 @@ struct State {
     token: String,
     db: PathBuf,
     storage: StorageConfig,
+    readers: pool::ReadPool,
+    writer: Mutex<SqliteStore>,
     stop: AtomicBool,
     actions: Option<actions::Actions>,
 }
@@ -84,12 +88,17 @@ impl Server {
                 token
             });
         drop(SqliteStore::open(db).map_err(io::Error::other)?);
+        let readers =
+            pool::ReadPool::new(db.to_owned(), READ_POOL_SIZE).map_err(io::Error::other)?;
+        let writer = Mutex::new(SqliteStore::open_server_writer(db).map_err(io::Error::other)?);
         let state = Arc::new(State {
             host: addr.to_string(),
             origin: format!("http://{addr}"),
             token,
             db: db.to_owned(),
             storage,
+            readers,
+            writer,
             stop: AtomicBool::new(false),
             actions,
         });
@@ -227,8 +236,8 @@ fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
                 .transpose()?;
             let once = params.flag("once")?;
             params.only(&["after", "once"])?;
-            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
             let end = if once {
+                let store = state.readers.checkout().map_err(Fault::store)?;
                 store.latest_api_event().map_err(Fault::store)?
             } else {
                 i64::MAX
@@ -236,7 +245,6 @@ fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
             return Ok(events(
                 &mut stream,
                 state,
-                &store,
                 last_id.or(after).unwrap_or(0),
                 end,
                 once,
@@ -316,7 +324,10 @@ fn reply(
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
         Incidents => views::incidents(),
         Doctor => views::doctor(
-            SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
+            state
+                .readers
+                .checkout()
+                .and_then(|s| s.queue_pause_warnings()),
             Ok(&state.storage),
             forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
                 &state.db,
@@ -325,46 +336,86 @@ fn reply(
         Landing => views::landing_report(),
         OpenApi => openapi_document(),
         Claims => {
-            let store = SqliteStore::open_claims(&state.db).map_err(Fault::store)?;
-            let items = store.list_claims(claims::now_ms()).map_err(Fault::store)?;
-            let items = items
+            let page = page.expect("claims page");
+            let after_id = page.cursor.as_deref().map(parse_claim_cursor).transpose()?;
+            let store = state.readers.checkout().map_err(Fault::store)?;
+            let slice = store
+                .list_claims_page(claims::now_ms(), after_id, page.limit)
+                .map_err(Fault::store)?;
+            let next_cursor = slice.has_more.then(|| {
+                encode_cursor(&format!(
+                    "{:019}",
+                    slice.items.last().expect("nonempty page").id
+                ))
+            });
+            let items = slice
+                .items
                 .into_iter()
-                .map(|item| (format!("{:019}", item.id), claims::claim_json(item)));
-            views::envelope("claims", true, page.expect("claims page").apply(items))
+                .map(claims::claim_json)
+                .collect::<Vec<_>>();
+            views::envelope(
+                "claims",
+                true,
+                page_json(items, next_cursor, slice.has_more),
+            )
         }
         Reviews => {
-            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
-            let items = store.list_review_items().map_err(Fault::store)?;
-            let items = items.into_iter().map(|item| {
-                let source = &item.target.source;
+            let page = page.expect("reviews page");
+            let after = page
+                .cursor
+                .as_deref()
+                .map(parse_review_cursor)
+                .transpose()?;
+            let store = state.readers.checkout().map_err(Fault::store)?;
+            let slice = store
+                .list_review_items_page(after.as_ref(), page.limit)
+                .map_err(Fault::store)?;
+            let next_cursor = slice.has_more.then(|| {
+                let last = slice.items.last().expect("nonempty page");
+                let source = &last.target.source;
                 let key = json!([
-                    item.kind.next_action() as u8,
+                    last.kind.next_action() as u8,
                     source.provider,
                     source.instance,
                     source.account,
-                    item.id,
+                    last.id,
                 ])
                 .to_string();
-                (key, review_item_json(&item))
+                encode_cursor(&key)
             });
-            views::envelope("reviews", true, page.expect("reviews page").apply(items))
+            let items = slice.items.iter().map(review_item_json).collect::<Vec<_>>();
+            views::envelope(
+                "reviews",
+                true,
+                page_json(items, next_cursor, slice.has_more),
+            )
         }
         ReviewDrafts => {
-            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
-            let drafts = store.list_review_drafts().map_err(Fault::store)?;
-            let items = drafts
-                .into_iter()
-                .map(|draft| (draft.id.clone(), review_draft_json(&draft)));
+            let page = page.expect("drafts page");
+            let store = state.readers.checkout().map_err(Fault::store)?;
+            let slice = store
+                .list_review_drafts_page(page.cursor.as_deref(), page.limit)
+                .map_err(Fault::store)?;
+            let next_cursor = slice
+                .has_more
+                .then(|| encode_cursor(&slice.items.last().expect("nonempty page").id));
+            let items = slice
+                .items
+                .iter()
+                .map(review_draft_json)
+                .collect::<Vec<_>>();
             views::envelope(
                 "reviews draft list",
                 true,
-                page.expect("drafts page").apply(items),
+                page_json(items, next_cursor, slice.has_more),
             )
         }
         SaveReviewDraft => {
             let draft = parse_review_draft(&request.body(stream, buffered)?)
                 .map_err(|_| Fault::bad_request("invalid review draft"))?;
-            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
+            let store = state.writer.lock().map_err(|_| {
+                Fault::new(503, "storage_unavailable", "storage writer unavailable")
+            })?;
             store.save_review_draft(&draft).map_err(Fault::store)?;
             views::envelope("reviews draft save", true, review_draft_json(&draft))
         }
@@ -373,7 +424,9 @@ fn reply(
                 .get("id")
                 .filter(|id| !id.trim().is_empty())
                 .ok_or_else(|| Fault::bad_request("review draft id is required"))?;
-            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
+            let store = state.writer.lock().map_err(|_| {
+                Fault::new(503, "storage_unavailable", "storage writer unavailable")
+            })?;
             if !store.delete_review_draft(id).map_err(Fault::store)? {
                 return Err(Fault::new(404, "not_found", "unknown review draft"));
             }
@@ -384,12 +437,24 @@ fn reply(
             )
         }
         Actions => {
-            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
-            let items = store.list_actions().map_err(Fault::store)?;
-            let items = items
-                .into_iter()
-                .map(|item| (item.id.clone(), actions::action_json(&item)));
-            views::envelope("actions", true, page.expect("actions page").apply(items))
+            let page = page.expect("actions page");
+            let store = state.readers.checkout().map_err(Fault::store)?;
+            let slice = store
+                .list_actions_page(page.cursor.as_deref(), page.limit)
+                .map_err(Fault::store)?;
+            let next_cursor = slice
+                .has_more
+                .then(|| encode_cursor(&slice.items.last().expect("nonempty page").id));
+            let items = slice
+                .items
+                .iter()
+                .map(actions::action_json)
+                .collect::<Vec<_>>();
+            views::envelope(
+                "actions",
+                true,
+                page_json(items, next_cursor, slice.has_more),
+            )
         }
         SubmitAction => return actions::submit(state, request, stream, buffered),
         Events | Repos(_) => unreachable!(),
@@ -415,18 +480,38 @@ impl Page {
             cursor,
         })
     }
+}
 
-    fn apply(self, items: impl Iterator<Item = (String, Value)>) -> Value {
-        let mut items = items
-            .filter(|(key, _)| self.cursor.as_ref().is_none_or(|cursor| key > cursor))
-            .collect::<Vec<_>>();
-        items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let has_more = items.len() > self.limit;
-        items.truncate(self.limit);
-        let next_cursor = has_more.then(|| encode_cursor(&items.last().expect("nonempty page").0));
-        json!({"items": items.into_iter().map(|(_, value)| value).collect::<Vec<_>>(),
-            "next_cursor": next_cursor, "has_more": has_more})
+fn page_json(items: Vec<Value>, next_cursor: Option<String>, has_more: bool) -> Value {
+    json!({
+        "items": items,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+    })
+}
+
+fn parse_claim_cursor(cursor: &str) -> Result<i64> {
+    let invalid = || Fault::bad_request("invalid cursor");
+    if cursor.len() != 19 || !cursor.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
     }
+    cursor.parse::<i64>().map_err(|_| invalid())
+}
+
+fn parse_review_cursor(cursor: &str) -> Result<ReviewCursor> {
+    let invalid = || Fault::bad_request("invalid cursor");
+    let (next_action_rank, provider, instance, account, id): (u8, String, String, String, String) =
+        serde_json::from_str(cursor).map_err(|_| invalid())?;
+    if next_action_rank > 2 {
+        return Err(invalid());
+    }
+    Ok(ReviewCursor {
+        next_action_rank,
+        provider,
+        instance,
+        account,
+        id,
+    })
 }
 
 fn encode_cursor(key: &str) -> String {
@@ -455,7 +540,6 @@ fn decode_cursor(value: &str) -> Result<String> {
 fn events(
     stream: &mut TcpStream,
     state: &State,
-    store: &SqliteStore,
     mut after: i64,
     end: i64,
     once: bool,
@@ -463,9 +547,12 @@ fn events(
     http::headers(stream, 200, "text/event-stream", None)?;
     let mut last_write = Instant::now();
     while !state.stop.load(Ordering::Relaxed) {
-        let batch = store
-            .api_events_after(after, MAX_PAGE as u32)
-            .map_err(io::Error::other)?;
+        let batch = {
+            let store = state.readers.checkout().map_err(io::Error::other)?;
+            store
+                .api_events_after(after, MAX_PAGE as u32)
+                .map_err(io::Error::other)?
+        };
         let mut wrote = false;
         for event in batch.into_iter().take_while(|event| event.seq <= end) {
             let data = json!({

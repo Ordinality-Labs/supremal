@@ -48,8 +48,16 @@ pub use records::{
     Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,
 };
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
+pub use review::ReviewCursor;
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
 pub use storage_config::{RoleStatus, StorageConfig};
+
+/// A bounded page of records returned by a keyset-paginated query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageSlice<T> {
+    pub items: Vec<T>,
+    pub has_more: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteBoundary {
@@ -201,6 +209,7 @@ impl SqliteStore {
         Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
         let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         let found = migrations::read_user_version(&conn)?;
         if found > CURRENT_SCHEMA_VERSION {
             return Err(StoreError::SchemaTooNew {
@@ -208,6 +217,35 @@ impl SqliteStore {
                 supported: CURRENT_SCHEMA_VERSION,
             });
         }
+        Ok(Self {
+            conn,
+            path,
+            _writer_lock: None,
+        })
+    }
+
+    /// Open a reusable transactional read-write handle without holding the
+    /// long-lived single-writer lock (`*.writer.lock`).
+    ///
+    /// Callers must have already initialized and migrated the database via
+    /// [`SqliteStore::open`] before opening a shared server writer.
+    pub fn open_server_writer(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::descriptor().validate()?;
+        let path = path.as_ref().to_path_buf();
+        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let found = migrations::read_user_version(&conn)?;
+        if found > CURRENT_SCHEMA_VERSION {
+            return Err(StoreError::SchemaTooNew {
+                found,
+                supported: CURRENT_SCHEMA_VERSION,
+            });
+        }
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
         Ok(Self {
             conn,
             path,
@@ -500,6 +538,39 @@ impl SqliteStore {
         let rows = stmt.query_map([], action_row)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    /// List a bounded keyset page of actions ordered by `id ASC`.
+    pub fn list_actions_page(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> Result<PageSlice<ActionRecord>, StoreError> {
+        if limit == 0 {
+            return Ok(PageSlice {
+                items: Vec::new(),
+                has_more: false,
+            });
+        }
+        let fetch_limit = i64::try_from(limit)
+            .unwrap_or(i64::MAX - 1)
+            .saturating_add(1);
+        let mut items = if let Some(after_id) = after_id {
+            let mut stmt = self.conn.prepare(&format!(
+                "{ACTION_SELECT} WHERE id > ?1 ORDER BY id ASC LIMIT ?2"
+            ))?;
+            stmt.query_map(params![after_id, fetch_limit], action_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(&format!("{ACTION_SELECT} ORDER BY id ASC LIMIT ?1"))?;
+            stmt.query_map([fetch_limit], action_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let has_more = items.len() > limit;
+        items.truncate(limit);
+        Ok(PageSlice { items, has_more })
     }
 
     pub fn save_grant(&mut self, grant: &GrantRecord) -> Result<(), StoreError> {
@@ -1376,6 +1447,112 @@ mod tests {
 
         drop(reader);
         drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn list_actions_page_uses_indexed_plan_and_server_writer_coexists_with_open() {
+        let db = temp_db("actions-page-and-server-writer");
+        let mut store = SqliteStore::open(&db).unwrap();
+        for (id, created_at_ms) in [("act-c", 1), ("act-a", 3), ("act-d", 2), ("act-b", 4)] {
+            store
+                .record_action(&NewAction {
+                    id: id.into(),
+                    idempotency_key: format!("idem-{id}"),
+                    action_class: "A1".into(),
+                    state: "confirmed".into(),
+                    actor: "bot".into(),
+                    account: "acct".into(),
+                    grant_id: None,
+                    payload: "{}".into(),
+                    outcome: Some("ok".into()),
+                    created_at_ms,
+                    updated_at_ms: created_at_ms,
+                })
+                .unwrap();
+        }
+        drop(store);
+
+        let reader = SqliteStore::open_readonly(&db).unwrap();
+        let read_timeout: i64 = reader
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(read_timeout, 5000);
+
+        for sql in [
+            format!("{ACTION_SELECT} WHERE id > 'act-a' ORDER BY id ASC LIMIT 3"),
+            format!("{ACTION_SELECT} ORDER BY id ASC LIMIT 3"),
+        ] {
+            let mut stmt = reader
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let plan: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(
+                plan.iter().any(|detail| detail.contains("USING INDEX")),
+                "expected index lookup in {plan:?}"
+            );
+            assert!(
+                plan.iter().all(|detail| !detail.contains("TEMP B-TREE")),
+                "unexpected temp B-tree sort in {plan:?}"
+            );
+        }
+
+        let first = reader.list_actions_page(None, 2).unwrap();
+        assert!(first.has_more);
+        assert_eq!(
+            first
+                .items
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["act-a", "act-b"]
+        );
+        let second = reader
+            .list_actions_page(Some(&first.items.last().unwrap().id), 2)
+            .unwrap();
+        assert!(!second.has_more);
+        assert_eq!(
+            second
+                .items
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["act-c", "act-d"]
+        );
+
+        let writer = SqliteStore::open_server_writer(&db).unwrap();
+        let journal_mode: String = writer
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let synchronous: i64 = writer
+            .conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        let foreign_keys: i64 = writer
+            .conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        let write_timeout: i64 = writer
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(synchronous, 1);
+        assert_eq!(foreign_keys, 1);
+        assert_eq!(write_timeout, 5000);
+
+        // External CLI open must succeed while server writer is held open.
+        let external = SqliteStore::open(&db).unwrap();
+        assert_eq!(external.list_actions().unwrap().len(), 4);
+
+        drop((external, writer, reader));
         cleanup(&db);
     }
 }
