@@ -11,9 +11,9 @@ use forge_store::result_applicability::{
 use forge_store::{SqliteStore, StoreError};
 use serde_json::{Value, json};
 
+use crate::store_path;
 use crate::{
-    DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE,
-    emit_json, redact_secrets,
+    EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
 };
 
 const USAGE: &str = "Usage: sup result explain --input FILE [--store PATH] [--json]\n\
@@ -69,7 +69,7 @@ fn parse(args: &[String]) -> Option<Options> {
     };
     Some(Options {
         command,
-        store: store.unwrap_or_else(|| DEFAULT_STORE_PATH.into()),
+        store: store_path::resolve_store_path(store.as_deref()),
         json,
     })
 }

@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use forge_core::packet::redact_secrets;
 use forge_server::claims::now_ms;
 use forge_server::views;
+use forge_store::SqliteStore;
 use forge_store::backup::{
     BackupState, configure_backup_schedule, format_interval, format_utc_timestamp,
     parse_interval_secs, run_scheduled_backup, test_restore_backup,
@@ -13,9 +14,9 @@ use forge_store::backup::{
 use forge_store::export::{
     ExportOptions, ExportSource, export_bundle, restore_bundle, verify_bundle,
 };
-use forge_store::{SqliteStore, StorageConfig};
 use serde_json::json;
 
+use crate::store_path::{self, STORE_CONFLICT_ERROR, StoreFlag, StoreFlagError};
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
 
 const NAME: &str = "sup";
@@ -32,7 +33,7 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
 fn cmd_export(args: &[String]) -> ExitCode {
     let mut output: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
-    let mut db: Option<PathBuf> = None;
+    let mut store_flag = StoreFlag::default();
     let mut json_mode = false;
 
     let mut i = 0;
@@ -51,11 +52,31 @@ fn cmd_export(args: &[String]) -> ExitCode {
                 };
                 data_dir = Some(PathBuf::from(v));
             }
+            "--store" => {
+                let Some(v) = next_value(args, &mut i) else {
+                    return export_usage();
+                };
+                match store_flag.set_store(v) {
+                    Ok(()) => {}
+                    Err(StoreFlagError::Conflict) => {
+                        eprintln!("{STORE_CONFLICT_ERROR}");
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                    Err(StoreFlagError::Duplicate) => return export_usage(),
+                }
+            }
             "--db" => {
                 let Some(v) = next_value(args, &mut i) else {
                     return export_usage();
                 };
-                db = Some(PathBuf::from(v));
+                match store_flag.set_db(v) {
+                    Ok(()) => {}
+                    Err(StoreFlagError::Conflict) => {
+                        eprintln!("{STORE_CONFLICT_ERROR}");
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                    Err(StoreFlagError::Duplicate) => return export_usage(),
+                }
             }
             _ => return export_usage(),
         }
@@ -65,7 +86,7 @@ fn cmd_export(args: &[String]) -> ExitCode {
     let Some(output_dir) = output else {
         return export_usage();
     };
-    let source = resolve_source(data_dir.as_deref(), db.as_deref());
+    let source = resolve_source(data_dir.as_deref(), store_flag.as_deref());
     match export_bundle(
         &source,
         &output_dir,
@@ -301,7 +322,7 @@ fn cmd_backup_schedule(args: &[String]) -> ExitCode {
 
 fn cmd_backup_run(args: &[String]) -> ExitCode {
     let mut data_dir: Option<PathBuf> = None;
-    let mut db: Option<PathBuf> = None;
+    let mut store_flag = StoreFlag::default();
     let mut destination: Option<PathBuf> = None;
     let mut force = false;
     let mut json_mode = false;
@@ -317,11 +338,31 @@ fn cmd_backup_run(args: &[String]) -> ExitCode {
                 };
                 data_dir = Some(PathBuf::from(v));
             }
+            "--store" => {
+                let Some(v) = next_value(args, &mut i) else {
+                    return backup_usage();
+                };
+                match store_flag.set_store(v) {
+                    Ok(()) => {}
+                    Err(StoreFlagError::Conflict) => {
+                        eprintln!("{STORE_CONFLICT_ERROR}");
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                    Err(StoreFlagError::Duplicate) => return backup_usage(),
+                }
+            }
             "--db" => {
                 let Some(v) = next_value(args, &mut i) else {
                     return backup_usage();
                 };
-                db = Some(PathBuf::from(v));
+                match store_flag.set_db(v) {
+                    Ok(()) => {}
+                    Err(StoreFlagError::Conflict) => {
+                        eprintln!("{STORE_CONFLICT_ERROR}");
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                    Err(StoreFlagError::Duplicate) => return backup_usage(),
+                }
             }
             "--destination" => {
                 let Some(v) = next_value(args, &mut i) else {
@@ -334,7 +375,7 @@ fn cmd_backup_run(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let source = resolve_source(data_dir.as_deref(), db.as_deref());
+    let source = resolve_source(data_dir.as_deref(), store_flag.as_deref());
     match run_scheduled_backup(&source, now_ms(), force, destination.as_deref()) {
         Ok(report) => {
             if json_mode {
@@ -491,20 +532,11 @@ fn print_tested_restore_line(state: &BackupState) {
 }
 
 fn resolve_data_root(explicit: Option<&Path>) -> PathBuf {
-    if let Some(dir) = explicit {
-        return dir.to_path_buf();
-    }
-    StorageConfig::data_root(SqliteStore::configured_path().as_deref())
+    store_path::resolve_data_root(explicit, None)
 }
 
 fn resolve_source(data_dir: Option<&Path>, db: Option<&Path>) -> ExportSource {
-    let root = if let Some(dir) = data_dir {
-        dir.to_path_buf()
-    } else if let Some(db_path) = db {
-        StorageConfig::data_root(Some(db_path))
-    } else {
-        StorageConfig::data_root(SqliteStore::configured_path().as_deref())
-    };
+    let root = store_path::resolve_data_root(data_dir, db);
     let database = db
         .map(Path::to_path_buf)
         .or_else(|| {
@@ -541,7 +573,7 @@ fn emit_error(command: &str, json_mode: bool, msg: &str) -> ExitCode {
 }
 
 fn export_usage() -> ExitCode {
-    eprintln!("Usage: {NAME} export --output <dir> [--data-dir <dir>] [--db <path>] [--json]");
+    eprintln!("Usage: {NAME} export --output <dir> [--data-dir <dir>] [--store <path>] [--json]");
     ExitCode::from(EXIT_USAGE)
 }
 
@@ -556,7 +588,7 @@ fn backup_usage() -> ExitCode {
         "  {NAME} backup schedule --interval <dur> --destination <dir> [--retain <n>] [--data-dir <dir>] [--json]"
     );
     eprintln!(
-        "  {NAME} backup run [--data-dir <dir>] [--db <path>] [--destination <dir>] [--force] [--json]"
+        "  {NAME} backup run [--data-dir <dir>] [--store <path>] [--destination <dir>] [--force] [--json]"
     );
     eprintln!("  {NAME} backup test-restore [--bundle <dir>] [--data-dir <dir>] [--json]");
     eprintln!("  {NAME} backup status [--data-dir <dir>] [--json]");

@@ -6,7 +6,8 @@ use forge_store::review::{parse_review_draft, review_draft_json, review_item_jso
 use forge_store::{SqliteStore, StoreError};
 use serde_json::{Map, Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::store_path;
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -90,9 +91,7 @@ fn parse(args: &[String]) -> Option<Options> {
     }
     (values.len() == command.fields().len()).then(|| Options {
         command,
-        path: path
-            .or_else(SqliteStore::configured_path)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH)),
+        path: store_path::resolve_store_path(path.as_deref()),
         values: Value::Object(values),
         json,
     })

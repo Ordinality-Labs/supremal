@@ -1,4 +1,5 @@
 use std::env;
+use std::path::Path;
 use std::process::ExitCode;
 
 use forge_server::views::{self, redact_secrets};
@@ -27,12 +28,12 @@ mod runner;
 mod runner_report;
 mod serve;
 mod stop;
+mod store_path;
 mod suggest;
 mod web;
 mod why;
 
 const SCHEMA: &str = "ordinality.forge.v1";
-const DEFAULT_STORE_PATH: &str = ".supremal/supremal.db";
 const EXIT_OK: u8 = 0;
 const EXIT_FAILED: u8 = 1;
 const EXIT_INCOMPLETE: u8 = 2;
@@ -142,6 +143,7 @@ fn main() -> ExitCode {
     let mut input = None;
     let mut events = None;
     let mut html = None;
+    let mut store: Option<&str> = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
@@ -213,6 +215,24 @@ fn main() -> ExitCode {
                 }
                 i += 1;
             }
+            "--store" if command == "doctor" => {
+                let Some(path) = rest
+                    .get(i + 1)
+                    .filter(|path| !path.trim().is_empty() && !path.starts_with("--"))
+                else {
+                    eprintln!("Usage: {NAME} doctor [--store PATH] [--json]");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                if store.replace(path.as_str()).is_some() {
+                    eprintln!("Usage: {NAME} doctor [--store PATH] [--json]");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                i += 1;
+            }
+            other if other.starts_with('-') && command == "doctor" => {
+                eprintln!("Usage: {NAME} doctor [--store PATH] [--json]");
+                return ExitCode::from(EXIT_USAGE);
+            }
             other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
             other if other.starts_with('-') && command == "rehearse" => return rehearse::usage(),
             other if other.starts_with('-') => {
@@ -239,7 +259,11 @@ fn main() -> ExitCode {
         "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
         "why" => cmd_why(json, &positional),
         "incident" => cmd_incident(json),
-        "doctor" => cmd_doctor(json),
+        "doctor" if positional.is_empty() => cmd_doctor(json, store.map(Path::new)),
+        "doctor" => {
+            eprintln!("Usage: {NAME} doctor [--store PATH] [--json]");
+            ExitCode::from(EXIT_USAGE)
+        }
         "rehearse" if positional.is_empty() => rehearse::run(json, input),
         "rehearse" => rehearse::usage(),
         "suggest" if positional == ["order"] => suggest::run(json, input),
@@ -263,6 +287,7 @@ fn is_git_rehearsal_arg(arg: &str) -> bool {
             | "--trunk"
             | "--head"
             | "--db"
+            | "--store"
             | "--max-heads"
             | "--timeout-secs"
             | "--landing-order"
@@ -370,11 +395,18 @@ fn cmd_incident(json: bool) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
-fn cmd_doctor(json: bool) -> ExitCode {
-    let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
+fn cmd_doctor(json: bool, store: Option<&Path>) -> ExitCode {
+    let resolved_store = store
+        .map(Path::to_path_buf)
+        .or_else(SqliteStore::configured_path);
+    let data_root = store_path::resolve_data_root(None, store);
     let config = StorageConfig::load(&data_root);
     let backup = forge_store::backup::BackupState::load_optional(&data_root);
-    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
+    let response = views::doctor(
+        forge_store::queue_pause_warnings_for(resolved_store.as_deref()),
+        config.as_ref(),
+        backup,
+    );
     if json {
         println!("{response}");
     } else {

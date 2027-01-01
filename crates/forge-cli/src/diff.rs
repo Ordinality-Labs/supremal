@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
-const USAGE: &str = "Usage: sup diff --repo <PATH> --base <REV> --head <REV> [--since-base <REV> --since-head <REV>] [--mode unified|split] [--json]";
+const USAGE: &str = "Usage: sup diff [--repo <PATH>] --base <REV> --head <REV> [--since-base <REV> --since-head <REV>] [--mode unified|split] [--json]";
 
 struct Options<'a> {
     repo: &'a Path,
@@ -49,7 +49,7 @@ impl<'a> Options<'a> {
             }
         }
         Some(Self {
-            repo: Path::new(repo?),
+            repo: Path::new(repo.unwrap_or(".")),
             base: base?,
             head: head?,
             since: match (since_base, since_head) {

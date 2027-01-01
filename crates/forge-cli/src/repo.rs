@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
 
 use forge_core::hosted_repo::{HostedRepoId, RepoLimits, RepoVisibility, validate_owner};
@@ -7,7 +7,8 @@ use forge_store::SqliteStore;
 use forge_store::hosted_repo::{HostedRepoError, NewHostedRepo, RestoreTarget};
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json};
+use crate::store_path;
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json};
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let Some((command, args)) = args.split_first() else {
@@ -79,10 +80,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     if !matches!(command, "restore" | "list") && pair.is_none() {
         return usage();
     }
-    let db = store
-        .map(PathBuf::from)
-        .or_else(SqliteStore::configured_path)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+    let db = store_path::resolve_store_path(store.map(Path::new));
     let mut limits = RepoLimits::default();
     if let Some(max) = max_repos {
         limits.max_repos = max;

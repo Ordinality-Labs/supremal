@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use forge_connect::GhCliTransport;
@@ -7,14 +7,41 @@ use forge_store::profile::{CachedRepository, Profile};
 use forge_store::{CURRENT_SCHEMA_VERSION, SqliteStore};
 use serde_json::{Value, json};
 
+use crate::store_path;
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
-const USAGE: &str = "Usage: sup profile <name> <gh-config|disconnect> <account> [--json]\n       sup profile <name> connect <account> [--gh-user <login>] [--json]\n       sup profile <name> bind <repository> <account> [--json]\n       sup profile <name> <fetch|open> <host> <repository> [--json]\n       sup profile <name> <search|suggest> <text> [--json]";
+const USAGE: &str = "Usage: sup profile <name> <gh-config|disconnect> <account> [--data-dir PATH] [--json]\n       sup profile <name> connect <account> [--gh-user <login>] [--data-dir PATH] [--json]\n       sup profile <name> bind <repository> <account> [--data-dir PATH] [--json]\n       sup profile <name> <fetch|open> <host> <repository> [--data-dir PATH] [--json]\n       sup profile <name> <search|suggest> <text> [--data-dir PATH] [--json]";
 
 pub fn run(args: &[String]) -> ExitCode {
-    let json = args.last().is_some_and(|arg| arg == "--json");
-    let args = &args[..args.len() - usize::from(json)];
-    let [name, action, params @ ..] = args else {
+    let mut json = false;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut filtered = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--json" if !json => json = true,
+            "--json" => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(EXIT_USAGE);
+            }
+            "--data-dir" if data_dir.is_none() => {
+                let Some(path) = iter
+                    .next()
+                    .filter(|value| !value.trim().is_empty() && !value.starts_with('-'))
+                else {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                data_dir = Some(PathBuf::from(path));
+            }
+            "--data-dir" => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(EXIT_USAGE);
+            }
+            _ => filtered.push(arg.clone()),
+        }
+    }
+    let [name, action, params @ ..] = filtered.as_slice() else {
         eprintln!("{USAGE}");
         return ExitCode::from(EXIT_USAGE);
     };
@@ -30,7 +57,7 @@ pub fn run(args: &[String]) -> ExitCode {
         return ExitCode::from(EXIT_USAGE);
     }
     let command = format!("profile {action}");
-    match execute(name, action, params) {
+    match execute(name, action, params, data_dir.as_deref()) {
         Ok(value) => {
             if json {
                 emit_json(&command, true, &value.to_string());
@@ -57,9 +84,9 @@ fn execute(
     name: &str,
     action: &str,
     params: &[String],
+    data_dir: Option<&Path>,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let root =
-        std::env::var_os("SUP_DATA_DIR").map_or_else(|| PathBuf::from(".supremal"), PathBuf::from);
+    let root = store_path::resolve_data_root(data_dir, None);
     let profile = Profile::new(&root, name)?;
     let database = profile.database();
     match (action, params) {

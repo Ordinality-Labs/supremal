@@ -54,14 +54,16 @@ impl StorageConfig {
 
     /// Resolve the standard CLI data root, or the directory of an explicit database.
     pub fn data_root(database: Option<&Path>) -> PathBuf {
-        env::var_os("SUP_DATA_DIR").map_or_else(
-            || {
-                database
-                    .and_then(Path::parent)
-                    .map_or_else(|| PathBuf::from(".supremal"), Path::to_path_buf)
-            },
-            PathBuf::from,
-        )
+        env::var_os("SUP_DATA_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map_or_else(
+                || {
+                    database
+                        .and_then(Path::parent)
+                        .map_or_else(|| PathBuf::from(".supremal"), Path::to_path_buf)
+                },
+                PathBuf::from,
+            )
     }
 
     /// Load a JSON file named by SUPREMAL_STORAGE_CONFIG, or storage.json in the data root.

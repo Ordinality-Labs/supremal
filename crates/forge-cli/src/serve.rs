@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -10,17 +9,17 @@ use forge_server::api::{ActionIdentity, Server};
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
 };
-use forge_store::SqliteStore;
 use serde_json::json;
 
-use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::store_path::{self, STORE_CONFLICT_ERROR, StoreFlag, StoreFlagError};
+use crate::{EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 pub fn run(args: &[String]) -> ExitCode {
     if args.iter().any(|arg| arg == "--git") {
         return run_git(args);
     }
     let mut bind = None;
-    let mut db = None;
+    let mut store_flag = StoreFlag::default();
     let mut actor = None;
     let mut account = None;
     let mut json = false;
@@ -30,9 +29,32 @@ pub fn run(args: &[String]) -> ExitCode {
             json = true;
             continue;
         }
+        match arg.as_str() {
+            "--store" | "--db" => {
+                let Some(value) = args
+                    .next()
+                    .filter(|arg| !arg.trim().is_empty() && !arg.starts_with("--"))
+                else {
+                    return usage();
+                };
+                let result = if arg == "--store" {
+                    store_flag.set_store(value)
+                } else {
+                    store_flag.set_db(value)
+                };
+                match result {
+                    Ok(()) => continue,
+                    Err(StoreFlagError::Conflict) => {
+                        eprintln!("{STORE_CONFLICT_ERROR}");
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                    Err(StoreFlagError::Duplicate) => return usage(),
+                }
+            }
+            _ => {}
+        }
         let slot = match arg.as_str() {
             "--bind" => &mut bind,
-            "--db" => &mut db,
             "--actor" => &mut actor,
             "--account" => &mut account,
             _ => return usage(),
@@ -54,10 +76,7 @@ pub fn run(args: &[String]) -> ExitCode {
     else {
         return usage();
     };
-    let db = db
-        .map(PathBuf::from)
-        .or_else(SqliteStore::configured_path)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+    let db = store_path::resolve_store_path(store_flag.as_deref());
     let server = match (actor, account) {
         (None, None) => Server::bind(addr, db),
         (Some(actor), Some(account)) => Server::bind_with_actions(
@@ -240,7 +259,7 @@ fn scaled(value: &str, factor: u64) -> Option<u64> {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
+        "Usage: sup serve [--bind 127.0.0.1:0] [--store PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
     );
     ExitCode::from(EXIT_USAGE)
 }

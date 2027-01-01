@@ -1,5 +1,5 @@
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
 
 use forge_connect::fixture::{
@@ -11,25 +11,50 @@ use forge_store::SqliteStore;
 use forge_store::profile::Profile;
 use serde_json::Value;
 
+use crate::store_path;
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE};
 
 fn usage() -> ExitCode {
     eprintln!("Usage: sup fixture clean <input> [--output <path>]");
-    eprintln!("       sup fixture record github <owner/repo> --profile <name> [--output <path>]");
+    eprintln!(
+        "       sup fixture record github <owner/repo> --profile <name> [--data-dir <path>] [--output <path>]"
+    );
     eprintln!("       sup fixture record mergify <owner/repo> [--output <path>]");
     ExitCode::from(EXIT_USAGE)
 }
 
 pub fn run(args: &[String]) -> ExitCode {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (command, output) = match args.as_slice() {
-        [command @ .., "--output", path] if !path.is_empty() && !path.starts_with('-') => {
-            (command, Some(*path))
+    let mut output: Option<&str> = None;
+    let mut data_dir: Option<&str> = None;
+    let mut command: Vec<&str> = Vec::with_capacity(args.len());
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--output" if output.is_none() => {
+                let Some(path) = iter
+                    .next()
+                    .filter(|path| !path.is_empty() && !path.starts_with('-'))
+                else {
+                    return usage();
+                };
+                output = Some(path);
+            }
+            "--output" => return usage(),
+            "--data-dir" if data_dir.is_none() => {
+                let Some(path) = iter
+                    .next()
+                    .filter(|path| !path.trim().is_empty() && !path.starts_with('-'))
+                else {
+                    return usage();
+                };
+                data_dir = Some(path);
+            }
+            "--data-dir" => return usage(),
+            other => command.push(other),
         }
-        command => (command, None),
-    };
-    let value = match command {
-        ["clean", input] if !input.is_empty() && !input.starts_with('-') => {
+    }
+    let value = match command.as_slice() {
+        ["clean", input] if data_dir.is_none() && !input.is_empty() && !input.starts_with('-') => {
             let Ok(raw) = std::fs::read_to_string(input) else {
                 eprintln!("Could not read fixture input as UTF-8 JSON.");
                 return ExitCode::from(EXIT_UNREADABLE);
@@ -37,9 +62,9 @@ pub fn run(args: &[String]) -> ExitCode {
             clean_fixture_json(&raw).map_err(Into::into)
         }
         ["record", "github", repository, "--profile", profile] => {
-            record_github(profile, repository)
+            record_github(profile, repository, data_dir.map(Path::new))
         }
-        ["record", "mergify", repository] => {
+        ["record", "mergify", repository] if data_dir.is_none() => {
             let scope = ConnectorScope {
                 host: "api.mergify.com".to_owned(),
                 account: None,
@@ -73,9 +98,12 @@ pub fn run(args: &[String]) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
-fn record_github(profile: &str, repository: &str) -> Result<Value, Box<dyn std::error::Error>> {
-    let root =
-        std::env::var_os("SUP_DATA_DIR").map_or_else(|| PathBuf::from(".supremal"), PathBuf::from);
+fn record_github(
+    profile: &str,
+    repository: &str,
+    data_dir: Option<&Path>,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let root = store_path::resolve_data_root(data_dir, None);
     let profile = Profile::new(&root, profile)?;
     let host = AccountId::new("github", "github.com", "0").expect("valid GitHub host");
     let account = SqliteStore::open_readonly(profile.database())?

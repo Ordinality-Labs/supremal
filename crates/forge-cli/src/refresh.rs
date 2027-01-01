@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use forge_core::refresh::RefreshContext;
@@ -6,13 +6,49 @@ use forge_git::refresh::RefreshPreparation;
 use forge_git::{ManagedMirror, resolve_commits};
 use serde_json::{Value, json};
 
+use crate::store_path;
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
 pub(super) fn run(args: &[String]) -> ExitCode {
-    let [repo, data_dir, trunk, head, proximity, incident] = args else {
-        return usage();
+    let mut explicit_data_dir: Option<PathBuf> = None;
+    let mut positional: Vec<&str> = Vec::with_capacity(args.len());
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--data-dir" if explicit_data_dir.is_none() => {
+                let Some(path) = iter
+                    .next()
+                    .filter(|value| !value.trim().is_empty() && !value.starts_with('-'))
+                else {
+                    return usage();
+                };
+                explicit_data_dir = Some(PathBuf::from(path));
+            }
+            "--data-dir" => return usage(),
+            other if other.starts_with('-') => return usage(),
+            other => positional.push(other),
+        }
+    }
+    let (repo, data_dir, trunk, head, proximity, incident) = match positional.as_slice() {
+        [repo, data_dir, trunk, head, proximity, incident] if explicit_data_dir.is_none() => (
+            *repo,
+            PathBuf::from(data_dir),
+            *trunk,
+            *head,
+            *proximity,
+            *incident,
+        ),
+        [repo, trunk, head, proximity, incident] => (
+            *repo,
+            store_path::resolve_data_root(explicit_data_dir.as_deref(), None),
+            *trunk,
+            *head,
+            *proximity,
+            *incident,
+        ),
+        _ => return usage(),
     };
-    let context = match (proximity.as_str(), incident.as_str()) {
+    let context = match (proximity, incident) {
         ("near" | "waiting", "incident-open" | "no-incident") => RefreshContext {
             near_landing: proximity == "near",
             incident_open: incident == "incident-open",
@@ -20,7 +56,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         _ => return usage(),
     };
     let preparation = (|| {
-        let mirror = ManagedMirror::ensure_from_local(data_dir, "refresh", repo)?;
+        let mirror = ManagedMirror::ensure_from_local(&data_dir, "refresh", repo)?;
         if context.near_landing && !context.incident_open {
             let revisions = resolve_commits(Path::new(repo), &[trunk, head])?;
             mirror.prepare_refresh(&revisions[0], &revisions[1], context, &[])
@@ -71,7 +107,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: sup refresh REPO DATA_DIR TRUNK HEAD <near|waiting> <no-incident|incident-open>"
+        "Usage: sup refresh [--data-dir PATH] REPO TRUNK HEAD <near|waiting> <no-incident|incident-open>\n       sup refresh REPO DATA_DIR TRUNK HEAD <near|waiting> <no-incident|incident-open>"
     );
     ExitCode::from(EXIT_USAGE)
 }

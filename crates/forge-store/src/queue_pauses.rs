@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -175,7 +175,12 @@ impl SqliteStore {
 
 /// Read pause warnings without creating a database or taking the writer lock.
 pub fn queue_pause_warnings() -> Result<Vec<String>, StoreError> {
-    let Some(path) = SqliteStore::configured_path() else {
+    queue_pause_warnings_for(SqliteStore::configured_path().as_deref())
+}
+
+/// Read pause warnings from an optional database path without creating a database.
+pub fn queue_pause_warnings_for(path: Option<&Path>) -> Result<Vec<String>, StoreError> {
+    let Some(path) = path else {
         return Ok(Vec::new());
     };
     if !path.try_exists()? {
@@ -185,11 +190,17 @@ pub fn queue_pause_warnings() -> Result<Vec<String>, StoreError> {
 }
 
 impl SqliteStore {
-    /// Shared by the queue controller, startup and `sup doctor`.
+    /// Shared by the queue controller, startup, and CLI store resolution.
+    ///
+    /// Resolves non-empty `SUP_STORE_PATH`, falling back to `<SUP_DATA_DIR>/supremal.db`
+    /// when `SUP_DATA_DIR` is non-empty.
     pub fn configured_path() -> Option<PathBuf> {
-        std::env::var_os("SUP_STORE_PATH")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
+        if let Some(path) = std::env::var_os("SUP_STORE_PATH").filter(|p| !p.is_empty()) {
+            return Some(PathBuf::from(path));
+        }
+        std::env::var_os("SUP_DATA_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| PathBuf::from(dir).join("supremal.db"))
     }
 }
 

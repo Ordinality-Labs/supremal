@@ -19,6 +19,7 @@ use forge_git::{
 use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
 use serde_json::{Value, json};
 
+use crate::store_path::{self, STORE_CONFLICT_ERROR, StoreFlag, StoreFlagError};
 use crate::{
     EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
     warn_on_startup_pause,
@@ -47,13 +48,14 @@ impl<'a> Options<'a> {
             landing_order: false,
             output_limit: None,
         };
+        let mut store_flag = StoreFlag::default();
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
             match arg {
                 "--json" => options.json = true,
                 "--landing-order" if command == "rehearse" => options.landing_order = true,
-                "--repo" | "--trunk" | "--head" | "--db" | "--max-heads" | "--timeout-secs"
-                | "--limit" => {
+                "--repo" | "--trunk" | "--head" | "--db" | "--store" | "--max-heads"
+                | "--timeout-secs" | "--limit" => {
                     let value = args
                         .next()
                         .filter(|value| !value.starts_with('-') && !value.is_empty())
@@ -63,7 +65,14 @@ impl<'a> Options<'a> {
                         "--repo" => options.repo = Path::new(value),
                         "--trunk" => options.trunk = Some(value),
                         "--head" => options.heads.push(value),
-                        "--db" => options.db = Some(PathBuf::from(value)),
+                        "--store" => store_flag.set_store(value).map_err(|err| match err {
+                            StoreFlagError::Conflict => STORE_CONFLICT_ERROR.to_owned(),
+                            StoreFlagError::Duplicate => "Duplicate option --store".to_owned(),
+                        })?,
+                        "--db" => store_flag.set_db(value).map_err(|err| match err {
+                            StoreFlagError::Conflict => STORE_CONFLICT_ERROR.to_owned(),
+                            StoreFlagError::Duplicate => "Duplicate option --db".to_owned(),
+                        })?,
                         "--max-heads" => {
                             options.limits.max_heads = value.parse().map_err(|_| invalid())?
                         }
@@ -86,6 +95,7 @@ impl<'a> Options<'a> {
                 _ => return Err(format!("Unsupported option {}", redact_secrets(arg))),
             }
         }
+        options.db = store_path::resolve_opt_in_store_path(store_flag.as_deref());
         Ok(options)
     }
 }

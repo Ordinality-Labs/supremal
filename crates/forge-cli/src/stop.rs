@@ -1,5 +1,5 @@
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,15 +8,13 @@ use forge_core::action::ActorRole;
 use forge_store::SqliteStore;
 use serde_json::json;
 
-use super::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, SCHEMA, redact_secrets};
-
-fn automation_store_path() -> PathBuf {
-    SqliteStore::configured_path().unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH))
-}
+use super::store_path;
+use super::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, SCHEMA, redact_secrets};
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
     let mut json = false;
     let mut reason = None;
+    let mut store = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -29,10 +27,18 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
                     return usage();
                 }
             }
+            "--store" if store.is_none() => {
+                store = args
+                    .next()
+                    .filter(|path| !path.trim().is_empty() && !path.starts_with("--"));
+                if store.is_none() {
+                    return usage();
+                }
+            }
             _ => return usage(),
         }
     }
-    let path = automation_store_path();
+    let path = store_path::resolve_store_path(store.map(Path::new));
     let reason = reason.map_or_else(
         || "stopped by local operator".to_owned(),
         |value| redact_secrets(value),
@@ -58,7 +64,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("Usage: sup stop [--json] [--reason <text>]");
+    eprintln!("Usage: sup stop [--store PATH] [--json] [--reason <text>]");
     ExitCode::from(EXIT_USAGE)
 }
 
@@ -130,11 +136,32 @@ fn print_report(report: &StopReport, as_json: bool) {
 }
 
 pub(crate) fn resume(args: &[String]) -> ExitCode {
-    if !args.is_empty() || !io::stdin().is_terminal() {
-        eprintln!("Usage: sup resume (requires interactive confirmation)");
+    let mut store = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--store" if store.is_none() => {
+                store = iter
+                    .next()
+                    .filter(|path| !path.trim().is_empty() && !path.starts_with("--"));
+                if store.is_none() {
+                    eprintln!(
+                        "Usage: sup resume [--store PATH] (requires interactive confirmation)"
+                    );
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            }
+            _ => {
+                eprintln!("Usage: sup resume [--store PATH] (requires interactive confirmation)");
+                return ExitCode::from(EXIT_USAGE);
+            }
+        }
+    }
+    if !io::stdin().is_terminal() {
+        eprintln!("Usage: sup resume [--store PATH] (requires interactive confirmation)");
         return ExitCode::from(EXIT_USAGE);
     }
-    let path = automation_store_path();
+    let path = store_path::resolve_store_path(store.map(Path::new));
     print!("Turn automation back on? Type 'resume' to confirm: ");
     let mut answer = String::new();
     if io::stdout().flush().is_err()

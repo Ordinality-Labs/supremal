@@ -8,13 +8,14 @@ use forge_core::mirror::{
 use forge_core::packet::redact_secrets;
 use forge_git::mirror as git;
 use forge_server::{claims::now_ms, views};
+use forge_store::SqliteStore;
 use forge_store::mirror::{RepositoryMirror, RetainedCommit, mirror_repository_name};
-use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
+use crate::store_path::{self, STORE_CONFLICT_ERROR, StoreFlag, StoreFlagError};
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
 
-const USAGE: &str = "Usage: sup mirror <command> [--db PATH] [--json]
+const USAGE: &str = "Usage: sup mirror <command> [--store PATH] [--json]
   add --repo ID --direction incoming|outgoing --remote ADDRESS [--path BARE_PATH] [--retention-days N]
   sync --repo ID
   status [--repo ID]
@@ -29,7 +30,7 @@ struct Options<'a> {
     path: Option<&'a str>,
     retention_days: Option<&'a str>,
     now_ms: Option<&'a str>,
-    db: Option<&'a str>,
+    store: StoreFlag,
     json: bool,
 }
 
@@ -61,13 +62,11 @@ pub fn run(args: &[String]) -> ExitCode {
         return ExitCode::from(EXIT_OK);
     }
     let json_mode = args.iter().any(|arg| arg == "--json");
-    let reply = parse(args).map_or_else(
-        || Reply::error(EXIT_USAGE, USAGE),
-        |(command, options)| {
-            execute(command, &options)
-                .unwrap_or_else(|err| Reply::error(EXIT_FAILED, err.to_string()))
-        },
-    );
+    let reply = match parse(args) {
+        Ok((command, options)) => execute(command, &options)
+            .unwrap_or_else(|err| Reply::error(EXIT_FAILED, err.to_string())),
+        Err(message) => Reply::error(EXIT_USAGE, message),
+    };
     if json_mode {
         println!(
             "{}",
@@ -81,37 +80,53 @@ pub fn run(args: &[String]) -> ExitCode {
     ExitCode::from(reply.code)
 }
 
-fn parse(args: &[String]) -> Option<(&str, Options<'_>)> {
-    let (command, rest) = args.split_first()?;
+fn parse(args: &[String]) -> Result<(&str, Options<'_>), &'static str> {
+    let (command, rest) = args.split_first().ok_or(USAGE)?;
     let command = command.as_str();
     if !matches!(
         command,
         "add" | "sync" | "status" | "push-check" | "prune-retained"
     ) {
-        return None;
+        return Err(USAGE);
     }
     let mut options = Options::default();
     let mut args = rest.iter().map(String::as_str);
     while let Some(flag) = args.next() {
+        if flag == "--store" || flag == "--db" {
+            let value = args
+                .next()
+                .filter(|arg| !arg.is_empty() && !arg.starts_with("--"))
+                .ok_or(USAGE)?;
+            let result = if flag == "--store" {
+                options.store.set_store(value)
+            } else {
+                options.store.set_db(value)
+            };
+            match result {
+                Ok(()) => continue,
+                Err(StoreFlagError::Conflict) => return Err(STORE_CONFLICT_ERROR),
+                Err(StoreFlagError::Duplicate) => return Err(USAGE),
+            }
+        }
         let slot = match flag {
             "--json" if !options.json => {
                 options.json = true;
                 continue;
             }
             "--repo" => &mut options.repo,
-            "--db" => &mut options.db,
             "--direction" if command == "add" => &mut options.direction,
             "--remote" if command == "add" => &mut options.remote,
             "--path" if command == "add" => &mut options.path,
             "--retention-days" if command == "add" => &mut options.retention_days,
             "--now-ms" if command == "prune-retained" => &mut options.now_ms,
-            _ => return None,
+            _ => return Err(USAGE),
         };
         let value = args
             .next()
-            .filter(|arg| !arg.is_empty() && !arg.starts_with("--"))?;
+            .filter(|arg| !arg.is_empty() && !arg.starts_with("--"))
+            .ok_or(USAGE)?;
         if slot.replace(value).is_some() {
-            return None;
+            return Err(USAGE);
         }
     }
     if (command != "status" && options.repo.is_none())
@@ -119,9 +134,9 @@ fn parse(args: &[String]) -> Option<(&str, Options<'_>)> {
             && (!matches!(options.direction, Some("incoming" | "outgoing"))
                 || options.remote.is_none()))
     {
-        return None;
+        return Err(USAGE);
     }
-    Some((command, options))
+    Ok((command, options))
 }
 
 fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::error::Error>> {
@@ -154,12 +169,8 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
             }
         },
     };
-    let db = options
-        .db
-        .map(PathBuf::from)
-        .or_else(SqliteStore::configured_path);
-    let root = StorageConfig::data_root(db.as_deref());
-    let db = db.unwrap_or_else(|| root.join("supremal.db"));
+    let db = store_path::resolve_store_path(options.store.as_deref());
+    let root = store_path::resolve_data_root(None, options.store.as_deref());
     let mut store = SqliteStore::open(db)?;
     if command == "status" && options.repo.is_none() {
         let mirrors = store.list_mirrors()?;
