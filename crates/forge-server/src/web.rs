@@ -161,6 +161,7 @@ pub struct TrunkView {
 
 #[derive(Debug, Default, Clone)]
 pub struct Views {
+    pub profile: Option<String>,
     pub landing: LandingView,
     pub trunk: TrunkView,
     pub diff: Option<Value>,
@@ -243,6 +244,9 @@ impl TrunkView {
 impl Views {
     pub fn to_json(&self) -> Value {
         let mut value = json!({ "landing": self.landing.to_json(), "trunk": self.trunk.to_json() });
+        if let Some(profile) = &self.profile {
+            value["profile"] = json!(profile);
+        }
         if let Some(diff) = &self.diff {
             value["diff"] = diff.clone();
         }
@@ -281,6 +285,12 @@ impl WebServer {
         let session_token = token::generate()?;
         let session_cookie_name = format!("sup_session_{}", address.port());
         let payload = views.to_json();
+        let mut landing = payload["landing"].clone();
+        let mut trunk = payload["trunk"].clone();
+        if let Some(profile) = payload.get("profile").filter(|value| value.is_string()) {
+            landing["profile"] = profile.clone();
+            trunk["profile"] = profile.clone();
+        }
         Ok(Self {
             listener,
             port: address.port(),
@@ -289,8 +299,8 @@ impl WebServer {
             session_token,
             session_cookie_name,
             database,
-            landing: payload["landing"].to_string(),
-            trunk: payload["trunk"].to_string(),
+            landing: landing.to_string(),
+            trunk: trunk.to_string(),
             diff: payload["diff"].to_string(),
             views: payload.to_string(),
         })

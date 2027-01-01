@@ -340,9 +340,17 @@ function keyboardFixture(t, views = { landing, trunk }) {
   for (const id of ["command-search", "command-options", "command-matches", "command-close", "character-shortcuts"]) {
     new Element(id, dialog, id === "command-search");
   }
-  for (const id of ["live-announcer", "utc-toggle", "commands-button"]) new Element(id, document);
+  const scopes = ["landing", "trunk"].map(() => {
+    const scope = new Element("", document);
+    scope.hidden = true;
+    return scope;
+  });
+  for (const id of ["live-announcer", "utc-toggle", "commands-button", "profile-badge", "profile-badge-text"]) {
+    const el = new Element(id, document);
+    if (id === "profile-badge") el.hidden = true;
+  }
   document.querySelector = () => skip;
-  document.querySelectorAll = selector => selector === '[role="tab"]' ? tabs : [];
+  document.querySelectorAll = selector => selector === '[role="tab"]' ? tabs : selector === ".profile-scope" ? scopes : [];
   document.getElementById = id => elements.get(id) ?? null;
   document.createElement = () => new Element();
   const fetch = async url => {
@@ -358,7 +366,7 @@ function keyboardFixture(t, views = { landing, trunk }) {
   tabs[0].focus();
   start();
   return {
-    get: document.getElementById, document, skip, calls, location,
+    get: document.getElementById, document, skip, scopes, calls, location,
     makeEditable: () => new Element("", document, true),
     rejectNext: () => { fail = true; },
     settle: () => new Promise(resolve => setImmediate(resolve)),
@@ -764,3 +772,22 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     assert.ok(p95 < 1000);
   }
 });
+
+test("Profile scope badge, subtitle, and document title reflect active profile without switcher controls", async t => {
+  assert.match(index, /id="profile-badge" class="profile-badge" hidden/);
+  assert.match(index, /id="profile-badge-text"/);
+  assert.match(index, /class="profile-scope" hidden/);
+  assert.doesNotMatch(index, /profile-switcher|switch-profile/i);
+
+  const ui = keyboardFixture(t, { landing: { ...landing, profile: "work" }, trunk });
+  await ui.settle();
+
+  assert.equal(ui.get("profile-badge").hidden, false);
+  assert.equal(ui.get("profile-badge-text").textContent, "Profile: work · Isolated session");
+  for (const scope of ui.scopes) {
+    assert.equal(scope.hidden, false);
+    assert.match(scope.innerHTML, /Scoped to profile <code><bdi dir="auto">work<\/bdi><\/code> · local single-profile session/);
+  }
+  assert.equal(ui.document.title, "Landing · Profile: work · Supremal");
+});
+

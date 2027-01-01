@@ -16,6 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ctutils::CtEq;
+use forge_store::profile::Profile;
 use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
 use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
@@ -43,6 +44,7 @@ struct State {
     origin: String,
     token: String,
     db: PathBuf,
+    profile: Option<String>,
     storage: StorageConfig,
     stop: AtomicBool,
     actions: Option<actions::Actions>,
@@ -84,11 +86,13 @@ impl Server {
                 token
             });
         drop(SqliteStore::open(db).map_err(io::Error::other)?);
+        let profile = Profile::from_database(db).map(|profile| profile.name().to_owned());
         let state = Arc::new(State {
             host: addr.to_string(),
             origin: format!("http://{addr}"),
             token,
             db: db.to_owned(),
+            profile,
             storage,
             stop: AtomicBool::new(false),
             actions,
@@ -112,6 +116,10 @@ impl Server {
 
     pub fn session_token(&self) -> &str {
         &self.state.token
+    }
+
+    pub fn profile(&self) -> Option<&str> {
+        self.state.profile.as_deref()
     }
 
     pub fn wait(mut self) -> io::Result<()> {
@@ -152,9 +160,13 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
             && last_backup_check.is_none_or(|t| t.elapsed() >= BACKUP_POLL)
         {
             last_backup_check = Some(Instant::now());
-            let data_root = StorageConfig::data_root(Some(&state.db));
+            let profile = Profile::from_database(&state.db);
+            let backup_root = profile.as_ref().map_or_else(
+                || StorageConfig::data_root(Some(&state.db)),
+                |profile| profile.directory().to_path_buf(),
+            );
             if let Ok(Some(backup_state)) =
-                forge_store::backup::BackupState::load_optional(&data_root)
+                forge_store::backup::BackupState::load_optional(&backup_root)
                 && backup_state.is_due(claims::now_ms())
                 && backup_running
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -163,7 +175,10 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
                 let db = state.db.clone();
                 let flag = Arc::clone(&backup_running);
                 if let Ok(worker) = thread::Builder::new().spawn(move || {
-                    let source = forge_store::export::ExportSource::with_database(data_root, db);
+                    let source = profile.as_ref().map_or_else(
+                        || forge_store::export::ExportSource::with_database(backup_root, db),
+                        forge_store::export::ExportSource::for_profile,
+                    );
                     let _ = forge_store::backup::run_scheduled_backup(
                         &source,
                         claims::now_ms(),
@@ -315,13 +330,17 @@ fn reply(
         Next => views::next(page.map(|page| page.limit)),
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
         Incidents => views::incidents(),
-        Doctor => views::doctor(
-            SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
-            Ok(&state.storage),
-            forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
-                &state.db,
-            ))),
-        ),
+        Doctor => {
+            let backup_root = Profile::from_database(&state.db).map_or_else(
+                || StorageConfig::data_root(Some(&state.db)),
+                |profile| profile.directory().to_path_buf(),
+            );
+            views::doctor(
+                SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
+                Ok(&state.storage),
+                forge_store::backup::BackupState::load_optional(&backup_root),
+            )
+        }
         Landing => views::landing_report(),
         OpenApi => openapi_document(),
         Claims => {

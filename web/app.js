@@ -592,6 +592,9 @@ function start() {
   const panels = tabs.map(tab => document.getElementById(tab.getAttribute("aria-controls")));
   const skipLink = document.querySelector(".skip");
   const announcer = document.getElementById("live-announcer");
+  const profileBadge = document.getElementById("profile-badge");
+  const profileBadgeText = document.getElementById("profile-badge-text");
+  const profileScopes = Array.from(document.querySelectorAll(".profile-scope"));
   const utcButton = document.getElementById("utc-toggle");
   const commandsButton = document.getElementById("commands-button");
   const dialog = document.getElementById("command-palette");
@@ -610,11 +613,40 @@ function start() {
   let renderedReview = Symbol();
   let cachedReviewSnapshot;
   let active = 0;
+  let activeProfile = null;
   let showUtc = false;
   let returnFocus;
   let returnFocusId;
   let results = [];
   let selected = -1;
+
+  function updateTitle() {
+    const view = t(tabs[active].dataset.view);
+    document.title = activeProfile
+      ? t("viewTitleProfile", { view, profile: plainText(activeProfile) })
+      : t("viewTitle", { view });
+  }
+
+  function applyProfile(profile) {
+    const next = typeof profile === "string" && profile.trim() ? profile : null;
+    if (next === activeProfile) return;
+    activeProfile = next;
+    if (profileBadge) {
+      profileBadge.hidden = !activeProfile;
+      if (profileBadgeText) {
+        profileBadgeText.textContent = activeProfile
+          ? t("profileBadge", { profile: plainText(activeProfile) })
+          : "";
+      }
+    }
+    for (const scope of profileScopes) {
+      scope.hidden = !activeProfile;
+      scope.innerHTML = activeProfile
+        ? t("profileScope", { profile: code(activeProfile) })
+        : "";
+    }
+    updateTitle();
+  }
 
   function announce(key, params) {
     announcer.textContent = t(key, params);
@@ -667,6 +699,9 @@ function start() {
         return;
       }
       const data = await response.json();
+      if (typeof data?.profile === "string" && data.profile.trim()) {
+        applyProfile(data.profile);
+      }
       if (tabs[index].dataset.view === "reviews") {
         const snapshot = JSON.stringify(data);
         if (snapshot !== cachedReviewSnapshot) {
@@ -756,7 +791,7 @@ function start() {
     });
     skipLink.href = `#${panels[active].id}`;
     const view = t(tabs[active].dataset.view);
-    document.title = t("viewTitle", { view });
+    updateTitle();
     if (changed) announce("viewChanged", { view });
     if (focus || restoreFocus) tabs[active].focus();
     paint();

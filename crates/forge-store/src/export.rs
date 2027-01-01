@@ -477,28 +477,49 @@ pub struct ExportSource {
     pub database: PathBuf,
     pub git_dir: Option<PathBuf>,
     pub files_dir: Option<PathBuf>,
+    pub profile: Option<String>,
 }
 
 impl ExportSource {
     /// Resolve standard layout under `data_root`: `supremal.db`, `git/`, `files/`.
     pub fn from_data_root(data_root: impl AsRef<Path>) -> Self {
         let root = data_root.as_ref().to_path_buf();
+        let database = root.join("supremal.db");
+        let profile = crate::profile::Profile::from_database(&database)
+            .map(|profile| profile.name().to_owned());
         Self {
-            database: root.join("supremal.db"),
+            database,
             git_dir: Some(root.join("git")),
             files_dir: Some(root.join("files")),
             data_root: root,
+            profile,
         }
     }
 
     /// Resolve layout with an explicit SQLite database path.
     pub fn with_database(data_root: impl AsRef<Path>, database: impl AsRef<Path>) -> Self {
         let root = data_root.as_ref().to_path_buf();
+        let database = database.as_ref().to_path_buf();
+        let profile = crate::profile::Profile::from_database(&database)
+            .map(|profile| profile.name().to_owned());
         Self {
-            database: database.as_ref().to_path_buf(),
+            database,
             git_dir: Some(root.join("git")),
             files_dir: Some(root.join("files")),
             data_root: root,
+            profile,
+        }
+    }
+
+    /// Resolve an isolated layout scoped to a single profile directory.
+    pub fn for_profile(profile: &crate::profile::Profile) -> Self {
+        let root = profile.directory().to_path_buf();
+        Self {
+            database: profile.database(),
+            git_dir: Some(root.join("git")),
+            files_dir: Some(root.join("files")),
+            data_root: root,
+            profile: Some(profile.name().to_owned()),
         }
     }
 }
@@ -833,6 +854,7 @@ pub struct ExportManifest {
     pub format_version: String,
     pub exported_at_ms: i64,
     pub schema_version: u32,
+    pub profile: Option<String>,
     pub counts: ExportInventory,
     pub parts: Vec<BundlePart>,
     pub git_repositories: Vec<GitRepositoryEntry>,
@@ -842,16 +864,51 @@ pub struct ExportManifest {
 
 impl ExportManifest {
     pub fn to_json_value(&self) -> Value {
-        json!({
-            "format_version": self.format_version,
-            "exported_at_ms": self.exported_at_ms,
-            "schema_version": self.schema_version,
-            "counts": self.counts.to_json_value(),
-            "parts": self.parts.iter().map(BundlePart::to_json_value).collect::<Vec<_>>(),
-            "git_repositories": self.git_repositories.iter().map(GitRepositoryEntry::to_json_value).collect::<Vec<_>>(),
-            "excluded": self.excluded.iter().map(ExcludedItem::to_json_value).collect::<Vec<_>>(),
-            "reconnect": self.reconnect.iter().map(ReconnectItem::to_json_value).collect::<Vec<_>>(),
-        })
+        let mut obj = Map::new();
+        obj.insert("format_version".into(), json!(self.format_version));
+        obj.insert("exported_at_ms".into(), json!(self.exported_at_ms));
+        obj.insert("schema_version".into(), json!(self.schema_version));
+        if let Some(profile) = &self.profile {
+            obj.insert("profile".into(), json!(profile));
+        }
+        obj.insert("counts".into(), self.counts.to_json_value());
+        obj.insert(
+            "parts".into(),
+            json!(
+                self.parts
+                    .iter()
+                    .map(BundlePart::to_json_value)
+                    .collect::<Vec<_>>()
+            ),
+        );
+        obj.insert(
+            "git_repositories".into(),
+            json!(
+                self.git_repositories
+                    .iter()
+                    .map(GitRepositoryEntry::to_json_value)
+                    .collect::<Vec<_>>()
+            ),
+        );
+        obj.insert(
+            "excluded".into(),
+            json!(
+                self.excluded
+                    .iter()
+                    .map(ExcludedItem::to_json_value)
+                    .collect::<Vec<_>>()
+            ),
+        );
+        obj.insert(
+            "reconnect".into(),
+            json!(
+                self.reconnect
+                    .iter()
+                    .map(ReconnectItem::to_json_value)
+                    .collect::<Vec<_>>()
+            ),
+        );
+        Value::Object(obj)
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, StoreError> {
@@ -889,6 +946,16 @@ impl ExportManifest {
                 supported: CURRENT_SCHEMA_VERSION,
             });
         }
+        let profile = match obj.get("profile") {
+            Some(Value::Null) | None => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => {
+                return Err(damaged(
+                    "manifest.json",
+                    "profile must be a non-empty string or null",
+                ));
+            }
+        };
         let counts = ExportInventory::from_json_value(
             obj.get("counts")
                 .ok_or_else(|| damaged("manifest.json", "missing counts"))?,
@@ -925,6 +992,7 @@ impl ExportManifest {
             format_version,
             exported_at_ms,
             schema_version,
+            profile,
             counts,
             parts,
             git_repositories,
@@ -1147,6 +1215,7 @@ pub fn export_bundle(
         format_version: EXPORT_FORMAT_VERSION.to_owned(),
         exported_at_ms: options.exported_at_ms,
         schema_version,
+        profile: source.profile.clone(),
         counts: ExportInventory {
             tables: table_counts,
             files: file_count,

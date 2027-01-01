@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,9 +11,10 @@ use forge_store::runner::{LeaseClaim, RunnerStoreError, wire};
 use forge_store::{SqliteStore, sha256_hex};
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::profile_scope;
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
-const USAGE: &str = "Usage: sup runner <command> [--store PATH] [--json]
+const USAGE: &str = "Usage: sup runner <command> [--store PATH | --profile NAME] [--json]
   register ID TRUST PLATFORM ARCH [TOOL...]
   approve ID | drain ID | revoke ID | list
   enqueue TRUNK_JOB_JSON [CHANGE_JSON]
@@ -77,12 +79,13 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 
 pub(crate) struct Options<'a> {
-    pub(crate) store: Option<&'a str>,
+    pub(crate) store: Option<PathBuf>,
     pub(crate) positional: Vec<&'a str>,
 }
 
 fn parse_options(args: &[String]) -> Option<Options<'_>> {
     let mut path = None;
+    let mut profile = None;
     let mut positional = Vec::new();
     let mut flags = true;
     let mut args = args.iter().map(String::as_str);
@@ -96,21 +99,36 @@ fn parse_options(args: &[String]) -> Option<Options<'_>> {
                         .filter(|path| !path.is_empty() && !path.starts_with("--"))?,
                 );
             }
+            "--profile" if flags && profile.is_none() => {
+                profile = Some(
+                    args.next()
+                        .filter(|name| !name.is_empty() && !name.starts_with("--"))?,
+                );
+            }
             arg if flags && arg.starts_with("--") => return None,
             value => positional.push(value),
         }
     }
-    Some(Options {
-        store: path,
-        positional,
-    })
+    if profile.is_some() && path.is_some() {
+        return None;
+    }
+    let store = if path.is_some() || profile.is_some() || profile_scope::env_profile().is_some() {
+        Some(
+            profile_scope::resolve_store(profile, path.map(Path::new), None, false)
+                .ok()?
+                .path,
+        )
+    } else {
+        None
+    };
+    Some(Options { store, positional })
 }
 
 fn execute(args: &[String]) -> Result<Value, Error> {
     let (command, args) = args.split_first().ok_or(Error::Usage)?;
     let Options { store, positional } = parse_options(args).ok_or(Error::Usage)?;
-    let path = store.unwrap_or(DEFAULT_STORE_PATH);
-    let open = || SqliteStore::open(path).map_err(Error::Store);
+    let path = store.unwrap_or_else(|| PathBuf::from(crate::DEFAULT_STORE_PATH));
+    let open = || SqliteStore::open(&path).map_err(Error::Store);
     match (command.as_str(), positional.as_slice()) {
         ("register", [id, trust, platform, arch, tools @ ..]) => {
             let trust_class = wire::parse_trust(trust).ok_or(Error::Usage)?;

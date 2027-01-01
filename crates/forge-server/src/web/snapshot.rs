@@ -10,6 +10,7 @@ impl Views {
     /// Read an explicit local snapshot in the same shape returned by `to_json`.
     pub fn from_json(value: &Value) -> Parsed<Self> {
         Ok(Self {
+            profile: optional(&value["profile"], string)?,
             landing: parse_landing(&value["landing"])?,
             trunk: parse_trunk(&value["trunk"])?,
             diff: optional(&value["diff"], parse_diff)?,

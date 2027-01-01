@@ -9,7 +9,8 @@ use forge_server::{claims, mcp::ClaimSession};
 use forge_store::SqliteStore;
 use serde_json::{Map, Value};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::profile_scope;
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 pub fn run(command: &str, args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
@@ -39,6 +40,7 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
 fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims::RequestError> {
     use claims::RequestError::{Store, Usage};
     let mut store = None;
+    let mut profile = None;
     let mut events = None;
     let mut actor = None;
     let mut args = args.iter();
@@ -57,6 +59,14 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
                 store = Some(
                     args.next()
                         .filter(|path| !path.is_empty() && !path.starts_with("--"))
+                        .ok_or(Usage)?
+                        .as_str(),
+                );
+            }
+            "--profile" if profile.is_none() => {
+                profile = Some(
+                    args.next()
+                        .filter(|name| !name.is_empty() && !name.starts_with("--"))
                         .ok_or(Usage)?
                         .as_str(),
                 );
@@ -104,15 +114,17 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
     if values.len() != claims::arguments(command).len() {
         return Err(Usage);
     }
-    let mut store =
-        SqliteStore::open_claims(store.unwrap_or(DEFAULT_STORE_PATH)).map_err(|_| Store)?;
+    let resolved = profile_scope::resolve_store(profile, store.map(Path::new), None, false)
+        .map_err(|_| Usage)?;
+    let mut store = SqliteStore::open_claims(&resolved.path).map_err(|_| Store)?;
     if command == "mcp" {
-        let session = ClaimSession::new(store, actor);
-        let mut session = if let Some(path) = events {
-            session.with_why_replay(WhyReplay::load(Path::new(path)).map_err(|_| Store)?)
-        } else {
-            session
-        };
+        let mut session = ClaimSession::new(store, actor);
+        if let Some(profile) = resolved.profile {
+            session = session.with_profile(profile.name());
+        }
+        if let Some(path) = events {
+            session = session.with_why_replay(WhyReplay::load(Path::new(path)).map_err(|_| Store)?);
+        }
         session
             .serve_stdio(io::stdin().lock(), io::stdout().lock())
             .map_err(|_| Store)?;

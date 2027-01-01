@@ -21,13 +21,39 @@ code, .history-mark { font-family: var(--font-mono); }
 .skip { position: absolute; z-index: 1; inset: var(--space-2) auto auto var(--space-2); max-width: calc(100% - 1rem); overflow-wrap: anywhere; background: var(--surface); color: var(--accent); padding: var(--space-2); }
 .skip:not(:focus) { clip-path: inset(50%); }
 .masthead { background: var(--surface); border-bottom: 1px solid var(--border); }
-.masthead-inner { min-height: 4rem; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-6); }
+.masthead-inner { min-height: 4rem; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); }
+.brand-group { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
 .wordmark { font-size: var(--text-heading); font-weight: 700; }
 .wordmark span { color: var(--accent); }
+.profile-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--corner);
+  background: var(--inset);
+  color: var(--muted);
+  font-size: var(--text-small);
+  font-weight: 500;
+  line-height: 1.25;
+  user-select: none;
+}
+.profile-badge-icon { flex: none; }
+.profile-scope {
+  color: var(--muted);
+  font-size: var(--text-body);
+  margin-block: calc(var(--space-3) * -1) var(--space-4);
+}
+.profile-scope code {
+  color: var(--text);
+  font-size: var(--text-small);
+  font-weight: 600;
+}
 .toolbar { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-inline-start: auto; min-width: 0; }
-[role="tablist"] { display: flex; flex-wrap: wrap; gap: var(--space-2); align-self: stretch; }
+[role="tablist"] { display: flex; flex-wrap: wrap; gap: var(--space-1); align-self: stretch; }
 [role="tab"] {
-  padding: var(--space-2) var(--space-4);
+  padding: var(--space-2) var(--space-3);
   background: transparent;
   border: 0;
   border-bottom: 3px solid transparent;
@@ -174,14 +200,14 @@ dd { margin: 0; }
 }
 
 @media (prefers-contrast: more) {
-  .card, [role="option"], .bidi-mark, #command-search, #command-palette { border-width: 2px; }
+  .card, .profile-badge, [role="option"], .bidi-mark, #command-search, #command-palette { border-width: 2px; }
   :focus-visible { outline-width: 4px; }
 }
 
 @media (forced-colors: active) {
   :focus-visible { outline-color: Highlight; }
   .skip { color: LinkText; }
-  .card, #command-search, #command-palette { background: Canvas; color: CanvasText; border-color: ButtonBorder; }
+  .card, .profile-badge, #command-search, #command-palette { background: Canvas; color: CanvasText; border-color: ButtonBorder; }
   button, .status, .meta, .bidi-mark, .history-mark, .notice, .diff-line { color: CanvasText; border-color: ButtonBorder; }
   [role="tab"][aria-selected="true"], .toolbar button[aria-pressed="true"] { color: ButtonText; border-block-end: 3px solid Highlight; }
   #command-options [aria-selected="true"] { border-color: Highlight; }

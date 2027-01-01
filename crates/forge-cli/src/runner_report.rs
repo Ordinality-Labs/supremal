@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use crate::runner::Options;
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json};
 
-const USAGE: &str = "Usage: sup runner report <target.json> <result.json> [--store PATH] [--json]";
+const USAGE: &str =
+    "Usage: sup runner report <target.json> <result.json> [--store PATH | --profile NAME] [--json]";
 
 pub(crate) fn run(options: Option<Options<'_>>, json: bool) -> ExitCode {
     let Some(Options { store, positional }) = options else {
@@ -24,7 +25,7 @@ pub(crate) fn run(options: Option<Options<'_>>, json: bool) -> ExitCode {
     let [target, result] = positional.as_slice() else {
         return usage(json);
     };
-    match report(Path::new(target), Path::new(result), store) {
+    match report(Path::new(target), Path::new(result), store.as_deref()) {
         Ok(outcome) => {
             let (status, message) = match outcome {
                 Outcome::Delivered => ("delivered", "runner result delivered"),
@@ -66,7 +67,7 @@ fn usage(json: bool) -> ExitCode {
 fn report(
     target: &Path,
     result: &Path,
-    store_override: Option<&str>,
+    store_override: Option<&Path>,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
     let target = read(target, "reporting target")?;
     let result = read(result, "runner result")?;
@@ -142,7 +143,7 @@ fn report(
     };
     let store = match store_override {
         Some(path) => path,
-        None => field(&target, "store")?,
+        None => Path::new(field(&target, "store")?),
     };
     let mut store = SqliteStore::open(store)?;
     Ok(publish(

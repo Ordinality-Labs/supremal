@@ -6,7 +6,8 @@ use forge_store::review::{parse_review_draft, review_draft_json, review_item_jso
 use forge_store::{SqliteStore, StoreError};
 use serde_json::{Map, Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::profile_scope;
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -69,6 +70,7 @@ fn parse(args: &[String]) -> Option<Options> {
         _ => (Command::Inbox, args),
     };
     let mut path = None;
+    let mut profile = None;
     let mut values = Map::new();
     let mut json = false;
     let mut args = args.iter();
@@ -79,6 +81,13 @@ fn parse(args: &[String]) -> Option<Options> {
             "store" if path.is_none() => {
                 path = Some(PathBuf::from(args.next().filter(|arg| !arg.is_empty())?));
             }
+            "profile" if profile.is_none() => {
+                profile = Some(
+                    args.next()
+                        .filter(|arg| !arg.is_empty() && !arg.starts_with("--"))?
+                        .as_str(),
+                );
+            }
             name if command.fields().contains(&name) => {
                 let value = args.next().filter(|arg| !arg.trim().is_empty())?;
                 if values.insert(name.to_owned(), json!(value)).is_some() {
@@ -88,11 +97,13 @@ fn parse(args: &[String]) -> Option<Options> {
             _ => return None,
         }
     }
-    (values.len() == command.fields().len()).then(|| Options {
+    if values.len() != command.fields().len() {
+        return None;
+    }
+    let resolved = profile_scope::resolve_store(profile, path.as_deref(), None, true).ok()?;
+    Some(Options {
         command,
-        path: path
-            .or_else(SqliteStore::configured_path)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH)),
+        path: resolved.path,
         values: Value::Object(values),
         json,
     })
@@ -162,8 +173,8 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             "reviews",
             EXIT_USAGE,
             json!({"error": concat!(
-                "Usage: sup reviews [--store PATH] [--json]\n",
-                "       sup reviews draft list|save|check|delete [--store PATH] [--json]\n",
+                "Usage: sup reviews [--store PATH | --profile NAME] [--json]\n",
+                "       sup reviews draft list|save|check|delete [--store PATH | --profile NAME] [--json]\n",
                 "       save: --id ID --provider PROVIDER --instance HOST --account LOGIN ",
                 "--repository REPO --change CHANGE --revision REV --body TEXT\n",
                 "       check: --id ID --revision CURRENT_REV; delete: --id ID"

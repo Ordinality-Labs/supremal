@@ -9,6 +9,7 @@ use crate::{SqliteStore, StoreError, sha256_hex};
 
 #[derive(Debug, Clone)]
 pub struct Profile {
+    name: String,
     directory: PathBuf,
 }
 
@@ -25,10 +26,44 @@ impl Profile {
             ));
         }
         Ok(Self {
+            name: name.to_owned(),
             directory: std::path::absolute(root)?
                 .join("profiles")
                 .join(format!("profile-{name}")),
         })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub fn list(root: &Path) -> Result<Vec<Self>, StoreError> {
+        let profiles_dir = std::path::absolute(root)?.join("profiles");
+        let entries = match std::fs::read_dir(&profiles_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        };
+        let mut profiles = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str().and_then(|s| s.strip_prefix("profile-")) else {
+                continue;
+            };
+            if let Ok(profile) = Self::new(root, name) {
+                profiles.push(profile);
+            }
+        }
+        profiles.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(profiles)
     }
 
     pub fn database(&self) -> PathBuf {
@@ -466,6 +501,32 @@ mod tests {
         assert!(other.is_account_active(&first).unwrap());
         drop(store);
         drop(other);
+        crate::tests::cleanup(&root);
+    }
+
+    #[test]
+    fn list_enumerates_valid_profile_directories_in_sorted_order() {
+        let root = crate::tests::temp_db("profile-list");
+        assert!(Profile::list(&root).unwrap().is_empty());
+
+        for name in ["work", "client-a", "personal"] {
+            let profile = Profile::new(&root, name).unwrap();
+            assert_eq!(profile.name(), name);
+            drop(SqliteStore::open(profile.database()).unwrap());
+        }
+        // Non-profile directories and files under profiles/ are ignored.
+        std::fs::create_dir_all(root.join("profiles").join("not-a-profile")).unwrap();
+        std::fs::create_dir_all(root.join("profiles").join("profile-INVALID")).unwrap();
+        std::fs::write(root.join("profiles").join("profile-file"), b"").unwrap();
+
+        let listed = Profile::list(&root).unwrap();
+        let names: Vec<&str> = listed.iter().map(Profile::name).collect();
+        assert_eq!(names, vec!["client-a", "personal", "work"]);
+        for profile in &listed {
+            let round_trip = Profile::from_database(&profile.database()).unwrap();
+            assert_eq!(round_trip.name(), profile.name());
+            assert_eq!(round_trip.directory(), profile.directory());
+        }
         crate::tests::cleanup(&root);
     }
 }

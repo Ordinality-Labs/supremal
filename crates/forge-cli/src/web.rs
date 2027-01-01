@@ -4,14 +4,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use forge_server::web::{Views, WebServer};
-use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::profile_scope;
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let mut args = args.iter();
-    let (mut port, mut input, mut store, mut json) = (None, None, None, false);
+    let (mut port, mut input, mut store, mut profile, mut json) = (None, None, None, None, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--port" if port.is_none() => {
@@ -35,11 +35,35 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                     return usage();
                 }
             }
+            "--profile" if profile.is_none() => {
+                profile = args
+                    .next()
+                    .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                    .map(String::as_str);
+                if profile.is_none() {
+                    return usage();
+                }
+            }
             "--json" if !json => json = true,
             _ => return usage(),
         }
     }
-    let views = if let Some(path) = input {
+    let resolved = match profile_scope::resolve_store(profile, store.as_deref(), None, true) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            if json {
+                emit_json(
+                    "ui",
+                    false,
+                    &json!({ "error": error.to_string() }).to_string(),
+                );
+            } else {
+                eprintln!("Supremal UI: {error}");
+            }
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let mut views = if let Some(path) = input {
         let Ok(file) = File::open(path) else {
             return input_error(json, "cannot read view snapshot", EXIT_UNREADABLE);
         };
@@ -56,14 +80,14 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     } else {
         Views::default()
     };
+    if let Some(active_profile) = &resolved.profile {
+        views.profile = Some(active_profile.name().to_owned());
+    }
     if json {
         emit_json("ui", true, &views.to_json().to_string());
         return ExitCode::from(EXIT_OK);
     }
-    let store = store
-        .or_else(SqliteStore::configured_path)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
-    match WebServer::bind_with_repositories(port.unwrap_or(0), &views, &store) {
+    match WebServer::bind_with_repositories(port.unwrap_or(0), &views, &resolved.path) {
         Ok(server) => {
             println!("Supremal is listening at {}", server.url());
             if let Err(error) = server.serve() {
@@ -80,7 +104,9 @@ pub(super) fn run(args: &[String]) -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("Usage: sup ui [--port PORT] [--input FILE] [--store PATH] [--json]");
+    eprintln!(
+        "Usage: sup ui [--port PORT] [--input FILE] [--store PATH | --profile NAME] [--json]"
+    );
     ExitCode::from(EXIT_USAGE)
 }
 

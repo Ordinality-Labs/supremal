@@ -138,6 +138,25 @@ fn review_diff_round_trips_and_uses_the_same_authenticated_views_and_csp() {
     );
 }
 
+#[test]
+fn views_profile_round_trips_and_is_injected_into_view_routes() {
+    let mut input = snapshot();
+    input["profile"] = json!("work");
+    let views = Views::from_json(&input).unwrap();
+    assert_eq!(views.profile.as_deref(), Some("work"));
+    assert_eq!(views.to_json()["profile"], json!("work"));
+
+    let server = WebServer::bind(0, &views).unwrap();
+    let auth = format!("Authorization: Bearer {}\r\n", server.session_token());
+    for path in ["/api/v1/views/landing", "/api/v1/views/trunk", "/api/views"] {
+        let response = request(&server, path, &auth);
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{path}");
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["profile"], json!("work"), "{path}");
+    }
+}
+
 fn request(server: &WebServer, path: &str, headers: &str) -> String {
     web_request(server, "GET", path, headers, "")
 }

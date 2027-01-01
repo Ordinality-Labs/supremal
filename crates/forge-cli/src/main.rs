@@ -15,6 +15,7 @@ mod fixture;
 mod mirror;
 mod packet;
 mod profile;
+mod profile_scope;
 mod refresh;
 mod rehearsal;
 mod rehearse;

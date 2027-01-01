@@ -10,10 +10,10 @@ use forge_server::api::{ActionIdentity, Server};
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
 };
-use forge_store::SqliteStore;
 use serde_json::json;
 
-use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::profile_scope;
+use crate::{EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 pub fn run(args: &[String]) -> ExitCode {
     if args.iter().any(|arg| arg == "--git") {
@@ -21,6 +21,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     let mut bind = None;
     let mut db = None;
+    let mut profile = None;
     let mut actor = None;
     let mut account = None;
     let mut json = false;
@@ -33,6 +34,7 @@ pub fn run(args: &[String]) -> ExitCode {
         let slot = match arg.as_str() {
             "--bind" => &mut bind,
             "--db" => &mut db,
+            "--profile" => &mut profile,
             "--actor" => &mut actor,
             "--account" => &mut account,
             _ => return usage(),
@@ -54,10 +56,28 @@ pub fn run(args: &[String]) -> ExitCode {
     else {
         return usage();
     };
-    let db = db
-        .map(PathBuf::from)
-        .or_else(SqliteStore::configured_path)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+    let db_path = db.map(PathBuf::from);
+    let resolved = match profile_scope::resolve_store(
+        profile.map(String::as_str),
+        db_path.as_deref(),
+        None,
+        true,
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            if json {
+                emit_json(
+                    "serve",
+                    false,
+                    &json!({"error": error.to_string()}).to_string(),
+                );
+            } else {
+                eprintln!("sup serve: {error}");
+            }
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let db = resolved.path;
     let server = match (actor, account) {
         (None, None) => Server::bind(addr, db),
         (Some(actor), Some(account)) => Server::bind_with_actions(
@@ -88,10 +108,14 @@ pub fn run(args: &[String]) -> ExitCode {
     let address = server.local_addr();
     let token = server.session_token();
     if json {
-        emit_json(
-            "serve",
-            true,
-            &json!({"address":address.to_string(), "session_token":token}).to_string(),
+        let mut payload = json!({"address": address.to_string(), "session_token": token});
+        if let Some(profile_name) = server.profile() {
+            payload["profile"] = json!(profile_name);
+        }
+        emit_json("serve", true, &payload.to_string());
+    } else if let Some(profile_name) = server.profile() {
+        println!(
+            "Supremal API: http://{address}/api/v1\nProfile: {profile_name}\nSession token: {token}"
         );
     } else {
         println!("Supremal API: http://{address}/api/v1\nSession token: {token}");
@@ -240,7 +264,7 @@ fn scaled(value: &str, factor: u64) -> Option<u64> {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
+        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH | --profile NAME] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
     );
     ExitCode::from(EXIT_USAGE)
 }

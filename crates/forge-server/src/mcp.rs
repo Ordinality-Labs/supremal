@@ -155,11 +155,13 @@ pub fn serve_stdio<R: BufRead, W: Write>(reader: R, writer: W) -> std::io::Resul
     serve_lines(reader, writer, handle_jsonrpc_line)
 }
 
-/// Stateful MCP session. The host binds the actor before accepting requests;
-/// neither actor identity nor role can be supplied by tool arguments.
+/// Stateful MCP session. The host binds the actor and optional profile before
+/// accepting requests; neither actor identity, role, nor profile can be
+/// supplied by tool arguments.
 pub struct ClaimSession<'a> {
     store: ClaimStore,
     actor: Actor<'a>,
+    profile: Option<String>,
     why_replay: Option<WhyReplay>,
 }
 
@@ -168,8 +170,18 @@ impl<'a> ClaimSession<'a> {
         Self {
             store,
             actor,
+            profile: None,
             why_replay: None,
         }
+    }
+
+    pub fn with_profile(mut self, profile: impl Into<String>) -> Self {
+        self.profile = Some(profile.into());
+        self
+    }
+
+    pub fn profile(&self) -> Option<&str> {
+        self.profile.as_deref()
     }
 
     pub fn with_why_replay(mut self, replay: WhyReplay) -> Self {

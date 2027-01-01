@@ -13,7 +13,16 @@
   <a class="skip" href="#landing-panel" data-message="skip"></a>
   <header class="masthead">
     <div class="frame masthead-inner">
-      <div class="wordmark"><span aria-hidden="true">◆</span> <strong data-message="brand"></strong></div>
+      <div class="brand-group">
+        <div class="wordmark"><span aria-hidden="true">◆</span> <strong data-message="brand"></strong></div>
+        <div id="profile-badge" class="profile-badge" hidden>
+          <svg class="profile-badge-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="7" width="10" height="7" rx="1.5"></rect>
+            <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"></path>
+          </svg>
+          <span id="profile-badge-text"></span>
+        </div>
+      </div>
       <div role="tablist" data-label="forgeViews">
         <button type="button" role="tab" id="landing-tab" aria-controls="landing-panel" aria-selected="true" data-view="landing" data-message="landing"></button>
         <button type="button" role="tab" id="trunk-tab" aria-controls="trunk-panel" aria-selected="false" data-view="trunk" data-message="trunk" tabindex="-1"></button>
@@ -29,21 +38,25 @@
   <main class="frame">
     <div id="landing-panel" role="tabpanel" aria-labelledby="landing-tab" tabindex="0">
       <h1 data-message="landing"></h1>
+      <p class="profile-scope" hidden></p>
       <div class="view-status"></div>
       <div class="content"><noscript>Enable JavaScript to display local forge observations.</noscript></div>
     </div>
     <div id="trunk-panel" role="tabpanel" aria-labelledby="trunk-tab" tabindex="0" hidden>
       <h1 data-message="trunk"></h1>
+      <p class="profile-scope" hidden></p>
       <div class="view-status"></div>
       <div class="content"></div>
     </div>
     <div id="reviews-panel" role="tabpanel" aria-labelledby="reviews-tab" tabindex="0" hidden>
       <h1 data-message="reviews"></h1>
+      <p class="profile-scope" hidden></p>
       <div class="view-status"></div>
       <div class="content"></div>
     </div>
     <div id="repositories-panel" role="tabpanel" aria-labelledby="repositories-tab" tabindex="0" hidden>
       <h1 data-message="repositories"></h1>
+      <p class="profile-scope" hidden></p>
       <div class="view-status"></div>
       <form data-repo-action="create">
         <label for="repo-create-name" data-message="repoName"></label>
