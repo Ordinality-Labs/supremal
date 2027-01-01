@@ -411,6 +411,7 @@ impl<T: MergifyHttpTransport> MergifyConnector<T> {
             .map_err(|error| match error {
                 TransportError::Offline(message) => format!("offline: {message}"),
                 TransportError::Failed(message) => message,
+                TransportError::RateLimited { message, .. } => format!("rate limited: {message}"),
             })
     }
 

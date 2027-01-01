@@ -56,5 +56,5 @@ pub use model::{
     GraphQlTransport, OPEN_CHANGES_POLL_INTERVAL_MS, ProposalRecord, REMOTE_LOW_THRESHOLD,
     RateBudget, RateBudgetKey, RateBudgetState, RateBudgetStore, RateLimitSnapshot,
     RequestPriority, RevisionRecord, TRUNK_POLL_INTERVAL_MS, TransportError, TrunkTip,
-    merge_revisions, parse_rfc3339_ms,
+    format_unix_secs_rfc3339, merge_revisions, parse_rfc3339_ms,
 };

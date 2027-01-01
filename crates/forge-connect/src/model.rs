@@ -3,6 +3,7 @@
 use std::fmt;
 
 use forge_core::account::AccountId;
+use forge_store::{RateBudgetRecord, SqliteStore, StoreError};
 
 /// Default hourly GraphQL point budget (20% of GitHub's 5,000 pts/hr).
 pub const DEFAULT_HOURLY_BUDGET: u32 = 1_000;
@@ -160,6 +161,47 @@ pub trait RateBudgetStore {
     ) -> Result<(), Self::Error>;
 }
 
+impl RateBudgetStore for SqliteStore {
+    type Error = StoreError;
+
+    fn load_budget(&self, key: &RateBudgetKey) -> Result<Option<RateBudgetState>, Self::Error> {
+        let Some(rec) = self.load_rate_budget(&key.provider, &key.instance, &key.account)? else {
+            return Ok(None);
+        };
+        Ok(Some(RateBudgetState {
+            hourly_limit: rec.hourly_limit,
+            window_start_ms: rec.window_start_ms,
+            spent: rec.spent,
+            last_remaining: rec.last_remaining,
+            remote_limit: rec.remote_limit,
+            reset_at_ms: rec.reset_at_ms,
+            reset_at_raw: rec.reset_at_raw,
+        }))
+    }
+
+    fn save_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        state: &RateBudgetState,
+        updated_at_ms: i64,
+    ) -> Result<(), Self::Error> {
+        let record = RateBudgetRecord {
+            provider: key.provider.clone(),
+            instance: key.instance.clone(),
+            account: key.account.clone(),
+            hourly_limit: state.hourly_limit,
+            window_start_ms: state.window_start_ms,
+            spent: state.spent,
+            last_remaining: state.last_remaining,
+            remote_limit: state.remote_limit,
+            reset_at_ms: state.reset_at_ms,
+            reset_at_raw: state.reset_at_raw.clone(),
+            updated_at_ms,
+        };
+        self.upsert_rate_budget(&record)
+    }
+}
+
 /// Parse an RFC 3339 timestamp (e.g. `"2026-12-31T04:00:00Z"` or with fractional
 /// seconds / numeric UTC offset) into Unix epoch milliseconds.
 pub fn parse_rfc3339_ms(input: &str) -> Option<i64> {
@@ -285,6 +327,34 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Format Unix epoch seconds into a UTC RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_unix_secs_rfc3339(unix_secs: i64) -> Option<String> {
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400) as u32;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days.checked_add(719_468)?;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    if month <= 2 {
+        year += 1;
+    }
+    if !(0..=9_999).contains(&year) {
+        return None;
+    }
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
 }
 
 /// Enforces Supremal's default 1,000 points/hour polling budget with priority
@@ -576,6 +646,12 @@ impl RateBudget {
         self.remote_limit = Some(snapshot.limit);
     }
 
+    /// Record local spend when a response did not include remote rate-limit headers.
+    pub fn record_local_spend(&mut self, cost: u32, now_ms: i64) {
+        self.maybe_reset_window(now_ms);
+        self.spent = self.spent.saturating_add(cost);
+    }
+
     /// Record a terminal remote rate-limit response (when no full `rateLimit`
     /// cost payload was returned) so subsequent requests stay gated until
     /// `reset_at` passes.
@@ -686,13 +762,20 @@ pub struct TrunkTip {
     pub checks_complete: bool,
 }
 
-/// Error returned by a GraphQL transport.
+/// Error returned by a GraphQL or REST transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportError {
     /// Network or DNS failure while contacting GitHub.
     Offline(String),
     /// Non-zero CLI exit or protocol error.
     Failed(String),
+    /// Local rate budget or remote API rate limit exhausted.
+    RateLimited {
+        remaining: u32,
+        reset_at: Option<String>,
+        retry_after_secs: Option<u64>,
+        message: String,
+    },
 }
 
 impl fmt::Display for TransportError {
@@ -700,6 +783,7 @@ impl fmt::Display for TransportError {
         match self {
             Self::Offline(msg) => write!(f, "network unavailable: {msg}"),
             Self::Failed(msg) => write!(f, "transport error: {msg}"),
+            Self::RateLimited { message, .. } => write!(f, "rate limited: {message}"),
         }
     }
 }

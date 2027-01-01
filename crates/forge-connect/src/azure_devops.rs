@@ -481,7 +481,7 @@ fn read(
 ) -> Result<(Value, Option<String>), ReadError> {
     let response = transport.get(url).map_err(|err| match err {
         TransportError::Offline(_) => ReadError::Offline,
-        TransportError::Failed(_) => ReadError::Failed,
+        TransportError::Failed(_) | TransportError::RateLimited { .. } => ReadError::Failed,
     })?;
     match response.status {
         200 => {

@@ -2,9 +2,12 @@
 //! CI evidence binding, hard-limit-preserving fallback, and superseded-run cancellation.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use forge_core::action::{ActionActors, ActionKind, ActionPreview, ActionState, ActionTarget};
 use forge_core::ci_evidence::{CiResult, ReporterTrust};
@@ -24,9 +27,63 @@ use crate::action::{
 };
 use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate};
 use crate::github::GhCliTransport;
+use crate::model::{
+    RateBudget, RateBudgetKey, RateBudgetState, RateBudgetStore, RateLimitSnapshot,
+    RequestPriority, format_unix_secs_rfc3339, parse_rfc3339_ms,
+};
 
 /// Default GitHub Actions reporter identity (GitHub Actions App ID 15368).
 pub const GITHUB_ACTIONS_REPORTER: &str = "github-app:15368";
+/// Default TTL for caching successful `verify_login` checks per account (60 seconds).
+pub const DEFAULT_LOGIN_CACHE_TTL_MS: i64 = 60_000;
+/// Default TTL for caching repository runner availability snapshots (30 seconds).
+pub const DEFAULT_RUNNER_CACHE_TTL_MS: i64 = 30_000;
+/// Default initial backoff interval between `follow_and_bind` polls (1 second).
+pub const DEFAULT_POLL_INITIAL_BACKOFF_MS: u64 = 1_000;
+/// Default maximum base backoff interval between `follow_and_bind` polls (30 seconds).
+pub const DEFAULT_POLL_MAX_BACKOFF_MS: u64 = 30_000;
+/// Default exponential backoff multiplier between `follow_and_bind` polls.
+pub const DEFAULT_POLL_BACKOFF_MULTIPLIER: u32 = 2;
+
+const RUNNER_PER_PAGE: usize = 100;
+const RUNNER_MAX_PAGES_HEALTHY: usize = 10;
+const RUNNER_MAX_PAGES_SLOWDOWN_2X: usize = 2;
+const RUNNER_MAX_PAGES_SLOWDOWN_4X: usize = 1;
+
+/// Configurable backoff and budget policy for [`GitHubActionsDispatcher::follow_and_bind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollPolicy {
+    pub initial_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub backoff_multiplier: u32,
+    pub request_priority: RequestPriority,
+}
+
+impl Default for PollPolicy {
+    fn default() -> Self {
+        Self {
+            initial_backoff_ms: DEFAULT_POLL_INITIAL_BACKOFF_MS,
+            max_backoff_ms: DEFAULT_POLL_MAX_BACKOFF_MS,
+            backoff_multiplier: DEFAULT_POLL_BACKOFF_MULTIPLIER,
+            request_priority: RequestPriority::Background,
+        }
+    }
+}
+
+impl PollPolicy {
+    /// Compute the bounded exponential backoff delay (in milliseconds) for
+    /// `attempt` (0-indexed), scaled by [`RateBudget::slowdown_factor`].
+    pub fn delay_ms(&self, attempt: usize, slowdown_factor: u32) -> u64 {
+        let multiplier = u64::from(self.backoff_multiplier.max(1));
+        let shift = u32::try_from(attempt).unwrap_or(u32::MAX).min(16);
+        let exp = multiplier.saturating_pow(shift);
+        let base = self
+            .initial_backoff_ms
+            .saturating_mul(exp)
+            .min(self.max_backoff_ms);
+        base.saturating_mul(u64::from(slowdown_factor.max(1)))
+    }
+}
 
 /// Summary of a GitHub Actions workflow run returned by the REST API.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,31 +195,425 @@ pub trait GitHubActionsTransport {
         run_id: u64,
         dispatch: Dispatch<'_>,
     ) -> Result<(), TransportError>;
+
+    /// Wait between poll attempts in [`GitHubActionsDispatcher::follow_and_bind`].
+    ///
+    /// Defaults to a no-op so in-memory test transports do not incur wall-clock
+    /// sleep delays; live transports override this to wait for `delay`.
+    fn sleep_for_poll(&self, _delay: Duration) {}
+}
+
+trait ErasedRateBudgetStore: Send {
+    fn load_budget(&self, key: &RateBudgetKey) -> Result<Option<RateBudgetState>, String>;
+
+    fn save_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        state: &RateBudgetState,
+        updated_at_ms: i64,
+    ) -> Result<(), String>;
+}
+
+struct SharedBudgetStore<S>(Arc<Mutex<S>>);
+
+impl<S> ErasedRateBudgetStore for SharedBudgetStore<S>
+where
+    S: RateBudgetStore + Send + 'static,
+    S::Error: std::fmt::Display,
+{
+    fn load_budget(&self, key: &RateBudgetKey) -> Result<Option<RateBudgetState>, String> {
+        let guard = self
+            .0
+            .lock()
+            .map_err(|_| "rate budget store lock poisoned".to_owned())?;
+        guard.load_budget(key).map_err(|err| err.to_string())
+    }
+
+    fn save_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        state: &RateBudgetState,
+        updated_at_ms: i64,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| "rate budget store lock poisoned".to_owned())?;
+        guard
+            .save_budget(key, state, updated_at_ms)
+            .map_err(|err| err.to_string())
+    }
+}
+
+/// Profile-backed [`RateBudgetStore`] reusing the existing `rate_budgets` table
+/// in `SqliteStore`, with an in-memory mirror when another in-process handle
+/// holds the single-writer lock.
+struct ProfileBudgetStore {
+    db_path: PathBuf,
+    fallback: HashMap<RateBudgetKey, (RateBudgetState, i64)>,
+}
+
+impl ProfileBudgetStore {
+    fn new(db_path: PathBuf) -> Self {
+        Self {
+            db_path,
+            fallback: HashMap::new(),
+        }
+    }
+}
+
+impl ErasedRateBudgetStore for ProfileBudgetStore {
+    fn load_budget(&self, key: &RateBudgetKey) -> Result<Option<RateBudgetState>, String> {
+        let db_entry = SqliteStore::open_readonly(&self.db_path)
+            .ok()
+            .and_then(|store| {
+                store
+                    .load_rate_budget(&key.provider, &key.instance, &key.account)
+                    .ok()
+                    .flatten()
+            })
+            .map(|rec| {
+                (
+                    RateBudgetState {
+                        hourly_limit: rec.hourly_limit,
+                        window_start_ms: rec.window_start_ms,
+                        spent: rec.spent,
+                        last_remaining: rec.last_remaining,
+                        remote_limit: rec.remote_limit,
+                        reset_at_ms: rec.reset_at_ms,
+                        reset_at_raw: rec.reset_at_raw,
+                    },
+                    rec.updated_at_ms,
+                )
+            });
+
+        match (db_entry, self.fallback.get(key)) {
+            (Some((db_state, db_ts)), Some((mem_state, mem_ts))) => {
+                if *mem_ts > db_ts {
+                    Ok(Some(mem_state.clone()))
+                } else {
+                    Ok(Some(db_state))
+                }
+            }
+            (Some((db_state, _)), None) => Ok(Some(db_state)),
+            (None, Some((mem_state, _))) => Ok(Some(mem_state.clone())),
+            (None, None) => Ok(None),
+        }
+    }
+
+    fn save_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        state: &RateBudgetState,
+        updated_at_ms: i64,
+    ) -> Result<(), String> {
+        self.fallback
+            .insert(key.clone(), (state.clone(), updated_at_ms));
+        if let Ok(mut store) = SqliteStore::open(&self.db_path) {
+            let _ = store.save_budget(key, state, updated_at_ms);
+        }
+        Ok(())
+    }
+}
+
+struct BudgetStoreAdapter<'a>(&'a mut dyn ErasedRateBudgetStore);
+
+impl RateBudgetStore for BudgetStoreAdapter<'_> {
+    type Error = String;
+
+    fn load_budget(&self, key: &RateBudgetKey) -> Result<Option<RateBudgetState>, Self::Error> {
+        self.0.load_budget(key)
+    }
+
+    fn save_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        state: &RateBudgetState,
+        updated_at_ms: i64,
+    ) -> Result<(), Self::Error> {
+        self.0.save_budget(key, state, updated_at_ms)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LoginCacheEntry {
+    account: String,
+    verified_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+struct RunnerSnapshot {
+    fetched_at_ms: i64,
+    online_identifiers: HashSet<String>,
+    complete: bool,
+    capped_by_budget: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ParsedRateLimitHeaders {
+    status_code: Option<u16>,
+    remaining: Option<u32>,
+    limit: Option<u32>,
+    reset_at: Option<String>,
+    retry_after_secs: Option<u64>,
+}
+
+type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
+type SleepFn = Arc<dyn Fn(Duration) + Send + Sync>;
+#[cfg(test)]
+type TestApiRunner = Arc<
+    dyn Fn(&str, &str, Option<&Value>) -> Result<(bool, Vec<u8>, Vec<u8>), TransportError>
+        + Send
+        + Sync,
+>;
+
+#[allow(clippy::disallowed_methods)]
+fn system_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|dur| i64::try_from(dur.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn system_sleep(delay: Duration) {
+    if !delay.is_zero() {
+        std::thread::sleep(delay);
+    }
 }
 
 /// Live GitHub Actions transport backed by `gh api` and a profile-scoped [`GhCliTransport`].
 pub struct GhCliActionsTransport {
     account: String,
     transport: GhCliTransport,
+    budget_store: Mutex<Box<dyn ErasedRateBudgetStore>>,
+    priority: RequestPriority,
+    clock: ClockFn,
+    sleep_hook: SleepFn,
+    login_cache_ttl_ms: i64,
+    runner_cache_ttl_ms: i64,
+    login_cache: Mutex<Option<LoginCacheEntry>>,
+    runner_cache: Mutex<HashMap<String, RunnerSnapshot>>,
+    #[cfg(test)]
+    test_runner: Option<TestApiRunner>,
 }
 
 impl GhCliActionsTransport {
     pub fn new(transport: GhCliTransport) -> Self {
+        let db_path = transport.profile().database().to_path_buf();
         Self {
             account: transport.account().to_string(),
             transport,
+            budget_store: Mutex::new(Box::new(ProfileBudgetStore::new(db_path))),
+            priority: RequestPriority::Background,
+            clock: Arc::new(system_now_ms),
+            sleep_hook: Arc::new(system_sleep),
+            login_cache_ttl_ms: DEFAULT_LOGIN_CACHE_TTL_MS,
+            runner_cache_ttl_ms: DEFAULT_RUNNER_CACHE_TTL_MS,
+            login_cache: Mutex::new(None),
+            runner_cache: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            test_runner: None,
         }
+    }
+
+    /// Inject a shared [`RateBudgetStore`] for loading and updating per-account
+    /// rate-budget state around every REST GET and POST call.
+    pub fn with_budget_store<S>(mut self, store: Arc<Mutex<S>>) -> Self
+    where
+        S: RateBudgetStore + Send + 'static,
+        S::Error: std::fmt::Display,
+    {
+        self.budget_store = Mutex::new(Box::new(SharedBudgetStore(store)));
+        self
+    }
+
+    /// Configure the [`RequestPriority`] used when checking [`RateBudget`].
+    pub fn with_request_priority(mut self, priority: RequestPriority) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// Configure a deterministic clock returning Unix epoch milliseconds.
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Configure a custom sleep hook used by [`GitHubActionsTransport::sleep_for_poll`].
+    pub fn with_sleep_hook(mut self, sleep_hook: Arc<dyn Fn(Duration) + Send + Sync>) -> Self {
+        self.sleep_hook = sleep_hook;
+        self
+    }
+
+    /// Configure the TTL (in milliseconds) for cached `verify_login` checks.
+    pub fn with_login_cache_ttl_ms(mut self, ttl_ms: i64) -> Self {
+        self.login_cache_ttl_ms = ttl_ms.max(0);
+        self
+    }
+
+    /// Configure the TTL (in milliseconds) for cached repository runner snapshots.
+    pub fn with_runner_cache_ttl_ms(mut self, ttl_ms: i64) -> Self {
+        self.runner_cache_ttl_ms = ttl_ms.max(0);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_test_runner(mut self, runner: TestApiRunner) -> Self {
+        self.test_runner = Some(runner);
+        self
+    }
+
+    fn now_ms(&self) -> i64 {
+        (self.clock)()
+    }
+
+    fn budget_key(&self) -> RateBudgetKey {
+        RateBudgetKey::new(
+            "github",
+            self.transport.account().instance(),
+            self.account.as_str(),
+        )
+    }
+
+    fn check_budget(&self, cost: u32, now_ms: i64) -> Result<RateBudget, TransportError> {
+        let key = self.budget_key();
+        let mut guard = self
+            .budget_store
+            .lock()
+            .map_err(|_| TransportError::Failed("rate budget store lock poisoned".into()))?;
+        let adapter = BudgetStoreAdapter(guard.as_mut());
+        let mut budget = RateBudget::load_or_default(&adapter, &key, now_ms)
+            .map_err(|err| TransportError::Failed(format!("could not load rate budget: {err}")))?;
+        if !budget.can_spend_for(cost, self.priority, now_ms) {
+            return Err(rate_limited_from_budget(&budget, self.priority, now_ms));
+        }
+        Ok(budget)
+    }
+
+    fn record_response_budget(
+        &self,
+        headers: &ParsedRateLimitHeaders,
+        is_rate_limited: bool,
+        now_ms: i64,
+    ) -> Result<(), TransportError> {
+        let key = self.budget_key();
+        let mut guard = self
+            .budget_store
+            .lock()
+            .map_err(|_| TransportError::Failed("rate budget store lock poisoned".into()))?;
+        let mut adapter = BudgetStoreAdapter(guard.as_mut());
+        let mut budget = RateBudget::load_or_default(&adapter, &key, now_ms)
+            .map_err(|err| TransportError::Failed(format!("could not load rate budget: {err}")))?;
+
+        if is_rate_limited {
+            budget.record_local_spend(1, now_ms);
+            budget.record_remote_exhausted(
+                headers.remaining.unwrap_or(0),
+                headers.reset_at.as_deref(),
+                now_ms,
+            );
+        } else if let Some(remaining) = headers.remaining {
+            let limit = headers
+                .limit
+                .or_else(|| budget.remote_limit())
+                .unwrap_or(5_000);
+            budget.record(
+                &RateLimitSnapshot {
+                    cost: 1,
+                    remaining,
+                    limit,
+                    reset_at: headers.reset_at.clone(),
+                },
+                now_ms,
+            );
+        } else {
+            budget.record_local_spend(1, now_ms);
+        }
+
+        budget
+            .persist(&mut adapter, &key, now_ms)
+            .map_err(|err| TransportError::Failed(format!("could not persist rate budget: {err}")))
     }
 
     fn require_account(&self, repo: &str) -> Result<(), TransportError> {
         validate_repo(repo)?;
         self.transport.require_repository(repo)?;
-        self.transport.verify_login()
+        self.transport.require_active()?;
+
+        let now_ms = self.now_ms();
+        if self.login_cache_ttl_ms > 0
+            && let Ok(guard) = self.login_cache.lock()
+            && let Some(entry) = guard.as_ref()
+            && entry.account == self.account
+            && now_ms >= entry.verified_at_ms
+            && now_ms.saturating_sub(entry.verified_at_ms) < self.login_cache_ttl_ms
+        {
+            return Ok(());
+        }
+
+        let user = self.api_get("user")?;
+        if user["id"]
+            .as_u64()
+            .is_none_or(|id| id.to_string() != self.transport.account().user_id())
+        {
+            return Err(TransportError::Failed(
+                "isolated gh login does not match the selected permanent GitHub user ID".into(),
+            ));
+        }
+
+        if let Ok(mut guard) = self.login_cache.lock() {
+            *guard = Some(LoginCacheEntry {
+                account: self.account.clone(),
+                verified_at_ms: now_ms,
+            });
+        }
+        Ok(())
     }
 
     fn api_get(&self, endpoint: &str) -> Result<Value, TransportError> {
+        let now_ms = self.now_ms();
+        let _ = self.check_budget(1, now_ms)?;
+
+        let (success, stdout, stderr) = {
+            #[cfg(test)]
+            if let Some(runner) = &self.test_runner {
+                runner("GET", endpoint, None)?
+            } else {
+                self.run_gh_get(endpoint)?
+            }
+            #[cfg(not(test))]
+            {
+                self.run_gh_get(endpoint)?
+            }
+        };
+
+        let (headers, body, rate_limited) = parse_gh_api_response(&stdout, &stderr, now_ms);
+        self.record_response_budget(&headers, rate_limited, now_ms)?;
+
+        if rate_limited {
+            return Err(rate_limited_from_headers("GET", endpoint, &headers));
+        }
+        if !success {
+            if is_offline_stderr(&stderr) {
+                return Err(TransportError::Offline(
+                    "gh could not connect to GitHub".into(),
+                ));
+            }
+            return Err(TransportError::Failed(format_safe_http_failure(
+                "GET",
+                endpoint,
+                headers.status_code,
+            )));
+        }
+        serde_json::from_slice(body)
+            .map_err(|err| TransportError::Failed(format!("invalid JSON from gh api: {err}")))
+    }
+
+    fn run_gh_get(&self, endpoint: &str) -> Result<(bool, Vec<u8>, Vec<u8>), TransportError> {
         let mut command = self.transport.command(&[
             "api",
+            "--include",
             "--hostname",
             self.transport.account().instance(),
             "--method",
@@ -172,18 +623,11 @@ impl GhCliActionsTransport {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let output = command
             .output()
             .map_err(|err| TransportError::Failed(format!("gh api GET failed: {err}")))?;
-        if !output.status.success() {
-            return Err(TransportError::Failed(format!(
-                "gh api GET {endpoint} exited with {}",
-                output.status
-            )));
-        }
-        serde_json::from_slice(&output.stdout)
-            .map_err(|err| TransportError::Failed(format!("invalid JSON from gh api: {err}")))
+        Ok((output.status.success(), output.stdout, output.stderr))
     }
 
     fn api_post(
@@ -192,8 +636,57 @@ impl GhCliActionsTransport {
         body: Option<&Value>,
         dispatch: Dispatch<'_>,
     ) -> Result<Option<Value>, TransportError> {
+        let now_ms = self.now_ms();
+        let _ = self.check_budget(1, now_ms)?;
+
+        let (success, stdout, stderr) = {
+            #[cfg(test)]
+            if let Some(runner) = &self.test_runner {
+                dispatch.start(|| runner("POST", endpoint, body))?
+            } else {
+                self.run_gh_post(endpoint, body, dispatch)?
+            }
+            #[cfg(not(test))]
+            {
+                self.run_gh_post(endpoint, body, dispatch)?
+            }
+        };
+
+        let (headers, resp_body, rate_limited) = parse_gh_api_response(&stdout, &stderr, now_ms);
+        self.record_response_budget(&headers, rate_limited, now_ms)?;
+
+        if rate_limited {
+            return Err(rate_limited_from_headers("POST", endpoint, &headers));
+        }
+        if !success {
+            if is_offline_stderr(&stderr) {
+                return Err(TransportError::Offline(
+                    "gh could not connect to GitHub".into(),
+                ));
+            }
+            return Err(TransportError::Failed(format_safe_http_failure(
+                "POST",
+                endpoint,
+                headers.status_code,
+            )));
+        }
+        if resp_body.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(None);
+        }
+        let parsed = serde_json::from_slice(resp_body)
+            .map_err(|err| TransportError::Failed(format!("invalid JSON from gh api: {err}")))?;
+        Ok(Some(parsed))
+    }
+
+    fn run_gh_post(
+        &self,
+        endpoint: &str,
+        body: Option<&Value>,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(bool, Vec<u8>, Vec<u8>), TransportError> {
         let mut command = self.transport.command(&[
             "api",
+            "--include",
             "--hostname",
             self.transport.account().instance(),
             "--method",
@@ -206,7 +699,7 @@ impl GhCliActionsTransport {
         } else {
             command.stdin(Stdio::null());
         }
-        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = dispatch.start(|| {
             command
@@ -222,18 +715,8 @@ impl GhCliActionsTransport {
                 .write_all(&bytes)
                 .map_err(|err| TransportError::Failed(format!("could not write body: {err}")))?;
         }
-        let (status, stdout) = dispatch.wait_for_child(child)?;
-        if !status.success() {
-            return Err(TransportError::Failed(format!(
-                "gh api POST {endpoint} exited with {status}"
-            )));
-        }
-        if stdout.iter().all(|b| b.is_ascii_whitespace()) {
-            return Ok(None);
-        }
-        let parsed = serde_json::from_slice(&stdout)
-            .map_err(|err| TransportError::Failed(format!("invalid JSON from gh api: {err}")))?;
-        Ok(Some(parsed))
+        let (status, stdout, stderr) = dispatch.wait_for_child_output(child)?;
+        Ok((status.success(), stdout, stderr))
     }
 }
 
@@ -276,32 +759,84 @@ impl GitHubActionsTransport for GhCliActionsTransport {
             return Ok(true);
         }
         self.require_account(repo)?;
-        const PER_PAGE: usize = 100;
-        const MAX_PAGES: usize = 50;
-        for page in 1..=MAX_PAGES {
-            let value = self.api_get(&format!(
-                "repos/{repo}/actions/runners?per_page={PER_PAGE}&page={page}"
-            ))?;
+
+        let now_ms = self.now_ms();
+        if self.runner_cache_ttl_ms > 0
+            && let Ok(guard) = self.runner_cache.lock()
+            && let Some(snapshot) = guard.get(repo)
+            && now_ms >= snapshot.fetched_at_ms
+            && now_ms.saturating_sub(snapshot.fetched_at_ms) < self.runner_cache_ttl_ms
+        {
+            if snapshot.online_identifiers.contains(runner_label) {
+                return Ok(true);
+            }
+            if snapshot.complete || snapshot.capped_by_budget {
+                return Ok(false);
+            }
+        }
+
+        let budget = self.check_budget(1, now_ms)?;
+        let max_pages = runner_scan_page_cap(&budget, self.priority);
+        let mut online_identifiers = HashSet::new();
+        let mut complete = false;
+        let mut capped_by_budget = false;
+
+        for page in 1..=max_pages {
+            let value = match self.api_get(&format!(
+                "repos/{repo}/actions/runners?per_page={RUNNER_PER_PAGE}&page={page}"
+            )) {
+                Ok(value) => value,
+                Err(TransportError::RateLimited { .. }) if page > 1 => {
+                    // Stop pagination cleanly when a multi-page scan hits the safety floor.
+                    capped_by_budget = true;
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
             let runners = value["runners"]
                 .as_array()
                 .ok_or_else(|| TransportError::Failed("missing runners array".into()))?;
-            if runners.iter().any(|runner| {
-                let online = runner["status"].as_str() == Some("online");
-                let name_matches = runner["name"].as_str() == Some(runner_label);
-                let label_matches = runner["labels"].as_array().is_some_and(|labels| {
-                    labels
-                        .iter()
-                        .any(|label| label["name"].as_str() == Some(runner_label))
-                });
-                online && (name_matches || label_matches)
-            }) {
-                return Ok(true);
+            for runner in runners {
+                if runner["status"].as_str() == Some("online") {
+                    if let Some(name) = runner["name"].as_str() {
+                        online_identifiers.insert(name.to_owned());
+                    }
+                    if let Some(labels) = runner["labels"].as_array() {
+                        for label in labels {
+                            if let Some(name) = label["name"].as_str() {
+                                online_identifiers.insert(name.to_owned());
+                            }
+                        }
+                    }
+                }
             }
-            if runners.len() < PER_PAGE {
+            if runners.len() < RUNNER_PER_PAGE {
+                complete = true;
                 break;
             }
+            if online_identifiers.contains(runner_label) {
+                break;
+            }
+            if page == max_pages {
+                capped_by_budget = true;
+            }
         }
-        Ok(false)
+
+        let found = online_identifiers.contains(runner_label);
+        if self.runner_cache_ttl_ms > 0
+            && let Ok(mut guard) = self.runner_cache.lock()
+        {
+            guard.insert(
+                repo.to_owned(),
+                RunnerSnapshot {
+                    fetched_at_ms: now_ms,
+                    online_identifiers,
+                    complete,
+                    capped_by_budget,
+                },
+            );
+        }
+        Ok(found)
     }
 
     fn dispatch_workflow(
@@ -398,6 +933,10 @@ impl GitHubActionsTransport for GhCliActionsTransport {
         let endpoint = format!("repos/{repo}/actions/runs/{run_id}/cancel");
         let _ = self.api_post(&endpoint, None, dispatch)?;
         Ok(())
+    }
+
+    fn sleep_for_poll(&self, delay: Duration) {
+        (self.sleep_hook)(delay);
     }
 }
 
@@ -503,11 +1042,22 @@ impl From<StoreError> for DispatchError {
 pub struct GitHubActionsDispatcher<'a, T: GitHubActionsTransport> {
     store: &'a mut SqliteStore,
     transport: &'a T,
+    poll_policy: PollPolicy,
 }
 
 impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
     pub fn new(store: &'a mut SqliteStore, transport: &'a T) -> Self {
-        Self { store, transport }
+        Self {
+            store,
+            transport,
+            poll_policy: PollPolicy::default(),
+        }
+    }
+
+    /// Configure the [`PollPolicy`] used by [`Self::follow_and_bind`].
+    pub fn with_poll_policy(mut self, poll_policy: PollPolicy) -> Self {
+        self.poll_policy = poll_policy;
+        self
     }
 
     /// Dispatch a workflow run through [`ActionPipeline`], passing `inputs.runner`
@@ -816,16 +1366,56 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         max_polls: usize,
         now_ms: i64,
     ) -> Result<FollowedRunOutcome, DispatchError> {
+        let poll_policy = self.poll_policy;
+        let transport = self.transport;
+        self.follow_and_bind_with_policy(
+            dispatch_id,
+            policy,
+            max_polls,
+            &poll_policy,
+            now_ms,
+            |delay| transport.sleep_for_poll(delay),
+        )
+    }
+
+    /// Follow a dispatched run using an explicit [`PollPolicy`] and deterministic
+    /// sleep hook (advancing simulated time by each wait interval).
+    pub fn follow_and_bind_with_policy(
+        &mut self,
+        dispatch_id: &str,
+        policy: &EvidenceBindingPolicy,
+        max_polls: usize,
+        poll_policy: &PollPolicy,
+        now_ms: i64,
+        mut sleep: impl FnMut(Duration),
+    ) -> Result<FollowedRunOutcome, DispatchError> {
         let mut record = self.store.get_dispatched_run(dispatch_id)?.ok_or_else(|| {
             DispatchError::InvalidInput(format!("unknown dispatch {dispatch_id}"))
         })?;
         let polls = max_polls.max(1);
+        let budget_key = RateBudgetKey::new(
+            "github",
+            self.transport.instance(),
+            self.transport.account(),
+        );
+        let mut current_ms = now_ms;
+
         let run_id = if let Some(id) = record.github_run_id {
             id
         } else {
             let empty = HashSet::new();
             let mut found = None;
-            for _ in 0..polls {
+            for attempt in 0..polls {
+                let mut budget = RateBudget::load_or_default(self.store, &budget_key, current_ms)?;
+                if !budget.can_spend_for(1, poll_policy.request_priority, current_ms) {
+                    record.updated_at_ms = current_ms;
+                    self.store.upsert_dispatched_run(&record)?;
+                    return Err(DispatchError::Transport(rate_limited_from_budget(
+                        &budget,
+                        poll_policy.request_priority,
+                        current_ms,
+                    )));
+                }
                 if let Some(run) = find_dispatched_run(
                     self.transport,
                     &record.repository,
@@ -837,6 +1427,26 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                     found = Some(run.id);
                     break;
                 }
+                if attempt + 1 < polls {
+                    let mut budget =
+                        RateBudget::load_or_default(self.store, &budget_key, current_ms)?;
+                    let delay_ms = poll_policy.delay_ms(attempt, budget.slowdown_factor());
+                    let next_ms =
+                        current_ms.saturating_add(i64::try_from(delay_ms).unwrap_or(i64::MAX));
+                    if !budget.can_spend_for(1, poll_policy.request_priority, next_ms) {
+                        record.updated_at_ms = current_ms;
+                        self.store.upsert_dispatched_run(&record)?;
+                        return Err(DispatchError::Transport(rate_limited_from_budget(
+                            &budget,
+                            poll_policy.request_priority,
+                            current_ms,
+                        )));
+                    }
+                    if delay_ms > 0 {
+                        sleep(Duration::from_millis(delay_ms));
+                        current_ms = next_ms;
+                    }
+                }
             }
             let Some(id) = found else {
                 return Err(DispatchError::RunNotCompleted {
@@ -845,26 +1455,75 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 });
             };
             record.github_run_id = Some(id);
-            record.updated_at_ms = now_ms;
+            record.updated_at_ms = current_ms;
             self.store.upsert_dispatched_run(&record)?;
             id
         };
 
-        let mut latest_run = self
-            .transport
-            .get_workflow_run(&record.repository, run_id)?;
-        for _ in 1..polls {
-            if latest_run.is_terminal() {
+        let mut latest_run: Option<WorkflowRunSummary> = None;
+        for attempt in 0..polls {
+            let mut budget = RateBudget::load_or_default(self.store, &budget_key, current_ms)?;
+            if !budget.can_spend_for(1, poll_policy.request_priority, current_ms) {
+                if let Some(ref run) = latest_run {
+                    record.status = run.status.clone();
+                }
+                record.updated_at_ms = current_ms;
+                self.store.upsert_dispatched_run(&record)?;
+                return Err(DispatchError::Transport(rate_limited_from_budget(
+                    &budget,
+                    poll_policy.request_priority,
+                    current_ms,
+                )));
+            }
+            let run = match self.transport.get_workflow_run(&record.repository, run_id) {
+                Ok(run) => run,
+                Err(err @ TransportError::RateLimited { .. }) => {
+                    if let Some(ref prev) = latest_run {
+                        record.status = prev.status.clone();
+                    }
+                    record.updated_at_ms = current_ms;
+                    self.store.upsert_dispatched_run(&record)?;
+                    return Err(DispatchError::Transport(err));
+                }
+                Err(err) => return Err(DispatchError::Transport(err)),
+            };
+            let is_terminal = run.is_terminal();
+            latest_run = Some(run);
+            if is_terminal {
                 break;
             }
-            latest_run = self
-                .transport
-                .get_workflow_run(&record.repository, run_id)?;
+            if attempt + 1 < polls {
+                let mut budget = RateBudget::load_or_default(self.store, &budget_key, current_ms)?;
+                let delay_ms = poll_policy.delay_ms(attempt, budget.slowdown_factor());
+                let next_ms =
+                    current_ms.saturating_add(i64::try_from(delay_ms).unwrap_or(i64::MAX));
+                if !budget.can_spend_for(1, poll_policy.request_priority, next_ms) {
+                    if let Some(ref run) = latest_run {
+                        record.status = run.status.clone();
+                    }
+                    record.updated_at_ms = current_ms;
+                    self.store.upsert_dispatched_run(&record)?;
+                    return Err(DispatchError::Transport(rate_limited_from_budget(
+                        &budget,
+                        poll_policy.request_priority,
+                        current_ms,
+                    )));
+                }
+                if delay_ms > 0 {
+                    sleep(Duration::from_millis(delay_ms));
+                    current_ms = next_ms;
+                }
+            }
         }
+
+        let latest_run = latest_run.ok_or_else(|| DispatchError::RunNotCompleted {
+            run_id,
+            status: record.status.clone(),
+        })?;
 
         if !latest_run.is_terminal() {
             record.status = latest_run.status.clone();
-            record.updated_at_ms = now_ms;
+            record.updated_at_ms = current_ms;
             self.store.upsert_dispatched_run(&record)?;
             return Err(DispatchError::RunNotCompleted {
                 run_id,
@@ -932,7 +1591,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         record.conclusion = latest_run.conclusion.clone();
         record.duration_secs = duration_secs;
         record.minutes_used = minutes_used;
-        record.updated_at_ms = now_ms;
+        record.updated_at_ms = current_ms;
         self.store.upsert_dispatched_run(&record)?;
 
         Ok(FollowedRunOutcome {
@@ -1380,4 +2039,687 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+fn runner_scan_page_cap(budget: &RateBudget, priority: RequestPriority) -> usize {
+    let slowdown_cap = match budget.slowdown_factor() {
+        1 => RUNNER_MAX_PAGES_HEALTHY,
+        2 => RUNNER_MAX_PAGES_SLOWDOWN_2X,
+        _ => RUNNER_MAX_PAGES_SLOWDOWN_4X,
+    };
+    let local_headroom = budget
+        .hourly_limit()
+        .saturating_sub(budget.reserve_floor(priority))
+        .saturating_sub(budget.spent()) as usize;
+    let remote_headroom = budget
+        .last_remaining()
+        .map(|rem| rem.saturating_sub(budget.remote_floor_for(priority)) as usize)
+        .unwrap_or(usize::MAX);
+    slowdown_cap.min(local_headroom).min(remote_headroom).max(1)
+}
+
+fn rate_limited_from_budget(
+    budget: &RateBudget,
+    priority: RequestPriority,
+    now_ms: i64,
+) -> TransportError {
+    let remote_gated = budget.is_remote_gated(1, priority);
+    let remaining = if remote_gated {
+        budget.last_remaining().unwrap_or(0)
+    } else {
+        budget.remaining_budget()
+    };
+    let retry_after_secs = budget.reset_at_ms().and_then(|reset_ms| {
+        if reset_ms > now_ms {
+            let diff_ms = reset_ms.saturating_sub(now_ms);
+            u64::try_from((diff_ms.saturating_add(999)) / 1_000).ok()
+        } else {
+            None
+        }
+    });
+    let message = if remote_gated {
+        format!(
+            "GitHub remote rate-limit remaining ({remaining}) reached safety floor ({})",
+            budget.remote_floor_for(priority)
+        )
+    } else {
+        format!(
+            "local hourly GitHub API budget exhausted ({}/{} spent)",
+            budget.spent(),
+            budget.hourly_limit()
+        )
+    };
+    TransportError::RateLimited {
+        remaining,
+        reset_at: budget.reset_at_raw().map(str::to_owned),
+        retry_after_secs,
+        message,
+    }
+}
+
+fn rate_limited_from_headers(
+    method: &str,
+    endpoint: &str,
+    headers: &ParsedRateLimitHeaders,
+) -> TransportError {
+    let status_note = headers
+        .status_code
+        .map(|code| format!(" (HTTP {code})"))
+        .unwrap_or_default();
+    TransportError::RateLimited {
+        remaining: headers.remaining.unwrap_or(0),
+        reset_at: headers.reset_at.clone(),
+        retry_after_secs: headers.retry_after_secs,
+        message: format!("GitHub API rate limit exceeded on {method} {endpoint}{status_note}"),
+    }
+}
+
+fn format_safe_http_failure(method: &str, endpoint: &str, status_code: Option<u16>) -> String {
+    match status_code {
+        Some(code) => format!("gh api {method} {endpoint} failed (HTTP {code})"),
+        None => format!("gh api {method} {endpoint} failed"),
+    }
+}
+
+fn is_offline_stderr(stderr: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    [
+        "no such host",
+        "could not resolve",
+        "network is unreachable",
+        "connection refused",
+        "i/o timeout",
+        "temporary failure in name resolution",
+        "dial tcp",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn find_header_separator(bytes: &[u8]) -> Option<(usize, usize)> {
+    for idx in 0..bytes.len() {
+        if bytes[idx..].starts_with(b"\r\n\r\n") {
+            return Some((idx, 4));
+        }
+        if bytes[idx..].starts_with(b"\n\n") {
+            return Some((idx, 2));
+        }
+    }
+    None
+}
+
+fn parse_status_line(line: &str) -> Option<u16> {
+    let mut parts = line.split_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse::<u16>().ok()
+}
+
+fn parse_gh_api_response<'a>(
+    stdout: &'a [u8],
+    stderr: &[u8],
+    now_ms: i64,
+) -> (ParsedRateLimitHeaders, &'a [u8], bool) {
+    let mut headers = ParsedRateLimitHeaders::default();
+    let mut body = stdout;
+
+    while body.starts_with(b"HTTP/") {
+        let Some((sep_idx, sep_len)) = find_header_separator(body) else {
+            break;
+        };
+        let header_block = String::from_utf8_lossy(&body[..sep_idx]);
+        let mut lines = header_block.lines();
+        let status_code = lines.next().and_then(parse_status_line);
+
+        let mut block_headers = ParsedRateLimitHeaders {
+            status_code,
+            ..ParsedRateLimitHeaders::default()
+        };
+        for line in lines {
+            let Some((raw_name, raw_value)) = line.split_once(':') else {
+                continue;
+            };
+            let name = raw_name.trim().to_ascii_lowercase();
+            let value = raw_value.trim();
+            match name.as_str() {
+                "x-ratelimit-remaining" => {
+                    if let Ok(val) = value.parse::<u32>() {
+                        block_headers.remaining = Some(val);
+                    }
+                }
+                "x-ratelimit-limit" => {
+                    if let Ok(val) = value.parse::<u32>() {
+                        block_headers.limit = Some(val);
+                    }
+                }
+                "x-ratelimit-reset" => {
+                    if let Ok(epoch_secs) = value.parse::<i64>() {
+                        block_headers.reset_at = format_unix_secs_rfc3339(epoch_secs);
+                    } else if parse_rfc3339_ms(value).is_some() {
+                        block_headers.reset_at = Some(value.to_owned());
+                    }
+                }
+                "retry-after" => {
+                    if let Ok(secs) = value.parse::<u64>() {
+                        block_headers.retry_after_secs = Some(secs);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let next_body = &body[sep_idx + sep_len..];
+        headers = block_headers;
+        body = next_body;
+
+        let is_intermediate = matches!(status_code, Some(100 | 301 | 302 | 303 | 307 | 308));
+        if !(is_intermediate && body.starts_with(b"HTTP/")) {
+            break;
+        }
+    }
+
+    let stderr_lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if headers.status_code.is_none() {
+        if stderr_lower.contains("http 429") {
+            headers.status_code = Some(429);
+        } else if stderr_lower.contains("http 403") {
+            headers.status_code = Some(403);
+        }
+    }
+    if headers.retry_after_secs.is_none()
+        && let Some(pos) = stderr_lower.find("retry-after:")
+    {
+        let tail = stderr_lower[pos + "retry-after:".len()..].trim_start();
+        let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(secs) = digits.parse::<u64>() {
+            headers.retry_after_secs = Some(secs);
+        }
+    }
+    if headers.reset_at.is_none()
+        && let Some(secs) = headers.retry_after_secs
+    {
+        let reset_secs = now_ms
+            .div_euclid(1_000)
+            .saturating_add(i64::try_from(secs).unwrap_or(i64::MAX));
+        headers.reset_at = format_unix_secs_rfc3339(reset_secs);
+    }
+
+    let body_lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    let mentions_rate_limit = [
+        "rate limit",
+        "secondary rate limit",
+        "abuse detection",
+        "too many requests",
+    ]
+    .iter()
+    .any(|needle| body_lower.contains(needle) || stderr_lower.contains(needle));
+
+    let is_rate_limited = match headers.status_code {
+        Some(429) => true,
+        Some(403) => {
+            headers.remaining == Some(0)
+                || headers.retry_after_secs.is_some()
+                || mentions_rate_limit
+        }
+        _ => false,
+    };
+
+    (headers, body, is_rate_limited)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::fs;
+    use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+
+    use forge_core::account::AccountId;
+    use forge_store::profile::Profile;
+
+    use super::*;
+    use crate::model::DEFAULT_HOURLY_BUDGET;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Default)]
+    struct MemoryBudgetStore {
+        rows: HashMap<RateBudgetKey, RateBudgetState>,
+    }
+
+    impl RateBudgetStore for MemoryBudgetStore {
+        type Error = String;
+
+        fn load_budget(&self, key: &RateBudgetKey) -> Result<Option<RateBudgetState>, Self::Error> {
+            Ok(self.rows.get(key).cloned())
+        }
+
+        fn save_budget(
+            &mut self,
+            key: &RateBudgetKey,
+            state: &RateBudgetState,
+            _updated_at_ms: i64,
+        ) -> Result<(), Self::Error> {
+            self.rows.insert(key.clone(), state.clone());
+            Ok(())
+        }
+    }
+
+    struct TestProfileHarness {
+        root: PathBuf,
+        transport: Option<GhCliTransport>,
+    }
+
+    impl TestProfileHarness {
+        fn new(name: &str, repo: &str) -> Self {
+            let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "sup-gh-actions-unit-{name}-{}-{id}",
+                std::process::id()
+            ));
+            let profile = Profile::new(&root, "work").unwrap();
+            let account = AccountId::new("github", "github.com", "42").unwrap();
+            let mut store = SqliteStore::open(profile.database()).unwrap();
+            store.activate_account(&account).unwrap();
+            store.bind_repository(repo, &account).unwrap();
+            drop(store);
+            let transport = GhCliTransport::new(profile, account).unwrap();
+            Self {
+                root,
+                transport: Some(transport),
+            }
+        }
+
+        fn take_transport(&mut self) -> GhCliTransport {
+            self.transport.take().expect("transport already taken")
+        }
+    }
+
+    impl Drop for TestProfileHarness {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn http_response(status: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
+        let mut out = format!("HTTP/2.0 {status}\r\n");
+        for (k, v) in headers {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        out.push_str("\r\n");
+        out.push_str(body);
+        out.into_bytes()
+    }
+
+    #[test]
+    fn parses_ratelimit_and_retry_after_headers_without_leaking_tokens() {
+        let now_ms = 1_735_640_000_000i64;
+        let reset_secs = 1_735_643_600i64;
+        let stdout = http_response(
+            "200 OK",
+            &[
+                ("X-RateLimit-Limit", "5000"),
+                ("X-RateLimit-Remaining", "4987"),
+                ("X-RateLimit-Reset", &reset_secs.to_string()),
+                ("Authorization", "Bearer ghp_super_secret_token_12345"),
+            ],
+            r#"{"ok":true}"#,
+        );
+        let (headers, body, rate_limited) = parse_gh_api_response(&stdout, b"", now_ms);
+        assert!(!rate_limited);
+        assert_eq!(headers.status_code, Some(200));
+        assert_eq!(headers.limit, Some(5000));
+        assert_eq!(headers.remaining, Some(4987));
+        assert_eq!(
+            headers.reset_at.as_deref(),
+            format_unix_secs_rfc3339(reset_secs).as_deref()
+        );
+        assert_eq!(body, br#"{"ok":true}"#);
+
+        // HTTP 429 with Retry-After and secret in stderr must produce a safe RateLimited error.
+        let stdout_429 = http_response(
+            "429 Too Many Requests",
+            &[("Retry-After", "60"), ("X-RateLimit-Remaining", "0")],
+            r#"{"message":"secondary rate limit"}"#,
+        );
+        let stderr_429 = b"gh: HTTP 429 token=ghp_super_secret_token_12345";
+        let (h429, _, rl429) = parse_gh_api_response(&stdout_429, stderr_429, now_ms);
+        assert!(rl429);
+        assert_eq!(h429.status_code, Some(429));
+        assert_eq!(h429.retry_after_secs, Some(60));
+        assert_eq!(
+            h429.reset_at.as_deref(),
+            format_unix_secs_rfc3339(now_ms / 1_000 + 60).as_deref()
+        );
+        let err = rate_limited_from_headers("GET", "repos/org/repo/actions/runs/1", &h429);
+        let msg = err.to_string();
+        assert!(!msg.contains("ghp_super_secret_token_12345"));
+
+        // Non-rate-limit HTTP 403 must not be misclassified as rate-limited.
+        let stdout_403 = http_response(
+            "403 Forbidden",
+            &[("X-RateLimit-Remaining", "4990")],
+            r#"{"message":"Resource not accessible by integration"}"#,
+        );
+        let (_, _, rl403) = parse_gh_api_response(&stdout_403, b"HTTP 403 Forbidden", now_ms);
+        assert!(!rl403);
+    }
+
+    #[test]
+    fn transport_updates_rate_budget_from_headers_and_returns_rate_limited_on_exhaustion() {
+        let repo = "Ordinality-Labs/ordinality";
+        let mut harness = TestProfileHarness::new("budget-headers", repo);
+        let now = Arc::new(AtomicI64::new(1_735_640_000_000));
+        let reset_secs = 1_735_643_600i64;
+        let budget_store = Arc::new(Mutex::new(MemoryBudgetStore::default()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mode = Arc::new(Mutex::new("ok".to_owned()));
+
+        let calls_clone = calls.clone();
+        let mode_clone = mode.clone();
+        let runner: TestApiRunner = Arc::new(move |method, endpoint, _body| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            if endpoint == "user" {
+                return Ok((
+                    true,
+                    http_response(
+                        "200 OK",
+                        &[
+                            ("X-RateLimit-Limit", "5000"),
+                            ("X-RateLimit-Remaining", "4999"),
+                            ("X-RateLimit-Reset", &reset_secs.to_string()),
+                        ],
+                        r#"{"id":42,"login":"bot"}"#,
+                    ),
+                    Vec::new(),
+                ));
+            }
+            let current_mode = mode_clone.lock().unwrap().clone();
+            match current_mode.as_str() {
+                "ok" => Ok((
+                    true,
+                    http_response(
+                        "200 OK",
+                        &[
+                            ("X-RateLimit-Limit", "5000"),
+                            ("X-RateLimit-Remaining", "4990"),
+                            ("X-RateLimit-Reset", &reset_secs.to_string()),
+                        ],
+                        r#"{"id":77,"event":"workflow_dispatch","head_sha":"abc","status":"completed","conclusion":"success","run_attempt":1,"created_at":"2025-01-01T00:00:00Z"}"#,
+                    ),
+                    Vec::new(),
+                )),
+                "http429" => Ok((
+                    false,
+                    http_response(
+                        "429 Too Many Requests",
+                        &[("Retry-After", "45"), ("X-RateLimit-Remaining", "0")],
+                        r#"{"message":"You have exceeded a secondary rate limit"}"#,
+                    ),
+                    b"gh: API rate limit exceeded (HTTP 429)".to_vec(),
+                )),
+                other => panic!("unexpected mode {other} on {method} {endpoint}"),
+            }
+        });
+
+        let clock_ref = now.clone();
+        let transport = GhCliActionsTransport::new(harness.take_transport())
+            .with_budget_store(budget_store.clone())
+            .with_clock(Arc::new(move || clock_ref.load(Ordering::SeqCst)))
+            .with_test_runner(runner);
+
+        // First call: verify_login ("user") + get_workflow_run => 2 points spent.
+        let run = transport.get_workflow_run(repo, 77).unwrap();
+        assert_eq!(run.id, 77);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let key = RateBudgetKey::new("github", "github.com", "github:github.com:42");
+        let saved = budget_store
+            .lock()
+            .unwrap()
+            .load_budget(&key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.spent, 2);
+        assert_eq!(saved.last_remaining, Some(4990));
+        assert_eq!(saved.remote_limit, Some(5000));
+        assert_eq!(
+            saved.reset_at_raw.as_deref(),
+            format_unix_secs_rfc3339(reset_secs).as_deref()
+        );
+
+        // HTTP 429 returns structured TransportError::RateLimited and marks remote exhausted.
+        *mode.lock().unwrap() = "http429".to_owned();
+        let err = transport.get_workflow_run(repo, 77).unwrap_err();
+        match err {
+            TransportError::RateLimited {
+                remaining,
+                retry_after_secs,
+                reset_at,
+                ..
+            } => {
+                assert_eq!(remaining, 0);
+                assert_eq!(retry_after_secs, Some(45));
+                assert!(reset_at.is_some());
+            }
+            other => panic!("expected TransportError::RateLimited, got {other:?}"),
+        }
+        let calls_after_429 = calls.load(Ordering::SeqCst);
+
+        // Subsequent call while still inside the Retry-After window is blocked locally
+        // without invoking gh api again.
+        let blocked = transport.get_workflow_run(repo, 77).unwrap_err();
+        assert!(matches!(blocked, TransportError::RateLimited { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), calls_after_429);
+    }
+
+    #[test]
+    fn caches_verify_login_and_runner_availability_within_ttl_windows() {
+        let repo = "Ordinality-Labs/ordinality";
+        let mut harness = TestProfileHarness::new("ttl-caches", repo);
+        let now = Arc::new(AtomicI64::new(1_735_640_000_000));
+        let budget_store = Arc::new(Mutex::new(MemoryBudgetStore::default()));
+        let user_calls = Arc::new(AtomicUsize::new(0));
+        let runner_calls = Arc::new(AtomicUsize::new(0));
+
+        let user_calls_c = user_calls.clone();
+        let runner_calls_c = runner_calls.clone();
+        let runner: TestApiRunner = Arc::new(move |_method, endpoint, _body| {
+            if endpoint == "user" {
+                user_calls_c.fetch_add(1, Ordering::SeqCst);
+                return Ok((
+                    true,
+                    http_response(
+                        "200 OK",
+                        &[("X-RateLimit-Remaining", "4990")],
+                        r#"{"id":42,"login":"bot"}"#,
+                    ),
+                    Vec::new(),
+                ));
+            }
+            if endpoint.starts_with("repos/Ordinality-Labs/ordinality/actions/runners") {
+                runner_calls_c.fetch_add(1, Ordering::SeqCst);
+                return Ok((
+                    true,
+                    http_response(
+                        "200 OK",
+                        &[("X-RateLimit-Remaining", "4989")],
+                        r#"{"runners":[{"name":"ord-local-01","status":"online","labels":[{"name":"ord-local"}]}]}"#,
+                    ),
+                    Vec::new(),
+                ));
+            }
+            panic!("unexpected endpoint {endpoint}");
+        });
+
+        let clock_ref = now.clone();
+        let transport = GhCliActionsTransport::new(harness.take_transport())
+            .with_budget_store(budget_store)
+            .with_clock(Arc::new(move || clock_ref.load(Ordering::SeqCst)))
+            .with_login_cache_ttl_ms(60_000)
+            .with_runner_cache_ttl_ms(30_000)
+            .with_test_runner(runner);
+
+        // First check populates both verify_login cache and runner snapshot cache.
+        assert!(transport.is_runner_available(repo, "ord-local").unwrap());
+        assert_eq!(user_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(runner_calls.load(Ordering::SeqCst), 1);
+
+        // Consecutive checks within TTL reuse both caches (0 new API calls).
+        now.fetch_add(10_000, Ordering::SeqCst);
+        assert!(transport.is_runner_available(repo, "ord-local").unwrap());
+        assert!(
+            !transport
+                .is_runner_available(repo, "offline-runner")
+                .unwrap()
+        );
+        assert_eq!(user_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(runner_calls.load(Ordering::SeqCst), 1);
+
+        // After runner TTL (30s) expires but before login TTL (60s) expires:
+        // runner snapshot refreshes, verify_login stays cached.
+        now.fetch_add(25_000, Ordering::SeqCst);
+        assert!(transport.is_runner_available(repo, "ord-local").unwrap());
+        assert_eq!(user_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(runner_calls.load(Ordering::SeqCst), 2);
+
+        // After login TTL (60s) expires: verify_login refreshes too.
+        now.fetch_add(30_000, Ordering::SeqCst);
+        assert!(transport.is_runner_available(repo, "ord-local").unwrap());
+        assert_eq!(user_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(runner_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn is_runner_available_refuses_below_safety_floor_and_caps_multipage_scans_when_low() {
+        let repo = "Ordinality-Labs/ordinality";
+        let now_ms = 1_735_640_000_000i64;
+        let key = RateBudgetKey::new("github", "github.com", "github:github.com:42");
+
+        // Case 1: Remote quota at or below background safety floor (500) -> refused with 0 runner calls.
+        {
+            let mut harness = TestProfileHarness::new("runner-refuse-floor", repo);
+            let mut budget = RateBudget::new(DEFAULT_HOURLY_BUDGET, now_ms);
+            budget.record(
+                &RateLimitSnapshot {
+                    cost: 10,
+                    remaining: 500,
+                    limit: 5_000,
+                    reset_at: format_unix_secs_rfc3339(now_ms / 1_000 + 1800),
+                },
+                now_ms,
+            );
+            let mut mem = MemoryBudgetStore::default();
+            budget.persist(&mut mem, &key, now_ms).unwrap();
+            let budget_store = Arc::new(Mutex::new(mem));
+            let runner_calls = Arc::new(AtomicUsize::new(0));
+            let runner_calls_c = runner_calls.clone();
+
+            let runner: TestApiRunner = Arc::new(move |_m, endpoint, _b| {
+                if endpoint.contains("/actions/runners") {
+                    runner_calls_c.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok((
+                    true,
+                    http_response("200 OK", &[], r#"{"id":42,"runners":[]}"#),
+                    Vec::new(),
+                ))
+            });
+
+            let transport = GhCliActionsTransport::new(harness.take_transport())
+                .with_budget_store(budget_store)
+                .with_clock(Arc::new(move || now_ms))
+                .with_test_runner(runner);
+
+            let err = transport
+                .is_runner_available(repo, "ord-local")
+                .unwrap_err();
+            assert!(matches!(err, TransportError::RateLimited { .. }));
+            assert_eq!(runner_calls.load(Ordering::SeqCst), 0);
+        }
+
+        // Case 2: Low local budget (24% remaining -> slowdown_factor == 2) caps multi-page scan
+        // to at most RUNNER_MAX_PAGES_SLOWDOWN_2X (2) pages instead of scanning 50 pages.
+        {
+            let mut harness = TestProfileHarness::new("runner-cap-low", repo);
+            let mut budget = RateBudget::new(DEFAULT_HOURLY_BUDGET, now_ms);
+            budget.record(
+                &RateLimitSnapshot {
+                    cost: 760,
+                    remaining: 4_000,
+                    limit: 5_000,
+                    reset_at: format_unix_secs_rfc3339(now_ms / 1_000 + 1800),
+                },
+                now_ms,
+            );
+            assert_eq!(budget.slowdown_factor(), 2);
+            let mut mem = MemoryBudgetStore::default();
+            budget.persist(&mut mem, &key, now_ms).unwrap();
+            let budget_store = Arc::new(Mutex::new(mem));
+
+            let full_page_runners: Vec<Value> = (0..RUNNER_PER_PAGE)
+                .map(|i| {
+                    json!({
+                        "name": format!("other-runner-{i}"),
+                        "status": "online",
+                        "labels": [{"name": "other"}]
+                    })
+                })
+                .collect();
+            let full_page_body = json!({ "runners": full_page_runners }).to_string();
+
+            let runner_pages = Arc::new(AtomicUsize::new(0));
+            let runner_pages_c = runner_pages.clone();
+            let runner: TestApiRunner = Arc::new(move |_m, endpoint, _b| {
+                if endpoint == "user" {
+                    return Ok((
+                        true,
+                        http_response(
+                            "200 OK",
+                            &[("X-RateLimit-Remaining", "3999")],
+                            r#"{"id":42,"login":"bot"}"#,
+                        ),
+                        Vec::new(),
+                    ));
+                }
+                runner_pages_c.fetch_add(1, Ordering::SeqCst);
+                Ok((
+                    true,
+                    http_response(
+                        "200 OK",
+                        &[("X-RateLimit-Remaining", "3990")],
+                        &full_page_body,
+                    ),
+                    Vec::new(),
+                ))
+            });
+
+            let transport = GhCliActionsTransport::new(harness.take_transport())
+                .with_budget_store(budget_store)
+                .with_clock(Arc::new(move || now_ms))
+                .with_test_runner(runner);
+
+            assert!(
+                !transport
+                    .is_runner_available(repo, "missing-label")
+                    .unwrap()
+            );
+            assert_eq!(
+                runner_pages.load(Ordering::SeqCst),
+                RUNNER_MAX_PAGES_SLOWDOWN_2X
+            );
+
+            // Second lookup within TTL reuses the capped snapshot (0 extra pages).
+            assert!(
+                !transport
+                    .is_runner_available(repo, "another-missing")
+                    .unwrap()
+            );
+            assert_eq!(
+                runner_pages.load(Ordering::SeqCst),
+                RUNNER_MAX_PAGES_SLOWDOWN_2X
+            );
+        }
+    }
 }

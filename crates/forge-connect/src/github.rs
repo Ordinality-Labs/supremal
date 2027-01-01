@@ -324,6 +324,10 @@ impl GhCliTransport {
         &self.account
     }
 
+    pub(crate) fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
     pub(crate) fn command(&self, args: &[&str]) -> Result<Command, TransportError> {
         let mut command = Command::new(&self.executable);
         command.args(args);
@@ -412,7 +416,7 @@ impl GhCliTransport {
         Ok(())
     }
 
-    fn require_active(&self) -> Result<(), TransportError> {
+    pub(crate) fn require_active(&self) -> Result<(), TransportError> {
         if !self
             .store()?
             .is_account_active(&self.account)
@@ -2230,6 +2234,17 @@ pub(crate) fn outcome_from_transport<T>(err: TransportError, now_ms: i64) -> Fet
         },
         TransportError::Failed(msg) => FetchOutcome::Denied {
             message: msg,
+            fetched_at_ms: now_ms,
+        },
+        TransportError::RateLimited {
+            remaining,
+            reset_at,
+            message,
+            ..
+        } => FetchOutcome::RateLimited {
+            remaining,
+            reset_at,
+            message,
             fetched_at_ms: now_ms,
         },
     }

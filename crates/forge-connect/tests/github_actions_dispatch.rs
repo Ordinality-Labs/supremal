@@ -1025,3 +1025,234 @@ fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
         assert_eq!(followed.bound_results.len(), 1);
     }
 }
+
+#[test]
+fn follow_and_bind_sleeps_with_exponential_backoff_scaled_by_slowdown_factor() {
+    use std::time::Duration;
+
+    use forge_connect::github_actions::PollPolicy;
+    use forge_connect::{
+        DEFAULT_HOURLY_BUDGET, RateBudget, RateBudgetKey, RateLimitSnapshot, RequestPriority,
+        format_unix_secs_rfc3339,
+    };
+
+    let policy = EvidenceBindingPolicy {
+        workflow_digest: WORKFLOW_DIGEST.into(),
+        base_sha: BASE_SHA.into(),
+        reporter: GITHUB_ACTIONS_REPORTER.into(),
+        reporter_trust: ReporterTrust::Trusted,
+        required_checks: vec!["check (linux)".into()],
+    };
+    let budget_key = RateBudgetKey::new("github", "github.com", "github:github.com:42");
+
+    let run_case = |name: &str, spent: u32, priority: RequestPriority| -> Vec<u64> {
+        let mut temp = TempStore::new(name);
+        create_grant(
+            &mut temp.store,
+            "grant-dispatch",
+            vec![ActionKind::DispatchJob],
+        );
+
+        let transport = FakeGitHubActions::new();
+        transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9501)));
+        transport.set_run_progression(
+            9501,
+            vec![
+                WorkflowRunSummary {
+                    id: 9501,
+                    event: "workflow_dispatch".into(),
+                    head_sha: HEAD_SHA.into(),
+                    status: "queued".into(),
+                    conclusion: None,
+                    run_attempt: 1,
+                    created_at_ms: NOW + 10,
+                    started_at_ms: None,
+                    updated_at_ms: Some(NOW + 10),
+                },
+                WorkflowRunSummary {
+                    id: 9501,
+                    event: "workflow_dispatch".into(),
+                    head_sha: HEAD_SHA.into(),
+                    status: "in_progress".into(),
+                    conclusion: None,
+                    run_attempt: 1,
+                    created_at_ms: NOW + 10,
+                    started_at_ms: Some(NOW + 1_000),
+                    updated_at_ms: Some(NOW + 10_000),
+                },
+                WorkflowRunSummary {
+                    id: 9501,
+                    event: "workflow_dispatch".into(),
+                    head_sha: HEAD_SHA.into(),
+                    status: "in_progress".into(),
+                    conclusion: None,
+                    run_attempt: 1,
+                    created_at_ms: NOW + 10,
+                    started_at_ms: Some(NOW + 1_000),
+                    updated_at_ms: Some(NOW + 20_000),
+                },
+                WorkflowRunSummary {
+                    id: 9501,
+                    event: "workflow_dispatch".into(),
+                    head_sha: HEAD_SHA.into(),
+                    status: "completed".into(),
+                    conclusion: Some("success".into()),
+                    run_attempt: 1,
+                    created_at_ms: NOW + 10,
+                    started_at_ms: Some(NOW + 1_000),
+                    updated_at_ms: Some(NOW + 61_000),
+                },
+            ],
+        );
+        transport.set_jobs(
+            9501,
+            vec![WorkflowJobSummary {
+                id: 601,
+                name: "check (linux)".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                runner_name: Some("ord-local-01".into()),
+                labels: vec!["ord-local".into()],
+                started_at_ms: Some(NOW + 1_000),
+                completed_at_ms: Some(NOW + 61_000),
+            }],
+        );
+
+        let req = sample_request("dispatch-backoff", Some("grant-dispatch"));
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req).unwrap();
+
+        let mut budget = RateBudget::new(DEFAULT_HOURLY_BUDGET, NOW);
+        budget.record(
+            &RateLimitSnapshot {
+                cost: spent,
+                remaining: 4_000,
+                limit: 5_000,
+                reset_at: format_unix_secs_rfc3339(NOW / 1_000 + 3_600),
+            },
+            NOW,
+        );
+        budget.persist(&mut temp.store, &budget_key, NOW).unwrap();
+
+        let poll_policy = PollPolicy {
+            initial_backoff_ms: 1_000,
+            max_backoff_ms: 3_000,
+            backoff_multiplier: 2,
+            request_priority: priority,
+        };
+        let mut sleeps_ms = Vec::new();
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let followed = dispatcher
+            .follow_and_bind_with_policy(
+                "dispatch-backoff",
+                &policy,
+                5,
+                &poll_policy,
+                NOW + 70_000,
+                |d: Duration| sleeps_ms.push(d.as_millis() as u64),
+            )
+            .unwrap();
+        assert_eq!(followed.record.status, "completed");
+        sleeps_ms
+    };
+
+    // slowdown_factor == 1 (10% spent -> 90% remaining)
+    assert_eq!(
+        run_case("backoff-1x", 100, RequestPriority::Background),
+        vec![1_000, 2_000, 3_000]
+    );
+    // slowdown_factor == 2 (76% spent -> 24% remaining)
+    assert_eq!(
+        run_case("backoff-2x", 760, RequestPriority::Background),
+        vec![2_000, 4_000, 6_000]
+    );
+    // slowdown_factor == 4 (91% spent -> 9% remaining, Foreground allowed down to 0)
+    assert_eq!(
+        run_case("backoff-4x", 910, RequestPriority::Foreground),
+        vec![4_000, 8_000, 12_000]
+    );
+}
+
+#[test]
+fn follow_and_bind_stops_cleanly_when_budget_exhausted_and_preserves_state() {
+    use std::time::Duration;
+
+    use forge_connect::github_actions::PollPolicy;
+    use forge_connect::{
+        DEFAULT_HOURLY_BUDGET, RateBudget, RateBudgetKey, RateLimitSnapshot, RequestPriority,
+        format_unix_secs_rfc3339,
+    };
+
+    let mut temp = TempStore::new("backoff-exhausted");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9601)));
+    let req = sample_request("dispatch-exhausted", Some("grant-dispatch"));
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req).unwrap();
+    }
+
+    // Exhaust local background budget (800/1000 spent hits the 20% foreground reserve).
+    let budget_key = RateBudgetKey::new("github", "github.com", "github:github.com:42");
+    let mut budget = RateBudget::new(DEFAULT_HOURLY_BUDGET, NOW);
+    budget.record(
+        &RateLimitSnapshot {
+            cost: 800,
+            remaining: 4_000,
+            limit: 5_000,
+            reset_at: format_unix_secs_rfc3339(NOW / 1_000 + 3_600),
+        },
+        NOW,
+    );
+    budget.persist(&mut temp.store, &budget_key, NOW).unwrap();
+
+    let policy = EvidenceBindingPolicy {
+        workflow_digest: WORKFLOW_DIGEST.into(),
+        base_sha: BASE_SHA.into(),
+        reporter: GITHUB_ACTIONS_REPORTER.into(),
+        reporter_trust: ReporterTrust::Trusted,
+        required_checks: vec!["check (linux)".into()],
+    };
+    let poll_policy = PollPolicy {
+        initial_backoff_ms: 1_000,
+        max_backoff_ms: 10_000,
+        backoff_multiplier: 2,
+        request_priority: RequestPriority::Background,
+    };
+
+    let mut sleeps = Vec::new();
+    let err = {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher
+            .follow_and_bind_with_policy(
+                "dispatch-exhausted",
+                &policy,
+                5,
+                &poll_policy,
+                NOW + 10_000,
+                |d: Duration| sleeps.push(d),
+            )
+            .unwrap_err()
+    };
+
+    assert!(matches!(
+        err,
+        DispatchError::Transport(TransportError::RateLimited { .. })
+    ));
+    assert!(sleeps.is_empty());
+
+    // Tracked run record is preserved for later follow-up.
+    let saved = temp
+        .store
+        .get_dispatched_run("dispatch-exhausted")
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.github_run_id, Some(9601));
+    assert_eq!(saved.status, "dispatched");
+}
