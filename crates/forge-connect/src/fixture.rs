@@ -9,11 +9,11 @@ use serde_json::Value;
 use crate::github::{
     contract_list_query, execute_scoped_graphql, valid_github_host, viewer_matches_account,
 };
+#[cfg(feature = "mergify")]
 use crate::mergify::{live_status_url, mergify_repository, record_live_status};
-use crate::{
-    ConnectorScope, DEFAULT_MERGIFY_API_VERSION, GraphQlTransport, ListChangedRequest,
-    MergifyHttpTransport,
-};
+use crate::{ConnectorScope, GraphQlTransport, ListChangedRequest};
+#[cfg(feature = "mergify")]
+use crate::{DEFAULT_MERGIFY_API_VERSION, MergifyHttpTransport};
 
 const REDACTED: &str = "[REDACTED]";
 const SENSITIVE_HEADERS: [&str; 4] = ["authorization", "cookie", "set-cookie", "x-api-key"];
@@ -171,6 +171,7 @@ pub fn record_github_fixture(
 }
 
 /// Record a Mergify live queue snapshot with a caller-provided read transport.
+#[cfg(feature = "mergify")]
 pub fn record_mergify_fixture(
     transport: &mut impl MergifyHttpTransport,
     scope: &ConnectorScope,
@@ -184,6 +185,7 @@ pub fn record_mergify_fixture(
 
 /// Record the same snapshot over HTTPS using a queue-read key. The credential
 /// is not placed in the command line, fixture, or diagnostic output.
+#[cfg(feature = "mergify")]
 pub fn record_mergify_fixture_with_key(
     key: &str,
     scope: &ConnectorScope,
@@ -194,12 +196,14 @@ pub fn record_mergify_fixture_with_key(
     clean_mergify_response(&raw, Some(key))
 }
 
+#[cfg(feature = "mergify")]
 fn fixture_mergify_repository(scope: &ConnectorScope) -> Result<(&str, &str), FixtureError> {
     mergify_repository(scope).ok_or(FixtureError::InvalidScope(
         "Mergify requires an api.mergify.com owner/repository scope",
     ))
 }
 
+#[cfg(any(test, feature = "mergify"))]
 fn clean_mergify_response(raw: &str, credential: Option<&str>) -> Result<Value, FixtureError> {
     let mut value = parse(raw)?;
     if !value.is_object() {

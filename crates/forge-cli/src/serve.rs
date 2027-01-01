@@ -5,11 +5,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use forge_connect::{ConnectorScope, DEFAULT_GITHUB_HOST};
+use forge_core::account::AccountId;
 use forge_core::git_http::GitTransferLimits;
 use forge_server::api::{ActionIdentity, Server};
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
 };
+use forge_server::sync::{DEFAULT_POLL_INTERVAL_MS, SyncConfig, SyncWorker};
 use forge_store::SqliteStore;
 use serde_json::json;
 
@@ -23,6 +26,8 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut db = None;
     let mut actor = None;
     let mut account = None;
+    let mut repo = None;
+    let mut poll_interval_secs = None;
     let mut json = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -35,6 +40,8 @@ pub fn run(args: &[String]) -> ExitCode {
             "--db" => &mut db,
             "--actor" => &mut actor,
             "--account" => &mut account,
+            "--repo" => &mut repo,
+            "--poll-interval-secs" => &mut poll_interval_secs,
             _ => return usage(),
         };
         if slot.is_some() {
@@ -54,19 +61,81 @@ pub fn run(args: &[String]) -> ExitCode {
     else {
         return usage();
     };
+    let poll_interval_ms = match poll_interval_secs {
+        Some(secs) => {
+            let Some(ms) = scaled(secs, 1000) else {
+                return usage();
+            };
+            ms
+        }
+        None => DEFAULT_POLL_INTERVAL_MS,
+    };
     let db = db
         .map(PathBuf::from)
         .or_else(SqliteStore::configured_path)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
-    let server = match (actor, account) {
-        (None, None) => Server::bind(addr, db),
-        (Some(actor), Some(account)) => Server::bind_with_actions(
+    let sync_repo = repo.cloned().or_else(|| {
+        std::env::var("SUP_GITHUB_REPO")
+            .ok()
+            .filter(|v| !v.is_empty())
+    });
+    let sync_config = if let Some(repository) = sync_repo {
+        let parsed_account = match account {
+            Some(raw) => match AccountId::parse(raw) {
+                Some(id) => Some(id),
+                None => return usage(),
+            },
+            None => None,
+        };
+        let host = parsed_account.as_ref().map_or_else(
+            || DEFAULT_GITHUB_HOST.to_owned(),
+            |a| a.instance().to_owned(),
+        );
+        let account_user = parsed_account.as_ref().map(|a| a.user_id().to_owned());
+        let config = SyncConfig {
+            db: db.clone(),
+            scope: ConnectorScope {
+                host,
+                account: account_user,
+                repository: Some(repository),
+            },
+            poll_interval_ms,
+            profile: None,
+            account: parsed_account,
+        };
+        match SyncWorker::resolve_github_config(config) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                if json {
+                    emit_json("serve", false, &json!({"error": error}).to_string());
+                } else {
+                    eprintln!("sup serve: {error}");
+                }
+                return ExitCode::from(EXIT_UNREADABLE);
+            }
+        }
+    } else {
+        None
+    };
+    let server = match (actor, account, sync_config) {
+        (None, None, None) => Server::bind(addr, db),
+        (None, None, Some(config)) => Server::bind_with_sync(addr, db, config),
+        (Some(actor), Some(account), None) => Server::bind_with_actions(
             addr,
             db,
             ActionIdentity {
                 actor: actor.clone(),
                 account: account.clone(),
             },
+        ),
+        (Some(actor), Some(account), Some(config)) => Server::bind_with_actions_and_sync(
+            addr,
+            db,
+            ActionIdentity {
+                actor: actor.clone(),
+                account: account.clone(),
+            },
+            config,
         ),
         _ => return usage(),
     };
@@ -240,7 +309,7 @@ fn scaled(value: &str, factor: u64) -> Option<u64> {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
+        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--repo OWNER/NAME] [--poll-interval-secs N] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
     );
     ExitCode::from(EXIT_USAGE)
 }

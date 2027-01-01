@@ -7,6 +7,7 @@ pub mod hosted_repo;
 pub mod mcp;
 pub mod packet;
 pub mod service;
+pub mod sync;
 pub mod views;
 pub mod web;
 pub mod why;
@@ -17,6 +18,6 @@ pub use mcp::{
 };
 pub use service::{
     CatchUpPlan, HOST_SYNC_BUDGET_MS, IDLE_MEMORY_BUDGET_BYTES, MAX_CONSECUTIVE_SLOW_RUNS,
-    Notification, NotificationGate, NotifyKind, RegressionVerdict, ServiceCheckpoint,
-    check_perf_regression,
+    Notification, NotificationGate, NotifyKind, ProfileNotifications, RegressionVerdict,
+    ServiceCheckpoint, check_perf_regression,
 };

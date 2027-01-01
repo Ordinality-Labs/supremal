@@ -1,4 +1,5 @@
 use std::env;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use forge_server::views::{self, redact_secrets};
@@ -297,14 +298,25 @@ fn cmd_init(json: bool) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
+fn active_store_path() -> Option<PathBuf> {
+    SqliteStore::configured_path().or_else(|| {
+        let default = PathBuf::from(DEFAULT_STORE_PATH);
+        default.is_file().then_some(default)
+    })
+}
+
 fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
-    let response = views::trunk();
+    let store_path = active_store_path();
+    let response = views::trunk_at(store_path.as_deref());
     let health = response["data"]["health"].as_str().expect("trunk health");
     let host_gate = response["data"]["host_gate"].as_str().expect("host gate");
+    let reason = response["data"]["reason"].as_str().unwrap_or("unknown");
     if json {
         println!("{response}");
-    } else {
+    } else if reason == "no_observations" {
         println!("Trunk: {health} (host gate: {host_gate}, reason: no observations yet)");
+    } else {
+        println!("Trunk: {health} (host gate: {host_gate}, reason: {reason})");
     }
     ExitCode::from(if fail_on_broken && health == "broken" {
         EXIT_FAILED
@@ -314,7 +326,8 @@ fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
 }
 
 fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
-    let response = views::next(limit);
+    let store_path = active_store_path();
+    let response = views::next_at(store_path.as_deref(), limit);
     let data = &response["data"];
     if json {
         println!("{response}");
@@ -323,6 +336,16 @@ fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
             "Next steps: {} of {} open changes (partial: {}).",
             data["shown"], data["total"], data["partial"]
         );
+        if let Some(items) = data["items"].as_array() {
+            for item in items {
+                println!(
+                    "  {} -> {} ({})",
+                    item["change"].as_str().unwrap_or("?"),
+                    item["step"].as_str().unwrap_or("unknown"),
+                    item["reason_code"].as_str().unwrap_or("unknown")
+                );
+            }
+        }
     }
     ExitCode::from(if response["ok"] == true {
         EXIT_OK
@@ -350,22 +373,53 @@ fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
         return ExitCode::from(EXIT_UNREADABLE);
     }
 
+    let store_path = active_store_path();
+    let response = views::why_at(store_path.as_deref(), raw_change);
     if json {
-        println!("{}", views::why(raw_change));
+        println!("{response}");
     } else {
-        println!(
-            "Change {}: unknown (data_missing_or_stale — no observations recorded yet).",
-            redact_secrets(raw_change)
-        );
+        let data = &response["data"];
+        let step = data["step"].as_str().unwrap_or("unknown");
+        let reason_code = data["reason_code"]
+            .as_str()
+            .unwrap_or("data_missing_or_stale");
+        if reason_code == "data_missing_or_stale" {
+            println!(
+                "Change {}: unknown (data_missing_or_stale — no observations recorded yet).",
+                redact_secrets(raw_change)
+            );
+        } else {
+            println!(
+                "Change {}: {step} ({reason_code}).",
+                data["change"].as_str().unwrap_or(raw_change)
+            );
+        }
     }
     ExitCode::from(EXIT_OK)
 }
 
 fn cmd_incident(json: bool) -> ExitCode {
+    let store_path = active_store_path();
+    let response = views::incidents_at(store_path.as_deref());
     if json {
-        println!("{}", views::incidents());
+        println!("{response}");
     } else {
-        println!("Open incidents: none.");
+        let open = response["data"]["open_incidents"]
+            .as_array()
+            .map_or(0, Vec::len);
+        if open == 0 {
+            println!("Open incidents: none.");
+        } else {
+            println!("Open incidents: {open}.");
+            if let Some(items) = response["data"]["open_incidents"].as_array() {
+                for item in items {
+                    let id = item["id"].as_str().unwrap_or("unknown");
+                    let culprit = item["culprit_commit"].as_str().unwrap_or("unknown");
+                    let summary = item["summary"].as_str().unwrap_or("");
+                    println!("  {id} (culprit: {culprit}): {summary}");
+                }
+            }
+        }
     }
     ExitCode::from(EXIT_OK)
 }
@@ -409,13 +463,29 @@ fn cmd_doctor(json: bool) -> ExitCode {
 }
 
 fn cmd_report_landing(json: bool) -> ExitCode {
+    let store_path = active_store_path();
+    let response = views::landing_report_at(store_path.as_deref());
+    let data = &response["data"];
     if json {
-        emit_json("report landing", true, views::LANDING_REPORT_DATA);
+        emit_json("report landing", true, &data.to_string());
     } else {
-        println!("Landing report: no observations recorded yet.");
-        println!("  largest_cause: none");
+        let merged = data["merged"]["count"].as_u64().unwrap_or(0);
+        let open = data["open"]["count"].as_u64().unwrap_or(0);
+        let abandoned = data["abandoned"]["count"].as_u64().unwrap_or(0);
+        if merged == 0 && open == 0 && abandoned == 0 {
+            println!("Landing report: no observations recorded yet.");
+        } else {
+            println!("Landing report: {merged} merged, {open} open, {abandoned} abandoned.");
+        }
         println!(
-            "  caveat: Concurrent waiting overlaps across changes and must not be read as working hours or proven savings."
+            "  largest_cause: {}",
+            data["largest_cause"].as_str().unwrap_or("none")
+        );
+        println!(
+            "  caveat: {}",
+            data["caveat"].as_str().unwrap_or(
+                "Concurrent waiting overlaps across changes and must not be read as working hours or proven savings."
+            )
         );
         println!(
             "  limits: agent start time unknown; commit times stand in for push times; review timing unmeasured when absent."

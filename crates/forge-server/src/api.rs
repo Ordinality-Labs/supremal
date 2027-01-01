@@ -20,6 +20,7 @@ use forge_store::review::{parse_review_draft, review_draft_json, review_item_jso
 use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
+use crate::sync::{SyncConfig, SyncWorker};
 use crate::{claims, views};
 use http::{Fault, Request, Result, decode};
 
@@ -36,6 +37,7 @@ pub struct Server {
     addr: SocketAddr,
     state: Arc<State>,
     thread: Option<JoinHandle<io::Result<()>>>,
+    sync_thread: Option<JoinHandle<()>>,
 }
 
 struct State {
@@ -53,6 +55,30 @@ impl Server {
         Self::start(addr, db.as_ref(), None)
     }
 
+    /// Bind a loopback API server with an active background GitHub sync worker.
+    pub fn bind_with_sync(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        config: SyncConfig,
+    ) -> io::Result<Self> {
+        let config = SyncWorker::resolve_github_config(config).map_err(io::Error::other)?;
+        Self::start_with_sync(
+            addr,
+            db.as_ref(),
+            None,
+            Some(Box::new(move || SyncWorker::github_cli(config))),
+        )
+    }
+
+    /// Bind a loopback API server with a custom background sync worker factory (for tests).
+    pub fn bind_with_sync_factory(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        factory: impl FnOnce() -> std::result::Result<SyncWorker, String> + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start_with_sync(addr, db.as_ref(), None, Some(Box::new(factory)))
+    }
+
     /// Bind a write-enabled session to a trusted, launch-time actor and account.
     pub fn bind_with_actions(
         addr: SocketAddr,
@@ -63,7 +89,33 @@ impl Server {
         Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
     }
 
+    /// Bind a write-enabled session with an active background GitHub sync worker.
+    pub fn bind_with_actions_and_sync(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        identity: ActionIdentity,
+        config: SyncConfig,
+    ) -> io::Result<Self> {
+        let db = db.as_ref();
+        let config = SyncWorker::resolve_github_config(config).map_err(io::Error::other)?;
+        Self::start_with_sync(
+            addr,
+            db,
+            Some(actions::Actions::github(identity, db)?),
+            Some(Box::new(move || SyncWorker::github_cli(config))),
+        )
+    }
+
     fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
+        Self::start_with_sync(addr, db, actions, None)
+    }
+
+    fn start_with_sync(
+        addr: SocketAddr,
+        db: &Path,
+        actions: Option<actions::Actions>,
+        sync_factory: Option<Box<dyn FnOnce() -> std::result::Result<SyncWorker, String> + Send>>,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -99,10 +151,25 @@ impl Server {
                 .name("sup-api".into())
                 .spawn(move || accept(listener, &state))?
         };
+        let sync_thread = if let Some(factory) = sync_factory {
+            let state = Arc::clone(&state);
+            Some(
+                thread::Builder::new()
+                    .name("sup-sync".into())
+                    .spawn(move || {
+                        if let Ok(worker) = factory() {
+                            run_sync_loop(worker, &state);
+                        }
+                    })?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             addr,
             state,
             thread: Some(thread),
+            sync_thread,
         })
     }
 
@@ -124,11 +191,37 @@ impl Server {
     }
 
     fn join(&mut self) -> io::Result<()> {
-        self.thread.take().map_or(Ok(()), |thread| {
+        let api_res = self.thread.take().map_or(Ok(()), |thread| {
             thread
                 .join()
                 .map_err(|_| io::Error::other("API server thread panicked"))?
-        })
+        });
+        if let Some(sync_thread) = self.sync_thread.take() {
+            self.state.stop.store(true, Ordering::Relaxed);
+            sync_thread.thread().unpark();
+            let _ = sync_thread.join();
+        }
+        api_res
+    }
+}
+
+fn run_sync_loop(mut worker: SyncWorker, state: &State) {
+    let poll_interval = Duration::from_millis(worker.poll_interval_ms().max(50));
+    let mut last_poll: Option<Instant> = None;
+    while !state.stop.load(Ordering::Relaxed) {
+        if last_poll.is_none_or(|t| t.elapsed() >= poll_interval) {
+            last_poll = Some(Instant::now());
+            let now_ms = u64::try_from(claims::now_ms().max(0)).unwrap_or(0);
+            if let Ok(report) = worker.poll_once(now_ms) {
+                for notice in report.notifications {
+                    eprintln!(
+                        "sup alert [{:?}] {}: {}",
+                        notice.kind, notice.key, notice.summary
+                    );
+                }
+            }
+        }
+        thread::park_timeout(POLL);
     }
 }
 
@@ -311,10 +404,13 @@ fn reply(
         }
     };
     let value = match route {
-        Trunk => views::trunk(),
-        Next => views::next(page.map(|page| page.limit)),
-        Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
-        Incidents => views::incidents(),
+        Trunk => views::trunk_at(Some(&state.db)),
+        Next => views::next_at(Some(&state.db), page.map(|page| page.limit)),
+        Why => views::why_at(
+            Some(&state.db),
+            &decode(path.trim_start_matches("/api/v1/why/"))?,
+        ),
+        Incidents => views::incidents_at(Some(&state.db)),
         Doctor => views::doctor(
             SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
             Ok(&state.storage),
@@ -322,7 +418,7 @@ fn reply(
                 &state.db,
             ))),
         ),
-        Landing => views::landing_report(),
+        Landing => views::landing_report_at(Some(&state.db)),
         OpenApi => openapi_document(),
         Claims => {
             let store = SqliteStore::open_claims(&state.db).map_err(Fault::store)?;

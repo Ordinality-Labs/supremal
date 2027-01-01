@@ -25,10 +25,14 @@ jobs:
           tool: nextest@0.9.152
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo build --locked --workspace
+      - name: Verify zero unwired default-feature connectors or services
+        run: python scripts/check_unwired_exports.py
       - name: Verify recorded landing baseline
         run: python -m unittest scripts.test_baseline_report -v
       - run: cargo nextest run --locked --workspace --no-tests fail
+      - run: cargo nextest run --locked --workspace --all-features --no-tests fail
       - name: Reproduce recorded failures in isolated containers
         if: inputs.os == 'ubuntu-latest'
         env:

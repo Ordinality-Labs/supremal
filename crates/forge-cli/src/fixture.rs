@@ -2,9 +2,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use forge_connect::fixture::{
-    clean_fixture_json, record_github_fixture, record_mergify_fixture_with_key,
-};
+use forge_connect::fixture::{clean_fixture_json, record_github_fixture};
 use forge_connect::{ConnectorScope, GhCliTransport, ListChangedRequest};
 use forge_core::account::AccountId;
 use forge_store::SqliteStore;
@@ -39,17 +37,11 @@ pub fn run(args: &[String]) -> ExitCode {
         ["record", "github", repository, "--profile", profile] => {
             record_github(profile, repository)
         }
-        ["record", "mergify", repository] => {
-            let scope = ConnectorScope {
-                host: "api.mergify.com".to_owned(),
-                account: None,
-                repository: Some((*repository).to_owned()),
-            };
-            let Ok(key) = std::env::var("SUP_MERGIFY_READ_KEY") else {
-                eprintln!("Mergify recording requires SUP_MERGIFY_READ_KEY (merge_queue: read).");
-                return ExitCode::from(EXIT_FAILED);
-            };
-            record_mergify_fixture_with_key(&key, &scope).map_err(Into::into)
+        ["record", "mergify", _repository] => {
+            eprintln!(
+                "Mergify fixture recording requires building forge-connect with the mergify feature."
+            );
+            return ExitCode::from(EXIT_FAILED);
         }
         _ => return usage(),
     };

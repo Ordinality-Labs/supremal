@@ -38,6 +38,7 @@ pub mod review;
 pub mod routing;
 pub mod runner;
 pub mod runner_report;
+#[cfg(any(test, feature = "sim"))]
 pub mod sim;
 pub mod trunk;
 pub mod vcs;

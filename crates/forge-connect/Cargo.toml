@@ -5,6 +5,16 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+azure-devops = []
+forgejo = []
+gitlab = []
+mergify = []
+github-actions = []
+queue-control = ["mergify"]
+review = []
+
 [dependencies]
 forge-core = { path = "../forge-core" }
 forge-git = { path = "../forge-git" }
@@ -17,6 +27,42 @@ keyring = { version = "=3.6.3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "=3.6.3", features = ["apple-native"] }
+
+[[test]]
+name = "azure_devops_connector"
+required-features = ["azure-devops"]
+
+[[test]]
+name = "forgejo_connector"
+required-features = ["forgejo"]
+
+[[test]]
+name = "gitlab_connector"
+required-features = ["gitlab"]
+
+[[test]]
+name = "mergify_connector"
+required-features = ["mergify"]
+
+[[test]]
+name = "github_actions_dispatch"
+required-features = ["github-actions"]
+
+[[test]]
+name = "queue_repair"
+required-features = ["queue-control"]
+
+[[test]]
+name = "review_inbox"
+required-features = ["review"]
+
+[[test]]
+name = "ci_evidence"
+required-features = ["mergify"]
+
+[[test]]
+name = "connector_contract"
+required-features = ["azure-devops", "gitlab", "mergify"]
 
 [lints]
 workspace = true

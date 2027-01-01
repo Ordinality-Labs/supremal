@@ -92,7 +92,7 @@ jobs:
       - name: Run live connector lifecycles
         run: |
           bash scripts/forgejo_gitea_test_env.sh both -- \
-            cargo nextest run --locked -p forge-connect --test forgejo_connector --no-tests fail --run-ignored only
+            cargo nextest run --locked -p forge-connect --features forgejo --test forgejo_connector --no-tests fail --run-ignored only
 
   merge-gate:
     name: merge-gate

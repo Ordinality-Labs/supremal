@@ -6,6 +6,7 @@
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
+use std::path::Path;
 
 use forge_core::claim::Actor;
 use forge_core::packet::redact_secrets;
@@ -14,12 +15,13 @@ use forge_core::rehearsal::{
     DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
     UnrehearsedReason, advise_rehearsal,
 };
+use forge_store::SqliteStore;
 use forge_store::claim::ClaimStore;
 use serde_json::{Value, json};
 
-use crate::claims;
 use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name};
 use crate::why::{WhyReplay, render_change_json, unknown};
+use crate::{claims, views};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -114,30 +116,53 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
 
 /// Dispatch one read-only MCP tool call and return its `ordinality.forge.v1` JSON.
 pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
-    dispatch_with_replay(name, request_json, None)
+    let store_path = SqliteStore::configured_path();
+    dispatch_with_context(name, request_json, None, store_path.as_deref())
 }
 
+#[cfg(test)]
 fn dispatch_with_replay(
     name: &str,
     request_json: &str,
     replay: Option<&WhyReplay>,
 ) -> Result<String, String> {
+    dispatch_with_context(name, request_json, replay, None)
+}
+
+fn dispatch_with_context(
+    name: &str,
+    request_json: &str,
+    replay: Option<&WhyReplay>,
+    store_path: Option<&Path>,
+) -> Result<String, String> {
     match name {
-        "forge_trunk" => Ok(format!(
-            r#"{{"schema":"{SCHEMA}","command":"trunk","ok":true,"data":{{"health":"unknown","host_gate":"unknown","checks":[],"reason":"no_observations"}}}}"#
-        )),
-        "forge_next" => Ok(format!(
-            r#"{{"schema":"{SCHEMA}","command":"next","ok":true,"data":{{"items":[],"total":0,"shown":0,"partial":false}}}}"#
-        )),
+        "forge_trunk" => Ok(views::trunk_at(store_path).to_string()),
+        "forge_next" => {
+            let request = serde_json::from_str::<Value>(request_json).unwrap_or_default();
+            let limit = request["params"]["arguments"]["limit"]
+                .as_u64()
+                .or_else(|| request["limit"].as_u64())
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0);
+            Ok(views::next_at(store_path, limit).to_string())
+        }
         "forge_why" => {
             let request = serde_json::from_str::<Value>(request_json).unwrap_or_default();
             let change = request["params"]["arguments"]["change"]
                 .as_str()
                 .or_else(|| request["change"].as_str())
                 .unwrap_or_default();
-            let explanation =
-                replay.map_or_else(|| unknown(change), |replay| replay.explain(change));
-            Ok(render_change_json(&explanation))
+            if let Some(replay) = replay {
+                return Ok(render_change_json(&replay.explain(change)));
+            }
+            if let Some(path) = store_path
+                && path.is_file()
+                && let Ok(store) = SqliteStore::open_readonly(path)
+                && let Some(found) = views::lookup_why_in_store(&store, change)
+            {
+                return Ok(found.to_string());
+            }
+            Ok(render_change_json(&unknown(change)))
         }
         "forge_packet" => {
             let data = mcp_packet_json(request_json).map_err(|error| error.data_json())?;
@@ -234,7 +259,12 @@ impl<'a> ClaimSession<'a> {
                     let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
                     (envelope.to_string(), !ok)
                 } else {
-                    match dispatch_with_replay(name, line, self.why_replay.as_ref()) {
+                    match dispatch_with_context(
+                        name,
+                        line,
+                        self.why_replay.as_ref(),
+                        Some(self.store.path()),
+                    ) {
                         Ok(data) => (data, false),
                         Err(error) => (error, true),
                     }
@@ -896,5 +926,122 @@ mod tests {
         assert!(packet.contains(r#""revision":null"#));
         assert!(packet.contains(r#""source":"change_id","truncated":true,"text":"pr-""#));
         assert!(!packet.contains("BAD"));
+    }
+
+    #[test]
+    fn claim_session_reads_live_store_views_for_trunk_next_and_why() {
+        use forge_core::action::ActorRole;
+        use forge_store::{ObservationInput, SqliteStore, sha256_hex};
+
+        let dir = std::env::temp_dir().join(format!("sup-mcp-live-views-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("sup.db");
+
+        let mut store = SqliteStore::open(&db_path).unwrap();
+        let append = |store: &mut SqliteStore, native_id: &str, payload: Value| {
+            let text = payload.to_string();
+            store
+                .append_observation(&ObservationInput {
+                    provider: "github".to_owned(),
+                    instance: "github.com".to_owned(),
+                    account: "42".to_owned(),
+                    native_id: native_id.to_owned(),
+                    observed_at_ms: 1_700_000_000_000,
+                    occurred_at_ms: 1_700_000_000_000,
+                    payload_digest: sha256_hex(text.as_bytes()),
+                    payload: text,
+                })
+                .unwrap();
+        };
+
+        append(
+            &mut store,
+            "check:ci-build",
+            json!({
+                "kind": "check",
+                "name": "ci/build",
+                "conclusion": "success",
+                "commit": "abc1234"
+            }),
+        );
+        append(
+            &mut store,
+            "verdict:abc1234",
+            json!({
+                "kind": "verdict",
+                "commit": "abc1234",
+                "verdict": "pass"
+            }),
+        );
+        append(
+            &mut store,
+            "pull_request:42",
+            json!({
+                "summary": {
+                    "kind": "pull_request",
+                    "provider_id": "pr-42",
+                    "repository": "owner/repo",
+                    "number": 42,
+                    "title": "Fix race condition",
+                    "state": "OPEN"
+                },
+                "raw_provider": {
+                    "headRefOid": "def5678",
+                    "mergeable": "CONFLICTING"
+                }
+            }),
+        );
+        store
+            .rebuild_views(crate::sync::VIEW_VERSION, crate::sync::project_observation)
+            .unwrap();
+        drop(store);
+
+        let claim_store = SqliteStore::open_claims(&db_path).unwrap();
+        let mut session = ClaimSession::new(
+            claim_store,
+            Actor {
+                name: "agent-1",
+                role: ActorRole::Agent,
+            },
+        );
+
+        let call_tool = |session: &mut ClaimSession<'_>, tool: &str, args: Value| -> Value {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            })
+            .to_string();
+            let raw = session.handle_jsonrpc_line(&req).unwrap();
+            let rpc: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(rpc["result"]["isError"], false, "{raw}");
+            let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+            serde_json::from_str(text).unwrap()
+        };
+
+        let trunk = call_tool(&mut session, "forge_trunk", json!({}));
+        assert_eq!(trunk, views::trunk_at(Some(&db_path)));
+        assert_eq!(trunk["data"]["health"], "working");
+        assert_eq!(trunk["data"]["commit"], "abc1234");
+
+        let next = call_tool(&mut session, "forge_next", json!({ "limit": 5 }));
+        assert_eq!(next, views::next_at(Some(&db_path), Some(5)));
+        let items = next["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["change"], "owner/repo#42");
+        assert_eq!(items[0]["step"], "repair");
+
+        let why = call_tool(
+            &mut session,
+            "forge_why",
+            json!({ "change": "owner/repo#42" }),
+        );
+        assert_eq!(why, views::why_at(Some(&db_path), "owner/repo#42"));
+        assert_eq!(why["data"]["change"], "owner/repo#42");
+        assert_eq!(why["data"]["step"], "repair");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

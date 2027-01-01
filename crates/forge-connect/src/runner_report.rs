@@ -6,7 +6,8 @@ use forge_core::runner_report::{Conclusion, RunnerReport};
 use forge_store::{SqliteStore, StoreError, runner_report::StartDelivery, sha256_hex};
 use serde_json::{Value, json};
 
-use crate::{ForgejoHttpResponse, TransportError, forgejo::http};
+use crate::TransportError;
+use crate::http::{self, HttpResponse, percent_encode_segment};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Host {
@@ -36,7 +37,7 @@ pub trait Transport {
         url: &str,
         authorization: &str,
         body: Option<&Value>,
-    ) -> Result<ForgejoHttpResponse, TransportError>;
+    ) -> Result<HttpResponse, TransportError>;
 }
 
 pub struct CurlTransport;
@@ -48,7 +49,7 @@ impl Transport for CurlTransport {
         url: &str,
         authorization: &str,
         body: Option<&Value>,
-    ) -> Result<ForgejoHttpResponse, TransportError> {
+    ) -> Result<HttpResponse, TransportError> {
         http::request(method, url, body, Some(authorization))
     }
 }
@@ -331,7 +332,7 @@ fn send(
             if let Some(source_ref) = &dest.source_ref {
                 wanted["ref"] = json!(source_ref);
                 list.push_str("&ref=");
-                list.push_str(&crate::gitlab::segment(source_ref));
+                list.push_str(&percent_encode_segment(source_ref));
             }
             let statuses = request(transport, "GET", &list, &auth, None)?;
             if let Some(status) = array(&statuses)?.iter().find(|status| {

@@ -15,8 +15,9 @@ use serde_json::Value;
 use crate::TransportError;
 use crate::action::{ActionTransport, GhCliActionTransport};
 use crate::github::GhCliTransport;
+use crate::http::valid_repository;
+#[cfg(feature = "mergify")]
 use crate::mergify::{HostPause, read_configured_queue_pause};
-use crate::queue_control::valid_repository;
 
 #[derive(Debug)]
 pub struct StopReport {
@@ -100,16 +101,26 @@ fn read_configured_effect(
                 .read_effect_applied(preview)
                 .and_then(observed_effect)
         }
+        #[cfg(feature = "mergify")]
         ActionKind::PauseQueue | ActionKind::ResumeQueue
             if valid_repository(&preview.target.repository) =>
         {
             let pause = read_configured_queue_pause(&preview.target.repository)?;
             read_queue_effect(preview.action_kind, &preview.effect, pause)
         }
+        #[cfg(not(feature = "mergify"))]
+        ActionKind::PauseQueue | ActionKind::ResumeQueue
+            if valid_repository(&preview.target.repository) =>
+        {
+            Err(TransportError::Offline(
+                "Mergify connector feature is disabled".to_owned(),
+            ))
+        }
         _ => Err(unknown()),
     }
 }
 
+#[cfg(feature = "mergify")]
 fn read_queue_effect(
     kind: ActionKind,
     owned_reason: &str,
@@ -313,6 +324,7 @@ mod tests {
         assert!(observed_effect(true).unwrap().applied);
     }
 
+    #[cfg(feature = "mergify")]
     #[test]
     fn queue_read_back_only_attributes_the_same_pause() {
         let owned = || HostPause::Paused {

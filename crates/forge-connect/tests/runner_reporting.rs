@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use forge_connect::runner_report::{
     Authorization, Destination, Host, Outcome, ReportError, Transport, publish,
 };
-use forge_connect::{ForgejoHttpResponse, TransportError};
+use forge_connect::{HttpResponse as ForgejoHttpResponse, TransportError};
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
 use forge_store::SqliteStore;
