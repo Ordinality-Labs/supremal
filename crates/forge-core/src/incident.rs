@@ -96,61 +96,78 @@ pub const fn should_close_incident(later_trunk_verdict: CheckVerdict) -> bool {
 
 /// Reduce a failure diagnostic to a stable `(check, kind, subject)` signature.
 ///
-/// Supports file-size and visibility ratchets, Clippy, Rust compiler errors, cargo-nextest,
-/// Python unittest, and a general fallback.
+/// Backward-compatible wrapper returning the first signature from
+/// [`parse_failure_signatures`].
 pub fn parse_failure_signature<'a>(check: &'a str, diagnostic: &'a str) -> FailureSignature<'a> {
+    parse_failure_signatures(check, diagnostic)
+        .into_iter()
+        .next()
+        .unwrap_or(FailureSignature {
+            check,
+            kind: "error",
+            subject: Cow::Borrowed(""),
+        })
+}
+
+/// Extract all deduplicated structured `(check, kind, subject)` signatures from
+/// a multi-line failure diagnostic in first-seen order.
+///
+/// Supports file-size and visibility ratchets, Rust compiler errors, Clippy
+/// (with continuation notes bound to their `error:` header), Rust syntax
+/// errors, cargo-nextest, and Python unittest. When no structured parser
+/// matches, returns a single normalized fallback signature for the first line.
+pub fn parse_failure_signatures<'a>(
+    check: &'a str,
+    diagnostic: &'a str,
+) -> Vec<FailureSignature<'a>> {
     let diagnostic = diagnostic.trim();
     let first_line = diagnostic.lines().next().unwrap_or_default().trim_end();
-    if let Some(sig) = diagnostic
-        .lines()
-        .map(str::trim)
-        .find_map(parse_ratchet_signature)
-    {
-        return sig;
+    let mut signatures = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    let mut offset = 0;
+    while offset < diagnostic.len() {
+        let rest = &diagnostic[offset..];
+        let (raw_line, next_offset) = match rest.find('\n') {
+            Some(newline) => (&rest[..newline], offset + newline + 1),
+            None => (rest, diagnostic.len()),
+        };
+        let line = raw_line.trim();
+        if !line.is_empty()
+            && let Some(sig) = parse_structured_line_signature(check, line, rest)
+            && seen.insert((sig.check, sig.kind, sig.subject.clone()))
+        {
+            signatures.push(sig);
+        }
+        offset = next_offset;
     }
-    if let Some(sig) = diagnostic
-        .lines()
-        .map(str::trim)
-        .find_map(parse_visibility_ratchet_signature)
-    {
-        return sig;
+
+    if signatures.is_empty() {
+        signatures.push(FailureSignature {
+            check,
+            kind: "error",
+            subject: normalize_counts(first_line),
+        });
     }
-    if let Some(sig) = diagnostic
-        .lines()
-        .map(str::trim)
-        .find_map(|line| parse_rustc_signature(check, line))
-    {
-        return sig;
-    }
-    if let Some(sig) = parse_clippy_signature(check, diagnostic) {
-        return sig;
-    }
-    if let Some(sig) = diagnostic
-        .lines()
-        .map(str::trim)
-        .find_map(|line| parse_rust_syntax_signature(check, line))
-    {
-        return sig;
-    }
-    if let Some(sig) = diagnostic
-        .lines()
-        .map(str::trim)
-        .find_map(|line| parse_nextest_signature(check, line))
-    {
-        return sig;
-    }
-    if let Some(sig) = diagnostic
-        .lines()
-        .map(str::trim)
-        .find_map(|line| parse_python_unittest_signature(check, line))
-    {
-        return sig;
-    }
-    FailureSignature {
-        check,
-        kind: "error",
-        subject: normalize_counts(first_line),
-    }
+    signatures
+}
+
+fn parse_structured_line_signature<'a>(
+    check: &'a str,
+    line: &'a str,
+    rest: &'a str,
+) -> Option<FailureSignature<'a>> {
+    parse_ratchet_signature(line)
+        .or_else(|| parse_visibility_ratchet_signature(line))
+        .or_else(|| parse_rustc_signature(check, line))
+        .or_else(|| {
+            line.starts_with("error:")
+                .then(|| parse_clippy_signature(check, rest))
+                .flatten()
+        })
+        .or_else(|| parse_rust_syntax_signature(check, line))
+        .or_else(|| parse_nextest_signature(check, line))
+        .or_else(|| parse_python_unittest_signature(check, line))
 }
 
 const TEMP_PATH_MARKERS: [&str; 3] = ["/var/tmp/", "/_temp/", "/tmp/"];
@@ -697,11 +714,168 @@ mod tests {
             )
         );
         let unrelated = "error: manual checked division\nerror: another error\n  = note: `-D clippy::other_lint`";
+        assert!(parse_clippy_signature("clippy", unrelated).is_none());
         assert_eq!(
-            parse_failure_signature("clippy", unrelated),
-            parse_failure_signature("clippy", header)
+            parse_failure_signature("clippy", header),
+            FailureSignature {
+                check: "clippy",
+                kind: "error",
+                subject: header.into(),
+            }
+        );
+        assert_eq!(
+            parse_failure_signatures("clippy", unrelated),
+            alloc::vec![FailureSignature {
+                check: "clippy",
+                kind: "clippy",
+                subject: "clippy::other_lint".into(),
+            }]
         );
         assert!(parse_clippy_signature("clippy", "note: -D clippy::").is_none());
+    }
+
+    #[test]
+    fn parses_multi_error_clippy_blocks_without_cross_binding_notes() {
+        let multi_clippy = "\
+error: manual checked division
+  --> src/lib.rs:12:9
+   |
+   = note: `-D clippy::manual_checked_ops` implied by `-D warnings`
+warning: unused helper
+  = note: `-D clippy::dead_code_warning`
+error: another issue without a clippy note
+error: collapsible if statement
+  --> src/lib.rs:42:5
+   |
+   = note: `-D clippy::collapsible_if` implied by `-D warnings`
+error: duplicate manual checked division
+  = note: `-D clippy::manual_checked_ops`";
+
+        assert_eq!(
+            parse_failure_signatures("clippy", multi_clippy),
+            alloc::vec![
+                FailureSignature {
+                    check: "clippy",
+                    kind: "clippy",
+                    subject: "clippy::manual_checked_ops".into(),
+                },
+                FailureSignature {
+                    check: "clippy",
+                    kind: "clippy",
+                    subject: "clippy::collapsible_if".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            parse_failure_signature("clippy", multi_clippy),
+            FailureSignature {
+                check: "clippy",
+                kind: "clippy",
+                subject: "clippy::manual_checked_ops".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_all_signatures_from_masked_headers_in_batches_4599_and_4630() {
+        let batch_4599 = "\
+ERROR: Found 1 Python import guardrail violation(s):
+FAILED: python import hygiene check
+FAIL: test_repo_tree_has_zero_sys_path_mutations (scripts.test_check_python_imports.CheckPythonImportsTests.test_repo_tree_has_zero_sys_path_mutations)
+AssertionError: False is not true : CI python-imports receipt missing at /home/runner/work/_temp/ord-ci-static-07gInA/python-imports.json; refusing to skip full-repo sys.path mutation check
+FAILED: static guardrail unit tests";
+
+        assert_eq!(
+            parse_failure_signatures("check (linux static)", batch_4599),
+            alloc::vec![FailureSignature {
+                check: "check (linux static)",
+                kind: "unittest-fail",
+                subject: "test_repo_tree_has_zero_sys_path_mutations (scripts.test_check_python_imports.CheckPythonImportsTests.test_repo_tree_has_zero_sys_path_mutations)".into(),
+            }]
+        );
+
+        let batch_4630 = "\
+ERROR: Found 1 Python import guardrail violation(s):
+FAILED: python import hygiene check
+ERROR: scripts/experiment-2/selftest-perf.sh: 836 lines exceeds the 800-line limit (new oversized production file; split module or extract helpers)
+File-size ratchet failed with 1 violation(s) across 1687 production files and 1498 test files.
+FAILED: file-size ratchet
+FAIL: test_repo_tree_has_zero_sys_path_mutations (scripts.test_check_python_imports.CheckPythonImportsTests.test_repo_tree_has_zero_sys_path_mutations)
+AssertionError: False is not true : CI python-imports receipt missing at /home/runner/work/_temp/ord-ci-static-ax8tzZ/python-imports.json; refusing to skip full-repo sys.path mutation check
+FAILED: static guardrail unit tests";
+
+        assert_eq!(
+            parse_failure_signatures("check (linux static)", batch_4630),
+            alloc::vec![
+                FailureSignature {
+                    check: "file-size-ratchet",
+                    kind: "over-baseline",
+                    subject: "scripts/experiment-2/selftest-perf.sh".into(),
+                },
+                FailureSignature {
+                    check: "check (linux static)",
+                    kind: "unittest-fail",
+                    subject: "test_repo_tree_has_zero_sys_path_mutations (scripts.test_check_python_imports.CheckPythonImportsTests.test_repo_tree_has_zero_sys_path_mutations)".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_all_signatures_from_multi_file_ratchets_in_batches_4743_and_5120() {
+        let batch_4743 = "\
+ERROR: crates/pqvcs-cli-git/tests/unit/git_index_refresh_safety.rs: 873 lines exceeds the 800-line limit (new oversized test file; split test module)
+ERROR: scripts/experiment-2/selftest-perf.sh: 836 lines exceeds the 800-line limit (new oversized production file; split module or extract helpers)
+File-size ratchet failed with 2 violation(s) across 1687 production files and 1496 test files.
+FAILED: file-size ratchet";
+
+        assert_eq!(
+            parse_failure_signatures("check (linux static)", batch_4743),
+            alloc::vec![
+                FailureSignature {
+                    check: "file-size-ratchet",
+                    kind: "over-baseline",
+                    subject: "crates/pqvcs-cli-git/tests/unit/git_index_refresh_safety.rs".into(),
+                },
+                FailureSignature {
+                    check: "file-size-ratchet",
+                    kind: "over-baseline",
+                    subject: "scripts/experiment-2/selftest-perf.sh".into(),
+                },
+            ]
+        );
+
+        let batch_5120 = "\
+ERROR: docs/prototypes/app.js: 4854 lines exceeds recorded production baseline of 4848 lines (+6 lines)
+ERROR: docs/prototypes/home-workbench.js: 1260 lines exceeds recorded production baseline of 1150 lines (+110 lines)
+ERROR: docs/prototypes/index.html: 1323 lines exceeds recorded production baseline of 1322 lines (+1 lines)
+ERROR: docs/prototypes/pr-workbench.js: 1013 lines exceeds recorded production baseline of 991 lines (+22 lines)
+ERROR: docs/prototypes/styles.css: 3658 lines exceeds recorded production baseline of 3618 lines (+40 lines)
+ERROR: docs/prototypes/test_home_workbench.py: 1021 lines exceeds recorded test baseline of 976 lines (+45 lines)
+ERROR: docs/prototypes/workbench-extensions.css: 871 lines exceeds the 800-line limit (new oversized production file; split module or extract helpers)
+ERROR: docs/prototypes/workbench-controls.css: allowlist cap 866 exceeds current 829 lines by 37 lines (slack tolerance 0)
+ERROR: docs/prototypes/test_focus_manager.py: test_allowlist cap 944 exceeds current 942 lines by 2 lines (slack tolerance 0)
+File-size ratchet failed with 9 violation(s) across 1703 production files and 1511 test files.";
+
+        let sigs = parse_failure_signatures("check (linux static)", batch_5120);
+        assert_eq!(sigs.len(), 9);
+        assert_eq!(sigs[0].kind, "over-baseline");
+        assert_eq!(sigs[0].subject, "docs/prototypes/app.js");
+        assert_eq!(sigs[4].kind, "over-baseline");
+        assert_eq!(sigs[4].subject, "docs/prototypes/styles.css");
+        assert_eq!(sigs[7].kind, "cap-too-high");
+        assert_eq!(sigs[7].subject, "docs/prototypes/workbench-controls.css");
+        assert_eq!(sigs[8].kind, "cap-too-high");
+        assert_eq!(sigs[8].subject, "docs/prototypes/test_focus_manager.py");
+
+        assert_eq!(
+            parse_failure_signatures("other", " \n "),
+            alloc::vec![FailureSignature {
+                check: "other",
+                kind: "error",
+                subject: "".into(),
+            }]
+        );
     }
 
     #[test]

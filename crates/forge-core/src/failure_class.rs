@@ -4,7 +4,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::incident::{FailureSignature, parse_failure_signature};
+use crate::incident::{FailureSignature, parse_failure_signature, parse_failure_signatures};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitReason {
@@ -173,21 +173,30 @@ fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
         if diagnostic.is_empty() {
             continue;
         }
-        let signature = parse_failure_signature(attempt.check, diagnostic);
-        let test = !signature.subject.is_empty()
-            && matches!(signature.kind, "nextest-fail" | "unittest-fail");
-        if test
-            || matches!(
-                signature.kind,
-                "over-baseline" | "cap-too-high" | "compile-error" | "clippy"
-            )
-        {
-            entries.push(Evidence {
-                class: FailureClass::Code,
-                signature: Some(signature),
-                diagnostic: Some(diagnostic),
-                test,
-            });
+        let signatures = parse_failure_signatures(attempt.check, diagnostic);
+        let mut matched_structured = false;
+        let mut fallback_signature = None;
+        for signature in signatures {
+            let test = !signature.subject.is_empty()
+                && matches!(signature.kind, "nextest-fail" | "unittest-fail");
+            if test
+                || matches!(
+                    signature.kind,
+                    "over-baseline" | "cap-too-high" | "compile-error" | "clippy"
+                )
+            {
+                entries.push(Evidence {
+                    class: FailureClass::Code,
+                    signature: Some(signature),
+                    diagnostic: Some(diagnostic),
+                    test,
+                });
+                matched_structured = true;
+            } else if fallback_signature.is_none() {
+                fallback_signature = Some(signature);
+            }
+        }
+        if matched_structured {
             continue;
         }
         for line in diagnostic.lines().map(str::trim) {
@@ -207,7 +216,9 @@ fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
                 });
             }
         }
-        if fallback.is_none() {
+        if fallback.is_none()
+            && let Some(signature) = fallback_signature
+        {
             fallback = Some((signature, diagnostic));
         }
     }
@@ -670,5 +681,64 @@ mod tests {
         assert_eq!(test.failed_attempts, 2);
         assert_eq!(test.passed_attempts, 1);
         assert_eq!(test.delayed_landings, 3);
+    }
+
+    #[test]
+    fn classifies_all_structured_signatures_in_a_multiline_diagnostic() {
+        const UNITTEST_SUBJECT: &str = "test_repo_tree_has_zero_sys_path_mutations (scripts.test_check_python_imports.CheckPythonImportsTests.test_repo_tree_has_zero_sys_path_mutations)";
+        const MULTI_DIAG: &str = "\
+ERROR: Found 1 Python import guardrail violation(s):
+FAILED: python import hygiene check
+ERROR: crates/pqvcs-cli-git/tests/unit/git_index_refresh_safety.rs: 873 lines exceeds the 800-line limit (new oversized test file; split test module)
+ERROR: scripts/experiment-2/selftest-perf.sh: 836 lines exceeds the 800-line limit (new oversized production file; split module or extract helpers)
+FAIL: test_repo_tree_has_zero_sys_path_mutations (scripts.test_check_python_imports.CheckPythonImportsTests.test_repo_tree_has_zero_sys_path_mutations)
+AssertionError: False is not true : CI python-imports receipt missing at /home/runner/work/_temp/ord-ci-static-ax8tzZ/python-imports.json; refusing to skip full-repo sys.path mutation check";
+
+        let report = classify(&[
+            Attempt {
+                check: "check (linux static)",
+                ..attempt("multi", ExitReason::Failed, &[MULTI_DIAG])
+            },
+            Attempt {
+                check: "check (linux static)",
+                passed_tests: &[UNITTEST_SUBJECT],
+                ..attempt("pass", ExitReason::Passed, &[])
+            },
+        ]);
+
+        assert_eq!(report.failures.len(), 3);
+        let classes_and_subjects: Vec<_> = report
+            .failures
+            .iter()
+            .map(|failure| {
+                let sig = failure.signature.as_ref().unwrap();
+                (failure.class, sig.check, sig.kind, sig.subject.as_ref())
+            })
+            .collect();
+        assert_eq!(
+            classes_and_subjects,
+            alloc::vec![
+                (
+                    FailureClass::Flaky,
+                    "check (linux static)",
+                    "unittest-fail",
+                    UNITTEST_SUBJECT,
+                ),
+                (
+                    FailureClass::Code,
+                    "file-size-ratchet",
+                    "over-baseline",
+                    "crates/pqvcs-cli-git/tests/unit/git_index_refresh_safety.rs",
+                ),
+                (
+                    FailureClass::Code,
+                    "file-size-ratchet",
+                    "over-baseline",
+                    "scripts/experiment-2/selftest-perf.sh",
+                ),
+            ]
+        );
+        assert_eq!(report.flaky_tests.len(), 1);
+        assert_eq!(report.flaky_tests[0].test, UNITTEST_SUBJECT);
     }
 }
