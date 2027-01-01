@@ -125,6 +125,8 @@ impl<'a> AttemptData<'a> {
                 Some("failed") => ExitReason::Failed,
                 Some("infrastructure") => ExitReason::Infrastructure,
                 Some("quota") => ExitReason::Quota,
+                Some("timed_out") => ExitReason::TimedOut,
+                Some("cancelled") => ExitReason::Cancelled,
                 Some("unknown") => ExitReason::Unknown,
                 _ => return Err("expected a supported exit_reason"),
             },

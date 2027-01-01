@@ -12,6 +12,8 @@ pub enum ExitReason {
     Failed,
     Infrastructure,
     Quota,
+    TimedOut,
+    Cancelled,
     Unknown,
 }
 
@@ -84,11 +86,14 @@ pub struct ClassifiedFailure<'a> {
     pub diagnostic: Option<&'a str>,
     pub matching_passes: usize,
     pub matching_failures: usize,
+    pub has_known_scope: bool,
 }
 
 impl ClassifiedFailure<'_> {
     pub const fn suggest_rerun(&self) -> bool {
-        matches!(self.class, FailureClass::Infrastructure) && self.matching_failures < 2
+        self.has_known_scope
+            && matches!(self.class, FailureClass::Infrastructure)
+            && self.matching_failures < 2
     }
 }
 
@@ -133,10 +138,14 @@ fn provider_class(diagnostic: &str) -> Option<FailureClass> {
     if [
         "quota exceeded",
         "rate limit exceeded",
+        "secondary rate limit",
         "usage limit exceeded",
+        "too many requests",
+        "spending limit",
     ]
     .iter()
     .any(|marker| normalized.contains(marker))
+        || has_http_status(&normalized, |code| code == 429)
     {
         Some(FailureClass::Quota)
     } else if [
@@ -147,9 +156,28 @@ fn provider_class(diagnostic: &str) -> Option<FailureClass> {
         "could not resolve host",
         "runner lost",
         "lost communication with the runner",
+        "lost communication with the server",
+        "out of memory",
+        "oom-kill",
+        "oom killer",
+        "oomkilled",
+        "cannot allocate memory",
+        "sigkill",
+        "signal 9",
+        "signal: 9",
+        "exit code 137",
+        "exit status 137",
+        "exited with code 137",
+        "exited with status 137",
+        "internal server error",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "gateway time-out",
     ]
     .iter()
     .any(|marker| normalized.contains(marker))
+        || has_http_status(&normalized, |code| (500..=599).contains(&code))
     {
         Some(FailureClass::Infrastructure)
     } else {
@@ -157,14 +185,44 @@ fn provider_class(diagnostic: &str) -> Option<FailureClass> {
     }
 }
 
+fn has_http_status(normalized: &str, matches_code: impl Fn(u16) -> bool) -> bool {
+    const PREFIXES: [&str; 7] = [
+        "http/1.1 ",
+        "http/1.0 ",
+        "http/2 ",
+        "http ",
+        "status code ",
+        "status: ",
+        "status ",
+    ];
+    for prefix in PREFIXES {
+        let mut rest = normalized;
+        while let Some(idx) = rest.find(prefix) {
+            let after = &rest[idx + prefix.len()..];
+            let bytes = after.as_bytes();
+            if bytes.len() >= 3
+                && bytes[..3].iter().all(u8::is_ascii_digit)
+                && !bytes.get(3).is_some_and(u8::is_ascii_digit)
+                && let Ok(code) = after[..3].parse::<u16>()
+                && matches_code(code)
+            {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
 fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
     if attempt.exit_reason == ExitReason::Passed {
         return Vec::new();
     }
     let explicit = match attempt.exit_reason {
-        ExitReason::Infrastructure => Some(FailureClass::Infrastructure),
+        ExitReason::Infrastructure | ExitReason::TimedOut => Some(FailureClass::Infrastructure),
         ExitReason::Quota => Some(FailureClass::Quota),
-        _ => None,
+        ExitReason::Cancelled => Some(FailureClass::Unknown),
+        ExitReason::Failed | ExitReason::Unknown | ExitReason::Passed => None,
     };
     let mut entries = Vec::new();
     let mut fallback = None;
@@ -175,11 +233,19 @@ fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
         }
         let signature = parse_failure_signature(attempt.check, diagnostic);
         let test = !signature.subject.is_empty()
-            && matches!(signature.kind, "nextest-fail" | "unittest-fail");
+            && matches!(
+                signature.kind,
+                "nextest-fail" | "cargo-test-fail" | "unittest-fail" | "pytest-fail"
+            );
         if test
             || matches!(
                 signature.kind,
-                "over-baseline" | "cap-too-high" | "compile-error" | "clippy"
+                "over-baseline"
+                    | "cap-too-high"
+                    | "compile-error"
+                    | "clippy"
+                    | "rustfmt"
+                    | "linker-error"
             )
         {
             entries.push(Evidence {
@@ -211,9 +277,9 @@ fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
             fallback = Some((signature, diagnostic));
         }
     }
-    if let Some(class) = explicit.or(provider.as_ref().map(|item| item.class)) {
+    if let Some(class) = explicit {
         // Do not use a test assertion as the identity of an explicitly reported
-        // provider failure when its own diagnostic is missing.
+        // provider or cancelled failure when its own diagnostic is missing.
         let marker = provider.filter(|item| item.class == class);
         return alloc::vec![marker.unwrap_or(Evidence {
             class,
@@ -230,6 +296,9 @@ fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
     });
     entries.dedup_by(|a, b| a.signature == b.signature);
     if entries.is_empty() {
+        if let Some(marker) = provider {
+            return alloc::vec![marker];
+        }
         let (signature, diagnostic) = fallback.unzip();
         entries.push(Evidence {
             class: FailureClass::Unknown,
@@ -318,6 +387,7 @@ pub fn classify<'a>(attempts: &[Attempt<'a>]) -> Report<'a> {
                 diagnostic: item.diagnostic,
                 matching_passes,
                 matching_failures,
+                has_known_scope: scope.is_some(),
             });
         }
     }
@@ -374,6 +444,11 @@ mod tests {
                 ExitReason::Failed,
                 &["error[E0425]: missing value", "No space left on device"],
             ),
+            attempt(
+                "provider-only",
+                ExitReason::Failed,
+                &["No space left on device"],
+            ),
             attempt("quota", ExitReason::Quota, &["runner lost"]),
             attempt("limits", ExitReason::Failed, &["Rate limit exceeded"]),
             attempt("code", ExitReason::Failed, &["error[E0425]: missing value"]),
@@ -395,6 +470,7 @@ mod tests {
             classes,
             [
                 FailureClass::Infrastructure,
+                FailureClass::Code,
                 FailureClass::Infrastructure,
                 FailureClass::Quota,
                 FailureClass::Quota,
@@ -405,13 +481,14 @@ mod tests {
             ]
         );
         assert!(report.failures[0].suggest_rerun());
-        assert!(report.failures[1].suggest_rerun());
+        assert!(!report.failures[1].suggest_rerun());
+        assert!(report.failures[2].suggest_rerun());
         assert!(
-            report.failures[2..]
+            report.failures[3..]
                 .iter()
                 .all(|failure| !failure.suggest_rerun())
         );
-        assert!(report.failures[5].signature.is_none());
+        assert!(report.failures[6].signature.is_none());
         assert!(report.flaky_tests.is_empty());
         assert!(classify(&[]).failures.is_empty());
     }
@@ -670,5 +747,171 @@ mod tests {
         assert_eq!(test.failed_attempts, 2);
         assert_eq!(test.passed_attempts, 1);
         assert_eq!(test.delayed_landings, 3);
+    }
+
+    #[test]
+    fn parsed_code_beats_provider_log_substrings_unless_exit_reason_is_explicit() {
+        let report = classify(&[
+            attempt(
+                "nextest-conn-refused",
+                ExitReason::Failed,
+                &[FAIL, "Connection refused (os error 111)"],
+            ),
+            attempt(
+                "cargo-test-503",
+                ExitReason::Failed,
+                &[
+                    "test api::tests::handles_retry ... FAILED",
+                    "HTTP/1.1 503 Service Unavailable",
+                ],
+            ),
+            attempt(
+                "pytest-oom",
+                ExitReason::Failed,
+                &[
+                    "FAILED tests/test_worker.py::test_alloc - AssertionError",
+                    "Out of memory: Killed process",
+                ],
+            ),
+            attempt(
+                "unittest-error-rate-limit",
+                ExitReason::Failed,
+                &[
+                    "ERROR: test_client (pkg.TestClient.test_client)",
+                    "HTTP 429 Too Many Requests",
+                ],
+            ),
+            attempt(
+                "rustfmt-and-conn",
+                ExitReason::Failed,
+                &[
+                    "Diff in crates/forge-core/src/lib.rs:12:",
+                    "Connection reset by peer",
+                ],
+            ),
+            attempt(
+                "linker-and-disk",
+                ExitReason::Failed,
+                &[
+                    "error: linking with `cc` failed: exit status: 1",
+                    "No space left on device",
+                ],
+            ),
+            attempt(
+                "explicit-infra",
+                ExitReason::Infrastructure,
+                &[FAIL, "Connection refused"],
+            ),
+            attempt(
+                "explicit-quota",
+                ExitReason::Quota,
+                &[FAIL, "HTTP 429 Too Many Requests"],
+            ),
+        ]);
+        assert_eq!(report.failures.len(), 8);
+        for failure in &report.failures[..6] {
+            assert_eq!(failure.class, FailureClass::Code);
+            assert!(!failure.suggest_rerun());
+        }
+        assert_eq!(report.failures[6].class, FailureClass::Infrastructure);
+        assert!(report.failures[6].suggest_rerun());
+        assert_eq!(report.failures[7].class, FailureClass::Quota);
+        assert!(!report.failures[7].suggest_rerun());
+    }
+
+    #[test]
+    fn timed_out_and_cancelled_exit_reasons_and_provider_markers() {
+        let report = classify(&[
+            attempt("timeout-1", ExitReason::TimedOut, &[FAIL]),
+            attempt("cancelled-1", ExitReason::Cancelled, &[FAIL, "runner lost"]),
+            attempt(
+                "gh-server-loss",
+                ExitReason::Failed,
+                &[
+                    "2026-12-28T14:22:05.1234567Z The self-hosted runner 'fv-az1234-567' lost communication with the server.",
+                ],
+            ),
+            attempt(
+                "oom-137",
+                ExitReason::Failed,
+                &["Process completed with exit code 137."],
+            ),
+            attempt(
+                "http-502",
+                ExitReason::Failed,
+                &["fatal: unable to access repo: The requested URL returned error: HTTP 502"],
+            ),
+            attempt(
+                "http-429",
+                ExitReason::Failed,
+                &["registry returned status 429 Too Many Requests"],
+            ),
+            attempt(
+                "spending-limit",
+                ExitReason::Failed,
+                &[
+                    "The job was not started because recent account payments have failed or your spending limit needs to be increased.",
+                ],
+            ),
+        ]);
+        let classes: Vec<_> = report
+            .failures
+            .iter()
+            .map(|failure| (failure.attempt, failure.class, failure.suggest_rerun()))
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                ("timeout-1", FailureClass::Infrastructure, true),
+                ("cancelled-1", FailureClass::Unknown, false),
+                ("gh-server-loss", FailureClass::Infrastructure, true),
+                ("oom-137", FailureClass::Infrastructure, true),
+                ("http-502", FailureClass::Infrastructure, true),
+                ("http-429", FailureClass::Quota, false),
+                ("spending-limit", FailureClass::Quota, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn suggest_rerun_requires_known_scope_and_caps_normalized_repeats() {
+        let missing_scope = Attempt {
+            scope: None,
+            ..attempt("no-scope", ExitReason::Infrastructure, &["runner lost"])
+        };
+        let incomplete_scope = Attempt {
+            scope: Some(Scope {
+                tree: "  ",
+                ..SCOPE
+            }),
+            ..attempt("partial-scope", ExitReason::TimedOut, &[])
+        };
+        let repeat_a = attempt(
+            "loss-a",
+            ExitReason::Failed,
+            &[
+                "2026-12-28T14:22:05.1234567Z The self-hosted runner 'fv-az1234-567' lost communication with the server.",
+            ],
+        );
+        let repeat_b = attempt(
+            "loss-b",
+            ExitReason::Failed,
+            &[
+                "2026-12-28T15:01:09.9876543Z The self-hosted runner 'fv-az9999-123' lost communication with the server.",
+            ],
+        );
+        let report = classify(&[missing_scope, incomplete_scope, repeat_a, repeat_b]);
+        assert_eq!(report.failures.len(), 4);
+        assert_eq!(report.failures[0].class, FailureClass::Infrastructure);
+        assert!(!report.failures[0].has_known_scope);
+        assert!(!report.failures[0].suggest_rerun());
+        assert_eq!(report.failures[1].class, FailureClass::Infrastructure);
+        assert!(!report.failures[1].has_known_scope);
+        assert!(!report.failures[1].suggest_rerun());
+        assert_eq!(report.failures[2].signature, report.failures[3].signature);
+        assert_eq!(report.failures[2].matching_failures, 2);
+        assert_eq!(report.failures[3].matching_failures, 2);
+        assert!(!report.failures[2].suggest_rerun());
+        assert!(!report.failures[3].suggest_rerun());
     }
 }

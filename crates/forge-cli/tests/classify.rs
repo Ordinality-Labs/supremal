@@ -195,3 +195,131 @@ fn handles_empty_input_and_reports_usage_read_and_schema_errors() {
     assert_eq!(usage.status.code(), Some(64));
     assert!(String::from_utf8_lossy(&usage.stderr).contains("Usage: sup classify"));
 }
+
+#[test]
+fn replays_infrastructure_quota_timeout_cancellation_and_precedence_fixtures() {
+    let scope = json!({
+        "tree": "tree-a",
+        "base": "base-a",
+        "workflow": "workflow-digest-a",
+        "environment": "ubuntu-latest",
+        "reporter": "github-actions",
+    });
+    let output = classify(&json!({"attempts": [
+        {
+            "id": "code-with-conn-refused",
+            "check": "check (linux)",
+            "scope": scope,
+            "exit_reason": "failed",
+            "diagnostics": [
+                "FAIL [ 0.201s] (1/2) forge-core::tests::smoke",
+                "Connection refused (os error 111)"
+            ]
+        },
+        {
+            "id": "gh-runner-loss-1",
+            "check": "check (linux)",
+            "scope": scope,
+            "exit_reason": "failed",
+            "diagnostics": [
+                "2026-12-28T14:22:05.1234567Z The self-hosted runner 'fv-az1234-567' lost communication with the server."
+            ]
+        },
+        {
+            "id": "gh-runner-loss-2",
+            "check": "check (linux)",
+            "scope": scope,
+            "exit_reason": "failed",
+            "diagnostics": [
+                "2026-12-28T15:01:09.9876543Z The self-hosted runner 'fv-az9999-123' lost communication with the server."
+            ]
+        },
+        {
+            "id": "oom-137-with-scope",
+            "check": "check (linux)",
+            "scope": scope,
+            "exit_reason": "failed",
+            "diagnostics": ["Process completed with exit code 137."]
+        },
+        {
+            "id": "oom-137-without-scope",
+            "check": "check (linux)",
+            "exit_reason": "failed",
+            "diagnostics": ["Process completed with exit code 137."]
+        },
+        {
+            "id": "http-503",
+            "check": "check (linux)",
+            "scope": scope,
+            "exit_reason": "failed",
+            "diagnostics": ["fatal: unable to access origin: HTTP/1.1 503 Service Unavailable"]
+        },
+        {
+            "id": "spending-limit",
+            "check": "check (linux)",
+            "scope": scope,
+            "exit_reason": "failed",
+            "diagnostics": [
+                "The job was not started because recent account payments have failed or your spending limit needs to be increased."
+            ]
+        },
+        {
+            "id": "http-429",
+            "check": "check (linux)",
+            "scope": scope,
+            "exit_reason": "failed",
+            "diagnostics": ["registry returned HTTP 429 Too Many Requests"]
+        },
+        {
+            "id": "timed-out",
+            "check": "check (linux)",
+            "scope": scope,
+            "exit_reason": "timed_out",
+            "diagnostics": ["FAIL [ 0.201s] (1/2) forge-core::tests::smoke"]
+        },
+        {
+            "id": "cancelled",
+            "check": "check (linux)",
+            "scope": scope,
+            "exit_reason": "cancelled",
+            "diagnostics": [
+                "FAIL [ 0.201s] (1/2) forge-core::tests::smoke",
+                "runner lost"
+            ]
+        }
+    ]}).to_string());
+    assert!(output.status.success());
+    let failures = envelope(&output)["data"]["failures"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(failures.len(), 10);
+
+    let summary: Vec<_> = failures
+        .iter()
+        .map(|f| {
+            (
+                f["attempt"].as_str().unwrap(),
+                f["class"].as_str().unwrap(),
+                f["suggest_rerun"].as_bool().unwrap(),
+                f["matching_failures"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("code-with-conn-refused", "code", false, 1),
+            ("gh-runner-loss-1", "infrastructure", false, 2),
+            ("gh-runner-loss-2", "infrastructure", false, 2),
+            ("oom-137-with-scope", "infrastructure", true, 1),
+            ("oom-137-without-scope", "infrastructure", false, 1),
+            ("http-503", "infrastructure", true, 1),
+            ("spending-limit", "quota", false, 1),
+            ("http-429", "quota", false, 1),
+            ("timed-out", "infrastructure", true, 1),
+            ("cancelled", "unknown", false, 1),
+        ]
+    );
+    assert_eq!(failures[1]["signature"], failures[2]["signature"]);
+}

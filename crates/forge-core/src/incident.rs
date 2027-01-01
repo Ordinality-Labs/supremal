@@ -96,8 +96,8 @@ pub const fn should_close_incident(later_trunk_verdict: CheckVerdict) -> bool {
 
 /// Reduce a failure diagnostic to a stable `(check, kind, subject)` signature.
 ///
-/// Supports file-size and visibility ratchets, Clippy, Rust compiler errors, cargo-nextest,
-/// Python unittest, and a general fallback.
+/// Supports file-size and visibility ratchets, Clippy, Rust compiler and linker errors,
+/// rustfmt diffs, cargo-nextest, `cargo test`, pytest, Python unittest, and a general fallback.
 pub fn parse_failure_signature<'a>(check: &'a str, diagnostic: &'a str) -> FailureSignature<'a> {
     let diagnostic = diagnostic.trim();
     let first_line = diagnostic.lines().next().unwrap_or_default().trim_end();
@@ -135,7 +135,35 @@ pub fn parse_failure_signature<'a>(check: &'a str, diagnostic: &'a str) -> Failu
     if let Some(sig) = diagnostic
         .lines()
         .map(str::trim)
+        .find_map(|line| parse_linker_signature(check, line))
+    {
+        return sig;
+    }
+    if let Some(sig) = diagnostic
+        .lines()
+        .map(str::trim)
+        .find_map(|line| parse_rustfmt_signature(check, line))
+    {
+        return sig;
+    }
+    if let Some(sig) = diagnostic
+        .lines()
+        .map(str::trim)
         .find_map(|line| parse_nextest_signature(check, line))
+    {
+        return sig;
+    }
+    if let Some(sig) = diagnostic
+        .lines()
+        .map(str::trim)
+        .find_map(|line| parse_cargo_test_signature(check, line))
+    {
+        return sig;
+    }
+    if let Some(sig) = diagnostic
+        .lines()
+        .map(str::trim)
+        .find_map(|line| parse_pytest_signature(check, line))
     {
         return sig;
     }
@@ -156,13 +184,242 @@ pub fn parse_failure_signature<'a>(check: &'a str, diagnostic: &'a str) -> Failu
 const TEMP_PATH_MARKERS: [&str; 3] = ["/var/tmp/", "/_temp/", "/tmp/"];
 
 fn normalize_counts(line: &str) -> Cow<'_, str> {
-    match normalize_temp_paths(line) {
-        Cow::Borrowed(s) => normalize_standalone_numbers(s),
-        Cow::Owned(owned) => match normalize_standalone_numbers(&owned) {
+    let normalized = normalize_temp_paths(line);
+    let normalized = apply_normalizer(normalized, normalize_iso8601_timestamps);
+    let normalized = apply_normalizer(normalized, normalize_runner_ids);
+    apply_normalizer(normalized, normalize_standalone_numbers)
+}
+
+fn apply_normalizer<'a>(input: Cow<'a, str>, normalize: fn(&str) -> Cow<'_, str>) -> Cow<'a, str> {
+    match input {
+        Cow::Borrowed(s) => normalize(s),
+        Cow::Owned(owned) => match normalize(&owned) {
             Cow::Borrowed(_) => Cow::Owned(owned),
-            Cow::Owned(normalized) => Cow::Owned(normalized),
+            Cow::Owned(updated) => Cow::Owned(updated),
         },
     }
+}
+
+fn normalize_iso8601_timestamps(line: &str) -> Cow<'_, str> {
+    let bytes = line.as_bytes();
+    let mut normalized = String::new();
+    let mut copied_until = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if let Some(end) = match_iso8601_timestamp(bytes, i) {
+            normalized.push_str(&line[copied_until..i]);
+            normalized.push_str("<timestamp>");
+            copied_until = end;
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+
+    if copied_until == 0 {
+        Cow::Borrowed(line)
+    } else {
+        normalized.push_str(&line[copied_until..]);
+        Cow::Owned(normalized)
+    }
+}
+
+fn match_iso8601_timestamp(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    if start + 19 > len {
+        return None;
+    }
+    if start > 0 && bytes[start - 1].is_ascii_digit() {
+        return None;
+    }
+    if !(bytes[start..start + 4].iter().all(u8::is_ascii_digit)
+        && bytes[start + 4] == b'-'
+        && bytes[start + 5..start + 7].iter().all(u8::is_ascii_digit)
+        && bytes[start + 7] == b'-'
+        && bytes[start + 8..start + 10].iter().all(u8::is_ascii_digit)
+        && matches!(bytes[start + 10], b'T' | b't' | b' ')
+        && bytes[start + 11..start + 13].iter().all(u8::is_ascii_digit)
+        && bytes[start + 13] == b':'
+        && bytes[start + 14..start + 16].iter().all(u8::is_ascii_digit)
+        && bytes[start + 16] == b':'
+        && bytes[start + 17..start + 19].iter().all(u8::is_ascii_digit))
+    {
+        return None;
+    }
+    let mut end = start + 19;
+    if end < len && bytes[end] == b'.' && end + 1 < len && bytes[end + 1].is_ascii_digit() {
+        end += 1;
+        while end < len && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+    }
+    if end < len && matches!(bytes[end], b'Z' | b'z') {
+        end += 1;
+    } else if end + 5 <= len && matches!(bytes[end], b'+' | b'-') {
+        if end + 6 <= len
+            && bytes[end + 1..end + 3].iter().all(u8::is_ascii_digit)
+            && bytes[end + 3] == b':'
+            && bytes[end + 4..end + 6].iter().all(u8::is_ascii_digit)
+        {
+            end += 6;
+        } else if bytes[end + 1..end + 5].iter().all(u8::is_ascii_digit) {
+            end += 5;
+        }
+    }
+    if end < len && bytes[end].is_ascii_alphanumeric() {
+        return None;
+    }
+    Some(end)
+}
+
+fn normalize_runner_ids(line: &str) -> Cow<'_, str> {
+    let normalized = normalize_labeled_runner_ids(line);
+    apply_normalizer(normalized, normalize_runner_id_tokens)
+}
+
+fn normalize_labeled_runner_ids(line: &str) -> Cow<'_, str> {
+    const PREFIXES: [&str; 9] = [
+        "self-hosted runner ",
+        "runner_id=",
+        "runner_id:",
+        "runner-id=",
+        "runner-id:",
+        "runner id=",
+        "runner id:",
+        "runner name=",
+        "runner name:",
+    ];
+    let lower = line.to_ascii_lowercase();
+    let mut normalized = String::new();
+    let mut copied_until = 0;
+    let mut scan_from = 0;
+
+    while let Some((offset, prefix_len)) = PREFIXES
+        .iter()
+        .filter_map(|prefix| {
+            lower[scan_from..]
+                .find(prefix)
+                .map(|pos| (pos, prefix.len()))
+        })
+        .min_by_key(|&(pos, _)| pos)
+    {
+        let mut value_start = scan_from + offset + prefix_len;
+        let bytes = line.as_bytes();
+        while value_start < bytes.len() && bytes[value_start] == b' ' {
+            value_start += 1;
+        }
+        if value_start >= bytes.len() {
+            break;
+        }
+        let (replace_start, replace_end) = if matches!(bytes[value_start], b'\'' | b'"') {
+            let quote = bytes[value_start];
+            let inner_start = value_start + 1;
+            if let Some(rel_end) = line[inner_start..].find(quote as char) {
+                (inner_start, inner_start + rel_end)
+            } else {
+                scan_from = inner_start;
+                continue;
+            }
+        } else {
+            let tail = &line[value_start..];
+            let token_len = tail
+                .find(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, ',' | ';' | ')' | ']' | '}' | '\'' | '"')
+                })
+                .unwrap_or(tail.len());
+            (value_start, value_start + token_len)
+        };
+        if replace_end > replace_start {
+            normalized.push_str(&line[copied_until..replace_start]);
+            normalized.push_str("<runner>");
+            copied_until = replace_end;
+            scan_from = replace_end;
+        } else {
+            scan_from = value_start + 1;
+        }
+    }
+
+    if copied_until == 0 {
+        Cow::Borrowed(line)
+    } else {
+        normalized.push_str(&line[copied_until..]);
+        Cow::Owned(normalized)
+    }
+}
+
+fn normalize_runner_id_tokens(line: &str) -> Cow<'_, str> {
+    let mut normalized = String::new();
+    let mut copied_until = 0;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if is_runner_token_byte(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_runner_token_byte(bytes[i]) {
+                i += 1;
+            }
+            let token = &line[start..i];
+            if is_runner_id_token(token) {
+                normalized.push_str(&line[copied_until..start]);
+                normalized.push_str("<runner>");
+                copied_until = i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    if copied_until == 0 {
+        Cow::Borrowed(line)
+    } else {
+        normalized.push_str(&line[copied_until..]);
+        Cow::Owned(normalized)
+    }
+}
+
+fn is_runner_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+}
+
+fn is_runner_id_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("fv-az")
+        && let Some((a, b)) = rest.split_once('-')
+        && !a.is_empty()
+        && !b.is_empty()
+        && a.bytes().all(|byte| byte.is_ascii_digit())
+        && b.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("mac-") {
+        let digits = rest.strip_suffix(".local").unwrap_or(rest);
+        if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return true;
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("win-")
+        && rest.len() >= 6
+        && rest.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && rest.bytes().any(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    for sep in ["runner-", "runner_"] {
+        if let Some(pos) = lower.find(sep) {
+            let valid_prefix = pos == 0 || matches!(lower.as_bytes()[pos - 1], b'-' | b'_');
+            let suffix = &lower[pos + sep.len()..];
+            if valid_prefix
+                && !suffix.is_empty()
+                && suffix.bytes().any(|byte| byte.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn normalize_temp_paths(line: &str) -> Cow<'_, str> {
@@ -342,6 +599,77 @@ fn clippy_lint_id(line: &str) -> Option<&str> {
     (end != 0).then(|| &rest[..prefix.len() + end])
 }
 
+/// Parse linker failure lines from rustc, GNU ld/lld, Apple ld, and MSVC link.exe.
+pub fn parse_linker_signature<'a>(check: &'a str, line: &'a str) -> Option<FailureSignature<'a>> {
+    if let Some(detail) = line.strip_prefix("error: ")
+        && detail.starts_with("linking with ")
+        && let Some((head, _)) = detail.split_once(" failed")
+    {
+        return Some(FailureSignature {
+            check,
+            kind: "linker-error",
+            subject: alloc::format!("{head} failed").into(),
+        });
+    }
+    if let Some(idx) = line.find("error LNK") {
+        let rest = &line[idx + "error ".len()..];
+        let code_end = rest
+            .find(|ch: char| !ch.is_ascii_alphanumeric())
+            .unwrap_or(rest.len());
+        let code = &rest[..code_end];
+        if code.len() > 3 && code[3..].bytes().all(|b| b.is_ascii_digit()) {
+            return Some(FailureSignature {
+                check,
+                kind: "linker-error",
+                subject: code.into(),
+            });
+        }
+    }
+    for marker in [
+        "undefined reference to ",
+        "undefined symbol: ",
+        "Undefined symbols for architecture ",
+        "cannot find -l",
+        "library not found for -l",
+    ] {
+        if let Some(idx) = line.find(marker) {
+            return Some(FailureSignature {
+                check,
+                kind: "linker-error",
+                subject: line[idx..].trim().into(),
+            });
+        }
+    }
+    None
+}
+
+/// Parse `cargo fmt --check` diff headers like `"Diff in crates/foo/src/lib.rs:42:"`.
+pub fn parse_rustfmt_signature<'a>(check: &'a str, line: &'a str) -> Option<FailureSignature<'a>> {
+    let rest = line.strip_prefix("Diff in ")?.trim().trim_end_matches(':');
+    let path = if let Some((head, line_part)) = rest.rsplit_once(" at line ")
+        && !line_part.is_empty()
+        && line_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        head
+    } else if let Some((head, line_part)) = rest.rsplit_once(':')
+        && !line_part.is_empty()
+        && line_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        head
+    } else {
+        rest
+    }
+    .trim();
+    if path.is_empty() || !(path.ends_with(".rs") || path.contains('/') || path.contains('\\')) {
+        return None;
+    }
+    Some(FailureSignature {
+        check,
+        kind: "rustfmt",
+        subject: path.into(),
+    })
+}
+
 /// Parse cargo-nextest lines like `"FAIL [ 0.123s] ( 1/10) crate::mod test_name"`.
 pub fn parse_nextest_signature<'a>(check: &'a str, line: &'a str) -> Option<FailureSignature<'a>> {
     let rest = line.strip_prefix("FAIL [")?;
@@ -353,15 +681,73 @@ pub fn parse_nextest_signature<'a>(check: &'a str, line: &'a str) -> Option<Fail
     })
 }
 
-/// Parse Python unittest failures, including subtests with a clipped parameter suffix.
+/// Parse `cargo test` lines like `"test module::tests::case ... FAILED"`.
+pub fn parse_cargo_test_signature<'a>(
+    check: &'a str,
+    line: &'a str,
+) -> Option<FailureSignature<'a>> {
+    let rest = line.strip_prefix("test ")?;
+    let (name, status) = rest.split_once(" ... ")?;
+    let status = status.trim();
+    if status != "FAILED" && !status.starts_with("FAILED ") {
+        return None;
+    }
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(FailureSignature {
+        check,
+        kind: "cargo-test-fail",
+        subject: name.into(),
+    })
+}
+
+/// Parse pytest failure/error lines in summary or verbose formats.
+pub fn parse_pytest_signature<'a>(check: &'a str, line: &'a str) -> Option<FailureSignature<'a>> {
+    let candidate = if let Some(rest) = line
+        .strip_prefix("FAILED ")
+        .or_else(|| line.strip_prefix("ERROR "))
+    {
+        rest.split(" - ").next()?.trim()
+    } else if let Some((head, tail)) = line
+        .split_once(" FAILED")
+        .or_else(|| line.split_once(" ERROR"))
+    {
+        if !(tail.is_empty() || tail.starts_with(" [")) {
+            return None;
+        }
+        head.trim()
+    } else {
+        return None;
+    };
+    let (file, test_part) = candidate.split_once("::")?;
+    if file.is_empty()
+        || test_part.is_empty()
+        || file.chars().any(char::is_whitespace)
+        || !file.ends_with(".py")
+    {
+        return None;
+    }
+    Some(FailureSignature {
+        check,
+        kind: "pytest-fail",
+        subject: candidate.into(),
+    })
+}
+
+/// Parse Python unittest failures and errors, including subtests with a clipped parameter suffix.
 pub fn parse_python_unittest_signature<'a>(
     check: &'a str,
     line: &'a str,
 ) -> Option<FailureSignature<'a>> {
-    let subject = line.strip_prefix("FAIL: ")?.trim();
+    let subject = line
+        .strip_prefix("FAIL: ")
+        .or_else(|| line.strip_prefix("ERROR: "))?
+        .trim();
     let (name, remainder) = subject.split_once(" (")?;
     let (test_case, _) = remainder.split_once(')')?;
-    if name.is_empty() || test_case.is_empty() {
+    if !is_python_dotted_ident(name) || !is_python_dotted_ident(test_case) {
         return None;
     }
     Some(FailureSignature {
@@ -369,6 +755,13 @@ pub fn parse_python_unittest_signature<'a>(
         kind: "unittest-fail",
         subject: subject.into(),
     })
+}
+
+fn is_python_dotted_ident(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.')
 }
 
 /// Extract deduplicated repository-relative failing file paths from all lines
@@ -1116,5 +1509,176 @@ error: could not compile `pqvcs-cli-wc` (lib) due to 1 previous error
 unexpected boom";
         assert!(extract_failing_files(generic).is_empty());
         assert!(extract_failing_files("").is_empty());
+    }
+
+    #[test]
+    fn parses_cargo_test_pytest_unittest_error_rustfmt_and_linker_signatures() {
+        assert_eq!(
+            parse_failure_signature(
+                "check (linux)",
+                "test failure_class::tests::precedence ... FAILED"
+            ),
+            FailureSignature {
+                check: "check (linux)",
+                kind: "cargo-test-fail",
+                subject: "failure_class::tests::precedence".into(),
+            }
+        );
+        assert!(
+            parse_cargo_test_signature(
+                "check (linux)",
+                "test result: FAILED. 10 passed; 1 failed; 0 ignored"
+            )
+            .is_none()
+        );
+
+        assert_eq!(
+            parse_failure_signature(
+                "check (python)",
+                "ERROR: test_setup (scripts.test_ci.CiTest.test_setup)"
+            ),
+            FailureSignature {
+                check: "check (python)",
+                kind: "unittest-fail",
+                subject: "test_setup (scripts.test_ci.CiTest.test_setup)".into(),
+            }
+        );
+        assert!(
+            parse_python_unittest_signature(
+                "check (python)",
+                "ERROR: Found 1 issue (non unittest details)"
+            )
+            .is_none()
+        );
+        // Ratchet ERROR: lines must still take precedence over unittest ERROR:.
+        let ratchet_and_unittest = "\
+ERROR: scripts/app.py: 912 lines exceeds allowlist cap 900
+ERROR: test_setup (scripts.test_ci.CiTest.test_setup)";
+        assert_eq!(
+            parse_failure_signature("check (linux static)", ratchet_and_unittest),
+            FailureSignature {
+                check: "file-size-ratchet",
+                kind: "over-baseline",
+                subject: "scripts/app.py".into(),
+            }
+        );
+
+        assert_eq!(
+            parse_failure_signature(
+                "check (pytest)",
+                "FAILED tests/test_auth.py::TestAuth::test_login[case 1] - AssertionError: bad"
+            ),
+            FailureSignature {
+                check: "check (pytest)",
+                kind: "pytest-fail",
+                subject: "tests/test_auth.py::TestAuth::test_login[case 1]".into(),
+            }
+        );
+        assert_eq!(
+            parse_failure_signature(
+                "check (pytest)",
+                "tests/test_auth.py::test_refresh FAILED [ 50%]"
+            ),
+            FailureSignature {
+                check: "check (pytest)",
+                kind: "pytest-fail",
+                subject: "tests/test_auth.py::test_refresh".into(),
+            }
+        );
+        assert!(
+            parse_pytest_signature("check (pytest)", "FAILED: static guardrail unit tests")
+                .is_none()
+        );
+
+        assert_eq!(
+            parse_failure_signature("fmt", "Diff in crates/forge-core/src/incident.rs:42:"),
+            FailureSignature {
+                check: "fmt",
+                kind: "rustfmt",
+                subject: "crates/forge-core/src/incident.rs".into(),
+            }
+        );
+        assert_eq!(
+            parse_failure_signature(
+                "fmt",
+                "Diff in crates/forge-core/src/incident.rs at line 99:"
+            ),
+            FailureSignature {
+                check: "fmt",
+                kind: "rustfmt",
+                subject: "crates/forge-core/src/incident.rs".into(),
+            }
+        );
+
+        assert_eq!(
+            parse_failure_signature("build", "error: linking with `cc` failed: exit status: 1"),
+            FailureSignature {
+                check: "build",
+                kind: "linker-error",
+                subject: "linking with `cc` failed".into(),
+            }
+        );
+        assert_eq!(
+            parse_failure_signature(
+                "build",
+                "foo.obj : error LNK2019: unresolved external symbol _bar"
+            ),
+            FailureSignature {
+                check: "build",
+                kind: "linker-error",
+                subject: "LNK2019".into(),
+            }
+        );
+        assert_eq!(
+            parse_failure_signature("build", "main.o: undefined reference to `missing_fn'"),
+            FailureSignature {
+                check: "build",
+                kind: "linker-error",
+                subject: "undefined reference to `missing_fn'".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn fallback_normalizes_iso8601_timestamps_and_runner_ids() {
+        let a = parse_failure_signature(
+            "linux",
+            "2026-12-28T14:22:05.1234567Z The self-hosted runner 'fv-az1234-567' lost communication with the server.",
+        );
+        let b = parse_failure_signature(
+            "linux",
+            "2026-12-28T15:01:09.9876543Z The self-hosted runner 'fv-az9876-321' lost communication with the server.",
+        );
+        assert_eq!(a, b);
+        assert_eq!(
+            a.subject,
+            "<timestamp> The self-hosted runner '<runner>' lost communication with the server."
+        );
+
+        let mac_a = parse_failure_signature(
+            "macos",
+            "2026-12-28T14:22:05+00:00 Mac-1735398123456.local connection reset by peer",
+        );
+        let mac_b = parse_failure_signature(
+            "macos",
+            "2026-12-28T16:10:00-08:00 Mac-1735399999999.local connection reset by peer",
+        );
+        assert_eq!(mac_a, mac_b);
+        assert_eq!(
+            mac_a.subject,
+            "<timestamp> <runner> connection reset by peer"
+        );
+
+        let gha_a =
+            parse_failure_signature("linux", "gha-runner-04b2: HTTP 503 Service Unavailable");
+        let gha_b =
+            parse_failure_signature("linux", "gha-runner-99ff: HTTP 503 Service Unavailable");
+        assert_eq!(gha_a, gha_b);
+        assert_eq!(gha_a.subject, "<runner>: HTTP # Service Unavailable");
+
+        let kv_a = parse_failure_signature("linux", "runner_id=abc123 lost communication");
+        let kv_b = parse_failure_signature("linux", "runner_id=xyz987 lost communication");
+        assert_eq!(kv_a, kv_b);
+        assert_eq!(kv_a.subject, "runner_id=<runner> lost communication");
     }
 }
