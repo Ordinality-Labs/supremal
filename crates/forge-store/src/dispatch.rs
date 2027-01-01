@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn migration_sixteen_preserves_prior_tables_and_records_cancellation_minutes() {
         let db = temp_db("dispatched-runs");
-        let old = SqliteStore::open(&db).unwrap();
+        let old = SqliteStore::open_for_test(&db).unwrap();
         old.conn
             .execute_batch(
                 "DROP TABLE IF EXISTS mirror_remote_refs;
@@ -272,7 +272,7 @@ mod tests {
         );
         drop(conn);
 
-        let store = SqliteStore::open(&db).unwrap();
+        let store = SqliteStore::open_for_test(&db).unwrap();
         assert_eq!(
             store.schema_version().unwrap(),
             crate::CURRENT_SCHEMA_VERSION

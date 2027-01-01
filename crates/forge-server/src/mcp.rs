@@ -78,6 +78,12 @@ pub fn untrusted_json(source: &str, raw_text: &str, max_bytes: usize) -> String 
 /// Handle a single JSON-RPC 2.0 request line and return the response line, or
 /// `None` for notifications that require no response.
 pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
+    handle_jsonrpc_line_with_replay(line, None)
+}
+
+/// Handle a single JSON-RPC 2.0 request line with optional `WhyReplay` data and
+/// return the response line, or `None` for notifications that require no response.
+pub fn handle_jsonrpc_line_with_replay(line: &str, replay: Option<&WhyReplay>) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -97,7 +103,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
         ),
         "tools/call" => {
             let name = mcp_tool_name(trimmed).unwrap_or_default();
-            match dispatch_tool(&name, trimmed) {
+            match dispatch_with_replay(&name, trimmed, replay) {
                 Ok(envelope_json) => format!(
                     r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"{}"}}],"isError":false}}}}"#,
                     json_escape(&envelope_json),
@@ -170,7 +176,19 @@ fn dispatch_with_replay(
 
 /// Run the MCP server loop over standard input/output lines.
 pub fn serve_stdio<R: BufRead, W: Write>(reader: R, writer: W) -> std::io::Result<()> {
-    serve_lines(reader, writer, handle_jsonrpc_line)
+    serve_stdio_with_replay(reader, writer, None)
+}
+
+/// Run the read-only MCP server loop over standard input/output lines with
+/// optional `WhyReplay` data.
+pub fn serve_stdio_with_replay<R: BufRead, W: Write>(
+    reader: R,
+    writer: W,
+    replay: Option<&WhyReplay>,
+) -> std::io::Result<()> {
+    serve_lines(reader, writer, |line| {
+        handle_jsonrpc_line_with_replay(line, replay)
+    })
 }
 
 /// Stateful MCP session. The host binds the actor before accepting requests;
@@ -1011,6 +1029,25 @@ mod tests {
         assert!(lines[0].contains(MCP_PROTOCOL_VERSION));
         assert!(lines[1].contains("ordinality.forge.v1"));
         assert!(lines[1].contains("trunk"));
+    }
+
+    #[test]
+    fn serve_stdio_with_replay_serves_why_replay_in_read_only_mode() {
+        let replay = WhyReplay::read(std::io::Cursor::new(
+            r#"{"kind":"pr_landed","number":42,"timestamp_ms":1,"sequence":0}"#,
+        ))
+        .unwrap();
+        let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"forge_why\",\"arguments\":{\"change\":\"42\"}}}\n";
+        let mut output = Vec::new();
+        serve_stdio_with_replay(&input[..], &mut output, Some(&replay)).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let response: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(response["result"]["isError"], false);
+        let envelope: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(envelope["data"]["reason_code"], "landed");
+        assert_eq!(envelope["data"]["untrusted_context"][0]["text"], "#42");
     }
 
     #[test]
