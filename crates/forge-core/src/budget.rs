@@ -1,5 +1,7 @@
 //! Spending limits and job admission policy. Money is in USD microdollars.
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const DAY_MS: i64 = 86_400_000;
@@ -129,6 +131,28 @@ pub enum Reason {
     MissingMinuteLimit,
     OverMoney { budget: i64, excess: u128 },
     OverMinutes { budget: i64, excess: u128 },
+}
+
+impl Reason {
+    pub fn explanation(&self) -> String {
+        match *self {
+            Self::UnknownPrice => "list price is unknown".into(),
+            Self::UnknownMinutes => "expected minutes are unknown".into(),
+            Self::UnknownQuota => "remaining quota is unknown".into(),
+            Self::UnknownCredit => "credit balance is unknown".into(),
+            Self::InsufficientQuota { excess } => {
+                format!("provider account quota exceeded by {excess} minutes")
+            }
+            Self::MissingMoneyLimit => "no matching money limit".into(),
+            Self::MissingMinuteLimit => "no matching minute limit".into(),
+            Self::OverMoney { budget, excess } => {
+                format!("budget {budget} exceeded by {excess} USD microdollars")
+            }
+            Self::OverMinutes { budget, excess } => {
+                format!("budget {budget} exceeded by {excess} minutes")
+            }
+        }
+    }
 }
 
 pub fn approval_reasons(

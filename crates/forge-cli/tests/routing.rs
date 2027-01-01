@@ -136,4 +136,219 @@ fn distinguishes_measured_empty_and_unreadable_replays() {
     assert_eq!(unreadable.status.code(), Some(74));
     assert_eq!(json(&unreadable)["ok"], false);
     assert_eq!(route(&["--events", "--json"]).status.code(), Some(64));
+    assert_eq!(route(&["--catalog", "--json"]).status.code(), Some(64));
+}
+
+#[test]
+fn models_all_five_required_checks_on_recorded_fixture() {
+    let output = route(&[
+        "--events",
+        "fixtures/ordinality-2026-12-28/events.jsonl.gz",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let parsed = json(&output);
+    let data = &parsed["data"];
+    assert_eq!(data["excluded_checks"], 223);
+    let decisions = data["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 4_474);
+    for check in [
+        "check (linux)",
+        "check (windows)",
+        "check (macos apple silicon)",
+        "Gitleaks secret scan",
+        "Privacy & hygiene guard",
+    ] {
+        assert!(
+            decisions.iter().any(|d| d["check_name"] == check),
+            "expected modeled decisions for {check}"
+        );
+    }
+}
+
+#[test]
+fn supports_custom_catalog_with_credits_budgets_and_unknown_prices() {
+    let root = std::env::temp_dir().join(format!("sup-routing-catalog-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir(&root).unwrap();
+    let events_path = root.join("events.jsonl");
+    let catalog_path = root.join("catalog.json");
+
+    fs::write(
+        &events_path,
+        concat!(
+            r#"{"kind":"revision","number":1,"index":0,"committed_at":100}"#, "\n",
+            r#"{"kind":"pr_check","number":1,"index":0,"sequence":1,"name":"check (linux)","conclusion":"SUCCESS","submitted_at":100,"started_at":100,"completed_at":160}"#, "\n",
+            r#"{"kind":"pr_check","number":1,"index":0,"sequence":2,"name":"check (windows)","conclusion":"SUCCESS","submitted_at":110,"started_at":110,"completed_at":170}"#, "\n",
+            r#"{"kind":"pr_check","number":1,"index":0,"sequence":3,"name":"check (macos apple silicon)","conclusion":"SUCCESS","submitted_at":120,"started_at":120,"completed_at":180}"#, "\n",
+        ),
+    )
+    .unwrap();
+
+    // 1. Credit-funded alternative runner reduces net cost and returns Continue.
+    fs::write(
+        &catalog_path,
+        serde_json::json!({
+            "destinations": [
+                {
+                    "id": "github-linux-x64",
+                    "platform": "linux",
+                    "arch": "x64",
+                    "capacity": 4,
+                    "price_per_min_micro_usd": 6000,
+                    "provider": "github",
+                    "account": "default"
+                },
+                {
+                    "id": "cloud-linux-x64",
+                    "platform": "linux",
+                    "arch": "x64",
+                    "capacity": 4,
+                    "price_per_min_micro_usd": 8000,
+                    "provider": "cloud",
+                    "account": "promo"
+                },
+                {
+                    "id": "github-windows-x64",
+                    "platform": "windows",
+                    "arch": "x64",
+                    "capacity": 4,
+                    "price_per_min_micro_usd": 10000,
+                    "provider": "github",
+                    "account": "default"
+                },
+                {
+                    "id": "github-macos-arm64",
+                    "platform": "macos",
+                    "arch": "arm64",
+                    "capacity": 4,
+                    "price_per_min_micro_usd": 62000,
+                    "provider": "github",
+                    "account": "default"
+                }
+            ],
+            "credits": [
+                {
+                    "provider": "cloud",
+                    "account": "promo",
+                    "balance_micro_usd": 10000,
+                    "expires_at_ms": 2000000000000i64
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let credited = route(&[
+        "--events",
+        events_path.to_str().unwrap(),
+        "--catalog",
+        catalog_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(credited.status.success(), "{:?}", credited.stderr);
+    let parsed = json(&credited);
+    let data = &parsed["data"];
+    assert_eq!(data["recommendation"]["decision"], "Continue");
+    assert_eq!(data["routed_replay"]["credits_used_micro_usd"], 8_000);
+    assert_eq!(data["net_cost_saved_micro_usd"], 6_000);
+    assert_eq!(
+        data["decisions"][0]["chosen_destination_id"],
+        "cloud-linux-x64"
+    );
+    assert_eq!(
+        data["decisions"][0]["ranked_candidates"][0]["predicted_net_cost_micro_usd"],
+        0
+    );
+
+    // 2. Unknown price and tight budget cap flag jobs for approval and return Stop.
+    fs::write(
+        &catalog_path,
+        serde_json::json!({
+            "destinations": [
+                {
+                    "id": "github-linux-x64",
+                    "platform": "linux",
+                    "arch": "x64",
+                    "capacity": 4,
+                    "price_per_min_micro_usd": null,
+                    "provider": "github",
+                    "account": "default"
+                },
+                {
+                    "id": "github-windows-x64",
+                    "platform": "windows",
+                    "arch": "x64",
+                    "capacity": 4,
+                    "price_per_min_micro_usd": 10000,
+                    "provider": "github",
+                    "account": "default"
+                },
+                {
+                    "id": "github-macos-arm64",
+                    "platform": "macos",
+                    "arch": "arm64",
+                    "capacity": 4,
+                    "price_per_min_micro_usd": 62000,
+                    "provider": "github",
+                    "account": "default"
+                }
+            ],
+            "budgets": [
+                {
+                    "id": 1,
+                    "period": "all_time",
+                    "provider": "github",
+                    "money_micro_usd": 15000
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let blocked = route(&[
+        "--events",
+        events_path.to_str().unwrap(),
+        "--catalog",
+        catalog_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(blocked.status.success(), "{:?}", blocked.stderr);
+    let parsed = json(&blocked);
+    let data = &parsed["data"];
+    assert_eq!(data["recommendation"]["decision"], "Stop");
+    assert_eq!(data["routed_replay"]["approval_required_jobs"], 2);
+    assert_eq!(data["routed_replay"]["unpriced_jobs"], 1);
+    assert_eq!(data["decisions"][0]["chosen_destination_id"], Value::Null);
+    assert_eq!(
+        data["decisions"][0]["approval_required"][0]["reasons"][0],
+        "list price is unknown"
+    );
+    assert_eq!(
+        data["decisions"][1]["chosen_destination_id"],
+        "github-windows-x64"
+    );
+    assert_eq!(data["decisions"][2]["chosen_destination_id"], Value::Null);
+    assert!(
+        data["decisions"][2]["approval_required"][0]["reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("budget 1 exceeded")
+    );
+
+    // 3. Invalid catalog JSON returns exit code 74.
+    fs::write(&catalog_path, "not json").unwrap();
+    let invalid = route(&[
+        "--events",
+        events_path.to_str().unwrap(),
+        "--catalog",
+        catalog_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(invalid.status.code(), Some(74));
+    assert_eq!(json(&invalid)["data"]["error"], "invalid runner catalog");
+
+    fs::remove_dir_all(&root).unwrap();
 }

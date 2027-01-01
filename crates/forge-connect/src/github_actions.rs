@@ -571,7 +571,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                     destination_id: rec.destination_id.clone(),
                     runner_label: rec.runner_label.clone(),
                     reliability_bps: 0,
-                    price_per_min_micro_usd: 0,
+                    price_per_min_micro_usd: None,
                 });
             return Ok(DispatchOutcome {
                 action: act.clone(),
@@ -698,10 +698,13 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 "dispatch {} on {} with inputs.runner={}",
                 request.workflow, request.target_ref, chosen.runner_label
             ),
-            cost: format!(
-                "runs workflow on {} ({} micro-USD/min)",
-                chosen.destination_id, chosen.price_per_min_micro_usd
-            ),
+            cost: match chosen.price_per_min_micro_usd {
+                Some(price) => format!(
+                    "runs workflow on {} ({} micro-USD/min)",
+                    chosen.destination_id, price
+                ),
+                None => format!("runs workflow on {} (unknown price)", chosen.destination_id),
+            },
             action_class: ActionKind::DispatchJob.class(),
             action_kind: ActionKind::DispatchJob,
             idempotency_key: idempotency_key.clone(),

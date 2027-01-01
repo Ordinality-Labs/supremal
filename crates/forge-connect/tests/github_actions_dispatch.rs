@@ -380,8 +380,10 @@ fn runner_dest(
             artifact_transfer_secs: 2,
             speed_factor_bps: NonZeroU32::new(10_000).unwrap(),
             reliability_bps: 9_900,
-            price_per_min_micro_usd: 6_000,
+            price_per_min_micro_usd: Some(6_000),
             artifact_transfer_micro_usd: 0,
+            provider: None,
+            account: None,
         },
         runner_label: label.into(),
     }
