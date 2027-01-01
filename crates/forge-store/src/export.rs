@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -20,7 +20,8 @@ use serde_json::{Map, Value, json};
 
 use crate::migrations::{CURRENT_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION, read_user_version};
 use crate::mirror::mirror_repository_name;
-use crate::roles::{FileDigest, FileStore};
+use crate::roles::FileDigest;
+use crate::sha256::{HashingWriter, STREAM_CHUNK_SIZE, sha256_reader};
 use crate::{
     BareGitDataStore, FilesystemFileStore, SqliteStore, StorageConfig, StoreError, sha256_hex,
 };
@@ -1013,14 +1014,19 @@ pub fn export_bundle(
     for spec in EXPORT_TABLES {
         let rel_path = format!("records/{}.jsonl", spec.name);
         let dest = output_dir.join(&rel_path);
-        let count = if table_exists(&tx, spec.name)? {
+        let (count, size_bytes, sha256) = if table_exists(&tx, spec.name)? {
             export_table_jsonl(&tx, spec, &dest)?
         } else {
             write_synced(&dest, b"")?;
-            0
+            (0, 0, sha256_hex(b""))
         };
         table_counts.insert(spec.name.to_owned(), count);
-        parts.push(part_for_file(output_dir, &rel_path, "records")?);
+        parts.push(BundlePart {
+            path: rel_path,
+            kind: "records".into(),
+            size_bytes,
+            sha256,
+        });
     }
 
     let git_repos = export_git_repos(source.git_dir.as_deref(), &tx)?;
@@ -1057,13 +1063,16 @@ pub fn export_bundle(
         digests.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         let file_store = FilesystemFileStore::open(files_dir)?;
         for digest in digests {
-            let bytes = file_store.get(&digest)?;
             let rel_path = format!("files/{}", digest.as_str());
-            write_synced(&output_dir.join(&rel_path), &bytes)?;
+            let size_bytes = file_store.copy_verified_to(
+                &digest,
+                &output_dir.join(&rel_path),
+                create_private_file,
+            )?;
             parts.push(BundlePart {
                 path: rel_path,
                 kind: "file".into(),
-                size_bytes: bytes.len() as u64,
+                size_bytes,
                 sha256: digest.as_str().to_owned(),
             });
             file_count += 1;
@@ -1192,19 +1201,19 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<ExportManifest, Sto
         if !abs.try_exists()? {
             return Err(damaged(&part.path, "missing part"));
         }
-        let bytes = fs::read(&abs)
+        let file = File::open(&abs)
             .map_err(|err| damaged(&part.path, &format!("unreadable part: {err}")))?;
-        if bytes.len() as u64 != part.size_bytes {
+        let (actual_size, actual_sha) = sha256_reader(file)
+            .map_err(|err| damaged(&part.path, &format!("unreadable part: {err}")))?;
+        if actual_size != part.size_bytes {
             return Err(damaged(
                 &part.path,
                 &format!(
                     "size mismatch (expected {} bytes, found {} bytes)",
-                    part.size_bytes,
-                    bytes.len()
+                    part.size_bytes, actual_size
                 ),
             ));
         }
-        let actual_sha = sha256_hex(&bytes);
         if actual_sha != part.sha256 {
             return Err(damaged(
                 &part.path,
@@ -1251,6 +1260,8 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<ExportManifest, Sto
             }
             "config" => {
                 if part.path == "config/storage.json" {
+                    let bytes = fs::read(&abs)
+                        .map_err(|err| damaged(&part.path, &format!("unreadable part: {err}")))?;
                     let text = std::str::from_utf8(&bytes)
                         .map_err(|_| damaged(&part.path, "config is not valid UTF-8"))?;
                     StorageConfig::from_json_str(text)
@@ -1474,8 +1485,8 @@ pub fn restore_bundle(
     if !file_parts.is_empty() {
         let file_store = FilesystemFileStore::open(target_dir.join("files"))?;
         for part in file_parts {
-            let bytes = fs::read(bundle_dir.join(&part.path))?;
-            let digest = file_store.put_once(&bytes)?;
+            let file = File::open(bundle_dir.join(&part.path))?;
+            let digest = file_store.put_once_reader(file)?;
             if digest.as_str() != part.sha256 {
                 return Err(damaged(&part.path, "restored file digest mismatch"));
             }
@@ -1797,7 +1808,7 @@ fn export_table_jsonl(
     conn: &Connection,
     spec: &TableSpec,
     dest: &Path,
-) -> Result<usize, StoreError> {
+) -> Result<(usize, u64, String), StoreError> {
     let cols = spec.columns.join(", ");
     let sql = format!(
         "SELECT {cols} FROM {} ORDER BY {}",
@@ -1806,7 +1817,8 @@ fn export_table_jsonl(
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query([])?;
 
-    let mut file = create_private_file(dest)?;
+    let file = create_private_file(dest)?;
+    let mut writer = BufWriter::with_capacity(STREAM_CHUNK_SIZE, HashingWriter::new(file));
     let mut count = 0usize;
     while let Some(row) = rows.next()? {
         let mut obj = Map::with_capacity(spec.columns.len());
@@ -1818,13 +1830,17 @@ fn export_table_jsonl(
             };
             obj.insert((*col).to_owned(), val);
         }
-        serde_json::to_writer(&mut file, &Value::Object(obj))
+        serde_json::to_writer(&mut writer, &Value::Object(obj))
             .map_err(|err| StoreError::InvalidInput(format!("JSONL encode error: {err}")))?;
-        file.write_all(b"\n")?;
+        writer.write_all(b"\n")?;
         count += 1;
     }
+    let hashing = writer
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)?;
+    let (file, size_bytes, sha256) = hashing.into_parts();
     file.sync_all()?;
-    Ok(count)
+    Ok((count, size_bytes, sha256))
 }
 
 fn validate_jsonl_file(abs: &Path, rel: &str, spec: &TableSpec) -> Result<usize, StoreError> {
@@ -1966,12 +1982,13 @@ fn find_table_spec(name: &str) -> Option<&'static TableSpec> {
 }
 
 fn part_for_file(root: &Path, rel_path: &str, kind: &str) -> Result<BundlePart, StoreError> {
-    let bytes = fs::read(root.join(rel_path))?;
+    let file = File::open(root.join(rel_path))?;
+    let (size_bytes, sha256) = sha256_reader(file)?;
     Ok(BundlePart {
         path: rel_path.to_owned(),
         kind: kind.to_owned(),
-        size_bytes: bytes.len() as u64,
-        sha256: sha256_hex(&bytes),
+        size_bytes,
+        sha256,
     })
 }
 

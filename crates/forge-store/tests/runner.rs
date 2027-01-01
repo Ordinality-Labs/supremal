@@ -505,3 +505,79 @@ fn corrupt_cache_is_removed_and_recomputation_produces_the_same_result() {
         Err(RunnerStoreError::Domain(RunnerError::InvalidBlob))
     ));
 }
+
+#[test]
+fn streaming_artifact_verification_and_cache_lookup_handle_multi_chunk_and_corrupt_blobs() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    runner(&mut store, "r1", TrustClass::Untrusted);
+    store.enqueue_runner_job(job("large-blobs", false)).unwrap();
+    let lease = lease(&mut store, "r1", 0);
+
+    let blobs = store.runner_blobs((&lease).into(), 1).unwrap();
+    let large: Vec<u8> = (0..150_123).map(|i| (i % 251) as u8).collect();
+
+    // Multi-chunk cache put & lookup hit.
+    blobs.put_cache("large-key", &large).unwrap();
+    assert_eq!(
+        blobs.lookup_cache("large-key").unwrap(),
+        CacheLookupOutcome::Hit(large.clone())
+    );
+
+    // Truncated cache entry (< 64-byte header) is removed and falls back to miss.
+    let cache_root = fixture.0.join("store.db.runner-blobs").join("caches");
+    let scope = fs::read_dir(&cache_root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let entry = scope.join(sha256_hex(b"large-key"));
+    fs::write(&entry, b"short").unwrap();
+    assert_eq!(
+        blobs.lookup_cache("large-key").unwrap(),
+        CacheLookupOutcome::CorruptFallbackToMiss
+    );
+    assert!(!entry.exists());
+
+    // Valid 64-byte header with corrupt multi-chunk body is removed and falls back to miss.
+    let mut corrupt_cache = sha256_hex(&large).into_bytes();
+    corrupt_cache.extend_from_slice(&large);
+    corrupt_cache[64 + 140_000] ^= 0xff;
+    fs::write(&entry, &corrupt_cache).unwrap();
+    assert_eq!(
+        blobs.lookup_cache("large-key").unwrap(),
+        CacheLookupOutcome::CorruptFallbackToMiss
+    );
+    assert!(!entry.exists());
+
+    // Multi-chunk artifact verification succeeds and submits cleanly.
+    let reference = HashedBlobRef {
+        name: "large.bin".into(),
+        sha256: sha256_hex(&large),
+        size_bytes: large.len() as u64,
+    };
+    blobs.write_artifact(&reference, &large).unwrap();
+    blobs.verify_artifact(&reference).unwrap();
+
+    // Empty name is rejected as InvalidBlob.
+    let empty_name = HashedBlobRef {
+        name: String::new(),
+        ..reference.clone()
+    };
+    assert!(matches!(
+        blobs.verify_artifact(&empty_name),
+        Err(RunnerStoreError::Domain(RunnerError::InvalidBlob))
+    ));
+
+    let completed = store
+        .submit_runner_result((&lease).into(), 2, pass(vec![reference.clone()]))
+        .unwrap();
+    assert_eq!(completed.status, JobStatus::Completed);
+    assert_eq!(
+        store
+            .read_finished_runner_artifact("large-blobs", &reference)
+            .unwrap(),
+        Some(large)
+    );
+}

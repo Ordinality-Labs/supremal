@@ -370,23 +370,68 @@ impl SqliteStore {
     where
         F: Fn(&Observation) -> Vec<DerivedRecord>,
     {
-        let observations = self.list_observations()?;
-        let last_seq = observations.last().map_or(0, |o| o.seq);
+        const REBUILD_VIEW_BATCH_SIZE: usize = 512;
+        self.rebuild_views_batched(view_version, REBUILD_VIEW_BATCH_SIZE, projector)
+    }
 
+    fn rebuild_views_batched<F>(
+        &mut self,
+        view_version: u32,
+        batch_size: usize,
+        projector: F,
+    ) -> Result<ViewMeta, StoreError>
+    where
+        F: Fn(&Observation) -> Vec<DerivedRecord>,
+    {
+        let batch_limit = i64::try_from(batch_size.max(1)).unwrap_or(i64::MAX);
         let tx = self.conn.transaction()?;
         for kind in RecordKind::ALL {
             tx.execute(&format!("DELETE FROM {}", kind.table_name()), [])?;
         }
         tx.execute("DELETE FROM view_meta", [])?;
 
-        for obs in &observations {
-            for record in projector(obs) {
-                if record.kind == RecordKind::Claim
-                    && !automation::claim_is_current(&tx, &self.path, obs.seq)?
-                {
-                    continue;
+        let mut last_seq = 0_i64;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT seq, provider, instance, account, native_id,
+                        observed_at_ms, occurred_at_ms, payload_digest, payload
+                   FROM observations
+                  WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+            )?;
+            loop {
+                let batch = stmt
+                    .query_map(params![last_seq, batch_limit], |row| {
+                        Ok(Observation {
+                            seq: row.get(0)?,
+                            provider: row.get(1)?,
+                            instance: row.get(2)?,
+                            account: row.get(3)?,
+                            native_id: row.get(4)?,
+                            observed_at_ms: row.get(5)?,
+                            occurred_at_ms: row.get(6)?,
+                            payload_digest: row.get(7)?,
+                            payload: row.get(8)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if batch.is_empty() {
+                    break;
                 }
-                sqlite_roles::upsert_derived(&tx, &record)?;
+                let batch_len = batch.len();
+                for obs in &batch {
+                    last_seq = obs.seq;
+                    for record in projector(obs) {
+                        if record.kind == RecordKind::Claim
+                            && !automation::claim_is_current(&tx, &self.path, obs.seq)?
+                        {
+                            continue;
+                        }
+                        sqlite_roles::upsert_derived(&tx, &record)?;
+                    }
+                }
+                if (batch_len as i64) < batch_limit {
+                    break;
+                }
             }
         }
 

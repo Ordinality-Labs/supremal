@@ -562,3 +562,80 @@ fn scheduled_backups_retention_and_tested_restore_tracking() {
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&backups);
 }
+
+#[test]
+fn streaming_export_verify_and_restore_handles_multi_chunk_files_and_cleans_up_corrupt_source() {
+    let src = temp_dir("stream-src");
+    let bundle = temp_dir("stream-bundle");
+    let restored = temp_dir("stream-restored");
+
+    let db_path = src.join("supremal.db");
+    let mut store = SqliteStore::open(&db_path).unwrap();
+    store
+        .append_observation(&obs("obs-stream", 1_700_000_001_000, r#"{"stream":true}"#))
+        .unwrap();
+    drop(store);
+
+    // Store a multi-chunk (> 64 KiB) content-addressed file and a storage.json config.
+    let files_dir = src.join("files");
+    let file_store = FilesystemFileStore::open(&files_dir).unwrap();
+    let large_payload: Vec<u8> = (0..180_123).map(|i| (i % 251) as u8).collect();
+    let digest = file_store.put_once(&large_payload).unwrap();
+    fs::write(
+        src.join("storage.json"),
+        StorageConfig::local_defaults().to_json_value().to_string(),
+    )
+    .unwrap();
+
+    let source = ExportSource {
+        data_root: src.clone(),
+        database: db_path.clone(),
+        files_dir: Some(files_dir.clone()),
+        git_dir: None,
+    };
+    let manifest = export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(manifest.counts.files, 1);
+
+    // Verify and restore the multi-chunk bundle.
+    verify_bundle(&bundle).unwrap();
+    let report = restore_bundle(&bundle, &restored).unwrap();
+    assert!(report.inventory_matched);
+    let restored_files = FilesystemFileStore::open(restored.join("files")).unwrap();
+    assert_eq!(restored_files.get(&digest).unwrap(), large_payload);
+
+    // Tamper with the multi-chunk file in the bundle -> verify_bundle catches it via streaming hash.
+    let bundle_file = bundle.join("files").join(digest.as_str());
+    let mut tampered = large_payload.clone();
+    tampered[150_000] ^= 0x55;
+    fs::write(&bundle_file, &tampered).unwrap();
+    let err = verify_bundle(&bundle).unwrap_err();
+    assert!(err.to_string().contains(digest.as_str()));
+
+    // Corrupt the source file in files_dir -> export_bundle fails with checksum mismatch
+    // and removes the partial/corrupt exported file in the destination bundle.
+    fs::write(files_dir.join(digest.as_str()), &tampered).unwrap();
+    let failed_bundle = temp_dir("stream-failed-bundle");
+    let export_err = export_bundle(
+        &source,
+        &failed_bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_020_000,
+        },
+    )
+    .unwrap_err();
+    assert!(export_err.to_string().contains("checksum mismatch"));
+    assert!(!failed_bundle.join("files").join(digest.as_str()).exists());
+    assert!(!failed_bundle.join("manifest.json").exists());
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&restored);
+    let _ = fs::remove_dir_all(&failed_bundle);
+}

@@ -335,14 +335,27 @@ impl SqliteStore {
         now_ms: u64,
         result: JobResultSubmission,
     ) -> Result<RunnerJob> {
+        self.submit_runner_result_with_hook(claim, now_ms, result, || {})
+    }
+
+    fn submit_runner_result_with_hook(
+        &mut self,
+        claim: LeaseClaim<'_>,
+        now_ms: u64,
+        result: JobResultSubmission,
+        after_artifact_verification: impl FnOnce(),
+    ) -> Result<RunnerJob> {
         use forge_core::runner::JobOutcome;
         let root = self.runner_blob_root();
-        let tx = self.conn.transaction()?;
-        let (mut job, lease) = active_lease(&tx, claim, now_ms)?;
+        let (job, lease) = active_lease(&self.conn, claim, now_ms)?;
         let blobs = IsolatedBlobStore::new(root, &job.spec, lease.fence);
         for artifact in &result.artifacts {
-            blobs.read_artifact(artifact)?;
+            blobs.verify_artifact(artifact)?;
         }
+        after_artifact_verification();
+
+        let tx = self.conn.transaction()?;
+        let (mut job, _) = active_lease(&tx, claim, now_ms)?;
         job.status = match result.outcome {
             JobOutcome::Passed => JobStatus::Completed,
             JobOutcome::Failed => JobStatus::Failed,
@@ -552,4 +565,127 @@ fn invalid_record(index: usize) -> rusqlite::Error {
             "invalid runner record",
         )),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use forge_core::routing::TrustClass;
+    use forge_core::runner::{
+        ChangeRequest, HashedBlobRef, JobBudget, JobOutcome, JobResultSubmission, JobSpec,
+        JobStatus, RunnerConstraints, RunnerError, RunnerRecord, RunnerStatus, TrunkPolicy,
+        resolve_job_policy,
+    };
+    use rusqlite::{Connection, params};
+
+    use super::RunnerStoreError;
+    use crate::{SqliteStore, sha256_hex};
+
+    #[test]
+    fn submit_runner_result_rejects_stale_lease_after_pre_tx_artifact_verification() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sup-runner-race-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let db_path = dir.join("store.db");
+        let mut store = SqliteStore::open(&db_path).unwrap();
+
+        let constraints = RunnerConstraints {
+            platform: "linux".into(),
+            arch: "x86_64".into(),
+            tools: vec!["cargo".into()],
+        };
+        for id in ["runner-a", "runner-b"] {
+            store
+                .register_runner(RunnerRecord {
+                    id: id.into(),
+                    status: RunnerStatus::Approved,
+                    trust_class: TrustClass::Untrusted,
+                    capabilities: constraints.clone(),
+                })
+                .unwrap();
+            store.approve_runner(id).unwrap();
+        }
+        let policy = TrunkPolicy {
+            checks: vec!["test".into()],
+            trust_class: TrustClass::Untrusted,
+            runner: constraints,
+            budget: JobBudget {
+                max_duration_secs: 5,
+                max_cost_micro_usd: 10,
+            },
+            secrets: vec![],
+        };
+        store
+            .enqueue_runner_job(JobSpec {
+                id: "job-race".into(),
+                repository: "owner/repo".into(),
+                publishes: false,
+                protected_approved: false,
+                policy: resolve_job_policy(&policy, &ChangeRequest::default(), false),
+            })
+            .unwrap();
+
+        let lease = store
+            .lease_runner_job("runner-a", 0, 100)
+            .unwrap()
+            .unwrap()
+            .lease
+            .unwrap();
+        let payload = vec![b'x'; 150_000];
+        let artifact = HashedBlobRef {
+            name: "build.bin".into(),
+            sha256: sha256_hex(&payload),
+            size_bytes: payload.len() as u64,
+        };
+        store
+            .runner_blobs((&lease).into(), 10)
+            .unwrap()
+            .write_artifact(&artifact, &payload)
+            .unwrap();
+
+        let submission = JobResultSubmission {
+            outcome: JobOutcome::Passed,
+            artifacts: vec![artifact],
+        };
+        let err = store
+            .submit_runner_result_with_hook((&lease).into(), 20, submission, || {
+                // Simulate another coordinator/runner taking over the job while
+                // artifact disk verification was running outside the transaction.
+                let other = Connection::open(&db_path).unwrap();
+                other
+                    .execute(
+                        "UPDATE runner_jobs
+                            SET current_fence = current_fence + 1,
+                                runner_id = 'runner-b',
+                                leased_at_ms = 20,
+                                expires_at_ms = 200
+                          WHERE id = ?1",
+                        params!["job-race"],
+                    )
+                    .unwrap();
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RunnerStoreError::Domain(RunnerError::StaleFence)
+        ));
+
+        let current = store.get_runner_job("job-race").unwrap().unwrap();
+        assert_eq!(current.status, JobStatus::Leased);
+        assert_eq!(current.current_fence, lease.fence + 1);
+        assert_eq!(
+            current.lease.as_ref().map(|l| l.runner_id.as_str()),
+            Some("runner-b")
+        );
+        assert!(current.result.is_none());
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -1,5 +1,5 @@
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,6 +9,7 @@ use forge_core::runner::{
 };
 
 use super::Result;
+use crate::sha256::{STREAM_CHUNK_SIZE, Sha256, sha256_reader};
 use crate::{SqliteStore, records::sha256_hex};
 
 /// A job-scoped handle for the trusted coordinator. Mount only the fresh
@@ -50,21 +51,46 @@ impl IsolatedBlobStore<'_> {
 
     pub fn lookup_cache(&self, key: &str) -> Result<CacheLookupOutcome> {
         let path = self.cache_path(key);
-        let entry = match fs::read(&path) {
-            Ok(entry) => entry,
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(CacheLookupOutcome::Miss),
             Err(err) => return Err(err.into()),
         };
-        if let Some((expected, bytes)) = entry.split_at_checked(64)
-            && expected == sha256_hex(bytes).as_bytes()
-        {
-            return Ok(CacheLookupOutcome::Hit(bytes.to_vec()));
-        }
-        match fs::remove_file(path) {
+        let mut expected = [0_u8; 64];
+        match file.read_exact(&mut expected) {
             Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
+                drop(file);
+                remove_if_exists(&path)?;
+                return Ok(CacheLookupOutcome::CorruptFallbackToMiss);
+            }
             Err(err) => return Err(err.into()),
         }
+        let body_capacity = file
+            .metadata()
+            .ok()
+            .and_then(|meta| usize::try_from(meta.len().saturating_sub(64)).ok())
+            .unwrap_or(0);
+        let mut body = Vec::with_capacity(body_capacity);
+        let mut hash = Sha256::new();
+        let mut buffer = [0_u8; STREAM_CHUNK_SIZE];
+        loop {
+            let read = match file.read(&mut buffer) {
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                other => other?,
+            };
+            if read == 0 {
+                break;
+            }
+            let chunk = &buffer[..read];
+            hash.update(chunk);
+            body.extend_from_slice(chunk);
+        }
+        drop(file);
+        if expected == hash.finish().as_bytes() {
+            return Ok(CacheLookupOutcome::Hit(body));
+        }
+        remove_if_exists(&path)?;
         Ok(CacheLookupOutcome::CorruptFallbackToMiss)
     }
 
@@ -73,6 +99,18 @@ impl IsolatedBlobStore<'_> {
             return Err(RunnerError::InvalidBlob.into());
         }
         atomic_write(&self.artifact_path(reference), &[bytes])
+    }
+
+    pub fn verify_artifact(&self, reference: &HashedBlobRef) -> Result<()> {
+        if reference.name.is_empty() {
+            return Err(RunnerError::InvalidBlob.into());
+        }
+        let file = File::open(self.artifact_path(reference))?;
+        let (size, digest) = sha256_reader(file)?;
+        if !verify_blob_digest(reference, &digest, size) {
+            return Err(RunnerError::InvalidBlob.into());
+        }
+        Ok(())
     }
 
     pub fn read_artifact(&self, reference: &HashedBlobRef) -> Result<Vec<u8>> {
@@ -98,6 +136,14 @@ impl IsolatedBlobStore<'_> {
             .join("caches")
             .join(&self.cache_scope)
             .join(sha256_hex(key.as_bytes()))
+    }
+}
+
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
     }
 }
 

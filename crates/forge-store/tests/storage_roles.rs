@@ -345,3 +345,126 @@ fn search_indexes_literal_terms_and_updates_source_revision() {
     assert_eq!(search.latest_source_revision().unwrap(), None);
     assert!(SqliteSearchStore::open(&root.0).is_err());
 }
+
+#[test]
+fn put_once_reader_streams_multi_chunk_and_detects_collisions() {
+    let root = TestRoot::new("files-reader");
+    let store = FilesystemFileStore::open(&root.0).unwrap();
+
+    // Empty stream
+    let empty = store.put_once_reader(std::io::Cursor::new(b"")).unwrap();
+    assert!(store.get(&empty).unwrap().is_empty());
+    assert!(store.verify_checksum(&empty).unwrap());
+
+    // Multi-chunk (> 64 KiB) stream
+    let payload: Vec<u8> = (0..150_007).map(|i| (i % 251) as u8).collect();
+    let digest = store
+        .put_once_reader(std::io::Cursor::new(&payload))
+        .unwrap();
+    assert_eq!(store.get(&digest).unwrap(), payload);
+    assert!(store.verify_checksum(&digest).unwrap());
+
+    // Idempotent duplicate write via both put_once_reader and put_once
+    assert_eq!(
+        store
+            .put_once_reader(std::io::Cursor::new(&payload))
+            .unwrap(),
+        digest
+    );
+    assert_eq!(store.put_once(&payload).unwrap(), digest);
+
+    // Tamper existing target on disk -> collision check must detect mismatch for both methods
+    let target = root.0.join(digest.as_str());
+    let mut corrupt = payload.clone();
+    corrupt[140_000] ^= 0xff;
+    fs::write(&target, &corrupt).unwrap();
+    assert!(!store.verify_checksum(&digest).unwrap());
+
+    let err_reader = store
+        .put_once_reader(std::io::Cursor::new(&payload))
+        .unwrap_err();
+    assert!(matches!(
+        &err_reader,
+        StoreError::Backend { backend, message }
+            if backend == "filesystem" && message.contains("existing contents do not match")
+    ));
+    let err_slice = store.put_once(&payload).unwrap_err();
+    assert!(matches!(
+        &err_slice,
+        StoreError::Backend { backend, message }
+            if backend == "filesystem" && message.contains("existing contents do not match")
+    ));
+
+    // Also detect truncated existing file on collision
+    fs::write(&target, &payload[..65_536]).unwrap();
+    assert!(
+        store
+            .put_once_reader(std::io::Cursor::new(&payload))
+            .is_err()
+    );
+    assert!(store.put_once(&payload).is_err());
+}
+
+#[test]
+fn rebuild_views_replays_observations_across_multiple_batches() {
+    let root = TestRoot::new("rebuild-batches");
+    let db = root.0.join("store.db");
+    let mut store = SqliteStore::open(&db).unwrap();
+
+    // Insert more than the 512-row rebuild batch size.
+    let total = 600_i64;
+    let mut last_seq = 0_i64;
+    for i in 1..=total {
+        let payload = format!(r#"{{"n":{i}}}"#);
+        let seq = store
+            .append_observation(&ObservationInput {
+                provider: "fixture".into(),
+                instance: "local".into(),
+                account: "acct".into(),
+                native_id: format!("change-{i}"),
+                observed_at_ms: i * 10,
+                occurred_at_ms: i * 10,
+                payload_digest: format!("digest-{i}"),
+                payload,
+            })
+            .unwrap()
+            .unwrap();
+        last_seq = seq;
+    }
+
+    let meta = store
+        .rebuild_views(7, |obs| {
+            vec![DerivedRecord {
+                kind: RecordKind::Change,
+                id: obs.native_id.clone(),
+                source_seq: obs.seq,
+                payload: obs.payload.clone(),
+            }]
+        })
+        .unwrap();
+    assert_eq!(
+        meta,
+        ViewMeta {
+            view_version: 7,
+            last_observation_seq: last_seq,
+        }
+    );
+    let records = store.list_view_records(RecordKind::Change).unwrap();
+    assert_eq!(records.len(), total as usize);
+    assert_eq!(
+        store
+            .get_derived(RecordKind::Change, "change-1")
+            .unwrap()
+            .unwrap()
+            .payload,
+        r#"{"n":1}"#
+    );
+    assert_eq!(
+        store
+            .get_derived(RecordKind::Change, "change-600")
+            .unwrap()
+            .unwrap()
+            .payload,
+        r#"{"n":600}"#
+    );
+}

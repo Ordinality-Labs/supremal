@@ -1,5 +1,9 @@
 //! Incremental form of the existing SHA-256 implementation for file checksums.
 
+use std::io::{self, Read, Write};
+
+pub(crate) const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
 pub(crate) struct Sha256 {
     state: [u32; 8],
     buffer: [u8; 64],
@@ -176,9 +180,75 @@ impl Sha256 {
     }
 }
 
+impl Write for Sha256 {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Stream `reader` in fixed 64 KiB chunks and return `(total_bytes, lowercase_sha256_hex)`.
+pub(crate) fn sha256_reader<R: Read>(mut reader: R) -> io::Result<(u64, String)> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; STREAM_CHUNK_SIZE];
+    let mut total = 0_u64;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+        total += read as u64;
+    }
+    Ok((total, hash.finish()))
+}
+
+/// Tee-writer that forwards bytes to an inner `Write` while computing SHA-256 and byte count.
+pub(crate) struct HashingWriter<W> {
+    inner: W,
+    hash: Sha256,
+    bytes: u64,
+}
+
+impl<W> HashingWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hash: Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (W, u64, String) {
+        (self.inner, self.bytes, self.hash.finish())
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hash.update(&buf[..written]);
+        self.bytes += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Sha256;
+    use std::io::{self, Cursor, Write};
+
+    use super::{HashingWriter, STREAM_CHUNK_SIZE, Sha256, sha256_reader};
 
     #[test]
     fn chunk_boundaries_match_independent_sha256_vectors() {
@@ -257,5 +327,53 @@ mod tests {
             hash.finish(),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
+    }
+
+    #[test]
+    fn write_impl_and_sha256_reader_handle_empty_and_multi_chunk_streams() {
+        let (empty_len, empty_digest) = sha256_reader(Cursor::new(b"")).unwrap();
+        assert_eq!(empty_len, 0);
+        assert_eq!(
+            empty_digest,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        let payload: Vec<u8> = (0..(STREAM_CHUNK_SIZE * 2 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut direct = Sha256::new();
+        direct.write_all(&payload).unwrap();
+        direct.flush().unwrap();
+        let expected = direct.finish();
+
+        let (len, digest) = sha256_reader(Cursor::new(&payload)).unwrap();
+        assert_eq!(len, payload.len() as u64);
+        assert_eq!(digest, expected);
+
+        struct ShortWriter {
+            out: Vec<u8>,
+            max_chunk: usize,
+        }
+        impl Write for ShortWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let take = buf.len().min(self.max_chunk);
+                self.out.extend_from_slice(&buf[..take]);
+                Ok(take)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut tee = HashingWriter::new(ShortWriter {
+            out: Vec::new(),
+            max_chunk: 137,
+        });
+        tee.write_all(&payload).unwrap();
+        tee.flush().unwrap();
+        let (inner, written, tee_digest) = tee.into_parts();
+        assert_eq!(inner.out, payload);
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(tee_digest, expected);
     }
 }
