@@ -887,13 +887,9 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         let run_verified = head_sha_verified && workflow_path_verified;
 
         let runner_verified = !jobs.is_empty()
-            && jobs.iter().any(|job| {
-                !is_skipped_job(job)
-                    && job
-                        .labels
-                        .iter()
-                        .any(|label| label.trim() == record.runner_label)
-            });
+            && jobs
+                .iter()
+                .all(|job| job_matches_runner_label(job, &record.runner_label));
 
         let commit_obj = self.transport.get_commit_object(
             &record.repository,
@@ -907,11 +903,6 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                     .filter_map(|parent| normalize_oid(parent))
                     .any(|parent| parent == *base)
         });
-        let reporter_trust = if runner_verified && run_verified {
-            policy.reporter_trust
-        } else {
-            ReporterTrust::Unknown
-        };
         let event = Some(latest_run.event.trim().to_owned()).filter(|s| !s.is_empty());
         let workflow_scope = policy
             .scope
@@ -933,9 +924,17 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 verified_base.as_deref(),
                 Some(&commit_obj),
             );
+            let job_runner_verified = job_matches_runner_label(job, &record.runner_label);
+            let evidence_verified =
+                run_verified && runner_verified && required_checks.unchanged && job_runner_verified;
+            let (workflow_digest, reporter_trust) = if evidence_verified {
+                (Some(policy.workflow_digest.clone()), policy.reporter_trust)
+            } else {
+                (None, ReporterTrust::Untrusted)
+            };
             let result = candidate.bind(ReportedCheck {
                 name: Some(job.name.clone()),
-                workflow_digest: Some(policy.workflow_digest.clone()),
+                workflow_digest,
                 environment: job_environment(job),
                 reporter: Some(policy.reporter.clone()),
                 event: event.clone(),
@@ -1230,6 +1229,13 @@ fn find_dispatched_run<T: GitHubActionsTransport>(
                 && !baseline_run_ids.contains(&run.id)
         })
         .max_by_key(|run| (run.created_at_ms, run.id)))
+}
+
+fn job_matches_runner_label(job: &WorkflowJobSummary, expected_runner_label: &str) -> bool {
+    let expected = expected_runner_label.trim();
+    !expected.is_empty()
+        && !is_skipped_job(job)
+        && job.labels.iter().any(|label| label.trim() == expected)
 }
 
 fn compute_run_usage(run: &WorkflowRunSummary, jobs: &[WorkflowJobSummary]) -> (u64, u64) {

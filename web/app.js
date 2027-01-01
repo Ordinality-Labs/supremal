@@ -22,16 +22,25 @@ const VERDICTS = new Map([
 const SECTIONS = [
   ["trunkState", "openIncident", "changes"],
   ["verdicts", "breakages", "exposure"],
-  ["reviewFile", "outdatedComments"],
+  ["reviewFile", "unshownComments", "outdatedComments"],
   [],
 ];
-const LOCAL_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-const BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
-const BIDI_PARTS = new RegExp(`(${BIDI.source})`);
+const LOCAL_TIME = new Intl.DateTimeFormat(undefined, {
+  year: "numeric", month: "short", day: "numeric",
+  hour: "numeric", minute: "2-digit", timeZoneName: "short",
+});
+const UTC_STORAGE_KEY = "supremal.showUtc";
+const INVISIBLE_CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u061C\u200B-\u200F\u2028-\u202E\u2060\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/gu;
+const INVISIBLE_CONTROL_PARTS = new RegExp(`(${INVISIBLE_CONTROL.source})`, "u");
 const BIDI_NAMES = {
   "061C": "ALM", "200E": "LRM", "200F": "RLM", "202A": "LRE", "202B": "RLE",
   "202C": "PDF", "202D": "LRO", "202E": "RLO", "2066": "LRI", "2067": "RLI",
   "2068": "FSI", "2069": "PDI",
+};
+const CONTROL_NAMES = {
+  "0000": "NUL", "0008": "BS", "000B": "VT", "000C": "FF", "001B": "ESC",
+  "007F": "DEL", "00AD": "SHY", "200B": "ZWSP", "200C": "ZWNJ", "200D": "ZWJ",
+  "2028": "LS", "2029": "PS", "2060": "WJ", "FEFF": "BOM",
 };
 
 function escapeHtml(value) {
@@ -40,19 +49,35 @@ function escapeHtml(value) {
 }
 
 function bidiInfo(character) {
-  const hex = character.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0");
-  return { point: `U+${hex}`, name: BIDI_NAMES[hex] };
+  const codePoint = character.codePointAt(0);
+  const hex = codePoint.toString(16).toUpperCase().padStart(4, "0");
+  const isBidi = Object.hasOwn(BIDI_NAMES, hex);
+  const name = isBidi ? BIDI_NAMES[hex]
+    : CONTROL_NAMES[hex]
+    ?? (codePoint >= 0xE0000 && codePoint <= 0xE007F ? "TAG"
+      : codePoint <= 0x1F ? "C0"
+      : codePoint >= 0x80 && codePoint <= 0x9F ? "C1"
+      : "control");
+  return { point: `U+${hex}`, name, isBidi };
+}
+
+function controlDescription(info) {
+  return info.isBidi ? t("bidiControl", info) : t("invisibleControl", info);
 }
 
 function plainText(value) {
-  return String(value ?? t("unknown")).replace(BIDI, character => `[${t("bidiControl", bidiInfo(character))}]`);
+  return String(value ?? t("unknown")).replace(INVISIBLE_CONTROL, character => `[${controlDescription(bidiInfo(character))}]`);
+}
+
+function isolatedPlainText(value) {
+  return `\u2068${plainText(value)}\u2069`;
 }
 
 function safeText(value) {
-  const html = escapeHtml(value).replace(BIDI, character => {
+  const html = escapeHtml(value).replace(INVISIBLE_CONTROL, character => {
     const info = bidiInfo(character);
-    const description = escapeHtml(t("bidiControl", info));
-    return `<span class="bidi-mark" dir="ltr" title="${description}" aria-label="${description}"><span aria-hidden="true">${info.point}</span><span class="sr-only">${description}</span></span>`;
+    const description = escapeHtml(controlDescription(info));
+    return `<span class="bidi-mark" dir="ltr" title="${description}"><span aria-hidden="true">${info.point}</span><span class="sr-only">${description}</span></span>`;
   });
   return `<bdi dir="auto">${html}</bdi>`;
 }
@@ -65,15 +90,26 @@ function formatAge(timestamp, now = Date.now(), { showUtc = false } = {}) {
   if (!Number.isFinite(timestamp)) return t("timeUnknown");
   const date = new Date(timestamp);
   if (!Number.isFinite(date.getTime())) return t("timeUnknown");
-  const seconds = Math.max(0, Math.floor((now - timestamp) / 1000));
+  const deltaMs = now - timestamp;
   let age = t("justNow");
-  if (seconds >= 86400) age = t("daysAgo", { count: Math.floor(seconds / 86400) });
-  else if (seconds >= 3600) age = t("hoursAgo", { count: Math.floor(seconds / 3600) });
-  else if (seconds >= 60) age = t("minutesAgo", { count: Math.floor(seconds / 60) });
+  if (deltaMs < 0) {
+    const seconds = Math.max(1, Math.floor((timestamp - now) / 1000));
+    if (seconds >= 86400) age = t("inDays", { count: Math.floor(seconds / 86400) });
+    else if (seconds >= 3600) age = t("inHours", { count: Math.floor(seconds / 3600) });
+    else if (seconds >= 60) age = t("inMinutes", { count: Math.floor(seconds / 60) });
+    else age = t("inSeconds", { count: seconds });
+  } else {
+    const seconds = Math.floor(deltaMs / 1000);
+    if (seconds >= 86400) age = t("daysAgo", { count: Math.floor(seconds / 86400) });
+    else if (seconds >= 3600) age = t("hoursAgo", { count: Math.floor(seconds / 3600) });
+    else if (seconds >= 60) age = t("minutesAgo", { count: Math.floor(seconds / 60) });
+  }
   const utc = date.toISOString();
+  const year = date.getUTCFullYear();
+  const datetime = year >= 1 && year <= 9999 ? ` datetime="${utc}"` : "";
   const detail = escapeHtml(t("utcTime", { time: utc }));
   const local = escapeHtml(t("localAge", { age, time: LOCAL_TIME.format(date) }));
-  return `<time datetime="${utc}" title="${detail}">${local}<span class="sr-only">${t("timeDetail", { utc: detail })}</span>${showUtc ? `<span class="utc" aria-hidden="true"> · ${detail}</span>` : ""}</time>`;
+  return `<time${datetime} title="${detail}">${local}<span class="sr-only">${t("timeDetail", { utc: detail })}</span>${showUtc ? `<span class="utc" aria-hidden="true"> · ${detail}</span>` : ""}</time>`;
 }
 
 function label([key, glyph, tone]) {
@@ -176,7 +212,7 @@ function renderTrunk(data, now = Date.now(), options) {
     ${check.history.length ? `<ul class="history" role="list" aria-label="${escapeHtml(t("recentHistory"))}">${check.history.map(entry => {
       const [key, glyph, tone] = verdict(entry.verdict);
       const text = t(key);
-      const shortCommit = entry.commit.search(BIDI) < 0 ? Array.from(entry.commit).slice(0, 12).join("") : entry.commit;
+      const shortCommit = entry.commit.search(INVISIBLE_CONTROL) < 0 ? Array.from(entry.commit).slice(0, 12).join("") : entry.commit;
       return `<li class="history-mark state-${tone}" title="${escapeHtml(t("commitTitle", { commit: plainText(entry.commit), verdict: text }))}">
         <span class="history-visible" aria-hidden="true">${code(shortCommit)} ${glyph} ${text}</span>
         <span class="sr-only">${t("commitHistoryItem", { commit: safeText(entry.commit), verdict: text, age: formatAge(entry.age, now) })}</span>
@@ -258,16 +294,15 @@ function isolated(value) {
   return typeof value === "function" ? value : parent => {
     const bdi = node(parent, "bdi", "");
     bdi.setAttribute("dir", "auto");
-    for (const [index, part] of String(value ?? t("unknown")).split(BIDI_PARTS).entries()) {
+    for (const [index, part] of String(value ?? t("unknown")).split(INVISIBLE_CONTROL_PARTS).entries()) {
       if (!part) continue;
       if (index % 2 === 0) node(bdi, "span", "", part);
       else {
         const info = bidiInfo(part);
-        const description = t("bidiControl", info);
+        const description = controlDescription(info);
         const badge = node(bdi, "span", "bidi-mark");
         badge.setAttribute("dir", "ltr");
         badge.setAttribute("title", description);
-        badge.setAttribute("aria-label", description);
         node(badge, "span", "", info.point).setAttribute("aria-hidden", "true");
         node(badge, "span", "sr-only", description);
       }
@@ -303,32 +338,48 @@ function renderReviews(root, diff) {
   }
 
   const files = list(diff.files).filter(file => typeof file?.path === "string");
+  const visibleAnchors = new Map();
+  for (const file of files) {
+    const keys = anchorKeys(file);
+    if (!keys.size) continue;
+    const existing = visibleAnchors.get(file.path);
+    if (existing) for (const key of keys) existing.add(key);
+    else visibleAnchors.set(file.path, keys);
+  }
   const comments = new Map();
+  let unshown;
   let outdated;
   for (const comment of list(diff.comments)) {
     const placement = comment?.placement;
     if (placement?.kind === "outdated") {
-      outdated ??= root.ownerDocument.createElement("section");
-      outdated.className = "card";
-      if (!outdated.firstChild) {
-        outdated.setAttribute("aria-labelledby", "outdatedComments-heading");
-        reviewHeading(outdated, "outdatedComments", t("outdatedComments"));
-      }
+      outdated ??= commentCard(root, "outdatedComments");
       appendMessage(node(outdated, "p", "meta"), "outdatedLocation", {
         revision: placement.original_revision ?? "", path: placement.original_path ?? "",
         line: placement.original_line ?? "", reason: placement.reason ?? "",
       });
       appendComment(node(outdated, "p", "review-comment"), comment);
     } else if (placement?.kind === "current") {
-      const byLine = comments.get(placement.path) ?? new Map();
       const key = `${placement.side}:${placement.line}`;
-      if (!byLine.has(key)) byLine.set(key, []);
-      byLine.get(key).push(comment);
-      comments.set(placement.path, byLine);
+      if (typeof placement.path === "string" && (placement.side === "old" || placement.side === "new")
+          && placement.line != null && visibleAnchors.get(placement.path)?.has(key)) {
+        const byLine = comments.get(placement.path) ?? new Map();
+        if (!byLine.has(key)) byLine.set(key, []);
+        byLine.get(key).push(comment);
+        comments.set(placement.path, byLine);
+      } else {
+        unshown ??= commentCard(root, "unshownComments");
+        appendMessage(node(unshown, "p", "meta"), "unshownLocation", {
+          path: placement.path || t("unknown"),
+          side: placement.side || t("unknown"),
+          line: placement.line == null || placement.line === "" ? t("unknown") : placement.line,
+        });
+        appendComment(node(unshown, "p", "review-comment"), comment);
+      }
     }
   }
   if (!files.length) {
     node(root, "p", "muted", t(sinceReview ? "noChangesSinceReview" : "noChangedFiles"));
+    if (unshown) root.append(unshown);
     if (outdated) root.append(outdated);
     return;
   }
@@ -343,12 +394,13 @@ function renderReviews(root, diff) {
   const fileSelect = node(fileLabel, "select", "");
   fileSelect.setAttribute("aria-label", t("fileLabel").trim());
   for (const [index, file] of files.entries()) {
-    const option = node(fileSelect, "option", "", file.old_path ? t("renamedPath", diffPath(file, plainText)) : plainText(file.path));
-    option.setAttribute("dir", "auto");
+    const option = node(fileSelect, "option", "", file.old_path ? t("renamedPath", diffPath(file, isolatedPlainText)) : plainText(file.path));
+    if (!file.old_path) option.setAttribute("dir", "auto");
     option.value = String(index);
   }
   const body = node(root, "section", "card review-file");
   body.setAttribute("aria-labelledby", "reviewFile-heading");
+  if (unshown) root.append(unshown);
   if (outdated) root.append(outdated);
   let mode = "unified";
   const expanded = new Set();
@@ -384,9 +436,12 @@ function renderReviews(root, diff) {
     if (file.file_kind === "binary") {
       binaryFallback(body, file.byte_size);
     } else if (file.file_kind === "image") {
-      const sides = [[t("beforeImage"), file.image_old], [t("afterImage"), file.image_new]].filter(([, blob]) => blob != null);
+      const sides = [
+        [t("beforeImage"), t("beforeImageAlt", { path: plainText(file.old_path || file.path) }), file.image_old],
+        [t("afterImage"), t("afterImageAlt", { path: plainText(file.path) }), file.image_new],
+      ].filter(([, , blob]) => blob != null);
       if (!sides.length) binaryFallback(body, file.byte_size);
-      for (const [label, blob] of sides) renderImage(body, label, blob, file.byte_size);
+      for (const [label, alt, blob] of sides) renderImage(body, label, alt, blob, file.byte_size);
     } else {
       const additions = file.additions ?? 0;
       const deletions = file.deletions ?? 0;
@@ -397,6 +452,14 @@ function renderReviews(root, diff) {
     }
   }
   paintFile();
+}
+
+function commentCard(root, id) {
+  const card = root.ownerDocument.createElement("section");
+  card.className = "card";
+  card.setAttribute("aria-labelledby", `${id}-heading`);
+  reviewHeading(card, id, t(id));
+  return card;
 }
 
 function reviewHeading(parent, id, text, className = "") {
@@ -410,7 +473,7 @@ function binaryFallback(parent, bytes) {
   node(parent, "p", "muted", t("binaryPreview", { bytes: Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : 0 }));
 }
 
-function renderImage(parent, label, blob, bytes) {
+function renderImage(parent, label, alt, blob, bytes) {
   if (blob.truncated || !RASTER_MIMES.has(blob.mime) || typeof blob.data_base64 !== "string"
       || !blob.data_base64 || blob.data_base64.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(blob.data_base64)) {
     binaryFallback(parent, blob.byte_size ?? bytes);
@@ -418,7 +481,7 @@ function renderImage(parent, label, blob, bytes) {
   }
   const figure = node(parent, "figure", "review-image");
   const img = node(figure, "img", "");
-  img.alt = label;
+  img.alt = alt;
   img.src = `data:${blob.mime};base64,${blob.data_base64}`;
   node(figure, "figcaption", "", label);
 }
@@ -442,6 +505,28 @@ function splitRows(lines) {
   }
   flush();
   return rows;
+}
+
+function anchorKeys(file) {
+  const keys = new Set();
+  if (file.file_kind === "binary" || file.file_kind === "image") return keys;
+  const addLine = line => {
+    if (line?.old_line != null) keys.add(`old:${line.old_line}`);
+    if (line?.new_line != null) keys.add(`new:${line.new_line}`);
+  };
+  for (const hunk of list(file.hunks)) {
+    if (!hunk) continue;
+    if (Array.isArray(hunk.lines)) {
+      for (const line of hunk.lines) addLine(line);
+    } else {
+      for (const row of list(hunk.rows)) {
+        if (row?.left?.old_line != null) keys.add(`old:${row.left.old_line}`);
+        if (row?.left?.kind === "context" && row?.left?.new_line != null) keys.add(`new:${row.left.new_line}`);
+        if (row?.right?.new_line != null) keys.add(`new:${row.right.new_line}`);
+      }
+    }
+  }
+  return keys;
 }
 
 function reviewRows(file, mode, comments) {
@@ -611,6 +696,12 @@ function start() {
   let cachedReviewSnapshot;
   let active = 0;
   let showUtc = false;
+  try {
+    showUtc = globalThis.localStorage?.getItem(UTC_STORAGE_KEY) === "true";
+  } catch {
+    showUtc = false;
+  }
+  utcButton.setAttribute("aria-pressed", String(showUtc));
   let returnFocus;
   let returnFocusId;
   let results = [];
@@ -629,7 +720,7 @@ function start() {
     const reviews = tabs[active].dataset.view === "reviews";
     const repositories = active === repoIndex;
     const markup = renderStatus((reviews || repositories) && data ? { data_status: "ready" } : data, {
-      offline: !navigator.onLine || failures.has(active),
+      offline: failures.has(active),
       loading: pending.has(active),
     });
     if (status.innerHTML !== markup) status.innerHTML = markup;
@@ -683,7 +774,7 @@ function start() {
       if (index === active) {
         paint();
         const data = cache.get(index);
-        const offline = !navigator.onLine || failures.has(index);
+        const offline = failures.has(index);
         const status = viewStatus(data, { offline }, plainText);
         const view = t(tabs[index].dataset.view);
         const complete = t(offline || data?.data_status === "offline"
@@ -778,9 +869,16 @@ function start() {
 
   function toggleUtc() {
     showUtc = !showUtc;
+    try {
+      globalThis.localStorage?.setItem(UTC_STORAGE_KEY, String(showUtc));
+    } catch {}
     utcButton.setAttribute("aria-pressed", String(showUtc));
     paint();
-    announce(showUtc ? "utcOn" : "utcOff");
+    if (tabs[active].dataset.view === "reviews") {
+      announce(showUtc ? "utcSavedOn" : "utcSavedOff");
+    } else {
+      announce(showUtc ? "utcOn" : "utcOff");
+    }
   }
 
   function commands() {
@@ -918,10 +1016,9 @@ function start() {
     panels[active].focus();
   });
   window.addEventListener("hashchange", fromHash);
-  window.addEventListener("offline", paint);
   window.addEventListener("online", () => load(active));
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, plainText, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
 else start();

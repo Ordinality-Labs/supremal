@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use forge_connect::runner_report::{Destination, Host};
@@ -192,4 +192,260 @@ fn report_rejects_missing_store_path_in_json_mode() {
             .unwrap()
             .contains("Usage: sup runner report")
     );
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("sup-runner-cli-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn init_repo_with_commit(path: &Path, content: &str, reference: &str) -> (String, String) {
+    let status = Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::write(path.join("file.txt"), content).unwrap();
+    let status = Command::new("git")
+        .current_dir(path)
+        .args(["add", "file.txt"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = Command::new("git")
+        .current_dir(path)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "initial",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = Command::new("git")
+        .current_dir(path)
+        .args(["update-ref", reference, "HEAD"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let resolve = |rev| {
+        let output = Command::new("git")
+            .current_dir(path)
+            .args(["rev-parse", "--verify", rev])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    (resolve("HEAD^{commit}"), resolve("HEAD^{tree}"))
+}
+
+fn write_target_and_result(
+    dir: &Path,
+    git_dir: &Path,
+    reference: &str,
+    commit: &str,
+    tree: &str,
+) -> (PathBuf, PathBuf, PathBuf) {
+    let target = dir.join("target.json");
+    let result = dir.join("result.json");
+    let db = dir.join("supremal.db");
+    std::fs::write(
+        &target,
+        json!({
+            "host": "forgejo",
+            "repository": "owner/repo",
+            "origin": "https://forge.example",
+            "git_dir": git_dir,
+            "current_ref": reference,
+            "store": db,
+            "check": "build",
+            "trust_class": "untrusted",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &result,
+        json!({
+            "commit": commit,
+            "tree": tree,
+            "attempt": 1,
+            "conclusion": "success",
+            "log_url": "https://logs.example/build",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    (target, result, db)
+}
+
+#[test]
+fn report_ignores_inherited_git_dir_pointing_at_another_repository() {
+    let temp = TempDir::new("git-dir-isolation");
+    let reference = "refs/heads/proposal";
+    let trusted = temp.path().join("trusted");
+    let attacker = temp.path().join("attacker");
+    let (trusted_commit, trusted_tree) = init_repo_with_commit(&trusted, "trusted\n", reference);
+    let (attacker_commit, attacker_tree) =
+        init_repo_with_commit(&attacker, "attacker\n", reference);
+    assert_ne!(trusted_commit, attacker_commit);
+    assert_ne!(trusted_tree, attacker_tree);
+
+    let (target, result, db) = write_target_and_result(
+        temp.path(),
+        &trusted,
+        reference,
+        &attacker_commit,
+        &attacker_tree,
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["runner", "report"])
+        .arg(&target)
+        .arg(&result)
+        .env("GIT_DIR", attacker.join(".git"))
+        .env_remove("SUP_FORGEJO_REPORT_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("tested commit or tree is not the current revision"),
+        "{stderr}"
+    );
+    assert!(!db.exists());
+
+    let (target, result, _) = write_target_and_result(
+        temp.path(),
+        &trusted,
+        reference,
+        &trusted_commit,
+        &trusted_tree,
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["runner", "report"])
+        .arg(&target)
+        .arg(&result)
+        .env("GIT_DIR", attacker.join(".git"))
+        .env_remove("SUP_FORGEJO_REPORT_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("invalid credentials"), "{stderr}");
+}
+
+#[test]
+fn report_ignores_malformed_git_config_global() {
+    let temp = TempDir::new("malformed-git-config");
+    let reference = "refs/heads/proposal";
+    let repo = temp.path().join("repo");
+    let (commit, tree) = init_repo_with_commit(&repo, "config-test\n", reference);
+    let bad_config = temp.path().join("malformed.gitconfig");
+    std::fs::write(&bad_config, "[broken\n").unwrap();
+
+    let (target, result, _) =
+        write_target_and_result(temp.path(), &repo, reference, &commit, &tree);
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["runner", "report"])
+        .arg(&target)
+        .arg(&result)
+        .env("GIT_CONFIG_GLOBAL", &bad_config)
+        .env_remove("SUP_FORGEJO_REPORT_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("invalid credentials"), "{stderr}");
+}
+
+#[test]
+fn report_does_not_lazy_fetch_in_partial_clone() {
+    let temp = TempDir::new("partial-clone");
+    let reference = "refs/heads/proposal";
+    let origin = temp.path().join("origin");
+    let (commit, tree) = init_repo_with_commit(&origin, "partial-clone\n", reference);
+
+    let status = Command::new("git")
+        .current_dir(&origin)
+        .args(["config", "uploadpack.allowFilter", "true"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let partial = temp.path().join("partial");
+    let status = Command::new("git")
+        .args([
+            "clone",
+            "--quiet",
+            "--no-local",
+            "--no-checkout",
+            "--filter=tree:0",
+            "--",
+        ])
+        .arg(&origin)
+        .arg(&partial)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = Command::new("git")
+        .current_dir(&partial)
+        .args(["update-ref", reference, &commit])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let pack_entries = || {
+        let mut entries: Vec<_> = std::fs::read_dir(partial.join(".git/objects/pack"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        entries
+    };
+    let packs_before = pack_entries();
+    assert!(!packs_before.is_empty());
+
+    let (target, result, db) =
+        write_target_and_result(temp.path(), &partial, reference, &commit, &tree);
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["runner", "report"])
+        .arg(&target)
+        .arg(&result)
+        .env_remove("SUP_FORGEJO_REPORT_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("could not resolve the current Git revision or tree"),
+        "{stderr}"
+    );
+    assert!(!db.exists());
+    assert_eq!(pack_entries(), packs_before);
 }
