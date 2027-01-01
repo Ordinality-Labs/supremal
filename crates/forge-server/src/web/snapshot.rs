@@ -44,6 +44,14 @@ fn optional<T>(value: &Value, parse: impl Fn(&Value) -> Parsed<T>) -> Parsed<Opt
     }
 }
 
+fn optional_array<T>(value: &Value, parse: impl Fn(&Value) -> Parsed<T>) -> Parsed<Vec<T>> {
+    if value.is_null() {
+        Ok(Vec::new())
+    } else {
+        array(value, parse)
+    }
+}
+
 fn string(value: &Value) -> Parsed<String> {
     value.as_str().map(str::to_owned).ok_or("expected a string")
 }
@@ -88,6 +96,39 @@ fn check_verdict(value: &Value) -> Parsed<CheckVerdict> {
     }
 }
 
+fn parse_trunk_summary(trunk: &Value) -> Parsed<TrunkSummary> {
+    Ok(TrunkSummary {
+        verdict: match trunk["verdict"].as_str() {
+            Some("working") => TrunkHealth::Working,
+            Some("broken") => TrunkHealth::Broken,
+            Some("unknown") => TrunkHealth::Unknown,
+            _ => return Err("invalid trunk verdict"),
+        },
+        account: optional(&trunk["account"], string)?,
+        repository: optional(&trunk["repository"], string)?,
+        branch: optional(&trunk["branch"], string)?,
+        commit: optional(&trunk["commit"], string)?,
+        passed: count(&trunk["passed"])?,
+        failed: count(&trunk["failed"])?,
+        not_evaluated: count(&trunk["not_evaluated"])?,
+        age: age(&trunk["age"])?,
+    })
+}
+
+fn parse_open_incident(incident: &Value) -> Parsed<OpenIncidentView> {
+    Ok(OpenIncidentView {
+        id: string(&incident["id"])?,
+        check: string(&incident["check"])?,
+        account: optional(&incident["account"], string)?,
+        repository: optional(&incident["repository"], string)?,
+        culprit_landing: optional(&incident["culprit_landing"], string)?,
+        batch: optional(&incident["batch"], string)?,
+        batch_ran_check: ran_check(&incident["batch_ran_check"])?,
+        affected_count: optional(&incident["affected_count"], count)?,
+        age: age(&incident["age"])?,
+    })
+}
+
 fn parse_landing(value: &Value) -> Parsed<LandingView> {
     let groups = array(&value["groups"], |group| {
         let bucket = ChangeBucket::ORDER
@@ -105,36 +146,18 @@ fn parse_landing(value: &Value) -> Parsed<LandingView> {
             })
         })
     })?;
+    let trunks = optional_array(&value["trunks"], parse_trunk_summary)?;
+    let trunk = optional(&value["trunk"], parse_trunk_summary)?.or_else(|| trunks.first().cloned());
+    let open_incidents = optional_array(&value["open_incidents"], parse_open_incident)?;
+    let open_incident = optional(&value["open_incident"], parse_open_incident)?
+        .or_else(|| open_incidents.first().cloned());
     Ok(LandingView {
         data_status: data_status(&value["data_status"])?,
         missing_sources: array(&value["missing_sources"], string)?,
-        trunk: optional(&value["trunk"], |trunk| {
-            Ok(TrunkSummary {
-                verdict: match trunk["verdict"].as_str() {
-                    Some("working") => TrunkHealth::Working,
-                    Some("broken") => TrunkHealth::Broken,
-                    Some("unknown") => TrunkHealth::Unknown,
-                    _ => return Err("invalid trunk verdict"),
-                },
-                branch: optional(&trunk["branch"], string)?,
-                commit: optional(&trunk["commit"], string)?,
-                passed: count(&trunk["passed"])?,
-                failed: count(&trunk["failed"])?,
-                not_evaluated: count(&trunk["not_evaluated"])?,
-                age: age(&trunk["age"])?,
-            })
-        })?,
-        open_incident: optional(&value["open_incident"], |incident| {
-            Ok(OpenIncidentView {
-                id: string(&incident["id"])?,
-                check: string(&incident["check"])?,
-                culprit_landing: optional(&incident["culprit_landing"], string)?,
-                batch: optional(&incident["batch"], string)?,
-                batch_ran_check: ran_check(&incident["batch_ran_check"])?,
-                affected_count: optional(&incident["affected_count"], count)?,
-                age: age(&incident["age"])?,
-            })
-        })?,
+        trunk,
+        trunks,
+        open_incident,
+        open_incidents,
         changes: groups.into_iter().flatten().collect(),
     })
 }

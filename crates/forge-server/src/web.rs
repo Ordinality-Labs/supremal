@@ -86,6 +86,8 @@ pub struct ChangeRow {
 pub struct OpenIncidentView {
     pub id: String,
     pub check: String,
+    pub account: Option<String>,
+    pub repository: Option<String>,
     pub culprit_landing: Option<String>,
     pub batch: Option<String>,
     pub batch_ran_check: Option<bool>,
@@ -96,6 +98,8 @@ pub struct OpenIncidentView {
 #[derive(Debug, Clone)]
 pub struct TrunkSummary {
     pub verdict: TrunkHealth,
+    pub account: Option<String>,
+    pub repository: Option<String>,
     pub branch: Option<String>,
     pub commit: Option<String>,
     pub passed: usize,
@@ -109,7 +113,9 @@ pub struct LandingView {
     pub data_status: DataStatus,
     pub missing_sources: Vec<String>,
     pub trunk: Option<TrunkSummary>,
+    pub trunks: Vec<TrunkSummary>,
     pub open_incident: Option<OpenIncidentView>,
+    pub open_incidents: Vec<OpenIncidentView>,
     pub changes: Vec<ChangeRow>,
 }
 
@@ -172,6 +178,55 @@ pub struct Views {
     pub diff: Option<Value>,
 }
 
+fn trunk_summary_json(trunk: &TrunkSummary) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "verdict".to_owned(),
+        json!(match trunk.verdict {
+            TrunkHealth::Working => "working",
+            TrunkHealth::Broken => "broken",
+            TrunkHealth::Unknown => "unknown",
+        }),
+    );
+    if let Some(account) = &trunk.account {
+        object.insert("account".to_owned(), json!(account));
+    }
+    if let Some(repository) = &trunk.repository {
+        object.insert("repository".to_owned(), json!(repository));
+    }
+    object.insert("branch".to_owned(), json!(trunk.branch));
+    object.insert("commit".to_owned(), json!(trunk.commit));
+    object.insert("passed".to_owned(), json!(trunk.passed));
+    object.insert("failed".to_owned(), json!(trunk.failed));
+    object.insert("not_evaluated".to_owned(), json!(trunk.not_evaluated));
+    object.insert("age".to_owned(), json!(trunk.age));
+    Value::Object(object)
+}
+
+fn open_incident_json(incident: &OpenIncidentView) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("id".to_owned(), json!(incident.id));
+    object.insert("check".to_owned(), json!(incident.check));
+    if let Some(account) = &incident.account {
+        object.insert("account".to_owned(), json!(account));
+    }
+    if let Some(repository) = &incident.repository {
+        object.insert("repository".to_owned(), json!(repository));
+    }
+    object.insert(
+        "culprit_landing".to_owned(),
+        json!(incident.culprit_landing),
+    );
+    object.insert("batch".to_owned(), json!(incident.batch));
+    object.insert(
+        "batch_ran_check".to_owned(),
+        json!(incident.batch_ran_check),
+    );
+    object.insert("affected_count".to_owned(), json!(incident.affected_count));
+    object.insert("age".to_owned(), json!(incident.age));
+    Value::Object(object)
+}
+
 impl LandingView {
     pub fn to_json(&self) -> Value {
         let mut groups = ChangeBucket::ORDER.map(|bucket| (bucket, Vec::new()));
@@ -181,27 +236,41 @@ impl LandingView {
                 "reason": change.reason, "age": change.age,
             }));
         }
-        redaction::redacted(json!({
-            "data_status": self.data_status.as_str(),
-            "missing_sources": self.missing_sources,
-            "trunk": self.trunk.as_ref().map(|trunk| json!({
-                "verdict": match trunk.verdict {
-                    TrunkHealth::Working => "working",
-                    TrunkHealth::Broken => "broken",
-                    TrunkHealth::Unknown => "unknown",
-                },
-                "branch": trunk.branch, "commit": trunk.commit, "passed": trunk.passed,
-                "failed": trunk.failed, "not_evaluated": trunk.not_evaluated, "age": trunk.age,
-            })),
-            "open_incident": self.open_incident.as_ref().map(|incident| json!({
-                "id": incident.id, "check": incident.check, "culprit_landing": incident.culprit_landing,
-                "batch": incident.batch, "batch_ran_check": incident.batch_ran_check,
-                "affected_count": incident.affected_count, "age": incident.age,
-            })),
-            "groups": groups.map(|(bucket, changes)| json!({
+        let legacy_trunk = self.trunk.as_ref().or_else(|| self.trunks.first());
+        let legacy_incident = self
+            .open_incident
+            .as_ref()
+            .or_else(|| self.open_incidents.first());
+        let mut object = serde_json::Map::new();
+        object.insert("data_status".to_owned(), json!(self.data_status.as_str()));
+        object.insert("missing_sources".to_owned(), json!(self.missing_sources));
+        object.insert(
+            "trunk".to_owned(),
+            legacy_trunk.map_or(Value::Null, trunk_summary_json),
+        );
+        if !self.trunks.is_empty() {
+            object.insert(
+                "trunks".to_owned(),
+                Value::Array(self.trunks.iter().map(trunk_summary_json).collect()),
+            );
+        }
+        object.insert(
+            "open_incident".to_owned(),
+            legacy_incident.map_or(Value::Null, open_incident_json),
+        );
+        if !self.open_incidents.is_empty() {
+            object.insert(
+                "open_incidents".to_owned(),
+                Value::Array(self.open_incidents.iter().map(open_incident_json).collect()),
+            );
+        }
+        object.insert(
+            "groups".to_owned(),
+            json!(groups.map(|(bucket, changes)| json!({
                 "bucket": bucket.as_str(), "count": changes.len(), "changes": changes,
-            })),
-        }))
+            }))),
+        );
+        redaction::redacted(Value::Object(object))
     }
 }
 

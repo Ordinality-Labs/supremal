@@ -64,6 +64,23 @@ main { padding-block: var(--space-5) var(--space-7); }
 .retry { margin-top: var(--space-2); }
 .toolbar button[aria-pressed="true"] { box-shadow: inset 0 -.2rem currentColor; }
 .overview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: var(--space-4); }
+.landing-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); }
+.landing-controls label { color: var(--muted); font-size: var(--text-small); font-weight: 700; }
+#landing-scope { font: inherit; min-height: 2.75rem; max-inline-size: 100%; padding: var(--space-1) var(--space-3); border: 1px solid var(--border); border-radius: var(--corner); color: var(--text); background: var(--surface); cursor: pointer; }
+.trunk-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: var(--space-4); margin: var(--space-2) 0 0; padding: 0; list-style: none; }
+.trunk-strip > li { display: flex; }
+.trunk-card { width: 100%; display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-2); text-align: start; color: var(--text); }
+button.trunk-card { cursor: pointer; }
+button.trunk-card:hover { background: var(--inset); }
+button.trunk-card[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 2px var(--accent); background: var(--inset); }
+.trunk-card-head { width: 100%; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: var(--space-2); }
+.trunk-card-title { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.trunk-card-repo { font-weight: 700; font-size: var(--text-body); color: var(--text); }
+.trunk-card-ref { display: inline-block; padding: var(--space-1) var(--space-2); background: var(--inset); border: 1px solid var(--border); border-radius: var(--corner); font-size: var(--text-small); }
+.trunk-card-checks { width: 100%; padding-block-start: var(--space-2); border-top: 1px solid var(--border); color: var(--muted); font-size: var(--text-small); }
+.incident-list > li { padding-inline: 0; }
+.incident-list > li:first-child { padding-block-start: var(--space-2); }
+.incident-list > li:last-child { padding-block-end: 0; }
 .fields { display: flex; gap: var(--space-2) var(--space-4); flex-wrap: wrap; margin-block-start: var(--space-2); }
 .fields > div { min-width: 0; }
 dt { color: var(--muted); font-size: var(--text-small); }
@@ -160,6 +177,7 @@ dd { margin: 0; }
 .diff-moved_from .diff-mark, .diff-moved_to .diff-mark { color: var(--accent); }
 
 @media (max-width: 42rem) {
+  .landing-controls { justify-content: flex-start; }
   .change { grid-template-columns: minmax(0, 1fr); }
   .toolbar { margin-inline-start: 0; padding-block-end: var(--space-2); }
   .masthead-inner { gap: var(--space-2) var(--space-4); }
@@ -176,15 +194,16 @@ dd { margin: 0; }
 }
 
 @media (prefers-contrast: more) {
-  .card, [role="option"], .bidi-mark, #command-search, #command-palette, .review-controls select { border-width: 2px; }
+  .card, .trunk-card, [role="option"], .bidi-mark, #command-search, #command-palette, .review-controls select, #landing-scope { border-width: 2px; }
   :focus-visible { outline-width: 4px; }
 }
 
 @media (forced-colors: active) {
   :focus-visible { outline-color: Highlight; }
   .skip { color: LinkText; }
-  .card, #command-search, #command-palette, .review-controls select { background: Canvas; color: CanvasText; border-color: ButtonBorder; }
-  button, .status, .meta, .bidi-mark, .history-mark, .notice, .diff-line { color: CanvasText; border-color: ButtonBorder; }
+  .card, #command-search, #command-palette, .review-controls select, #landing-scope { background: Canvas; color: CanvasText; border-color: ButtonBorder; }
+  button, .status, .meta, .bidi-mark, .history-mark, .notice, .diff-line, .trunk-card-ref, .trunk-card-checks { color: CanvasText; border-color: ButtonBorder; }
+  button.trunk-card[aria-pressed="true"] { border-color: Highlight; outline: 2px solid Highlight; }
   [role="tab"][aria-selected="true"], .toolbar button[aria-pressed="true"] { color: ButtonText; border-block-end: 3px solid Highlight; }
   #command-options [aria-selected="true"] { border-color: Highlight; }
   .review-controls [aria-pressed="true"] { border-block-end: 3px solid Highlight; }

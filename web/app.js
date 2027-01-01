@@ -20,11 +20,12 @@ const VERDICTS = new Map([
   ["not_evaluated", ["notEvaluated", "–", "neutral"]],
 ]);
 const SECTIONS = [
-  ["trunkState", "openIncident", "changes"],
+  ["trackedTrunks", "trunkState", "openIncident", "changes"],
   ["verdicts", "breakages", "exposure"],
   ["reviewFile", "unshownComments", "outdatedComments"],
   [],
 ];
+const TRUNK_SEVERITY = { broken: 0, unknown: 1, working: 2 };
 const LOCAL_TIME = new Intl.DateTimeFormat(undefined, {
   year: "numeric", month: "short", day: "numeric",
   hour: "numeric", minute: "2-digit", timeZoneName: "short",
@@ -157,33 +158,112 @@ function sectionHeading(key, className = "") {
   return `<h2 id="${key}-heading" tabindex="-1"${className ? ` class="${className}"` : ""}>${t(key)}</h2>`;
 }
 
-function renderLanding(data, now = Date.now(), options) {
+function scopeKey(item) {
+  if (!item || (item.account == null && item.repository == null)) return null;
+  return `${encodeURIComponent(item.account ?? "")}:${encodeURIComponent(item.repository ?? "")}`;
+}
+
+function scopeLabel(item) {
+  return t("scopeOption", { repository: plainText(item.repository), account: plainText(item.account) });
+}
+
+function landingTrunks(data) {
+  if (Array.isArray(data?.trunks) && data.trunks.length) return data.trunks;
+  return data?.trunk ? [data.trunk] : [];
+}
+
+function sortTrunksBySeverity(trunks) {
+  return [...trunks].sort((a, b) => (TRUNK_SEVERITY[a?.verdict] ?? 1) - (TRUNK_SEVERITY[b?.verdict] ?? 1));
+}
+
+function landingIncidents(data) {
+  if (Array.isArray(data?.open_incidents) && data.open_incidents.length) return data.open_incidents;
+  return data?.open_incident ? [data.open_incident] : [];
+}
+
+function landingScopes(data) {
+  const seen = new Map();
+  const add = item => {
+    const key = scopeKey(item);
+    if (key && !seen.has(key)) {
+      seen.set(key, { key, account: item.account ?? null, repository: item.repository ?? null, label: scopeLabel(item) });
+    }
+  };
+  for (const trunk of sortTrunksBySeverity(landingTrunks(data))) add(trunk);
+  for (const incident of landingIncidents(data)) add(incident);
+  for (const group of data?.groups ?? []) {
+    for (const row of group?.changes ?? []) add(row);
+  }
+  return Array.from(seen.values());
+}
+
+function renderLanding(data, now = Date.now(), options = {}) {
   if (!data || data.data_status === "empty") return "";
-  const trunk = data.trunk;
-  const incident = data.open_incident;
-  const groups = new Map(data.groups.map(group => [group.bucket, group.changes]));
+  const allTrunks = sortTrunksBySeverity(landingTrunks(data));
+  const allIncidents = landingIncidents(data);
+  const scopes = landingScopes(data);
+  const activeScope = options?.scope && scopes.some(scope => scope.key === options.scope) ? options.scope : "";
+  const trunks = activeScope ? allTrunks.filter(item => scopeKey(item) === activeScope) : allTrunks;
+  const incidents = activeScope ? allIncidents.filter(item => scopeKey(item) === activeScope) : allIncidents;
+  const trunk = trunks[0] ?? null;
+  const groups = new Map((data.groups ?? []).map(group => [group.bucket, group.changes ?? []]));
+  const scopeSelector = scopes.length > 1 ? `
+    <div class="landing-controls">
+      <label for="landing-scope">${t("scope")}</label>
+      <select id="landing-scope">
+        <option value=""${activeScope === "" ? " selected" : ""}>${escapeHtml(t("allRepositoriesCount", { count: scopes.length }))}</option>
+        ${scopes.map(scope => `<option value="${escapeHtml(scope.key)}"${activeScope === scope.key ? " selected" : ""}>${escapeHtml(scope.label)}</option>`).join("")}
+      </select>
+    </div>` : "";
+  const trunkStrip = allTrunks.length >= 2 ? `
+    <section aria-labelledby="trackedTrunks-heading">
+      ${sectionHeading("trackedTrunks", "section-title")}
+      <ul class="trunk-strip" role="list">${allTrunks.map((item, index) => {
+        const key = scopeKey(item);
+        const isSelected = key !== null && activeScope === key;
+        const tone = verdict(item.verdict)[2];
+        const ref = t("trunkRef", { branch: code(item.branch), commit: code(item.commit) });
+        const checks = t("checkTotals", { passed: escapeHtml(item.passed), failed: escapeHtml(item.failed), notEvaluated: escapeHtml(item.not_evaluated) });
+        const inner = `<span class="trunk-card-head">
+            <span class="trunk-card-title">${label(verdict(item.verdict))}<span class="trunk-card-repo">${safeText(item.repository)}</span></span>
+            <span class="meta">${formatAge(item.age, now, options)}</span>
+          </span>
+          <span class="meta">${t("rowAccount", { account: safeText(item.account) })}</span>
+          <span class="trunk-card-ref">${ref}</span>
+          <span class="trunk-card-checks">${checks}</span>`;
+        return key !== null
+          ? `<li><button type="button" id="trunk-card-${index}" class="trunk-card notice state-${tone}" data-scope="${escapeHtml(key)}" aria-pressed="${isSelected}">${inner}</button></li>`
+          : `<li><div class="trunk-card notice state-${tone}">${inner}</div></li>`;
+      }).join("")}</ul>
+    </section>` : "";
   const summary = trunk ? fields([
+    ["account", safeText(trunk.account)], ["repository", safeText(trunk.repository)],
     ["branch", code(trunk.branch)], ["commit", code(trunk.commit)],
     ["checks", t("checkTotals", { passed: escapeHtml(trunk.passed), failed: escapeHtml(trunk.failed), notEvaluated: escapeHtml(trunk.not_evaluated) })],
     ["updated", formatAge(trunk.age, now, options)],
   ]) : `<p class="muted">${t("noTrunkVerdict")}</p>`;
-  const openIncident = incident ? fields([
-    ["incident", code(incident.id)], ["failingCheck", safeText(incident.check)],
-    ["culprit", code(incident.culprit_landing)], ["batch", code(incident.batch)],
-    ["batchRan", batchRan(incident.batch_ran_check)], ["affected", escapeHtml(incident.affected_count)],
-    ["opened", formatAge(incident.age, now, options)],
-  ]) : `<p class="muted">${t(data.data_status === "ready" ? "noIncident" : "noKnownIncident")}</p>`;
-  return `
+  const incidentFields = item => fields([
+    ["account", safeText(item.account)], ["repository", safeText(item.repository)],
+    ["incident", code(item.id)], ["failingCheck", safeText(item.check)],
+    ["culprit", code(item.culprit_landing)], ["batch", code(item.batch)],
+    ["batchRan", batchRan(item.batch_ran_check)], ["affected", escapeHtml(item.affected_count)],
+    ["opened", formatAge(item.age, now, options)],
+  ]);
+  const incidentHeading = `<h2 id="openIncident-heading" tabindex="-1">${t(incidents.length > 1 ? "openIncidents" : "openIncident")}</h2>`;
+  const openIncident = incidents.length === 1 ? incidentFields(incidents[0])
+    : incidents.length > 1 ? `<ul class="rows incident-list" role="list">${incidents.map(item => `<li>${incidentFields(item)}</li>`).join("")}</ul>`
+    : `<p class="muted">${t(data.data_status === "ready" ? "noIncident" : "noKnownIncident")}</p>`;
+  return `${scopeSelector}${trunkStrip}
     <div class="overview">
       <section class="notice state-${verdict(trunk?.verdict)[2]}" aria-labelledby="trunkState-heading">
         ${sectionHeading("trunkState")}${label(verdict(trunk?.verdict))}${summary}
       </section>
-      <section class="card" aria-labelledby="openIncident-heading">${sectionHeading("openIncident")}${openIncident}</section>
+      <section class="card" aria-labelledby="openIncident-heading">${incidentHeading}${openIncident}</section>
     </div>
     <section aria-labelledby="changes-heading">
       ${sectionHeading("changes", "section-title")}
       <div class="sections">${BUCKETS.map(([key, text, glyph, tone]) => {
-        const rows = groups.get(key) ?? [];
+        const rows = (groups.get(key) ?? []).filter(row => !activeScope || scopeKey(row) === activeScope);
         return `<section class="card bucket" aria-labelledby="${key}-heading">
           <h3 id="${key}-heading">${label([text, glyph, tone])}<span class="count">${t("groupCount", { count: rows.length })}</span></h3>
           ${rows.length ? `<ul class="rows" role="list">${rows.map(row => `<li class="change">
@@ -690,7 +770,9 @@ function start() {
   const pending = new Map();
   const failures = new Set();
   const renderers = [renderLanding, renderTrunk];
+  const landingIndex = tabs.findIndex(tab => tab.dataset.view === "landing");
   const repoIndex = tabs.findIndex(tab => tab.dataset.view === "repositories");
+  let landingScope = "";
   let repositoryRequestPending = false;
   let renderedReview = Symbol();
   let cachedReviewSnapshot;
@@ -736,7 +818,7 @@ function start() {
         if (focused) (document.getElementById(focused.id) ?? panel).focus();
       }
     } else {
-      const markupView = repositories ? renderRepositories(data) : renderers[active](data, Date.now(), { showUtc });
+      const markupView = repositories ? renderRepositories(data) : renderers[active](data, Date.now(), { showUtc, scope: landingScope });
       if (content.innerHTML !== markupView) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
         content.innerHTML = markupView;
@@ -789,6 +871,29 @@ function start() {
         if (dialog.open) updateCommands();
       }
     }
+  }
+
+  function setLandingScope(nextScope) {
+    const data = cache.get(landingIndex);
+    const scopes = landingScopes(data);
+    const matched = nextScope ? scopes.find(scope => scope.key === nextScope) : null;
+    landingScope = matched ? matched.key : "";
+    paint();
+    if (matched) announce("scopeChanged", { scope: matched.label });
+    else announce("scopeChangedAll");
+  }
+
+  if (landingIndex >= 0) {
+    const panel = panels[landingIndex];
+    panel.addEventListener("change", event => {
+      if (event.target?.id === "landing-scope") setLandingScope(event.target.value);
+    });
+    panel.addEventListener("click", event => {
+      const button = event.target?.closest?.("[data-scope]");
+      if (!button) return;
+      const nextScope = button.dataset?.scope ?? button.getAttribute?.("data-scope") ?? "";
+      setLandingScope(landingScope === nextScope ? "" : nextScope);
+    });
   }
 
   if (repoIndex >= 0) {
@@ -1020,5 +1125,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, plainText, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, plainText, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, landingScopes, scopeKey, sortTrunksBySeverity, start };
 else start();

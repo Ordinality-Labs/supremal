@@ -646,3 +646,147 @@ fn builds_and_serializes_200_rows_under_budget() {
         "200-row build and serialization p95: {p95:?}"
     );
 }
+
+#[test]
+fn landing_round_trips_multi_trunk_and_multi_incident_snapshots_with_labels() {
+    let mut fixture = snapshot();
+    let trunks = json!([
+        {
+            "verdict": "broken",
+            "account": "maintainer",
+            "repository": "example/forge",
+            "branch": "main",
+            "commit": "6d3be48",
+            "passed": 0,
+            "failed": 1,
+            "not_evaluated": 0,
+            "age": 1798646400000_i64
+        },
+        {
+            "verdict": "unknown",
+            "account": "工程 & QA",
+            "repository": "例/forge",
+            "branch": "main",
+            "commit": "a91c04e",
+            "passed": 2,
+            "failed": 0,
+            "not_evaluated": 1,
+            "age": 1798647300000_i64
+        },
+        {
+            "verdict": "working",
+            "account": "work-bot",
+            "repository": "acme/core",
+            "branch": "main",
+            "commit": "9f4e21a",
+            "passed": 8,
+            "failed": 0,
+            "not_evaluated": 0,
+            "age": 1798647900000_i64
+        }
+    ]);
+    let open_incidents = json!([
+        {
+            "id": "INC-42",
+            "check": "Integration tests",
+            "account": "maintainer",
+            "repository": "example/forge",
+            "culprit_landing": "PR #218",
+            "batch": "batch-77",
+            "batch_ran_check": false,
+            "affected_count": 12,
+            "age": 1798646400000_i64
+        },
+        {
+            "id": "INC-43",
+            "check": "Smoke suite",
+            "account": "工程 & QA",
+            "repository": "例/forge",
+            "culprit_landing": null,
+            "batch": null,
+            "batch_ran_check": null,
+            "affected_count": 2,
+            "age": 1798647300000_i64
+        }
+    ]);
+    fixture["landing"]["trunk"] = trunks[0].clone();
+    fixture["landing"]["trunks"] = trunks.clone();
+    fixture["landing"]["open_incident"] = open_incidents[0].clone();
+    fixture["landing"]["open_incidents"] = open_incidents.clone();
+
+    let parsed = Views::from_json(&fixture).unwrap();
+    assert_eq!(parsed.landing.trunks.len(), 3);
+    assert_eq!(parsed.landing.open_incidents.len(), 2);
+    assert_eq!(
+        parsed.landing.trunk.as_ref().unwrap().account.as_deref(),
+        Some("maintainer")
+    );
+    assert_eq!(
+        parsed
+            .landing
+            .open_incident
+            .as_ref()
+            .unwrap()
+            .repository
+            .as_deref(),
+        Some("example/forge")
+    );
+    assert_eq!(parsed.to_json(), fixture);
+
+    // Omitting legacy singleton fields still populates them from the additive lists.
+    let mut additive_only = fixture.clone();
+    additive_only["landing"]["trunk"] = Value::Null;
+    additive_only["landing"]["open_incident"] = Value::Null;
+    let reparsed = Views::from_json(&additive_only).unwrap();
+    assert_eq!(reparsed.landing.to_json()["trunk"], trunks[0]);
+    assert_eq!(
+        reparsed.landing.to_json()["open_incident"],
+        open_incidents[0]
+    );
+    assert_eq!(reparsed.landing.to_json()["trunks"], trunks);
+    assert_eq!(reparsed.landing.to_json()["open_incidents"], open_incidents);
+
+    // Invalid additive arrays fail parsing cleanly.
+    let mut bad = fixture;
+    bad["landing"]["trunks"] = json!("not an array");
+    assert_eq!(Views::from_json(&bad).unwrap_err(), "expected an array");
+}
+
+#[test]
+fn landing_redacts_credentials_in_trunks_and_open_incidents() {
+    let credential_ref = concat!("ghp_", "multiTrunkCredentialCheck0123456789");
+    let mut fixture = snapshot();
+    fixture["landing"]["trunks"] = json!([
+        {
+            "verdict": "broken",
+            "account": credential_ref,
+            "repository": "example/forge",
+            "branch": "main",
+            "commit": "6d3be48",
+            "passed": 0,
+            "failed": 1,
+            "not_evaluated": 0,
+            "age": 1798646400000_i64
+        }
+    ]);
+    fixture["landing"]["open_incidents"] = json!([
+        {
+            "id": "INC-42",
+            "check": "Integration tests",
+            "account": "maintainer",
+            "repository": credential_ref,
+            "culprit_landing": "PR #218",
+            "batch": "batch-77",
+            "batch_ran_check": false,
+            "affected_count": 12,
+            "age": 1798646400000_i64
+        }
+    ]);
+    let rendered = Views::from_json(&fixture)
+        .unwrap()
+        .landing
+        .to_json()
+        .to_string();
+    assert!(!rendered.contains(credential_ref));
+    assert!(rendered.contains("[REDACTED]"));
+}

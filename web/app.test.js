@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, plainText, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const { escapeHtml, formatAge, plainText, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, landingScopes, scopeKey, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -1108,3 +1108,195 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     assert.ok(p95 < 1000);
   }
 });
+
+const multiRepoLanding = {
+  data_status: "ready",
+  missing_sources: [],
+  trunk: {
+    verdict: "working",
+    account: "work-bot",
+    repository: "acme/core",
+    branch: "main",
+    commit: "9f4e21a",
+    passed: 8,
+    failed: 0,
+    not_evaluated: 0,
+    age: now - 5 * 60_000,
+  },
+  trunks: [
+    {
+      verdict: "working",
+      account: "work-bot",
+      repository: "acme/core",
+      branch: "main",
+      commit: "9f4e21a",
+      passed: 8,
+      failed: 0,
+      not_evaluated: 0,
+      age: now - 5 * 60_000,
+    },
+    {
+      verdict: "unknown",
+      account: "工程 & QA",
+      repository: "例/forge",
+      branch: "main",
+      commit: "a91c04e",
+      passed: 2,
+      failed: 0,
+      not_evaluated: 1,
+      age: now - 15 * 60_000,
+    },
+    {
+      verdict: "broken",
+      account: "maintainer",
+      repository: "example/forge",
+      branch: "main",
+      commit: "6d3be48",
+      passed: 0,
+      failed: 1,
+      not_evaluated: 0,
+      age: now - 30 * 60_000,
+    },
+  ],
+  open_incident: {
+    id: "INC-42",
+    check: "Integration tests",
+    account: "maintainer",
+    repository: "example/forge",
+    culprit_landing: "PR #218",
+    batch: "batch-77",
+    batch_ran_check: false,
+    affected_count: 12,
+    age: now - 30 * 60_000,
+  },
+  open_incidents: [
+    {
+      id: "INC-42",
+      check: "Integration tests",
+      account: "maintainer",
+      repository: "example/forge",
+      culprit_landing: "PR #218",
+      batch: "batch-77",
+      batch_ran_check: false,
+      affected_count: 12,
+      age: now - 30 * 60_000,
+    },
+    {
+      id: "INC-43",
+      check: "Smoke suite",
+      account: "工程 & QA",
+      repository: "例/forge",
+      culprit_landing: "PR #225",
+      batch: "batch-78",
+      batch_ran_check: true,
+      affected_count: 3,
+      age: now - 15 * 60_000,
+    },
+  ],
+  groups: landing.groups,
+};
+
+test("Landing renders Account/Repository labels, omits strip for single trunk, and shows Unknown when missing", () => {
+  const legacyHtml = renderLanding(landing, now);
+  assert.doesNotMatch(legacyHtml, /Tracked trunks/);
+  assert.doesNotMatch(legacyHtml, /class="trunk-strip"/);
+  assert.match(legacyHtml, /Trunk state.*<dt>Account<\/dt><dd><bdi dir="auto">Unknown<\/bdi><\/dd>.*<dt>Repository<\/dt><dd><bdi dir="auto">Unknown<\/bdi><\/dd>/s);
+  assert.match(legacyHtml, /Open incident.*<dt>Account<\/dt><dd><bdi dir="auto">Unknown<\/bdi><\/dd>.*<dt>Repository<\/dt><dd><bdi dir="auto">Unknown<\/bdi><\/dd>/s);
+});
+
+test("Landing orders multi-trunk strip broken-first, lists scope options, and filters all sections", () => {
+  const allHtml = renderLanding(multiRepoLanding, now, { showUtc: true });
+  assert.match(allHtml, /<label for="landing-scope">Scope<\/label>\s*<select id="landing-scope">/);
+  assert.match(allHtml, /<option value="" selected>All repositories \(3\)<\/option>/);
+  assert.match(allHtml, /Tracked trunks/);
+  const brokenPos = allHtml.indexOf("example/forge");
+  const unknownPos = allHtml.indexOf("例/forge");
+  const workingPos = allHtml.indexOf("acme/core");
+  assert.ok(brokenPos > 0 && unknownPos > brokenPos && workingPos > unknownPos);
+  assert.match(allHtml, /Open incidents.*INC-42.*INC-43/s);
+  assert.match(allHtml, /class="utc"/);
+
+  // Verify heading hierarchy and section aria-labelledby invariants on multi-repo Landing.
+  let level = 1;
+  for (const [, heading] of allHtml.matchAll(/<h([1-6])\b/g)) {
+    assert.ok(Number(heading) <= level + 1);
+    level = Number(heading);
+  }
+  for (const [section] of allHtml.matchAll(/<section[^>]*>/g)) {
+    const id = section.match(/aria-labelledby="([^"]+)"/)?.[1];
+    assert.ok(id && allHtml.match(new RegExp(`<h[23] id="${id}"`, "g"))?.length === 1, section);
+  }
+
+  // Filter to example/forge (maintainer): 0 decide, 1 repair, 1 wait, 1 unknown, 1 incident (INC-42).
+  const forgeScope = scopeKey({ account: "maintainer", repository: "example/forge" });
+  const forgeHtml = renderLanding(multiRepoLanding, now, { scope: forgeScope });
+  assert.match(forgeHtml, /aria-pressed="true"/);
+  assert.match(forgeHtml, /Trunk state.*<dt>Account<\/dt><dd><bdi dir="auto">maintainer<\/bdi><\/dd>.*<dt>Repository<\/dt><dd><bdi dir="auto">example\/forge<\/bdi><\/dd>/s);
+  assert.match(forgeHtml, /Open incident<\/h2>.*INC-42/s);
+  assert.doesNotMatch(forgeHtml, /INC-43/);
+  assert.match(forgeHtml, /id="decide-heading">.*class="count">\(0\)<\/span>.*No changes in this group/s);
+  assert.match(forgeHtml, /id="repair-heading">.*class="count">\(1\)<\/span>.*PR #219/s);
+  assert.match(forgeHtml, /id="wait-heading">.*class="count">\(1\)<\/span>.*PR #221/s);
+  assert.match(forgeHtml, /id="unknown-heading">.*class="count">\(1\)<\/span>.*PR #224/s);
+
+  // Filter to acme/core (work-bot): working trunk, no open incidents, 0 changes in all buckets.
+  const acmeScope = scopeKey({ account: "work-bot", repository: "acme/core" });
+  const acmeHtml = renderLanding(multiRepoLanding, now, { scope: acmeScope });
+  assert.match(acmeHtml, /Trunk state.*✓<\/span> Working.*<dt>Account<\/dt><dd><bdi dir="auto">work-bot<\/bdi><\/dd>.*<dt>Repository<\/dt><dd><bdi dir="auto">acme\/core<\/bdi><\/dd>/s);
+  assert.match(acmeHtml, /No open incident\./);
+  assert.equal((acmeHtml.match(/class="count">\(0\)/g) ?? []).length, 4);
+});
+
+test("Landing escapes and isolates untrusted account and repository values in trunks, incidents, and scope options", () => {
+  const hostile = `<img src=x onerror="x">\u202E`;
+  const snapshot = {
+    ...multiRepoLanding,
+    trunks: [
+      { ...multiRepoLanding.trunks[2], account: hostile, repository: `org/${hostile}` },
+      multiRepoLanding.trunks[0],
+    ],
+    open_incidents: [
+      { ...multiRepoLanding.open_incidents[0], account: hostile, repository: `org/${hostile}` },
+    ],
+  };
+  const html = renderLanding(snapshot, now);
+  assert.doesNotMatch(html, /<img/);
+  assert.doesNotMatch(html, /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/);
+  assert.match(html, /&lt;img src=x onerror=&quot;x&quot;&gt;.*U\+202E/s);
+  assert.match(html, /\[Bidirectional control character U\+202E \(RLO\)\]/);
+  assert.ok(css.includes("#landing-scope") && css.includes(".trunk-card"));
+});
+
+test("Landing scope selector and trunk strip buttons filter view and announce changes via live region", async t => {
+  const { get, settle } = keyboardFixture(t, { landing: multiRepoLanding, trunk });
+  const live = get("live-announcer");
+  const panel = get("landing-panel");
+  const content = panel.querySelector(".content");
+  await settle();
+  assert.match(content.innerHTML, /INC-42.*INC-43/s);
+
+  const scopes = landingScopes(multiRepoLanding);
+  assert.equal(scopes.length, 3);
+
+  // Select a scope via the #landing-scope dropdown.
+  const selectTarget = { id: "landing-scope", value: scopes[0].key };
+  panel.dispatch("change", { target: selectTarget });
+  assert.equal(live.textContent, `Filtered to ${scopes[0].label}.`);
+  assert.match(content.innerHTML, /INC-42/);
+  assert.doesNotMatch(content.innerHTML, /INC-43/);
+
+  // Click a trunk card button to switch scope, then click again to reset to All repositories.
+  const cardButton = {
+    dataset: { scope: scopes[1].key },
+    closest: selector => (selector === "[data-scope]" ? cardButton : null),
+  };
+  panel.dispatch("click", { target: cardButton });
+  assert.equal(live.textContent, `Filtered to ${scopes[1].label}.`);
+  assert.match(content.innerHTML, /INC-43/);
+  assert.doesNotMatch(content.innerHTML, /INC-42/);
+
+  panel.dispatch("click", { target: cardButton });
+  assert.equal(live.textContent, "Showing all repositories.");
+  assert.match(content.innerHTML, /INC-42.*INC-43/s);
+});
+
