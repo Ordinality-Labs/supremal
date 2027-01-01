@@ -21,6 +21,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     let mut bind = None;
     let mut db = None;
+    let mut repo = None;
     let mut actor = None;
     let mut account = None;
     let mut json = false;
@@ -33,6 +34,7 @@ pub fn run(args: &[String]) -> ExitCode {
         let slot = match arg.as_str() {
             "--bind" => &mut bind,
             "--db" => &mut db,
+            "--repo" => &mut repo,
             "--actor" => &mut actor,
             "--account" => &mut account,
             _ => return usage(),
@@ -58,15 +60,26 @@ pub fn run(args: &[String]) -> ExitCode {
         .map(PathBuf::from)
         .or_else(SqliteStore::configured_path)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
-    let server = match (actor, account) {
-        (None, None) => Server::bind(addr, db),
-        (Some(actor), Some(account)) => Server::bind_with_actions(
+    let repo = repo.map(PathBuf::from);
+    let server = match (actor, account, repo) {
+        (None, None, None) => Server::bind(addr, db),
+        (None, None, Some(repo)) => Server::bind_with_repo(addr, db, repo),
+        (Some(actor), Some(account), None) => Server::bind_with_actions(
             addr,
             db,
             ActionIdentity {
                 actor: actor.clone(),
                 account: account.clone(),
             },
+        ),
+        (Some(actor), Some(account), Some(repo)) => Server::bind_with_actions_and_repo(
+            addr,
+            db,
+            ActionIdentity {
+                actor: actor.clone(),
+                account: account.clone(),
+            },
+            repo,
         ),
         _ => return usage(),
     };
@@ -240,7 +253,7 @@ fn scaled(value: &str, factor: u64) -> Option<u64> {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
+        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--repo PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
     );
     ExitCode::from(EXIT_USAGE)
 }

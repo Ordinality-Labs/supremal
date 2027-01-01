@@ -450,3 +450,80 @@ fn builds_and_serializes_200_rows_under_budget() {
         "200-row build and serialization p95: {p95:?}"
     );
 }
+
+#[test]
+fn vcs_view_serves_redacted_snapshot_and_live_bound_repo() {
+    let mut fixture = snapshot();
+    fixture["vcs"] = json!({
+        "data_status": "ready",
+        "vcs": "ordinality",
+        "agent_runs": [{
+            "run_id": "run-7",
+            "status": "succeeded",
+            "workload": "fix ghp_123456789012345678901234567890123456",
+            "started_at": "2026-01-01T00:00:00Z",
+            "ended_at": "2026-01-01T00:01:00Z",
+            "undone": false,
+            "changed_paths": ["src/lib.rs"],
+            "revisions": ["abc123"]
+        }],
+        "undo": {
+            "run_id": "run-7",
+            "dry_run": true,
+            "reversible_local": [{"path": "src/lib.rs", "action": "restore"}],
+            "not_reversible_published": [{
+                "revision": "abc123",
+                "change_id": "chg-1",
+                "remotes": ["origin/main"],
+                "reason": "already pushed to origin/main"
+            }]
+        },
+        "change_links": [],
+        "git_backend_losses": [],
+        "unsupported_operations": []
+    });
+    let views = Views::from_json(&fixture).unwrap();
+    let server = WebServer::bind(0, &views).unwrap();
+    let auth = format!("Authorization: Bearer {}\r\n", server.session_token());
+    let response = request(&server, "/api/v1/views/vcs", &auth);
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.contains("run-7"));
+    assert!(response.contains("origin/main"));
+    assert!(!response.contains("ghp_123456789012345678901234567890123456"));
+
+    // Unauthenticated request fails with 401.
+    let unauth = request(&server, "/api/v1/views/vcs", "");
+    assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+
+    // Live bound repo serves live VCS data.
+    let repo = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    };
+    run_git(&["init", "-b", "main"]);
+    std::fs::write(repo.path().join("a.txt"), "hi\n").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-m", "init"]);
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let live = WebServer::bind_with_repo(
+        0,
+        &Views::default(),
+        &store_dir.path().join("supremal.db"),
+        Some(repo.path().to_path_buf()),
+    )
+    .unwrap();
+    let live_auth = format!("Authorization: Bearer {}\r\n", live.session_token());
+    let live_resp = request(&live, "/api/v1/views/vcs", &live_auth);
+    assert!(live_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{live_resp}");
+    assert!(live_resp.contains("\"vcs\":\"git\""));
+}

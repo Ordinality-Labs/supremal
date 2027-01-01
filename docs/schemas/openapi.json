@@ -149,6 +149,36 @@
           "default": { "$ref": "#/components/responses/Error" }
         }
       }
+    },
+    "/api/v1/vcs/history/{rev}": {
+      "get": {
+        "operationId": "vcsChangeHistory",
+        "description": "Read-only evolution history for a revision or Change_ID from the launch-time repository.",
+        "parameters": [{ "in": "path", "name": "rev", "required": true, "schema": { "type": "string", "minLength": 1 } }],
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/vcs/agent-runs": {
+      "get": {
+        "operationId": "vcsAgentRuns",
+        "description": "Read-only linked Ordinality agent runs from the launch-time repository.",
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/vcs/undo-explain": {
+      "get": {
+        "operationId": "vcsUndoExplain",
+        "description": "Read-only dry-run undo explanation listing local actions and irreversible published effects.",
+        "parameters": [{ "in": "query", "name": "run_id", "schema": { "type": "string", "minLength": 1 } }],
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/vcs/change-links": {
+      "get": {
+        "operationId": "vcsChangeLinks",
+        "description": "Read-only evidence-based Change_ID link suggestions requiring user confirmation.",
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
     }
   },
   "components": {

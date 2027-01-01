@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -16,7 +17,7 @@ pub(crate) type Result<T> = std::result::Result<T, Fault>;
 pub(crate) struct Fault {
     pub status: u16,
     code: &'static str,
-    message: &'static str,
+    message: Cow<'static, str>,
     retryable: bool,
 }
 
@@ -25,7 +26,16 @@ impl Fault {
         Self {
             status,
             code,
-            message,
+            message: Cow::Borrowed(message),
+            retryable: matches!(status, 408 | 503),
+        }
+    }
+
+    pub fn owned(status: u16, code: &'static str, message: String) -> Self {
+        Self {
+            status,
+            code,
+            message: Cow::Owned(message),
             retryable: matches!(status, 408 | 503),
         }
     }

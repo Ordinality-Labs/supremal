@@ -13,8 +13,16 @@ impl Views {
             landing: parse_landing(&value["landing"])?,
             trunk: parse_trunk(&value["trunk"])?,
             diff: optional(&value["diff"], parse_diff)?,
+            vcs: optional(&value["vcs"], parse_vcs)?,
         })
     }
+}
+
+fn parse_vcs(value: &Value) -> Parsed<Value> {
+    if !value.is_object() {
+        return Err("expected a VCS snapshot object");
+    }
+    Ok(value.clone())
 }
 
 fn parse_diff(value: &Value) -> Parsed<Value> {

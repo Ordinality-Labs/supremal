@@ -11,7 +11,7 @@ use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAG
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let mut args = args.iter();
-    let (mut port, mut input, mut store, mut json) = (None, None, None, false);
+    let (mut port, mut input, mut store, mut repo, mut json) = (None, None, None, None, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--port" if port.is_none() => {
@@ -35,11 +35,20 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                     return usage();
                 }
             }
+            "--repo" if repo.is_none() => {
+                repo = args
+                    .next()
+                    .filter(|value| !value.starts_with('-'))
+                    .map(PathBuf::from);
+                if repo.is_none() {
+                    return usage();
+                }
+            }
             "--json" if !json => json = true,
             _ => return usage(),
         }
     }
-    let views = if let Some(path) = input {
+    let mut views = if let Some(path) = input {
         let Ok(file) = File::open(path) else {
             return input_error(json, "cannot read view snapshot", EXIT_UNREADABLE);
         };
@@ -57,13 +66,20 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         Views::default()
     };
     if json {
+        if views.vcs.is_none()
+            && let Some(ref repo_path) = repo
+            && let Ok(vcs_snapshot) = forge_server::vcs::vcs_view_snapshot(repo_path)
+        {
+            views.vcs = Some(vcs_snapshot);
+        }
         emit_json("ui", true, &views.to_json().to_string());
         return ExitCode::from(EXIT_OK);
     }
     let store = store
         .or_else(SqliteStore::configured_path)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
-    match WebServer::bind_with_repositories(port.unwrap_or(0), &views, &store) {
+    let server = WebServer::bind_with_repo(port.unwrap_or(0), &views, &store, repo);
+    match server {
         Ok(server) => {
             println!("Supremal is listening at {}", server.url());
             if let Err(error) = server.serve() {
@@ -80,7 +96,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("Usage: sup ui [--port PORT] [--input FILE] [--store PATH] [--json]");
+    eprintln!("Usage: sup ui [--port PORT] [--input FILE] [--store PATH] [--repo PATH] [--json]");
     ExitCode::from(EXIT_USAGE)
 }
 

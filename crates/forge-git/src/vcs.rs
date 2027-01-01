@@ -1,12 +1,18 @@
-use std::{fmt, io, path::Path};
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use forge_core::vcs::{
-    AgentRunLink, PairVerdict, RehearsalOutcome, RevisionRecord, UndoExplanation, VcsKind,
+    AgentRunLink, GitBackendLoss, PairVerdict, RehearsalOutcome, RevisionRecord, UndoExplanation,
+    UnsupportedOperation, VcsKind, describe_git_backend_losses, track_changes,
+    unsupported_operations,
 };
 
 use crate::jujutsu::JujutsuAdapter;
 use crate::ordinality::OrdinalityAdapter;
-use crate::{Comparison, GitError, RehearsalError, resolve_commits, run_git};
+use crate::{Comparison, GitError, RehearsalError, resolve_commits, run_git, safe_git_command};
 
 #[derive(Debug)]
 pub enum VcsError {
@@ -203,4 +209,110 @@ pub fn detect_adapter_with_jj(
     } else {
         Ok(Box::new(GitVcsAdapter))
     }
+}
+
+pub struct Workspace {
+    pub adapter: Box<dyn VcsAdapter>,
+    pub git_dir: PathBuf,
+    pub losses: Vec<GitBackendLoss>,
+    pub unsupported: Vec<UnsupportedOperation>,
+}
+
+impl Workspace {
+    pub fn kind(&self) -> VcsKind {
+        self.adapter.kind()
+    }
+
+    pub fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+}
+
+pub fn vcs_kind_name(kind: VcsKind) -> &'static str {
+    match kind {
+        VcsKind::Git => "git",
+        VcsKind::ColocatedOrdinality => "colocated_ordinality",
+        VcsKind::Jujutsu => "jujutsu",
+    }
+}
+
+pub fn default_adapters(timeout: Option<Duration>) -> (OrdinalityAdapter, JujutsuAdapter) {
+    let ord = std::env::var_os("SUP_ORD_BIN").map_or_else(OrdinalityAdapter::new, |bin| {
+        OrdinalityAdapter::with_command(bin, [] as [&str; 0])
+    });
+    let jj = std::env::var_os("SUP_JJ_BIN").map_or_else(JujutsuAdapter::new, |bin| {
+        JujutsuAdapter::with_command(bin, [] as [&str; 0])
+    });
+    match timeout {
+        Some(limit) => (ord.with_timeout(limit), jj.with_timeout(limit)),
+        None => (ord, jj),
+    }
+}
+
+/// Discover the VCS adapter and Git backend directory for `repo`.
+///
+/// Uses `detect_adapter_with_jj` and preserves nested Git worktrees inside
+/// an enclosing Jujutsu workspace.
+pub fn discover_workspace(
+    repo: &Path,
+    ord: &OrdinalityAdapter,
+    jj: &JujutsuAdapter,
+) -> Result<Workspace, VcsError> {
+    let adapter = detect_adapter_with_jj(repo, ord, jj)?;
+    if adapter.kind() == VcsKind::Jujutsu {
+        let Some(workspace) = jj.workspace_root(repo)? else {
+            return Ok(Workspace {
+                adapter: Box::new(GitVcsAdapter),
+                git_dir: repo.to_path_buf(),
+                losses: Vec::new(),
+                unsupported: unsupported_operations(VcsKind::Git),
+            });
+        };
+        if let Some(git) = git_worktree_root(repo).map_err(VcsError::Io)? {
+            let workspace = workspace.canonicalize().map_err(VcsError::Io)?;
+            if git != workspace && git.starts_with(workspace) {
+                return Ok(Workspace {
+                    adapter: Box::new(GitVcsAdapter),
+                    git_dir: repo.to_path_buf(),
+                    losses: Vec::new(),
+                    unsupported: unsupported_operations(VcsKind::Git),
+                });
+            }
+        }
+        let git_dir = jj.git_backend_dir(repo)?;
+        let standalone = git_dir.ends_with(".jj/repo/store/git");
+        let changes = track_changes(&jj.list_revisions(repo)?);
+        return Ok(Workspace {
+            adapter,
+            git_dir,
+            losses: describe_git_backend_losses(&changes, standalone),
+            unsupported: jj.unsupported_operations(),
+        });
+    }
+    let kind = adapter.kind();
+    Ok(Workspace {
+        adapter,
+        git_dir: repo.to_path_buf(),
+        losses: Vec::new(),
+        unsupported: unsupported_operations(kind),
+    })
+}
+
+fn git_worktree_root(repo: &Path) -> io::Result<Option<PathBuf>> {
+    let out =
+        safe_git_command(Some(repo), &["rev-parse", "--show-toplevel"], None, false).output()?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let path = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(path))
+    };
+    #[cfg(not(unix))]
+    let path = Path::new(
+        std::str::from_utf8(path.strip_suffix(b"\r").unwrap_or(path)).map_err(io::Error::other)?,
+    );
+    path.canonicalize().map(Some)
 }

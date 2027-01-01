@@ -1,13 +1,16 @@
 //! Shared JSON adapter for CLI and MCP packets.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use forge_core::packet::{
     ConflictContext, DEFAULT_MAX_LOG_BYTES, FailureKind, PacketError, PacketInput, PacketTarget,
     REPAIR_PACKAGE_SCHEMA, WorkPacket, build_packet, redact_secrets,
 };
+use forge_git::vcs::default_adapters;
 
 use crate::mcp::{json_escape, parse_json_str_body};
+use crate::vcs::DEFAULT_VCS_TIMEOUT;
 
 pub(crate) const MCP_INPUT_SCHEMA: &str = concat!(
     r#"{"type":"object","oneOf":[{"required":["change"]},{"required":["incident"]}],"properties":{"#,
@@ -50,13 +53,23 @@ pub fn packet_json(
     target: Option<&str>,
     max_log_bytes: Option<usize>,
 ) -> Result<String, InputError> {
+    packet_json_with_repo(input, target, max_log_bytes, None)
+}
+
+pub fn packet_json_with_repo(
+    input: &str,
+    target: Option<&str>,
+    max_log_bytes: Option<usize>,
+    repo: Option<&Path>,
+) -> Result<String, InputError> {
     let value = parse(input).ok_or(InputError::Invalid)?;
-    build_json(value.object()?, target, max_log_bytes)
+    build_json(value.object()?, target, max_log_bytes, repo)
 }
 
 fn packet_input(
     args: &Object<'_>,
     target: Option<&str>,
+    repo: Option<&Path>,
 ) -> Result<(PacketInput, Option<usize>), InputError> {
     let change = string(args, "change")?;
     let incident = string(args, "incident")?;
@@ -128,6 +141,17 @@ fn packet_input(
         } else {
             input.paths.clone()
         };
+        let package = match package {
+            Some(manual) => Some(manual),
+            None => repo.and_then(|repo| {
+                let base = input.base.as_deref()?;
+                let rev = input
+                    .current_revision
+                    .as_deref()
+                    .or(input.requested_revision.as_deref())?;
+                auto_repair_package(repo, base, rev, &other_change)
+            }),
+        };
         input.conflict = Some(ConflictContext {
             other_change,
             paths,
@@ -149,6 +173,17 @@ fn packet_input(
         }
     }
     Ok((input, count(args, "max_log_bytes")?))
+}
+
+fn auto_repair_package(repo: &Path, base: &str, left: &str, right: &str) -> Option<String> {
+    let (ord, _) = default_adapters(Some(DEFAULT_VCS_TIMEOUT));
+    if !ord.probe(repo).ok()? {
+        return None;
+    }
+    let raw = ord.rehearse_package(repo, base, left, right).ok()?;
+    let serialized = raw.to_string();
+    let parsed = parse(&serialized)?;
+    repair_package(&parsed).ok()
 }
 
 fn repair_package(value: &Json<'_>) -> Result<String, InputError> {
@@ -329,7 +364,10 @@ pub(crate) fn mcp_tool_name(request: &str) -> Option<String> {
     string(params, "name").ok().flatten()
 }
 
-pub(crate) fn mcp_packet_json(request: &str) -> Result<String, InputError> {
+pub(crate) fn mcp_packet_json_with_repo(
+    request: &str,
+    repo: Option<&Path>,
+) -> Result<String, InputError> {
     let value = parse(request).ok_or(InputError::Invalid)?;
     let root = value.object()?;
     let args = match root.get("params") {
@@ -340,15 +378,16 @@ pub(crate) fn mcp_packet_json(request: &str) -> Result<String, InputError> {
             .object()?,
         None => root,
     };
-    build_json(args, None, None)
+    build_json(args, None, None, repo)
 }
 
 fn build_json(
     args: &Object<'_>,
     target: Option<&str>,
     max: Option<usize>,
+    repo: Option<&Path>,
 ) -> Result<String, InputError> {
-    let (input, configured_max) = packet_input(args, target)?;
+    let (input, configured_max) = packet_input(args, target, repo)?;
     let packet = build_packet(
         &input,
         max.or(configured_max).unwrap_or(DEFAULT_MAX_LOG_BYTES),

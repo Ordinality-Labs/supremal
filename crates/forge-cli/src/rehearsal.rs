@@ -7,14 +7,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use forge_core::next_step::{Actor, ChangeState, NextStep, NextStepEvidence, decide_next_step};
 use forge_core::vcs::{
     DisagreementKind, GitBackendLoss, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
-    UnsupportedOperation, compare_rehearsal_outcomes, describe_git_backend_losses, track_changes,
+    UnsupportedOperation, VcsKind, compare_rehearsal_outcomes,
 };
 use forge_git::jujutsu::JujutsuAdapter;
 use forge_git::ordinality::OrdinalityAdapter;
-use forge_git::vcs::{VcsAdapter, VcsError, detect_adapter, pair_verdict};
+use forge_git::vcs::{
+    VcsError, default_adapters, detect_adapter, discover_workspace, pair_verdict,
+};
 use forge_git::{
     CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
-    safe_git_command,
 };
 use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
 use serde_json::{Value, json};
@@ -103,10 +104,8 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
         }
     };
     warn_on_startup_pause();
-    let ord = std::env::var_os("SUP_ORD_BIN").map_or_else(OrdinalityAdapter::new, |bin| {
-        OrdinalityAdapter::with_command(bin, [] as [&str; 0])
-    });
-    run_local(command, options, JujutsuAdapter::new(), ord)
+    let (ord, jj) = default_adapters(None);
+    run_local(command, options, jj, ord)
 }
 
 fn run_local(
@@ -206,22 +205,15 @@ struct JujutsuGitBackend {
 
 impl JujutsuGitBackend {
     fn discover(repo: &Path, jj: &JujutsuAdapter) -> Result<Option<Self>, VcsError> {
-        let Some(workspace) = jj.workspace_root(repo)? else {
+        let no_ord = OrdinalityAdapter::with_command("", [] as [&str; 0]);
+        let workspace = discover_workspace(repo, &no_ord, jj)?;
+        if workspace.kind() != VcsKind::Jujutsu {
             return Ok(None);
-        };
-        if let Some(git) = git_worktree_root(repo).map_err(VcsError::Io)? {
-            let workspace = workspace.canonicalize().map_err(VcsError::Io)?;
-            if git != workspace && git.starts_with(workspace) {
-                return Ok(None);
-            }
         }
-        let directory = jj.git_backend_dir(repo)?;
-        let standalone = directory.ends_with(".jj/repo/store/git");
-        let changes = track_changes(&jj.list_revisions(repo)?);
         Ok(Some(Self {
-            directory,
-            losses: describe_git_backend_losses(&changes, standalone),
-            unsupported: jj.unsupported_operations(),
+            directory: workspace.git_dir,
+            losses: workspace.losses,
+            unsupported: workspace.unsupported,
         }))
     }
 
@@ -245,25 +237,6 @@ impl JujutsuGitBackend {
             println!("  Unsupported ({}): {}", item.operation, item.reason);
         }
     }
-}
-
-fn git_worktree_root(repo: &Path) -> io::Result<Option<PathBuf>> {
-    let out =
-        safe_git_command(Some(repo), &["rev-parse", "--show-toplevel"], None, false).output()?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    let path = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
-    #[cfg(unix)]
-    let path = {
-        use std::os::unix::ffi::OsStrExt;
-        Path::new(std::ffi::OsStr::from_bytes(path))
-    };
-    #[cfg(not(unix))]
-    let path = Path::new(
-        std::str::from_utf8(path.strip_suffix(b"\r").unwrap_or(path)).map_err(io::Error::other)?,
-    );
-    path.canonicalize().map(Some)
 }
 
 fn jujutsu_default_trunk(
@@ -937,7 +910,7 @@ mod tests {
         }
 
         fn git(path: &Path, args: &[&str]) -> String {
-            let out = safe_git_command(Some(path), args, None, false)
+            let out = forge_git::safe_git_command(Some(path), args, None, false)
                 .output()
                 .unwrap();
             assert!(

@@ -740,6 +740,7 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
                 },
                 Box::new(Mock(Arc::clone(&sends))),
             )),
+            None,
         )
         .unwrap()
     };
@@ -817,4 +818,81 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn vcs_routes_query_bound_repo_and_reject_writes_or_unauthenticated_requests() {
+    let db = Database::new();
+    let repo = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    std::fs::write(repo.path().join("README.md"), "hello\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&[
+        "commit",
+        "-m",
+        "initial commit ghp_123456789012345678901234567890123456",
+    ]);
+
+    let server =
+        Server::bind_with_repo("127.0.0.1:0".parse().unwrap(), db.0.clone(), repo.path()).unwrap();
+
+    // Unauthenticated request rejected with 401.
+    let unauth = request(
+        &server,
+        &format!(
+            "GET /api/v1/vcs/agent-runs HTTP/1.1\r\nHost: {}\r\n\r\n",
+            server.local_addr()
+        ),
+    );
+    assert_eq!(unauth.0, 401);
+
+    // POST to read-only VCS routes rejected with 405.
+    let write_attempt = request(
+        &server,
+        &format!("{}\r\n", head(&server, "POST", "/api/v1/vcs/agent-runs")),
+    );
+    assert_eq!(write_attempt.0, 405);
+
+    // History returns commit with secret redacted.
+    let history = get(&server, "/api/v1/vcs/history/HEAD");
+    assert_eq!(history["schema"], "ordinality.forge.v1");
+    assert_eq!(history["ok"], true);
+    assert_eq!(history["data"]["vcs"], "git");
+    let revs = history["data"]["revisions"].as_array().unwrap();
+    assert_eq!(revs.len(), 1);
+    let desc = revs[0]["description"].as_str().unwrap();
+    assert!(desc.contains("initial commit"));
+    assert!(!desc.contains("ghp_123456789012345678901234567890123456"));
+
+    // Agent runs, undo-explain, and change-links degrade gracefully in plain Git.
+    let runs = get(&server, "/api/v1/vcs/agent-runs");
+    assert_eq!(runs["ok"], true);
+    assert_eq!(runs["data"]["runs"], json!([]));
+
+    let undo = get(&server, "/api/v1/vcs/undo-explain?run_id=run-1");
+    assert_eq!(undo["ok"], true);
+    assert_eq!(undo["data"]["supported"], false);
+    assert!(undo["data"]["explanation"].is_null());
+
+    let links = get(&server, "/api/v1/vcs/change-links");
+    assert_eq!(links["ok"], true);
+    assert_eq!(links["data"]["suggestions"], json!([]));
+
+    server.shutdown().unwrap();
 }

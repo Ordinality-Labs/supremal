@@ -20,7 +20,7 @@ use forge_store::review::{parse_review_draft, review_draft_json, review_item_jso
 use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
-use crate::{claims, views};
+use crate::{claims, vcs, views};
 use http::{Fault, Request, Result, decode};
 
 pub use actions::ActionIdentity;
@@ -43,6 +43,7 @@ struct State {
     origin: String,
     token: String,
     db: PathBuf,
+    repo: Option<PathBuf>,
     storage: StorageConfig,
     stop: AtomicBool,
     actions: Option<actions::Actions>,
@@ -50,7 +51,15 @@ struct State {
 
 impl Server {
     pub fn bind(addr: SocketAddr, db: impl AsRef<Path>) -> io::Result<Self> {
-        Self::start(addr, db.as_ref(), None)
+        Self::start(addr, db.as_ref(), None, None)
+    }
+
+    pub fn bind_with_repo(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        repo: impl AsRef<Path>,
+    ) -> io::Result<Self> {
+        Self::start(addr, db.as_ref(), None, Some(repo.as_ref().to_path_buf()))
     }
 
     /// Bind a write-enabled session to a trusted, launch-time actor and account.
@@ -60,10 +69,35 @@ impl Server {
         identity: ActionIdentity,
     ) -> io::Result<Self> {
         let db = db.as_ref();
-        Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
+        Self::start(
+            addr,
+            db,
+            Some(actions::Actions::github(identity, db)?),
+            None,
+        )
     }
 
-    fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
+    pub fn bind_with_actions_and_repo(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        identity: ActionIdentity,
+        repo: impl AsRef<Path>,
+    ) -> io::Result<Self> {
+        let db = db.as_ref();
+        Self::start(
+            addr,
+            db,
+            Some(actions::Actions::github(identity, db)?),
+            Some(repo.as_ref().to_path_buf()),
+        )
+    }
+
+    fn start(
+        addr: SocketAddr,
+        db: &Path,
+        actions: Option<actions::Actions>,
+        repo: Option<PathBuf>,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -89,6 +123,7 @@ impl Server {
             origin: format!("http://{addr}"),
             token,
             db: db.to_owned(),
+            repo,
             storage,
             stop: AtomicBool::new(false),
             actions,
@@ -305,6 +340,10 @@ fn reply(
             params.only(&["id"])?;
             None
         }
+        VcsUndoExplain => {
+            params.only(&["run_id"])?;
+            None
+        }
         _ => {
             params.only(&[])?;
             None
@@ -392,6 +431,44 @@ fn reply(
             views::envelope("actions", true, page.expect("actions page").apply(items))
         }
         SubmitAction => return actions::submit(state, request, stream, buffered),
+        VcsHistory => {
+            let rev = decode(path.trim_start_matches("/api/v1/vcs/history/"))?;
+            let data = match &state.repo {
+                Some(repo) => vcs::change_history_data(repo, &rev, false).map_err(|err| {
+                    Fault::owned(500, "vcs_error", views::redact_secrets(&err.to_string()))
+                })?,
+                None => vcs::unconfigured_history(&rev),
+            };
+            views::envelope("vcs history", true, data)
+        }
+        VcsAgentRuns => {
+            let data = match &state.repo {
+                Some(repo) => vcs::agent_runs_data(repo, false).map_err(|err| {
+                    Fault::owned(500, "vcs_error", views::redact_secrets(&err.to_string()))
+                })?,
+                None => vcs::unconfigured_agent_runs(),
+            };
+            views::envelope("vcs agent-runs", true, data)
+        }
+        VcsUndoExplain => {
+            let run_id = params.get("run_id").filter(|id| !id.trim().is_empty());
+            let data = match &state.repo {
+                Some(repo) => vcs::explain_undo_data(repo, run_id, false).map_err(|err| {
+                    Fault::owned(500, "vcs_error", views::redact_secrets(&err.to_string()))
+                })?,
+                None => vcs::unconfigured_undo_explain(),
+            };
+            views::envelope("vcs undo-explain", true, data)
+        }
+        VcsChangeLinks => {
+            let data = match &state.repo {
+                Some(repo) => vcs::change_links_data(repo, false).map_err(|err| {
+                    Fault::owned(500, "vcs_error", views::redact_secrets(&err.to_string()))
+                })?,
+                None => vcs::unconfigured_change_links(),
+            };
+            views::envelope("vcs link-suggestions", true, data)
+        }
         Events | Repos(_) => unreachable!(),
     };
     Ok((200, value))

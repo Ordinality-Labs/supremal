@@ -1,5 +1,5 @@
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use forge_core::action::ActorRole;
@@ -40,6 +40,7 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
     use claims::RequestError::{Store, Usage};
     let mut store = None;
     let mut events = None;
+    let mut repo = None;
     let mut actor = None;
     let mut args = args.iter();
     let mut values = Map::new();
@@ -48,6 +49,13 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
             "--json" if command != "mcp" => {}
             "--events" if command == "mcp" && events.is_none() => {
                 events = Some(
+                    args.next()
+                        .filter(|path| !path.is_empty() && !path.starts_with("--"))
+                        .ok_or(Usage)?,
+                );
+            }
+            "--repo" if command == "mcp" && repo.is_none() => {
+                repo = Some(
                     args.next()
                         .filter(|path| !path.is_empty() && !path.starts_with("--"))
                         .ok_or(Usage)?,
@@ -108,8 +116,13 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
         SqliteStore::open_claims(store.unwrap_or(DEFAULT_STORE_PATH)).map_err(|_| Store)?;
     if command == "mcp" {
         let session = ClaimSession::new(store, actor);
-        let mut session = if let Some(path) = events {
+        let session = if let Some(path) = events {
             session.with_why_replay(WhyReplay::load(Path::new(path)).map_err(|_| Store)?)
+        } else {
+            session
+        };
+        let mut session = if let Some(path) = repo {
+            session.with_repo(PathBuf::from(path))
         } else {
             session
         };

@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, renderVcs, repositoryRequest, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -764,3 +764,50 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     assert.ok(p95 < 1000);
   }
 });
+
+test("VCS view renders agent runs, irreversible undo limits, link suggestions, losses, and escapes untrusted text", () => {
+  assert.match(renderVcs(undefined), /No VCS snapshot available/);
+  const html = renderVcs({
+    data_status: "ready",
+    vcs: "ordinality",
+    agent_runs: [{
+      run_id: "run-9",
+      status: "succeeded",
+      workload: "<script>alert(1)</script> fix\u202Ertl",
+      started_at: "2026-01-01T00:00:00Z",
+      ended_at: "2026-01-01T00:02:00Z",
+      undone: false,
+      changed_paths: ["src/main.rs"],
+      revisions: ["rev-1"],
+    }],
+    undo: {
+      run_id: "run-9",
+      dry_run: true,
+      reversible_local: [{ path: "src/main.rs", action: "restore" }],
+      not_reversible_published: [{
+        revision: "rev-1",
+        remotes: ["origin/main"],
+        reason: "local ord undo cannot reverse published commits",
+      }],
+    },
+    change_links: [{
+      jj_change_id: "kntqzsqt",
+      existing_head: "abc123",
+      question: "Link Change_ID kntqzsqt to existing change abc123?",
+      reason: "same tip commit",
+    }],
+    git_backend_losses: [{ kind: "jj_op_log", message: "Operation log unavailable in Git backend" }],
+  });
+  assert.match(html, /ordinality/);
+  assert.match(html, /run-9/);
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /&lt;script&gt;/);
+  assert.match(html, /U\+202E/);
+  assert.match(html, /origin\/main/);
+  assert.match(html, /local ord undo cannot reverse published commits/);
+  assert.match(html, /kntqzsqt/);
+  assert.match(html, /Operation log unavailable in Git backend/);
+  assert.match(index, /id="vcs-tab"/);
+  assert.match(index, /id="vcs-panel"/);
+});
+

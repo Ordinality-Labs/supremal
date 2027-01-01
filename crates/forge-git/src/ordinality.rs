@@ -19,6 +19,7 @@ use crate::vcs::{VcsAdapter, VcsError};
 
 const CLI_SCHEMA: &str = "ordinality.cli.v1";
 const REHEARSAL_SCHEMA: &str = "pqvcs/rehearsal/v1";
+const REPAIR_PACKAGE_SCHEMA: &str = "pqvcs/repair-package/v1";
 const UNDO_SCHEMA: &str = "pqvcs/undo/v1";
 
 #[derive(Clone)]
@@ -76,6 +77,31 @@ impl OrdinalityAdapter {
             Err(VcsError::CommandError { kind, .. }) if kind == "no_repository" => Ok(false),
             Err(error) => Err(error),
         }
+    }
+
+    pub fn rehearse_package(
+        &self,
+        repo: &Path,
+        base: &str,
+        left: &str,
+        right: &str,
+    ) -> Result<Value, VcsError> {
+        let data = self.run(
+            repo,
+            "rehearse package",
+            &[
+                "rehearse",
+                "package",
+                "--base",
+                base,
+                "--candidate",
+                left,
+                "--candidate",
+                right,
+            ],
+        )?;
+        check_schema(&data, REPAIR_PACKAGE_SCHEMA)?;
+        Ok(data)
     }
 
     fn run(&self, repo: &Path, expected: &str, args: &[&str]) -> Result<Value, VcsError> {
@@ -136,8 +162,8 @@ impl OrdinalityAdapter {
             envelope.get("error"),
         ) {
             (true, Some(data @ Value::Object(_)), None | Some(Value::Null)) => {
-                let rehearsal_exit =
-                    expected == "rehearse pairs" && matches!(out.status.code(), Some(1 | 2));
+                let rehearsal_exit = matches!(expected, "rehearse pairs" | "rehearse package")
+                    && matches!(out.status.code(), Some(1 | 2));
                 if !out.status.success() && !rehearsal_exit {
                     return Err(invalid(format!(
                         "{expected} reported success but exited with {}",

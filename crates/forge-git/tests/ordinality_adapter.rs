@@ -285,3 +285,43 @@ fn links_agent_runs_and_explains_what_local_undo_cannot_reverse() {
         Err(VcsError::InvalidJson(_))
     ));
 }
+
+#[test]
+fn rehearse_package_returns_structured_repair_package_and_rejects_bad_schema() {
+    let repo = Repo::new();
+    let pkg = ord("colocated")
+        .rehearse_package(&repo.0, "base111", "left222", "right333")
+        .unwrap();
+    assert_eq!(pkg["schema"], "pqvcs/repair-package/v1");
+    assert_eq!(pkg["base"], "base111");
+    assert_eq!(
+        pkg["candidates"],
+        serde_json::json!(["left222", "right333"])
+    );
+    assert_eq!(pkg["conflicts"][0]["path"], "a.txt");
+
+    assert!(matches!(
+        ord("bad-package-schema").rehearse_package(&repo.0, "base111", "left222", "right333"),
+        Err(VcsError::UnsupportedSchema { .. })
+    ));
+}
+
+#[test]
+fn discover_workspace_selects_ordinality_or_plain_git_gracefully() {
+    let repo = Repo::new();
+    let jj = forge_git::jujutsu::JujutsuAdapter::with_command(
+        "nonexistent-jj-bin-for-test",
+        std::iter::empty::<&str>(),
+    );
+
+    let ws_ord = forge_git::vcs::discover_workspace(&repo.0, &ord("colocated"), &jj).unwrap();
+    assert_eq!(ws_ord.kind(), forge_core::vcs::VcsKind::ColocatedOrdinality);
+    assert!(ws_ord.losses.is_empty());
+
+    let missing_ord =
+        OrdinalityAdapter::with_command("nonexistent-ord-bin-for-test", std::iter::empty::<&str>());
+    let ws_git = forge_git::vcs::discover_workspace(&repo.0, &missing_ord, &jj).unwrap();
+    assert_eq!(ws_git.kind(), forge_core::vcs::VcsKind::Git);
+    assert!(ws_git.losses.is_empty());
+    assert!(!ws_git.unsupported.is_empty());
+}

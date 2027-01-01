@@ -28,6 +28,7 @@ mod runner_report;
 mod serve;
 mod stop;
 mod suggest;
+mod vcs;
 mod web;
 mod why;
 
@@ -72,6 +73,7 @@ fn main() -> ExitCode {
         "reviews" => return review::run(&args[1..]),
         "route-sim" => return routing::run(&args[1..]),
         "runner" => return runner::run(&args[1..]),
+        "vcs" => return vcs::run(&args[1..]),
         _ => {}
     }
 

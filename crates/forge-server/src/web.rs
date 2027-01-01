@@ -164,6 +164,7 @@ pub struct Views {
     pub landing: LandingView,
     pub trunk: TrunkView,
     pub diff: Option<Value>,
+    pub vcs: Option<Value>,
 }
 
 impl LandingView {
@@ -246,6 +247,9 @@ impl Views {
         if let Some(diff) = &self.diff {
             value["diff"] = diff.clone();
         }
+        if let Some(vcs) = &self.vcs {
+            value["vcs"] = vcs.clone();
+        }
         redaction::redacted(value)
     }
 }
@@ -258,22 +262,38 @@ pub struct WebServer {
     session_token: String,
     session_cookie_name: String,
     database: Option<PathBuf>,
+    repo: Option<PathBuf>,
     landing: String,
     trunk: String,
     diff: String,
+    vcs: String,
     views: String,
 }
 
 impl WebServer {
     pub fn bind(port: u16, views: &Views) -> io::Result<Self> {
-        Self::start(port, views, None)
+        Self::start(port, views, None, None)
     }
 
     pub fn bind_with_repositories(port: u16, views: &Views, database: &Path) -> io::Result<Self> {
-        Self::start(port, views, Some(database.to_owned()))
+        Self::start(port, views, Some(database.to_owned()), None)
     }
 
-    fn start(port: u16, views: &Views, database: Option<PathBuf>) -> io::Result<Self> {
+    pub fn bind_with_repo(
+        port: u16,
+        views: &Views,
+        database: &Path,
+        repo: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        Self::start(port, views, Some(database.to_owned()), repo)
+    }
+
+    fn start(
+        port: u16,
+        views: &Views,
+        database: Option<PathBuf>,
+        repo: Option<PathBuf>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         let address = listener.local_addr()?;
         let host = address.to_string();
@@ -289,9 +309,11 @@ impl WebServer {
             session_token,
             session_cookie_name,
             database,
+            repo,
             landing: payload["landing"].to_string(),
             trunk: payload["trunk"].to_string(),
             diff: payload["diff"].to_string(),
+            vcs: payload["vcs"].to_string(),
             views: payload.to_string(),
         })
     }
@@ -339,6 +361,24 @@ impl WebServer {
                             Ok((status, value)) => http::json_reply(&mut stream, status, &value),
                             Err(error) => {
                                 http::json_reply(&mut stream, error.status, &error.json())
+                            }
+                        };
+                    }
+                    if path == "/api/v1/views/vcs"
+                        && request.method == "GET"
+                        && let Some(repo) = &self.repo
+                    {
+                        return match crate::vcs::vcs_view_snapshot(repo) {
+                            Ok(value) => {
+                                http::json_reply(&mut stream, 200, &redaction::redacted(value))
+                            }
+                            Err(error) => {
+                                let fault = http::Fault::owned(
+                                    500,
+                                    "vcs_error",
+                                    crate::views::redact_secrets(&error.to_string()),
+                                );
+                                http::json_reply(&mut stream, fault.status, &fault.json())
                             }
                         };
                     }
@@ -447,6 +487,7 @@ impl WebServer {
             "/api/v1/views/landing" => ("application/json", self.landing.as_str()),
             "/api/v1/views/trunk" => ("application/json", self.trunk.as_str()),
             "/api/v1/views/reviews" | "/api/diff" => ("application/json", self.diff.as_str()),
+            "/api/v1/views/vcs" => ("application/json", self.vcs.as_str()),
             "/api/views" => ("application/json", self.views.as_str()),
             _ => return ("404 Not Found", TEXT, "Not found.", false),
         };

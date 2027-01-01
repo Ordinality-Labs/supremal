@@ -96,6 +96,15 @@ elif command == "rehearse pairs":
         data["pairs"][0]["b"] = 10
     if shared:
         data["pairs"][0] = {"a": 0, "b": 1, "class": "clean-disjoint"}
+elif command == "rehearse package":
+    assert args[2] == "--base"
+    assert args[4] == "--candidate" and args[6] == "--candidate"
+    data = {
+        "schema": "pqvcs/repair-package/v1" if scenario != "bad-package-schema" else "pqvcs/repair-package/v2",
+        "base": args[3],
+        "candidates": [args[5], args[7]],
+        "conflicts": [{"path": "a.txt", "kind": "modify-delete", "note": "ghp_mockSecretInPackage"}],
+    }
 else:
     raise AssertionError(args)
 

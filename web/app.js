@@ -24,6 +24,7 @@ const SECTIONS = [
   ["verdicts", "breakages", "exposure"],
   ["reviewFile", "outdatedComments"],
   [],
+  ["vcsAgentRuns", "vcsUndoLimits", "vcsLinkSuggestions"],
 ];
 const LOCAL_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
@@ -229,7 +230,7 @@ function globalShortcut(event) {
   if (key === "k" && (event.ctrlKey !== event.metaKey)) return "palette";
   if (event.ctrlKey || event.metaKey || event.target?.isContentEditable ||
       event.target?.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
-  return ({ "1": "landing", "2": "trunk", "3": "reviews", "4": "repositories", r: "refresh", u: "utc" })[key];
+  return ({ "1": "landing", "2": "trunk", "3": "reviews", "4": "repositories", "5": "vcs", r: "refresh", u: "utc" })[key];
 }
 
 function filterCommands(commands, value) {
@@ -585,6 +586,70 @@ function repositoryRequest(action, fields, repo) {
   return [`${target}/${action}${expected}`, "POST", action === "rename" ? { new_name: name } : undefined];
 }
 
+function renderVcs(data) {
+  if (!data) return `<p class="muted">${t("vcsNoData")}</p>`;
+  const runs = Array.isArray(data.agent_runs) ? data.agent_runs : [];
+  const undo = data.undo ?? null;
+  const localActions = Array.isArray(undo?.reversible_local) ? undo.reversible_local : [];
+  const published = Array.isArray(undo?.not_reversible_published) ? undo.not_reversible_published : [];
+  const links = Array.isArray(data.change_links) ? data.change_links : [];
+  const losses = Array.isArray(data.git_backend_losses) ? data.git_backend_losses : [];
+
+  const lossesMarkup = losses.length
+    ? `<section class="notice state-caution" aria-labelledby="vcsBackendLosses-heading">${sectionHeading("vcsBackendLosses")}<ul class="rows" role="list">${losses.map(loss => `<li><strong>${code(loss.kind)}</strong> ${safeText(loss.message)}</li>`).join("")}</ul></section>`
+    : "";
+
+  const runsMarkup = `<section class="card" aria-labelledby="vcsAgentRuns-heading">${sectionHeading("vcsAgentRuns")}${
+    runs.length
+      ? `<ul class="rows" role="list">${runs.map(run => `<li><h3>${code(run.run_id)}</h3>${fields([
+          ["status", safeText(run.status)],
+          ["vcsWorkload", run.workload ? safeText(run.workload) : t("noneRecorded")],
+          ["vcsUndone", t(run.undone ? "yes" : "no")],
+          ["vcsChangedPaths", run.changed_paths?.length ? run.changed_paths.map(code).join(", ") : t("noneRecorded")],
+          ["vcsRevisions", run.revisions?.length ? run.revisions.map(code).join(", ") : t("noneRecorded")],
+        ])}</li>`).join("")}</ul>`
+      : `<p class="muted">${t("vcsNoAgentRuns")}</p>`
+  }</section>`;
+
+  const undoMarkup = `<section class="card" aria-labelledby="vcsUndoLimits-heading">${sectionHeading("vcsUndoLimits")}${
+    undo
+      ? `<h3>${t("vcsReversibleLocal")}</h3>${
+          localActions.length
+            ? `<ul class="rows" role="list">${localActions.map(item => `<li>${fields([
+                ["vcsPath", code(item.path)],
+                ["vcsAction", safeText(item.action)],
+              ])}</li>`).join("")}</ul>`
+            : `<p class="muted">${t("vcsNoUndoLocal")}</p>`
+        }<h3>${t("vcsPublishedEffects")}</h3>${
+          published.length
+            ? `<ul class="rows" role="list">${published.map(effect => `<li class="notice state-caution">${fields([
+                ["commit", code(effect.revision)],
+                ["vcsRemotes", effect.remotes?.length ? effect.remotes.map(code).join(", ") : t("noneRecorded")],
+                ["reason", safeText(effect.reason)],
+              ])}</li>`).join("")}</ul>`
+            : `<p class="muted">${t("vcsNoUndoPublished")}</p>`
+        }`
+      : `<p class="muted">${t("vcsUndoUnsupported")}</p>`
+  }</section>`;
+
+  const linksMarkup = `<section class="card" aria-labelledby="vcsLinkSuggestions-heading">${sectionHeading("vcsLinkSuggestions")}${
+    links.length
+      ? `<ul class="rows" role="list">${links.map(link => `<li>${fields([
+          ["vcsQuestion", safeText(link.question)],
+          ["reason", safeText(link.reason)],
+          ["vcsChangeId", code(link.jj_change_id)],
+          ["vcsExistingTarget", code(link.existing_change_id ?? link.existing_head)],
+        ])}</li>`).join("")}</ul>`
+      : `<p class="muted">${t("vcsNoLinkSuggestions")}</p>`
+  }</section>`;
+
+  const summary = `<section class="card" aria-labelledby="vcsSummary-heading">${sectionHeading("vcsSummary")}${fields([
+    ["vcsAdapter", code(data.vcs ?? "unknown")],
+  ])}</section>`;
+
+  return summary + lossesMarkup + runsMarkup + undoMarkup + linksMarkup;
+}
+
 function start() {
   for (const element of document.querySelectorAll("[data-message]")) element.textContent = t(element.dataset.message);
   for (const element of document.querySelectorAll("[data-label]")) element.setAttribute("aria-label", t(element.dataset.label));
@@ -606,6 +671,7 @@ function start() {
   const failures = new Set();
   const renderers = [renderLanding, renderTrunk];
   const repoIndex = tabs.findIndex(tab => tab.dataset.view === "repositories");
+  const vcsIndex = tabs.findIndex(tab => tab.dataset.view === "vcs");
   let repositoryRequestPending = false;
   let renderedReview = Symbol();
   let cachedReviewSnapshot;
@@ -628,7 +694,8 @@ function start() {
     const retryWasFocused = oldRetry && document.activeElement === oldRetry;
     const reviews = tabs[active].dataset.view === "reviews";
     const repositories = active === repoIndex;
-    const markup = renderStatus((reviews || repositories) && data ? { data_status: "ready" } : data, {
+    const vcsView = active === vcsIndex;
+    const markup = renderStatus((reviews || repositories || vcsView) && data ? { data_status: "ready" } : data, {
       offline: !navigator.onLine || failures.has(active),
       loading: pending.has(active),
     });
@@ -645,7 +712,11 @@ function start() {
         if (focused) (document.getElementById(focused.id) ?? panel).focus();
       }
     } else {
-      const markupView = repositories ? renderRepositories(data) : renderers[active](data, Date.now(), { showUtc });
+      const markupView = repositories
+        ? renderRepositories(data)
+        : vcsView
+          ? renderVcs(data)
+          : renderers[active](data, Date.now(), { showUtc });
       if (content.innerHTML !== markupView) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
         content.innerHTML = markupView;
@@ -923,5 +994,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, renderVcs, repositoryRequest, start };
 else start();

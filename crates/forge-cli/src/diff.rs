@@ -6,7 +6,10 @@ use forge_core::diff::{
     DiffLimits, DiffLine, DiffLineKind, DiffMode, FileChangeKind, FileDiff, FileKind, ImageBlob,
     ReviewDiff, to_split_rows,
 };
+use forge_core::vcs::GitBackendLoss;
 use forge_git::diff::{compare_revisions, compare_since_last_review, read_derived_config};
+use forge_git::vcs::{default_adapters, discover_workspace};
+use forge_server::vcs::{DEFAULT_VCS_TIMEOUT, losses_json};
 use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
@@ -71,11 +74,17 @@ pub fn run(args: &[String]) -> ExitCode {
     let Some(options) = Options::parse(args) else {
         return failure(json, EXIT_USAGE, USAGE);
     };
+    let (ord, jj) = default_adapters(Some(DEFAULT_VCS_TIMEOUT));
+    let workspace = match discover_workspace(options.repo, &ord, &jj) {
+        Ok(workspace) => workspace,
+        Err(error) => return failure(json, EXIT_FAILED, &error.to_string()),
+    };
+    let git_repo = workspace.git_dir();
     let limits = DiffLimits::default();
     let result =
-        read_derived_config(options.repo, options.base).and_then(|derived| match options.since {
+        read_derived_config(git_repo, options.base).and_then(|derived| match options.since {
             Some((old_base, old_head)) => compare_since_last_review(
-                options.repo,
+                git_repo,
                 old_base,
                 old_head,
                 options.base,
@@ -84,14 +93,7 @@ pub fn run(args: &[String]) -> ExitCode {
                 &limits,
                 &[],
             ),
-            None => compare_revisions(
-                options.repo,
-                options.base,
-                options.head,
-                &derived,
-                &limits,
-                &[],
-            ),
+            None => compare_revisions(git_repo, options.base, options.head, &derived, &limits, &[]),
         });
     let review = match result {
         Ok(review) => review,
@@ -101,10 +103,10 @@ pub fn run(args: &[String]) -> ExitCode {
         emit_json(
             "diff",
             true,
-            &review_json(&review, options.mode).to_string(),
+            &review_json(&review, options.mode, &workspace.losses).to_string(),
         );
     } else {
-        print_summary(&review);
+        print_summary(&review, &workspace.losses);
     }
     ExitCode::from(EXIT_OK)
 }
@@ -133,8 +135,8 @@ fn derived_name(rule: DerivedRuleKind) -> &'static str {
     }
 }
 
-fn review_json(review: &ReviewDiff, mode: DiffMode) -> Value {
-    json!({
+fn review_json(review: &ReviewDiff, mode: DiffMode, losses: &[GitBackendLoss]) -> Value {
+    let mut data = json!({
         "mode": mode_name(mode),
         "base_rev": review.base_rev,
         "head_rev": review.head_rev,
@@ -145,7 +147,11 @@ fn review_json(review: &ReviewDiff, mode: DiffMode) -> Value {
         "total_deletions": review.total_deletions,
         "files": review.files.iter().map(|file| file_json(file, mode)).collect::<Vec<_>>(),
         "comments": [],
-    })
+    });
+    if !losses.is_empty() {
+        data["git_backend_losses"] = json!(losses_json(losses));
+    }
+    data
 }
 
 fn file_json(file: &FileDiff, mode: DiffMode) -> Value {
@@ -218,7 +224,10 @@ fn image_json(blob: &ImageBlob) -> Value {
     json!({ "mime": blob.mime, "byte_size": blob.byte_size, "data_base64": blob.data_base64, "truncated": blob.truncated })
 }
 
-fn print_summary(review: &ReviewDiff) {
+fn print_summary(review: &ReviewDiff, losses: &[GitBackendLoss]) {
+    for loss in losses {
+        println!("Notice ({}): {}", loss.kind, redact_secrets(&loss.message));
+    }
     if review.files.is_empty() && review.trunk_changes_removed {
         println!("Nothing changed since last review");
         return;

@@ -25,6 +25,10 @@ pub(super) enum Route<'a> {
     SubmitAction,
     Events,
     OpenApi,
+    VcsHistory,
+    VcsAgentRuns,
+    VcsUndoExplain,
+    VcsChangeLinks,
     Repos(crate::hosted_repo::Route<'a>),
 }
 
@@ -48,6 +52,15 @@ pub(super) fn route<'a>(method: &str, path: &'a str) -> Result<Route<'a>> {
         "/api/v1/actions" => Actions,
         "/api/v1/events" => Events,
         "/api/v1/openapi.json" => OpenApi,
+        "/api/v1/vcs/agent-runs" => VcsAgentRuns,
+        "/api/v1/vcs/undo-explain" => VcsUndoExplain,
+        "/api/v1/vcs/change-links" => VcsChangeLinks,
+        path if path
+            .strip_prefix("/api/v1/vcs/history/")
+            .is_some_and(|segment| !segment.is_empty() && !segment.contains('/')) =>
+        {
+            VcsHistory
+        }
         path if path
             .strip_prefix("/api/v1/why/")
             .is_some_and(|segment| !segment.is_empty() && !segment.contains('/')) =>
