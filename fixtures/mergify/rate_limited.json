@@ -1,0 +1,9 @@
+{
+  "status": 429,
+  "retry_after_seconds": 60,
+  "rate_limit_remaining": 0,
+  "rate_limit_reset": "2026-12-31T04:00:00Z",
+  "body": {
+    "message": "Rate limit exceeded"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "paused": false,
+  "batches": [
+    {
+      "id": 5201,
+      "base_sha": "628e9a62e3edff15302dc28a9d4418ae164aaa2c",
+      "status": "running",
+      "started_at": "2026-12-30T18:00:00Z",
+      "pull_requests": [
+        { "number": 4950 }
+      ]
+    },
+    null
+  ]
+}

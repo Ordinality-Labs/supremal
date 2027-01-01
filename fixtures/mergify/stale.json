@@ -1,0 +1,19 @@
+{
+  "cached_at_ms": 10000,
+  "now_ms": 75000,
+  "offline_reason": "network is unreachable",
+  "snapshot": {
+    "paused": false,
+    "batches": [
+      {
+        "id": 5300,
+        "base_sha": "628e9a62e3edff15302dc28a9d4418ae164aaa2c",
+        "status": "running",
+        "started_at": "2026-12-30T19:00:00Z",
+        "pull_requests": [
+          { "number": 4990 }
+        ]
+      }
+    ]
+  }
+}

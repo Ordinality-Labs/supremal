@@ -176,10 +176,13 @@ pub fn record_mergify_fixture(
     scope: &ConnectorScope,
 ) -> Result<Value, FixtureError> {
     let (owner, repo) = fixture_mergify_repository(scope)?;
-    let raw = transport
+    let response = transport
         .get(&live_status_url(owner, repo), DEFAULT_MERGIFY_API_VERSION)
         .map_err(|_| FixtureError::Transport("Mergify"))?;
-    clean_mergify_response(&raw, None)
+    if !(200..300).contains(&response.status) {
+        return Err(FixtureError::Transport("Mergify"));
+    }
+    clean_mergify_response(&response.body, None)
 }
 
 /// Record the same snapshot over HTTPS using a queue-read key. The credential

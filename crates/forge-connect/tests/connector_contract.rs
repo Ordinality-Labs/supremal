@@ -10,7 +10,8 @@ use forge_connect::{
     ConnectorError, ConnectorIdentity, ConnectorRecord, ConnectorRegistry, ConnectorScope,
     DEFAULT_MERGIFY_API_VERSION, FetchOutcome, GitHubConnector, GitLabConnector,
     GitLabHttpResponse, GitLabHttpTransport, GraphQlTransport, ListChangedRequest,
-    MergifyConnector, MergifyHttpTransport, RateBudget, RecordRef, TransportError,
+    MergifyConnector, MergifyHttpResponse, MergifyHttpTransport, RateBudget, RecordRef,
+    TransportError,
 };
 use forge_core::account::AccountId;
 use forge_core::action::{ActionKind, ActionTarget};
@@ -56,13 +57,19 @@ impl GraphQlTransport for Script {
 }
 
 impl MergifyHttpTransport for Script {
-    fn get(&mut self, url: &str, version: &str) -> Result<String, TransportError> {
+    fn get(&mut self, url: &str, version: &str) -> Result<MergifyHttpResponse, TransportError> {
         assert_eq!(
             url,
             "https://api.mergify.com/v1/repos/example/old/merge-queue/status"
         );
         assert_eq!(version, DEFAULT_MERGIFY_API_VERSION);
-        Ok(self.reply(url))
+        Ok(MergifyHttpResponse {
+            status: 200,
+            body: self.reply(url),
+            retry_after_seconds: None,
+            rate_limit_remaining: None,
+            rate_limit_reset: None,
+        })
     }
 }
 

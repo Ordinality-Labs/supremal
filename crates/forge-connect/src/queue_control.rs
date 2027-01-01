@@ -245,7 +245,14 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
     }
 
     fn read_pause(&mut self, url: &str) -> Result<HostPause, TransportError> {
-        parse_queue_pause(&self.read.get(url, QUEUE_PAUSE_API_VERSION)?)
+        let response = self.read.get(url, QUEUE_PAUSE_API_VERSION)?;
+        if !(200..300).contains(&response.status) {
+            return Err(TransportError::Failed(format!(
+                "Mergify pause read returned HTTP {}",
+                response.status
+            )));
+        }
+        parse_queue_pause(&response.body)
     }
 }
 
