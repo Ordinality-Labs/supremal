@@ -1,5 +1,5 @@
 use std::io::Read;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::*;
 
@@ -78,11 +78,19 @@ fn loopback_serves_assets_and_views() {
         ("/app.css", "text/css; charset=utf-8", CSS),
         ("/messages.js", "text/javascript; charset=utf-8", MESSAGES),
         ("/app.js", "text/javascript; charset=utf-8", SCRIPT),
-        ("/api/v1/views/landing", "application/json", &server.landing),
-        ("/api/v1/views/trunk", "application/json", &server.trunk),
+        (
+            "/api/v1/views/landing",
+            "application/json",
+            &server.state.landing,
+        ),
+        (
+            "/api/v1/views/trunk",
+            "application/json",
+            &server.state.trunk,
+        ),
         ("/api/v1/views/reviews", "application/json", "null"),
         ("/api/diff", "application/json", "null"),
-        ("/api/views", "application/json", &server.views),
+        ("/api/views", "application/json", &server.state.views),
         ("/nonexistent", TEXT, "Not found."),
     ];
     for (path, content_type, body) in paths {
@@ -171,7 +179,7 @@ fn repository_routes_use_web_session_and_origin_checks() {
     let server = WebServer::bind_with_repositories(0, &Views::default(), &database).unwrap();
     let auth = format!(
         "Cookie: {}={}\r\n",
-        server.session_cookie_name,
+        server.state.session_cookie_name,
         server.session_token()
     );
     let list = request(&server, "/api/repos", &auth);
@@ -250,18 +258,18 @@ fn session_url_bootstraps_a_private_cookie_for_one_launch() {
     assert!(token != other.session_token());
 
     let url = server.url();
-    let path = url.strip_prefix(&server.origin).unwrap();
+    let path = url.strip_prefix(&server.state.origin).unwrap();
     let redirect = request(&server, path, "");
     assert!(redirect.starts_with("HTTP/1.1 303 See Other\r\n"));
     assert!(redirect.contains("\r\nLocation: /\r\n"));
     assert!(redirect.contains("\r\nReferrer-Policy: no-referrer\r\n"));
     assert!(redirect.contains(&format!(
         "\r\nSet-Cookie: sup_session_{}={token}; HttpOnly; SameSite=Strict; Path=/\r\n",
-        server.port
+        server.state.port
     )));
     let cookie = format!(
         "Cookie: unrelated=1; sup_session_{}={token}\r\n",
-        server.port
+        server.state.port
     );
     for path in [
         "/",
@@ -275,8 +283,8 @@ fn session_url_bootstraps_a_private_cookie_for_one_launch() {
     assert!(request(&other, "/", &cookie).starts_with("HTTP/1.1 401 Unauthorized\r\n"));
     let shared_cookie_jar = format!(
         "Cookie: sup_session_{}={token}; sup_session_{}={}\r\n",
-        server.port,
-        other.port,
+        server.state.port,
+        other.state.port,
         other.session_token()
     );
     for instance in [&server, &other] {
@@ -285,7 +293,7 @@ fn session_url_bootstraps_a_private_cookie_for_one_launch() {
                 .starts_with("HTTP/1.1 200 OK\r\n")
         );
     }
-    let wrong_name = format!("Cookie: sup_session_{}={token}\r\n", other.port);
+    let wrong_name = format!("Cookie: sup_session_{}={token}\r\n", other.state.port);
     assert!(request(&server, "/", &wrong_name).starts_with("HTTP/1.1 401 Unauthorized\r\n"));
     let bearer = format!("Authorization: Bearer {}\r\n", other.session_token());
     assert!(request(&server, "/", &bearer).starts_with("HTTP/1.1 401 Unauthorized\r\n"));
@@ -299,8 +307,8 @@ fn session_url_bootstraps_a_private_cookie_for_one_launch() {
 #[test]
 fn rejects_other_hosts_and_origins_and_non_read_requests() {
     let server = WebServer::bind(0, &Views::default()).unwrap();
-    let host = &server.host;
-    let origin = &server.origin;
+    let host = &server.state.host;
+    let origin = &server.state.origin;
     let auth = format!("Authorization: Bearer {}", server.session_token());
     assert_eq!(
         server
@@ -335,7 +343,7 @@ fn rejects_other_hosts_and_origins_and_non_read_requests() {
 #[test]
 fn port_80_accepts_default_port_forms_only_for_matching_loopback_hosts() {
     let mut server = WebServer::bind(0, &Views::default()).unwrap();
-    server.port = 80;
+    Arc::get_mut(&mut server.state).unwrap().port = 80;
     let auth = format!("Authorization: Bearer {}", server.session_token());
     let status = |host: &str, origin: &str| {
         server
@@ -449,4 +457,70 @@ fn builds_and_serializes_200_rows_under_budget() {
         p95 < Duration::from_secs(1),
         "200-row build and serialization p95: {p95:?}"
     );
+}
+
+#[test]
+fn serve_handles_concurrent_requests_while_a_slow_client_is_stalled() {
+    let server = Arc::new(WebServer::bind(0, &Views::default()).unwrap());
+    let addr = server.local_addr().unwrap();
+    let token = server.session_token().to_owned();
+
+    let runner = Arc::clone(&server);
+    let thread = std::thread::spawn(move || runner.serve().unwrap());
+
+    // Open a slow client that sends an incomplete HTTP head and stalls.
+    let mut slow = TcpStream::connect(addr).unwrap();
+    slow.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(slow, "GET / HTTP/1.1\r\nHost: {addr}\r\n").unwrap();
+
+    // Concurrent fast clients must succeed immediately without waiting for the slow client.
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        for path in [
+            "/",
+            "/app.js",
+            "/api/v1/views/landing",
+            "/api/v1/views/trunk",
+        ] {
+            let token = token.clone();
+            scope.spawn(move || {
+                let mut client = TcpStream::connect(addr).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                write!(
+                    client,
+                    "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                )
+                .unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).unwrap();
+                assert!(
+                    response.starts_with("HTTP/1.1 200 OK\r\n"),
+                    "{path}: {response}"
+                );
+            });
+        }
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "concurrent requests should not block on slow peer: {:?}",
+        started.elapsed()
+    );
+
+    // Duplicate non-origin header is rejected with 400.
+    let mut dup = TcpStream::connect(addr).unwrap();
+    dup.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(
+        dup,
+        "GET / HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nX-Dup: 1\r\nX-Dup: 2\r\n\r\n"
+    )
+    .unwrap();
+    let mut dup_resp = String::new();
+    dup.read_to_string(&mut dup_resp).unwrap();
+    assert!(dup_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+    drop(slow);
+    server.stop();
+    thread.join().unwrap();
 }

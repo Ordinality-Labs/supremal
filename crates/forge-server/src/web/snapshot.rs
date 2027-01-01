@@ -187,3 +187,164 @@ fn parse_trunk(value: &Value) -> Parsed<TrunkView> {
         })?,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn valid_snapshot() -> Value {
+        json!({
+            "landing": {
+                "data_status": "ready",
+                "missing_sources": [],
+                "trunk": {
+                    "verdict": "working",
+                    "branch": "main",
+                    "commit": "abc123",
+                    "passed": 3,
+                    "failed": 0,
+                    "not_evaluated": 1,
+                    "age": 1_700_000_000_000_i64
+                },
+                "open_incident": {
+                    "id": "INC-1",
+                    "check": "ci",
+                    "culprit_landing": "PR #1",
+                    "batch": "batch-1",
+                    "batch_ran_check": true,
+                    "affected_count": 2,
+                    "age": 1_700_000_000_500_i64
+                },
+                "groups": [
+                    {
+                        "bucket": "decide",
+                        "count": 1,
+                        "changes": [{
+                            "change": "PR #10",
+                            "account": "alice",
+                            "repository": "acme/app",
+                            "reason": "ready to land",
+                            "age": 1_700_000_000_100_i64
+                        }]
+                    }
+                ]
+            },
+            "trunk": {
+                "data_status": "partial",
+                "missing_sources": ["gh"],
+                "checks": [{
+                    "name": "clippy",
+                    "account": "alice",
+                    "repository": "acme/app",
+                    "reason": null,
+                    "verdict": "pass",
+                    "age": 1000,
+                    "history": [
+                        {"commit": "aaa", "verdict": "pass", "age": 900},
+                        {"commit": "bbb", "verdict": "fail", "age": 800},
+                        {"commit": "ccc", "verdict": "not_evaluated", "age": null}
+                    ]
+                }],
+                "breakages": [{
+                    "id": "BRK-1",
+                    "check": "clippy",
+                    "account": "alice",
+                    "repository": "acme/app",
+                    "reason": "lint",
+                    "culprit_landing": "PR #9",
+                    "batch": "b-1",
+                    "batch_ran_check": false,
+                    "repairing_change": "PR #11",
+                    "status": "open",
+                    "age": 950
+                }],
+                "exposure": [{
+                    "check": "clippy",
+                    "account": null,
+                    "repository": "acme/app",
+                    "skipped_paths": ["docs/**"],
+                    "reason": "path filter",
+                    "age": 960
+                }]
+            },
+            "diff": {
+                "base_rev": "base",
+                "head_rev": "head",
+                "files": []
+            }
+        })
+    }
+
+    #[test]
+    fn from_json_parses_all_fields_and_verdicts() {
+        let mut snap = valid_snapshot();
+        let parsed = Views::from_json(&snap).unwrap();
+        assert_eq!(parsed.landing.data_status, DataStatus::Ready);
+        assert_eq!(
+            parsed.landing.trunk.as_ref().unwrap().verdict,
+            TrunkHealth::Working
+        );
+        assert_eq!(parsed.landing.changes.len(), 1);
+        assert_eq!(parsed.trunk.data_status, DataStatus::Partial);
+        assert_eq!(parsed.trunk.checks.len(), 1);
+        assert_eq!(parsed.trunk.breakages.len(), 1);
+        assert_eq!(parsed.trunk.exposure.len(), 1);
+        assert!(parsed.diff.is_some());
+
+        snap["landing"]["trunk"]["verdict"] = json!("unknown");
+        assert_eq!(
+            Views::from_json(&snap)
+                .unwrap()
+                .landing
+                .trunk
+                .unwrap()
+                .verdict,
+            TrunkHealth::Unknown
+        );
+    }
+
+    #[test]
+    fn from_json_rejects_invalid_variants_and_field_types() {
+        type Mutator = fn(&mut Value);
+        let cases: &[(&str, Mutator)] = &[
+            ("invalid data status", |v| {
+                v["landing"]["data_status"] = json!("bad")
+            }),
+            ("invalid trunk verdict", |v| {
+                v["landing"]["trunk"]["verdict"] = json!("bad")
+            }),
+            ("invalid change bucket", |v| {
+                v["landing"]["groups"][0]["bucket"] = json!("nope")
+            }),
+            ("invalid check verdict", |v| {
+                v["trunk"]["checks"][0]["verdict"] = json!("nope")
+            }),
+            ("expected an array", |v| {
+                v["landing"]["groups"] = json!("not-array")
+            }),
+            ("expected a string", |v| {
+                v["landing"]["open_incident"]["id"] = json!(42)
+            }),
+            ("expected a count", |v| {
+                v["landing"]["trunk"]["passed"] = json!(-1)
+            }),
+            ("expected Unix milliseconds", |v| {
+                v["landing"]["trunk"]["age"] = json!("soon")
+            }),
+            ("expected whether the batch ran the check", |v| {
+                v["landing"]["open_incident"]["batch_ran_check"] = json!("yes");
+            }),
+            ("expected a review diff with revisions and files", |v| {
+                v["diff"] = json!({"base_rev": "a", "head_rev": 1, "files": []});
+            }),
+        ];
+
+        for (expected_err, mutate) in cases {
+            let mut snap = valid_snapshot();
+            mutate(&mut snap);
+            assert_eq!(Views::from_json(&snap).unwrap_err(), *expected_err);
+        }
+    }
+}

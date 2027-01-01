@@ -1,13 +1,12 @@
 //! Shared JSON adapter for CLI and MCP packets.
 
-use std::collections::BTreeMap;
-
 use forge_core::packet::{
     ConflictContext, DEFAULT_MAX_LOG_BYTES, FailureKind, PacketError, PacketInput, PacketTarget,
     REPAIR_PACKAGE_SCHEMA, WorkPacket, build_packet, redact_secrets,
 };
-
-use crate::mcp::{json_escape, parse_json_str_body};
+use serde::ser::SerializeStruct;
+use serde::{Serialize, Serializer};
+use serde_json::{Map, Value, json};
 
 pub(crate) const MCP_INPUT_SCHEMA: &str = concat!(
     r#"{"type":"object","oneOf":[{"required":["change"]},{"required":["incident"]}],"properties":{"#,
@@ -32,15 +31,16 @@ pub enum InputError {
 impl InputError {
     pub fn data_json(&self) -> String {
         match self {
-            Self::Invalid => r#"{"reason_code":"invalid_packet_input"}"#.to_owned(),
+            Self::Invalid => json!({"reason_code": "invalid_packet_input"}).to_string(),
             Self::Packet(PacketError::SensitiveReproductionData) => {
-                r#"{"reason_code":"sensitive_reproduction_data"}"#.to_owned()
+                json!({"reason_code": "sensitive_reproduction_data"}).to_string()
             }
-            Self::Packet(PacketError::RevisionReplaced { requested, current }) => format!(
-                r#"{{"reason_code":"revision_replaced","requested":{},"current":{}}}"#,
-                optional(requested.as_deref()),
-                optional(current.as_deref()),
-            ),
+            Self::Packet(PacketError::RevisionReplaced { requested, current }) => json!({
+                "reason_code": "revision_replaced",
+                "requested": requested,
+                "current": current,
+            })
+            .to_string(),
         }
     }
 }
@@ -50,12 +50,30 @@ pub fn packet_json(
     target: Option<&str>,
     max_log_bytes: Option<usize>,
 ) -> Result<String, InputError> {
-    let value = parse(input).ok_or(InputError::Invalid)?;
-    build_json(value.object()?, target, max_log_bytes)
+    let value: Value = serde_json::from_str(input).map_err(|_| InputError::Invalid)?;
+    build_json(object(&value)?, target, max_log_bytes)
+}
+
+pub(crate) fn mcp_packet(request: &str) -> Result<WorkPacket, InputError> {
+    let value: Value = serde_json::from_str(request).map_err(|_| InputError::Invalid)?;
+    let root = object(&value)?;
+    let args = match root.get("params") {
+        Some(params) => object(
+            object(params)?
+                .get("arguments")
+                .ok_or(InputError::Invalid)?,
+        )?,
+        None => root,
+    };
+    build(args, None, None)
+}
+
+fn object(value: &Value) -> Result<&Map<String, Value>, InputError> {
+    value.as_object().ok_or(InputError::Invalid)
 }
 
 fn packet_input(
-    args: &Object<'_>,
+    args: &Map<String, Value>,
     target: Option<&str>,
 ) -> Result<(PacketInput, Option<usize>), InputError> {
     let change = string(args, "change")?;
@@ -115,9 +133,9 @@ fn packet_input(
     input.branch_name = string(args, "branch_name")?;
     input.change_text = string(args, "change_text")?;
     let package = match args.get("ord_repair_package") {
-        None | Some(Json::Null) => None,
-        Some(Json::String(text)) => {
-            let package = parse(text).ok_or(InputError::Invalid)?;
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let package: Value = serde_json::from_str(text).map_err(|_| InputError::Invalid)?;
             Some(repair_package(&package)?)
         }
         Some(package) => Some(repair_package(package)?),
@@ -137,7 +155,7 @@ fn packet_input(
         return Err(InputError::Invalid);
     }
     if let Some(limits) = args.get("limits") {
-        let limits = limits.object()?;
+        let limits = object(limits)?;
         if let Some(value) = count(limits, "max_attempts")? {
             input.limits.max_attempts = value;
         }
@@ -151,335 +169,167 @@ fn packet_input(
     Ok((input, count(args, "max_log_bytes")?))
 }
 
-fn repair_package(value: &Json<'_>) -> Result<String, InputError> {
-    let fields = value.object()?;
+fn repair_package(value: &Value) -> Result<String, InputError> {
+    let fields = object(value)?;
     let value = if string(fields, "schema")?.as_deref() == Some("ordinality.cli.v1")
         && string(fields, "command")?.as_deref() == Some("rehearse package")
-        && matches!(fields.get("ok"), Some(Json::Literal("true")))
+        && matches!(fields.get("ok"), Some(Value::Bool(true)))
     {
         fields.get("data").ok_or(InputError::Invalid)?
     } else {
         value
     };
-    if string(value.object()?, "schema")?.as_deref() != Some(REPAIR_PACKAGE_SCHEMA) {
+    if string(object(value)?, "schema")?.as_deref() != Some(REPAIR_PACKAGE_SCHEMA) {
         return Err(InputError::Invalid);
     }
-    Ok(value.redacted_json())
+    Ok(redacted_value(value).to_string())
 }
 
-fn quote(text: &str) -> String {
-    format!("\"{}\"", json_escape(text))
+fn redacted_value(value: &Value) -> Value {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+        Value::String(text) => Value::String(redact_secrets(text)),
+        Value::Array(items) => Value::Array(items.iter().map(redacted_value).collect()),
+        Value::Object(entries) => Value::Object(
+            entries
+                .iter()
+                .map(|(key, val)| (redact_secrets(key), redacted_value(val)))
+                .collect(),
+        ),
+    }
 }
 
-fn optional(text: Option<&str>) -> String {
-    text.map_or_else(|| "null".to_owned(), quote)
+struct UntrustedEntry<'a> {
+    source: &'a str,
+    truncated: bool,
+    text: &'a str,
 }
 
-fn array<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
-    format!(
-        "[{}]",
-        items.into_iter().map(quote).collect::<Vec<_>>().join(",")
-    )
+impl Serialize for UntrustedEntry<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_struct("UntrustedEntry", 4)?;
+        map.serialize_field("trust", "untrusted")?;
+        map.serialize_field("source", self.source)?;
+        map.serialize_field("truncated", &self.truncated)?;
+        map.serialize_field("text", self.text)?;
+        map.end()
+    }
+}
+
+pub(crate) struct SerializedPacket<'a>(pub &'a WorkPacket);
+
+impl Serialize for SerializedPacket<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let packet = self.0;
+        let (step, reason) = if packet.is_complete() {
+            ("repair", packet.failure_kind.as_str())
+        } else {
+            ("unknown", "data_missing_or_stale")
+        };
+        let context: Vec<UntrustedEntry<'_>> = packet
+            .untrusted_context
+            .iter()
+            .map(|field| UntrustedEntry {
+                source: field.source,
+                truncated: field.truncated,
+                text: &field.text,
+            })
+            .collect();
+        let conflict = packet.conflict.as_ref().map(|conflict| {
+            let repair = conflict.ord_repair_package.map(|source| {
+                json!({
+                    "schema": REPAIR_PACKAGE_SCHEMA,
+                    "source": source,
+                })
+            });
+            json!({
+                "other_change": conflict.other_change,
+                "paths": conflict.paths,
+                "ord_repair_package": repair,
+            })
+        });
+        let mut map = serializer.serialize_struct("WorkPacket", 16)?;
+        map.serialize_field("mode", "read_only")?;
+        map.serialize_field("step", step)?;
+        map.serialize_field("reason_code", reason)?;
+        map.serialize_field("target_kind", packet.target_kind)?;
+        map.serialize_field("revision", &packet.revision)?;
+        map.serialize_field("base", &packet.base)?;
+        map.serialize_field("failure_kind", packet.failure_kind.as_str())?;
+        map.serialize_field("signature", &packet.signature)?;
+        map.serialize_field("reproduction_command", &packet.reproduction_command)?;
+        map.serialize_field("paths", &packet.paths)?;
+        map.serialize_field("checks", &packet.checks)?;
+        map.serialize_field("conflict", &conflict)?;
+        map.serialize_field(
+            "limits",
+            &json!({
+                "max_attempts": packet.limits.max_attempts,
+                "max_time_secs": packet.limits.max_time_secs,
+                "max_concurrent_repairs": packet.limits.max_concurrent_repairs,
+            }),
+        )?;
+        map.serialize_field("do_not_push", &packet.do_not_push)?;
+        map.serialize_field("do_not", &packet.do_not)?;
+        map.serialize_field("untrusted_context", &context)?;
+        map.end()
+    }
 }
 
 fn serialize(packet: &WorkPacket) -> String {
-    let (step, reason) = if packet.is_complete() {
-        ("repair", packet.failure_kind.as_str())
-    } else {
-        ("unknown", "data_missing_or_stale")
-    };
-    let context = packet
-        .untrusted_context
-        .iter()
-        .map(|field| {
-            format!(
-                r#"{{"trust":"untrusted","source":{},"truncated":{},"text":{}}}"#,
-                quote(field.source),
-                field.truncated,
-                quote(&field.text),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let conflict = packet.conflict.as_ref().map_or_else(
-        || "null".to_owned(),
-        |conflict| {
-            let repair = conflict.ord_repair_package.map_or_else(
-                || "null".to_owned(),
-                |source| {
-                    format!(
-                        r#"{{"schema":"{REPAIR_PACKAGE_SCHEMA}","source":{}}}"#,
-                        quote(source)
-                    )
-                },
-            );
-            format!(
-                r#"{{"other_change":{},"paths":{},"ord_repair_package":{repair}}}"#,
-                quote(conflict.other_change),
-                array(conflict.paths.iter().map(String::as_str)),
-            )
-        },
-    );
-    format!(
-        concat!(
-            r#"{{"mode":"read_only","step":"{step}","reason_code":"{reason}","target_kind":{target},"#,
-            r#""revision":{revision},"base":{base},"failure_kind":{kind},"signature":{sig},"#,
-            r#""reproduction_command":{repro},"paths":{paths},"checks":{checks},"conflict":{conflict},"#,
-            r#""limits":{{"max_attempts":{attempts},"max_time_secs":{time},"max_concurrent_repairs":{concurrent}}},"#,
-            r#""do_not_push":{do_not_push},"do_not":{do_not},"untrusted_context":[{context}]}}"#,
-        ),
-        step = step,
-        reason = reason,
-        target = quote(packet.target_kind),
-        revision = optional(packet.revision.as_deref()),
-        base = optional(packet.base.as_deref()),
-        kind = quote(packet.failure_kind.as_str()),
-        sig = optional(packet.signature.as_deref()),
-        repro = optional(packet.reproduction_command.as_deref()),
-        paths = array(packet.paths.iter().map(String::as_str)),
-        checks = array(packet.checks.iter().map(String::as_str)),
-        conflict = conflict,
-        attempts = packet.limits.max_attempts,
-        time = packet.limits.max_time_secs,
-        concurrent = packet.limits.max_concurrent_repairs,
-        do_not_push = packet.do_not_push,
-        do_not = array(packet.do_not.iter().copied()),
-        context = context,
-    )
+    serde_json::to_string(&SerializedPacket(packet)).expect("serializing WorkPacket cannot fail")
 }
 
-type Object<'a> = BTreeMap<String, Json<'a>>;
-
-enum Json<'a> {
-    Null,
-    Literal(&'a str),
-    String(String),
-    Array(Vec<Json<'a>>),
-    Object(Object<'a>),
-}
-
-impl<'a> Json<'a> {
-    fn object(&self) -> Result<&Object<'a>, InputError> {
-        match self {
-            Self::Object(value) => Ok(value),
-            _ => Err(InputError::Invalid),
-        }
-    }
-
-    fn redacted_json(&self) -> String {
-        match self {
-            Self::Null => "null".to_owned(),
-            Self::Literal(value) => (*value).to_owned(),
-            Self::String(value) => quote(&redact_secrets(value)),
-            Self::Array(items) => format!(
-                "[{}]",
-                items
-                    .iter()
-                    .map(Self::redacted_json)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Self::Object(values) => format!(
-                "{{{}}}",
-                values
-                    .iter()
-                    .map(|(key, value)| {
-                        format!("{}:{}", quote(&redact_secrets(key)), value.redacted_json())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-        }
-    }
-}
-
-fn string(args: &Object<'_>, key: &str) -> Result<Option<String>, InputError> {
+fn string(args: &Map<String, Value>, key: &str) -> Result<Option<String>, InputError> {
     match args.get(key) {
-        None | Some(Json::Null) => Ok(None),
-        Some(Json::String(value)) => Ok(Some(value.clone())),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
         _ => Err(InputError::Invalid),
     }
 }
 
-fn strings(args: &Object<'_>, key: &str) -> Result<Vec<String>, InputError> {
+fn strings(args: &Map<String, Value>, key: &str) -> Result<Vec<String>, InputError> {
     match args.get(key) {
         None => Ok(Vec::new()),
-        Some(Json::Array(values)) => values
+        Some(Value::Array(values)) => values
             .iter()
-            .map(|value| match value {
-                Json::String(text) => Ok(text.clone()),
-                _ => Err(InputError::Invalid),
-            })
+            .map(|value| value.as_str().map(str::to_owned).ok_or(InputError::Invalid))
             .collect(),
         _ => Err(InputError::Invalid),
     }
 }
 
-fn count(args: &Object<'_>, key: &str) -> Result<Option<usize>, InputError> {
+fn count(args: &Map<String, Value>, key: &str) -> Result<Option<usize>, InputError> {
     match args.get(key) {
         None => Ok(None),
-        Some(Json::Literal(value)) => value.parse().map(Some).map_err(|_| InputError::Invalid),
+        Some(Value::Number(value)) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or(InputError::Invalid),
         _ => Err(InputError::Invalid),
     }
 }
 
-pub(crate) fn mcp_tool_name(request: &str) -> Option<String> {
-    let value = parse(request)?;
-    let params = value.object().ok()?.get("params")?.object().ok()?;
-    string(params, "name").ok().flatten()
-}
-
-pub(crate) fn mcp_packet_json(request: &str) -> Result<String, InputError> {
-    let value = parse(request).ok_or(InputError::Invalid)?;
-    let root = value.object()?;
-    let args = match root.get("params") {
-        Some(params) => params
-            .object()?
-            .get("arguments")
-            .ok_or(InputError::Invalid)?
-            .object()?,
-        None => root,
-    };
-    build_json(args, None, None)
-}
-
-fn build_json(
-    args: &Object<'_>,
+fn build(
+    args: &Map<String, Value>,
     target: Option<&str>,
     max: Option<usize>,
-) -> Result<String, InputError> {
+) -> Result<WorkPacket, InputError> {
     let (input, configured_max) = packet_input(args, target)?;
-    let packet = build_packet(
+    build_packet(
         &input,
         max.or(configured_max).unwrap_or(DEFAULT_MAX_LOG_BYTES),
     )
-    .map_err(InputError::Packet)?;
-    Ok(serialize(&packet))
+    .map_err(InputError::Packet)
 }
 
-fn parse(input: &str) -> Option<Json<'_>> {
-    let mut parser = Parser(input);
-    let result = parser.value(0)?;
-    parser.whitespace();
-    parser.0.is_empty().then_some(result)
-}
-
-struct Parser<'a>(&'a str);
-
-impl<'a> Parser<'a> {
-    fn whitespace(&mut self) {
-        self.0 = self.0.trim_start_matches([' ', '\t', '\r', '\n']);
-    }
-
-    fn take(&mut self, prefix: char) -> bool {
-        self.whitespace();
-        if let Some(rest) = self.0.strip_prefix(prefix) {
-            self.0 = rest;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn text(&mut self) -> Option<String> {
-        let body = self.0.strip_prefix('"')?;
-        let mut escaped = false;
-        for (pos, ch) in body.char_indices() {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                self.0 = &body[pos + 1..];
-                return parse_json_str_body(&body[..=pos]);
-            }
-        }
-        None
-    }
-
-    fn value(&mut self, depth: usize) -> Option<Json<'a>> {
-        if depth >= 64 {
-            return None;
-        }
-        self.whitespace();
-        match *self.0.as_bytes().first()? {
-            b'"' => self.text().map(Json::String),
-            b'{' => {
-                self.0 = &self.0[1..];
-                let mut fields = Object::new();
-                if !self.take('}') {
-                    loop {
-                        self.whitespace();
-                        let key = self.text()?;
-                        if !self.take(':') || fields.insert(key, self.value(depth + 1)?).is_some() {
-                            return None;
-                        }
-                        if self.take('}') {
-                            break;
-                        }
-                        if !self.take(',') {
-                            return None;
-                        }
-                    }
-                }
-                Some(Json::Object(fields))
-            }
-            b'[' => {
-                self.0 = &self.0[1..];
-                let mut items = Vec::new();
-                if !self.take(']') {
-                    loop {
-                        items.push(self.value(depth + 1)?);
-                        if self.take(']') {
-                            break;
-                        }
-                        if !self.take(',') {
-                            return None;
-                        }
-                    }
-                }
-                Some(Json::Array(items))
-            }
-            b'n' => {
-                self.0 = self.0.strip_prefix("null")?;
-                Some(Json::Null)
-            }
-            b't' => {
-                self.0 = self.0.strip_prefix("true")?;
-                Some(Json::Literal("true"))
-            }
-            b'f' => {
-                self.0 = self.0.strip_prefix("false")?;
-                Some(Json::Literal("false"))
-            }
-            b'-' | b'0'..=b'9' => self.number().map(Json::Literal),
-            _ => None,
-        }
-    }
-
-    fn number(&mut self) -> Option<&'a str> {
-        let start = self.0;
-        self.0 = self.0.strip_prefix('-').unwrap_or(self.0);
-        if let Some(rest) = self.0.strip_prefix('0') {
-            self.0 = rest;
-        } else {
-            self.digits()?;
-        }
-        if let Some(rest) = self.0.strip_prefix('.') {
-            self.0 = rest;
-            self.digits()?;
-        }
-        if let Some(rest) = self.0.strip_prefix(['e', 'E']) {
-            self.0 = rest.strip_prefix(['+', '-']).unwrap_or(rest);
-            self.digits()?;
-        }
-        Some(&start[..start.len() - self.0.len()])
-    }
-
-    fn digits(&mut self) -> Option<()> {
-        let rest = self.0.trim_start_matches(|ch: char| ch.is_ascii_digit());
-        (rest.len() != self.0.len()).then(|| self.0 = rest)
-    }
+fn build_json(
+    args: &Map<String, Value>,
+    target: Option<&str>,
+    max: Option<usize>,
+) -> Result<String, InputError> {
+    Ok(serialize(&build(args, target, max)?))
 }
 
 #[cfg(test)]
@@ -512,6 +362,82 @@ mod tests {
                 requested: Some(requested),
                 current: Some(current),
             }) if requested == "old-request" && current == "new"
+        ));
+    }
+
+    #[test]
+    fn input_error_data_json_serializes_valid_json() {
+        let invalid: Value = serde_json::from_str(&InputError::Invalid.data_json()).unwrap();
+        assert_eq!(invalid["reason_code"], "invalid_packet_input");
+
+        let sensitive: Value = serde_json::from_str(
+            &InputError::Packet(PacketError::SensitiveReproductionData).data_json(),
+        )
+        .unwrap();
+        assert_eq!(sensitive["reason_code"], "sensitive_reproduction_data");
+
+        let replaced: Value = serde_json::from_str(
+            &InputError::Packet(PacketError::RevisionReplaced {
+                requested: Some("old\"rev".into()),
+                current: None,
+            })
+            .data_json(),
+        )
+        .unwrap();
+        assert_eq!(replaced["reason_code"], "revision_replaced");
+        assert_eq!(replaced["requested"], "old\"rev");
+        assert_eq!(replaced["current"], Value::Null);
+    }
+
+    #[test]
+    fn unwraps_cli_envelope_ord_repair_package_and_redacts_keys_and_values() {
+        let secret = concat!("ghp_", "mockPacketSecret0123456789");
+        let pkg = json!({
+            "schema": "ordinality.cli.v1",
+            "command": "rehearse package",
+            "ok": true,
+            "data": {
+                "schema": REPAIR_PACKAGE_SCHEMA,
+                secret: format!("token {secret}")
+            }
+        })
+        .to_string();
+        let req = json!({
+            "change": "pr-1",
+            "other_change": "pr-2",
+            "ord_repair_package": pkg,
+            "limits": {"max_attempts": 2, "max_time_secs": 30, "max_concurrent_repairs": 1}
+        })
+        .to_string();
+        let out = packet_json(&req, Some("pr-1"), None).unwrap();
+        assert!(!out.contains(secret));
+        assert!(out.contains("[REDACTED]"));
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["limits"]["max_attempts"], 2);
+        assert_eq!(parsed["limits"]["max_time_secs"], 30);
+        assert_eq!(parsed["limits"]["max_concurrent_repairs"], 1);
+    }
+
+    #[test]
+    fn rejects_invalid_packet_inputs() {
+        for bad in [
+            "not json",
+            "[]",
+            r#"{"change":"a","incident":"b"}"#,
+            r#"{"change":"a","failure_kind":"unknown_kind"}"#,
+            r#"{"change":"a","paths":["ok",123]}"#,
+            r#"{"change":"a","max_log_bytes":-5}"#,
+            r#"{"change":"a","conflict_paths":["x"]}"#,
+            r#"{"change":"a","other_change":"b","ord_repair_package":{"schema":"wrong"}}"#,
+        ] {
+            assert!(
+                matches!(packet_json(bad, None, None), Err(InputError::Invalid)),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            packet_json("{}", Some("incident:"), None),
+            Err(InputError::Invalid)
         ));
     }
 }

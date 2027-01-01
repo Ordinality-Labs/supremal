@@ -2,7 +2,6 @@
 
 mod actions;
 mod contract;
-pub(crate) mod http;
 #[cfg(test)]
 mod tests;
 
@@ -15,21 +14,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use ctutils::CtEq;
 use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
 use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
-use crate::{claims, views};
-use http::{Fault, Request, Result, decode};
+#[cfg(test)]
+use crate::http::IO_TIMEOUT;
+use crate::http::{self, Fault, POLL, Request, Result, decode};
+use crate::{claims, token, views};
 
 pub use actions::ActionIdentity;
 pub use contract::openapi_document;
+pub use forge_connect::action::ActionTransport;
 
-const POLL: Duration = Duration::from_millis(50);
 const BACKUP_POLL: Duration = Duration::from_secs(5);
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_CONNECTIONS: usize = 32;
 const MAX_PAGE: usize = 100;
 
 pub struct Server {
@@ -63,6 +61,20 @@ impl Server {
         Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
     }
 
+    /// Bind a write-enabled session with a caller-supplied action transport.
+    pub fn bind_with_action_transport(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        identity: ActionIdentity,
+        transport: Box<dyn ActionTransport + Send + Sync>,
+    ) -> io::Result<Self> {
+        Self::start(
+            addr,
+            db.as_ref(),
+            Some(actions::Actions::new(identity, transport)),
+        )
+    }
+
     fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
@@ -74,15 +86,7 @@ impl Server {
             StorageConfig::load(&StorageConfig::data_root(Some(db))).map_err(io::Error::other)?;
         let listener = TcpListener::bind(addr)?;
         let addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
-        let mut entropy = [0; 32];
-        getrandom::fill(&mut entropy).map_err(|err| io::Error::other(err.to_string()))?;
-        let token = entropy
-            .iter()
-            .fold(String::with_capacity(64), |mut token, byte| {
-                write!(token, "{byte:02x}").expect("write to String");
-                token
-            });
+        let token = token::generate()?;
         drop(SqliteStore::open(db).map_err(io::Error::other)?);
         let state = Arc::new(State {
             host: addr.to_string(),
@@ -140,76 +144,53 @@ impl Drop for Server {
 }
 
 fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let backup_running = Arc::new(AtomicBool::new(false));
     let mut last_backup_check: Option<Instant> = None;
-    let result = loop {
-        workers.retain(|worker| !worker.is_finished());
-        if state.stop.load(Ordering::Relaxed) {
-            break Ok(());
-        }
-        if !backup_running.load(Ordering::Relaxed)
-            && last_backup_check.is_none_or(|t| t.elapsed() >= BACKUP_POLL)
-        {
-            last_backup_check = Some(Instant::now());
-            let data_root = StorageConfig::data_root(Some(&state.db));
-            if let Ok(Some(backup_state)) =
-                forge_store::backup::BackupState::load_optional(&data_root)
-                && backup_state.is_due(claims::now_ms())
-                && backup_running
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
+    http::accept_loop(
+        &listener,
+        &state.stop,
+        state,
+        |stream, state| {
+            let _ = serve(stream, state);
+        },
+        |workers| {
+            if !backup_running.load(Ordering::Relaxed)
+                && last_backup_check.is_none_or(|t| t.elapsed() >= BACKUP_POLL)
             {
-                let db = state.db.clone();
-                let flag = Arc::clone(&backup_running);
-                if let Ok(worker) = thread::Builder::new().spawn(move || {
-                    let source = forge_store::export::ExportSource::with_database(data_root, db);
-                    let _ = forge_store::backup::run_scheduled_backup(
-                        &source,
-                        claims::now_ms(),
-                        false,
-                        None,
-                    );
-                    flag.store(false, Ordering::Release);
-                }) {
-                    workers.push(worker);
-                } else {
-                    backup_running.store(false, Ordering::Release);
+                last_backup_check = Some(Instant::now());
+                let data_root = StorageConfig::data_root(Some(&state.db));
+                if let Ok(Some(backup_state)) =
+                    forge_store::backup::BackupState::load_optional(&data_root)
+                    && backup_state.is_due(claims::now_ms())
+                    && backup_running
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    let db = state.db.clone();
+                    let flag = Arc::clone(&backup_running);
+                    if let Ok(worker) = thread::Builder::new().spawn(move || {
+                        let source =
+                            forge_store::export::ExportSource::with_database(data_root, db);
+                        let _ = forge_store::backup::run_scheduled_backup(
+                            &source,
+                            claims::now_ms(),
+                            false,
+                            None,
+                        );
+                        flag.store(false, Ordering::Release);
+                    }) {
+                        workers.push(worker);
+                    } else {
+                        backup_running.store(false, Ordering::Release);
+                    }
                 }
             }
-        }
-        if workers.len() >= MAX_CONNECTIONS {
-            thread::park_timeout(POLL);
-            continue;
-        }
-        match listener.accept() {
-            Ok((stream, peer)) if peer.ip().is_loopback() => {
-                let state = Arc::clone(state);
-                let worker = thread::Builder::new().spawn(move || {
-                    let _ = serve(stream, &state);
-                });
-                match worker {
-                    Ok(worker) => workers.push(worker),
-                    Err(error) => break Err(error),
-                }
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::park_timeout(POLL),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => break Err(e),
-        }
-    };
-    state.stop.store(true, Ordering::Relaxed);
-    for worker in workers {
-        let _ = worker.join();
-    }
-    result
+        },
+    )
 }
 
 fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    http::configure_stream(&stream)?;
     let handled: Result<io::Result<()>> = (|| {
         let (request, buffered) = Request::head(&mut stream)?;
         check_access(&request, state)?;
@@ -270,7 +251,7 @@ fn check_access(request: &Request, state: &State) -> Result<()> {
     let token = request
         .header("authorization")
         .and_then(|value| value.strip_prefix("Bearer "));
-    if !token.is_some_and(|token| bool::from(token.as_bytes().ct_eq(state.token.as_bytes()))) {
+    if !token.is_some_and(|provided| token::eq(provided, &state.token)) {
         return Err(Fault::new(
             401,
             "invalid_token",

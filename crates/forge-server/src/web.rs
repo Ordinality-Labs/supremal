@@ -1,20 +1,21 @@
 //! Embedded forge views and local repository management.
 
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
 use serde_json::{Value, json};
 
 mod redaction;
-use crate::api::http::{self, Query, Request};
 use crate::hosted_repo;
+use crate::http::{self, Query, Request};
+use crate::token;
 mod snapshot;
 #[cfg(test)]
 mod tests;
-mod token;
 
 const INDEX: &str = include_str!("../../../web/index.html");
 const TOKENS: &str = include_str!("../../../docs/prototypes/tokens.css");
@@ -22,7 +23,6 @@ const CSS: &str = include_str!("../../../web/app.css");
 const MESSAGES: &str = include_str!("../../../web/messages.js");
 const SCRIPT: &str = include_str!("../../../web/app.js");
 const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum DataStatus {
@@ -252,6 +252,10 @@ impl Views {
 
 pub struct WebServer {
     listener: TcpListener,
+    state: Arc<WebState>,
+}
+
+struct WebState {
     port: u16,
     host: String,
     origin: String,
@@ -262,6 +266,7 @@ pub struct WebServer {
     trunk: String,
     diff: String,
     views: String,
+    stop: AtomicBool,
 }
 
 impl WebServer {
@@ -281,8 +286,7 @@ impl WebServer {
         let session_token = token::generate()?;
         let session_cookie_name = format!("sup_session_{}", address.port());
         let payload = views.to_json();
-        Ok(Self {
-            listener,
+        let state = Arc::new(WebState {
             port: address.port(),
             host,
             origin,
@@ -293,27 +297,54 @@ impl WebServer {
             trunk: payload["trunk"].to_string(),
             diff: payload["diff"].to_string(),
             views: payload.to_string(),
-        })
+            stop: AtomicBool::new(false),
+        });
+        Ok(Self { listener, state })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
     }
 
     pub fn session_token(&self) -> &str {
-        &self.session_token
+        &self.state.session_token
     }
 
     pub fn url(&self) -> String {
-        format!("{}/?token={}", self.origin, self.session_token())
+        format!("{}/?token={}", self.state.origin, self.session_token())
+    }
+
+    pub fn stop(&self) {
+        self.state.stop.store(true, Ordering::Relaxed);
     }
 
     pub fn serve(&self) -> io::Result<()> {
-        for stream in self.listener.incoming() {
-            // A malformed or disconnected client must not stop the listener.
-            let _ = self.handle(stream?);
-        }
-        Ok(())
+        http::accept_loop(
+            &self.listener,
+            &self.state.stop,
+            &self.state,
+            |stream, state| {
+                // A malformed or disconnected client must not stop the listener.
+                let _ = state.handle(stream);
+            },
+            |_| {},
+        )
     }
 
+    #[cfg(test)]
+    fn handle(&self, stream: TcpStream) -> io::Result<()> {
+        self.state.handle(stream)
+    }
+
+    #[cfg(test)]
+    fn route(&self, request: &str) -> Response<'_> {
+        self.state.route(request)
+    }
+}
+
+impl WebState {
     fn handle(&self, mut stream: TcpStream) -> io::Result<()> {
-        stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+        http::configure_stream(&stream)?;
         let response = match Request::head(&mut stream) {
             Ok((request, buffered)) => match self.authorize(&request) {
                 Err(response) => response,
@@ -357,8 +388,7 @@ impl WebServer {
             write!(
                 stream,
                 "Location: /\r\nSet-Cookie: {}={}; HttpOnly; SameSite=Strict; Path=/\r\n",
-                self.session_cookie_name,
-                self.session_token()
+                self.session_cookie_name, self.session_token
             )?;
         }
         stream.write_all(b"\r\n")?;
@@ -403,9 +433,9 @@ impl WebServer {
         {
             return Err(FORBIDDEN);
         }
-        if let Some(token) = request.target.strip_prefix("/?token=") {
+        if let Some(provided) = request.target.strip_prefix("/?token=") {
             return Err(
-                if request.method == "GET" && token == self.session_token() {
+                if request.method == "GET" && token::eq(provided, &self.session_token) {
                     ("303 See Other", TEXT, "", true)
                 } else {
                     UNAUTHORIZED
@@ -415,11 +445,16 @@ impl WebServer {
         if request
             .header("authorization")
             .and_then(|value| value.strip_prefix("Bearer "))
-            == Some(self.session_token())
+            .is_some_and(|provided| token::eq(provided, &self.session_token))
             || request.header("cookie").is_some_and(|value| {
                 value.split(';').any(|cookie| {
-                    cookie.trim().split_once('=')
-                        == Some((self.session_cookie_name.as_str(), self.session_token()))
+                    cookie
+                        .trim()
+                        .split_once('=')
+                        .is_some_and(|(name, provided)| {
+                            name == self.session_cookie_name
+                                && token::eq(provided, &self.session_token)
+                        })
                 })
             })
         {

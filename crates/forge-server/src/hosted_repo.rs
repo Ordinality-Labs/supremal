@@ -9,7 +9,7 @@ use forge_store::SqliteStore;
 use forge_store::hosted_repo::{HostedRepoError, NewHostedRepo, RestoreTarget};
 use serde_json::{Value, json};
 
-use crate::api::http::{Fault, Query, Request, Result, decode};
+use crate::http::{Fault, Query, Request, Result, decode};
 use crate::{claims, views};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

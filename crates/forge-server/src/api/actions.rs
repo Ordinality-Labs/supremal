@@ -14,8 +14,8 @@ use forge_store::profile::Profile;
 use forge_store::{ActionRecord, SqliteStore};
 use serde_json::{Value, json};
 
-use super::http::{Fault, Request, Result};
 use super::{State, claims, views};
+use crate::http::{Fault, Request, Result};
 
 /// The session cannot choose its action actor or provider account per request.
 pub struct ActionIdentity {
@@ -164,7 +164,7 @@ pub(super) fn submit(
 fn prepare(input: Input, identity: &ActionIdentity, key: &str) -> Result<ActionRequest> {
     let invalid = || Fault::bad_request("invalid action target or preview");
     let (kind, number) = input.subject.split_once('/').ok_or_else(invalid)?;
-    let number = super::http::sequence(number)?
+    let number = crate::http::sequence(number)?
         .try_into()
         .map_err(|_| invalid())?;
     if number == 0
@@ -249,4 +249,183 @@ pub(super) fn action_json(record: &ActionRecord) -> Value {
         "created_at_ms": record.created_at_ms,
         "updated_at_ms": record.updated_at_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity() -> ActionIdentity {
+        ActionIdentity {
+            actor: "operator".into(),
+            account: "github:github.com:42".into(),
+        }
+    }
+
+    #[test]
+    fn input_parse_accepts_valid_payload_and_rejects_invalid_shapes() {
+        let parsed = Input::parse(json!({
+            "kind": "add_label",
+            "repository": "acme/repo",
+            "subject": "pull/7",
+            "expected_revision": "rev-1",
+            "label": "ready",
+            "grant_id": "grant-1"
+        }))
+        .unwrap();
+        assert_eq!(parsed.repository, "acme/repo");
+        assert_eq!(parsed.subject, "pull/7");
+        assert_eq!(parsed.grant_id.as_deref(), Some("grant-1"));
+
+        let without_grant = Input::parse(json!({
+            "kind": "add_label",
+            "repository": "acme/repo",
+            "subject": "issue/3",
+            "expected_revision": "rev-1",
+            "label": "bug",
+            "grant_id": null
+        }))
+        .unwrap();
+        assert_eq!(without_grant.grant_id, None);
+
+        for invalid in [
+            json!("not-an-object"),
+            json!({"kind": "other", "repository": "a/b", "subject": "issue/1", "expected_revision": "r", "label": "x"}),
+            json!({"kind": "add_label", "repository": "a/b", "subject": "issue/1", "expected_revision": "r", "label": "x", "extra": 1}),
+            json!({"kind": "add_label", "repository": "a/b", "subject": "issue/1", "expected_revision": "r", "label": "x", "grant_id": 123}),
+            json!({"kind": "add_label", "repository": "a/b", "subject": "issue/1", "expected_revision": "r"}),
+        ] {
+            assert_eq!(Input::parse(invalid).err().unwrap().status, 400);
+        }
+    }
+
+    #[test]
+    fn prepare_validates_repository_subject_and_fields() {
+        let ok = prepare(
+            Input {
+                repository: "acme/repo-1.0".into(),
+                subject: "issue/12".into(),
+                expected_revision: "sha1".into(),
+                label: "triage".into(),
+                grant_id: Some("g-1".into()),
+            },
+            &identity(),
+            "idem-key-1",
+        )
+        .unwrap();
+        assert!(ok.id.starts_with("api-"));
+        assert_eq!(ok.actors.initiator, "operator");
+        assert_eq!(ok.actors.executor, "sup serve");
+        assert_eq!(ok.grant_id.as_deref(), Some("g-1"));
+
+        let pull_ok = prepare(
+            Input {
+                repository: "acme/repo".into(),
+                subject: "pull/9".into(),
+                expected_revision: "sha2".into(),
+                label: "merge".into(),
+                grant_id: None,
+            },
+            &identity(),
+            "idem-key-2",
+        );
+        assert!(pull_ok.is_ok());
+
+        for bad in [
+            Input {
+                repository: "acme/repo".into(),
+                subject: "issue/0".into(),
+                expected_revision: "sha1".into(),
+                label: "l".into(),
+                grant_id: None,
+            },
+            Input {
+                repository: "acme/repo".into(),
+                subject: "issue/01".into(),
+                expected_revision: "sha1".into(),
+                label: "l".into(),
+                grant_id: None,
+            },
+            Input {
+                repository: "acme/repo".into(),
+                subject: "commit/1".into(),
+                expected_revision: "sha1".into(),
+                label: "l".into(),
+                grant_id: None,
+            },
+            Input {
+                repository: "../evil".into(),
+                subject: "issue/1".into(),
+                expected_revision: "sha1".into(),
+                label: "l".into(),
+                grant_id: None,
+            },
+            Input {
+                repository: "acme/repo/extra".into(),
+                subject: "issue/1".into(),
+                expected_revision: "sha1".into(),
+                label: "l".into(),
+                grant_id: None,
+            },
+            Input {
+                repository: "acme/repo".into(),
+                subject: "issue/1".into(),
+                expected_revision: "   ".into(),
+                label: "l".into(),
+                grant_id: None,
+            },
+            Input {
+                repository: "acme/repo".into(),
+                subject: "issue/1".into(),
+                expected_revision: "sha1".into(),
+                label: "   ".into(),
+                grant_id: None,
+            },
+            Input {
+                repository: "acme/repo".into(),
+                subject: "issue/1".into(),
+                expected_revision: "sha1".into(),
+                label: "l".into(),
+                grant_id: Some("   ".into()),
+            },
+        ] {
+            assert_eq!(prepare(bad, &identity(), "k").err().unwrap().status, 400);
+        }
+    }
+
+    #[test]
+    fn result_maps_action_states_and_action_json_redacts_secrets() {
+        let secret = concat!("ghp_", "mockActionSecretToken0123456789");
+        let make_record = |state: &str| ActionRecord {
+            id: "act-1".into(),
+            action_class: "A1".into(),
+            state: state.into(),
+            actor: format!("op-{secret}"),
+            account: format!("acct-{secret}"),
+            grant_id: Some(format!("grant-{secret}")),
+            idempotency_key: "key".into(),
+            payload: "{}".into(),
+            outcome: None,
+            created_at_ms: 100,
+            updated_at_ms: 200,
+        };
+
+        let (status, body) = result(&make_record("confirmed")).unwrap();
+        assert_eq!(status, 200);
+        let rendered = body.to_string();
+        assert!(!rendered.contains(secret));
+        assert!(rendered.contains("[REDACTED]"));
+
+        for state in ["refused", "superseded"] {
+            assert_eq!(result(&make_record(state)).unwrap_err().status, 403);
+        }
+
+        let not_sent = result(&make_record("not_sent")).unwrap_err();
+        assert_eq!(not_sent.status, 503);
+        assert_eq!(not_sent.json()["error"]["retryable"], false);
+
+        let pending = result(&make_record("pending")).unwrap_err();
+        assert_eq!(pending.status, 503);
+        assert_eq!(pending.json()["error"]["retryable"], true);
+    }
 }
