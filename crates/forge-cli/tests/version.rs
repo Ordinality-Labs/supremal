@@ -39,7 +39,11 @@ fn no_arguments_show_usage() {
     let output = run(&[]);
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
-    assert_eq!(output.stdout, b"Usage: sup --version [--json]\n");
+    let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
+    assert!(stdout.contains("Usage: sup <command> [options]"));
+    assert!(stdout.contains("--version [--json]"));
+    assert!(stdout.contains("--help"));
+    assert!(stdout.contains("Setup & Diagnostics:"));
 }
 
 #[test]

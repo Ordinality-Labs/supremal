@@ -9,6 +9,7 @@ mod browse;
 mod budget;
 mod claim;
 mod classify;
+mod commands;
 mod diff;
 mod export;
 mod fixture;
@@ -51,8 +52,42 @@ fn main() -> ExitCode {
         eprintln!("Invalid argument: arguments must be valid UTF-8");
         return ExitCode::from(EXIT_USAGE);
     };
-    if args.is_empty() {
-        println!("Usage: {NAME} --version [--json]");
+    if args.is_empty() || matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
+        println!("{}", commands::format_overview(NAME));
+        return ExitCode::from(EXIT_OK);
+    }
+
+    if args[0] == "help" {
+        return match args.as_slice() {
+            [_] => {
+                println!("{}", commands::format_overview(NAME));
+                ExitCode::from(EXIT_OK)
+            }
+            [_, target] if matches!(target.as_str(), "help" | "--help" | "-h") => {
+                println!("{}", commands::format_overview(NAME));
+                ExitCode::from(EXIT_OK)
+            }
+            [_, target] => match commands::find(target) {
+                Some(spec) => {
+                    println!("{}", spec.usage);
+                    ExitCode::from(EXIT_OK)
+                }
+                None => {
+                    eprintln!("Unknown command: {}", redact_secrets(target));
+                    ExitCode::from(EXIT_USAGE)
+                }
+            },
+            _ => {
+                eprintln!("Usage: {NAME} help [command]");
+                ExitCode::from(EXIT_USAGE)
+            }
+        };
+    }
+
+    if let Some(spec) = commands::find(&args[0])
+        && commands::wants_help(&args[1..])
+    {
+        println!("{}", spec.usage);
         return ExitCode::from(EXIT_OK);
     }
 
@@ -216,8 +251,12 @@ fn main() -> ExitCode {
             other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
             other if other.starts_with('-') && command == "rehearse" => return rehearse::usage(),
             other if other.starts_with('-') => {
-                eprintln!("Usage: {NAME} --version [--json]");
-                return ExitCode::from(EXIT_FAILED);
+                if let Some(spec) = commands::find(command) {
+                    eprintln!("{}", spec.usage);
+                } else {
+                    eprintln!("Unknown command: {}", redact_secrets(command));
+                }
+                return ExitCode::from(EXIT_USAGE);
             }
             other => positional.push(other),
         }
