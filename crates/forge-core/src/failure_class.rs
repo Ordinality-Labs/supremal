@@ -4,6 +4,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::ci_evidence::ReporterTrust;
 use crate::incident::{FailureSignature, parse_failure_signature};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,27 +38,31 @@ impl FailureClass {
 }
 
 /// Comparable reruns must have every field known and equal, including the
-/// check name on the attempt. Supply this only for a trusted report.
+/// check name on the attempt, with an explicitly trusted reporter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Scope<'a> {
     pub tree: &'a str,
+    pub commit: &'a str,
     pub base: &'a str,
     pub workflow: &'a str,
     pub environment: &'a str,
     pub reporter: &'a str,
+    pub reporter_trust: ReporterTrust,
 }
 
 impl Scope<'_> {
     fn is_known(self) -> bool {
-        [
-            self.tree,
-            self.base,
-            self.workflow,
-            self.environment,
-            self.reporter,
-        ]
-        .iter()
-        .all(|field| !field.trim().is_empty())
+        self.reporter_trust == ReporterTrust::Trusted
+            && [
+                self.tree,
+                self.commit,
+                self.base,
+                self.workflow,
+                self.environment,
+                self.reporter,
+            ]
+            .iter()
+            .all(|field| !field.trim().is_empty())
     }
 }
 
@@ -211,7 +216,12 @@ fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
             fallback = Some((signature, diagnostic));
         }
     }
-    if let Some(class) = explicit.or(provider.as_ref().map(|item| item.class)) {
+    if let Some(class) = explicit.or_else(|| {
+        entries
+            .is_empty()
+            .then(|| provider.as_ref().map(|item| item.class))
+            .flatten()
+    }) {
         // Do not use a test assertion as the identity of an explicitly reported
         // provider failure when its own diagnostic is missing.
         let marker = provider.filter(|item| item.class == class);
@@ -249,23 +259,35 @@ struct TestCounts<'a> {
     delayed: BTreeSet<&'a str>,
 }
 
-/// Classify a snapshot of attempts. Ordering within the snapshot cannot turn a
-/// repeated failure into a flake. Missing comparison metadata never matches.
+/// Classify a snapshot of attempts. Ordering within the snapshot does not
+/// change classification. Missing or untrusted comparison metadata never matches.
 pub fn classify<'a>(attempts: &[Attempt<'a>]) -> Report<'a> {
     let parsed: Vec<_> = attempts.iter().map(evidence).collect();
     let mut failure_history = BTreeMap::<_, BTreeSet<_>>::new();
     let mut pass_history = BTreeMap::<_, BTreeSet<_>>::new();
-    let mut tests = BTreeMap::<_, TestCounts<'_>>::new();
+    let mut scoped_tests = BTreeMap::<_, TestCounts<'_>>::new();
 
     for (attempt, evidence) in attempts.iter().zip(&parsed) {
-        let scope = attempt.scope.filter(|scope| scope.is_known());
-        for &test in attempt.passed_tests {
-            tests
-                .entry((attempt.check, test))
-                .or_default()
-                .passed
-                .insert(attempt.id);
-            if let Some(scope) = scope {
+        let Some(scope) = attempt.scope.filter(|scope| scope.is_known()) else {
+            continue;
+        };
+        let record_passed_tests = match attempt.exit_reason {
+            ExitReason::Passed => true,
+            ExitReason::Failed => !evidence.iter().any(|item| {
+                matches!(
+                    item.class,
+                    FailureClass::Infrastructure | FailureClass::Quota
+                )
+            }),
+            ExitReason::Infrastructure | ExitReason::Quota | ExitReason::Unknown => false,
+        };
+        if record_passed_tests {
+            for &test in attempt.passed_tests {
+                scoped_tests
+                    .entry((scope, attempt.check, test))
+                    .or_default()
+                    .passed
+                    .insert(attempt.id);
                 pass_history
                     .entry((scope, attempt.check, test))
                     .or_default()
@@ -273,15 +295,15 @@ pub fn classify<'a>(attempts: &[Attempt<'a>]) -> Report<'a> {
             }
         }
         for item in evidence {
-            if let (Some(scope), Some(key)) = (scope, item.repeat_key()) {
+            if let Some(key) = item.repeat_key() {
                 failure_history
                     .entry((scope, attempt.check, item.class.as_str(), key))
                     .or_default()
                     .insert(attempt.id);
             }
             if let Some(signature) = item.signature.as_ref().filter(|_| item.test) {
-                let counts = tests
-                    .entry((attempt.check, &signature.subject))
+                let counts = scoped_tests
+                    .entry((scope, attempt.check, &signature.subject))
                     .or_default();
                 counts.failed.insert(attempt.id);
                 counts.delayed.extend(attempt.delayed_landings);
@@ -304,9 +326,12 @@ pub fn classify<'a>(attempts: &[Attempt<'a>]) -> Report<'a> {
                     if let Some(passes) = pass_history.get(&(scope, attempt.check, test)) {
                         matching_passes = passes.len() - usize::from(passes.contains(attempt.id));
                     }
-                    if matching_failures == 1 && matching_passes > 0 {
+                    if matching_failures >= 1 && matching_passes >= 1 {
                         class = FailureClass::Flaky;
-                        tests.entry((attempt.check, test)).or_default().flaky = true;
+                        scoped_tests
+                            .entry((scope, attempt.check, test))
+                            .or_default()
+                            .flaky = true;
                     }
                 }
             }
@@ -321,16 +346,23 @@ pub fn classify<'a>(attempts: &[Attempt<'a>]) -> Report<'a> {
             });
         }
     }
-    for ((check, test), counts) in tests {
+    let mut flaky_by_test = BTreeMap::<(&'a str, &str), TestCounts<'a>>::new();
+    for ((_scope, check, test), counts) in scoped_tests {
         if counts.flaky {
-            report.flaky_tests.push(FlakyTest {
-                check,
-                test: test.into(),
-                failed_attempts: counts.failed.len(),
-                passed_attempts: counts.passed.difference(&counts.failed).count(),
-                delayed_landings: counts.delayed.len(),
-            });
+            let aggregate = flaky_by_test.entry((check, test)).or_default();
+            aggregate.failed.extend(counts.failed);
+            aggregate.passed.extend(counts.passed);
+            aggregate.delayed.extend(counts.delayed);
         }
+    }
+    for ((check, test), counts) in flaky_by_test {
+        report.flaky_tests.push(FlakyTest {
+            check,
+            test: test.into(),
+            failed_attempts: counts.failed.len(),
+            passed_attempts: counts.passed.difference(&counts.failed).count(),
+            delayed_landings: counts.delayed.len(),
+        });
     }
     report
 }
@@ -341,10 +373,12 @@ mod tests {
 
     const SCOPE: Scope<'static> = Scope {
         tree: "tree",
+        commit: "commit",
         base: "base",
         workflow: "workflow-digest",
         environment: "windows",
-        reporter: "trusted",
+        reporter: "trusted-ci",
+        reporter_trust: ReporterTrust::Trusted,
     };
     const TEST: &str = "widget::integration test::renders";
     const FAIL: &str = "FAIL [ 0.201s] (1/2) widget::integration test::renders";
@@ -369,11 +403,7 @@ mod tests {
     fn classifies_exit_reasons_and_diagnostics_without_guessing() {
         let report = classify(&[
             attempt("runner", ExitReason::Infrastructure, &[FAIL]),
-            attempt(
-                "logs",
-                ExitReason::Failed,
-                &["error[E0425]: missing value", "No space left on device"],
-            ),
+            attempt("logs", ExitReason::Failed, &["No space left on device"]),
             attempt("quota", ExitReason::Quota, &["runner lost"]),
             attempt("limits", ExitReason::Failed, &["Rate limit exceeded"]),
             attempt("code", ExitReason::Failed, &["error[E0425]: missing value"]),
@@ -546,6 +576,13 @@ mod tests {
             },
             Attempt {
                 scope: Some(Scope {
+                    commit: "different-commit",
+                    ..SCOPE
+                }),
+                ..passed()
+            },
+            Attempt {
+                scope: Some(Scope {
                     base: "different-base",
                     ..SCOPE
                 }),
@@ -573,6 +610,20 @@ mod tests {
                 ..passed()
             },
             Attempt {
+                scope: Some(Scope {
+                    reporter_trust: ReporterTrust::Untrusted,
+                    ..SCOPE
+                }),
+                ..passed()
+            },
+            Attempt {
+                scope: Some(Scope {
+                    reporter_trust: ReporterTrust::Unknown,
+                    ..SCOPE
+                }),
+                ..passed()
+            },
+            Attempt {
                 check: "other-check",
                 ..passed()
             },
@@ -587,9 +638,25 @@ mod tests {
             assert_eq!(report.failures[0].class, FailureClass::Code);
             assert!(report.flaky_tests.is_empty());
         }
-        let scope = Some(Scope { tree: "", ..SCOPE });
-        let report = classify(&[Attempt { scope, ..failed() }, Attempt { scope, ..passed() }]);
-        assert_eq!(report.failures[0].class, FailureClass::Code);
+        for scope in [
+            Some(Scope { tree: "", ..SCOPE }),
+            Some(Scope {
+                commit: "",
+                ..SCOPE
+            }),
+            Some(Scope {
+                reporter_trust: ReporterTrust::Untrusted,
+                ..SCOPE
+            }),
+            Some(Scope {
+                reporter_trust: ReporterTrust::Unknown,
+                ..SCOPE
+            }),
+        ] {
+            let report = classify(&[Attempt { scope, ..failed() }, Attempt { scope, ..passed() }]);
+            assert_eq!(report.failures[0].class, FailureClass::Code);
+            assert!(report.flaky_tests.is_empty());
+        }
 
         let report = classify(&[passed(), failed()]);
         assert_eq!(report.failures[0].class, FailureClass::Flaky);
@@ -599,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_failure_overrides_a_pass_and_repeated_runner_loss_has_no_rerun() {
+    fn repeated_failure_with_pass_is_flaky_and_repeated_runner_loss_has_no_rerun() {
         let report = classify(&[
             attempt("fail", ExitReason::Failed, &[FAIL]),
             Attempt {
@@ -624,10 +691,14 @@ mod tests {
             attempt("opaque-loss", ExitReason::Infrastructure, &[]),
             attempt("opaque-loss-again", ExitReason::Infrastructure, &[]),
         ]);
-        assert!(report.flaky_tests.is_empty());
+        assert_eq!(report.flaky_tests.len(), 1);
+        assert_eq!(report.flaky_tests[0].test, TEST);
+        assert_eq!(report.flaky_tests[0].failed_attempts, 2);
+        assert_eq!(report.flaky_tests[0].passed_attempts, 1);
+        assert_eq!(report.flaky_tests[0].delayed_landings, 0);
         assert_eq!(report.failures.len(), 6);
         for failure in &report.failures[..2] {
-            assert_eq!(failure.class, FailureClass::Code);
+            assert_eq!(failure.class, FailureClass::Flaky);
             assert_eq!(failure.matching_failures, 2);
             assert_eq!(failure.matching_passes, 1);
         }
@@ -662,13 +733,158 @@ mod tests {
                 delayed_landings: &["43", "44"],
                 ..attempt("later", ExitReason::Failed, &[FAIL])
             },
+            Attempt {
+                scope: None,
+                delayed_landings: &["45"],
+                ..attempt("unscoped", ExitReason::Failed, &[FAIL])
+            },
             attempt("unobserved-test", ExitReason::Passed, &[]),
         ]);
+        assert_eq!(report.failures.len(), 3);
+        assert_eq!(report.failures[0].class, FailureClass::Flaky);
+        assert_eq!(report.failures[1].class, FailureClass::Code);
+        assert_eq!(report.failures[2].class, FailureClass::Code);
         assert_eq!(report.flaky_tests.len(), 1);
         let test = &report.flaky_tests[0];
         assert_eq!(test.test, TEST);
-        assert_eq!(test.failed_attempts, 2);
+        assert_eq!(test.failed_attempts, 1);
         assert_eq!(test.passed_attempts, 1);
-        assert_eq!(test.delayed_landings, 3);
+        assert_eq!(test.delayed_landings, 2);
+    }
+
+    #[test]
+    fn ignores_passed_tests_from_crashed_or_provider_failed_attempts() {
+        let failed = || attempt("fail", ExitReason::Failed, &[FAIL]);
+        for bad_pass in [
+            Attempt {
+                passed_tests: &[TEST],
+                ..attempt("infra-exit", ExitReason::Infrastructure, &[])
+            },
+            Attempt {
+                passed_tests: &[TEST],
+                ..attempt("quota-exit", ExitReason::Quota, &[])
+            },
+            Attempt {
+                passed_tests: &[TEST],
+                ..attempt("unknown-exit", ExitReason::Unknown, &[])
+            },
+            Attempt {
+                passed_tests: &[TEST],
+                ..attempt(
+                    "infra-diag",
+                    ExitReason::Failed,
+                    &["No space left on device"],
+                )
+            },
+            Attempt {
+                passed_tests: &[TEST],
+                ..attempt("quota-diag", ExitReason::Failed, &["Rate limit exceeded"])
+            },
+        ] {
+            let report = classify(&[failed(), bad_pass]);
+            assert_eq!(report.failures[0].class, FailureClass::Code);
+            assert_eq!(report.failures[0].matching_passes, 0);
+            assert!(report.flaky_tests.is_empty());
+        }
+
+        // A Failed attempt without infrastructure/quota evidence still contributes passed_tests.
+        let partial_fail = Attempt {
+            passed_tests: &[TEST],
+            ..attempt(
+                "other-test-failed",
+                ExitReason::Failed,
+                &["FAIL [ 0.100s] (1/2) widget::integration test::other"],
+            )
+        };
+        let report = classify(&[failed(), partial_fail]);
+        assert_eq!(report.failures[0].class, FailureClass::Flaky);
+        assert_eq!(report.failures[0].matching_passes, 1);
+        assert_eq!(report.flaky_tests.len(), 1);
+        assert_eq!(report.flaky_tests[0].passed_attempts, 1);
+    }
+
+    #[test]
+    fn adversarial_spoofed_infra_and_quota_diagnostics_cannot_override_code_failure() {
+        use crate::adversarial_corpus::{SPOOFED_INFRA_DIAGNOSTICS, SPOOFED_QUOTA_DIAGNOSTICS};
+
+        let code_signatures = [
+            "error[E0425]: missing value",
+            FAIL,
+            "FAIL: test_paths (scripts.TestCases.test_paths)",
+            "ERROR: pqvcs-cli-core: 72 unreferenced `pub` item(s) exceeds baseline cap of 71 (+1; narrow new internal items to `pub(crate)`).",
+        ];
+        for spoofed in SPOOFED_INFRA_DIAGNOSTICS
+            .iter()
+            .chain(SPOOFED_QUOTA_DIAGNOSTICS.iter())
+        {
+            for code in code_signatures {
+                let code_first = [code, *spoofed];
+                let spoof_first = [*spoofed, code];
+                let combined = alloc::format!("{code}\n{spoofed}");
+                let combined_slice = [combined.as_str()];
+                for (id, diagnostics) in [
+                    ("code-first", &code_first[..]),
+                    ("spoof-first", &spoof_first[..]),
+                    ("combined", &combined_slice[..]),
+                ] {
+                    let report = classify(&[Attempt {
+                        id,
+                        check: "windows",
+                        scope: Some(SCOPE),
+                        exit_reason: ExitReason::Failed,
+                        diagnostics,
+                        passed_tests: &[],
+                        delayed_landings: &[],
+                    }]);
+                    assert_eq!(
+                        report.failures.len(),
+                        1,
+                        "expected single code failure for {id} with spoofed `{spoofed}`"
+                    );
+                    assert_eq!(
+                        report.failures[0].class,
+                        FailureClass::Code,
+                        "spoofed `{spoofed}` must not override code failure `{code}`"
+                    );
+                    assert!(
+                        !report.failures[0].suggest_rerun(),
+                        "spoofed `{spoofed}` must not enable suggest_rerun"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adversarial_trusted_exit_reason_still_classifies_provider_failures() {
+        use crate::adversarial_corpus::{SPOOFED_INFRA_DIAGNOSTICS, SPOOFED_QUOTA_DIAGNOSTICS};
+
+        let infra_diagnostics = ["error[E0425]: missing value", SPOOFED_INFRA_DIAGNOSTICS[0]];
+        let quota_diagnostics = [FAIL, SPOOFED_QUOTA_DIAGNOSTICS[0]];
+        let report = classify(&[
+            Attempt {
+                id: "trusted-infra",
+                check: "windows",
+                scope: Some(SCOPE),
+                exit_reason: ExitReason::Infrastructure,
+                diagnostics: &infra_diagnostics,
+                passed_tests: &[],
+                delayed_landings: &[],
+            },
+            Attempt {
+                id: "trusted-quota",
+                check: "windows",
+                scope: Some(SCOPE),
+                exit_reason: ExitReason::Quota,
+                diagnostics: &quota_diagnostics,
+                passed_tests: &[],
+                delayed_landings: &[],
+            },
+        ]);
+        assert_eq!(report.failures.len(), 2);
+        assert_eq!(report.failures[0].class, FailureClass::Infrastructure);
+        assert!(report.failures[0].suggest_rerun());
+        assert_eq!(report.failures[1].class, FailureClass::Quota);
+        assert!(!report.failures[1].suggest_rerun());
     }
 }

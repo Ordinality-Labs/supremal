@@ -1196,7 +1196,10 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
 
             let contexts = &target["statusCheckRollup"]["contexts"];
             if !contexts.is_null() {
-                extend_checks(contexts, &mut checks);
+                if let Some(reason) = extend_checks(contexts, &mut checks) {
+                    complete = false;
+                    partial_reason.get_or_insert_with(|| reason.to_owned());
+                }
                 let has_next = contexts["pageInfo"]["hasNextPage"]
                     .as_bool()
                     .unwrap_or(false);
@@ -1396,47 +1399,61 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             }
 
             if let Some(nodes) = pr_conn["nodes"].as_array() {
+                const INVALID_PR_REASON: &str = "GitHub page contains an invalid pull request";
                 for node in nodes {
-                    if let Some(mut pr) = parse_proposal(node, page_has_errors) {
+                    if let Some(parsed) = parse_proposal(node, page_has_errors) {
+                        let mut pr = parsed.proposal;
                         pr.account = self.transport.account_id().cloned();
+                        if let Some(reason) = parsed.dropped_checks_reason {
+                            partial_reasons.push(format!("PR #{}: {reason}", pr.number));
+                        }
+                        let page1_checks_complete =
+                            !page_has_errors && parsed.dropped_checks_reason.is_none();
                         // Follow remaining check pages when a commit has >100 checks.
-                        if !pr.checks_complete
-                            && let Some(ref head_oid) = pr.head_oid.clone()
-                        {
-                            let contexts = &node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
-                                ["contexts"];
-                            let (more, reason) = match contexts["pageInfo"]["endCursor"].as_str() {
-                                Some(cursor) => self.fetch_remaining_checks(
-                                    owner,
-                                    repo,
-                                    head_oid,
-                                    cursor.to_owned(),
-                                    priority,
-                                    now_ms,
-                                ),
-                                None if contexts.is_null() => {
-                                    (Vec::new(), Some("check rollup unavailable".to_owned()))
+                        if parsed.has_next_checks {
+                            if let Some(ref head_oid) = pr.head_oid.clone() {
+                                let contexts = &node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
+                                    ["contexts"];
+                                let (more, reason) = match contexts["pageInfo"]["endCursor"]
+                                    .as_str()
+                                {
+                                    Some(cursor) => self.fetch_remaining_checks(
+                                        owner,
+                                        repo,
+                                        head_oid,
+                                        cursor.to_owned(),
+                                        priority,
+                                        now_ms,
+                                    ),
+                                    None => (
+                                        Vec::new(),
+                                        Some("missing endCursor for next check page".to_owned()),
+                                    ),
+                                };
+                                pr.checks.extend(more);
+                                pr.checks_complete = page1_checks_complete && reason.is_none();
+                                if let Some(rev) =
+                                    pr.revisions.iter_mut().find(|r| r.oid == *head_oid)
+                                {
+                                    rev.checks = pr.checks.clone();
+                                    rev.checks_complete = pr.checks_complete;
                                 }
-                                None => (
-                                    Vec::new(),
-                                    Some("missing endCursor for next check page".to_owned()),
-                                ),
-                            };
-                            pr.checks.extend(more);
-                            pr.checks_complete = reason.is_none();
-                            if let Some(rev) = pr.revisions.iter_mut().find(|r| r.oid == *head_oid)
-                            {
-                                rev.checks = pr.checks.clone();
-                                rev.checks_complete = pr.checks_complete;
-                            }
-                            if let Some(reason) = reason {
-                                partial_reasons.push(format!("PR #{}: {reason}", pr.number));
+                                if let Some(reason) = reason {
+                                    partial_reasons.push(format!("PR #{}: {reason}", pr.number));
+                                }
+                            } else {
+                                partial_reasons.push(format!(
+                                    "PR #{}: missing head commit OID for next check page",
+                                    pr.number
+                                ));
                             }
                         }
                         proposals.push(pr);
                         if max_items.is_some_and(|limit| proposals.len() >= limit) {
                             break;
                         }
+                    } else if !partial_reasons.iter().any(|r| r == INVALID_PR_REASON) {
+                        partial_reasons.push(INVALID_PR_REASON.to_owned());
                     }
                 }
             }
@@ -1489,6 +1506,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
     ) -> (Vec<CheckEntry>, Option<String>) {
         let mut collected = Vec::new();
         let mut cursor = Some(cursor);
+        let mut partial_reason: Option<String> = None;
         while let Some(cur) = cursor.take() {
             if !self.budget.can_spend_for(1, priority, now_ms) {
                 return (
@@ -1509,7 +1527,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                         self.budget.record(snap, now_ms);
                     }
                     let contexts = &data["repository"]["object"]["statusCheckRollup"]["contexts"];
-                    extend_checks(contexts, &mut collected);
+                    let _ = extend_checks(contexts, &mut collected);
                     return (collected, Some(reason));
                 }
                 ParsedEnvelope::Terminal(outcome) => {
@@ -1526,7 +1544,9 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     Some("missing pull request check page".to_owned()),
                 );
             }
-            extend_checks(contexts, &mut collected);
+            if let Some(reason) = extend_checks(contexts, &mut collected) {
+                partial_reason.get_or_insert_with(|| reason.to_owned());
+            }
             let has_next = contexts["pageInfo"]["hasNextPage"]
                 .as_bool()
                 .unwrap_or(false);
@@ -1537,12 +1557,16 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 if cursor.is_none() {
                     return (
                         collected,
-                        Some("missing endCursor for next check page".to_owned()),
+                        Some(
+                            partial_reason.unwrap_or_else(|| {
+                                "missing endCursor for next check page".to_owned()
+                            }),
+                        ),
                     );
                 }
             }
         }
-        (collected, None)
+        (collected, partial_reason)
     }
 
     fn budget_denied_message(&self, priority: RequestPriority, stage: Option<&str>) -> String {
@@ -1686,19 +1710,39 @@ fn parse_envelope_root<T>(
     if let Some(errors) = root.get("errors").and_then(Value::as_array)
         && !errors.is_empty()
     {
-        let first_type = errors[0]
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let message = errors[0]
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("GraphQL error")
-            .to_owned();
-        let lower = message.to_ascii_lowercase();
+        let mut rate_limited: Option<String> = None;
+        let mut denied: Option<String> = None;
+        let mut deleted: Option<String> = None;
+        let mut messages = Vec::with_capacity(errors.len());
 
-        if first_type == "RATE_LIMITED" || lower.contains("rate limit") {
+        for error in errors {
+            let err_type = error.get("type").and_then(Value::as_str).unwrap_or("");
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("GraphQL error")
+                .to_owned();
+            let lower = message.to_ascii_lowercase();
+
+            if err_type == "RATE_LIMITED" || lower.contains("rate limit") {
+                rate_limited.get_or_insert_with(|| message.clone());
+            } else if err_type == "FORBIDDEN"
+                || err_type == "INSUFFICIENT_SCOPES"
+                || lower.contains("forbidden")
+                || lower.contains("not accessible")
+                || lower.contains("bad credentials")
+            {
+                denied.get_or_insert_with(|| message.clone());
+            } else if err_type == "NOT_FOUND"
+                && data["repository"].is_null()
+                && (!contract || error["path"][0] == "repository")
+            {
+                deleted.get_or_insert_with(|| message.clone());
+            }
+            messages.push(message);
+        }
+
+        if let Some(message) = rate_limited {
             return ParsedEnvelope::Terminal(FetchOutcome::RateLimited {
                 remaining: rate.as_ref().map_or(0, |r| r.remaining),
                 reset_at: rate.and_then(|r| r.reset_at),
@@ -1706,27 +1750,20 @@ fn parse_envelope_root<T>(
                 fetched_at_ms: now_ms,
             });
         }
-        if first_type == "FORBIDDEN"
-            || first_type == "INSUFFICIENT_SCOPES"
-            || lower.contains("forbidden")
-            || lower.contains("not accessible")
-            || lower.contains("bad credentials")
-        {
+        if let Some(message) = denied {
             return ParsedEnvelope::Terminal(FetchOutcome::Denied {
                 message,
                 fetched_at_ms: now_ms,
             });
         }
-        if first_type == "NOT_FOUND"
-            && data["repository"].is_null()
-            && (!contract || errors[0]["path"][0] == "repository")
-        {
+        if let Some(message) = deleted {
             return ParsedEnvelope::Terminal(FetchOutcome::Deleted {
                 target: target.to_owned(),
                 message,
                 fetched_at_ms: now_ms,
             });
         }
+        let message = messages.join("; ");
         if !data.is_null() && (contract || !data["repository"].is_null()) {
             return ParsedEnvelope::PartialWithError {
                 data,
@@ -2235,17 +2272,19 @@ pub(crate) fn outcome_from_transport<T>(err: TransportError, now_ms: i64) -> Fet
     }
 }
 
-fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) {
+fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) -> Option<&'static str> {
     let Some(nodes) = contexts.get("nodes").and_then(Value::as_array) else {
-        return;
+        return Some("missing check nodes");
     };
+    let mut dropped = false;
     for node in nodes {
         // Support both CheckRun (`name`, `status`, `conclusion`) and StatusContext (`context`, `state`).
         let name = node
             .get("name")
-            .or_else(|| node.get("context"))
-            .and_then(Value::as_str);
+            .and_then(Value::as_str)
+            .or_else(|| node.get("context").and_then(Value::as_str));
         let Some(name) = name else {
+            dropped = true;
             continue;
         };
         let status = node
@@ -2275,9 +2314,16 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) {
                 .map(ToOwned::to_owned),
         });
     }
+    dropped.then_some("dropped malformed check node")
 }
 
-fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord> {
+struct ParsedProposal {
+    proposal: ProposalRecord,
+    has_next_checks: bool,
+    dropped_checks_reason: Option<&'static str>,
+}
+
+fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ParsedProposal> {
     let number = node.get("number")?.as_u64()?;
     let provider_id = node
         .get("id")
@@ -2346,13 +2392,18 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         .map(ToOwned::to_owned);
     let contexts = &commit["statusCheckRollup"]["contexts"];
     let mut checks = Vec::new();
-    let mut checks_complete = !(page_has_errors && contexts.is_null());
+    let mut has_next_checks = false;
+    let mut dropped_checks_reason = None;
+    let mut checks_complete = !page_has_errors;
     if !contexts.is_null() {
-        extend_checks(contexts, &mut checks);
-        if contexts["pageInfo"]["hasNextPage"]
+        dropped_checks_reason = extend_checks(contexts, &mut checks);
+        if dropped_checks_reason.is_some() {
+            checks_complete = false;
+        }
+        has_next_checks = contexts["pageInfo"]["hasNextPage"]
             .as_bool()
-            .unwrap_or(false)
-        {
+            .unwrap_or(false);
+        if has_next_checks {
             checks_complete = false;
         }
     }
@@ -2370,28 +2421,32 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         })
         .unwrap_or_default();
 
-    Some(ProposalRecord {
-        account: None,
-        provider_id,
-        number,
-        title,
-        state,
-        url,
-        head_oid,
-        head_ref,
-        base_ref,
-        updated_at,
-        is_draft,
-        review_decision,
-        merge_state_status,
-        mergeable,
-        labels,
-        labels_complete,
-        merge_queue_entry,
-        auto_merge_enabled_at,
-        checks,
-        checks_complete,
-        revisions,
+    Some(ParsedProposal {
+        proposal: ProposalRecord {
+            account: None,
+            provider_id,
+            number,
+            title,
+            state,
+            url,
+            head_oid,
+            head_ref,
+            base_ref,
+            updated_at,
+            is_draft,
+            review_decision,
+            merge_state_status,
+            mergeable,
+            labels,
+            labels_complete,
+            merge_queue_entry,
+            auto_merge_enabled_at,
+            checks,
+            checks_complete,
+            revisions,
+        },
+        has_next_checks,
+        dropped_checks_reason,
     })
 }
 
