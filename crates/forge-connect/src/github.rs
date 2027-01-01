@@ -1184,6 +1184,11 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 &repo_val["ref"]["target"]
             };
             if target.is_null() {
+                if partial_reason.is_some() || oid.is_some() {
+                    complete = false;
+                    partial_reason.get_or_insert_with(|| "missing trunk commit target".to_owned());
+                    break;
+                }
                 return FetchOutcome::Empty {
                     fetched_at_ms: now_ms,
                 };
@@ -1200,24 +1205,36 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     complete = false;
                     partial_reason.get_or_insert_with(|| reason.to_owned());
                 }
-                let has_next = contexts["pageInfo"]["hasNextPage"]
-                    .as_bool()
-                    .unwrap_or(false);
-                if has_next {
-                    cursor = contexts["pageInfo"]["endCursor"]
-                        .as_str()
-                        .map(ToOwned::to_owned);
-                    if cursor.is_some() {
+                match next_page_cursor(&contexts["pageInfo"], cursor.as_deref()) {
+                    Ok(Some(next_cursor)) => {
+                        cursor = Some(next_cursor);
                         continue;
                     }
-                    complete = false;
-                    partial_reason = Some("missing endCursor for next check page".to_owned());
+                    Ok(None) => {}
+                    Err(reason) => {
+                        complete = false;
+                        partial_reason.get_or_insert_with(|| reason.to_owned());
+                    }
                 }
             }
             break;
         }
 
         let Some(oid) = oid else {
+            if !complete || partial_reason.is_some() {
+                return FetchOutcome::Partial {
+                    value: TrunkTip {
+                        account: self.transport.account_id().cloned(),
+                        branch: branch.to_owned(),
+                        oid: String::new(),
+                        committed_at,
+                        checks,
+                        checks_complete: false,
+                    },
+                    reason: partial_reason.unwrap_or_else(|| "incomplete response".to_owned()),
+                    fetched_at_ms: now_ms,
+                };
+            }
             return FetchOutcome::Empty {
                 fetched_at_ms: now_ms,
             };
@@ -1404,32 +1421,22 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     if let Some(parsed) = parse_proposal(node, page_has_errors) {
                         let mut pr = parsed.proposal;
                         pr.account = self.transport.account_id().cloned();
-                        if let Some(reason) = parsed.dropped_checks_reason {
+                        if let Some(reason) = parsed.checks_partial_reason {
                             partial_reasons.push(format!("PR #{}: {reason}", pr.number));
                         }
                         let page1_checks_complete =
-                            !page_has_errors && parsed.dropped_checks_reason.is_none();
+                            !page_has_errors && parsed.checks_partial_reason.is_none();
                         // Follow remaining check pages when a commit has >100 checks.
-                        if parsed.has_next_checks {
+                        if let Some(next_cursor) = parsed.next_checks_cursor {
                             if let Some(ref head_oid) = pr.head_oid.clone() {
-                                let contexts = &node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
-                                    ["contexts"];
-                                let (more, reason) = match contexts["pageInfo"]["endCursor"]
-                                    .as_str()
-                                {
-                                    Some(cursor) => self.fetch_remaining_checks(
-                                        owner,
-                                        repo,
-                                        head_oid,
-                                        cursor.to_owned(),
-                                        priority,
-                                        now_ms,
-                                    ),
-                                    None => (
-                                        Vec::new(),
-                                        Some("missing endCursor for next check page".to_owned()),
-                                    ),
-                                };
+                                let (more, reason) = self.fetch_remaining_checks(
+                                    owner,
+                                    repo,
+                                    head_oid,
+                                    next_cursor,
+                                    priority,
+                                    now_ms,
+                                );
                                 pr.checks.extend(more);
                                 pr.checks_complete = page1_checks_complete && reason.is_none();
                                 if let Some(rev) =
@@ -1456,22 +1463,23 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                         partial_reasons.push(INVALID_PR_REASON.to_owned());
                     }
                 }
+            } else {
+                partial_reasons.push("GitHub pull request page is missing".to_owned());
+                break;
             }
 
             if max_items.is_some_and(|limit| proposals.len() >= limit) {
                 break;
             }
-            let has_next = pr_conn["pageInfo"]["hasNextPage"]
-                .as_bool()
-                .unwrap_or(false);
-            if has_next {
-                cursor = pr_conn["pageInfo"]["endCursor"]
-                    .as_str()
-                    .map(ToOwned::to_owned);
-                if cursor.is_some() {
+            match next_page_cursor(&pr_conn["pageInfo"], cursor.as_deref()) {
+                Ok(Some(next_cursor)) => {
+                    cursor = Some(next_cursor);
                     continue;
                 }
-                partial_reasons.push("missing endCursor for next pull request page".to_owned());
+                Ok(None) => {}
+                Err(reason) => {
+                    partial_reasons.push(reason.to_owned());
+                }
             }
             break;
         }
@@ -1531,6 +1539,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     return (collected, Some(reason));
                 }
                 ParsedEnvelope::Terminal(outcome) => {
+                    let outcome = self.handle_terminal_outcome(outcome, now_ms);
                     return (collected, Some(terminal_reason(outcome)));
                 }
             };
@@ -1547,21 +1556,14 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             if let Some(reason) = extend_checks(contexts, &mut collected) {
                 partial_reason.get_or_insert_with(|| reason.to_owned());
             }
-            let has_next = contexts["pageInfo"]["hasNextPage"]
-                .as_bool()
-                .unwrap_or(false);
-            if has_next {
-                cursor = contexts["pageInfo"]["endCursor"]
-                    .as_str()
-                    .map(ToOwned::to_owned);
-                if cursor.is_none() {
+            match next_page_cursor(&contexts["pageInfo"], Some(&cur)) {
+                Ok(next_cursor) => {
+                    cursor = next_cursor;
+                }
+                Err(reason) => {
                     return (
                         collected,
-                        Some(
-                            partial_reason.unwrap_or_else(|| {
-                                "missing endCursor for next check page".to_owned()
-                            }),
-                        ),
+                        Some(partial_reason.unwrap_or_else(|| reason.to_owned())),
                     );
                 }
             }
@@ -1869,24 +1871,11 @@ impl<T: GraphQlTransport> Connector for GitHubConnector<T> {
                 .get_or_insert_with(|| "GitHub pull request page is missing".to_owned());
         }
 
-        let page_info = &connection["pageInfo"];
-        let next_cursor = match page_info["hasNextPage"].as_bool() {
-            Some(false) => None,
-            Some(true) => {
-                let cursor = provider_str(page_info, "endCursor").filter(|cursor| {
-                    valid_identifier(cursor) && Some(cursor) != request.cursor.as_ref()
-                });
-                if cursor.is_none() {
-                    data.reason.get_or_insert_with(|| {
-                        "GitHub reported another page without an advancing cursor".to_owned()
-                    });
-                }
-                cursor
-            }
-            None => {
-                data.reason.get_or_insert_with(|| {
-                    "GitHub page has no valid pagination metadata".to_owned()
-                });
+        let next_cursor = match next_page_cursor(&connection["pageInfo"], request.cursor.as_deref())
+        {
+            Ok(cursor) => cursor,
+            Err(reason) => {
+                data.reason.get_or_insert_with(|| reason.to_owned());
                 None
             }
         };
@@ -2068,12 +2057,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             return Err(denied_read("invalid GitHub host", now_ms));
         }
         if !self.budget.can_spend(1, now_ms) {
-            return Err(FetchOutcome::RateLimited {
-                remaining: self.budget.remaining_budget(),
-                reset_at: None,
-                message: "local hourly API budget exhausted".to_owned(),
-                fetched_at_ms: now_ms,
-            });
+            return Err(self.budget_rate_limited(RequestPriority::Foreground, now_ms));
         }
         let raw = execute_scoped_graphql(&mut self.transport, scope, query)
             .map_err(|error| outcome_from_transport(error, now_ms))?;
@@ -2083,7 +2067,9 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         let (payload, rate, reason) = match parse_envelope_root(&root, target, now_ms, true) {
             ParsedEnvelope::Ok { data, rate } => (data, rate, None),
             ParsedEnvelope::PartialWithError { data, rate, reason } => (data, rate, Some(reason)),
-            ParsedEnvelope::Terminal(outcome) => return Err(outcome),
+            ParsedEnvelope::Terminal(outcome) => {
+                return Err(self.handle_terminal_outcome(outcome, now_ms));
+            }
         };
         if let Some(rate) = rate {
             self.budget.record(&rate, now_ms);
@@ -2196,6 +2182,20 @@ pub(crate) fn viewer_matches_account(viewer: &Value, account: &str) -> bool {
 
 fn provider_str(value: &Value, key: &str) -> Option<String> {
     value[key].as_str().map(ToOwned::to_owned)
+}
+
+fn next_page_cursor(
+    page_info: &Value,
+    previous_cursor: Option<&str>,
+) -> Result<Option<String>, &'static str> {
+    match page_info["hasNextPage"].as_bool() {
+        Some(false) => Ok(None),
+        Some(true) => provider_str(page_info, "endCursor")
+            .filter(|cursor| valid_identifier(cursor) && Some(cursor.as_str()) != previous_cursor)
+            .map(Some)
+            .ok_or("GitHub reported another page without an advancing cursor"),
+        None => Err("GitHub page has no valid pagination metadata"),
+    }
 }
 
 fn contract_pr(node: Value, parent: &Value, scope: &ConnectorScope) -> Option<ConnectorRecord> {
@@ -2319,8 +2319,8 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) -> Option<&'static
 
 struct ParsedProposal {
     proposal: ProposalRecord,
-    has_next_checks: bool,
-    dropped_checks_reason: Option<&'static str>,
+    next_checks_cursor: Option<String>,
+    checks_partial_reason: Option<&'static str>,
 }
 
 fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ParsedProposal> {
@@ -2367,19 +2367,24 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ParsedProposal>
         .map(ToOwned::to_owned);
     let contexts = &commit["statusCheckRollup"]["contexts"];
     let mut checks = Vec::new();
-    let mut has_next_checks = false;
-    let mut dropped_checks_reason = None;
+    let mut next_checks_cursor = None;
+    let mut checks_partial_reason = None;
     let mut checks_complete = !page_has_errors;
     if !contexts.is_null() {
-        dropped_checks_reason = extend_checks(contexts, &mut checks);
-        if dropped_checks_reason.is_some() {
+        checks_partial_reason = extend_checks(contexts, &mut checks);
+        if checks_partial_reason.is_some() {
             checks_complete = false;
         }
-        has_next_checks = contexts["pageInfo"]["hasNextPage"]
-            .as_bool()
-            .unwrap_or(false);
-        if has_next_checks {
-            checks_complete = false;
+        match next_page_cursor(&contexts["pageInfo"], None) {
+            Ok(Some(cursor)) => {
+                next_checks_cursor = Some(cursor);
+                checks_complete = false;
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                checks_complete = false;
+                checks_partial_reason.get_or_insert(reason);
+            }
         }
     }
 
@@ -2411,8 +2416,8 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ParsedProposal>
             checks_complete,
             revisions,
         },
-        has_next_checks,
-        dropped_checks_reason,
+        next_checks_cursor,
+        checks_partial_reason,
     })
 }
 

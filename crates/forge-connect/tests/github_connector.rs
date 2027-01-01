@@ -1534,3 +1534,302 @@ fn page_errors_keep_checks_incomplete_even_when_follow_up_check_page_succeeds() 
     assert!(reason.contains("partial error on page 1"));
     assert!(!reason.contains("endCursor"));
 }
+
+#[test]
+fn fetch_remaining_checks_records_remote_rate_limit_in_budget() {
+    let reset_at = "2027-01-01T17:00:00Z";
+    let rate_limited_page = serde_json::json!({
+        "data": {
+            "rateLimit": {
+                "cost": 0,
+                "remaining": 0,
+                "limit": 5000,
+                "resetAt": reset_at
+            }
+        },
+        "errors": [{
+            "type": "RATE_LIMITED",
+            "message": "API rate limit already exceeded"
+        }]
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(pr_page(check_rollup("first", Some("CUR_1")), None).to_string()),
+            Ok(rate_limited_page.to_string()),
+        ]),
+        RateBudget::default_at(0),
+    );
+
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Partial when follow-up check page is remotely rate limited");
+    };
+    assert_eq!(value[0].checks.len(), 1);
+    assert!(!value[0].checks_complete);
+    assert!(!value[0].revisions[0].checks_complete);
+    assert!(reason.contains("rate limit"));
+    assert_eq!(connector.budget.last_remaining(), Some(0));
+    assert_eq!(connector.budget.reset_at_raw(), Some(reset_at));
+
+    let FetchOutcome::RateLimited {
+        remaining,
+        reset_at: next_reset_at,
+        ..
+    } = connector.fetch_open_changes("o", "r", 2_000)
+    else {
+        panic!("expected subsequent read to be locally gated after remote rate limit");
+    };
+    assert_eq!(remaining, 0);
+    assert_eq!(next_reset_at.as_deref(), Some(reset_at));
+    assert_eq!(connector.into_inner().queries.len(), 2);
+}
+
+#[test]
+fn partial_or_null_page_one_returns_partial_instead_of_empty() {
+    // 1. Trunk page 1 with PartialWithError and null target -> Partial with empty oid.
+    let trunk_partial_null_target = serde_json::json!({
+        "data": {"repository": {"ref": null}},
+        "errors": [{"type": "INTERNAL", "message": "ref lookup failed"}]
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(trunk_partial_null_target.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } =
+        connector.fetch_trunk_tip("o", "r", "main", 1_000)
+    else {
+        panic!("expected Partial when trunk page 1 has error and null target");
+    };
+    assert!(value.oid.is_empty());
+    assert!(!value.checks_complete);
+    assert!(reason.contains("ref lookup failed"));
+
+    // 2. Trunk page 1 with PartialWithError and missing oid -> Partial with empty oid.
+    let trunk_partial_null_oid = serde_json::json!({
+        "data": {"repository": {"ref": {"target": {"oid": null}}}},
+        "errors": [{"type": "INTERNAL", "message": "oid unavailable"}]
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(trunk_partial_null_oid.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } =
+        connector.fetch_trunk_tip("o", "r", "main", 1_000)
+    else {
+        panic!("expected Partial when trunk page 1 has error and null oid");
+    };
+    assert!(value.oid.is_empty());
+    assert!(!value.checks_complete);
+    assert!(reason.contains("oid unavailable"));
+
+    // 3. Healthy trunk page 1 with null ref still returns Empty.
+    let trunk_empty = serde_json::json!({"data": {"repository": {"ref": null}}});
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(trunk_empty.to_string())]),
+        RateBudget::default_at(0),
+    );
+    assert!(matches!(
+        connector.fetch_trunk_tip("o", "r", "main", 1_000),
+        FetchOutcome::Empty { .. }
+    ));
+
+    // 4. Open PR page 1 with null pullRequests.nodes and no errors -> Partial (not Empty).
+    let pr_null_nodes = serde_json::json!({
+        "data": {"repository": {"pullRequests": {
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": null
+        }}}
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(pr_null_nodes.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Partial when pullRequests.nodes is null on page 1");
+    };
+    assert!(value.is_empty());
+    assert!(reason.contains("missing"));
+
+    // 5. Healthy open PR page 1 with empty nodes array still returns Empty.
+    let pr_empty = serde_json::json!({
+        "data": {"repository": {"pullRequests": {
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": []
+        }}}
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(pr_empty.to_string())]),
+        RateBudget::default_at(0),
+    );
+    assert!(matches!(
+        connector.fetch_open_changes("o", "r", 1_000),
+        FetchOutcome::Empty { .. }
+    ));
+}
+
+#[test]
+fn pagination_guards_reject_missing_page_info_and_non_advancing_cursors() {
+    // 1. fetch_trunk_tip_inner: missing hasNextPage on page 1 -> Partial.
+    let trunk_missing_page_info = serde_json::json!({
+        "data": {"repository": {"ref": {"target": {
+            "oid": "trunk-sha",
+            "statusCheckRollup": {"contexts": {
+                "pageInfo": {},
+                "nodes": [{"name": "first", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+            }}
+        }}}}
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(trunk_missing_page_info.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } =
+        connector.fetch_trunk_tip("o", "r", "main", 1_000)
+    else {
+        panic!("expected Partial when trunk pageInfo.hasNextPage is missing");
+    };
+    assert!(!value.checks_complete);
+    assert!(reason.contains("pagination metadata"));
+    assert_eq!(connector.into_inner().queries.len(), 1);
+
+    // 2. fetch_trunk_tip_inner: non-advancing cursor on page 2 -> Partial, stops looping.
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(trunk_page(Some("CUR_T1"))),
+            Ok(check_page("second", Some("CUR_T1"))),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } =
+        connector.fetch_trunk_tip("o", "r", "main", 1_000)
+    else {
+        panic!("expected Partial when trunk check cursor does not advance");
+    };
+    assert_eq!(value.checks.len(), 2);
+    assert!(!value.checks_complete);
+    assert!(reason.contains("advancing cursor"));
+    assert_eq!(connector.into_inner().queries.len(), 2);
+
+    // 3. fetch_changes_by_state_inner: missing hasNextPage -> Partial.
+    let pr_missing_page_info = serde_json::json!({
+        "data": {"repository": {"pullRequests": {
+            "pageInfo": {},
+            "nodes": [{"number": 42, "commits": {"nodes": [{"commit": {
+                "oid": "pr-head",
+                "statusCheckRollup": check_rollup("first", None)
+            }}]}}]
+        }}}
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(pr_missing_page_info.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Partial when PR pageInfo.hasNextPage is missing");
+    };
+    assert_eq!(value.len(), 1);
+    assert!(reason.contains("pagination metadata"));
+    assert_eq!(connector.into_inner().queries.len(), 1);
+
+    // 4. fetch_changes_by_state_inner: non-advancing cursor on page 2 -> Partial, stops looping.
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(pr_page(check_rollup("first", None), Some("PR_CUR")).to_string()),
+            Ok(pr_page(check_rollup("second", None), Some("PR_CUR")).to_string()),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Partial when PR cursor does not advance");
+    };
+    assert_eq!(value.len(), 2);
+    assert!(reason.contains("advancing cursor"));
+    assert_eq!(connector.into_inner().queries.len(), 2);
+
+    // 5. fetch_remaining_checks: non-advancing cursor on check page 2 -> Partial, stops looping.
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(pr_page(check_rollup("first", Some("CHK_1")), None).to_string()),
+            Ok(check_page("second", Some("CHK_1"))),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Partial when fetch_remaining_checks cursor does not advance");
+    };
+    assert_eq!(value[0].checks.len(), 2);
+    assert!(!value[0].checks_complete);
+    assert!(!value[0].revisions[0].checks_complete);
+    assert!(reason.contains("advancing cursor"));
+    assert_eq!(connector.into_inner().queries.len(), 2);
+
+    // 6. fetch_remaining_checks: missing hasNextPage on check page 2 -> Partial.
+    let check_page_missing_info = serde_json::json!({
+        "data": {"repository": {"object": {"statusCheckRollup": {"contexts": {
+            "pageInfo": {},
+            "nodes": [{"name": "second", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+        }}}}}
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(pr_page(check_rollup("first", Some("CHK_1")), None).to_string()),
+            Ok(check_page_missing_info.to_string()),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Partial when fetch_remaining_checks pageInfo.hasNextPage is missing");
+    };
+    assert_eq!(value[0].checks.len(), 2);
+    assert!(!value[0].checks_complete);
+    assert!(!value[0].revisions[0].checks_complete);
+    assert!(reason.contains("pagination metadata"));
+    assert_eq!(connector.into_inner().queries.len(), 2);
+
+    // 7. parse_proposal: missing hasNextPage on PR check rollup -> Partial, checks_complete == false.
+    let rollup_missing_info = serde_json::json!({
+        "contexts": {
+            "pageInfo": {},
+            "nodes": [{"name": "first", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+        }
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(pr_page(rollup_missing_info, None).to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Partial when PR check rollup pageInfo.hasNextPage is missing");
+    };
+    assert_eq!(value[0].checks.len(), 1);
+    assert!(!value[0].checks_complete);
+    assert!(!value[0].revisions[0].checks_complete);
+    assert!(reason.contains("pagination metadata"));
+    assert_eq!(connector.into_inner().queries.len(), 1);
+
+    // 8. parse_proposal: invalid/whitespace endCursor with hasNextPage == true -> Partial, no follow-up query.
+    let rollup_bad_cursor = serde_json::json!({
+        "contexts": {
+            "pageInfo": {"hasNextPage": true, "endCursor": " "},
+            "nodes": [{"name": "first", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+        }
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(pr_page(rollup_bad_cursor, None).to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Partial when PR check rollup endCursor is invalid");
+    };
+    assert_eq!(value[0].checks.len(), 1);
+    assert!(!value[0].checks_complete);
+    assert!(!value[0].revisions[0].checks_complete);
+    assert!(reason.contains("advancing cursor"));
+    assert_eq!(connector.into_inner().queries.len(), 1);
+}

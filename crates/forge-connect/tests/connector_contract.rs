@@ -10,7 +10,8 @@ use forge_connect::{
     ConnectorError, ConnectorIdentity, ConnectorRecord, ConnectorRegistry, ConnectorScope,
     DEFAULT_MERGIFY_API_VERSION, FetchOutcome, GitHubConnector, GitLabConnector,
     GitLabHttpResponse, GitLabHttpTransport, GraphQlTransport, ListChangedRequest,
-    MergifyConnector, MergifyHttpTransport, RateBudget, RecordRef, TransportError,
+    MergifyConnector, MergifyHttpTransport, RateBudget, RateLimitSnapshot, RecordRef,
+    TransportError,
 };
 use forge_core::account::AccountId;
 use forge_core::action::{ActionKind, ActionTarget};
@@ -989,5 +990,98 @@ fn run_isolation(provider: Provider) {
         )
         .complete
     );
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn github_contract_query_preserves_reset_at_and_records_remote_rate_limits() {
+    let scope = Provider::GitHub.scope();
+    let request = ListChangedRequest::default();
+
+    // 1. Local budget exhaustion preserves reset_at from the recorded rate-limit window.
+    let local_reset_at = "2027-01-01T16:00:00Z";
+    let mut exhausted_budget = RateBudget::with_reserves(1, NOW, 0, 0);
+    exhausted_budget.record(
+        &RateLimitSnapshot {
+            cost: 1,
+            remaining: 4_999,
+            limit: 5_000,
+            reset_at: Some(local_reset_at.to_owned()),
+        },
+        NOW,
+    );
+    let calls = Rc::new(Cell::new(0));
+    let mut local_connector = GitHubConnector::new(
+        Script {
+            steps: VecDeque::new(),
+            calls: calls.clone(),
+        },
+        exhausted_budget,
+    );
+    let FetchOutcome::RateLimited {
+        remaining,
+        reset_at,
+        ..
+    } = local_connector.list_changed(&scope, &request, NOW)
+    else {
+        panic!("expected RateLimited when contract_query local budget is exhausted");
+    };
+    assert_eq!(remaining, 0);
+    assert_eq!(reset_at.as_deref(), Some(local_reset_at));
+    assert_eq!(calls.get(), 0);
+
+    // 2. Remote RATE_LIMITED terminal outcome updates RateBudget and gates follow-up reads.
+    let remote_reset_at = "2027-01-01T17:00:00Z";
+    let calls = Rc::new(Cell::new(0));
+    let mut remote_connector = GitHubConnector::new(
+        Script {
+            steps: VecDeque::from([(
+                Provider::GitHub.list_request(),
+                json!({
+                    "data": {
+                        "rateLimit": {
+                            "cost": 0,
+                            "remaining": 0,
+                            "limit": 5000,
+                            "resetAt": remote_reset_at
+                        }
+                    },
+                    "errors": [{
+                        "type": "RATE_LIMITED",
+                        "message": "API rate limit already exceeded"
+                    }]
+                }),
+            )]),
+            calls: calls.clone(),
+        },
+        RateBudget::default_at(NOW),
+    );
+    let FetchOutcome::RateLimited {
+        remaining,
+        reset_at,
+        ..
+    } = remote_connector.list_changed(&scope, &request, NOW)
+    else {
+        panic!("expected RateLimited on remote RATE_LIMITED envelope");
+    };
+    assert_eq!(remaining, 0);
+    assert_eq!(reset_at.as_deref(), Some(remote_reset_at));
+    assert_eq!(calls.get(), 1);
+    assert_eq!(remote_connector.budget.last_remaining(), Some(0));
+    assert_eq!(
+        remote_connector.budget.reset_at_raw(),
+        Some(remote_reset_at)
+    );
+
+    let FetchOutcome::RateLimited {
+        remaining,
+        reset_at,
+        ..
+    } = remote_connector.list_changed(&scope, &request, NOW + 1_000)
+    else {
+        panic!("expected subsequent contract_query call to be locally gated");
+    };
+    assert_eq!(remaining, 0);
+    assert_eq!(reset_at.as_deref(), Some(remote_reset_at));
     assert_eq!(calls.get(), 1);
 }
