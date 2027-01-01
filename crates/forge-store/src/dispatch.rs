@@ -170,7 +170,8 @@ impl SqliteStore {
                  duration_secs = ?3,
                  minutes_used = ?4,
                  updated_at_ms = ?5
-             WHERE github_run_id = ?1",
+             WHERE github_run_id = ?1
+               AND status NOT IN ('completed', 'cancelled', 'failed', 'superseded')",
             params![run_id, superseded_by, duration, minutes, updated_at_ms],
         )?;
         Ok(updated)
@@ -313,6 +314,64 @@ mod tests {
         assert_eq!(record.superseded_by.as_deref(), Some("new-sha"));
         assert_eq!(record.duration_secs, 125);
         assert_eq!(record.minutes_used, 3);
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn record_run_cancellation_preserves_terminal_completed_and_failed_runs() {
+        let db = temp_db("dispatched-runs-terminal-guard");
+        let store = SqliteStore::open(&db).unwrap();
+
+        let mut completed = sample("dispatch-completed", 6001, "sha-1");
+        completed.status = "completed".into();
+        completed.conclusion = Some("success".into());
+        completed.duration_secs = 240;
+        completed.minutes_used = 4;
+        completed.updated_at_ms = 5_000;
+        store.upsert_dispatched_run(&completed).unwrap();
+
+        let mut failed = sample("dispatch-failed", 6002, "sha-2");
+        failed.status = "failed".into();
+        failed.conclusion = Some("failure".into());
+        failed.duration_secs = 180;
+        failed.minutes_used = 3;
+        failed.updated_at_ms = 6_000;
+        store.upsert_dispatched_run(&failed).unwrap();
+
+        assert_eq!(
+            store
+                .record_run_cancellation(6001, "late-sha", 999, 99, 9_000)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .record_run_cancellation(6002, "late-sha", 999, 99, 9_000)
+                .unwrap(),
+            0
+        );
+
+        let completed_after = store
+            .get_dispatched_run("dispatch-completed")
+            .unwrap()
+            .unwrap();
+        assert_eq!(completed_after.status, "completed");
+        assert_eq!(completed_after.conclusion.as_deref(), Some("success"));
+        assert_eq!(completed_after.superseded_by, None);
+        assert_eq!(completed_after.duration_secs, 240);
+        assert_eq!(completed_after.minutes_used, 4);
+
+        let failed_after = store
+            .get_dispatched_run("dispatch-failed")
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed_after.status, "failed");
+        assert_eq!(failed_after.conclusion.as_deref(), Some("failure"));
+        assert_eq!(failed_after.superseded_by, None);
+        assert_eq!(failed_after.duration_secs, 180);
+        assert_eq!(failed_after.minutes_used, 3);
+
         drop(store);
         cleanup(&db);
     }

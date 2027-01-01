@@ -818,3 +818,93 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+fn server_start_reconciles_stuck_sending_and_unconfirmed_actions_without_client_retry() {
+    let db = Database::new();
+    let sends = Arc::new(AtomicUsize::new(1));
+    let mut store = SqliteStore::open(&db.0).unwrap();
+
+    let insert_stuck = |store: &mut SqliteStore, id: &str, state: &str, effect: &str| {
+        let payload = json!({
+            "kind": "add_label",
+            "class": "A1",
+            "repository": "org/repo",
+            "subject": "pull/42",
+            "expected_revision": "head",
+            "effect": effect,
+            "cost": "1 API call",
+            "account": "login",
+            "actor_account": "login",
+            "initiator": "bot",
+            "agent": null,
+            "executor": "sup serve",
+        })
+        .to_string();
+        store
+            .record_action(&forge_store::NewAction {
+                id: id.to_owned(),
+                idempotency_key: format!("key-{id}"),
+                action_class: "A1".to_owned(),
+                state: state.to_owned(),
+                actor: "bot".to_owned(),
+                account: "login".to_owned(),
+                grant_id: None,
+                payload,
+                outcome: None,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+            })
+            .unwrap();
+    };
+
+    // Mock::read_effect_applied returns Ok(true) when effect != "not sent" && sends > 0,
+    // and Ok(false) when effect == "not sent".
+    insert_stuck(
+        &mut store,
+        "stuck-sending-applied",
+        "sending",
+        "add label ready",
+    );
+    insert_stuck(
+        &mut store,
+        "stuck-unconfirmed-absent",
+        "unconfirmed",
+        "not sent",
+    );
+    drop(store);
+
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(actions::Actions::new(
+            ActionIdentity {
+                actor: "bot".into(),
+                account: "login".into(),
+            },
+            Box::new(Mock(Arc::clone(&sends))),
+        )),
+    )
+    .unwrap();
+    server.shutdown().unwrap();
+
+    let store = SqliteStore::open(&db.0).unwrap();
+    assert_eq!(
+        store
+            .get_action("stuck-sending-applied")
+            .unwrap()
+            .unwrap()
+            .state,
+        "confirmed"
+    );
+    assert_eq!(
+        store
+            .get_action("stuck-unconfirmed-absent")
+            .unwrap()
+            .unwrap()
+            .state,
+        "not_sent"
+    );
+    // No new sends were issued during startup reconciliation.
+    assert_eq!(sends.load(Ordering::Relaxed), 1);
+}

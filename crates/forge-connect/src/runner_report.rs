@@ -333,14 +333,27 @@ fn send(
                 list.push_str("&ref=");
                 list.push_str(&crate::gitlab::segment(source_ref));
             }
-            let statuses = request(transport, "GET", &list, &auth, None)?;
-            if let Some(status) = array(&statuses)?.iter().find(|status| {
-                status["name"] == wanted["name"]
-                    && (dest.source_ref.is_none() || status["ref"] == wanted["ref"])
-            }) && status["status"] == wanted["state"]
-                && same_details(status, &wanted)
-            {
-                return Ok(());
+            for page in 1.. {
+                let statuses = request(
+                    transport,
+                    "GET",
+                    &format!("{list}&per_page=100&page={page}"),
+                    &auth,
+                    None,
+                )?;
+                let statuses = array(&statuses)?;
+                if let Some(status) = statuses.iter().find(|status| {
+                    status["name"] == wanted["name"]
+                        && (dest.source_ref.is_none() || status["ref"] == wanted["ref"])
+                }) {
+                    if status["status"] == wanted["state"] && same_details(status, &wanted) {
+                        return Ok(());
+                    }
+                    break;
+                }
+                if statuses.len() < 100 {
+                    break;
+                }
             }
             request(
                 transport,

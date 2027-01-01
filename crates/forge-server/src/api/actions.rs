@@ -66,6 +66,20 @@ impl Actions {
             serial: Mutex::new(()),
         }
     }
+
+    pub fn reconcile_stuck(&self, store: &mut SqliteStore, now_ms: i64) -> io::Result<()> {
+        let _lock = self
+            .serial
+            .lock()
+            .map_err(|_| io::Error::other("action lock poisoned"))?;
+        match ActionPipeline::new(store, self.transport.as_ref()).reconcile_stuck(now_ms) {
+            Ok(_) => Ok(()),
+            Err(forge_connect::action::ActionError::Store(
+                forge_store::StoreError::AutomationStopped,
+            )) => Ok(()),
+            Err(error) => Err(io::Error::other(error.to_string())),
+        }
+    }
 }
 
 struct Input {

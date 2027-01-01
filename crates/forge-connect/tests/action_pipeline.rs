@@ -686,3 +686,123 @@ fn branch_push_requires_a_grant_and_supersedes_when_the_head_moves() {
     assert_eq!(execute(&mut store, &host, &req), ActionState::Confirmed);
     assert_eq!(host.sends.get(), 1);
 }
+
+#[test]
+fn reconcile_stuck_recovers_sending_and_unconfirmed_and_fails_closed() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    install(&mut store, &host);
+
+    // 1. Create an Unconfirmed row whose effect IS present on the host.
+    let confirmed_req = request("stuck-unconfirmed-applied", ActionKind::AddLabel);
+    host.fail_send.set(Some(true));
+    host.fail_read_back.set(true);
+    assert_eq!(
+        execute(&mut store, &host, &confirmed_req),
+        ActionState::Unconfirmed
+    );
+
+    // 2. Create a Sending row (simulating crash mid-send) whose effect is NOT on the host.
+    let sending_req = request("stuck-sending-absent", ActionKind::AddLabel);
+    let mut sending_preview = sending_req.preview.clone();
+    sending_preview.effect = "label:never-applied".to_owned();
+    let sending_req = ActionRequest {
+        preview: sending_preview,
+        ..sending_req
+    };
+    let payload = serde_json::json!({
+        "kind": sending_req.preview.action_kind.as_str(),
+        "class": sending_req.preview.action_class.as_str(),
+        "repository": sending_req.preview.target.repository,
+        "subject": sending_req.preview.target.subject,
+        "expected_revision": sending_req.preview.expected_revision,
+        "effect": sending_req.preview.effect,
+        "cost": sending_req.preview.cost,
+        "account": sending_req.preview.account,
+        "actor_account": sending_req.actors.account,
+        "initiator": sending_req.actors.initiator,
+        "agent": sending_req.actors.agent,
+        "executor": sending_req.actors.executor,
+    })
+    .to_string();
+    store
+        .record_action(&forge_store::NewAction {
+            id: sending_req.id.clone(),
+            idempotency_key: sending_req.preview.idempotency_key.clone(),
+            action_class: sending_req.preview.action_class.as_str().to_owned(),
+            state: ActionState::Sending.as_str().to_owned(),
+            actor: sending_req.actors.requesting_actor().to_owned(),
+            account: sending_req.actors.account.clone(),
+            grant_id: sending_req.grant_id.clone(),
+            payload,
+            outcome: None,
+            created_at_ms: NOW,
+            updated_at_ms: NOW,
+        })
+        .unwrap();
+
+    // 3. When read-back fails, reconcile_stuck transitions Sending -> Unconfirmed
+    // and leaves both rows Unconfirmed (fail-closed).
+    host.fail_read_back.set(true);
+    let failed_pass = ActionPipeline::new(&mut store, &host)
+        .reconcile_stuck(NOW + 1)
+        .unwrap();
+    assert_eq!(failed_pass.len(), 2);
+    assert_eq!(
+        store
+            .get_action("stuck-unconfirmed-applied")
+            .unwrap()
+            .unwrap()
+            .state,
+        "unconfirmed"
+    );
+    assert_eq!(
+        store
+            .get_action("stuck-sending-absent")
+            .unwrap()
+            .unwrap()
+            .state,
+        "unconfirmed"
+    );
+
+    // 4. When automation is stopped, reconcile_stuck fails closed with AutomationStopped.
+    let path = store.path().to_owned();
+    drop(store);
+    SqliteStore::stop_at_path(&path, NOW + 2, "operator", "halt")
+        .unwrap()
+        .unwrap();
+    let mut store = db.open();
+    assert!(matches!(
+        ActionPipeline::new(&mut store, &host).reconcile_stuck(NOW + 3),
+        Err(ActionError::Store(
+            forge_store::StoreError::AutomationStopped
+        ))
+    ));
+    store.resume_automation(ActorRole::Human).unwrap();
+
+    // 5. When read-back succeeds, reconcile_stuck resolves both rows without resending.
+    let sends_before = host.sends.get();
+    host.fail_read_back.set(false);
+    let resolved = ActionPipeline::new(&mut store, &host)
+        .reconcile_stuck(NOW + 4)
+        .unwrap();
+    assert_eq!(resolved.len(), 2);
+    assert_eq!(host.sends.get(), sends_before);
+    assert_eq!(
+        store
+            .get_action("stuck-unconfirmed-applied")
+            .unwrap()
+            .unwrap()
+            .state,
+        "confirmed"
+    );
+    assert_eq!(
+        store
+            .get_action("stuck-sending-absent")
+            .unwrap()
+            .unwrap()
+            .state,
+        "not_sent"
+    );
+}

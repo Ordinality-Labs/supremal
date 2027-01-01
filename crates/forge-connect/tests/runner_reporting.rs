@@ -242,7 +242,7 @@ fn status_hosts_use_the_correct_sha_namespace_and_reconcile_a_failed_response() 
             "failed",
             format!("{origin}/api/v4/projects/group%2Fsub%2Frepo"),
             format!(
-                "repository/commits/{SHA}/statuses?name=supremal%2Funtrusted%2Fbuild&order_by=id&sort=desc"
+                "repository/commits/{SHA}/statuses?name=supremal%2Funtrusted%2Fbuild&order_by=id&sort=desc&per_page=100&page=1"
             ),
         ),
         (
@@ -329,7 +329,7 @@ fn gitlab_sends_source_ref_when_reading_and_writing_commit_status() {
         Exchange {
             method: "GET",
             url: format!(
-                "{base}/repository/commits/{SHA}/statuses?name=supremal%2Ftrusted%2Fbuild&order_by=id&sort=desc&ref=feature%2Fbuild%2Btest"
+                "{base}/repository/commits/{SHA}/statuses?name=supremal%2Ftrusted%2Fbuild&order_by=id&sort=desc&ref=feature%2Fbuild%2Btest&per_page=100&page=1"
             ),
             auth: "Bearer fixture",
             body: None,
@@ -378,7 +378,7 @@ fn gitlab_changing_source_ref_does_not_allow_an_older_attempt_to_overwrite_a_new
     let mut transport = Script(VecDeque::from([Exchange {
         method: "GET",
         url: format!(
-            "{origin}/api/v4/projects/123/repository/commits/{SHA}/statuses?name=supremal%2Ftrusted%2Fbuild&order_by=id&sort=desc"
+            "{origin}/api/v4/projects/123/repository/commits/{SHA}/statuses?name=supremal%2Ftrusted%2Fbuild&order_by=id&sort=desc&per_page=100&page=1"
         ),
         auth: "Bearer fixture",
         body: None,
@@ -447,7 +447,7 @@ fn gitlab_rejects_an_oversized_log_link_without_reserving_the_attempt() {
         Exchange {
             method: "GET",
             url: format!(
-                "{base}/repository/commits/{SHA}/statuses?name=supremal%2Ftrusted%2Fbuild&order_by=id&sort=desc"
+                "{base}/repository/commits/{SHA}/statuses?name=supremal%2Ftrusted%2Fbuild&order_by=id&sort=desc&per_page=100&page=1"
             ),
             auth: "Bearer fixture",
             body: None,
@@ -505,4 +505,70 @@ fn rejects_wrong_auth_and_invalid_destinations_without_a_host_call() {
     assert!(Destination::new(Host::GitHub, "https://forge.example", "org/repo").is_err());
     assert!(Destination::new(Host::GitLab, "https://forge.example", "org/../repo").is_err());
     assert!(Destination::new(Host::Forgejo, "https://user@forge.example", "org/repo").is_err());
+}
+
+#[test]
+fn gitlab_read_back_paginates_to_page_two_and_skips_duplicate_post() {
+    let db = Db::new();
+    let mut store = db.open();
+    let origin = "https://gitlab.example";
+    let dest = Destination::new(Host::GitLab, origin, "123")
+        .unwrap()
+        .with_source_ref("feature/busy")
+        .unwrap();
+    let report = report(1, Conclusion::Success, TrustClass::Trusted);
+    let base = format!("{origin}/api/v4/projects/123");
+    let description = format!("tree={TREE} trust=trusted attempt=1");
+    let page_one: Vec<Value> = (0..100)
+        .map(|i| {
+            json!({
+                "name": report.name(),
+                "ref": format!("other-branch-{i}"),
+                "status": "success",
+                "description": description,
+                "target_url": LOGS,
+            })
+        })
+        .collect();
+    let page_two = json!([{
+        "name": report.name(),
+        "ref": "feature/busy",
+        "status": "success",
+        "description": description,
+        "target_url": LOGS,
+    }]);
+    let mut transport = Script(VecDeque::from([
+        Exchange {
+            method: "GET",
+            url: format!(
+                "{base}/repository/commits/{SHA}/statuses?name=supremal%2Ftrusted%2Fbuild&order_by=id&sort=desc&ref=feature%2Fbusy&per_page=100&page=1"
+            ),
+            auth: "Bearer fixture",
+            body: None,
+            status: 200,
+            response: Value::Array(page_one),
+        },
+        Exchange {
+            method: "GET",
+            url: format!(
+                "{base}/repository/commits/{SHA}/statuses?name=supremal%2Ftrusted%2Fbuild&order_by=id&sort=desc&ref=feature%2Fbusy&per_page=100&page=2"
+            ),
+            auth: "Bearer fixture",
+            body: None,
+            status: 200,
+            response: page_two,
+        },
+    ]));
+    assert_eq!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            Authorization::GitLabToken("fixture"),
+            &report
+        )
+        .unwrap(),
+        Outcome::Delivered
+    );
+    assert!(transport.0.is_empty());
 }

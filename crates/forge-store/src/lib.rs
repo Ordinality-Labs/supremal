@@ -7,6 +7,7 @@ pub mod backup;
 pub mod budget;
 pub mod ci_evidence;
 pub mod claim;
+pub mod clock;
 pub mod conformance;
 mod credentials;
 pub mod dispatch;
@@ -100,6 +101,7 @@ pub struct SqliteStore {
     conn: Connection,
     path: PathBuf,
     _writer_lock: Option<WriterLock>,
+    clock: clock::ClockGuard,
 }
 
 pub struct ApiEvent {
@@ -187,6 +189,7 @@ impl SqliteStore {
             conn,
             path,
             _writer_lock: Some(writer_lock),
+            clock: clock::ClockGuard::with_forward_jump_guard(clock::DEFAULT_MAX_FORWARD_JUMP_MS),
         };
         store.finish_pending_stop()?;
         store.reconcile_hosted_repos()?;
@@ -212,6 +215,7 @@ impl SqliteStore {
             conn,
             path,
             _writer_lock: None,
+            clock: clock::ClockGuard::with_forward_jump_guard(clock::DEFAULT_MAX_FORWARD_JUMP_MS),
         })
     }
 
@@ -497,6 +501,17 @@ impl SqliteStore {
         let mut stmt = self
             .conn
             .prepare(&format!("{ACTION_SELECT} ORDER BY created_at_ms, id"))?;
+        let rows = stmt.query_map([], action_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// List actions currently stuck in `sending` or `unconfirmed` state,
+    /// ordered by creation time and ID.
+    pub fn list_stuck_actions(&self) -> Result<Vec<ActionRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{ACTION_SELECT} WHERE state IN ('sending', 'unconfirmed') ORDER BY created_at_ms, id"
+        ))?;
         let rows = stmt.query_map([], action_row)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)

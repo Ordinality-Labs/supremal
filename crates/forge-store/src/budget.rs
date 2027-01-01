@@ -9,9 +9,13 @@ use forge_core::budget::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
+use crate::clock::{ClockGuard, read_watermark};
 use crate::{SqliteStore, StoreError};
 
 pub use forge_core::budget::Period;
+
+/// Default TTL for budget reservations in milliseconds (1 hour).
+pub const DEFAULT_RESERVATION_TTL_MS: i64 = 3_600_000;
 
 // SQLite's default busy timeout backs off to 100 ms sleeps. With many
 // independent admission connections, that lets each winning writer leave
@@ -46,7 +50,7 @@ fn retry_contention_until(attempt: i32, budget: Duration) -> bool {
     })
 }
 
-pub struct BudgetStore(Connection);
+pub struct BudgetStore(Connection, ClockGuard);
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Budget {
@@ -92,6 +96,7 @@ pub struct Job {
     pub authorization: Option<Cost>,
     pub actual: Option<Cost>,
     pub actual_net_money: Option<u64>,
+    pub expires_at_ms: Option<i64>,
 }
 
 impl Job {
@@ -125,7 +130,7 @@ impl BudgetStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let mut connection = SqliteStore::open_transactional(path.as_ref())?;
         connection.busy_handler(Some(retry_budget_contention))?;
-        Ok(Self(connection))
+        Ok(Self(connection, ClockGuard::watermark_only()))
     }
 
     fn write(&mut self) -> Result<Transaction<'_>, StoreError> {
@@ -170,9 +175,11 @@ impl BudgetStore {
     pub fn list(&mut self, day: i64) -> Result<Vec<BudgetUsage>, StoreError> {
         day_for_storage(day)?;
         let tx = self.0.transaction()?;
+        let watermark = read_watermark(&tx)?;
+        let now_ms = (watermark > 0).then_some(watermark);
         let results = budgets(&tx)?
             .into_iter()
-            .map(|budget| budget_usage(&tx, budget, day))
+            .map(|budget| budget_usage(&tx, budget, day, now_ms))
             .collect::<Result<_, _>>()?;
         tx.commit()?;
         Ok(results)
@@ -226,21 +233,37 @@ impl BudgetStore {
         job: JobRequest<'_>,
         now: impl FnOnce() -> Result<i64, StoreError>,
     ) -> Result<Job, StoreError> {
+        self.reserve_with_ttl(job, DEFAULT_RESERVATION_TTL_MS, now)
+    }
+
+    /// Reserve budget capacity with an explicit reservation TTL in milliseconds.
+    pub fn reserve_with_ttl(
+        &mut self,
+        job: JobRequest<'_>,
+        ttl_ms: i64,
+        now: impl FnOnce() -> Result<i64, StoreError>,
+    ) -> Result<Job, StoreError> {
         for value in [job.id, job.repository, job.provider, job.agent, job.account] {
             validate_name(value)?;
         }
+        validate_ttl(ttl_ms)?;
         let (estimate_money, estimate_minutes) = sql_limits(Limits {
             money: job.list_money,
             minutes: job.minutes,
         })?;
-        let tx = self.write()?;
-        let now_ms = now()?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sample = self.1.advance_in_tx(&tx, now()?)?;
+        let now_ms = sample.effective_ms;
+        reap_expired_in_tx(&tx, now_ms)?;
         let day = day_at(now_ms)?;
+        let expires_at_ms = reservation_expiry(now_ms, ttl_ms)?;
         if read_job(&tx, job.id)?.is_some() {
             return Err(invalid("job ID already exists; check its status"));
         }
         let credit = read_credit(&tx, job.provider, job.account)?;
-        let held = account_holds(&tx, job.provider, job.account)?;
+        let held = account_holds(&tx, job.provider, job.account, now_ms)?;
         let estimate = Estimate::new(
             job.list_money,
             job.minutes,
@@ -257,7 +280,7 @@ impl BudgetStore {
                 })
             })
             .map(|budget| {
-                let usage = budget_usage(&tx, budget, day)?;
+                let usage = budget_usage(&tx, budget, day, Some(now_ms))?;
                 Ok((
                     usage.budget.id,
                     usage.budget.limits,
@@ -275,8 +298,14 @@ impl BudgetStore {
             credit.is_some(),
             matching,
         );
-        let (state, reason, money, minutes) = if reasons.is_empty() {
-            (JobState::Reserved, None, estimate_money, estimate_minutes)
+        let (state, reason, money, minutes, job_expiry) = if reasons.is_empty() {
+            (
+                JobState::Reserved,
+                None,
+                estimate_money,
+                estimate_minutes,
+                Some(expires_at_ms),
+            )
         } else {
             let reasons: Vec<_> = reasons.into_iter().map(reason_text).collect();
             (
@@ -284,18 +313,36 @@ impl BudgetStore {
                 Some(reasons.join("; ")),
                 None,
                 None,
+                None,
             )
         };
         tx.execute(
             "INSERT INTO spending_jobs (
                 id, day, repository, provider, agent, account, state, estimate_money,
-                estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![job.id, day, job.repository, job.provider, job.agent, job.account,
-                    state.as_str(), estimate_money, estimate_minutes, estimate.net_money.map(sql_amount).transpose()?,
-                    credit.map(|credit| credit.expires_at_ms), reason, money, minutes],
+                estimate_minutes, estimate_net, credit_expiry, reason, reserved_money,
+                reserved_minutes, expires_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                job.id,
+                day,
+                job.repository,
+                job.provider,
+                job.agent,
+                job.account,
+                state.as_str(),
+                estimate_money,
+                estimate_minutes,
+                estimate.net_money.map(sql_amount).transpose()?,
+                credit.map(|credit| credit.expires_at_ms),
+                reason,
+                money,
+                minutes,
+                job_expiry
+            ],
         )?;
-        finish(tx, job.id)
+        let result = finish(tx, job.id)?;
+        self.1.commit_anchor(sample);
+        Ok(result)
     }
 
     /// Approve this job only. Unknown estimates require explicit ceilings.
@@ -305,17 +352,91 @@ impl BudgetStore {
         ceilings: Limits,
         now: impl FnOnce() -> Result<i64, StoreError>,
     ) -> Result<Job, StoreError> {
-        let tx = self.write()?;
-        let day = day_at(now()?)?;
+        self.approve_with_ttl(id, ceilings, DEFAULT_RESERVATION_TTL_MS, now)
+    }
+
+    /// Approve a pending job with an explicit reservation TTL in milliseconds.
+    pub fn approve_with_ttl(
+        &mut self,
+        id: &str,
+        ceilings: Limits,
+        ttl_ms: i64,
+        now: impl FnOnce() -> Result<i64, StoreError>,
+    ) -> Result<Job, StoreError> {
+        validate_ttl(ttl_ms)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sample = self.1.advance_in_tx(&tx, now()?)?;
+        let now_ms = sample.effective_ms;
+        reap_expired_in_tx(&tx, now_ms)?;
+        let day = day_at(now_ms)?;
+        let expires_at_ms = reservation_expiry(now_ms, ttl_ms)?;
         let job = require_state(&tx, id, JobState::PendingApproval)?;
         let money = approved_limit(ceilings.money, job.estimate.list_money, "money")?;
         let minutes = approved_limit(ceilings.minutes, job.estimate.minutes, "minutes")?;
         tx.execute(
             "UPDATE spending_jobs SET state = 'reserved', day = ?2,
-                 reserved_money = ?3, reserved_minutes = ?4 WHERE id = ?1",
-            params![id, day, sql_amount(money)?, sql_amount(minutes)?],
+                 reserved_money = ?3, reserved_minutes = ?4, expires_at_ms = ?5 WHERE id = ?1",
+            params![
+                id,
+                day,
+                sql_amount(money)?,
+                sql_amount(minutes)?,
+                expires_at_ms
+            ],
         )?;
-        finish(tx, id)
+        let result = finish(tx, id)?;
+        self.1.commit_anchor(sample);
+        Ok(result)
+    }
+
+    /// Extend an active reservation's expiration timestamp by `ttl_ms` from the
+    /// current monotonic time. Does not extend on backward clock jumps.
+    pub fn renew_reservation(
+        &mut self,
+        id: &str,
+        ttl_ms: i64,
+        now: impl FnOnce() -> Result<i64, StoreError>,
+    ) -> Result<Job, StoreError> {
+        validate_ttl(ttl_ms)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sample = self.1.advance_in_tx(&tx, now()?)?;
+        let now_ms = sample.effective_ms;
+        reap_expired_in_tx(&tx, now_ms)?;
+        let job = require_state(&tx, id, JobState::Reserved)?;
+        let requested_expiry = reservation_expiry(now_ms, ttl_ms)?;
+        let expires_at_ms = if sample.jumped_backward {
+            job.expires_at_ms
+                .map_or(requested_expiry, |current| current.min(requested_expiry))
+        } else {
+            requested_expiry
+        };
+        tx.execute(
+            "UPDATE spending_jobs SET expires_at_ms = ?2 WHERE id = ?1",
+            params![id, expires_at_ms],
+        )?;
+        let result = finish(tx, id)?;
+        self.1.commit_anchor(sample);
+        Ok(result)
+    }
+
+    /// Transition all expired `JobState::Reserved` rows to `JobState::Canceled`
+    /// and return the number of reaped reservations.
+    pub fn reap_expired(
+        &mut self,
+        now: impl FnOnce() -> Result<i64, StoreError>,
+    ) -> Result<usize, StoreError> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sample = self.1.advance_in_tx(&tx, now()?)?;
+        let reaped = reap_expired_in_tx(&tx, sample.effective_ms)?;
+        tx.commit()?;
+        self.1.commit_anchor(sample);
+        Ok(reaped)
     }
 
     pub fn deny(&mut self, id: &str) -> Result<Job, StoreError> {
@@ -402,7 +523,38 @@ fn budgets(conn: &Connection) -> Result<Vec<Budget>, StoreError> {
         .collect::<Result<_, _>>()?)
 }
 
-fn budget_usage(conn: &Connection, budget: Budget, day: i64) -> Result<BudgetUsage, StoreError> {
+fn reap_expired_in_tx(conn: &Connection, now_ms: i64) -> Result<usize, StoreError> {
+    Ok(conn.execute(
+        "UPDATE spending_jobs
+         SET state = 'canceled',
+             reason = COALESCE(reason, 'reservation expired')
+         WHERE state = 'reserved'
+           AND expires_at_ms IS NOT NULL
+           AND expires_at_ms <= ?1",
+        [now_ms],
+    )?)
+}
+
+fn validate_ttl(ttl_ms: i64) -> Result<(), StoreError> {
+    if ttl_ms <= 0 {
+        return Err(invalid("reservation TTL must be positive"));
+    }
+    Ok(())
+}
+
+fn reservation_expiry(now_ms: i64, ttl_ms: i64) -> Result<i64, StoreError> {
+    now_ms
+        .checked_add(ttl_ms)
+        .filter(|expiry| *expiry > now_ms)
+        .ok_or_else(|| invalid("reservation expiry overflow"))
+}
+
+fn budget_usage(
+    conn: &Connection,
+    budget: Budget,
+    day: i64,
+    now_ms: Option<i64>,
+) -> Result<BudgetUsage, StoreError> {
     let day = match budget.period {
         Period::AllTime => None,
         Period::Daily => Some(day),
@@ -411,7 +563,10 @@ fn budget_usage(conn: &Connection, budget: Budget, day: i64) -> Result<BudgetUsa
     let mut stmt = conn.prepare(
         "SELECT state = 'reserved', COALESCE(actual_money, reserved_money),
                 COALESCE(actual_minutes, reserved_minutes)
-         FROM spending_jobs WHERE state IN ('reserved', 'settled')
+         FROM spending_jobs
+         WHERE (state = 'settled'
+                OR (state = 'reserved'
+                    AND (?5 IS NULL OR expires_at_ms IS NULL OR expires_at_ms > ?5)))
            AND (?1 IS NULL OR day = ?1)
            AND (?2 IS NULL OR repository = ?2)
            AND (?3 IS NULL OR provider = ?3)
@@ -421,7 +576,8 @@ fn budget_usage(conn: &Connection, budget: Budget, day: i64) -> Result<BudgetUsa
         day,
         budget.repository,
         budget.provider,
-        budget.agent
+        budget.agent,
+        now_ms
     ])?;
     let (mut spent, mut reserved) = (Usage::default(), Usage::default());
     while let Some(row) = rows.next()? {
@@ -454,13 +610,20 @@ fn read_credit(
     ).optional()?)
 }
 
-fn account_holds(conn: &Connection, provider: &str, account: &str) -> Result<Usage, StoreError> {
+fn account_holds(
+    conn: &Connection,
+    provider: &str,
+    account: &str,
+    now_ms: i64,
+) -> Result<Usage, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT reserved_minutes, CASE WHEN credit_billed = 0
              THEN reserved_money ELSE 0 END
-         FROM spending_jobs WHERE provider = ?1 AND account = ?2 AND state = 'reserved'",
+         FROM spending_jobs
+         WHERE provider = ?1 AND account = ?2 AND state = 'reserved'
+           AND (expires_at_ms IS NULL OR expires_at_ms > ?3)",
     )?;
-    let mut rows = stmt.query((provider, account))?;
+    let mut rows = stmt.query(params![provider, account, now_ms])?;
     let mut held = Usage::default();
     while let Some(row) = rows.next()? {
         held.add(Cost {
@@ -475,7 +638,7 @@ fn read_job(conn: &Connection, id: &str) -> Result<Option<Job>, StoreError> {
     Ok(conn.query_row(
         "SELECT id, day, repository, provider, agent, account, state, estimate_money,
                 estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes,
-                actual_money, actual_minutes, actual_net
+                actual_money, actual_minutes, actual_net, expires_at_ms
          FROM spending_jobs WHERE id = ?1",
         [id],
         |row| {
@@ -505,6 +668,7 @@ fn read_job(conn: &Connection, id: &str) -> Result<Option<Job>, StoreError> {
                 authorization: read_cost(row, 12)?,
                 actual: read_cost(row, 14)?,
                 actual_net_money: optional_amount(row, 16)?,
+                expires_at_ms: row.get(17)?,
             })
         },
     ).optional()?)
@@ -1173,6 +1337,113 @@ mod tests {
                 .state,
             JobState::PendingApproval
         );
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn expired_reservations_are_reaped_on_reserve_approve_and_reap_expired() {
+        let db = temp_db("budget-reservation-ttl");
+        let mut store = BudgetStore::open(&db).unwrap();
+        store
+            .set_budget(
+                DAILY,
+                Limits {
+                    money: Some(10),
+                    minutes: Some(10),
+                },
+            )
+            .unwrap();
+        store
+            .set_credit("ci", "account", credit(10, NOW + 10_000), &[])
+            .unwrap();
+
+        // Reserve with a short 50ms TTL.
+        let first = store
+            .reserve_with_ttl(job("first"), 50, || Ok(NOW))
+            .unwrap();
+        assert_eq!(first.state, JobState::Reserved);
+        assert_eq!(first.expires_at_ms, Some(NOW + 50));
+
+        // While active, a second job cannot be admitted because budget & credit are held.
+        let pending = store.reserve(job("pending"), || Ok(NOW + 10)).unwrap();
+        assert_eq!(pending.state, JobState::PendingApproval);
+
+        // Renewing extends the active reservation TTL.
+        let renewed = store
+            .renew_reservation("first", 100, || Ok(NOW + 20))
+            .unwrap();
+        assert_eq!(renewed.expires_at_ms, Some(NOW + 120));
+
+        // Once the renewed TTL elapses, `reserve` reaps `first` to Canceled and
+        // releases its held money/minutes and credit hold.
+        let second = store
+            .reserve_with_ttl(job("second"), 50, || Ok(NOW + 120))
+            .unwrap();
+        assert_eq!(second.state, JobState::Reserved);
+        assert_eq!(second.estimate.net_money, Some(0));
+        assert_eq!(
+            store.status("first").unwrap().unwrap().state,
+            JobState::Canceled
+        );
+
+        // `approve` also reaps expired reservations inside its write transaction.
+        let approved = store
+            .approve_with_ttl("pending", Limits::default(), 50, || Ok(NOW + 170))
+            .unwrap();
+        assert_eq!(approved.state, JobState::Reserved);
+        assert_eq!(approved.expires_at_ms, Some(NOW + 220));
+        assert_eq!(
+            store.status("second").unwrap().unwrap().state,
+            JobState::Canceled
+        );
+
+        // `reap_expired` explicitly reaps expired reservations and frees usage.
+        let reaped = store.reap_expired(|| Ok(NOW + 220)).unwrap();
+        assert_eq!(reaped, 1);
+        assert_eq!(
+            store.status("pending").unwrap().unwrap().state,
+            JobState::Canceled
+        );
+        // Renewing an already-expired reservation fails.
+        assert!(
+            store
+                .renew_reservation("pending", 100, || Ok(NOW + 225))
+                .is_err()
+        );
+        let usage = store.list(1).unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].reserved, Usage::default());
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn backward_clock_jump_cannot_revive_expired_credits_or_shift_utc_day() {
+        let db = temp_db("budget-backward-jump");
+        let mut store = BudgetStore::open(&db).unwrap();
+        store.set_budget(DAILY, LIMITS).unwrap();
+        // Credit expires at start of day 2.
+        store
+            .set_credit("ci", "account", credit(10, 2 * DAY_MS), &[])
+            .unwrap();
+
+        // Advance watermark into day 2 (after credit expiry).
+        let day2_job = store.reserve(job("day2"), || Ok(2 * DAY_MS + 100)).unwrap();
+        assert_eq!(day2_job.day, 2);
+        assert_eq!(day2_job.estimate.net_money, Some(10));
+        store.cancel("day2").unwrap();
+
+        // Wall clock jumps backward to day 1 (before credit expiry).
+        // Effective time must stay clamped to watermark on day 2, so the job
+        // cannot be assigned to day 1 and the expired credit stays expired.
+        let after_jump = store
+            .reserve(job("after-jump"), || Ok(DAY_MS + 50))
+            .unwrap();
+        assert_eq!(after_jump.day, 2);
+        assert_eq!(after_jump.estimate.net_money, Some(10));
+
         drop(store);
         cleanup(&db);
     }

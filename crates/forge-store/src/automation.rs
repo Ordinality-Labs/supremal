@@ -229,6 +229,9 @@ impl SqliteStore {
             conn: Self::stop_connection(path)?,
             path: path.to_owned(),
             _writer_lock: None,
+            clock: crate::clock::ClockGuard::with_forward_jump_guard(
+                crate::clock::DEFAULT_MAX_FORWARD_JUMP_MS,
+            ),
         })
     }
 

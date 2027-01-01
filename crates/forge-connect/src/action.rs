@@ -8,9 +8,9 @@ use std::process::{Child, ExitStatus};
 use std::time::Duration;
 
 use forge_core::action::{
-    ActionActors, ActionClass, ActionDenial, ActionKind, ActionPreview, ActionState, ActorRole,
-    Authorization, AuthorizationCheck, Grant, GrantError, HumanApproval, authorize_and_recheck,
-    validate_grant_create, validate_grant_renew, validate_grant_widen,
+    ActionActors, ActionClass, ActionDenial, ActionKind, ActionPreview, ActionState, ActionTarget,
+    ActorRole, Authorization, AuthorizationCheck, Grant, GrantError, HumanApproval,
+    authorize_and_recheck, validate_grant_create, validate_grant_renew, validate_grant_widen,
 };
 use forge_store::{
     ActionRecord, GrantRecord, NewAction, NewActionLogEntry, SqliteStore, StoreError,
@@ -377,6 +377,109 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
             .ok_or(ActionError::Invalid("missing action"))
     }
 
+    /// Reconcile any actions left in `Sending` or `Unconfirmed` state by
+    /// transitioning `Sending` rows to `Unconfirmed` and performing host
+    /// read-back via [`ActionTransport::read_effect_applied`].
+    ///
+    /// Fails closed when automation is stopped or when host read-back returns
+    /// an error.
+    pub fn reconcile_stuck(&mut self, now_ms: i64) -> Result<Vec<ActionRecord>, ActionError> {
+        let generation = self.store.automation_generation()?;
+        if self.store.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped.into());
+        }
+        let stuck = self.store.list_stuck_actions()?;
+        let mut reconciled = Vec::with_capacity(stuck.len());
+        for record in stuck {
+            if self.store.is_automation_stopped()?
+                || self.store.automation_generation()? != generation
+            {
+                break;
+            }
+            let Some(mut state) = ActionState::parse(&record.state) else {
+                continue;
+            };
+            if !matches!(state, ActionState::Sending | ActionState::Unconfirmed) {
+                continue;
+            }
+            let actors = actors_from_record(&record);
+            if state == ActionState::Sending {
+                let entry = log_entry_for_record(
+                    &record,
+                    &actors,
+                    ActionState::Unconfirmed,
+                    ActionState::Unconfirmed.as_str(),
+                    "send interrupted",
+                    now_ms,
+                );
+                self.store.update_action_state(
+                    ActionState::Sending.as_str(),
+                    Some("send interrupted"),
+                    &entry,
+                )?;
+                state = ActionState::Unconfirmed;
+            }
+            let Some(preview) = preview_from_record(&record) else {
+                let entry = log_entry_for_record(
+                    &record,
+                    &actors,
+                    ActionState::Unconfirmed,
+                    "read_back_failed",
+                    "unparseable action payload",
+                    now_ms,
+                );
+                self.store.append_action_log(&entry)?;
+                if let Some(updated) = self.store.get_action(&record.id)? {
+                    reconciled.push(updated);
+                }
+                continue;
+            };
+            match self.transport.read_effect_applied(&preview) {
+                Ok(true) => {
+                    let detail = "effect confirmed by read-back";
+                    let entry = log_entry_for_record(
+                        &record,
+                        &actors,
+                        ActionState::Confirmed,
+                        ActionState::Confirmed.as_str(),
+                        detail,
+                        now_ms,
+                    );
+                    self.store
+                        .update_action_state(state.as_str(), Some(detail), &entry)?;
+                }
+                Ok(false) => {
+                    let detail = "effect absent on read-back";
+                    let entry = log_entry_for_record(
+                        &record,
+                        &actors,
+                        ActionState::NotSent,
+                        ActionState::NotSent.as_str(),
+                        detail,
+                        now_ms,
+                    );
+                    self.store
+                        .update_action_state(state.as_str(), Some(detail), &entry)?;
+                }
+                Err(error) => {
+                    let entry = log_entry_for_record(
+                        &record,
+                        &actors,
+                        ActionState::Unconfirmed,
+                        "read_back_failed",
+                        &error.to_string(),
+                        now_ms,
+                    );
+                    self.store.append_action_log(&entry)?;
+                }
+            }
+            if let Some(updated) = self.store.get_action(&record.id)? {
+                reconciled.push(updated);
+            }
+        }
+        Ok(reconciled)
+    }
+
     fn authorize(
         &self,
         request: &ActionRequest,
@@ -512,6 +615,66 @@ fn event(
         grant_id: request.grant_id.clone(),
         detail: detail.to_owned(),
         created_at_ms: now,
+    }
+}
+
+fn log_entry_for_record(
+    record: &ActionRecord,
+    actors: &ActionActors,
+    state: ActionState,
+    kind: &str,
+    detail: &str,
+    now: i64,
+) -> NewActionLogEntry {
+    NewActionLogEntry {
+        action_id: record.id.clone(),
+        idempotency_key: record.idempotency_key.clone(),
+        event_kind: kind.to_owned(),
+        state: state.as_str().to_owned(),
+        initiator: actors.initiator.clone(),
+        agent: actors.agent.clone(),
+        executor: actors.executor.clone(),
+        account: actors.account.clone(),
+        grant_id: record.grant_id.clone(),
+        detail: detail.to_owned(),
+        created_at_ms: now,
+    }
+}
+
+fn preview_from_record(action: &ActionRecord) -> Option<ActionPreview> {
+    let payload: serde_json::Value = serde_json::from_str(&action.payload).ok()?;
+    let kind = ActionKind::parse(payload["kind"].as_str()?)?;
+    Some(ActionPreview {
+        action_kind: kind,
+        action_class: kind.class(),
+        target: ActionTarget {
+            repository: payload["repository"].as_str()?.to_owned(),
+            subject: payload["subject"].as_str()?.to_owned(),
+        },
+        expected_revision: payload["expected_revision"].as_str()?.to_owned(),
+        effect: payload["effect"].as_str()?.to_owned(),
+        cost: payload["cost"].as_str()?.to_owned(),
+        account: payload["account"]
+            .as_str()
+            .unwrap_or(&action.account)
+            .to_owned(),
+        idempotency_key: action.idempotency_key.clone(),
+    })
+}
+
+fn actors_from_record(action: &ActionRecord) -> ActionActors {
+    let payload: Option<serde_json::Value> = serde_json::from_str(&action.payload).ok();
+    let field = |name: &str| {
+        payload
+            .as_ref()
+            .and_then(|value| value[name].as_str())
+            .map(str::to_owned)
+    };
+    ActionActors {
+        initiator: field("initiator").unwrap_or_else(|| action.actor.clone()),
+        agent: field("agent"),
+        executor: field("executor").unwrap_or_else(|| "sup serve".to_owned()),
+        account: field("actor_account").unwrap_or_else(|| action.account.clone()),
     }
 }
 

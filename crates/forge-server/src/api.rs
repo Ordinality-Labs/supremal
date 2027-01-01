@@ -83,7 +83,11 @@ impl Server {
                 write!(token, "{byte:02x}").expect("write to String");
                 token
             });
-        drop(SqliteStore::open(db).map_err(io::Error::other)?);
+        let mut store = SqliteStore::open(db).map_err(io::Error::other)?;
+        if let Some(actions) = &actions {
+            actions.reconcile_stuck(&mut store, claims::now_ms())?;
+        }
+        drop(store);
         let state = Arc::new(State {
             host: addr.to_string(),
             origin: format!("http://{addr}"),

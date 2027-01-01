@@ -505,3 +505,63 @@ fn corrupt_cache_is_removed_and_recomputation_produces_the_same_result() {
         Err(RunnerStoreError::Domain(RunnerError::InvalidBlob))
     ));
 }
+
+#[test]
+fn backward_clock_jump_cannot_extend_runner_lease_renewal() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    runner(&mut store, "r1", TrustClass::Untrusted);
+    store.enqueue_runner_job(job("build", false)).unwrap();
+
+    let leased = store
+        .lease_runner_job("r1", 1_000, 100)
+        .unwrap()
+        .unwrap()
+        .lease
+        .unwrap();
+    assert_eq!(leased.expires_at_ms, 1_100);
+
+    // Advance watermark to 1_050 via normal renewal.
+    let renewed = store
+        .renew_runner_lease((&leased).into(), 1_050, 100)
+        .unwrap();
+    assert_eq!(renewed.expires_at_ms, 1_150);
+
+    // Wall clock jumps backward to 500; renewing with a larger duration must not
+    // extend the lease past its existing expiry.
+    let after_jump = store
+        .renew_runner_lease((&leased).into(), 500, 500)
+        .unwrap();
+    assert_eq!(after_jump.expires_at_ms, 1_150);
+}
+
+#[test]
+fn abnormal_forward_clock_jump_does_not_expire_active_runner_lease_spuriously() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    runner(&mut store, "r1", TrustClass::Untrusted);
+    store.enqueue_runner_job(job("build", false)).unwrap();
+
+    let leased = store
+        .lease_runner_job("r1", 1_000, 1_000)
+        .unwrap()
+        .unwrap()
+        .lease
+        .unwrap();
+    assert_eq!(leased.expires_at_ms, 2_000);
+
+    // Sudden 1-hour forward jump must not expire the active lease.
+    let jumped_now = 1_000 + 3_600_000;
+    store.expire_runner_leases(jumped_now).unwrap();
+    let job_after = store.get_runner_job("build").unwrap().unwrap();
+    assert_eq!(job_after.status, JobStatus::Leased);
+
+    // Runner can still append logs and renew during the forward jump.
+    store
+        .append_runner_log((&leased).into(), jumped_now, &log("still alive"))
+        .unwrap();
+    let renewed = store
+        .renew_runner_lease((&leased).into(), jumped_now, 1_000)
+        .unwrap();
+    assert!(renewed.expires_at_ms < jumped_now);
+}

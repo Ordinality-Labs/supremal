@@ -189,7 +189,14 @@ impl SqliteStore {
     }
 
     pub fn expire_runner_leases(&mut self, now_ms: u64) -> Result<()> {
-        expire_timed_out_leases(&self.conn, now_ms)
+        let tx = self.conn.transaction()?;
+        let sample = self.clock.advance_in_tx(&tx, sql_ms(now_ms)?)?;
+        let now_ms =
+            u64::try_from(sample.effective_ms).map_err(|_| RunnerError::InvalidDuration)?;
+        expire_timed_out_leases(&tx, now_ms)?;
+        tx.commit()?;
+        self.clock.commit_anchor(sample);
+        Ok(())
     }
 
     pub fn lease_runner_job(
@@ -199,6 +206,9 @@ impl SqliteStore {
         duration_ms: u64,
     ) -> Result<Option<RunnerJob>> {
         let tx = self.conn.transaction()?;
+        let sample = self.clock.advance_in_tx(&tx, sql_ms(now_ms)?)?;
+        let now_ms =
+            u64::try_from(sample.effective_ms).map_err(|_| RunnerError::InvalidDuration)?;
         let runner = get_runner(&tx, runner_id)?.ok_or(RunnerError::UnknownRunner)?;
         if runner.status != RunnerStatus::Approved {
             return Err(RunnerError::IneligibleRunner.into());
@@ -221,6 +231,7 @@ impl SqliteStore {
         };
         let Some(mut job) = candidate else {
             tx.commit()?;
+            self.clock.commit_anchor(sample);
             return Ok(None);
         };
         let expires_at_ms = lease_deadline(
@@ -244,6 +255,7 @@ impl SqliteStore {
             ],
         )?;
         tx.commit()?;
+        self.clock.commit_anchor(sample);
         job.status = JobStatus::Leased;
         job.current_fence = fence as u64;
         job.lease = Some(JobLease {
@@ -263,6 +275,9 @@ impl SqliteStore {
         duration_ms: u64,
     ) -> Result<JobLease> {
         let tx = self.conn.transaction()?;
+        let sample = self.clock.advance_in_tx(&tx, sql_ms(now_ms)?)?;
+        let now_ms =
+            u64::try_from(sample.effective_ms).map_err(|_| RunnerError::InvalidDuration)?;
         let (job, mut lease) = active_lease(&tx, claim, now_ms)?;
         let expires = lease_deadline(
             lease.leased_at_ms,
@@ -270,12 +285,17 @@ impl SqliteStore {
             duration_ms,
             job.spec.policy.effective.budget,
         )?;
-        lease.expires_at_ms = lease.expires_at_ms.max(expires);
+        lease.expires_at_ms = if sample.jumped_backward {
+            lease.expires_at_ms.min(expires)
+        } else {
+            lease.expires_at_ms.max(expires)
+        };
         tx.execute(
             "UPDATE runner_jobs SET expires_at_ms = ?1 WHERE id = ?2",
             (sql_ms(lease.expires_at_ms)?, claim.job_id),
         )?;
         tx.commit()?;
+        self.clock.commit_anchor(sample);
         Ok(lease)
     }
 
@@ -286,6 +306,9 @@ impl SqliteStore {
         chunk: &LogChunk,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
+        let sample = self.clock.advance_in_tx(&tx, sql_ms(now_ms)?)?;
+        let now_ms =
+            u64::try_from(sample.effective_ms).map_err(|_| RunnerError::InvalidDuration)?;
         active_lease(&tx, claim, now_ms)?;
         tx.execute(
             "INSERT INTO runner_job_logs (job_id, fence, stream, text) VALUES (?1, ?2, ?3, ?4)",
@@ -297,10 +320,14 @@ impl SqliteStore {
             ],
         )?;
         tx.commit()?;
+        self.clock.commit_anchor(sample);
         Ok(())
     }
 
     pub fn list_runner_logs(&self, claim: LeaseClaim<'_>, now_ms: u64) -> Result<Vec<LogChunk>> {
+        let sample = self.clock.read_clamped(&self.conn, sql_ms(now_ms)?)?;
+        let now_ms =
+            u64::try_from(sample.effective_ms).map_err(|_| RunnerError::InvalidDuration)?;
         active_lease(&self.conn, claim, now_ms)?;
         read_logs(&self.conn, claim.job_id, claim.fence)
     }
@@ -338,6 +365,9 @@ impl SqliteStore {
         use forge_core::runner::JobOutcome;
         let root = self.runner_blob_root();
         let tx = self.conn.transaction()?;
+        let sample = self.clock.advance_in_tx(&tx, sql_ms(now_ms)?)?;
+        let now_ms =
+            u64::try_from(sample.effective_ms).map_err(|_| RunnerError::InvalidDuration)?;
         let (mut job, lease) = active_lease(&tx, claim, now_ms)?;
         let blobs = IsolatedBlobStore::new(root, &job.spec, lease.fence);
         for artifact in &result.artifacts {
@@ -359,6 +389,7 @@ impl SqliteStore {
             ],
         )?;
         tx.commit()?;
+        self.clock.commit_anchor(sample);
         job.result = Some(result);
         Ok(job)
     }
@@ -374,6 +405,9 @@ impl SqliteStore {
                 StoreError::InvalidInput("runner blobs require a writer store".into()).into(),
             );
         }
+        let sample = self.clock.read_clamped(&self.conn, sql_ms(now_ms)?)?;
+        let now_ms =
+            u64::try_from(sample.effective_ms).map_err(|_| RunnerError::InvalidDuration)?;
         let (job, lease) = active_lease(&self.conn, claim, now_ms)?;
         Ok(IsolatedBlobStore::new(
             self.runner_blob_root(),

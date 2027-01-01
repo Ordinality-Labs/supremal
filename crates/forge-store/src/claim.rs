@@ -7,9 +7,10 @@ use forge_core::claim::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
+use crate::clock::{ClockGuard, DEFAULT_MAX_FORWARD_JUMP_MS};
 use crate::{SqliteStore, StoreError, automation::is_stopped};
 
-pub struct ClaimStore(Connection, PathBuf);
+pub struct ClaimStore(Connection, PathBuf, ClockGuard);
 
 #[derive(Debug)]
 pub enum ClaimError {
@@ -43,12 +44,19 @@ impl SqliteStore {
     pub fn open_claims(path: impl AsRef<Path>) -> Result<ClaimStore, StoreError> {
         Self::descriptor().validate()?;
         let path = path.as_ref();
-        Ok(ClaimStore(Self::open_transactional(path)?, path.to_owned()))
+        Ok(ClaimStore(
+            Self::open_transactional(path)?,
+            path.to_owned(),
+            ClockGuard::with_forward_jump_guard(DEFAULT_MAX_FORWARD_JUMP_MS),
+        ))
     }
 }
 
 impl ClaimStore {
-    fn write(&mut self) -> Result<Transaction<'_>, ClaimError> {
+    fn write_with_clock(
+        &mut self,
+        clock: impl FnOnce() -> i64,
+    ) -> Result<(Transaction<'_>, crate::clock::ClockSample), ClaimError> {
         let path = &self.1;
         let check = |conn: &Connection| {
             if is_stopped(conn, path).map_err(ClaimError::Store)? {
@@ -62,7 +70,11 @@ impl ClaimStore {
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         check(&tx)?;
-        Ok(tx)
+        let sample = self
+            .2
+            .advance_in_tx(&tx, clock())
+            .map_err(ClaimError::Store)?;
+        Ok((tx, sample))
     }
 
     pub fn issue_delegation(
@@ -71,8 +83,8 @@ impl ClaimStore {
         delegation: &Delegation,
         clock: impl FnOnce() -> i64,
     ) -> Result<DelegationRecord, ClaimError> {
-        let tx = self.write()?;
-        let now_ms = clock();
+        let (tx, sample) = self.write_with_clock(clock)?;
+        let now_ms = sample.effective_ms;
         delegation.validate_issue(issuer, now_ms)?;
         let mut delegation = delegation.clone();
         delegation.work.repository = delegation.work.normalized_repository();
@@ -87,6 +99,7 @@ impl ClaimStore {
             return Err(Refusal::DelegationExists.into());
         }
         tx.commit()?;
+        self.2.commit_anchor(sample);
         Ok(DelegationRecord {
             delegation,
             issued_by: issuer.name.to_owned(),
@@ -107,8 +120,8 @@ impl ClaimStore {
         ttl_ms: i64,
         clock: impl FnOnce() -> i64,
     ) -> Result<Claim, ClaimError> {
-        let tx = self.write()?;
-        let now = clock();
+        let (tx, sample) = self.write_with_clock(clock)?;
+        let now = sample.effective_ms;
         let expiry = lease_expiry(now, ttl_ms)?;
         actor.validate()?;
         if !work.valid() {
@@ -174,6 +187,7 @@ impl ClaimStore {
             )?;
         }
         tx.commit()?;
+        self.2.commit_anchor(sample);
         Ok(Claim {
             id,
             work,
@@ -192,8 +206,8 @@ impl ClaimStore {
         ttl_ms: i64,
         clock: impl FnOnce() -> i64,
     ) -> Result<Claim, ClaimError> {
-        let tx = self.write()?;
-        let now = clock();
+        let (tx, sample) = self.write_with_clock(clock)?;
+        let now = sample.effective_ms;
         let mut claim = active_claim(&tx, id, now)?;
         claim.require_owner(actor)?;
         let expiry = lease_expiry(now, ttl_ms)?;
@@ -203,13 +217,18 @@ impl ClaimStore {
         } else {
             expiry
         };
-        claim.expires_at_ms = claim.expires_at_ms.max(requested_expiry);
+        claim.expires_at_ms = if sample.jumped_backward {
+            claim.expires_at_ms.min(requested_expiry)
+        } else {
+            claim.expires_at_ms.max(requested_expiry)
+        };
         claim.heartbeat_at_ms = now;
         tx.execute(
             "UPDATE claims SET expires_at_ms = ?1, heartbeat_at_ms = ?2 WHERE id = ?3",
             params![claim.expires_at_ms, now, id],
         )?;
         tx.commit()?;
+        self.2.commit_anchor(sample);
         Ok(claim)
     }
 
@@ -219,14 +238,15 @@ impl ClaimStore {
         id: i64,
         clock: impl FnOnce() -> i64,
     ) -> Result<(), ClaimError> {
-        let tx = self.write()?;
-        let now = clock();
+        let (tx, sample) = self.write_with_clock(clock)?;
+        let now = sample.effective_ms;
         active_claim(&tx, id, now)?.require_owner(actor)?;
         tx.execute(
             "UPDATE claims SET expires_at_ms = ?1 WHERE id = ?2",
             params![now, id],
         )?;
         tx.commit()?;
+        self.2.commit_anchor(sample);
         Ok(())
     }
 
@@ -238,8 +258,8 @@ impl ClaimStore {
         clock: impl FnOnce() -> i64,
     ) -> Result<Claim, ClaimError> {
         human.require_human()?;
-        let tx = self.write()?;
-        let now = clock();
+        let (tx, sample) = self.write_with_clock(clock)?;
+        let now = sample.effective_ms;
         let mut claim = active_claim(&tx, id, now)?;
         claim.expires_at_ms = lease_expiry(now, ttl_ms)?;
         tx.execute(
@@ -259,6 +279,7 @@ impl ClaimStore {
             params![human.name, claim.expires_at_ms, now, id],
         )?;
         tx.commit()?;
+        self.2.commit_anchor(sample);
         claim.owner = human.name.to_owned();
         claim.owner_role = human.role;
         claim.delegation_id = None;
@@ -270,6 +291,7 @@ impl ClaimStore {
         if is_stopped(&self.0, &self.1)? {
             return Ok(Vec::new());
         }
+        let now_ms = self.2.read_clamped(&self.0, now_ms)?.effective_ms;
         let mut stmt = self.0.prepare(&format!(
             "{CLAIM_SELECT} WHERE expires_at_ms > ?1 ORDER BY id"
         ))?;
@@ -642,5 +664,61 @@ mod tests {
         ));
         store.release(owner, held[0].id, || 1).unwrap();
         assert!(store.claim(owner, &fourth, &id, 10, || 1).is_ok());
+    }
+
+    #[test]
+    fn backward_clock_jump_cannot_extend_heartbeat_expiry() {
+        let temp = TestDb::new("claim-backward-jump");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let owner = agent("a");
+        let work = work(Scope::Incident, "1");
+        let mut del = delegation(owner, &work, 1);
+        del.expires_at_ms = 10_000;
+        store.issue_delegation(HUMAN, &del, || 1_000).unwrap();
+
+        let claim = store.claim(owner, &work, &del.id, 100, || 1_000).unwrap();
+        assert_eq!(claim.expires_at_ms, 1_100);
+
+        // Advance watermark to 1_050 via heartbeat.
+        let renewed = store.heartbeat(owner, claim.id, 100, || 1_050).unwrap();
+        assert_eq!(renewed.expires_at_ms, 1_150);
+        assert_eq!(renewed.heartbeat_at_ms, 1_050);
+
+        // Host clock jumps backward to 500; heartbeat must not extend expiry
+        // even with a larger TTL, and heartbeat_at_ms stays monotonic.
+        let after_jump = store.heartbeat(owner, claim.id, 500, || 500).unwrap();
+        assert_eq!(after_jump.expires_at_ms, 1_150);
+        assert_eq!(after_jump.heartbeat_at_ms, 1_050);
+
+        // Listing at a jumped-back timestamp still evaluates against the watermark.
+        assert_eq!(store.list_claims(500).unwrap(), [after_jump]);
+    }
+
+    #[test]
+    fn abnormal_forward_clock_jump_does_not_expire_active_claims_spuriously() {
+        let temp = TestDb::new("claim-forward-jump");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let owner = agent("a");
+        let work = work(Scope::Incident, "1");
+        let mut del = delegation(owner, &work, 1);
+        del.expires_at_ms = 10_000_000;
+        store.issue_delegation(HUMAN, &del, || 1_000).unwrap();
+
+        let claim = store
+            .claim(owner, &work, &del.id, 30_000, || 1_000)
+            .unwrap();
+        assert_eq!(claim.expires_at_ms, 31_000);
+
+        // Sudden 1-hour forward jump well above DEFAULT_MAX_FORWARD_JUMP_MS.
+        let jumped_now = 1_000 + 3_600_000;
+        let active = store.list_claims(jumped_now).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, claim.id);
+
+        // Heartbeat during the forward jump still succeeds instead of refusing Inactive.
+        let renewed = store
+            .heartbeat(owner, claim.id, 30_000, || jumped_now)
+            .unwrap();
+        assert!(renewed.expires_at_ms < jumped_now);
     }
 }

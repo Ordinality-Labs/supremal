@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = RESERVATION_TTL_AND_CLOCK_SCHEMA_VERSION;
 
+pub const RESERVATION_TTL_AND_CLOCK_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -496,6 +497,29 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (23);
                 PRAGMA user_version = 23;",
+            )?;
+            tx.commit()
+        }
+        RESERVATION_TTL_AND_CLOCK_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            let has_expires_at: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('spending_jobs') WHERE name = 'expires_at_ms')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_expires_at {
+                tx.execute_batch("ALTER TABLE spending_jobs ADD COLUMN expires_at_ms INTEGER;")?;
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS spending_jobs_expiry ON spending_jobs (expires_at_ms)
+                    WHERE state = 'reserved';
+                 CREATE TABLE IF NOT EXISTS clock_watermark (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    high_water_ms INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT OR IGNORE INTO clock_watermark (singleton, high_water_ms) VALUES (1, 0);
+                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                 PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }
@@ -1210,6 +1234,56 @@ mod tests {
                 7
             );
         }
+        drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_adds_reservation_expiry_and_clock_watermark_with_backup() {
+        let db = crate::tests::temp_db("migration-twenty-four");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=HOSTED_REPOS_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO spending_jobs (
+                id, day, repository, provider, agent, account, state,
+                estimate_money, estimate_minutes, reserved_money, reserved_minutes
+             ) VALUES ('legacy-job', 1, 'org/repo', 'ci', 'bot', 'acct', 'reserved', 10, 5, 10, 5)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup = Connection::open(backup_path_for(&db, HOSTED_REPOS_SCHEMA_VERSION)).unwrap();
+        assert_eq!(
+            read_user_version(&backup).unwrap(),
+            HOSTED_REPOS_SCHEMA_VERSION
+        );
+        let watermark: i64 = store
+            .conn
+            .query_row(
+                "SELECT high_water_ms FROM clock_watermark WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(watermark, 0);
+        let expires: Option<i64> = store
+            .conn
+            .query_row(
+                "SELECT expires_at_ms FROM spending_jobs WHERE id = 'legacy-job'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(expires, None);
         drop((store, backup));
         crate::tests::cleanup(&db);
     }
