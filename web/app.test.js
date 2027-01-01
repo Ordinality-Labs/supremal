@@ -66,11 +66,29 @@ test("Trunk shows verdict glyphs with words, accessible history, breakages, and 
   assert.match(html, /aria-label="Recent commit history".*Commit <bdi dir="auto">6d3be48<\/bdi>: Fail.*Commit <bdi dir="auto">2871ffd<\/bdi>: Pass.*Commit <bdi dir="auto">ec4b281<\/bdi>: Not evaluated/s);
   assert.match(html, /class="history-visible" aria-hidden="true"><code><bdi dir="auto">6d3be48<\/bdi><\/code> × Fail<\/span>/);
   assert.match(html, /class="history-visible" aria-hidden="true"><code><bdi dir="auto">2871ffd<\/bdi><\/code> ✓ Pass<\/span>/);
-  assert.match(html, /Past breakages.*INC-31.*PR #201.*batch-68.*Batch ran check<\/dt><dd>Yes.*PR #206.*Resolved/s);
+  assert.match(html, /Past breakages.*INC-31.*PR #201.*batch-68.*Batch ran check<\/dt><dd>Yes.*PR #206.*<span class="status state-positive"><span aria-hidden="true">✓<\/span> <bdi dir="auto">Resolved<\/bdi><\/span>/s);
   assert.match(html, /Exposure report.*Skipped path patterns.*docs\/\*\*.*Documentation-only landing batches/s);
   for (const field of ["Account", "Repository", "Reason", "Age"]) {
     assert.equal(html.split(`<dt>${field}</dt>`).length - 1, 3);
   }
+});
+
+test("Past breakages maps known statuses to semantic badges and safely escapes unknown values", () => {
+  const breakage = status => ({ ...trunk.breakages[0], status });
+  const html = renderTrunk({
+    ...trunk,
+    breakages: [
+      breakage("Resolved"),
+      breakage("Open"),
+      breakage("Investigating"),
+      breakage("<img src=x onerror=1>\u202E"),
+    ],
+  }, now);
+  assert.match(html, /<span class="status state-positive"><span aria-hidden="true">✓<\/span> <bdi dir="auto">Resolved<\/bdi><\/span>/);
+  assert.match(html, /<span class="status state-negative"><span aria-hidden="true">×<\/span> <bdi dir="auto">Open<\/bdi><\/span>/);
+  assert.match(html, /<span class="status state-caution"><span aria-hidden="true">!<\/span> <bdi dir="auto">Investigating<\/bdi><\/span>/);
+  assert.match(html, /<span class="status state-neutral"><span aria-hidden="true">\?<\/span> <bdi dir="auto">&lt;img src=x onerror=1&gt;<span class="bidi-mark"/);
+  assert.doesNotMatch(html, /<img|\u202E/);
 });
 
 test("states distinguish no data, available partial data, and offline retry with or without data", () => {
@@ -227,6 +245,11 @@ test("both token themes meet AA for all used foregrounds and component boundarie
       }
       assert.ok(ratio("border", background) >= 3, `theme ${index}: border / ${background} = ${ratio("border", background)}`);
     }
+    for (const tone of ["accent", "positive", "negative", "caution", "neutral"]) {
+      const surface = `${tone}-surface`;
+      assert.ok(surface in colors, `theme ${index}: missing --${surface}`);
+      assert.ok(ratio(tone, surface) >= 4.5, `theme ${index}: ${tone} / ${surface} = ${ratio(tone, surface)}`);
+    }
   }
 });
 
@@ -253,7 +276,9 @@ test("view landmarks, section headings, live regions and accessibility styles ar
   assert.match(css, /:focus-visible\s*\{\s*outline:/);
   assert.match(css, /prefers-reduced-motion: reduce.*animation: none.*transition: none.*scroll-behavior: auto/s);
   assert.match(css, /prefers-contrast: more.*outline-width: 4px/s);
+  assert.match(css, /prefers-contrast: more[^}]*\{[^@]*\.status,\s*\.review-badge[^@]*\.history-mark/s);
   assert.match(css, /forced-colors: active.*outline-color: Highlight.*CanvasText.*ButtonBorder/s);
+  assert.match(css, /forced-colors: active[^@]*\.status,\s*\.review-badge[^@]*\.history-mark/s);
 });
 
 function keyboardFixture(t, views = { landing, trunk }) {

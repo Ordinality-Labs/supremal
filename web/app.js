@@ -19,6 +19,17 @@ const VERDICTS = new Map([
   ["fail", ["fail", "×", "negative"]],
   ["not_evaluated", ["notEvaluated", "–", "neutral"]],
 ]);
+const BREAKAGE_STATUSES = new Map([
+  ["resolved", ["✓", "positive"]],
+  ["repaired", ["✓", "positive"]],
+  ["fixed", ["✓", "positive"]],
+  ["open", ["×", "negative"]],
+  ["broken", ["×", "negative"]],
+  ["active", ["×", "negative"]],
+  ["mitigated", ["!", "caution"]],
+  ["investigating", ["!", "caution"]],
+  ["pending", ["!", "caution"]],
+]);
 const SECTIONS = [
   ["trunkState", "openIncident", "changes"],
   ["verdicts", "breakages", "exposure"],
@@ -82,6 +93,12 @@ function label([key, glyph, tone]) {
 
 function verdict(value) {
   return VERDICTS.get(value) ?? VERDICTS.get("unknown");
+}
+
+function breakageStatus(value) {
+  const key = typeof value === "string" ? value.trim().toLowerCase() : "";
+  const [glyph, tone] = BREAKAGE_STATUSES.get(key) ?? ["?", "neutral"];
+  return `<span class="status state-${tone}"><span aria-hidden="true">${glyph}</span> ${safeText(value)}</span>`;
 }
 
 function fields(entries) {
@@ -188,7 +205,7 @@ function renderTrunk(data, now = Date.now(), options) {
     <h3>${t("incidentHeading", { id: safeText(entry.id) })}</h3>${fields([
       ["check", safeText(entry.check)], ["culprit", code(entry.culprit_landing)],
       ["batch", code(entry.batch)], ["batchRan", batchRan(entry.batch_ran_check)],
-      ["repairingChange", code(entry.repairing_change)], ["status", safeText(entry.status)],
+      ["repairingChange", code(entry.repairing_change)], ["status", breakageStatus(entry.status)],
       ...sourceFields(entry),
     ])}`, "noBreakages") +
   renderList("exposure", data.exposure, entry => `
