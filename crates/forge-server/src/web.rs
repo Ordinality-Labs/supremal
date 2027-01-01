@@ -5,11 +5,19 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use forge_core::diff::{DiffLimits, DiffMode};
+use forge_core::review::{ReviewAccount, ReviewTarget};
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
+use forge_git::diff::{compare_revisions, compare_since_last_review, read_derived_config};
+use forge_store::SqliteStore;
+use forge_store::review::{
+    review_checkpoint_json, review_diff_json, review_draft_json, review_item_json,
+};
 use serde_json::{Value, json};
 
 mod redaction;
-use crate::api::http::{self, Query, Request};
+use crate::api::actions::{ActionIdentity, Actions};
+use crate::api::http::{self, Fault, Query, Request};
 use crate::hosted_repo;
 mod snapshot;
 #[cfg(test)]
@@ -258,6 +266,8 @@ pub struct WebServer {
     session_token: String,
     session_cookie_name: String,
     database: Option<PathBuf>,
+    static_reviews: bool,
+    actions: Option<Actions>,
     landing: String,
     trunk: String,
     diff: String,
@@ -266,14 +276,52 @@ pub struct WebServer {
 
 impl WebServer {
     pub fn bind(port: u16, views: &Views) -> io::Result<Self> {
-        Self::start(port, views, None)
+        Self::start(port, views, None, true, None)
     }
 
     pub fn bind_with_repositories(port: u16, views: &Views, database: &Path) -> io::Result<Self> {
-        Self::start(port, views, Some(database.to_owned()))
+        let static_reviews = views.diff.is_some();
+        Self::start(port, views, Some(database.to_owned()), static_reviews, None)
     }
 
-    fn start(port: u16, views: &Views, database: Option<PathBuf>) -> io::Result<Self> {
+    pub fn bind_snapshot_with_repositories(
+        port: u16,
+        views: &Views,
+        database: &Path,
+    ) -> io::Result<Self> {
+        Self::start(port, views, Some(database.to_owned()), true, None)
+    }
+
+    pub fn bind_with_actions(
+        port: u16,
+        views: &Views,
+        database: &Path,
+        identity: ActionIdentity,
+    ) -> io::Result<Self> {
+        let actions = Actions::github(identity, database)?;
+        let static_reviews = views.diff.is_some();
+        Self::start(
+            port,
+            views,
+            Some(database.to_owned()),
+            static_reviews,
+            Some(actions),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_actions(mut self, actions: Actions) -> Self {
+        self.actions = Some(actions);
+        self
+    }
+
+    fn start(
+        port: u16,
+        views: &Views,
+        database: Option<PathBuf>,
+        static_reviews: bool,
+        actions: Option<Actions>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         let address = listener.local_addr()?;
         let host = address.to_string();
@@ -289,6 +337,8 @@ impl WebServer {
             session_token,
             session_cookie_name,
             database,
+            static_reviews,
+            actions,
             landing: payload["landing"].to_string(),
             trunk: payload["trunk"].to_string(),
             diff: payload["diff"].to_string(),
@@ -322,6 +372,45 @@ impl WebServer {
                         .target
                         .split_once('?')
                         .unwrap_or((&request.target, ""));
+                    if path == "/api/v1/actions" && request.method == "POST" {
+                        let result = match &self.database {
+                            Some(db) => crate::api::actions::submit_with(
+                                self.actions.as_ref(),
+                                db,
+                                &request,
+                                &mut stream,
+                                buffered,
+                            ),
+                            None => Err(Fault::new(
+                                403,
+                                "actions_disabled",
+                                "no action identity configured for this session",
+                            )),
+                        };
+                        return match result {
+                            Ok((status, value)) => self.write_json(&mut stream, status, &value),
+                            Err(error) => self.write_json(&mut stream, error.status, &error.json()),
+                        };
+                    }
+                    if let Some(db) = &self.database
+                        && !self.static_reviews
+                        && request.method == "GET"
+                        && path == "/api/v1/views/reviews"
+                    {
+                        return match live_reviews_json(db, self.actions.is_some()) {
+                            Ok(value) => self.write_json(&mut stream, 200, &value),
+                            Err(error) => self.write_json(&mut stream, error.status, &error.json()),
+                        };
+                    }
+                    if request.method == "GET" && path == "/api/v1/views/reviews/diff" {
+                        let result = Query::parse(query).and_then(|params| {
+                            live_review_diff_json(self.database.as_deref(), &params)
+                        });
+                        return match result {
+                            Ok(value) => self.write_json(&mut stream, 200, &value),
+                            Err(error) => self.write_json(&mut stream, error.status, &error.json()),
+                        };
+                    }
                     if let Some(db) = &self.database
                         && let Some(route) = hosted_repo::route(&request.method, path)
                     {
@@ -362,6 +451,28 @@ impl WebServer {
             )?;
         }
         stream.write_all(b"\r\n")?;
+        stream.write_all(body.as_bytes())
+    }
+
+    fn write_json(&self, stream: &mut TcpStream, status: u16, value: &Value) -> io::Result<()> {
+        let body = value.to_string();
+        let reason = match status {
+            200 => "200 OK",
+            201 => "201 Created",
+            400 => "400 Bad Request",
+            401 => "401 Unauthorized",
+            403 => "403 Forbidden",
+            404 => "404 Not Found",
+            405 => "405 Method Not Allowed",
+            409 => "409 Conflict",
+            503 => "503 Service Unavailable",
+            _ => "500 Internal Server Error",
+        };
+        write!(
+            stream,
+            "HTTP/1.1 {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nContent-Security-Policy: {CSP}\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            body.len()
+        )?;
         stream.write_all(body.as_bytes())
     }
 
@@ -477,3 +588,130 @@ const UNAUTHORIZED: Response<'static> = (
     "Open the Supremal URL printed at startup.",
     false,
 );
+
+fn live_reviews_json(db: &Path, actions_enabled: bool) -> http::Result<Value> {
+    if !db.exists() {
+        return Ok(redaction::redacted(json!({
+            "mode": "live",
+            "actions_enabled": actions_enabled,
+            "items": [],
+            "checkpoints": [],
+            "drafts": [],
+        })));
+    }
+    let store = SqliteStore::open_readonly(db).map_err(Fault::store)?;
+    let items: Vec<Value> = store
+        .list_review_items()
+        .map_err(Fault::store)?
+        .iter()
+        .map(review_item_json)
+        .collect();
+    let checkpoints: Vec<Value> = store
+        .list_review_checkpoints()
+        .map_err(Fault::store)?
+        .iter()
+        .map(review_checkpoint_json)
+        .collect();
+    let drafts: Vec<Value> = store
+        .list_review_drafts()
+        .map_err(Fault::store)?
+        .iter()
+        .map(review_draft_json)
+        .collect();
+    Ok(redaction::redacted(json!({
+        "mode": "live",
+        "actions_enabled": actions_enabled,
+        "items": items,
+        "checkpoints": checkpoints,
+        "drafts": drafts,
+    })))
+}
+
+fn live_review_diff_json(db: Option<&Path>, params: &Query) -> http::Result<Value> {
+    params.only(&[
+        "provider",
+        "instance",
+        "account",
+        "repository",
+        "change",
+        "base",
+        "head",
+        "repo_path",
+        "since_base",
+        "since_head",
+        "mode",
+    ])?;
+    let base = params
+        .get("base")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| Fault::bad_request("base revision is required"))?;
+    let head = params
+        .get("head")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| Fault::bad_request("head revision is required"))?;
+    let mode = match params.get("mode") {
+        None | Some("unified") => DiffMode::Unified,
+        Some("split") => DiffMode::Split,
+        Some(_) => return Err(Fault::bad_request("invalid diff mode")),
+    };
+    let repo_path = Path::new(params.get("repo_path").unwrap_or("."));
+    let mut since = match (params.get("since_base"), params.get("since_head")) {
+        (Some(old_base), Some(old_head))
+            if !old_base.trim().is_empty() && !old_head.trim().is_empty() =>
+        {
+            Some((old_base.to_owned(), old_head.to_owned()))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(Fault::bad_request(
+                "since_base and since_head must both be provided",
+            ));
+        }
+    };
+    let mut anchors = Vec::new();
+    if let (
+        Some(db),
+        Some(provider),
+        Some(instance),
+        Some(account),
+        Some(repository),
+        Some(change),
+    ) = (
+        db.filter(|path| path.exists()),
+        params.get("provider"),
+        params.get("instance"),
+        params.get("account"),
+        params.get("repository"),
+        params.get("change"),
+    ) {
+        let target = ReviewTarget {
+            source: ReviewAccount {
+                provider: provider.to_owned(),
+                instance: instance.to_owned(),
+                account: account.to_owned(),
+            },
+            repository: repository.to_owned(),
+            change: change.to_owned(),
+        };
+        let store = SqliteStore::open_readonly(db).map_err(Fault::store)?;
+        if since.is_none()
+            && let Some(checkpoint) = store.get_review_checkpoint(&target).map_err(Fault::store)?
+        {
+            since = Some((checkpoint.base_rev, checkpoint.head_rev));
+        }
+        anchors = store
+            .list_review_comment_anchors(&target)
+            .map_err(Fault::store)?;
+    }
+    let limits = DiffLimits::default();
+    let derived = read_derived_config(repo_path, base)
+        .map_err(|_| Fault::bad_request("could not read repository diff configuration"))?;
+    let review = match since.as_ref() {
+        Some((old_base, old_head)) => compare_since_last_review(
+            repo_path, old_base, old_head, base, head, &derived, &limits, &anchors,
+        ),
+        None => compare_revisions(repo_path, base, head, &derived, &limits, &anchors),
+    }
+    .map_err(|_| Fault::bad_request("could not compute review diff"))?;
+    Ok(redaction::redacted(review_diff_json(&review, mode)))
+}

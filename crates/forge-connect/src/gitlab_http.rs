@@ -14,6 +14,14 @@ pub struct GitLabHttpResponse {
 
 pub trait GitLabHttpTransport {
     fn get(&mut self, url: &str) -> Result<GitLabHttpResponse, TransportError>;
+
+    fn post(&mut self, _url: &str, _body: &str) -> Result<GitLabHttpResponse, TransportError> {
+        Err(failed("POST requests are not supported by this transport"))
+    }
+
+    fn put(&mut self, _url: &str, _body: &str) -> Result<GitLabHttpResponse, TransportError> {
+        Err(failed("PUT requests are not supported by this transport"))
+    }
 }
 
 pub struct CurlGitLabTransport {
@@ -32,29 +40,40 @@ impl CurlGitLabTransport {
         }
         Ok(Self { token })
     }
-}
 
-impl GitLabHttpTransport for CurlGitLabTransport {
-    fn get(&mut self, url: &str) -> Result<GitLabHttpResponse, TransportError> {
-        let mut child = Command::new("curl")
-            .args([
-                "--disable",
-                "--silent",
-                "--globoff",
-                "--proto",
-                "=http,https",
-                "--connect-timeout",
-                "5",
-                "--max-time",
-                "30",
-                "--include",
-                "--suppress-connect-headers",
-                "-K",
-                "-",
-                "--header",
-                "Accept: application/json",
-                "--url",
-            ])
+    fn request(
+        &mut self,
+        method: &str,
+        url: &str,
+        body: Option<&str>,
+    ) -> Result<GitLabHttpResponse, TransportError> {
+        let mut command = Command::new("curl");
+        command.args([
+            "--disable",
+            "--silent",
+            "--globoff",
+            "--proto",
+            "=http,https",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "30",
+            "--include",
+            "--suppress-connect-headers",
+            "-X",
+            method,
+            "-K",
+            "-",
+            "--header",
+            "Accept: application/json",
+        ]);
+        if let Some(payload) = body {
+            command
+                .args(["--header", "Content-Type: application/json", "--data-raw"])
+                .arg(payload);
+        }
+        let mut child = command
+            .arg("--url")
             .arg(url)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -86,6 +105,20 @@ impl GitLabHttpTransport for CurlGitLabTransport {
         }
         config?;
         parse_response(&output.stdout)
+    }
+}
+
+impl GitLabHttpTransport for CurlGitLabTransport {
+    fn get(&mut self, url: &str) -> Result<GitLabHttpResponse, TransportError> {
+        self.request("GET", url, None)
+    }
+
+    fn post(&mut self, url: &str, body: &str) -> Result<GitLabHttpResponse, TransportError> {
+        self.request("POST", url, Some(body))
+    }
+
+    fn put(&mut self, url: &str, body: &str) -> Result<GitLabHttpResponse, TransportError> {
+        self.request("PUT", url, Some(body))
     }
 }
 

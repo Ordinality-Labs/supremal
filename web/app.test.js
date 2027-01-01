@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, buildReviewActionPayload, reviewDiffUrl, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -763,4 +763,94 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     t.diagnostic(`${name} DOM projection p95: ${p95.toFixed(1)} ms`);
     assert.ok(p95 < 1000);
   }
+});
+
+test("Reviews renders live inbox, loads on-demand diff with comments, and submits review actions", async () => {
+  const emptyRoot = dom.createElement("main");
+  renderReviews(emptyRoot, { mode: "live", items: [], checkpoints: [], drafts: [] });
+  assert.match(emptyRoot.textContent, /Review inbox.*No synced review items/s);
+
+  const item = {
+    id: "org/repo#42",
+    provider: "github",
+    instance: "github.com",
+    account: "alice",
+    repository: "org/repo",
+    change: "42",
+    title: "Refactor <review> diff",
+    next_action: "decide",
+    host_says: { approval_state: "review_required" },
+    supremal_saw: { revision: "head2", trunk: "base2", observed_at_ms: 1000 },
+    allowed_now: ["comment", "approve_review", "resolve_thread"],
+    context_only: [{ provider: "gitlab", instance: "gitlab.com", repository: "org/repo", change: "42", reviewer: "bob", decision: "approved" }],
+  };
+  assert.match(reviewDiffUrl(item), /^\/api\/v1\/views\/reviews\/diff\?.*provider=github.*base=base2.*head=head2/);
+  assert.deepEqual(
+    buildReviewActionPayload(item, { kind: "comment", body: "  Looks great!  ", grant_id: "g1" }),
+    {
+      kind: "comment",
+      provider: "github",
+      instance: "github.com",
+      repository: "org/repo",
+      change: "42",
+      expected_revision: "head2",
+      body: "Looks great!",
+      grant_id: "g1",
+    },
+  );
+
+  const requests = [];
+  const mockDiff = comparison(
+    [textFile("src/lib.rs", [{ kind: "added", new_line: 4, text: "feature_b" }])],
+    {
+      compared_against_rev: "head1",
+      trunk_changes_removed: true,
+      comments: [
+        { id: "c1", author: "bob", body: "Inline comment", placement: { kind: "current", path: "src/lib.rs", side: "new", line: 4 } },
+        { id: "c2", author: "carol", body: "Old comment", placement: { kind: "outdated", original_revision: "head1", original_path: "src/lib.rs", original_line: 2, reason: "line removed" } },
+      ],
+    },
+  );
+  const mockFetch = async (url, init) => {
+    requests.push({ url, init });
+    if (url.startsWith("/api/v1/views/reviews/diff")) {
+      return { ok: true, json: async () => mockDiff };
+    }
+    if (url === "/api/v1/actions") {
+      return { ok: true, json: async () => ({ ok: true, data: { state: "confirmed" } }) };
+    }
+    return { ok: false, json: async () => ({ error: { message: "unexpected" } }) };
+  };
+
+  const root = dom.createElement("main");
+  renderReviews(root, { mode: "live", actions_enabled: true, items: [item], checkpoints: [], drafts: [] }, { fetch: mockFetch });
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.match(root.textContent, /Refactor <review> diff/);
+  assert.match(root.textContent, /Next: decide/);
+  assert.match(root.textContent, /Host approval: review_required/);
+  assert.match(root.textContent, /Context-only approvals \(other accounts\): 1/);
+  assert.match(root.textContent, /Changes since last review · trunk changes removed/);
+  assert.match(root.textContent, /bob: Inline comment/);
+  assert.match(root.textContent, /carol: Old comment/);
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].url, /^\/api\/v1\/views\/reviews\/diff\?/);
+
+  const form = withClass(root, "review-action-form")[0];
+  const textarea = nodes(form).find(el => el.name === "body");
+  textarea.value = "Approved after rebase";
+  let prevented = false;
+  form.onsubmit({ preventDefault() { prevented = true; } });
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(prevented, true);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].url, "/api/v1/actions");
+  assert.equal(requests[1].init.method, "POST");
+  assert.ok(requests[1].init.headers["Idempotency-Key"].startsWith("web-review-"));
+  const sent = JSON.parse(requests[1].init.body);
+  assert.equal(sent.kind, "comment");
+  assert.equal(sent.body, "Approved after rebase");
+  assert.equal(sent.expected_revision, "head2");
+  assert.match(root.textContent, /Review action confirmed \(confirmed\)\./);
 });

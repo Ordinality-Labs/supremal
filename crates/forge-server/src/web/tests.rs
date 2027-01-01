@@ -450,3 +450,307 @@ fn builds_and_serializes_200_rows_under_budget() {
         "200-row build and serialization p95: {p95:?}"
     );
 }
+
+#[test]
+fn live_reviews_diff_and_actions_respect_session_auth_and_static_fallback() {
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use forge_connect::TransportError;
+    use forge_connect::action::{ActionTransport, Dispatch};
+    use forge_connect::review::{ReviewAction, ReviewTransport};
+    use forge_core::action::{ActionClass, ActionKind, ActionPreview, ActorRole, Grant};
+    use forge_core::diff::{CommentAnchor, CommentSide};
+    use forge_core::review::{
+        AllowedNow, FourFacts, HostSays, ProofVerifies, ReviewInboxItem, ReviewItemKind,
+        SupremalSaw,
+    };
+    use forge_store::review::ReviewCheckpoint;
+
+    struct DummyActionTransport;
+    impl ActionTransport for DummyActionTransport {
+        fn read_revision(&self, _: &str, _: &str) -> Result<String, TransportError> {
+            Ok("head".into())
+        }
+        fn permission_allowed(&self, _: &ActionPreview) -> Result<bool, TransportError> {
+            Ok(true)
+        }
+        fn read_effect_applied(&self, _: &ActionPreview) -> Result<bool, TransportError> {
+            Ok(false)
+        }
+        fn send(&self, _: &ActionPreview, _: Dispatch<'_>) -> Result<String, TransportError> {
+            Ok("ok".into())
+        }
+    }
+
+    struct MockReviewTransport {
+        account: ReviewAccount,
+        expected_head: String,
+        sends: Arc<AtomicUsize>,
+    }
+    impl ReviewTransport for MockReviewTransport {
+        fn account(&self) -> &ReviewAccount {
+            &self.account
+        }
+        fn read_revision(&self, _: &ReviewTarget) -> Result<String, TransportError> {
+            Ok(self.expected_head.clone())
+        }
+        fn permission_allowed(
+            &self,
+            _: &ReviewTarget,
+            _: &ReviewAction,
+        ) -> Result<bool, TransportError> {
+            Ok(true)
+        }
+        fn read_effect_applied(
+            &self,
+            _: &ReviewTarget,
+            _: &ReviewAction,
+            _: &ActionPreview,
+        ) -> Result<bool, TransportError> {
+            Ok(false)
+        }
+        fn send(
+            &self,
+            _: &ReviewTarget,
+            _: &ReviewAction,
+            _: &ActionPreview,
+            _: Dispatch<'_>,
+        ) -> Result<String, TransportError> {
+            self.sends.fetch_add(1, Ordering::Relaxed);
+            Ok("posted".into())
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("sup-web-live-reviews-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(repo.join("lib.rs"), "a\nb\nc\nd\n").unwrap();
+    git(&["add", "lib.rs"]);
+    git(&["commit", "-m", "init"]);
+    let base1 = git(&["rev-parse", "HEAD"]);
+
+    git(&["checkout", "-b", "feat1"]);
+    std::fs::write(repo.join("lib.rs"), "a\nb\nfeat_one\nc\nd\n").unwrap();
+    git(&["commit", "-am", "feat1"]);
+    let head1 = git(&["rev-parse", "HEAD"]);
+
+    git(&["checkout", "main"]);
+    std::fs::write(repo.join("lib.rs"), "trunk_top\na\nb\nc\nd\n").unwrap();
+    git(&["commit", "-am", "trunk"]);
+    let base2 = git(&["rev-parse", "HEAD"]);
+
+    git(&["checkout", "-b", "feat2"]);
+    std::fs::write(
+        repo.join("lib.rs"),
+        "trunk_top\na\nb\nfeat_one\nc\nfeat_two\nd\n",
+    )
+    .unwrap();
+    git(&["commit", "-am", "feat2"]);
+    let head2 = git(&["rev-parse", "HEAD"]);
+
+    let db = root.join("sup.db");
+    let account = ReviewAccount {
+        provider: "github".into(),
+        instance: "github.com".into(),
+        account: "alice".into(),
+    };
+    let target = ReviewTarget {
+        source: account.clone(),
+        repository: "org/repo".into(),
+        change: "42".into(),
+    };
+    let mut store = SqliteStore::open(&db).unwrap();
+    store
+        .replace_review_items(
+            &account,
+            &[ReviewInboxItem {
+                id: "org/repo#42".into(),
+                target: target.clone(),
+                title: "Refactor review diff".into(),
+                kind: ReviewItemKind::ReviewRequest,
+                facts: FourFacts {
+                    host_says: HostSays {
+                        approval_state: Some("review_required".into()),
+                        approval_rules: Some("github_branch_protection".into()),
+                    },
+                    supremal_saw: SupremalSaw {
+                        revision: head2.clone(),
+                        trunk: Some(base2.clone()),
+                        rehearsal: None,
+                        observed_at_ms: 1000,
+                    },
+                    proof_verifies: ProofVerifies::NotRequired,
+                    allowed_now: AllowedNow {
+                        actions: vec![ActionKind::Comment, ActionKind::ApproveReview],
+                    },
+                },
+                approvals: vec![],
+            }],
+        )
+        .unwrap();
+    store
+        .save_review_checkpoint(&ReviewCheckpoint {
+            target: target.clone(),
+            base_rev: base1.clone(),
+            head_rev: head1.clone(),
+            updated_at_ms: 500,
+        })
+        .unwrap();
+    store
+        .save_review_comment_anchor(
+            &target,
+            &CommentAnchor {
+                id: "c1".into(),
+                author: "bob".into(),
+                revision: head1.clone(),
+                path: "lib.rs".into(),
+                side: CommentSide::New,
+                line: 3,
+                target_line: "feat_one".into(),
+                context_before: vec!["b".into()],
+                context_after: vec!["c".into()],
+                body: "Nice work on feat_one".into(),
+            },
+        )
+        .unwrap();
+    forge_connect::action::ActionPipeline::new(&mut store, &DummyActionTransport)
+        .create_grant(
+            &Grant {
+                id: "web-grant".into(),
+                actor: "alice".into(),
+                repository: json!(["github", "github.com", "org/repo"]).to_string(),
+                max_class: ActionClass::A2,
+                kinds: vec![ActionKind::Comment, ActionKind::ApproveReview],
+                expires_at_ms: i64::MAX,
+                rate_limit_count: 10,
+                rate_limit_window_ms: 60_000,
+                issued_by: "alice".into(),
+                issued_by_role: ActorRole::Human,
+            },
+            crate::claims::now_ms(),
+        )
+        .unwrap();
+    drop(store);
+
+    let sends = Arc::new(AtomicUsize::new(0));
+    let server = WebServer::bind_with_repositories(0, &Views::default(), &db)
+        .unwrap()
+        .with_actions(
+            Actions::new(
+                ActionIdentity {
+                    actor: "alice".into(),
+                    account: account.account.clone(),
+                },
+                Box::new(DummyActionTransport),
+            )
+            .with_review_transport(Box::new(MockReviewTransport {
+                account: account.clone(),
+                expected_head: head2.clone(),
+                sends: Arc::clone(&sends),
+            })),
+        );
+    let auth = format!(
+        "Cookie: {}={}\r\n",
+        server.session_cookie_name,
+        server.session_token()
+    );
+
+    // Unauthenticated live reviews fails with 401
+    assert!(request(&server, "/api/v1/views/reviews", "").starts_with("HTTP/1.1 401"));
+
+    // Authenticated live reviews returns synced items and checkpoints with CSP
+    let resp = request(&server, "/api/v1/views/reviews", &auth);
+    let (headers, body) = resp.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(headers.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+    let live: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(live["mode"], "live");
+    assert_eq!(live["actions_enabled"], true);
+    assert_eq!(live["items"].as_array().unwrap().len(), 1);
+    assert_eq!(live["items"][0]["title"], "Refactor review diff");
+    assert_eq!(live["checkpoints"].as_array().unwrap().len(), 1);
+
+    // On-demand cross-rebase diff uses stored checkpoint and relocates anchor
+    let diff_path = format!(
+        "/api/v1/views/reviews/diff?provider=github&instance=github.com&account=alice&repository=org%2Frepo&change=42&base={base2}&head={head2}&repo_path={}",
+        repo.to_str().unwrap().replace('/', "%2F")
+    );
+    let diff_resp = request(&server, &diff_path, &auth);
+    let (diff_headers, diff_body) = diff_resp.split_once("\r\n\r\n").unwrap();
+    assert!(
+        diff_headers.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{diff_resp}"
+    );
+    let diff_json: Value = serde_json::from_str(diff_body).unwrap();
+    assert_eq!(diff_json["compared_against_rev"], head1);
+    assert_eq!(diff_json["trunk_changes_removed"], true);
+    assert_eq!(diff_json["comments"][0]["id"], "c1");
+    assert_eq!(diff_json["comments"][0]["placement"]["kind"], "current");
+    assert_eq!(diff_json["comments"][0]["placement"]["line"], 4);
+
+    // POST /api/v1/actions executes review comment and enforces Origin check
+    let action_body = json!({
+        "kind": "comment",
+        "repository": "org/repo",
+        "change": "42",
+        "expected_revision": head2,
+        "body": "Ship it!",
+        "grant_id": "web-grant"
+    })
+    .to_string();
+    let action_headers = format!(
+        "{auth}Idempotency-Key: web-action-1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        action_body.len()
+    );
+    let bad_origin = format!("{action_headers}Origin: http://evil.example\r\n");
+    assert!(
+        web_request(
+            &server,
+            "POST",
+            "/api/v1/actions",
+            &bad_origin,
+            &action_body
+        )
+        .starts_with("HTTP/1.1 403")
+    );
+    let ok_action = web_request(
+        &server,
+        "POST",
+        "/api/v1/actions",
+        &action_headers,
+        &action_body,
+    );
+    assert!(ok_action.starts_with("HTTP/1.1 200 OK\r\n"), "{ok_action}");
+    assert_eq!(sends.load(Ordering::Relaxed), 1);
+
+    // Static snapshot mode still serves static diff even when a database is present
+    let static_server =
+        WebServer::bind_snapshot_with_repositories(0, &Views::default(), &db).unwrap();
+    let static_auth = format!(
+        "Authorization: Bearer {}\r\n",
+        static_server.session_token()
+    );
+    let static_resp = request(&static_server, "/api/v1/views/reviews", &static_auth);
+    let (_, static_body) = static_resp.split_once("\r\n\r\n").unwrap();
+    assert_eq!(static_body, "null");
+
+    std::fs::remove_dir_all(&root).unwrap();
+}

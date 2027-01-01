@@ -818,3 +818,196 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+fn review_actions_execute_through_api_with_grants_idempotency_and_revision_checks() {
+    use forge_connect::review::{ReviewAction, ReviewTransport};
+
+    struct DummyActionTransport;
+    impl ActionTransport for DummyActionTransport {
+        fn read_revision(&self, _: &str, _: &str) -> std::result::Result<String, TransportError> {
+            Ok("head".into())
+        }
+        fn permission_allowed(
+            &self,
+            _: &ActionPreview,
+        ) -> std::result::Result<bool, TransportError> {
+            Ok(true)
+        }
+        fn read_effect_applied(
+            &self,
+            _: &ActionPreview,
+        ) -> std::result::Result<bool, TransportError> {
+            Ok(false)
+        }
+        fn send(
+            &self,
+            _: &ActionPreview,
+            _: Dispatch<'_>,
+        ) -> std::result::Result<String, TransportError> {
+            Ok("ok".into())
+        }
+    }
+
+    struct MockReviewTransport {
+        account: ReviewAccount,
+        sends: Arc<AtomicUsize>,
+    }
+    impl ReviewTransport for MockReviewTransport {
+        fn account(&self) -> &ReviewAccount {
+            &self.account
+        }
+        fn read_revision(&self, _: &ReviewTarget) -> std::result::Result<String, TransportError> {
+            Ok("rev-current".into())
+        }
+        fn permission_allowed(
+            &self,
+            _: &ReviewTarget,
+            _: &ReviewAction,
+        ) -> std::result::Result<bool, TransportError> {
+            Ok(true)
+        }
+        fn read_effect_applied(
+            &self,
+            _: &ReviewTarget,
+            _: &ReviewAction,
+            _: &ActionPreview,
+        ) -> std::result::Result<bool, TransportError> {
+            Ok(false)
+        }
+        fn send(
+            &self,
+            _: &ReviewTarget,
+            _: &ReviewAction,
+            _: &ActionPreview,
+            _: Dispatch<'_>,
+        ) -> std::result::Result<String, TransportError> {
+            self.sends.fetch_add(1, Ordering::Relaxed);
+            Ok("review-confirmed".into())
+        }
+    }
+
+    let db = Database::new();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let account = ReviewAccount {
+        provider: "github".into(),
+        instance: "github.com".into(),
+        account: "github:github.com:42".into(),
+    };
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(
+            actions::Actions::new(
+                ActionIdentity {
+                    actor: "alice".into(),
+                    account: account.account.clone(),
+                },
+                Box::new(DummyActionTransport),
+            )
+            .with_review_transport(Box::new(MockReviewTransport {
+                account: account.clone(),
+                sends: Arc::clone(&sends),
+            })),
+        ),
+    )
+    .unwrap();
+
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    forge_connect::action::ActionPipeline::new(&mut store, &DummyActionTransport)
+        .create_grant(
+            &Grant {
+                id: "review-grant".into(),
+                actor: "alice".into(),
+                repository: json!(["github", "github.com", "org/repo"]).to_string(),
+                max_class: ActionClass::A2,
+                kinds: vec![
+                    ActionKind::Comment,
+                    ActionKind::ReplyReview,
+                    ActionKind::ResolveThread,
+                    ActionKind::ApproveReview,
+                    ActionKind::RequestChanges,
+                ],
+                expires_at_ms: i64::MAX,
+                rate_limit_count: 10,
+                rate_limit_window_ms: 60_000,
+                issued_by: "alice".into(),
+                issued_by_role: ActorRole::Human,
+            },
+            claims::now_ms(),
+        )
+        .unwrap();
+    drop(store);
+
+    let post = |key: &str, body: &Value| {
+        let body = body.to_string();
+        request(
+            &server,
+            &format!(
+                "{}Idempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                head(&server, "POST", "/api/v1/actions"),
+                body.len()
+            ),
+        )
+    };
+
+    // Valid comment action
+    let comment = json!({
+        "kind": "comment",
+        "provider": "github",
+        "instance": "github.com",
+        "repository": "org/repo",
+        "change": "42",
+        "expected_revision": "rev-current",
+        "body": "Looks good!",
+        "grant_id": "review-grant"
+    });
+    let first = post("rev-comment-1", &comment);
+    assert_eq!(first.0, 200, "{}", first.2);
+    assert_eq!(sends.load(Ordering::Relaxed), 1);
+
+    // Idempotent replay returns cached confirmed response without resending
+    let replay = post("rev-comment-1", &comment);
+    assert_eq!(replay, first);
+    assert_eq!(sends.load(Ordering::Relaxed), 1);
+
+    // Idempotency conflict returns 409
+    let mut different = comment.clone();
+    different["body"] = json!("Different body");
+    assert_eq!(post("rev-comment-1", &different).0, 409);
+
+    // Stale revision is refused (403) without sending
+    let stale = json!({
+        "kind": "approve_review",
+        "repository": "org/repo",
+        "change": "42",
+        "expected_revision": "rev-stale",
+        "grant_id": "review-grant"
+    });
+    assert_eq!(post("rev-stale-1", &stale).0, 403);
+    assert_eq!(sends.load(Ordering::Relaxed), 1);
+
+    // Resolve thread succeeds
+    let resolve = json!({
+        "kind": "resolve_thread",
+        "repository": "org/repo",
+        "change": "42",
+        "expected_revision": "rev-current",
+        "thread": "PRRT_123",
+        "grant_id": "review-grant"
+    });
+    assert_eq!(post("rev-resolve-1", &resolve).0, 200);
+    assert_eq!(sends.load(Ordering::Relaxed), 2);
+
+    // Cross-provider spoofing is rejected (400)
+    let spoof = json!({
+        "kind": "comment",
+        "provider": "gitlab",
+        "repository": "org/repo",
+        "change": "42",
+        "expected_revision": "rev-current",
+        "body": "spoof",
+        "grant_id": "review-grant"
+    });
+    assert_eq!(post("rev-spoof-1", &spoof).0, 400);
+}

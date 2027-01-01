@@ -1,6 +1,6 @@
 //! Authenticated HTTP/1.1 on a literal loopback socket.
 
-mod actions;
+pub(crate) mod actions;
 mod contract;
 pub(crate) mod http;
 #[cfg(test)]

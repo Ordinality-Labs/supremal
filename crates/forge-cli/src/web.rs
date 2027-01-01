@@ -39,6 +39,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             _ => return usage(),
         }
     }
+    let has_input = input.is_some();
     let views = if let Some(path) = input {
         let Ok(file) = File::open(path) else {
             return input_error(json, "cannot read view snapshot", EXIT_UNREADABLE);
@@ -63,7 +64,12 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     let store = store
         .or_else(SqliteStore::configured_path)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
-    match WebServer::bind_with_repositories(port.unwrap_or(0), &views, &store) {
+    let bind_result = if has_input {
+        WebServer::bind_snapshot_with_repositories(port.unwrap_or(0), &views, &store)
+    } else {
+        WebServer::bind_with_repositories(port.unwrap_or(0), &views, &store)
+    };
+    match bind_result {
         Ok(server) => {
             println!("Supremal is listening at {}", server.url());
             if let Err(error) = server.serve() {

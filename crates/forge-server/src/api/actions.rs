@@ -5,11 +5,15 @@ use std::sync::Mutex;
 
 use forge_connect::GhCliTransport;
 use forge_connect::action::{
-    ActionConditions, ActionPipeline, ActionRequest, ActionTransport, AddLabelAction,
+    ActionConditions, ActionError, ActionPipeline, ActionRequest, ActionTransport, AddLabelAction,
     GhCliActionTransport, GitHubSubject,
+};
+use forge_connect::review::{
+    GitHubReviewTransport, ReviewAction, ReviewExecution, ReviewTransport,
 };
 use forge_core::account::AccountId;
 use forge_core::action::{ActionActors, ActionState};
+use forge_core::review::ReviewTarget;
 use forge_store::profile::Profile;
 use forge_store::{ActionRecord, SqliteStore};
 use serde_json::{Value, json};
@@ -23,9 +27,10 @@ pub struct ActionIdentity {
     pub account: String,
 }
 
-pub(super) struct Actions {
+pub(crate) struct Actions {
     identity: ActionIdentity,
     transport: Box<dyn ActionTransport + Send + Sync>,
+    review_transport: Option<Box<dyn ReviewTransport + Send + Sync>>,
     serial: Mutex<()>,
 }
 
@@ -48,12 +53,14 @@ impl Actions {
             )
         })?;
         identity.account = account.to_string();
-        let transport = GhCliTransport::new(profile, account)
+        let transport = GhCliTransport::new(profile.clone(), account.clone())
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
-        Ok(Self::new(
-            identity,
-            Box::new(GhCliActionTransport::new(transport)),
-        ))
+        let review_gh = GhCliTransport::new(profile, account)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+        Ok(
+            Self::new(identity, Box::new(GhCliActionTransport::new(transport)))
+                .with_review_transport(Box::new(GitHubReviewTransport::from_gh_cli(review_gh))),
+        )
     }
 
     pub fn new(
@@ -63,17 +70,38 @@ impl Actions {
         Self {
             identity,
             transport,
+            review_transport: None,
             serial: Mutex::new(()),
         }
     }
+
+    pub fn with_review_transport(
+        mut self,
+        review_transport: Box<dyn ReviewTransport + Send + Sync>,
+    ) -> Self {
+        self.review_transport = Some(review_transport);
+        self
+    }
 }
 
-struct Input {
-    repository: String,
-    subject: String,
-    expected_revision: String,
-    label: String,
-    grant_id: Option<String>,
+enum Input {
+    AddLabel {
+        repository: String,
+        subject: String,
+        expected_revision: String,
+        label: String,
+        grant_id: Option<String>,
+    },
+    Review {
+        provider: Option<String>,
+        instance: Option<String>,
+        repository: String,
+        change: String,
+        expected_revision: String,
+        action: ReviewAction,
+        draft_id: Option<String>,
+        grant_id: Option<String>,
+    },
 }
 
 impl Input {
@@ -82,34 +110,97 @@ impl Input {
         let Value::Object(mut fields) = value else {
             return Err(invalid());
         };
-        let grant_id = match fields.remove("grant_id") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(grant)) => Some(grant),
+        let optional_str =
+            |fields: &mut serde_json::Map<String, Value>, name: &str| -> Result<Option<String>> {
+                match fields.remove(name) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(v)) => Ok(Some(v)),
+                    _ => Err(invalid()),
+                }
+            };
+        let required_str =
+            |fields: &mut serde_json::Map<String, Value>, name: &str| -> Result<String> {
+                match fields.remove(name) {
+                    Some(Value::String(v)) => Ok(v),
+                    _ => Err(invalid()),
+                }
+            };
+        let grant_id = optional_str(&mut fields, "grant_id")?;
+        let kind = required_str(&mut fields, "kind")?;
+        let input = match kind.as_str() {
+            "add_label" => {
+                let input = Self::AddLabel {
+                    repository: required_str(&mut fields, "repository")?,
+                    subject: required_str(&mut fields, "subject")?,
+                    expected_revision: required_str(&mut fields, "expected_revision")?,
+                    label: required_str(&mut fields, "label")?,
+                    grant_id,
+                };
+                if !fields.is_empty() {
+                    return Err(invalid());
+                }
+                input
+            }
+            "comment" | "reply_review" | "resolve_thread" | "approve_review"
+            | "request_changes" => {
+                let provider = optional_str(&mut fields, "provider")?;
+                let instance = optional_str(&mut fields, "instance")?;
+                let repository = required_str(&mut fields, "repository")?;
+                let change = required_str(&mut fields, "change")?;
+                let expected_revision = required_str(&mut fields, "expected_revision")?;
+                let draft_id = optional_str(&mut fields, "draft_id")?;
+                let action = match kind.as_str() {
+                    "comment" => ReviewAction::Comment {
+                        body: required_str(&mut fields, "body")?,
+                    },
+                    "reply_review" => ReviewAction::Reply {
+                        thread: required_str(&mut fields, "thread")?,
+                        body: required_str(&mut fields, "body")?,
+                    },
+                    "resolve_thread" => ReviewAction::ResolveThread {
+                        thread: required_str(&mut fields, "thread")?,
+                    },
+                    "approve_review" => {
+                        let _ = optional_str(&mut fields, "body")?;
+                        ReviewAction::Approve
+                    }
+                    "request_changes" => ReviewAction::RequestChanges {
+                        body: required_str(&mut fields, "body")?,
+                    },
+                    _ => unreachable!(),
+                };
+                if !fields.is_empty() {
+                    return Err(invalid());
+                }
+                Self::Review {
+                    provider,
+                    instance,
+                    repository,
+                    change,
+                    expected_revision,
+                    action,
+                    draft_id,
+                    grant_id,
+                }
+            }
             _ => return Err(invalid()),
         };
-        let mut required = |name| match fields.remove(name) {
-            Some(Value::String(value)) => Ok(value),
-            _ => Err(invalid()),
-        };
-        if required("kind")? != "add_label" {
-            return Err(invalid());
-        }
-        let input = Self {
-            repository: required("repository")?,
-            subject: required("subject")?,
-            expected_revision: required("expected_revision")?,
-            label: required("label")?,
-            grant_id,
-        };
-        if !fields.is_empty() {
-            return Err(invalid());
-        }
         Ok(input)
     }
 }
 
 pub(super) fn submit(
     state: &State,
+    request: &Request,
+    stream: &mut TcpStream,
+    buffered: Vec<u8>,
+) -> Result<(u16, Value)> {
+    submit_with(state.actions.as_ref(), &state.db, request, stream, buffered)
+}
+
+pub(crate) fn submit_with(
+    actions: Option<&Actions>,
+    db: &Path,
     request: &Request,
     stream: &mut TcpStream,
     buffered: Vec<u8>,
@@ -121,55 +212,169 @@ pub(super) fn submit(
         })
         .ok_or_else(|| Fault::bad_request("valid Idempotency-Key required"))?;
     let input = Input::parse(request.body(stream, buffered)?)?;
-    let actions = state.actions.as_ref().ok_or_else(|| {
+    let actions = actions.ok_or_else(|| {
         Fault::new(
             403,
             "actions_disabled",
             "no action identity configured for this session",
         )
     })?;
-    let request = prepare(input, &actions.identity, key)?;
-    let _lock = actions.serial.lock().map_err(|_| unavailable())?;
-    let mut store = SqliteStore::open(&state.db).map_err(Fault::store)?;
-    if let Some(previous) = store
-        .get_action_by_idempotency_key(key)
-        .map_err(Fault::store)?
-    {
-        if !request.matches_record(&previous) {
-            return Err(Fault::new(
-                409,
-                "idempotency_conflict",
-                "key belongs to a different action intent",
-            ));
+    match input {
+        Input::AddLabel {
+            repository,
+            subject,
+            expected_revision,
+            label,
+            grant_id,
+        } => {
+            let action_request = prepare_add_label(
+                repository,
+                subject,
+                expected_revision,
+                label,
+                grant_id,
+                &actions.identity,
+                key,
+            )?;
+            let _lock = actions.serial.lock().map_err(|_| unavailable())?;
+            let mut store = SqliteStore::open(db).map_err(Fault::store)?;
+            if let Some(previous) = store
+                .get_action_by_idempotency_key(key)
+                .map_err(Fault::store)?
+            {
+                if !action_request.matches_record(&previous) {
+                    return Err(Fault::new(
+                        409,
+                        "idempotency_conflict",
+                        "key belongs to a different action intent",
+                    ));
+                }
+                if matches!(
+                    ActionState::parse(&previous.state),
+                    Some(ActionState::Confirmed | ActionState::Refused | ActionState::Superseded)
+                ) {
+                    return result(&previous);
+                }
+            }
+            let record = ActionPipeline::new(&mut store, actions.transport.as_ref())
+                .execute(&action_request, |_| {
+                    Ok(ActionConditions {
+                        now_ms: claims::now_ms(),
+                        permission_allowed: true,
+                        policy_allowed: true,
+                    })
+                })
+                .map_err(|_| unavailable())?;
+            result(&record)
         }
-        if matches!(
-            ActionState::parse(&previous.state),
-            Some(ActionState::Confirmed | ActionState::Refused | ActionState::Superseded)
-        ) {
-            return result(&previous);
+        Input::Review {
+            provider,
+            instance,
+            repository,
+            change,
+            expected_revision,
+            action,
+            draft_id,
+            grant_id,
+        } => {
+            let review_transport = actions.review_transport.as_deref().ok_or_else(|| {
+                Fault::new(
+                    403,
+                    "review_actions_disabled",
+                    "no review transport configured for this session",
+                )
+            })?;
+            let bound = review_transport.account();
+            if provider.as_deref().is_some_and(|p| p != bound.provider)
+                || instance.as_deref().is_some_and(|i| i != bound.instance)
+                || grant_id
+                    .as_ref()
+                    .is_some_and(|grant| grant.trim().is_empty())
+                || draft_id
+                    .as_ref()
+                    .is_some_and(|draft| draft.trim().is_empty())
+            {
+                return Err(Fault::bad_request("invalid review action target or fields"));
+            }
+            let target = ReviewTarget {
+                source: bound.clone(),
+                repository,
+                change,
+            };
+            let preview = action
+                .preview(&target, &expected_revision, key)
+                .map_err(|_| Fault::bad_request("invalid review action target or preview"))?;
+            let action_request = ActionRequest {
+                id: format!("api-{}", forge_store::sha256_hex(key.as_bytes())),
+                preview,
+                grant_id,
+                approval: None,
+                actors: ActionActors {
+                    initiator: actions.identity.actor.clone(),
+                    agent: None,
+                    executor: "sup serve".to_owned(),
+                    account: actions.identity.account.clone(),
+                },
+            };
+            let _lock = actions.serial.lock().map_err(|_| unavailable())?;
+            let mut store = SqliteStore::open(db).map_err(Fault::store)?;
+            if let Some(previous) = store
+                .get_action_by_idempotency_key(key)
+                .map_err(Fault::store)?
+            {
+                if !action_request.matches_record(&previous) {
+                    return Err(Fault::new(
+                        409,
+                        "idempotency_conflict",
+                        "key belongs to a different action intent",
+                    ));
+                }
+                if matches!(
+                    ActionState::parse(&previous.state),
+                    Some(ActionState::Confirmed | ActionState::Refused | ActionState::Superseded)
+                ) {
+                    return result(&previous);
+                }
+            }
+            let execution = ReviewExecution {
+                target: &target,
+                action: &action,
+                draft_id: draft_id.as_deref(),
+            };
+            let record = execution
+                .execute(&mut store, review_transport, &action_request, |_| {
+                    Ok(ActionConditions {
+                        now_ms: claims::now_ms(),
+                        permission_allowed: true,
+                        policy_allowed: true,
+                    })
+                })
+                .map_err(|err| match err {
+                    ActionError::Invalid(msg) => Fault::bad_request(msg),
+                    _ => unavailable(),
+                })?;
+            result(&record)
         }
     }
-    let record = ActionPipeline::new(&mut store, actions.transport.as_ref())
-        .execute(&request, |_| {
-            Ok(ActionConditions {
-                now_ms: claims::now_ms(),
-                permission_allowed: true,
-                policy_allowed: true,
-            })
-        })
-        .map_err(|_| unavailable())?;
-    result(&record)
 }
 
-fn prepare(input: Input, identity: &ActionIdentity, key: &str) -> Result<ActionRequest> {
+fn prepare_add_label(
+    repository: String,
+    subject: String,
+    expected_revision: String,
+    label: String,
+    grant_id: Option<String>,
+    identity: &ActionIdentity,
+    key: &str,
+) -> Result<ActionRequest> {
     let invalid = || Fault::bad_request("invalid action target or preview");
-    let (kind, number) = input.subject.split_once('/').ok_or_else(invalid)?;
+    let (kind, number) = subject.split_once('/').ok_or_else(invalid)?;
     let number = super::http::sequence(number)?
         .try_into()
         .map_err(|_| invalid())?;
     if number == 0
-        || input.repository.split('/').count() != 2
-        || !input.repository.split('/').all(|part| {
+        || repository.split('/').count() != 2
+        || !repository.split('/').all(|part| {
             !part.is_empty()
                 && part != "."
                 && part != ".."
@@ -177,33 +382,32 @@ fn prepare(input: Input, identity: &ActionIdentity, key: &str) -> Result<ActionR
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         })
-        || input.label.trim().is_empty()
-        || input.expected_revision.trim().is_empty()
-        || input
-            .grant_id
+        || label.trim().is_empty()
+        || expected_revision.trim().is_empty()
+        || grant_id
             .as_ref()
             .is_some_and(|grant| grant.trim().is_empty())
     {
         return Err(invalid());
     }
-    let subject = match kind {
+    let parsed_subject = match kind {
         "issue" => GitHubSubject::Issue(number),
         "pull" => GitHubSubject::PullRequest(number),
         _ => return Err(invalid()),
     };
-    if input.subject != format!("{kind}/{number}") {
+    if subject != format!("{kind}/{number}") {
         return Err(invalid());
     }
     let preview = AddLabelAction {
-        repository: input.repository,
-        subject,
-        label: input.label,
+        repository,
+        subject: parsed_subject,
+        label,
     }
-    .preview(&identity.account, &input.expected_revision, key);
+    .preview(&identity.account, &expected_revision, key);
     Ok(ActionRequest {
         id: format!("api-{}", forge_store::sha256_hex(key.as_bytes())),
         preview,
-        grant_id: input.grant_id,
+        grant_id,
         approval: None,
         actors: ActionActors {
             initiator: identity.actor.clone(),

@@ -1,30 +1,74 @@
-use std::path::Path;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use forge_core::derived::DerivedRuleKind;
 use forge_core::diff::{
-    DiffLimits, DiffLine, DiffLineKind, DiffMode, FileChangeKind, FileDiff, FileKind, ImageBlob,
-    ReviewDiff, to_split_rows,
+    CommentAnchor, DiffLimits, DiffLineKind, DiffMode, FileChangeKind, ReviewDiff,
 };
+use forge_core::review::{ReviewAccount, ReviewTarget};
 use forge_git::diff::{compare_revisions, compare_since_last_review, read_derived_config};
+use forge_store::SqliteStore;
+use forge_store::review::{parse_comment_anchor, review_diff_json};
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
-const USAGE: &str = "Usage: sup diff --repo <PATH> --base <REV> --head <REV> [--since-base <REV> --since-head <REV>] [--mode unified|split] [--json]";
+const USAGE: &str = "Usage: sup diff --repo <PATH> --base <REV> --head <REV> [--since-base <REV> --since-head <REV>] [--store <PATH>] [--target <PROVIDER:INSTANCE:ACCOUNT:REPO:CHANGE>] [--anchors <FILE>] [--mode unified|split] [--json]";
 
 struct Options<'a> {
     repo: &'a Path,
     base: &'a str,
     head: &'a str,
     since: Option<(&'a str, &'a str)>,
+    store: Option<&'a Path>,
+    target: Option<ReviewTarget>,
+    anchors: Option<&'a Path>,
     mode: DiffMode,
+}
+
+fn parse_target_arg(raw: &str) -> Option<ReviewTarget> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        let value: Value = serde_json::from_str(trimmed).ok()?;
+        let target = ReviewTarget {
+            source: ReviewAccount {
+                provider: value["provider"].as_str()?.to_owned(),
+                instance: value["instance"].as_str()?.to_owned(),
+                account: value["account"].as_str()?.to_owned(),
+            },
+            repository: value["repository"].as_str()?.to_owned(),
+            change: value["change"].as_str()?.to_owned(),
+        };
+        return target.is_complete().then_some(target);
+    }
+    let mut parts = trimmed.splitn(5, ':');
+    let target = ReviewTarget {
+        source: ReviewAccount {
+            provider: parts.next()?.to_owned(),
+            instance: parts.next()?.to_owned(),
+            account: parts.next()?.to_owned(),
+        },
+        repository: parts.next()?.to_owned(),
+        change: parts.next()?.to_owned(),
+    };
+    target.is_complete().then_some(target)
 }
 
 impl<'a> Options<'a> {
     fn parse(args: &'a [String]) -> Option<Self> {
-        let (mut repo, mut base, mut head, mut since_base, mut since_head, mut mode) =
-            (None, None, None, None, None, None);
+        let (
+            mut repo,
+            mut base,
+            mut head,
+            mut since_base,
+            mut since_head,
+            mut store,
+            mut target,
+            mut anchors,
+            mut mode,
+        ) = (None, None, None, None, None, None, None, None, None);
         let mut json = false;
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
@@ -38,6 +82,9 @@ impl<'a> Options<'a> {
                 "--head" => &mut head,
                 "--since-base" => &mut since_base,
                 "--since-head" => &mut since_head,
+                "--store" => &mut store,
+                "--target" => &mut target,
+                "--anchors" => &mut anchors,
                 "--mode" => &mut mode,
                 _ => return None,
             };
@@ -48,6 +95,10 @@ impl<'a> Options<'a> {
                 return None;
             }
         }
+        let target = match target {
+            Some(raw) => Some(parse_target_arg(raw)?),
+            None => None,
+        };
         Some(Self {
             repo: Path::new(repo?),
             base: base?,
@@ -57,6 +108,9 @@ impl<'a> Options<'a> {
                 (Some(base), Some(head)) => Some((base, head)),
                 _ => return None,
             },
+            store: store.map(Path::new),
+            target,
+            anchors: anchors.map(Path::new),
             mode: match mode {
                 None | Some("unified") => DiffMode::Unified,
                 Some("split") => DiffMode::Split,
@@ -66,14 +120,60 @@ impl<'a> Options<'a> {
     }
 }
 
+fn load_anchors_file(path: &Path) -> Result<Vec<CommentAnchor>, String> {
+    let file = File::open(path).map_err(|err| format!("cannot read anchors file: {err}"))?;
+    let value: Value = serde_json::from_reader(BufReader::new(file))
+        .map_err(|err| format!("invalid anchors JSON: {err}"))?;
+    let list = value
+        .as_array()
+        .ok_or_else(|| "anchors file must contain a JSON array".to_owned())?;
+    list.iter()
+        .map(|entry| parse_comment_anchor(entry).map_err(|err| err.to_string()))
+        .collect()
+}
+
 pub fn run(args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
     let Some(options) = Options::parse(args) else {
         return failure(json, EXIT_USAGE, USAGE);
     };
+    let mut stored_since: Option<(String, String)> = options
+        .since
+        .map(|(old_base, old_head)| (old_base.to_owned(), old_head.to_owned()));
+    let mut anchors: Vec<CommentAnchor> = Vec::new();
+    if let Some(target) = &options.target {
+        let store_path = options
+            .store
+            .map(Path::to_path_buf)
+            .or_else(SqliteStore::configured_path)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+        let store = match SqliteStore::open_readonly(&store_path) {
+            Ok(store) => store,
+            Err(error) => return failure(json, EXIT_FAILED, &error.to_string()),
+        };
+        if stored_since.is_none() {
+            match store.get_review_checkpoint(target) {
+                Ok(Some(checkpoint)) => {
+                    stored_since = Some((checkpoint.base_rev, checkpoint.head_rev));
+                }
+                Ok(None) => {}
+                Err(error) => return failure(json, EXIT_FAILED, &error.to_string()),
+            }
+        }
+        match store.list_review_comment_anchors(target) {
+            Ok(loaded) => anchors.extend(loaded),
+            Err(error) => return failure(json, EXIT_FAILED, &error.to_string()),
+        }
+    }
+    if let Some(anchors_path) = options.anchors {
+        match load_anchors_file(anchors_path) {
+            Ok(loaded) => anchors.extend(loaded),
+            Err(error) => return failure(json, EXIT_FAILED, &error),
+        }
+    }
     let limits = DiffLimits::default();
-    let result =
-        read_derived_config(options.repo, options.base).and_then(|derived| match options.since {
+    let result = read_derived_config(options.repo, options.base).and_then(|derived| {
+        match stored_since.as_ref() {
             Some((old_base, old_head)) => compare_since_last_review(
                 options.repo,
                 old_base,
@@ -82,7 +182,7 @@ pub fn run(args: &[String]) -> ExitCode {
                 options.head,
                 &derived,
                 &limits,
-                &[],
+                &anchors,
             ),
             None => compare_revisions(
                 options.repo,
@@ -90,9 +190,10 @@ pub fn run(args: &[String]) -> ExitCode {
                 options.head,
                 &derived,
                 &limits,
-                &[],
+                &anchors,
             ),
-        });
+        }
+    });
     let review = match result {
         Ok(review) => review,
         Err(error) => return failure(json, EXIT_FAILED, &error.to_string()),
@@ -101,7 +202,7 @@ pub fn run(args: &[String]) -> ExitCode {
         emit_json(
             "diff",
             true,
-            &review_json(&review, options.mode).to_string(),
+            &review_diff_json(&review, options.mode).to_string(),
         );
     } else {
         print_summary(&review);
@@ -119,103 +220,11 @@ fn failure(json: bool, code: u8, message: &str) -> ExitCode {
     ExitCode::from(code)
 }
 
-fn mode_name(mode: DiffMode) -> &'static str {
-    match mode {
-        DiffMode::Unified => "unified",
-        DiffMode::Split => "split",
-    }
-}
-
 fn derived_name(rule: DerivedRuleKind) -> &'static str {
     match rule {
         DerivedRuleKind::Regenerate => "regenerate",
         DerivedRuleKind::AddDifferences => "add_differences",
     }
-}
-
-fn review_json(review: &ReviewDiff, mode: DiffMode) -> Value {
-    json!({
-        "mode": mode_name(mode),
-        "base_rev": review.base_rev,
-        "head_rev": review.head_rev,
-        "compared_against_rev": review.compared_against_rev,
-        "trunk_changes_removed": review.trunk_changes_removed,
-        "total_files": review.total_files,
-        "total_additions": review.total_additions,
-        "total_deletions": review.total_deletions,
-        "files": review.files.iter().map(|file| file_json(file, mode)).collect::<Vec<_>>(),
-        "comments": [],
-    })
-}
-
-fn file_json(file: &FileDiff, mode: DiffMode) -> Value {
-    let (change, similarity) = match file.change_kind {
-        FileChangeKind::Added => ("added", None),
-        FileChangeKind::Deleted => ("deleted", None),
-        FileChangeKind::Modified => ("modified", None),
-        FileChangeKind::Renamed { similarity, .. } => ("renamed", Some(similarity)),
-        FileChangeKind::Copied { similarity, .. } => ("copied", Some(similarity)),
-    };
-    let (kind, mime) = match &file.file_kind {
-        FileKind::Text => ("text", None),
-        FileKind::Binary => ("binary", None),
-        FileKind::Image { mime } => ("image", Some(mime)),
-    };
-    let hunks: Vec<_> = file
-        .hunks
-        .iter()
-        .map(|hunk| {
-            let mut value = json!({
-                "old_start": hunk.old_start, "old_count": hunk.old_count,
-                "new_start": hunk.new_start, "new_count": hunk.new_count,
-                "header": hunk.header,
-            });
-            match mode {
-                DiffMode::Unified => {
-                    value["lines"] = json!(hunk.lines.iter().map(line_json).collect::<Vec<_>>());
-                }
-                DiffMode::Split => {
-                    let rows = to_split_rows(hunk)
-                        .into_iter()
-                        .map(|row| {
-                            json!({
-                                "left": row.left.as_ref().map(line_json),
-                                "right": row.right.as_ref().map(line_json),
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    value["rows"] = json!(rows);
-                }
-            }
-            value
-        })
-        .collect();
-    json!({
-        "path": file.path, "old_path": file.old_path, "change_kind": change, "similarity": similarity,
-        "file_kind": kind, "mime": mime,
-        "derived_rule": file.derived_rule.map(derived_name),
-        "collapsed_by_default": file.collapsed_by_default,
-        "additions": file.additions, "deletions": file.deletions,
-        "hunks": hunks, "truncated": file.truncated, "truncation_reason": file.truncation_reason,
-        "image_old": file.image_old.as_ref().map(image_json), "image_new": file.image_new.as_ref().map(image_json),
-        "byte_size": file.byte_size,
-    })
-}
-
-fn line_json(line: &DiffLine) -> Value {
-    let (kind, group_id) = match line.kind {
-        DiffLineKind::Context => ("context", None),
-        DiffLineKind::Added => ("added", None),
-        DiffLineKind::Removed => ("removed", None),
-        DiffLineKind::MovedFrom { group_id } => ("moved_from", Some(group_id)),
-        DiffLineKind::MovedTo { group_id } => ("moved_to", Some(group_id)),
-    };
-    json!({ "kind": kind, "group_id": group_id, "old_line": line.old_line, "new_line": line.new_line, "text": line.text,
-        "no_newline_at_eof": line.no_newline_at_eof })
-}
-
-fn image_json(blob: &ImageBlob) -> Value {
-    json!({ "mime": blob.mime, "byte_size": blob.byte_size, "data_base64": blob.data_base64, "truncated": blob.truncated })
 }
 
 fn print_summary(review: &ReviewDiff) {

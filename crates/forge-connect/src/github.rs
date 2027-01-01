@@ -1943,7 +1943,7 @@ impl<T: GraphQlTransport> Connector for GitHubConnector<T> {
         use CapabilityKind::{
             Act, Checks, DiffAndEdit, InlineComments, MergeQueue, ReadChanges, Reviews,
         };
-        use CapabilitySupport::{LinkOnly, Native, Unsupported};
+        use CapabilitySupport::{Native, Unsupported};
         let available = valid_github_host(&scope.host) && repository_parts(scope).is_some();
         CapabilityReport {
             scope: scope.clone(),
@@ -1957,20 +1957,20 @@ impl<T: GraphQlTransport> Connector for GitHubConnector<T> {
                 (Checks, Native, "GitHub commit status and checks", &[]),
                 (
                     Reviews,
-                    LinkOnly,
-                    "open the pull request on GitHub to review",
+                    Native,
+                    "GitHub review inbox sync and review actions",
                     &[],
                 ),
                 (
                     InlineComments,
-                    LinkOnly,
-                    "open the pull request on GitHub to comment",
+                    Native,
+                    "GitHub pull request comments, replies, and thread resolution",
                     &[],
                 ),
                 (
                     DiffAndEdit,
-                    LinkOnly,
-                    "open the pull request on GitHub to view or edit the diff",
+                    Native,
+                    "local cross-rebase diffs with GitHub comment anchor relocation",
                     &[],
                 ),
                 (

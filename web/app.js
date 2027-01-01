@@ -290,7 +290,245 @@ function diffPath(file, format) {
   return { old: format(file.old_path), path: format(file.path), similarity: file.similarity ?? 0 };
 }
 
-function renderReviews(root, diff) {
+const REVIEW_ACTION_LABELS = Object.freeze({
+  comment: "reviewActionComment",
+  approve_review: "reviewActionApprove",
+  request_changes: "reviewActionRequestChanges",
+  reply_review: "reviewActionReply",
+  resolve_thread: "reviewActionResolveThread",
+});
+
+let reviewActionNonce = 0;
+
+function buildReviewActionPayload(item, fields) {
+  const kind = fields.kind;
+  const payload = {
+    kind,
+    provider: item.provider,
+    instance: item.instance,
+    repository: item.repository,
+    change: item.change,
+    expected_revision: item.supremal_saw?.revision ?? "",
+  };
+  const body = typeof fields.body === "string" ? fields.body.trim() : "";
+  const thread = typeof fields.thread === "string" ? fields.thread.trim() : "";
+  const grant = typeof fields.grant_id === "string" ? fields.grant_id.trim() : "";
+  if (kind === "comment" || kind === "reply_review" || kind === "request_changes") {
+    payload.body = body;
+  } else if (kind === "approve_review" && body) {
+    payload.body = body;
+  }
+  if (kind === "reply_review" || kind === "resolve_thread") {
+    payload.thread = thread;
+  }
+  if (grant) payload.grant_id = grant;
+  return payload;
+}
+
+function reviewDiffUrl(item, repoPath) {
+  const params = new URLSearchParams();
+  if (item.provider) params.set("provider", item.provider);
+  if (item.instance) params.set("instance", item.instance);
+  if (item.account) params.set("account", item.account);
+  if (item.repository) params.set("repository", item.repository);
+  if (item.change) params.set("change", item.change);
+  if (item.supremal_saw?.trunk) params.set("base", item.supremal_saw.trunk);
+  if (item.supremal_saw?.revision) params.set("head", item.supremal_saw.revision);
+  const path = item.repo_path ?? repoPath;
+  if (path) params.set("repo_path", path);
+  return `/api/v1/views/reviews/diff?${params.toString()}`;
+}
+
+function renderReviews(root, data, options = {}) {
+  root.replaceChildren();
+  if (!data) {
+    node(root, "p", "muted", t("noReviewDiff"));
+    return;
+  }
+  if (Array.isArray(data.items)) {
+    renderLiveReviews(root, data, options);
+    return;
+  }
+  renderReviewDiff(root, data);
+}
+
+function renderLiveReviews(root, data, options = {}) {
+  const fetchFn = options.fetch ?? (typeof fetch === "function" ? fetch : null);
+  const items = list(data.items);
+  const inbox = node(root, "section", "card review-inbox");
+  inbox.setAttribute("aria-labelledby", "reviewInbox-heading");
+  reviewHeading(inbox, "reviewInbox", t("reviewInbox"));
+  if (!items.length) {
+    node(inbox, "p", "muted", t("reviewInboxEmpty"));
+    return;
+  }
+
+  const listEl = node(inbox, "ul", "rows review-inbox-list");
+  const detail = node(root, "div", "review-detail");
+  const buttons = [];
+  let selectedIndex = 0;
+  let loadToken = 0;
+
+  for (const [index, item] of items.entries()) {
+    const li = node(listEl, "li", "review-inbox-entry");
+    const button = node(li, "button", "review-inbox-item");
+    button.type = "button";
+    button.setAttribute("aria-pressed", String(index === selectedIndex));
+    isolated(item.title || item.id || "")(node(button, "strong", ""));
+    appendMessage(node(button, "p", "meta"), "reviewMeta", {
+      provider: item.provider ?? "",
+      account: item.account ?? "",
+      repository: item.repository ?? "",
+      change: item.change ?? "",
+    });
+    const badges = node(button, "p", "meta");
+    if (item.next_action) {
+      appendMessage(node(badges, "span", "review-badge"), "reviewNextAction", { action: item.next_action });
+      node(badges, "span", "", " · ");
+    }
+    appendMessage(node(badges, "span", ""), "reviewHostApproval", {
+      state: item.host_says?.approval_state ?? t("unknown"),
+    });
+    if (item.supremal_saw?.revision) {
+      node(badges, "span", "", " · ");
+      appendMessage(node(badges, "span", ""), "reviewRevision", { revision: item.supremal_saw.revision });
+    }
+    const contextOnly = list(item.context_only);
+    if (contextOnly.length) {
+      appendMessage(node(button, "p", "meta"), "contextOnlyApprovals", { count: contextOnly.length });
+    }
+    button.onclick = () => selectItem(index);
+    buttons.push(button);
+  }
+
+  function selectItem(index) {
+    selectedIndex = index;
+    for (const [i, btn] of buttons.entries()) {
+      btn.setAttribute("aria-pressed", String(i === selectedIndex));
+    }
+    const item = items[selectedIndex];
+    detail.replaceChildren();
+    const diffPane = node(detail, "div", "review-diff-pane");
+    const actionsCard = node(detail, "section", "card review-actions");
+    actionsCard.setAttribute("aria-labelledby", "reviewActions-heading");
+    reviewHeading(actionsCard, "reviewActions", t("reviewActions"));
+    renderReviewActionForm(actionsCard, item, data.actions_enabled !== false, fetchFn);
+
+    if (item.diff) {
+      renderReviewDiff(diffPane, item.diff);
+      return;
+    }
+    if (!item.supremal_saw?.trunk || !item.supremal_saw?.revision || !fetchFn) {
+      node(diffPane, "p", "muted", t("reviewDiffUnavailable"));
+      return;
+    }
+    const currentToken = ++loadToken;
+    node(diffPane, "p", "muted", t("reviewDiffLoading"));
+    Promise.resolve(fetchFn(reviewDiffUrl(item, data.repo_path), { cache: "no-store" }))
+      .then(async response => {
+        if (currentToken !== loadToken) return;
+        if (!response || !response.ok) {
+          diffPane.replaceChildren();
+          node(diffPane, "p", "muted", t("reviewDiffError"));
+          return;
+        }
+        const diff = await response.json();
+        if (currentToken !== loadToken) return;
+        renderReviewDiff(diffPane, diff);
+      })
+      .catch(() => {
+        if (currentToken !== loadToken) return;
+        diffPane.replaceChildren();
+        node(diffPane, "p", "muted", t("reviewDiffError"));
+      });
+  }
+
+  selectItem(0);
+}
+
+function renderReviewActionForm(container, item, actionsEnabled, fetchFn) {
+  if (!actionsEnabled) {
+    node(container, "p", "muted", t("reviewActionsDisabled"));
+  }
+  const allowed = list(item.allowed_now).filter(kind => Object.hasOwn(REVIEW_ACTION_LABELS, kind));
+  const kinds = allowed.length ? allowed : ["comment", "approve_review", "request_changes", "resolve_thread"];
+  const form = node(container, "form", "review-action-form");
+
+  const kindLabel = node(form, "label", "", t("reviewActionKind"));
+  const kindSelect = node(kindLabel, "select", "");
+  kindSelect.name = "kind";
+  for (const kind of kinds) {
+    const opt = node(kindSelect, "option", "", t(REVIEW_ACTION_LABELS[kind]));
+    opt.value = kind;
+  }
+  kindSelect.value = kinds[0];
+
+  const threadLabel = node(form, "label", "", t("reviewActionThread"));
+  const threadInput = node(threadLabel, "input", "");
+  threadInput.name = "thread";
+
+  const bodyLabel = node(form, "label", "", t("reviewActionBody"));
+  const bodyInput = node(bodyLabel, "textarea", "");
+  bodyInput.name = "body";
+
+  const grantLabel = node(form, "label", "", t("reviewActionGrant"));
+  const grantInput = node(grantLabel, "input", "");
+  grantInput.name = "grant_id";
+
+  const submit = node(form, "button", "", t("reviewActionSubmit"));
+  submit.type = "submit";
+  const status = node(container, "p", "meta");
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+
+  function syncFieldVisibility() {
+    const kind = kindSelect.value;
+    threadLabel.hidden = !(kind === "reply_review" || kind === "resolve_thread");
+    bodyLabel.hidden = kind === "resolve_thread";
+  }
+  kindSelect.onchange = syncFieldVisibility;
+  syncFieldVisibility();
+
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (!fetchFn) return;
+    const payload = buildReviewActionPayload(item, {
+      kind: kindSelect.value,
+      body: bodyInput.value,
+      thread: threadInput.value,
+      grant_id: grantInput.value,
+    });
+    const key = `web-review-${Date.now()}-${++reviewActionNonce}`;
+    submit.disabled = true;
+    Promise.resolve(fetchFn("/api/v1/actions", {
+      method: "POST",
+      cache: "no-store",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": key,
+      },
+      body: JSON.stringify(payload),
+    }))
+      .then(async response => {
+        const result = await response.json().catch(() => null);
+        if (response && response.ok) {
+          const state = result?.data?.state ?? "confirmed";
+          status.textContent = t("reviewActionSent", { state });
+        } else {
+          const detail = result?.error?.message ?? result?.error?.code ?? t("unknown");
+          status.textContent = t("reviewActionFailed", { detail });
+        }
+      })
+      .catch(() => {
+        status.textContent = t("reviewActionFailed", { detail: t("offline") });
+      })
+      .finally(() => {
+        submit.disabled = false;
+      });
+  };
+}
+
+function renderReviewDiff(root, diff) {
   root.replaceChildren();
   if (!diff) {
     node(root, "p", "muted", t("noReviewDiff"));
@@ -923,5 +1161,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, buildReviewActionPayload, reviewDiffUrl, renderRepositories, repositoryRequest, start };
 else start();

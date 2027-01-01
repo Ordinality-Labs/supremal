@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = REVIEW_CHECKPOINTS_SCHEMA_VERSION;
 
+pub(crate) const REVIEW_CHECKPOINTS_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -711,6 +712,35 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        REVIEW_CHECKPOINTS_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS review_checkpoints (
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    change TEXT NOT NULL,
+                    base_rev TEXT NOT NULL,
+                    head_rev TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (provider, instance, account, repository, change)
+                );
+                CREATE TABLE IF NOT EXISTS review_comment_anchors (
+                    provider TEXT NOT NULL,
+                    instance TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    repository TEXT NOT NULL,
+                    change TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (provider, instance, account, repository, change, id)
+                );
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -1090,7 +1120,11 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "DROP TABLE IF EXISTS mirror_remote_refs;
+                "DROP TABLE IF EXISTS review_comment_anchors;
+             DROP TABLE IF EXISTS review_checkpoints;
+             DROP TABLE IF EXISTS hosted_repo_redirects;
+             DROP TABLE IF EXISTS hosted_repos;
+             DROP TABLE IF EXISTS mirror_remote_refs;
              DROP TABLE IF EXISTS mirror_retained_commits;
              DROP TABLE IF EXISTS repository_mirrors;
              DROP TABLE IF EXISTS push_outbox;
@@ -1210,6 +1244,47 @@ mod tests {
                 7
             );
         }
+        drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_adds_review_checkpoints_and_anchors_with_backup() {
+        let db = crate::tests::temp_db("migration-review-checkpoints");
+        let store = crate::SqliteStore::open(&db).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE IF EXISTS review_comment_anchors;
+                 DROP TABLE IF EXISTS review_checkpoints;
+                 DELETE FROM schema_migrations WHERE version > 23;
+                 PRAGMA user_version = 23;
+                 INSERT INTO review_drafts (id, payload) VALUES ('d1', '{}');",
+            )
+            .unwrap();
+        drop(store);
+
+        let reader = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(
+            reader.schema_version().unwrap(),
+            HOSTED_REPOS_SCHEMA_VERSION
+        );
+        assert!(reader.list_review_checkpoints().unwrap().is_empty());
+        drop(reader);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup = Connection::open(backup_path_for(&db, HOSTED_REPOS_SCHEMA_VERSION)).unwrap();
+        assert_eq!(
+            read_user_version(&backup).unwrap(),
+            HOSTED_REPOS_SCHEMA_VERSION
+        );
+        let drafts: u32 = store
+            .conn
+            .query_row("SELECT count(*) FROM review_drafts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(drafts, 1);
+        assert!(store.list_review_checkpoints().unwrap().is_empty());
         drop((store, backup));
         crate::tests::cleanup(&db);
     }
