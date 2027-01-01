@@ -67,13 +67,19 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         Ok(server) => {
             println!("Supremal is listening at {}", server.url());
             if let Err(error) = server.serve() {
-                eprintln!("Could not serve Supremal UI: {error}");
+                eprintln!(
+                    "Could not serve Supremal UI: {}",
+                    crate::redact_secrets(&error.to_string())
+                );
                 return ExitCode::from(EXIT_FAILED);
             }
             ExitCode::from(EXIT_OK)
         }
         Err(error) => {
-            eprintln!("Could not start Supremal UI: {error}");
+            eprintln!(
+                "Could not start Supremal UI: {}",
+                crate::redact_secrets(&error.to_string())
+            );
             ExitCode::from(EXIT_FAILED)
         }
     }
@@ -85,6 +91,7 @@ fn usage() -> ExitCode {
 }
 
 fn input_error(json_output: bool, message: &str, code: u8) -> ExitCode {
+    let message = crate::redact_secrets(message);
     if json_output {
         emit_json("ui", false, &json!({ "error": message }).to_string());
     } else {

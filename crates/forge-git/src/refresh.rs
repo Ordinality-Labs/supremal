@@ -31,16 +31,20 @@ impl RefreshPacket {
     fn new(trunk: String, head: String, paths: &[String]) -> Self {
         const MAX_PATHS: usize = 32;
         const MAX_PATH_CHARS: usize = 256;
+        let mut paths_truncated = paths.len() > MAX_PATHS;
         let untrusted_conflict_paths: Vec<String> = paths
             .iter()
             .take(MAX_PATHS)
-            .map(|path| path.chars().take(MAX_PATH_CHARS).collect())
+            .map(|path| {
+                let redacted = forge_core::packet::redact_secrets(path);
+                let mut chars = redacted.chars();
+                let bounded: String = chars.by_ref().take(MAX_PATH_CHARS).collect();
+                if chars.next().is_some() {
+                    paths_truncated = true;
+                }
+                bounded
+            })
             .collect();
-        let paths_truncated = paths.len() > MAX_PATHS
-            || paths
-                .iter()
-                .zip(&untrusted_conflict_paths)
-                .any(|(full, bounded)| full != bounded);
         Self {
             trunk,
             head,
@@ -190,5 +194,33 @@ fn git_stdout(args: &[&str], output: Output) -> Result<String, GitError> {
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_packet_redacts_conflict_path_before_truncating_at_256_chars() {
+        let token = concat!("ghp_", "straddling256CharBoundaryToken0123456789");
+        let prefix = "dir/".repeat(63); // 252 chars
+        let straddling = format!("{prefix}{token}/file.rs");
+        let packet = RefreshPacket::new("trunk".into(), "head".into(), &[straddling]);
+        assert!(packet.paths_truncated);
+        assert_eq!(packet.untrusted_conflict_paths.len(), 1);
+        let bounded = &packet.untrusted_conflict_paths[0];
+        assert_eq!(bounded.chars().count(), 256);
+        assert!(!bounded.contains("ghp_"), "{bounded}");
+        assert!(!bounded.contains(token), "{bounded}");
+        assert!(bounded.ends_with("[RED"), "{bounded}");
+
+        let short_secret = format!("src/{token}.rs");
+        let short_packet = RefreshPacket::new("trunk".into(), "head".into(), &[short_secret]);
+        assert!(!short_packet.paths_truncated);
+        assert_eq!(
+            short_packet.untrusted_conflict_paths,
+            vec!["src/[REDACTED].rs"]
+        );
     }
 }

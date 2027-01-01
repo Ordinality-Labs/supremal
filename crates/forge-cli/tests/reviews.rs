@@ -114,3 +114,48 @@ fn draft_save_preserves_a_body_starting_with_dashes() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn cli_reviews_json_and_text_outputs_redact_secrets() {
+    let token = concat!("ghp_", "cliReviewSecretToken0123456789");
+    let root = std::env::temp_dir().join(format!("sup-cli-review-redact-{}", std::process::id()));
+    let path = root.join("sup.db");
+    let body = format!("please check token {token}");
+    let (status, saved) = run(
+        &path,
+        &[
+            "draft",
+            "save",
+            "--id",
+            "d-redact",
+            "--provider",
+            "github",
+            "--instance",
+            "github.com",
+            "--account",
+            "alice",
+            "--repository",
+            "owner/repo",
+            "--change",
+            "42",
+            "--revision",
+            "abc",
+            "--body",
+            &body,
+        ],
+    );
+    assert_eq!(status, 0);
+    assert!(!saved.to_string().contains(token), "{saved}");
+    assert_eq!(saved["data"]["body"], "please check token [REDACTED]");
+
+    let text_out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["reviews", "draft", "list", "--store"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(text_out.status.success());
+    let stdout = String::from_utf8(text_out.stdout).unwrap();
+    assert!(!stdout.contains(token), "{stdout}");
+    assert!(stdout.contains("please check token [REDACTED]"), "{stdout}");
+    std::fs::remove_dir_all(root).unwrap();
+}

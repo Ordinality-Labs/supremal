@@ -168,7 +168,7 @@ pub fn dispatch(
 }
 
 pub(crate) fn claim_json(claim: Claim) -> Value {
-    json!({
+    crate::views::redact_json_value(json!({
         "claim_id":claim.id,
         "scope":claim.work.scope.as_str(),
         "repository":claim.work.repository,
@@ -178,12 +178,12 @@ pub(crate) fn claim_json(claim: Claim) -> Value {
         "delegation_id":claim.delegation_id,
         "expires_at_ms":claim.expires_at_ms,
         "heartbeat_at_ms":claim.heartbeat_at_ms,
-    })
+    }))
 }
 
 fn delegation_json(record: DelegationRecord) -> Value {
     let delegation = record.delegation;
-    json!({
+    crate::views::redact_json_value(json!({
         "delegation_id":delegation.id,
         "agent":delegation.agent,
         "scope":delegation.work.scope.as_str(),
@@ -194,5 +194,5 @@ fn delegation_json(record: DelegationRecord) -> Value {
         "expires_at_ms":delegation.expires_at_ms,
         "max_attempts":delegation.max_attempts,
         "attempts_used":record.attempts_used
-    })
+    }))
 }

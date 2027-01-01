@@ -2,12 +2,17 @@
 
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
 use forge_store::{StorageConfig, StoreError};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::SCHEMA;
 
 pub fn envelope(command: &str, ok: bool, data: Value) -> Value {
-    json!({"schema": SCHEMA, "command": command, "ok": ok, "data": data})
+    json!({
+        "schema": SCHEMA,
+        "command": command,
+        "ok": ok,
+        "data": redact_json_value(data),
+    })
 }
 
 pub fn trunk() -> Value {
@@ -190,3 +195,94 @@ pub fn landing_report() -> Value {
 }
 
 pub use forge_core::packet::redact_secrets;
+
+/// Recursively scrub matched credentials from all strings and object keys in a JSON value
+/// while preserving ordinary keys, numbers, booleans, and nulls.
+pub fn redact_json_value(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact_secrets(&text)),
+        Value::Array(items) => Value::Array(items.into_iter().map(redact_json_value).collect()),
+        Value::Object(items) => {
+            let mut output = Map::new();
+            // Preserve all values even when different sensitive keys collapse
+            // to the same redacted spelling. Reserve ordinary keys first.
+            let mut sensitive = Vec::new();
+            for (key, value) in items {
+                let safe = redact_secrets(&key);
+                if safe == key {
+                    output.insert(key, redact_json_value(value));
+                } else {
+                    sensitive.push((safe, redact_json_value(value)));
+                }
+            }
+            for (key, value) in sensitive {
+                let mut unique = key.clone();
+                let mut suffix = 1;
+                while output.contains_key(&unique) {
+                    unique = format!("{key}#{suffix}");
+                    suffix += 1;
+                }
+                output.insert(unique, value);
+            }
+            Value::Object(output)
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_json_value_scrubs_nested_strings_and_preserves_types() {
+        let token_a = concat!("ghp_", "nestedObjectToken0123456789");
+        let token_b = concat!("xoxb-", "nestedArrayToken0123456789");
+        let input = json!({
+            "repository": format!("https://{token_a}@example.test/org/repo"),
+            "items": [
+                {"note": format!("Authorization: Bearer {token_b}"), "count": 42, "active": true},
+                null,
+                false,
+                3.5,
+                [format!("prefix-{token_a} suffix")]
+            ],
+            "empty": []
+        });
+        let redacted = redact_json_value(input);
+        let serialized = redacted.to_string();
+        assert!(!serialized.contains(token_a));
+        assert!(!serialized.contains(token_b));
+        assert_eq!(
+            redacted["repository"],
+            "https://[REDACTED]@example.test/org/repo"
+        );
+        assert_eq!(redacted["items"][0]["note"], "Authorization: [REDACTED]");
+        assert_eq!(redacted["items"][0]["count"], 42);
+        assert_eq!(redacted["items"][0]["active"], true);
+        assert!(redacted["items"][1].is_null());
+        assert_eq!(redacted["items"][2], false);
+        assert_eq!(redacted["items"][3], 3.5);
+        assert_eq!(redacted["items"][4][0], "prefix-[REDACTED] suffix");
+        assert_eq!(redacted["empty"], json!([]));
+    }
+
+    #[test]
+    fn doctor_redacts_backup_state_errors_through_envelope() {
+        let token = concat!("ghp_", "doctorBackupErrorToken0123456789");
+        let state = BackupState {
+            last_tested_restore_ok: Some(false),
+            last_tested_restore_at_ms: Some(1_700_000_000_000),
+            last_tested_restore_error: Some(format!("restore failed with {token}")),
+            ..Default::default()
+        };
+        let cfg = StorageConfig::local_defaults();
+        let output = doctor(Ok(Vec::new()), Ok(&cfg), Ok(Some(state)));
+        let serialized = output.to_string();
+        assert!(!serialized.contains(token), "{serialized}");
+        assert_eq!(
+            output["data"]["backup"]["last_tested_restore_error"],
+            "restore failed with [REDACTED]"
+        );
+    }
+}

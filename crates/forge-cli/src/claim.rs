@@ -26,6 +26,7 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
             (exit, error.data())
         }
     };
+    let data = forge_server::views::redact_json_value(data);
     if json {
         emit_json(command, exit == EXIT_OK, &data.to_string());
     } else if exit == EXIT_OK {

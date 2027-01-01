@@ -79,3 +79,32 @@ fn ui_rejects_invalid_ports_and_reports_unreadable_snapshots() {
     assert_eq!(view["ok"], false);
     assert_eq!(view["data"]["error"], "cannot read view snapshot");
 }
+
+#[test]
+fn ui_startup_prints_session_token_url_unredacted() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["ui", "--port", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        line.starts_with("Supremal is listening at http://127.0.0.1:"),
+        "{line}"
+    );
+    let token = line
+        .split("?token=")
+        .nth(1)
+        .expect("session token in URL")
+        .trim();
+    assert!(!token.is_empty());
+    assert!(!token.contains("[REDACTED]"));
+}

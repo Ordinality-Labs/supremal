@@ -192,3 +192,65 @@ fn git_mode_rejects_malformed_options_and_plaintext_remote_bind() {
             .contains("requires TLS")
     );
 }
+
+#[test]
+fn serve_startup_error_redacts_tokens_while_text_startup_prints_session_token() {
+    let token = concat!("ghp_", "serveStartupErrorToken0123456789");
+    let root = std::env::temp_dir().join(format!("sup-cli-serve-redact-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let bad_token_file = root.join(format!("tokens-{token}.json"));
+    std::fs::write(&bad_token_file, format!("invalid {token}")).unwrap();
+
+    // Text mode error
+    let err_text = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["serve", "--git", "--repos-dir"])
+        .arg(&root)
+        .arg("--token-file")
+        .arg(&bad_token_file)
+        .output()
+        .unwrap();
+    assert_eq!(err_text.status.code(), Some(74));
+    let stderr = String::from_utf8_lossy(&err_text.stderr);
+    assert!(!stderr.contains(token), "{stderr}");
+
+    // JSON mode error
+    let err_json = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["serve", "--git", "--repos-dir"])
+        .arg(&root)
+        .arg("--token-file")
+        .arg(&bad_token_file)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(err_json.status.code(), Some(74));
+    let stdout = String::from_utf8_lossy(&err_json.stdout);
+    assert!(!stdout.contains(token), "{stdout}");
+
+    // Normal text startup still prints a usable session token
+    let db = root.join("sup.db");
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+            .arg(&db)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut output = BufReader::new(child.0.stdout.take().unwrap());
+    let mut api_line = String::new();
+    let mut token_line = String::new();
+    output.read_line(&mut api_line).unwrap();
+    output.read_line(&mut token_line).unwrap();
+    assert!(
+        api_line.starts_with("Supremal API: http://127.0.0.1:"),
+        "{api_line}"
+    );
+    let printed_token = token_line
+        .strip_prefix("Session token: ")
+        .expect("session token line")
+        .trim();
+    assert!(!printed_token.is_empty());
+    assert!(!printed_token.contains("[REDACTED]"));
+    drop(child);
+    let _ = std::fs::remove_dir_all(&root);
+}

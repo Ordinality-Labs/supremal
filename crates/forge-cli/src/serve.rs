@@ -73,12 +73,9 @@ pub fn run(args: &[String]) -> ExitCode {
     let server = match server {
         Ok(server) => server,
         Err(error) => {
+            let error = crate::redact_secrets(&error.to_string());
             if json {
-                emit_json(
-                    "serve",
-                    false,
-                    &json!({"error":error.to_string()}).to_string(),
-                );
+                emit_json("serve", false, &json!({"error": error}).to_string());
             } else {
                 eprintln!("sup serve: {error}");
             }
@@ -97,7 +94,7 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("Supremal API: http://{address}/api/v1\nSession token: {token}");
     }
     if let Err(error) = io::stdout().flush().and_then(|()| server.wait()) {
-        eprintln!("sup serve: {error}");
+        eprintln!("sup serve: {}", crate::redact_secrets(&error.to_string()));
         return ExitCode::from(EXIT_UNREADABLE);
     }
     ExitCode::from(EXIT_OK)
@@ -129,12 +126,9 @@ fn run_git(args: &[String]) -> ExitCode {
         server.wait()
     });
     if let Err(error) = result {
+        let error = crate::redact_secrets(&error.to_string());
         if json {
-            emit_json(
-                "serve",
-                false,
-                &json!({"error": error.to_string()}).to_string(),
-            );
+            emit_json("serve", false, &json!({"error": error}).to_string());
         } else {
             eprintln!("sup serve: {error}");
         }

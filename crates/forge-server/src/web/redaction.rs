@@ -1,36 +1,7 @@
-use forge_core::packet::redact_secrets;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 pub(super) fn redacted(value: Value) -> Value {
-    match value {
-        Value::String(text) => Value::String(redact_secrets(&text)),
-        Value::Array(items) => Value::Array(items.into_iter().map(redacted).collect()),
-        Value::Object(items) => {
-            let mut output = Map::new();
-            // Preserve all values even when different sensitive keys collapse
-            // to the same redacted spelling. Reserve ordinary keys first.
-            let mut sensitive = Vec::new();
-            for (key, value) in items {
-                let safe = redact_secrets(&key);
-                if safe == key {
-                    output.insert(key, redacted(value));
-                } else {
-                    sensitive.push((safe, redacted(value)));
-                }
-            }
-            for (key, value) in sensitive {
-                let mut unique = key.clone();
-                let mut suffix = 1;
-                while output.contains_key(&unique) {
-                    unique = format!("{key}#{suffix}");
-                    suffix += 1;
-                }
-                output.insert(unique, value);
-            }
-            Value::Object(output)
-        }
-        other => other,
-    }
+    crate::views::redact_json_value(value)
 }
 
 #[cfg(test)]

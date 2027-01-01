@@ -216,3 +216,64 @@ fn sup_mcp_uses_session_identity_and_shares_cli_claims() {
     assert_eq!(data(6)["released"], true);
     assert_eq!(store.run("claims", &[], 0), json!({"claims":[]}));
 }
+
+#[test]
+fn cli_claim_json_and_text_outputs_redact_secrets() {
+    let token = concat!("ghp_", "cliClaimSecretToken0123456789");
+    let store = TestStore::new("redact");
+    let repo = format!("org/repo-{token}");
+    let target = format!("inc-{token}");
+    let delegation_id = format!("del-{token}");
+
+    let delegated = store.run(
+        "delegate",
+        &[
+            "--human",
+            "oncall",
+            "--agent",
+            "bot",
+            "--scope",
+            "incident",
+            "--repository",
+            &repo,
+            "--target",
+            &target,
+            "--delegation-id",
+            &delegation_id,
+            "--ttl-ms",
+            "3600000",
+            "--max-attempts",
+            "3",
+        ],
+        0,
+    );
+    assert!(!delegated.to_string().contains(token), "{delegated}");
+    assert_eq!(delegated["repository"], "org/repo-[REDACTED]");
+
+    let claimed = store.run(
+        "claim",
+        &[
+            "--actor",
+            "bot",
+            "--scope",
+            "incident",
+            "--repository",
+            &repo,
+            "--target",
+            &target,
+            "--delegation-id",
+            &delegation_id,
+            "--ttl-ms",
+            "300000",
+        ],
+        0,
+    );
+    assert!(!claimed.to_string().contains(token), "{claimed}");
+    assert_eq!(claimed["target"], "inc-[REDACTED]");
+
+    let text_out = store.command("claims").output().unwrap();
+    assert!(text_out.status.success());
+    let stdout = String::from_utf8(text_out.stdout).unwrap();
+    assert!(!stdout.contains(token), "{stdout}");
+    assert!(stdout.contains("[REDACTED]"), "{stdout}");
+}

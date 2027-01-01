@@ -818,3 +818,103 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+fn claims_reviews_and_doctor_routes_redact_injected_tokens() {
+    let token = concat!("ghp_", "apiRouteInjectedToken0123456789");
+    let db = Database::new();
+    let mut claims_store = SqliteStore::open_claims(&db.0).unwrap();
+    let human = Actor {
+        name: "oncall",
+        role: ActorRole::Human,
+    };
+    let agent = Actor {
+        name: "bot",
+        role: ActorRole::Agent,
+    };
+    let work = Work {
+        scope: Scope::Incident,
+        repository: format!("org/repo-{token}"),
+        target: format!("target-{token}"),
+    };
+    let delegation = Delegation {
+        id: format!("del-{token}"),
+        agent: "bot".into(),
+        work: work.clone(),
+        expires_at_ms: claims::now_ms() + 3_600_000,
+        max_attempts: 3,
+    };
+    claims_store
+        .issue_delegation(human, &delegation, claims::now_ms)
+        .unwrap();
+    claims_store
+        .claim(agent, &work, &delegation.id, 300_000, claims::now_ms)
+        .unwrap();
+    drop(claims_store);
+
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    let source = ReviewAccount {
+        provider: "github".into(),
+        instance: "github.com".into(),
+        account: format!("alice-{token}"),
+    };
+    let target = ReviewTarget {
+        source: source.clone(),
+        repository: format!("owner/repo-{token}"),
+        change: format!("42-{token}"),
+    };
+    let item = ReviewInboxItem {
+        id: format!("rev-{token}"),
+        kind: ReviewItemKind::ReviewRequest,
+        target: target.clone(),
+        title: format!("review title {token}"),
+        facts: FourFacts {
+            host_says: HostSays {
+                approval_state: Some("review_required".into()),
+                approval_rules: None,
+            },
+            supremal_saw: SupremalSaw {
+                revision: "abc123".into(),
+                trunk: None,
+                rehearsal: None,
+                observed_at_ms: 42,
+            },
+            proof_verifies: ProofVerifies::NotRequired,
+            allowed_now: AllowedNow {
+                actions: vec![ActionKind::Comment],
+            },
+        },
+        approvals: vec![],
+    };
+    store.replace_review_items(&source, &[item]).unwrap();
+    let draft = forge_core::review::ReviewDraft {
+        id: format!("draft-{token}"),
+        target,
+        revision: "abc123".into(),
+        body: format!("draft body with Bearer {token}"),
+    };
+    store.save_review_draft(&draft).unwrap();
+    drop(store);
+
+    let backup = forge_store::backup::BackupState {
+        last_tested_restore_ok: Some(false),
+        last_tested_restore_at_ms: Some(1_700_000_000_000),
+        last_tested_restore_error: Some(format!("restore failed with {token}")),
+        ..Default::default()
+    };
+    backup.save(&StorageConfig::data_root(Some(&db.0))).unwrap();
+
+    let server = db.bind();
+    for route in [
+        "/api/v1/claims",
+        "/api/v1/reviews",
+        "/api/v1/reviews/drafts",
+        "/api/v1/doctor",
+    ] {
+        let body = get(&server, route);
+        let serialized = body.to_string();
+        assert!(!serialized.contains(token), "{route}: {serialized}");
+        assert!(serialized.contains("[REDACTED]"), "{route}: {serialized}");
+    }
+    server.shutdown().unwrap();
+}

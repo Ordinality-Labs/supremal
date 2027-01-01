@@ -193,3 +193,87 @@ fn report_rejects_missing_store_path_in_json_mode() {
             .contains("Usage: sup runner report")
     );
 }
+
+#[test]
+fn report_text_stderr_redacts_injected_tokens() {
+    let token = concat!("ghp_", "runnerReportStderrToken0123456789");
+    let dir = std::env::temp_dir().join(format!("sup-runner-redact-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("target.json");
+    let result = dir.join("result.json");
+    // A non-existent store path whose parent directory is a file containing a token causes
+    // SqliteStore::open or destination validation to fail with the path in the error message.
+    let bad_store_parent = dir.join(format!("not-a-dir-{token}"));
+    std::fs::write(&bad_store_parent, "file").unwrap();
+    let bad_store = bad_store_parent.join("sup.db");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let resolve = |rev| {
+        let output = Command::new("git")
+            .args(["rev-parse", "--verify", rev])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let commit = resolve("HEAD^{commit}");
+    let tree = resolve("HEAD^{tree}");
+    let branch = Command::new("git")
+        .args(["symbolic-ref", "HEAD"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let reference = if branch.status.success() {
+        String::from_utf8(branch.stdout).unwrap().trim().to_owned()
+    } else {
+        "refs/heads/runner-redact-fixture".to_owned()
+    };
+    let mirror = dir.join("mirror");
+    assert!(
+        Command::new("git")
+            .args(["clone", "--quiet", "--no-checkout", "--shared", "--"])
+            .arg(&repo)
+            .arg(&mirror)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["update-ref", &reference, &commit])
+            .current_dir(&mirror)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(
+        &target,
+        json!({
+            "host": "forgejo", "repository": "owner/repo", "origin": "https://forge.example",
+            "git_dir": mirror, "current_ref": reference, "store": bad_store,
+            "check": "build", "trust_class": "untrusted",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &result,
+        json!({
+            "commit": commit, "tree": tree, "attempt": 1, "conclusion": "success",
+            "log_url": "https://logs.example/build",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["runner", "report"])
+        .arg(&target)
+        .arg(&result)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains(token), "{stderr}");
+    assert!(stderr.contains("sup runner report:"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

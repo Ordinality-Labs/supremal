@@ -61,6 +61,7 @@ pub fn run(json: bool, changes: &[&str], events: Option<&str>, html: Option<&str
 }
 
 fn unreadable(json: bool, message: &str) -> ExitCode {
+    let message = crate::redact_secrets(message);
     if json {
         emit_json("why", false, &json!({"error":message}).to_string());
     } else {

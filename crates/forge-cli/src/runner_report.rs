@@ -43,8 +43,8 @@ pub(crate) fn run(options: Option<Options<'_>>, json: bool) -> ExitCode {
             ExitCode::from(EXIT_OK)
         }
         Err(error) => {
+            let error = forge_server::views::redact_secrets(&error.to_string());
             if json {
-                let error = forge_server::views::redact_secrets(&error.to_string());
                 emit_json("runner", false, &json!({"error": error}).to_string());
             } else {
                 eprintln!("sup runner report: {error}");

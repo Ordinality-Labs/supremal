@@ -228,3 +228,32 @@ fn cli_export_restore_backup_and_doctor_workflow() {
     let _ = fs::remove_dir_all(&backups);
     let _ = fs::remove_dir_all(&bad_dst);
 }
+
+#[test]
+fn backup_status_json_redacts_last_tested_restore_error() {
+    let token = concat!("ghp_", "backupStatusSecretToken0123456789");
+    let data_dir = temp_dir("backup-redact");
+    let state = forge_store::backup::BackupState {
+        last_tested_restore_ok: Some(false),
+        last_tested_restore_at_ms: Some(1_700_000_000_000),
+        last_tested_restore_error: Some(format!("restore failed with {token}")),
+        ..Default::default()
+    };
+    state.save(&data_dir).unwrap();
+
+    let out = Command::new(sup_bin())
+        .args(["backup", "status", "--data-dir"])
+        .arg(&data_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.contains(token), "{stdout}");
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        body["data"]["last_tested_restore_error"],
+        "restore failed with [REDACTED]"
+    );
+    let _ = fs::remove_dir_all(&data_dir);
+}

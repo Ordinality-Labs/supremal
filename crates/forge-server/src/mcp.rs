@@ -62,10 +62,11 @@ pub fn bound_text(input: &str, max_bytes: usize) -> BoundedText {
 /// Format untrusted external text as a separate JSON object so callers never
 /// confuse repository, PR, branch, or log content with Supremal instructions.
 pub fn untrusted_json(source: &str, raw_text: &str, max_bytes: usize) -> String {
-    let bounded = bound_text(raw_text, max_bytes);
+    let redacted = redact_secrets(raw_text);
+    let bounded = bound_text(&redacted, max_bytes);
     format!(
         r#"{{"trust":"untrusted","source":"{}","truncated":{},"text":"{}"}}"#,
-        json_escape(source),
+        json_escape(&redact_secrets(source)),
         bounded.truncated,
         json_escape(&bounded.text),
     )
@@ -106,7 +107,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
         }
         _ => format!(
             r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"method not found: {}"}}}}"#,
-            json_escape(&method),
+            json_escape(&redact_secrets(&method)),
         ),
     };
     Some(response)
@@ -146,7 +147,10 @@ fn dispatch_with_replay(
             ))
         }
         "forge_rehearse" => dispatch_rehearse(request_json),
-        other => Err(format!("unknown or disallowed tool: {other}")),
+        other => Err(format!(
+            "unknown or disallowed tool: {}",
+            redact_secrets(other)
+        )),
     }
 }
 
@@ -231,7 +235,7 @@ impl<'a> ClaimSession<'a> {
                         Ok(data) => (true, data),
                         Err(error) => (false, error.data()),
                     };
-                    let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
+                    let envelope = crate::views::envelope(command, ok, data);
                     (envelope.to_string(), !ok)
                 } else {
                     match dispatch_with_replay(name, line, self.why_replay.as_ref()) {
@@ -274,7 +278,7 @@ fn serve_lines<R: BufRead, W: Write>(
     match forge_store::queue_pause_warnings() {
         Ok(warnings) => {
             for warning in warnings {
-                eprintln!("WARNING: {warning}. Run sup doctor.");
+                eprintln!("WARNING: {}. Run sup doctor.", redact_secrets(&warning));
             }
         }
         Err(_) => eprintln!("WARNING: could not read queue pause state. Run sup doctor."),
@@ -290,8 +294,7 @@ fn serve_lines<R: BufRead, W: Write>(
 }
 
 fn untrusted_value(source: &str, raw_text: &str) -> Value {
-    let redacted = redact_secrets(raw_text);
-    let wrapped = untrusted_json(source, &redacted, MAX_TEXT_BYTES);
+    let wrapped = untrusted_json(source, raw_text, MAX_TEXT_BYTES);
     serde_json::from_str(&wrapped).expect("untrusted_json always produces valid JSON")
 }
 
@@ -896,5 +899,101 @@ mod tests {
         assert!(packet.contains(r#""revision":null"#));
         assert!(packet.contains(r#""source":"change_id","truncated":true,"text":"pr-""#));
         assert!(!packet.contains("BAD"));
+    }
+
+    #[test]
+    fn untrusted_json_redacts_secrets_before_bounding() {
+        let token = concat!("ghp_", "straddlingBoundaryToken0123456789");
+        let padding = "a".repeat(20);
+        let raw = format!("{padding}{token}-tail");
+        let wrapped = untrusted_json("job_log", &raw, 26);
+        assert!(!wrapped.contains("ghp_"), "{wrapped}");
+        assert!(!wrapped.contains(token), "{wrapped}");
+        assert!(wrapped.contains(r#""truncated":true"#), "{wrapped}");
+        assert!(wrapped.contains("[REDAC"), "{wrapped}");
+    }
+
+    #[test]
+    fn unknown_method_and_tool_errors_redact_secrets() {
+        let token = concat!("ghp_", "unknownMethodOrToolToken0123456789");
+        let method_req = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": format!("custom/{token}")
+        });
+        let method_resp = handle_jsonrpc_line(&method_req.to_string()).unwrap();
+        assert!(!method_resp.contains(token), "{method_resp}");
+        assert!(
+            method_resp.contains("method not found: custom/[REDACTED]"),
+            "{method_resp}"
+        );
+
+        let tool_err = dispatch_tool(&format!("forge_bad_{token}"), "{}").unwrap_err();
+        assert!(!tool_err.contains(token), "{tool_err}");
+        assert_eq!(tool_err, "unknown or disallowed tool: forge_bad_[REDACTED]");
+    }
+
+    #[test]
+    fn claim_session_responses_redact_secrets() {
+        use forge_core::action::ActorRole;
+        use forge_core::claim::{Delegation, Scope, Work};
+        use forge_store::SqliteStore;
+
+        let token = concat!("ghp_", "claimSessionSecretToken0123456789");
+        let dir = std::env::temp_dir().join(format!("sup-mcp-claim-redact-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("claims.db");
+        let mut store = SqliteStore::open_claims(&db).unwrap();
+        let human = Actor {
+            name: "oncall",
+            role: ActorRole::Human,
+        };
+        let work = Work {
+            scope: Scope::Incident,
+            repository: format!("org/repo-{token}"),
+            target: format!("inc-{token}"),
+        };
+        let delegation = Delegation {
+            id: format!("del-{token}"),
+            agent: "bot".into(),
+            work: work.clone(),
+            expires_at_ms: claims::now_ms() + 3_600_000,
+            max_attempts: 3,
+        };
+        store
+            .issue_delegation(human, &delegation, claims::now_ms)
+            .unwrap();
+
+        let agent = Actor {
+            name: "bot",
+            role: ActorRole::Agent,
+        };
+        let mut session = ClaimSession::new(store, agent);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "forge_claim",
+                "arguments": {
+                    "scope": "incident",
+                    "repository": work.repository,
+                    "target": work.target,
+                    "delegation_id": delegation.id,
+                    "ttl_ms": 300_000
+                }
+            }
+        });
+        let resp = session.handle_jsonrpc_line(&req.to_string()).unwrap();
+        assert!(!resp.contains(token), "{resp}");
+        assert!(resp.contains("[REDACTED]"), "{resp}");
+        let parsed: Value = serde_json::from_str(&resp).unwrap();
+        let inner: Value =
+            serde_json::from_str(parsed["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["ok"], true);
+        assert_eq!(inner["data"]["repository"], "org/repo-[REDACTED]");
+        assert_eq!(inner["data"]["target"], "inc-[REDACTED]");
+        assert_eq!(inner["data"]["delegation_id"], "del-[REDACTED]");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

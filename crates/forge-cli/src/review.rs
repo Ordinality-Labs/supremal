@@ -171,6 +171,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             args.iter().any(|arg| arg == "--json"),
         ),
     };
+    let data = forge_server::views::redact_json_value(data);
     if json {
         emit_json(command, exit == EXIT_OK, &data.to_string());
     } else if exit == EXIT_OK {
