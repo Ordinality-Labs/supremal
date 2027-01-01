@@ -1,11 +1,18 @@
 //! Numbered SQLite migrations with pre-migration backups.
 
+use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::backup::Backup;
+use rusqlite::{Connection, OpenFlags};
 
 use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
+
+static NEXT_BACKUP_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Current schema version understood by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
@@ -30,15 +37,186 @@ pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
 
 /// Return the backup file path created before upgrading from `from_version`.
 pub fn backup_path_for(db_path: &Path, from_version: u32) -> PathBuf {
-    let file_name = db_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("supremal.db");
+    let file_name = db_file_name(db_path);
     db_path.with_file_name(format!("{file_name}.bak-v{from_version}"))
 }
 
-/// Apply all pending numbered migrations, creating a backup before each step on
-/// an existing database.
+fn db_file_name(db_path: &Path) -> &str {
+    db_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("supremal.db")
+}
+
+fn backup_candidate_path(db_path: &Path, from_version: u32, attempt: u64) -> PathBuf {
+    if attempt == 0 {
+        return backup_path_for(db_path, from_version);
+    }
+    let file_name = db_file_name(db_path);
+    db_path.with_file_name(format!("{file_name}.bak-v{from_version}.{attempt}"))
+}
+
+struct StagedBackupGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl StagedBackupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for StagedBackupGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+            let mut journal = self.path.as_os_str().to_os_string();
+            journal.push("-journal");
+            let _ = std::fs::remove_file(PathBuf::from(journal));
+        }
+    }
+}
+
+fn map_backup_io_error(err: std::io::Error) -> StoreError {
+    if err.kind() == ErrorKind::StorageFull {
+        return StoreError::DiskFull {
+            message: err.to_string(),
+        };
+    }
+    StoreError::Io(err)
+}
+
+fn map_migration_error(version: u32, err: rusqlite::Error) -> StoreError {
+    if let rusqlite::Error::SqliteFailure(inner, msg) = &err
+        && inner.code == rusqlite::ErrorCode::DiskFull
+    {
+        return StoreError::DiskFull {
+            message: msg.clone().unwrap_or_else(|| inner.to_string()),
+        };
+    }
+    StoreError::Migration {
+        version,
+        message: err.to_string(),
+    }
+}
+
+fn create_private_temp_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    }
+}
+
+fn create_staged_backup_file(
+    db_path: &Path,
+    from_version: u32,
+) -> Result<StagedBackupGuard, StoreError> {
+    let file_name = db_file_name(db_path);
+    let pid = std::process::id();
+    loop {
+        let seq = NEXT_BACKUP_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let staged_path =
+            db_path.with_file_name(format!(".{file_name}.bak-v{from_version}.tmp-{pid}-{seq}"));
+        match create_private_temp_file(&staged_path) {
+            Ok(file) => {
+                drop(file);
+                return Ok(StagedBackupGuard::new(staged_path));
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(map_backup_io_error(err)),
+        }
+    }
+}
+
+fn publish_staged_backup(
+    staged_path: &Path,
+    db_path: &Path,
+    from_version: u32,
+) -> Result<PathBuf, StoreError> {
+    for attempt in 0u64.. {
+        let candidate = backup_candidate_path(db_path, from_version, attempt);
+        match std::fs::hard_link(staged_path, &candidate) {
+            Ok(()) => {
+                std::fs::remove_file(staged_path).map_err(map_backup_io_error)?;
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == ErrorKind::Unsupported => {
+                if candidate.exists() {
+                    continue;
+                }
+                std::fs::rename(staged_path, &candidate).map_err(map_backup_io_error)?;
+                return Ok(candidate);
+            }
+            Err(err) => return Err(map_backup_io_error(err)),
+        }
+    }
+    unreachable!("u64 attempt counter cannot be exhausted")
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> Result<(), StoreError> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let dir = File::open(parent).map_err(map_backup_io_error)?;
+    dir.sync_all().map_err(map_backup_io_error)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
+fn create_pre_upgrade_backup(
+    conn: &Connection,
+    db_path: &Path,
+    from_version: u32,
+) -> Result<PathBuf, StoreError> {
+    let mut staged = create_staged_backup_file(db_path, from_version)?;
+    let mut dst = Connection::open_with_flags(staged.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    {
+        let backup = Backup::new(conn, &mut dst)?;
+        backup.run_to_completion(256, Duration::from_millis(10), None)?;
+    }
+    dst.close().map_err(|(_, err)| StoreError::from(err))?;
+
+    let staged_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(staged.path())
+        .map_err(map_backup_io_error)?;
+    staged_file.sync_all().map_err(map_backup_io_error)?;
+    drop(staged_file);
+
+    let published = publish_staged_backup(staged.path(), db_path, from_version)?;
+    staged.disarm();
+    sync_parent_dir(&published)?;
+    Ok(published)
+}
+
+/// Apply all pending numbered migrations, creating one pre-upgrade snapshot on
+/// an existing database before upgrading.
 pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), StoreError> {
     let current = read_user_version(conn)?;
     if current > CURRENT_SCHEMA_VERSION {
@@ -48,24 +226,20 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
         });
     }
 
+    if current > 0 && current < CURRENT_SCHEMA_VERSION {
+        create_pre_upgrade_backup(conn, db_path, current)?;
+    }
+
     let mut version = current;
     while version < CURRENT_SCHEMA_VERSION {
         let next = version + 1;
-        if current > 0 {
-            let backup = backup_path_for(db_path, version);
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            std::fs::copy(db_path, &backup)?;
-        }
         let result = if next == 10 {
             let canonical = std::fs::canonicalize(db_path)?;
             migrate_credential_keys(conn, &canonical)
         } else {
             apply_migration(conn, next)
         };
-        result.map_err(|err| StoreError::Migration {
-            version: next,
-            message: err.to_string(),
-        })?;
+        result.map_err(|err| map_migration_error(next, err))?;
         version = next;
     }
 
@@ -888,8 +1062,8 @@ mod tests {
         drop(connection);
         let store = crate::SqliteStore::open(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-        assert!(backup_path_for(&db, 7).exists());
         assert!(backup_path_for(&db, 6).exists());
+        assert!(!backup_path_for(&db, 7).exists());
         assert!(!store.is_automation_stopped().unwrap());
         assert_eq!(
             store.list_queue_pauses().unwrap()[0]
@@ -1211,6 +1385,215 @@ mod tests {
             );
         }
         drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    fn list_dir_file_names(db: &Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(db.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    fn assert_no_temp_backup_files(db: &Path) {
+        let temp_files: Vec<String> = list_dir_file_names(db)
+            .into_iter()
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(
+            temp_files.is_empty(),
+            "expected no staged temp backup files, found {temp_files:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_mode_0600(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o600,
+            "expected 0o600 permissions on {}, got {mode:#o}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn online_backup_captures_committed_wal_rows_while_readonly_reader_is_active() {
+        let db = crate::tests::temp_db("wal-active-reader");
+        let mut writer = Connection::open(&db).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        apply_migration(&mut writer, 1).unwrap();
+        writer
+            .execute_batch(
+                "INSERT INTO observations (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+                 VALUES ('github', 'github.com', 'acct-1', 'pr/initial', 10, 10, 'd1', '{\"step\":1}');",
+            )
+            .unwrap();
+
+        // Hold an active WAL read transaction via open_readonly so a WAL
+        // truncate checkpoint cannot advance past this read mark.
+        let reader = crate::SqliteStore::open_readonly(&db).unwrap();
+        reader.conn.execute_batch("BEGIN;").unwrap();
+        let initial_count: i64 = reader
+            .conn
+            .query_row("SELECT count(*) FROM observations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(initial_count, 1);
+
+        // Commit additional rows into the WAL while the reader holds its read mark.
+        writer
+            .execute_batch(
+                "INSERT INTO observations (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+                 VALUES ('github', 'github.com', 'acct-1', 'pr/wal-only', 20, 20, 'd2', '{\"step\":2}');",
+            )
+            .unwrap();
+        drop(writer);
+
+        // Upgrade while the read-only connection still holds its active read transaction.
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(store.observation_count().unwrap(), 2);
+
+        let backup_path = backup_path_for(&db, 1);
+        assert!(backup_path.exists());
+        #[cfg(unix)]
+        assert_mode_0600(&backup_path);
+        assert_no_temp_backup_files(&db);
+
+        let backup_conn =
+            Connection::open_with_flags(&backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(read_user_version(&backup_conn).unwrap(), 1);
+        let integrity: String = backup_conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let backup_ids: Vec<String> = {
+            let mut stmt = backup_conn
+                .prepare("SELECT native_id FROM observations ORDER BY seq")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(backup_ids, vec!["pr/initial", "pr/wal-only"]);
+
+        reader.conn.execute_batch("COMMIT;").unwrap();
+        drop((backup_conn, reader, store));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn multi_version_upgrade_creates_single_starting_backup_only() {
+        let db = crate::tests::temp_db("single-backup-multi-step");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=6 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+
+        let backups: Vec<String> = list_dir_file_names(&db)
+            .into_iter()
+            .filter(|name| name.contains(".bak-v"))
+            .collect();
+        assert_eq!(backups, vec!["forge.db.bak-v6"]);
+        #[cfg(unix)]
+        assert_mode_0600(&backup_path_for(&db, 6));
+        assert_no_temp_backup_files(&db);
+
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn pre_existing_backup_is_preserved_and_collision_writes_sibling() {
+        let db = crate::tests::temp_db("backup-collision");
+        let mut conn = Connection::open(&db).unwrap();
+        apply_migration(&mut conn, 1).unwrap();
+        conn.execute_batch("INSERT INTO view_meta VALUES (1, 42, 0);")
+            .unwrap();
+        drop(conn);
+
+        let existing_backup = backup_path_for(&db, 1);
+        let sentinel = b"existing-operator-backup-sentinel";
+        std::fs::write(&existing_backup, sentinel).unwrap();
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+
+        // Original backup bytes must remain untouched.
+        assert_eq!(std::fs::read(&existing_backup).unwrap(), sentinel);
+
+        // A distinct .bak-v1 sibling must exist with the valid pre-upgrade snapshot.
+        let sibling = backup_candidate_path(&db, 1, 1);
+        assert!(sibling.exists(), "expected sibling backup at {sibling:?}");
+        #[cfg(unix)]
+        assert_mode_0600(&sibling);
+        assert_no_temp_backup_files(&db);
+
+        let backup_conn =
+            Connection::open_with_flags(&sibling, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(read_user_version(&backup_conn).unwrap(), 1);
+        assert_eq!(
+            backup_conn
+                .query_row("SELECT view_version FROM view_meta", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            42
+        );
+
+        drop((backup_conn, store));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn sqlite_full_during_migration_returns_disk_full() {
+        let db = crate::tests::temp_db("migration-disk-full");
+        let mut conn = Connection::open(&db).unwrap();
+        apply_migration(&mut conn, 1).unwrap();
+
+        let current_pages: i64 = conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        conn.pragma_update(None, "max_page_count", current_pages)
+            .unwrap();
+
+        let err = migrate(&mut conn, &db).unwrap_err();
+        assert!(
+            matches!(err, StoreError::DiskFull { .. }),
+            "expected StoreError::DiskFull, got {err:?}"
+        );
+        assert!(backup_path_for(&db, 1).exists());
+        assert_no_temp_backup_files(&db);
+
+        let storage_full = map_backup_io_error(std::io::Error::from(ErrorKind::StorageFull));
+        assert!(matches!(storage_full, StoreError::DiskFull { .. }));
+
+        drop(conn);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn failed_staged_backup_guard_removes_temp_file() {
+        let db = crate::tests::temp_db("staged-guard-cleanup");
+        let staged_path = {
+            let guard = create_staged_backup_file(&db, 1).unwrap();
+            let path = guard.path().to_path_buf();
+            assert!(path.exists());
+            #[cfg(unix)]
+            assert_mode_0600(&path);
+            path
+        };
+        assert!(!staged_path.exists());
+        assert_no_temp_backup_files(&db);
         crate::tests::cleanup(&db);
     }
 }
