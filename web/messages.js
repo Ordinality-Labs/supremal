@@ -175,6 +175,8 @@ const messages = Object.freeze({
   reviewLoadEmpty: "{complete} {detail}",
   utcOn: "UTC time shown.",
   utcOff: "UTC time hidden.",
+  utcSavedOn: "UTC time enabled for views with timestamps.",
+  utcSavedOff: "UTC time disabled for views with timestamps.",
 });
 
 if (typeof module !== "undefined") module.exports = messages;

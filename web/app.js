@@ -10,7 +10,10 @@ function uiLocale() {
 function createFormatters(locale) {
   return {
     locale,
-    dateTime: new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }),
+    dateTime: new Intl.DateTimeFormat(locale, {
+      year: "numeric", month: "short", day: "numeric",
+      hour: "numeric", minute: "2-digit", timeZoneName: "short",
+    }),
     relativeTime: new Intl.RelativeTimeFormat(locale, { numeric: "always", style: "narrow" }),
     number: new Intl.NumberFormat(locale),
     list: new Intl.ListFormat(locale, { style: "short", type: "unit" }),
@@ -93,6 +96,7 @@ const SECTIONS = [
   ["reviewFile", "outdatedComments"],
   [],
 ];
+const UTC_STORAGE_KEY = "supremal.showUtc";
 const BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 const BIDI_PARTS = new RegExp(`(${BIDI.source})`);
 const BIDI_NAMES = {
@@ -133,15 +137,26 @@ function formatAge(timestamp, now = Date.now(), { showUtc = false } = {}) {
   const date = new Date(timestamp);
   if (!Number.isFinite(date.getTime())) return t("timeUnknown");
   const { dateTime, relativeTime } = formatters();
-  const seconds = Math.max(0, Math.floor((now - timestamp) / 1000));
+  const deltaMs = now - timestamp;
   let age = t("justNow");
-  if (seconds >= 86400) age = relativeTime.format(-Math.floor(seconds / 86400), "day");
-  else if (seconds >= 3600) age = relativeTime.format(-Math.floor(seconds / 3600), "hour");
-  else if (seconds >= 60) age = relativeTime.format(-Math.floor(seconds / 60), "minute");
+  if (deltaMs < 0) {
+    const seconds = Math.max(1, Math.floor((timestamp - now) / 1000));
+    if (seconds >= 86400) age = relativeTime.format(Math.floor(seconds / 86400), "day");
+    else if (seconds >= 3600) age = relativeTime.format(Math.floor(seconds / 3600), "hour");
+    else if (seconds >= 60) age = relativeTime.format(Math.floor(seconds / 60), "minute");
+    else age = relativeTime.format(seconds, "second");
+  } else {
+    const seconds = Math.floor(deltaMs / 1000);
+    if (seconds >= 86400) age = relativeTime.format(-Math.floor(seconds / 86400), "day");
+    else if (seconds >= 3600) age = relativeTime.format(-Math.floor(seconds / 3600), "hour");
+    else if (seconds >= 60) age = relativeTime.format(-Math.floor(seconds / 60), "minute");
+  }
   const utc = date.toISOString();
+  const year = date.getUTCFullYear();
+  const datetime = year >= 1 && year <= 9999 ? ` datetime="${utc}"` : "";
   const detail = escapeHtml(t("utcTime", { time: utc }));
   const local = escapeHtml(t("localAge", { age, time: dateTime.format(date) }));
-  return `<time datetime="${utc}" title="${detail}">${local}<span class="sr-only">${t("timeDetail", { utc: detail })}</span>${showUtc ? `<span class="utc" aria-hidden="true">${t("utcSuffix", { utc: detail })}</span>` : ""}</time>`;
+  return `<time${datetime} title="${detail}">${local}<span class="sr-only">${t("timeDetail", { utc: detail })}</span>${showUtc ? `<span class="utc" aria-hidden="true">${t("utcSuffix", { utc: detail })}</span>` : ""}</time>`;
 }
 
 function label([key, glyph, tone]) {
@@ -695,6 +710,12 @@ function start() {
   let cachedReviewSnapshot;
   let active = 0;
   let showUtc = false;
+  try {
+    showUtc = globalThis.localStorage?.getItem(UTC_STORAGE_KEY) === "true";
+  } catch {
+    showUtc = false;
+  }
+  utcButton.setAttribute("aria-pressed", String(showUtc));
   let returnFocus;
   let returnFocusId;
   let results = [];
@@ -862,9 +883,16 @@ function start() {
 
   function toggleUtc() {
     showUtc = !showUtc;
+    try {
+      globalThis.localStorage?.setItem(UTC_STORAGE_KEY, String(showUtc));
+    } catch {}
     utcButton.setAttribute("aria-pressed", String(showUtc));
     paint();
-    announce(showUtc ? "utcOn" : "utcOff");
+    if (tabs[active].dataset.view === "reviews") {
+      announce(showUtc ? "utcSavedOn" : "utcSavedOff");
+    } else {
+      announce(showUtc ? "utcOn" : "utcOff");
+    }
   }
 
   function commands() {
