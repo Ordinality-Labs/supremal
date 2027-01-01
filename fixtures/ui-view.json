@@ -39,7 +39,7 @@
         "bucket": "wait",
         "count": 1,
         "changes": [
-          {"change": "PR #221", "account": "maintainer", "repository": "example/forge", "reason": "Landing is paused while trunk is broken", "age": 1798645500000}
+          {"change": "PR #221", "account": "maintainer", "repository": "example/forge", "reason": "Landing is paused while trunk is broken", "age": 1798645500000, "wait_state": "blocked"}
         ]
       },
       {

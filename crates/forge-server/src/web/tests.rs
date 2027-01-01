@@ -396,6 +396,85 @@ fn landing_prioritizes_groups_and_retains_required_row_data() {
 }
 
 #[test]
+fn wait_state_round_trips_accepts_legacy_snapshots_and_aligns_with_next_step_table() {
+    let fixture = snapshot();
+    let parsed = Views::from_json(&fixture).unwrap();
+    let wait_row = parsed
+        .landing
+        .changes
+        .iter()
+        .find(|row| row.bucket == ChangeBucket::Wait)
+        .unwrap();
+    assert_eq!(wait_row.wait_state, Some(WaitState::Blocked));
+    assert!(
+        parsed
+            .landing
+            .changes
+            .iter()
+            .filter(|row| row.bucket != ChangeBucket::Wait)
+            .all(|row| row.wait_state.is_none())
+    );
+    assert_eq!(parsed.to_json(), fixture);
+
+    let mut with_in_progress = fixture.clone();
+    with_in_progress["landing"]["groups"][2]["changes"][0]["wait_state"] = json!("in_progress");
+    let parsed_in_progress = Views::from_json(&with_in_progress).unwrap();
+    assert_eq!(
+        parsed_in_progress
+            .landing
+            .changes
+            .iter()
+            .find(|row| row.bucket == ChangeBucket::Wait)
+            .unwrap()
+            .wait_state,
+        Some(WaitState::InProgress)
+    );
+    assert_eq!(parsed_in_progress.to_json(), with_in_progress);
+
+    let mut legacy = fixture.clone();
+    legacy["landing"]["groups"][2]["changes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("wait_state");
+    let parsed_legacy = Views::from_json(&legacy).unwrap();
+    assert_eq!(
+        parsed_legacy
+            .landing
+            .changes
+            .iter()
+            .find(|row| row.bucket == ChangeBucket::Wait)
+            .unwrap()
+            .wait_state,
+        None
+    );
+    assert_eq!(parsed_legacy.to_json(), legacy);
+
+    let mut invalid = fixture;
+    invalid["landing"]["groups"][2]["changes"][0]["wait_state"] = json!("stalled");
+    assert_eq!(
+        Views::from_json(&invalid).unwrap_err(),
+        "invalid wait state"
+    );
+
+    for rule in forge_core::next_step::NEXT_STEP_TABLE {
+        let mapped = WaitState::from_reason_code(rule.reason_code);
+        match (rule.step, rule.reason_code) {
+            (
+                forge_core::next_step::NextStep::Wait,
+                "open_incident" | "queued_sibling_conflict",
+            ) => assert_eq!(mapped, Some(WaitState::Blocked), "{}", rule.reason_code),
+            (forge_core::next_step::NextStep::Wait, "queued_or_running") => {
+                assert_eq!(mapped, Some(WaitState::InProgress), "{}", rule.reason_code)
+            }
+            (forge_core::next_step::NextStep::Wait, other) => {
+                panic!("unexpected Wait rule in NEXT_STEP_TABLE: {other}")
+            }
+            _ => assert_eq!(mapped, None, "{}", rule.reason_code),
+        }
+    }
+}
+
+#[test]
 fn trunk_preserves_verdict_history_breakages_and_exposure() {
     let fixture = snapshot();
     let view = Views::from_json(&fixture).unwrap().trunk.to_json();

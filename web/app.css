@@ -78,6 +78,7 @@ dd { margin: 0; }
 .rows > li + li { border-top: 1px solid var(--border); }
 .change { display: grid; grid-template-columns: minmax(8rem, 1fr) minmax(10rem, 2fr) minmax(10rem, auto); gap: var(--space-1) var(--space-4); }
 .change .meta, .change strong { display: block; }
+.change .status { margin-inline-end: var(--space-2); }
 .history { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-block-start: var(--space-2); }
 .history-mark {
   padding: var(--space-1) var(--space-2);
