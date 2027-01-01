@@ -30,16 +30,16 @@
         "revision": { "$ref": "#/$defs/textOrNull" },
         "base": { "$ref": "#/$defs/textOrNull" },
         "failure_kind": { "enum": ["ratchet", "test", "conflict", "trunk_incident", "other"] },
-        "signature": { "$ref": "#/$defs/textOrNull" },
-        "reproduction_command": { "$ref": "#/$defs/textOrNull" },
-        "paths": { "$ref": "#/$defs/textList" },
-        "checks": { "$ref": "#/$defs/textList" },
+        "signature": { "enum": ["signature", null] },
+        "reproduction_command": { "enum": ["reproduction_command", null] },
+        "paths": { "enum": ["path", null] },
+        "checks": { "enum": ["check", null] },
         "conflict": {
           "type": ["object", "null"],
           "required": ["other_change", "paths", "ord_repair_package"],
           "properties": {
             "other_change": { "const": "other_change" },
-            "paths": { "$ref": "#/$defs/textList" },
+            "paths": { "enum": ["conflict_path", null] },
             "ord_repair_package": {
               "type": ["object", "null"],
               "required": ["schema", "source"],
@@ -68,7 +68,15 @@
             "required": ["trust", "source", "truncated", "text"],
             "properties": {
               "trust": { "const": "untrusted" },
-              "source": { "type": "string" },
+              "source": {
+                "enum": [
+                  "change_id", "incident_id", "job_log",
+                  "repository_text", "pr_body", "branch_name", "change_text",
+                  "commit_message", "pr_title", "review_comment",
+                  "signature", "reproduction_command", "path", "check",
+                  "other_change", "conflict_path", "ord_repair_package"
+                ]
+              },
               "truncated": { "type": "boolean" },
               "text": { "type": "string" }
             }

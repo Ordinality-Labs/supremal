@@ -20,7 +20,8 @@ pub(crate) const MCP_INPUT_SCHEMA: &str = concat!(
     r#""ord_repair_package":{"type":["object","string"]},"max_log_bytes":{"type":"integer","minimum":0},"#,
     r#""limits":{"type":"object","properties":{"max_attempts":{"type":"integer","minimum":0},"#,
     r#""max_time_secs":{"type":"integer","minimum":0},"max_concurrent_repairs":{"type":"integer","minimum":0}}},"#,
-    r#""repository_text":{"type":"string"},"pr_body":{"type":"string"},"branch_name":{"type":"string"},"change_text":{"type":"string"}}}"#,
+    r#""repository_text":{"type":"string"},"pr_body":{"type":"string"},"branch_name":{"type":"string"},"change_text":{"type":"string"},"#,
+    r#""commit_message":{"type":"string"},"pr_title":{"type":"string"},"review_comments":{"type":"array","items":{"type":"string"}}}}"#,
 );
 
 #[derive(Debug)]
@@ -114,6 +115,9 @@ fn packet_input(
     input.pr_body = string(args, "pr_body")?;
     input.branch_name = string(args, "branch_name")?;
     input.change_text = string(args, "change_text")?;
+    input.commit_message = string(args, "commit_message")?;
+    input.pr_title = string(args, "pr_title")?;
+    input.review_comments = strings(args, "review_comments")?;
     let package = match args.get("ord_repair_package") {
         None | Some(Json::Null) => None,
         Some(Json::String(text)) => {
@@ -216,7 +220,7 @@ fn serialize(packet: &WorkPacket) -> String {
             format!(
                 r#"{{"other_change":{},"paths":{},"ord_repair_package":{repair}}}"#,
                 quote(conflict.other_change),
-                array(conflict.paths.iter().map(String::as_str)),
+                optional(conflict.paths),
             )
         },
     );
@@ -234,10 +238,10 @@ fn serialize(packet: &WorkPacket) -> String {
         revision = optional(packet.revision.as_deref()),
         base = optional(packet.base.as_deref()),
         kind = quote(packet.failure_kind.as_str()),
-        sig = optional(packet.signature.as_deref()),
-        repro = optional(packet.reproduction_command.as_deref()),
-        paths = array(packet.paths.iter().map(String::as_str)),
-        checks = array(packet.checks.iter().map(String::as_str)),
+        sig = optional(packet.signature),
+        repro = optional(packet.reproduction_command),
+        paths = optional(packet.paths),
+        checks = optional(packet.checks),
         conflict = conflict,
         attempts = packet.limits.max_attempts,
         time = packet.limits.max_time_secs,
@@ -512,6 +516,66 @@ mod tests {
                 requested: Some(requested),
                 current: Some(current),
             }) if requested == "old-request" && current == "new"
+        ));
+    }
+
+    #[test]
+    fn mcp_input_schema_is_valid_json_and_includes_commit_and_review_fields() {
+        let parsed = parse(MCP_INPUT_SCHEMA).expect("MCP_INPUT_SCHEMA must be valid JSON");
+        let props = parsed
+            .object()
+            .unwrap()
+            .get("properties")
+            .unwrap()
+            .object()
+            .unwrap();
+        assert!(props.contains_key("commit_message"));
+        assert!(props.contains_key("pr_title"));
+        assert!(props.contains_key("review_comments"));
+    }
+
+    #[test]
+    fn serializes_source_pointers_and_commit_review_context_with_redaction_and_bounds() {
+        let seeded = format!("{}{}", "ghp_", "mockAdapterValue67890");
+        let raw = format!(
+            r#"{{"change":"pr-42","revision":"rev1","base":"base1","failure_kind":"test","signature":"test failed","reproduction_command":"cargo test","paths":["src/lib.rs"],"checks":["cargo test"],"commit_message":"fix {seeded} bug","pr_title":"Add commit context","review_comments":["","check {seeded}","looks good"]}}"#
+        );
+        let serialized = packet_json(&raw, None, Some(24)).unwrap();
+        for fragment in [
+            r#""signature":"signature""#,
+            r#""reproduction_command":"reproduction_command""#,
+            r#""paths":"path""#,
+            r#""checks":"check""#,
+            r#""trust":"untrusted","source":"signature","truncated":false,"text":"test failed""#,
+            r#""trust":"untrusted","source":"reproduction_command","truncated":false,"text":"cargo test""#,
+            r#""trust":"untrusted","source":"path","truncated":false,"text":"src/lib.rs""#,
+            r#""trust":"untrusted","source":"check","truncated":false,"text":"cargo test""#,
+            r#""trust":"untrusted","source":"commit_message","truncated":false,"text":"fix [REDACTED] bug""#,
+            r#""trust":"untrusted","source":"pr_title","truncated":false,"text":"Add commit context""#,
+            r#""trust":"untrusted","source":"review_comment","truncated":false,"text":"check [REDACTED]""#,
+            r#""trust":"untrusted","source":"review_comment","truncated":false,"text":"looks good""#,
+        ] {
+            assert!(
+                serialized.contains(fragment),
+                "missing {fragment} in {serialized}"
+            );
+        }
+        assert!(!serialized.contains(&seeded));
+    }
+
+    #[test]
+    fn rejects_sensitive_reproduction_command_and_checks() {
+        let seeded = format!("{}{}", "sk-", "adapterValue0123456789");
+        let bad_repro = format!(r#"{{"change":"pr-42","reproduction_command":"run {seeded}"}}"#);
+        assert!(matches!(
+            packet_json(&bad_repro, None, Some(4)),
+            Err(InputError::Packet(PacketError::SensitiveReproductionData))
+        ));
+
+        let bad_check = format!(r#"{{"change":"pr-42","checks":["cargo test {seeded}"]}}"#);
+        assert!(matches!(
+            packet_json(&bad_check, None, Some(4)),
+            Err(InputError::Packet(PacketError::SensitiveReproductionData))
         ));
     }
 }

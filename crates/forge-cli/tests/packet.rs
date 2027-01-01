@@ -142,21 +142,33 @@ fn context<'a>(packet: &'a Value, source: &str) -> &'a Value {
     item
 }
 
+fn contexts<'a>(packet: &'a Value, source: &str) -> Vec<&'a Value> {
+    packet["untrusted_context"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["source"] == source)
+        .inspect(|item| assert_eq!(item["trust"], "untrusted"))
+        .collect()
+}
+
 fn run_command(repo: &Path, command: &Value) -> Output {
     run_git(repo, text(command).strip_prefix("git ").unwrap())
 }
 
 fn assert_reproduces(repo: &Path, packet: &Value) {
     assert_eq!(packet["step"], "repair");
-    let output = run_command(repo, &packet["reproduction_command"]);
+    let repro = context(packet, text(&packet["reproduction_command"]));
+    let output = run_command(repo, &repro["text"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let output = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
-    assert!(output.contains(text(&packet["signature"])), "{output}");
+    let sig = context(packet, text(&packet["signature"]));
+    assert!(output.contains(text(&sig["text"])), "{output}");
 }
 
 fn assert_checks_pass(repo: &Path, packet: &Value) {
-    for check in packet["checks"].as_array().unwrap() {
-        success(run_command(repo, check));
+    for check in contexts(packet, text(&packet["checks"])) {
+        success(run_command(repo, &check["text"]));
     }
 }
 
@@ -187,7 +199,8 @@ fn reproduces_and_repairs_ratchet_from_packet() {
     assert_reproduces(&clean, &packet);
     let log = text(&context(&packet, "job_log")["text"]);
     let count = log.split_once(": ").unwrap().1;
-    write(&clean, text(&packet["paths"][0]), &format!("{count}\n"));
+    let paths = contexts(&packet, text(&packet["paths"]));
+    write(&clean, text(&paths[0]["text"]), &format!("{count}\n"));
     assert_checks_pass(&clean, &packet);
 }
 
@@ -214,7 +227,8 @@ fn reproduces_and_repairs_test_failure_from_packet() {
     assert_reproduces(&clean, &packet);
     let log = text(&context(&packet, "job_log")["text"]);
     let expected = log.split_once(": ").unwrap().1;
-    write(&clean, text(&packet["paths"][0]), &format!("{expected}\n"));
+    let paths = contexts(&packet, text(&packet["paths"]));
+    write(&clean, text(&paths[0]["text"]), &format!("{expected}\n"));
     assert_checks_pass(&clean, &packet);
 }
 
@@ -258,8 +272,9 @@ fn reproduces_and_repairs_conflict_from_packet() {
     ))
     .unwrap();
     assert_eq!(package["schema"], "pqvcs/repair-package/v1");
-    assert_eq!(package["conflicts"][0]["path"], conflict["paths"][0]);
-    let path = text(&conflict["paths"][0]);
+    let conflict_paths = contexts(&packet, text(&conflict["paths"]));
+    assert_eq!(package["conflicts"][0]["path"], conflict_paths[0]["text"]);
+    let path = text(&conflict_paths[0]["text"]);
     let ours = git(&clean, &format!("show :2:{path}"));
     let theirs = git(&clean, &format!("show :3:{path}"));
     write(&clean, path, &format!("{ours}\n{theirs}\n"));
