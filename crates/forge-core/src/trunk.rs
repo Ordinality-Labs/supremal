@@ -1,5 +1,8 @@
 //! Pure, `#![no_std]` trunk health and verdict evaluation rules (Design §4).
 
+use crate::ci_evidence::{BoundCiResult, ReporterTrust};
+use crate::result_applicability::Applicability;
+
 /// Verdict for a single check on a single exact tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckVerdict {
@@ -33,6 +36,30 @@ pub enum NotEvaluatedReason {
     CheckerModifiedByChange,
     InputsChanged,
     UntrustedReporter,
+    IncompleteBinding,
+    StaleBinding,
+}
+
+impl NotEvaluatedReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Skipped => "skipped",
+            Self::Neutral => "neutral",
+            Self::Cancelled => "cancelled",
+            Self::Absent => "absent",
+            Self::TimedOut => "timed_out",
+            Self::MemoryLimit => "memory_limit",
+            Self::DiskLimit => "disk_limit",
+            Self::ProcessLimit => "process_limit",
+            Self::NetworkBlocked => "network_blocked",
+            Self::SandboxUnavailable => "sandbox_unavailable",
+            Self::CheckerModifiedByChange => "checker_modified_by_change",
+            Self::InputsChanged => "inputs_changed",
+            Self::UntrustedReporter => "untrusted_reporter",
+            Self::IncompleteBinding => "incomplete_binding",
+            Self::StaleBinding => "stale_binding",
+        }
+    }
 }
 
 /// Conclusion reported by a host check run.
@@ -47,11 +74,23 @@ pub enum ObservedConclusion {
     Other,
 }
 
-/// Observed check run metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ObservedRun {
-    pub conclusion: ObservedConclusion,
-    pub trusted_reporter: bool,
+impl ObservedConclusion {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) if v.eq_ignore_ascii_case("success") => Self::Success,
+            Some(v)
+                if v.eq_ignore_ascii_case("failure")
+                    || v.eq_ignore_ascii_case("action_required") =>
+            {
+                Self::Failure
+            }
+            Some(v) if v.eq_ignore_ascii_case("skipped") => Self::Skipped,
+            Some(v) if v.eq_ignore_ascii_case("neutral") => Self::Neutral,
+            Some(v) if v.eq_ignore_ascii_case("cancelled") => Self::Cancelled,
+            Some(v) if v.eq_ignore_ascii_case("timed_out") => Self::TimedOut,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// Result of running a configured fast check from `{tool}` on `{tree}`.
@@ -71,9 +110,10 @@ pub struct EvaluationRun {
 }
 
 /// All inputs required to judge one `(commit, check)` pair.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CheckJudgmentInput {
-    pub observed: Option<ObservedRun>,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckJudgmentInput<'a> {
+    pub observed: Option<&'a BoundCiResult>,
+    pub applicability: Option<&'a Applicability>,
     pub evaluated: Option<EvaluationRun>,
     pub previous_verdict: Option<CheckVerdict>,
     pub declares_inputs: bool,
@@ -93,16 +133,27 @@ pub struct VerdictDecision {
 /// Judge a single check in strict Design §4 order:
 /// Observed -> Evaluated -> Carried -> NotEvaluated.
 ///
-/// A skipped, neutral, cancelled, timed-out, or untrusted run is never a pass.
-pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
+/// A skipped, neutral, cancelled, timed-out, untrusted, incomplete, or stale run is never a pass.
+pub fn judge_check(input: &CheckJudgmentInput<'_>) -> VerdictDecision {
     let mut fallback_reason = NotEvaluatedReason::Absent;
 
-    // 1. Observed (trusted reporter only; non-terminal conclusions never pass).
+    // 1. Observed (trusted reporter + complete, applicable binding only; non-terminal conclusions never pass).
     if let Some(obs) = input.observed {
-        if !obs.trusted_reporter {
+        if obs.reporter_trust != ReporterTrust::Trusted {
             fallback_reason = NotEvaluatedReason::UntrustedReporter;
-        } else {
-            match obs.conclusion {
+        } else if !obs.binding.is_complete() {
+            fallback_reason = NotEvaluatedReason::IncompleteBinding;
+        } else if let Some(applicability) = input.applicability
+            && !applicability.satisfies_rule()
+        {
+            fallback_reason = match applicability {
+                Applicability::Stale { .. } => NotEvaluatedReason::StaleBinding,
+                Applicability::CannotTell { .. } => NotEvaluatedReason::IncompleteBinding,
+                Applicability::Applies { .. } => unreachable!(),
+            };
+        } else if obs.conclusion.is_some() {
+            let conclusion = ObservedConclusion::parse(obs.conclusion.as_deref());
+            match conclusion {
                 ObservedConclusion::Success => {
                     return VerdictDecision {
                         verdict: CheckVerdict::Pass,
@@ -124,6 +175,26 @@ pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
                 ObservedConclusion::Cancelled => fallback_reason = NotEvaluatedReason::Cancelled,
                 ObservedConclusion::TimedOut => fallback_reason = NotEvaluatedReason::TimedOut,
                 ObservedConclusion::Other => fallback_reason = NotEvaluatedReason::Absent,
+            }
+        } else {
+            match obs.verdict {
+                CheckVerdict::Pass => {
+                    return VerdictDecision {
+                        verdict: CheckVerdict::Pass,
+                        basis: VerdictBasis::Observed,
+                        reason: None,
+                        ran_in_sandbox: false,
+                    };
+                }
+                CheckVerdict::Fail => {
+                    return VerdictDecision {
+                        verdict: CheckVerdict::Fail,
+                        basis: VerdictBasis::Observed,
+                        reason: None,
+                        ran_in_sandbox: false,
+                    };
+                }
+                CheckVerdict::NotEvaluated => fallback_reason = NotEvaluatedReason::Absent,
             }
         }
     }
@@ -268,31 +339,43 @@ pub fn classify_trunk(verdicts: &[VerdictDecision], host_gate: HostGateStatus) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ci_evidence::CheckBinding;
 
-    fn empty_input() -> CheckJudgmentInput {
-        CheckJudgmentInput {
-            observed: None,
-            evaluated: None,
-            previous_verdict: None,
-            declares_inputs: false,
-            inputs_unchanged: false,
-            change_edits_checker: false,
+    fn empty_input() -> CheckJudgmentInput<'static> {
+        CheckJudgmentInput::default()
+    }
+
+    fn bound_run(conclusion: &str, trust: ReporterTrust) -> BoundCiResult {
+        BoundCiResult {
+            id: "run-1".into(),
+            binding: CheckBinding {
+                tree: Some("tree-1".into()),
+                commit: Some("commit-1".into()),
+                base: Some("base-1".into()),
+                check: Some("check-1".into()),
+                workflow_digest: Some("wf-1".into()),
+                environment: Some("linux".into()),
+                reporter: Some("github-actions".into()),
+            },
+            reporter_trust: trust,
+            attempt: Some(1),
+            conclusion: Some(conclusion.into()),
+            verdict: BoundCiResult::verdict_from_conclusion(Some(conclusion)),
+            ..BoundCiResult::default()
         }
     }
 
     #[test]
     fn skipped_neutral_cancelled_never_become_pass() {
         for (conclusion, expected_reason) in [
-            (ObservedConclusion::Skipped, NotEvaluatedReason::Skipped),
-            (ObservedConclusion::Neutral, NotEvaluatedReason::Neutral),
-            (ObservedConclusion::Cancelled, NotEvaluatedReason::Cancelled),
-            (ObservedConclusion::TimedOut, NotEvaluatedReason::TimedOut),
+            ("SKIPPED", NotEvaluatedReason::Skipped),
+            ("NEUTRAL", NotEvaluatedReason::Neutral),
+            ("CANCELLED", NotEvaluatedReason::Cancelled),
+            ("TIMED_OUT", NotEvaluatedReason::TimedOut),
         ] {
+            let obs = bound_run(conclusion, ReporterTrust::Trusted);
             let d = judge_check(&CheckJudgmentInput {
-                observed: Some(ObservedRun {
-                    conclusion,
-                    trusted_reporter: true,
-                }),
+                observed: Some(&obs),
                 ..empty_input()
             });
             assert_eq!(d.verdict, CheckVerdict::NotEvaluated);
@@ -303,11 +386,9 @@ mod tests {
 
     #[test]
     fn failure_carries_forward_until_pass_and_green_host_gate_cannot_hide_it() {
+        let obs = bound_run("SKIPPED", ReporterTrust::Trusted);
         let carried_fail = judge_check(&CheckJudgmentInput {
-            observed: Some(ObservedRun {
-                conclusion: ObservedConclusion::Skipped,
-                trusted_reporter: true,
-            }),
+            observed: Some(&obs),
             previous_verdict: Some(CheckVerdict::Fail),
             ..empty_input()
         });
@@ -489,16 +570,23 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_reporter_is_not_accepted_as_pass() {
+    fn untrusted_reporter_or_missing_binding_is_not_accepted_as_pass() {
+        let untrusted = bound_run("SUCCESS", ReporterTrust::Untrusted);
         let d = judge_check(&CheckJudgmentInput {
-            observed: Some(ObservedRun {
-                conclusion: ObservedConclusion::Success,
-                trusted_reporter: false,
-            }),
+            observed: Some(&untrusted),
             ..empty_input()
         });
         assert_eq!(d.verdict, CheckVerdict::NotEvaluated);
         assert_eq!(d.reason, Some(NotEvaluatedReason::UntrustedReporter));
+
+        let mut incomplete = bound_run("SUCCESS", ReporterTrust::Trusted);
+        incomplete.binding.workflow_digest = None;
+        let d = judge_check(&CheckJudgmentInput {
+            observed: Some(&incomplete),
+            ..empty_input()
+        });
+        assert_eq!(d.verdict, CheckVerdict::NotEvaluated);
+        assert_eq!(d.reason, Some(NotEvaluatedReason::IncompleteBinding));
     }
 
     #[test]

@@ -326,6 +326,7 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
                         oid: oid.to_owned(),
                         committed_at: None,
                         replaced_by: None,
+                        ..RevisionRecord::default()
                     },
                 );
             } else {
@@ -346,6 +347,7 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
                     replaced_by: None,
                     checks: proposal.checks.clone(),
                     checks_complete: proposal.checks_complete,
+                    ..RevisionRecord::default()
                 },
             );
         }
@@ -409,6 +411,7 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
                 committed_at: owned_field(&value["commit"], "committed_date"),
                 checks,
                 checks_complete: issues.is_empty(),
+                ..TrunkTip::default()
             },
             issues,
             now_ms,
@@ -975,6 +978,7 @@ fn proposal(raw: &Value) -> Option<ProposalRecord> {
         state: field(raw, "state")?.into(),
         url: field(raw, "web_url")?.into(),
         base_ref: field(raw, "target_branch")?.into(),
+        base_oid: owned_field(&raw["diff_refs"], "base_sha"),
         updated_at: field(raw, "updated_at")?.into(),
         head_oid: owned_field(raw, "sha").or_else(|| owned_field(&raw["diff_refs"], "head_sha")),
         checks: Vec::new(),
@@ -1059,6 +1063,8 @@ fn check(raw: &Value, fallback_name: Option<&str>) -> Option<CheckEntry> {
         conclusion: conclusion.map(str::to_owned),
         started_at: owned_field(raw, "started_at"),
         completed_at: owned_field(raw, "finished_at"),
+        database_id: raw["id"].as_u64().filter(|id| *id > 0),
+        ..CheckEntry::default()
     })
 }
 

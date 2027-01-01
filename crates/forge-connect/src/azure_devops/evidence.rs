@@ -175,6 +175,7 @@ impl<T: AzureHttpTransport> AzureDevOpsConnector<T> {
                     replaced_by: None,
                     checks: vec![],
                     checks_complete: false,
+                    ..RevisionRecord::default()
                 },
             );
         }

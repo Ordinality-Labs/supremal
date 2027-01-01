@@ -91,10 +91,10 @@ impl Command {
                 let result = parse_result(&value["result"])?;
                 let candidate = parse_candidate(&value["candidate"])?;
                 let applicability = if let Some(store) = open_readonly(path)? {
-                    let reuse_enabled = match result.scope.check_name.as_deref() {
+                    let reuse_enabled = match result.binding.check.as_deref() {
                         Some(check)
                             if candidate.check_name.as_deref() == Some(check)
-                                && result.scope.tree != candidate.tree =>
+                                && result.binding.tree != candidate.tree =>
                         {
                             store.result_reuse_policy(check)?.enabled
                         }

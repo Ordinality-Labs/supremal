@@ -297,12 +297,40 @@ fn cmd_init(json: bool) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
+fn open_configured_store() -> Option<SqliteStore> {
+    let path = SqliteStore::configured_path()?;
+    if path.try_exists().ok() != Some(true) {
+        return None;
+    }
+    SqliteStore::open_readonly(&path).ok()
+}
+
 fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
-    let response = views::trunk();
+    let response = open_configured_store()
+        .map(|store| views::trunk_from_store(&store))
+        .unwrap_or_else(views::trunk);
     let health = response["data"]["health"].as_str().expect("trunk health");
     let host_gate = response["data"]["host_gate"].as_str().expect("host gate");
     if json {
         println!("{response}");
+    } else if let Some(checks) = response["data"]["checks"]
+        .as_array()
+        .filter(|checks| !checks.is_empty())
+    {
+        println!(
+            "Trunk: {health} (host gate: {host_gate}, checks: {})",
+            checks.len()
+        );
+        for check in checks {
+            let name = check["name"].as_str().unwrap_or("unknown");
+            let verdict = check["verdict"].as_str().unwrap_or("not_evaluated");
+            let binding = check["binding_status"].as_str().unwrap_or("cannot-tell");
+            if let Some(class) = check["failure_class"].as_str() {
+                println!("  {name}: {verdict} (binding: {binding}, class: {class})");
+            } else {
+                println!("  {name}: {verdict} (binding: {binding})");
+            }
+        }
     } else {
         println!("Trunk: {health} (host gate: {host_gate}, reason: no observations yet)");
     }
@@ -314,7 +342,9 @@ fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
 }
 
 fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
-    let response = views::next(limit);
+    let response = open_configured_store()
+        .map(|store| views::next_from_store(&store, limit))
+        .unwrap_or_else(|| views::next(limit));
     let data = &response["data"];
     if json {
         println!("{response}");
@@ -323,6 +353,15 @@ fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
             "Next steps: {} of {} open changes (partial: {}).",
             data["shown"], data["total"], data["partial"]
         );
+        if let Some(items) = data["items"].as_array() {
+            for item in items {
+                let change = item["change"].as_str().unwrap_or("unknown");
+                let step = item["step"].as_str().unwrap_or("unknown");
+                let reason = item["reason_code"].as_str().unwrap_or("unknown");
+                let actor = item["actor"].as_str().unwrap_or("none");
+                println!("  {change}: {step} ({reason}, actor: {actor})");
+            }
+        }
     }
     ExitCode::from(if response["ok"] == true {
         EXIT_OK
@@ -350,13 +389,36 @@ fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
         return ExitCode::from(EXIT_UNREADABLE);
     }
 
+    let response = open_configured_store()
+        .map(|store| views::why_from_store(&store, raw_change))
+        .unwrap_or_else(|| views::why(raw_change));
     if json {
-        println!("{}", views::why(raw_change));
+        println!("{response}");
     } else {
-        println!(
-            "Change {}: unknown (data_missing_or_stale — no observations recorded yet).",
-            redact_secrets(raw_change)
-        );
+        let data = &response["data"];
+        let checks = data["checks"].as_array();
+        if checks.is_some_and(|c| !c.is_empty()) {
+            let step = data["step"].as_str().unwrap_or("unknown");
+            let reason = data["reason_code"]
+                .as_str()
+                .unwrap_or("data_missing_or_stale");
+            let message = data["message"].as_str().unwrap_or("");
+            println!(
+                "Change {}: {step} ({reason} — {message})",
+                redact_secrets(raw_change)
+            );
+            for check in checks.unwrap_or(&Vec::new()) {
+                let name = check["name"].as_str().unwrap_or("unknown");
+                let verdict = check["verdict"].as_str().unwrap_or("not_evaluated");
+                let explanation = check["binding_explanation"].as_str().unwrap_or("");
+                println!("  {name}: {verdict} — {explanation}");
+            }
+        } else {
+            println!(
+                "Change {}: unknown (data_missing_or_stale — no observations recorded yet).",
+                redact_secrets(raw_change)
+            );
+        }
     }
     ExitCode::from(EXIT_OK)
 }

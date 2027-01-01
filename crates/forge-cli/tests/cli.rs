@@ -1000,6 +1000,18 @@ fn decision_to_json(
             "failure": failure,
             "repro_command": repro_command,
         }),
+        NextStepEvidence::NonCodeCheckFailure {
+            job,
+            failure,
+            class,
+            suggest_rerun,
+        } => serde_json::json!({
+            "kind": "non_code_check_failure",
+            "job": job,
+            "failure": failure,
+            "class": class.as_str(),
+            "suggest_rerun": suggest_rerun,
+        }),
         NextStepEvidence::ConflictsWithTrunk { paths, landing } => serde_json::json!({
             "kind": "conflicts_with_trunk",
             "paths": paths,
@@ -1084,6 +1096,8 @@ fn next_schema_validates_populated_decisions_for_all_eight_rules() {
             "pr-2",
             decide_next_step(&ChangeState {
                 own_check_failed_while_trunk_passes: true,
+                failing_class: Some(forge_core::failure_class::FailureClass::Code),
+                failing_binding_applicable: true,
                 failing_job: Some("check (linux)"),
                 failing_summary: Some("forge-core next_step::tests::case"),
                 repro_command: Some("cargo nextest run -p forge-core"),

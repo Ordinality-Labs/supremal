@@ -1,15 +1,18 @@
 //! Local declarations and append-only audit records for cross-tree CI reuse.
 
 use forge_core::check_class::CheckClass;
+use forge_core::ci_evidence::{BoundCiResult, CheckBinding, IdentityClaims, ReporterTrust};
+use forge_core::failure_class::ExitReason;
 use forge_core::result_applicability::{
     Applicability, CandidateSpec, CheckInputDeclaration, DeclarationContradiction, HistoricalRun,
-    InputFingerprints, InputKey, InputKind, ResultBinding, ReuseLogEntry, ReusePolicy,
-    compare_result, verify_declaration_against_history,
+    InputFingerprints, InputKey, InputKind, ReuseLogEntry, ReusePolicy, compare_result,
+    verify_declaration_against_history,
 };
 use forge_core::trunk::CheckVerdict;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
+use crate::ci_evidence::{parse_exit_reason, parse_identity_claims};
 use crate::{SqliteStore, StoreError, migrations::RESULT_APPLICABILITY_SCHEMA_VERSION};
 
 #[derive(Debug)]
@@ -112,10 +115,10 @@ impl SqliteStore {
 
     pub fn explain_result(
         &self,
-        result: &ResultBinding,
+        result: &BoundCiResult,
         candidate: &CandidateSpec,
     ) -> Result<Applicability, StoreError> {
-        let stored = match result.scope.check_name.as_deref() {
+        let stored = match result.binding.check.as_deref() {
             Some(check) if Some(check) == candidate.check_name.as_deref() => {
                 self.stored_declaration(check)?
             }
@@ -271,20 +274,189 @@ pub fn parse_candidate(value: &Value) -> Result<CandidateSpec, StoreError> {
     })
 }
 
-pub fn parse_result(value: &Value) -> Result<ResultBinding, StoreError> {
-    Ok(ResultBinding {
-        scope: parse_candidate(value)?,
-        id: match &value["id"] {
-            Value::Null => String::new(),
-            value => required_string(value, "id")?,
+pub fn parse_result(value: &Value) -> Result<BoundCiResult, StoreError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid("expected a result object"))?;
+    let id = match object.get("id") {
+        None | Some(Value::Null) => String::new(),
+        Some(value) => required_string(value, "id")?,
+    };
+    let conclusion = match object.get("conclusion") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(required_string(value, "conclusion")?),
+    };
+    let attempt = match object.get("attempt") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| invalid("attempt must be a positive integer"))?,
+        ),
+    };
+    let string_list = |key: &str| -> Result<Vec<String>, StoreError> {
+        match object.get(key) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(value) => value
+                .as_array()
+                .ok_or_else(|| invalid(&format!("{key} must be an array")))?
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| invalid(&format!("{key} entries must be strings")))
+                })
+                .collect(),
+        }
+    };
+    let diagnostics = string_list("diagnostics")?;
+    let passed_tests = string_list("passed_tests")?;
+    let delayed_landings = string_list("delayed_landings")?;
+    let identity_claims = match object.get("identity_claims") {
+        None | Some(Value::Null) => IdentityClaims::default(),
+        Some(value) => parse_identity_claims(value)?,
+    };
+
+    if let Some(binding_val) = object.get("binding") {
+        let binding_obj = binding_val
+            .as_object()
+            .ok_or_else(|| invalid("binding must be an object"))?;
+        let opt_field = |name: &str| -> Result<Option<String>, StoreError> {
+            match binding_obj.get(name) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => required_string(value, name).map(Some),
+            }
+        };
+        let binding = CheckBinding {
+            tree: opt_field("tree")?,
+            commit: opt_field("commit")?,
+            base: opt_field("base").or_else(|_| opt_field("base_commit"))?,
+            check: opt_field("check").or_else(|_| opt_field("check_name"))?,
+            workflow_digest: opt_field("workflow_digest")?,
+            environment: opt_field("environment")?,
+            reporter: opt_field("reporter")?,
+        };
+        let reporter_trust = match object.get("reporter_trust") {
+            Some(Value::String(s)) => match s.as_str() {
+                "trusted" => ReporterTrust::Trusted,
+                "untrusted" => ReporterTrust::Untrusted,
+                "unknown" => ReporterTrust::Unknown,
+                _ => {
+                    return Err(invalid(
+                        "expected reporter_trust: trusted, untrusted, or unknown",
+                    ));
+                }
+            },
+            None | Some(Value::Null) => match object.get("reporter_trusted") {
+                Some(Value::Bool(true)) => ReporterTrust::Trusted,
+                Some(Value::Bool(false)) => ReporterTrust::Untrusted,
+                None | Some(Value::Null) => ReporterTrust::Unknown,
+                _ => return Err(invalid("reporter_trusted must be a boolean")),
+            },
+            _ => return Err(invalid("reporter_trust must be a string")),
+        };
+        let exit_reason = match object.get("exit_reason") {
+            None | Some(Value::Null) => {
+                BoundCiResult::exit_reason_from_conclusion(conclusion.as_deref())
+            }
+            Some(Value::String(s)) => parse_exit_reason(s).ok_or_else(|| {
+                invalid("expected exit_reason: passed, failed, infrastructure, quota, or unknown")
+            })?,
+            _ => return Err(invalid("exit_reason must be a string")),
+        };
+        let verdict = match object.get("verdict") {
+            Some(Value::String(s)) => match s.as_str() {
+                "pass" => CheckVerdict::Pass,
+                "fail" => CheckVerdict::Fail,
+                "not-evaluated" => CheckVerdict::NotEvaluated,
+                _ => return Err(invalid("expected verdict: pass, fail, or not-evaluated")),
+            },
+            None | Some(Value::Null) => {
+                if conclusion.is_some() {
+                    BoundCiResult::verdict_from_conclusion(conclusion.as_deref())
+                } else {
+                    match exit_reason {
+                        ExitReason::Passed => CheckVerdict::Pass,
+                        ExitReason::Failed => CheckVerdict::Fail,
+                        ExitReason::Infrastructure | ExitReason::Quota | ExitReason::Unknown => {
+                            CheckVerdict::NotEvaluated
+                        }
+                    }
+                }
+            }
+            _ => return Err(invalid("verdict must be a string")),
+        };
+        let inputs = match object.get("inputs") {
+            None | Some(Value::Null) => InputFingerprints::new(),
+            Some(value) => parse_fingerprints(value)?,
+        };
+        return Ok(BoundCiResult {
+            id,
+            binding,
+            reporter_trust,
+            attempt,
+            conclusion,
+            verdict,
+            exit_reason,
+            diagnostics,
+            passed_tests,
+            delayed_landings,
+            identity_claims,
+            inputs,
+        });
+    }
+
+    let scope = parse_candidate(value)?;
+    let verdict = match value["verdict"].as_str() {
+        Some("pass") => CheckVerdict::Pass,
+        Some("fail") => CheckVerdict::Fail,
+        Some("not-evaluated") => CheckVerdict::NotEvaluated,
+        _ if value["verdict"].is_null() => CheckVerdict::NotEvaluated,
+        _ => return Err(invalid("expected verdict: pass, fail, or not-evaluated")),
+    };
+    let exit_reason = match object.get("exit_reason") {
+        Some(Value::String(s)) => parse_exit_reason(s).ok_or_else(|| {
+            invalid("expected exit_reason: passed, failed, infrastructure, quota, or unknown")
+        })?,
+        None | Some(Value::Null) => match verdict {
+            CheckVerdict::Pass => ExitReason::Passed,
+            CheckVerdict::Fail => ExitReason::Failed,
+            CheckVerdict::NotEvaluated => {
+                BoundCiResult::exit_reason_from_conclusion(conclusion.as_deref())
+            }
         },
-        verdict: match value["verdict"].as_str() {
-            Some("pass") => CheckVerdict::Pass,
-            Some("fail") => CheckVerdict::Fail,
-            Some("not-evaluated") => CheckVerdict::NotEvaluated,
-            _ if value["verdict"].is_null() => CheckVerdict::NotEvaluated,
-            _ => return Err(invalid("expected verdict: pass, fail, or not-evaluated")),
+        _ => return Err(invalid("exit_reason must be a string")),
+    };
+    Ok(BoundCiResult {
+        id,
+        binding: CheckBinding {
+            tree: scope.tree,
+            commit: match object.get("commit") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(required_string(v, "commit")?),
+            },
+            base: scope.base_commit,
+            check: scope.check_name,
+            workflow_digest: scope.workflow_digest,
+            environment: scope.environment,
+            reporter: scope.reporter,
         },
+        reporter_trust: if scope.reporter_trusted {
+            ReporterTrust::Trusted
+        } else {
+            ReporterTrust::Untrusted
+        },
+        attempt,
+        conclusion,
+        verdict,
+        exit_reason,
+        diagnostics,
+        passed_tests,
+        delayed_landings,
+        identity_claims,
+        inputs: scope.inputs,
     })
 }
 
@@ -297,18 +469,18 @@ pub fn parse_history(value: &Value) -> Result<Vec<HistoricalRun>, StoreError> {
         .collect()
 }
 
-fn result_json(result: &ResultBinding) -> Value {
+fn result_json(result: &BoundCiResult) -> Value {
     json!({
         "id": (!result.id.is_empty()).then_some(&result.id),
         "verdict": verdict_name(result.verdict),
-        "tree": result.scope.tree,
-        "base_commit": result.scope.base_commit,
-        "check_name": result.scope.check_name,
-        "workflow_digest": result.scope.workflow_digest,
-        "environment": result.scope.environment,
-        "reporter": result.scope.reporter,
-        "reporter_trusted": result.scope.reporter_trusted,
-        "inputs": fingerprints_json(&result.scope.inputs),
+        "tree": result.binding.tree,
+        "base_commit": result.binding.base,
+        "check_name": result.binding.check,
+        "workflow_digest": result.binding.workflow_digest,
+        "environment": result.binding.environment,
+        "reporter": result.binding.reporter,
+        "reporter_trusted": result.reporter_trust == ReporterTrust::Trusted,
+        "inputs": fingerprints_json(&result.inputs),
     })
 }
 
@@ -320,7 +492,7 @@ pub const fn verdict_name(verdict: CheckVerdict) -> &'static str {
     }
 }
 
-fn parse_fingerprints(value: &Value) -> Result<InputFingerprints, StoreError> {
+pub(crate) fn parse_fingerprints(value: &Value) -> Result<InputFingerprints, StoreError> {
     let mut inputs = InputFingerprints::new();
     for entry in value
         .as_array()
@@ -384,7 +556,7 @@ fn invalid(message: &str) -> StoreError {
 mod tests {
     use super::*;
 
-    fn pass(tree: &str) -> ResultBinding {
+    fn pass(tree: &str) -> BoundCiResult {
         parse_result(&json!({
             "id": format!("run-{tree}"), "verdict": "pass", "tree": tree,
             "base_commit": "base", "check_name": "lint", "workflow_digest": "workflow",
@@ -403,7 +575,7 @@ mod tests {
         }))
         .unwrap();
         let result = pass("a");
-        let candidate = pass("b").scope;
+        let candidate = CandidateSpec::from_binding(pass("b").binding, true, pass("b").inputs);
         let history = std::slice::from_ref(&result);
         assert!(store.check_input_declaration("lint").unwrap().is_none());
         assert!(!store.result_reuse_policy("lint").unwrap().enabled);
@@ -451,7 +623,7 @@ mod tests {
                     source_result_id: "run-a".into(),
                     source_tree: "a".into(),
                     target_tree: "b".into(),
-                    matched_inputs: result.scope.inputs.clone(),
+                    matched_inputs: result.inputs.clone(),
                 };
                 2
             ]
@@ -470,7 +642,7 @@ mod tests {
         store
             .set_result_reuse_policy("lint", ReusePolicy { enabled: true })
             .unwrap();
-        let contradictory_run = ResultBinding {
+        let contradictory_run = BoundCiResult {
             verdict: CheckVerdict::Fail,
             ..pass("d")
         };

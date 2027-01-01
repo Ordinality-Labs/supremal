@@ -18,7 +18,8 @@ use forge_store::claim::ClaimStore;
 use serde_json::{Value, json};
 
 use crate::claims;
-use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name};
+use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name, packet_json_with_store};
+use crate::views;
 use crate::why::{WhyReplay, render_change_json, unknown};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
@@ -117,30 +118,84 @@ pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
     dispatch_with_replay(name, request_json, None)
 }
 
+fn configured_readonly_store() -> Option<forge_store::SqliteStore> {
+    let path = forge_store::SqliteStore::configured_path()?;
+    path.exists()
+        .then(|| forge_store::SqliteStore::open_readonly(&path).ok())
+        .flatten()
+}
+
 fn dispatch_with_replay(
     name: &str,
     request_json: &str,
     replay: Option<&WhyReplay>,
 ) -> Result<String, String> {
+    let store = configured_readonly_store();
     match name {
-        "forge_trunk" => Ok(format!(
-            r#"{{"schema":"{SCHEMA}","command":"trunk","ok":true,"data":{{"health":"unknown","host_gate":"unknown","checks":[],"reason":"no_observations"}}}}"#
-        )),
-        "forge_next" => Ok(format!(
-            r#"{{"schema":"{SCHEMA}","command":"next","ok":true,"data":{{"items":[],"total":0,"shown":0,"partial":false}}}}"#
-        )),
+        "forge_trunk" => {
+            if let Some(store) = store.as_ref() {
+                let value = views::trunk_from_store(store);
+                if value["data"]["checks"]
+                    .as_array()
+                    .is_some_and(|c| !c.is_empty())
+                {
+                    return Ok(value.to_string());
+                }
+            }
+            Ok(format!(
+                r#"{{"schema":"{SCHEMA}","command":"trunk","ok":true,"data":{{"health":"unknown","host_gate":"unknown","checks":[],"reason":"no_observations"}}}}"#
+            ))
+        }
+        "forge_next" => {
+            if let Some(store) = store.as_ref() {
+                let value = views::next_from_store(store, None);
+                if value["data"]["total"].as_u64().unwrap_or(0) > 0 {
+                    return Ok(value.to_string());
+                }
+            }
+            Ok(format!(
+                r#"{{"schema":"{SCHEMA}","command":"next","ok":true,"data":{{"items":[],"total":0,"shown":0,"partial":false}}}}"#
+            ))
+        }
         "forge_why" => {
             let request = serde_json::from_str::<Value>(request_json).unwrap_or_default();
             let change = request["params"]["arguments"]["change"]
                 .as_str()
                 .or_else(|| request["change"].as_str())
                 .unwrap_or_default();
+            if replay.is_none()
+                && let Some(store) = store.as_ref()
+            {
+                let value = views::why_from_store(store, change);
+                if value["data"]["checks"]
+                    .as_array()
+                    .is_some_and(|c| !c.is_empty())
+                {
+                    return Ok(value.to_string());
+                }
+            }
             let explanation =
                 replay.map_or_else(|| unknown(change), |replay| replay.explain(change));
             Ok(render_change_json(&explanation))
         }
         "forge_packet" => {
-            let data = mcp_packet_json(request_json).map_err(|error| error.data_json())?;
+            let data = if let Some(store) = store.as_ref() {
+                let request = serde_json::from_str::<Value>(request_json).unwrap_or_default();
+                let args = request
+                    .get("params")
+                    .and_then(|p| p.get("arguments"))
+                    .unwrap_or(&request);
+                let target = args["change"]
+                    .as_str()
+                    .or_else(|| args["incident"].as_str());
+                let max = args["max_log_bytes"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok());
+                packet_json_with_store(&args.to_string(), target, max, Some(store))
+                    .map_err(|error| error.data_json())?
+            } else {
+                mcp_packet_json(request_json).map_err(|error| error.data_json())?
+            };
             Ok(format!(
                 r#"{{"schema":"{SCHEMA}","command":"packet","ok":true,"data":{data}}}"#
             ))

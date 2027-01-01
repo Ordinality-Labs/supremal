@@ -2,12 +2,15 @@
 
 use std::collections::BTreeMap;
 
+use forge_core::failure_class::FailureClass;
 use forge_core::packet::{
     ConflictContext, DEFAULT_MAX_LOG_BYTES, FailureKind, PacketError, PacketInput, PacketTarget,
     REPAIR_PACKAGE_SCHEMA, WorkPacket, build_packet, redact_secrets,
 };
+use forge_store::SqliteStore;
 
 use crate::mcp::{json_escape, parse_json_str_body};
+use crate::views;
 
 pub(crate) const MCP_INPUT_SCHEMA: &str = concat!(
     r#"{"type":"object","oneOf":[{"required":["change"]},{"required":["incident"]}],"properties":{"#,
@@ -52,6 +55,69 @@ pub fn packet_json(
 ) -> Result<String, InputError> {
     let value = parse(input).ok_or(InputError::Invalid)?;
     build_json(value.object()?, target, max_log_bytes)
+}
+
+/// Build a work packet and gate `step: "repair"` through the unified CI
+/// evaluation pipeline when `store` contains CI observations.
+pub fn packet_json_with_store(
+    input: &str,
+    target: Option<&str>,
+    max_log_bytes: Option<usize>,
+    store: Option<&SqliteStore>,
+) -> Result<String, InputError> {
+    let raw = packet_json(input, target, max_log_bytes)?;
+    let Some(store) = store else {
+        return Ok(raw);
+    };
+    let Ok(evaluations) = views::evaluate_store_ci(store) else {
+        return Ok(raw);
+    };
+    if evaluations.is_empty() {
+        return Ok(raw);
+    }
+    let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(raw);
+    };
+    let target_revision = payload["revision"].as_str();
+    let matched = evaluations
+        .iter()
+        .find(|(repo, eval)| {
+            target.is_some_and(|t| t == repo)
+                || target_revision.is_some_and(|rev| {
+                    eval.checks
+                        .iter()
+                        .any(|c| c.result.binding.commit.as_deref() == Some(rev))
+                })
+        })
+        .or_else(|| (evaluations.len() == 1).then(|| &evaluations[0]));
+    let Some((_repo, eval)) = matched else {
+        return Ok(raw);
+    };
+    if let Some(summary) = &eval.failure_summary {
+        payload["failure_class"] = serde_json::json!(summary.class.as_str());
+        payload["suggest_rerun"] = serde_json::json!(summary.suggest_rerun);
+        payload["binding_applicable"] = serde_json::json!(summary.binding_applicable);
+        if !summary.binding_applicable {
+            payload["step"] = serde_json::json!("unknown");
+            payload["reason_code"] = serde_json::json!("data_missing_or_stale");
+        } else if summary.class != FailureClass::Code {
+            let (step, reason_code) = match summary.class {
+                FailureClass::Infrastructure => ("wait", "infrastructure_failure"),
+                FailureClass::Quota => ("decide", "quota_failure"),
+                FailureClass::Flaky => ("wait", "flaky_check_failure"),
+                FailureClass::Unknown => ("unknown", "unknown_check_failure"),
+                FailureClass::Code => unreachable!(),
+            };
+            payload["step"] = serde_json::json!(step);
+            payload["reason_code"] = serde_json::json!(reason_code);
+        }
+    }
+    if let Some(last) = eval.checks.last() {
+        payload["binding_status"] =
+            serde_json::json!(views::applicability_status(&last.applicability));
+        payload["identity_claims"] = views::identity_claims_value(&last.identity_claims);
+    }
+    Ok(payload.to_string())
 }
 
 fn packet_input(

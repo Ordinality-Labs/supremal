@@ -5,11 +5,12 @@ use forge_connect::{
     CheckEntry, FetchOutcome, GitLabConnector, GitLabHttpResponse, GitLabHttpTransport,
     ListChangedRequest, RecordRef, TransportError,
 };
+use forge_core::ci_evidence::{BoundCiResult, CheckBinding, ReporterTrust};
 use forge_core::incident::{IncidentThresholds, should_close_incident, should_open_incident};
 use forge_core::next_step::{ChangeState, NextStep, decide_next_step};
 use forge_core::trunk::{
-    CheckJudgmentInput, CheckVerdict, HostGateStatus, ObservedConclusion, ObservedRun, TrunkHealth,
-    VerdictDecision, classify_trunk, judge_check,
+    CheckJudgmentInput, CheckVerdict, HostGateStatus, TrunkHealth, VerdictDecision, classify_trunk,
+    judge_check,
 };
 use serde_json::{Value, json};
 
@@ -185,16 +186,26 @@ fn complete<T: std::fmt::Debug>(outcome: FetchOutcome<T>) -> T {
 }
 
 fn verdict(check: &CheckEntry) -> VerdictDecision {
-    let conclusion = match check.conclusion.as_deref() {
-        Some("SUCCESS") => ObservedConclusion::Success,
-        Some("FAILURE") => ObservedConclusion::Failure,
-        _ => ObservedConclusion::Other,
+    let observed = BoundCiResult {
+        binding: CheckBinding {
+            tree: Some("tree".into()),
+            commit: Some("commit".into()),
+            base: Some("base".into()),
+            check: Some(check.name.clone()),
+            workflow_digest: Some("workflow".into()),
+            environment: Some("gitlab-runner".into()),
+            reporter: Some("gitlab".into()),
+        },
+        reporter_trust: ReporterTrust::Trusted,
+        attempt: Some(1),
+        conclusion: check.conclusion.clone(),
+        verdict: BoundCiResult::verdict_from_conclusion(check.conclusion.as_deref()),
+        exit_reason: BoundCiResult::exit_reason_from_conclusion(check.conclusion.as_deref()),
+        ..BoundCiResult::default()
     };
     judge_check(&CheckJudgmentInput {
-        observed: Some(ObservedRun {
-            conclusion,
-            trusted_reporter: true,
-        }),
+        observed: Some(&observed),
+        applicability: None,
         evaluated: None,
         previous_verdict: None,
         declares_inputs: false,

@@ -2,6 +2,7 @@
 
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
+use crate::failure_class::FailureClass;
 use crate::next_step::{ChangeState, NextStep, decide_next_step};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +213,8 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
             || missing_check_comparison
             || !(own_check_failed || conflicts || evidence.incident_open || needs_review || queued),
         own_check_failed_while_trunk_passes: own_check_failed,
+        failing_class: own_check_failed.then_some(FailureClass::Code),
+        failing_binding_applicable: own_check_failed,
         conflicts_with_trunk: conflicts,
         incident_open: evidence.incident_open,
         repairs_open_incident: false,

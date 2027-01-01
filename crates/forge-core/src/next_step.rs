@@ -1,5 +1,7 @@
 //! Pure, `#![no_std]` next-step decision table for open changes (Design §6).
 
+use crate::failure_class::FailureClass;
+
 /// Exactly one recommended action for an open change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NextStep {
@@ -96,6 +98,43 @@ pub const NEXT_STEP_TABLE: [DecisionRule; 8] = [
     },
 ];
 
+/// Non-repair decision rules for trusted, applicable non-code CI failures (R9.3).
+pub const INFRASTRUCTURE_FAILURE_RULE: DecisionRule = DecisionRule {
+    order: 2,
+    step: NextStep::Wait,
+    reason_code: "infrastructure_failure",
+    message: "Check failed due to infrastructure; do not push a code repair. Wait or rerun once.",
+    actor: Actor::None,
+    do_not_push: true,
+};
+
+pub const QUOTA_FAILURE_RULE: DecisionRule = DecisionRule {
+    order: 2,
+    step: NextStep::Decide,
+    reason_code: "quota_failure",
+    message: "Check failed due to quota or rate limit; maintainer decision required. Do not push.",
+    actor: Actor::Maintainer,
+    do_not_push: true,
+};
+
+pub const FLAKY_FAILURE_RULE: DecisionRule = DecisionRule {
+    order: 2,
+    step: NextStep::Wait,
+    reason_code: "flaky_check_failure",
+    message: "Check failed on a known flaky test; wait or rerun instead of pushing a code repair.",
+    actor: Actor::None,
+    do_not_push: true,
+};
+
+pub const UNKNOWN_FAILURE_RULE: DecisionRule = DecisionRule {
+    order: 2,
+    step: NextStep::Unknown,
+    reason_code: "unknown_check_failure",
+    message: "Check failed with an unclassified error; inspect evidence before pushing a repair.",
+    actor: Actor::None,
+    do_not_push: true,
+};
+
 /// Structured proof for the selected [`NextStepDecision`] (Design §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NextStepEvidence<'a> {
@@ -109,6 +148,13 @@ pub enum NextStepEvidence<'a> {
         job: Option<&'a str>,
         failure: Option<&'a str>,
         repro_command: Option<&'a str>,
+    },
+    /// Non-code check failure (`infrastructure_failure`, `quota_failure`, `flaky_check_failure`, `unknown_check_failure`).
+    NonCodeCheckFailure {
+        job: Option<&'a str>,
+        failure: Option<&'a str>,
+        class: FailureClass,
+        suggest_rerun: bool,
     },
     /// Rule 3 (`conflicts_with_trunk`): conflicting paths and the landing that caused it.
     ConflictsWithTrunk {
@@ -141,6 +187,14 @@ pub struct ChangeState<'a> {
     pub missing_source: Option<&'a str>,
     pub missing_since: Option<&'a str>,
     pub own_check_failed_while_trunk_passes: bool,
+    /// Classification of the failing check. Only `Some(FailureClass::Code)` with
+    /// `failing_binding_applicable == true` routes to `NextStep::Repair`.
+    pub failing_class: Option<FailureClass>,
+    /// True only when the failing check came from a trusted reporter with a complete,
+    /// applicable binding to the current candidate.
+    pub failing_binding_applicable: bool,
+    /// True when the classifier recommends a single infrastructure rerun.
+    pub suggest_rerun: bool,
     pub failing_job: Option<&'a str>,
     pub failing_summary: Option<&'a str>,
     pub repro_command: Option<&'a str>,
@@ -169,6 +223,9 @@ impl ChangeState<'_> {
         missing_source: None,
         missing_since: None,
         own_check_failed_while_trunk_passes: false,
+        failing_class: None,
+        failing_binding_applicable: false,
+        suggest_rerun: false,
         failing_job: None,
         failing_summary: None,
         repro_command: None,
@@ -230,26 +287,77 @@ const fn from_rule<'a>(
 
 /// Return the single first-matching rule from [`NEXT_STEP_TABLE`] for `state`.
 pub const fn decide_next_step<'a>(state: &ChangeState<'a>) -> NextStepDecision<'a> {
-    let (idx, evidence) = if state.data_missing_or_stale {
+    let (rule, evidence) = if state.data_missing_or_stale {
         (
-            0,
+            NEXT_STEP_TABLE[0],
             NextStepEvidence::MissingOrStale {
                 source: state.missing_source,
                 since: state.missing_since,
             },
         )
     } else if state.own_check_failed_while_trunk_passes {
-        (
-            1,
-            NextStepEvidence::OwnCheckFailed {
-                job: state.failing_job,
-                failure: state.failing_summary,
-                repro_command: state.repro_command,
-            },
-        )
+        if !state.failing_binding_applicable {
+            (
+                NEXT_STEP_TABLE[0],
+                NextStepEvidence::MissingOrStale {
+                    source: match state.failing_job {
+                        Some(job) => Some(job),
+                        None => state.missing_source,
+                    },
+                    since: state.missing_since,
+                },
+            )
+        } else {
+            match state.failing_class {
+                Some(FailureClass::Code) => (
+                    NEXT_STEP_TABLE[1],
+                    NextStepEvidence::OwnCheckFailed {
+                        job: state.failing_job,
+                        failure: state.failing_summary,
+                        repro_command: state.repro_command,
+                    },
+                ),
+                Some(FailureClass::Infrastructure) => (
+                    INFRASTRUCTURE_FAILURE_RULE,
+                    NextStepEvidence::NonCodeCheckFailure {
+                        job: state.failing_job,
+                        failure: state.failing_summary,
+                        class: FailureClass::Infrastructure,
+                        suggest_rerun: state.suggest_rerun,
+                    },
+                ),
+                Some(FailureClass::Quota) => (
+                    QUOTA_FAILURE_RULE,
+                    NextStepEvidence::NonCodeCheckFailure {
+                        job: state.failing_job,
+                        failure: state.failing_summary,
+                        class: FailureClass::Quota,
+                        suggest_rerun: false,
+                    },
+                ),
+                Some(FailureClass::Flaky) => (
+                    FLAKY_FAILURE_RULE,
+                    NextStepEvidence::NonCodeCheckFailure {
+                        job: state.failing_job,
+                        failure: state.failing_summary,
+                        class: FailureClass::Flaky,
+                        suggest_rerun: false,
+                    },
+                ),
+                Some(FailureClass::Unknown) | None => (
+                    UNKNOWN_FAILURE_RULE,
+                    NextStepEvidence::NonCodeCheckFailure {
+                        job: state.failing_job,
+                        failure: state.failing_summary,
+                        class: FailureClass::Unknown,
+                        suggest_rerun: false,
+                    },
+                ),
+            }
+        }
     } else if state.conflicts_with_trunk {
         (
-            2,
+            NEXT_STEP_TABLE[2],
             NextStepEvidence::ConflictsWithTrunk {
                 paths: state.trunk_conflict_paths,
                 landing: state.trunk_conflict_landing,
@@ -257,28 +365,28 @@ pub const fn decide_next_step<'a>(state: &ChangeState<'a>) -> NextStepDecision<'
         )
     } else if state.incident_open && state.repairs_open_incident {
         (
-            3,
+            NEXT_STEP_TABLE[3],
             NextStepEvidence::RepairsOpenIncident {
                 incident_id: state.incident_id,
             },
         )
     } else if state.incident_open {
         (
-            4,
+            NEXT_STEP_TABLE[4],
             NextStepEvidence::OpenIncident {
                 incident_id: state.incident_id,
             },
         )
     } else if state.needs_decision {
         (
-            5,
+            NEXT_STEP_TABLE[5],
             NextStepEvidence::NeedsDecision {
                 decision_owner: state.decision_owner,
             },
         )
     } else if state.conflicts_with_change_ahead {
         (
-            6,
+            NEXT_STEP_TABLE[6],
             NextStepEvidence::QueuedSiblingConflict {
                 blocking_change: state.blocking_change,
                 paths: state.sibling_conflict_paths,
@@ -287,19 +395,14 @@ pub const fn decide_next_step<'a>(state: &ChangeState<'a>) -> NextStepDecision<'
         )
     } else {
         (
-            7,
+            NEXT_STEP_TABLE[7],
             NextStepEvidence::QueuedOrRunning {
                 queue_position: state.queue_position,
                 normal_duration_ms: state.normal_duration_ms,
             },
         )
     };
-    from_rule(
-        NEXT_STEP_TABLE[idx],
-        state.evidence_age_ms,
-        state.queued,
-        evidence,
-    )
+    from_rule(rule, state.evidence_age_ms, state.queued, evidence)
 }
 
 #[cfg(test)]
@@ -341,6 +444,8 @@ mod tests {
             incident_open: true,
             incident_id: Some("inc-2026-001"),
             own_check_failed_while_trunk_passes: true,
+            failing_class: Some(FailureClass::Code),
+            failing_binding_applicable: true,
             failing_job: Some("check (linux)"),
             failing_summary: Some("forge-core next_step::tests::case"),
             repro_command: Some("cargo nextest run -p forge-core"),
@@ -360,6 +465,61 @@ mod tests {
             }
         );
         assert!(!d.do_not_push);
+    }
+
+    #[test]
+    fn non_code_and_inapplicable_failures_never_route_to_repair() {
+        for (class, expected_step, expected_reason, expected_actor) in [
+            (
+                FailureClass::Infrastructure,
+                NextStep::Wait,
+                "infrastructure_failure",
+                Actor::None,
+            ),
+            (
+                FailureClass::Quota,
+                NextStep::Decide,
+                "quota_failure",
+                Actor::Maintainer,
+            ),
+            (
+                FailureClass::Flaky,
+                NextStep::Wait,
+                "flaky_check_failure",
+                Actor::None,
+            ),
+            (
+                FailureClass::Unknown,
+                NextStep::Unknown,
+                "unknown_check_failure",
+                Actor::None,
+            ),
+        ] {
+            let d = decide_next_step(&ChangeState {
+                own_check_failed_while_trunk_passes: true,
+                failing_class: Some(class),
+                failing_binding_applicable: true,
+                suggest_rerun: class == FailureClass::Infrastructure,
+                failing_job: Some("check (linux)"),
+                failing_summary: Some("Lost communication with the runner"),
+                ..base_state()
+            });
+            assert_ne!(d.step, NextStep::Repair);
+            assert_eq!(d.step, expected_step);
+            assert_eq!(d.reason_code, expected_reason);
+            assert_eq!(d.actor, expected_actor);
+            assert!(d.do_not_push);
+        }
+
+        let inapplicable = decide_next_step(&ChangeState {
+            own_check_failed_while_trunk_passes: true,
+            failing_class: Some(FailureClass::Code),
+            failing_binding_applicable: false,
+            failing_job: Some("check (linux)"),
+            ..base_state()
+        });
+        assert_eq!(inapplicable.step, NextStep::Unknown);
+        assert_eq!(inapplicable.reason_code, "data_missing_or_stale");
     }
 
     #[test]

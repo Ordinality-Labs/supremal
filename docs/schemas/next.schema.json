@@ -45,6 +45,10 @@
           "enum": [
             "data_missing_or_stale",
             "own_check_failed",
+            "infrastructure_failure",
+            "quota_failure",
+            "flaky_check_failure",
+            "unknown_check_failure",
             "conflicts_with_trunk",
             "repairs_open_incident",
             "open_incident",
@@ -57,13 +61,17 @@
         "actor": { "enum": ["agent", "maintainer", "none"] },
         "do_not_push": { "type": "boolean" },
         "evidence_age_ms": { "type": "integer", "minimum": 0 },
-        "evidence": { "$ref": "#/$defs/evidence" }
+        "evidence": { "$ref": "#/$defs/evidence" },
+        "failure_class": { "type": ["string", "null"] },
+        "binding_status": { "type": ["string", "null"] },
+        "identity_claims": { "type": ["object", "null"] }
       }
     },
     "evidence": {
       "oneOf": [
         { "$ref": "#/$defs/evidence_missing_or_stale" },
         { "$ref": "#/$defs/evidence_own_check_failed" },
+        { "$ref": "#/$defs/evidence_non_code_check_failure" },
         { "$ref": "#/$defs/evidence_conflicts_with_trunk" },
         { "$ref": "#/$defs/evidence_repairs_open_incident" },
         { "$ref": "#/$defs/evidence_open_incident" },
@@ -91,6 +99,18 @@
         "job": { "type": ["string", "null"] },
         "failure": { "type": ["string", "null"] },
         "repro_command": { "type": ["string", "null"] }
+      }
+    },
+    "evidence_non_code_check_failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "class", "suggest_rerun"],
+      "properties": {
+        "kind": { "const": "non_code_check_failure" },
+        "job": { "type": ["string", "null"] },
+        "class": { "enum": ["code", "flaky", "infrastructure", "quota", "unknown"] },
+        "failure": { "type": ["string", "null"] },
+        "suggest_rerun": { "type": "boolean" }
       }
     },
     "evidence_conflicts_with_trunk": {

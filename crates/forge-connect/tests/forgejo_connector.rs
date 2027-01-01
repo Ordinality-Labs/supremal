@@ -436,8 +436,10 @@ fn revisions_keep_force_pushed_heads_and_distinguish_ancestors() {
             conclusion: None,
             started_at: None,
             completed_at: None,
+            ..forge_connect::CheckEntry::default()
         }],
         checks_complete: true,
+        ..RevisionRecord::default()
     };
     let revisions = complete(connector.list_pull_request_revisions(
         OWNER,
@@ -781,6 +783,7 @@ fn live_lifecycle(prefix: &str, flavor: ForgeFlavor) {
         replaced_by: None,
         checks: trunk.checks,
         checks_complete: trunk.checks_complete,
+        ..RevisionRecord::default()
     };
     let with_ancestor = complete(connector.list_pull_request_revisions(
         OWNER,

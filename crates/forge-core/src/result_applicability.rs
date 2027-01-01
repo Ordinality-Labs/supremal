@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use core::fmt::{self, Write};
 
 use crate::check_class::CheckClass;
+use crate::ci_evidence::{BoundCiResult, CheckBinding, ReporterTrust};
 use crate::trunk::CheckVerdict;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -47,14 +48,26 @@ pub struct CandidateSpec {
     pub inputs: InputFingerprints,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResultBinding {
-    pub id: String,
-    pub scope: CandidateSpec,
-    pub verdict: CheckVerdict,
+impl CandidateSpec {
+    pub fn from_binding(
+        binding: CheckBinding,
+        reporter_trusted: bool,
+        inputs: InputFingerprints,
+    ) -> Self {
+        Self {
+            tree: binding.tree,
+            base_commit: binding.base,
+            check_name: binding.check,
+            workflow_digest: binding.workflow_digest,
+            environment: binding.environment,
+            reporter: binding.reporter,
+            reporter_trusted,
+            inputs,
+        }
+    }
 }
 
-pub type HistoricalRun = ResultBinding;
+pub type HistoricalRun = BoundCiResult;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingField {
@@ -212,11 +225,11 @@ pub struct RunEvidence {
     pub verdict: CheckVerdict,
 }
 
-impl From<&HistoricalRun> for RunEvidence {
-    fn from(run: &HistoricalRun) -> Self {
+impl From<&BoundCiResult> for RunEvidence {
+    fn from(run: &BoundCiResult) -> Self {
         Self {
             id: run.id.clone(),
-            tree: run.scope.tree.clone(),
+            tree: run.binding.tree.clone(),
             verdict: run.verdict,
         }
     }
@@ -263,18 +276,18 @@ pub fn verify_declaration_against_history<'a>(
     let keys: Vec<_> = declaration.inputs().collect();
     let mut seen = BTreeMap::<(&str, Vec<&str>), &HistoricalRun>::new();
     for run in history {
-        if !run.scope.reporter_trusted
+        if run.reporter_trust != ReporterTrust::Trusted
             || run.verdict == CheckVerdict::NotEvaluated
-            || run.scope.check_name.as_deref() != Some(&declaration.check_name)
+            || run.binding.check.as_deref() != Some(&declaration.check_name)
         {
             continue;
         }
-        let Some(workflow) = known(run.scope.workflow_digest.as_ref()) else {
+        let Some(workflow) = known(run.binding.workflow_digest.as_ref()) else {
             continue;
         };
         let Some(values) = keys
             .iter()
-            .map(|key| known(run.scope.inputs.get(key)))
+            .map(|key| known(run.inputs.get(key)))
             .collect::<Option<Vec<_>>>()
         else {
             continue;
@@ -315,7 +328,7 @@ pub struct ReuseLogEntry {
 
 /// A cross-tree result cannot be returned as applicable unless its audit entry is recorded.
 pub fn compare_result<E>(
-    result: &ResultBinding,
+    result: &BoundCiResult,
     candidate: &CandidateSpec,
     declaration: Option<&VerifiedDeclaration<'_>>,
     policy: ReusePolicy,
@@ -344,24 +357,24 @@ fn known(value: Option<&String>) -> Option<&str> {
 }
 
 fn compare(
-    result: &ResultBinding,
+    result: &BoundCiResult,
     candidate: &CandidateSpec,
     declaration: Option<&CheckInputDeclaration>,
     policy: ReusePolicy,
 ) -> (Applicability, Option<ReuseLogEntry>) {
-    let recorded = &result.scope;
+    let recorded = &result.binding;
     let mut unknown = Vec::new();
     let mut stale = Vec::new();
     for (field, before, after) in [
         (BindingField::Tree, &recorded.tree, &candidate.tree),
         (
             BindingField::BaseCommit,
-            &recorded.base_commit,
+            &recorded.base,
             &candidate.base_commit,
         ),
         (
             BindingField::CheckName,
-            &recorded.check_name,
+            &recorded.check,
             &candidate.check_name,
         ),
         (
@@ -388,7 +401,7 @@ fn compare(
             &mut unknown,
         );
     }
-    if !recorded.reporter_trusted || !candidate.reporter_trusted {
+    if result.reporter_trust != ReporterTrust::Trusted || !candidate.reporter_trusted {
         unknown.push(UnknownReason::UntrustedReporter);
     }
     if result.verdict == CheckVerdict::NotEvaluated {
@@ -399,7 +412,7 @@ fn compare(
         .first()
         .is_some_and(|reason| reason.field == EvidenceField::Binding(BindingField::Tree));
     let declaration = declaration.filter(|declaration| {
-        recorded.check_name.as_ref() == Some(&declaration.check_name)
+        recorded.check.as_ref() == Some(&declaration.check_name)
             && candidate.check_name.as_ref() == Some(&declaration.check_name)
     });
     let inputs: Vec<_> = declaration
@@ -413,7 +426,7 @@ fn compare(
         && stale.len() == 1;
 
     for key in &inputs {
-        let before = known(recorded.inputs.get(key));
+        let before = known(result.inputs.get(key));
         let after = known(candidate.inputs.get(key));
         if may_reuse || (before.is_some() && after.is_some()) {
             compare_field(
@@ -438,7 +451,7 @@ fn compare(
             let matched_inputs = inputs
                 .into_iter()
                 .map(|key| {
-                    let fingerprint = recorded.inputs[&key].clone();
+                    let fingerprint = result.inputs[&key].clone();
                     (key, fingerprint)
                 })
                 .collect();
@@ -516,15 +529,20 @@ pub fn replay_recorded_results(
     }
     let mut passes: Vec<&HistoricalRun> = Vec::new();
     for run in runs {
-        if run.scope.check_name.as_ref() != Some(&declaration.check_name)
+        if run.binding.check.as_ref() != Some(&declaration.check_name)
             || run.verdict == CheckVerdict::NotEvaluated
         {
             continue;
         }
+        let candidate = CandidateSpec::from_binding(
+            run.binding.clone(),
+            run.reporter_trust == ReporterTrust::Trusted,
+            run.inputs.clone(),
+        );
         if let Some(entry) = passes
             .iter()
             .rev()
-            .find_map(|pass| compare(pass, &run.scope, Some(declaration), policy).1)
+            .find_map(|pass| compare(pass, &candidate, Some(declaration), policy).1)
         {
             if run.verdict == CheckVerdict::Fail {
                 report.hidden_failures.push(HiddenFailure {
@@ -566,29 +584,46 @@ mod tests {
         }
     }
 
-    fn run(tree: &str, verdict: CheckVerdict) -> ResultBinding {
-        ResultBinding {
+    fn run(tree: &str, verdict: CheckVerdict) -> BoundCiResult {
+        BoundCiResult {
             id: format!("run-{tree}"),
-            scope: CandidateSpec {
+            binding: CheckBinding {
                 tree: Some(tree.into()),
-                base_commit: Some("base".into()),
-                check_name: Some("lint".into()),
+                commit: Some(format!("commit-{tree}")),
+                base: Some("base".into()),
+                check: Some("lint".into()),
                 workflow_digest: Some("digest".into()),
                 environment: Some("linux".into()),
                 reporter: Some("runner".into()),
-                reporter_trusted: true,
-                inputs: declaration()
-                    .inputs()
-                    .map(|key| (key, "original".into()))
-                    .collect(),
             },
+            reporter_trust: ReporterTrust::Trusted,
+            attempt: Some(1),
+            conclusion: Some(match verdict {
+                CheckVerdict::Pass => "SUCCESS".into(),
+                CheckVerdict::Fail => "FAILURE".into(),
+                CheckVerdict::NotEvaluated => "SKIPPED".into(),
+            }),
             verdict,
+            inputs: declaration()
+                .inputs()
+                .map(|key| (key, "original".into()))
+                .collect(),
+            ..BoundCiResult::default()
         }
+    }
+
+    fn scope_of(result: &BoundCiResult) -> CandidateSpec {
+        CandidateSpec::from_binding(
+            result.binding.clone(),
+            result.reporter_trust == ReporterTrust::Trusted,
+            result.inputs.clone(),
+        )
     }
 
     #[test]
     fn exact_binding_applies_and_each_changed_binding_field_is_named() {
         let result = run("a", CheckVerdict::Pass);
+        let result_scope = scope_of(&result);
         let check = |candidate: &CandidateSpec| {
             compare_result(&result, candidate, None, ENABLED, |_| -> Result<(), ()> {
                 panic!("exact or stale results must not be logged")
@@ -596,14 +631,14 @@ mod tests {
             .unwrap()
         };
         assert_eq!(
-            check(&result.scope),
+            check(&result_scope),
             Applicability::Applies {
                 reused_across_trees: false
             }
         );
-        assert!(check(&result.scope).satisfies_rule());
+        assert!(check(&result_scope).satisfies_rule());
 
-        let mut candidate = result.scope.clone();
+        let mut candidate = result_scope.clone();
         for (field, value) in [
             (BindingField::Tree, &mut candidate.tree),
             (BindingField::BaseCommit, &mut candidate.base_commit),
@@ -649,7 +684,7 @@ mod tests {
     #[test]
     fn enabled_verified_composable_reuse_requires_known_identical_inputs_and_an_audit() {
         let result = run("a", CheckVerdict::Pass);
-        let mut candidate = run("b", CheckVerdict::Pass).scope;
+        let mut candidate = scope_of(&run("b", CheckVerdict::Pass));
         let decl = declaration();
         let proof =
             verify_declaration_against_history(&decl, core::slice::from_ref(&result)).unwrap();
@@ -699,7 +734,7 @@ mod tests {
                 .explain()
                 .contains("base commit changed")
         );
-        candidate.base_commit = result.scope.base_commit.clone();
+        candidate.base_commit = result.binding.base.clone();
         assert!(log.is_empty());
         assert_eq!(
             decide(&candidate, Some(&proof), ENABLED, &mut log),
@@ -714,7 +749,7 @@ mod tests {
                 source_result_id: "run-a".into(),
                 source_tree: "a".into(),
                 target_tree: "b".into(),
-                matched_inputs: result.scope.inputs.clone(),
+                matched_inputs: result.inputs.clone(),
             }]
         );
         assert_eq!(
@@ -761,8 +796,8 @@ mod tests {
         let decl = declaration();
         let old = run("old", CheckVerdict::Fail);
         let mut result = run("a", CheckVerdict::Pass);
-        result.scope.workflow_digest = Some("new-digest".into());
-        let mut candidate = result.scope.clone();
+        result.binding.workflow_digest = Some("new-digest".into());
+        let mut candidate = scope_of(&result);
         candidate.tree = Some("b".into());
 
         let old_proof =
@@ -796,9 +831,9 @@ mod tests {
     fn untrusted_history_neither_authorizes_reuse_nor_contradicts_a_declaration() {
         let decl = declaration();
         let result = run("a", CheckVerdict::Pass);
-        let candidate = run("b", CheckVerdict::Pass).scope;
+        let candidate = scope_of(&run("b", CheckVerdict::Pass));
         let mut untrusted = run("untrusted", CheckVerdict::Fail);
-        untrusted.scope.reporter_trusted = false;
+        untrusted.reporter_trust = ReporterTrust::Untrusted;
 
         let proof =
             verify_declaration_against_history(&decl, core::slice::from_ref(&untrusted)).unwrap();
@@ -834,7 +869,7 @@ mod tests {
         let other_pass = run("b", CheckVerdict::Pass);
         let mut fail = run("c", CheckVerdict::Fail);
         let lockfile = key(InputKind::Lockfile, "Cargo.lock");
-        fail.scope.inputs.insert(lockfile, "new".into());
+        fail.inputs.insert(lockfile, "new".into());
         let history = [pass, other_pass, fail];
         assert!(verify_declaration_against_history(&declaration, &history).is_ok());
         let safe = replay_recorded_results(&history, &declaration, ENABLED);

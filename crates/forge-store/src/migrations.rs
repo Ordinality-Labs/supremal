@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = BOUND_CI_RESULTS_SCHEMA_VERSION;
 
+pub const BOUND_CI_RESULTS_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -708,6 +709,33 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 );
                 INSERT INTO schema_migrations (version) VALUES (22);
                 PRAGMA user_version = 22;",
+            )?;
+            tx.commit()
+        }
+        BOUND_CI_RESULTS_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            let existing_columns: std::collections::BTreeSet<String> = {
+                let mut stmt = tx.prepare("PRAGMA table_info(ci_results)")?;
+                stmt.query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<Result<_, _>>()?
+            };
+            for (column, col_type) in [
+                ("result_id", "TEXT"),
+                ("exit_reason", "TEXT"),
+                ("diagnostics_json", "TEXT"),
+                ("passed_tests_json", "TEXT"),
+                ("identity_claims_json", "TEXT"),
+                ("inputs_json", "TEXT"),
+            ] {
+                if !existing_columns.contains(column) {
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE ci_results ADD COLUMN {column} {col_type};"
+                    ))?;
+                }
+            }
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                 PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }

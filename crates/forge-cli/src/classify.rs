@@ -3,7 +3,9 @@ use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::process::ExitCode;
 
-use forge_core::failure_class::{Attempt, ExitReason, Report, Scope, classify};
+use forge_core::ci_evidence::{BoundCiResult, CheckBinding, IdentityClaims, ReporterTrust};
+use forge_core::failure_class::{ExitReason, Report, classify};
+use forge_core::trunk::CheckVerdict;
 use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
@@ -62,15 +64,25 @@ fn read_and_report(input: impl Read, json: bool) -> ExitCode {
             );
         }
     };
-    let Some(rows) = value["attempts"].as_array() else {
+    let rows = value["attempts"]
+        .as_array()
+        .or_else(|| value["results"].as_array())
+        .or_else(|| value.as_array());
+    let Some(rows) = rows else {
         return error(json, "expected an attempts array", EXIT_FAILED);
     };
-    let mut attempts = Vec::with_capacity(rows.len());
-    let mut data = Vec::with_capacity(rows.len());
+    let mut results = Vec::with_capacity(rows.len());
     let mut seen = BTreeSet::new();
     for (index, row) in rows.iter().enumerate() {
-        match AttemptData::parse(row) {
-            Ok(fields) => data.push(fields),
+        match parse_bound_result(row) {
+            Ok(result) => {
+                let check = result.binding.check.clone().unwrap_or_default();
+                let id = result.id.clone();
+                if !seen.insert((check, id)) {
+                    return error(json, "duplicate attempt ID for a check", EXIT_FAILED);
+                }
+                results.push(result);
+            }
             Err(reason) => {
                 return error(
                     json,
@@ -80,72 +92,145 @@ fn read_and_report(input: impl Read, json: bool) -> ExitCode {
             }
         }
     }
-    for fields in &data {
-        let attempt = fields.as_attempt();
-        if !seen.insert((attempt.check, attempt.id)) {
-            return error(json, "duplicate attempt ID for a check", EXIT_FAILED);
-        }
-        attempts.push(attempt);
-    }
-    output(&classify(&attempts), json);
+    output(&classify(&results), json);
     ExitCode::from(EXIT_OK)
 }
 
-struct AttemptData<'a> {
-    id: &'a str,
-    check: &'a str,
-    scope: Option<Scope<'a>>,
-    exit_reason: ExitReason,
-    diagnostics: Vec<&'a str>,
-    passed_tests: Vec<&'a str>,
-    delayed_landings: Vec<&'a str>,
-}
-
-impl<'a> AttemptData<'a> {
-    fn parse(row: &'a Value) -> Result<Self, &'static str> {
-        let scope = &row["scope"];
-        let scope = if scope.is_null() {
-            None
-        } else {
-            Some(Scope {
-                tree: string(&scope["tree"]).ok_or("scope must name a tree")?,
-                base: string(&scope["base"]).ok_or("scope must name a base")?,
-                workflow: string(&scope["workflow"]).ok_or("scope must name a workflow digest")?,
-                environment: string(&scope["environment"])
-                    .ok_or("scope must name an environment")?,
-                reporter: string(&scope["reporter"]).ok_or("scope must name a trusted reporter")?,
-            })
-        };
-        Ok(Self {
-            id: string(&row["id"]).ok_or("expected a nonempty id")?,
-            check: string(&row["check"]).ok_or("expected a nonempty check")?,
-            scope,
-            exit_reason: match row["exit_reason"].as_str() {
-                Some("passed") => ExitReason::Passed,
-                Some("failed") => ExitReason::Failed,
-                Some("infrastructure") => ExitReason::Infrastructure,
-                Some("quota") => ExitReason::Quota,
-                Some("unknown") => ExitReason::Unknown,
-                _ => return Err("expected a supported exit_reason"),
-            },
-            diagnostics: strings(&row["diagnostics"]).ok_or("expected string diagnostics")?,
-            passed_tests: strings(&row["passed_tests"]).ok_or("expected string passed_tests")?,
-            delayed_landings: strings(&row["delayed_landings"])
-                .ok_or("expected string delayed_landings")?,
-        })
-    }
-
-    fn as_attempt(&self) -> Attempt<'_> {
-        Attempt {
-            id: self.id,
-            check: self.check,
-            scope: self.scope,
-            exit_reason: self.exit_reason,
-            diagnostics: &self.diagnostics,
-            passed_tests: &self.passed_tests,
-            delayed_landings: &self.delayed_landings,
+fn parse_bound_result(row: &Value) -> Result<BoundCiResult, &'static str> {
+    let is_canonical = row.get("binding").is_some();
+    let (binding, reporter_trust) = if is_canonical {
+        let b = &row["binding"];
+        if !b.is_object() {
+            return Err("binding must be an object");
         }
-    }
+        let check = string(&b["check"])
+            .or_else(|| string(&row["check"]))
+            .ok_or("expected a nonempty check")?;
+        let binding = CheckBinding {
+            tree: string(&b["tree"]).map(str::to_owned),
+            commit: string(&b["commit"]).map(str::to_owned),
+            base: string(&b["base"]).map(str::to_owned),
+            check: Some(check.to_owned()),
+            workflow_digest: string(&b["workflow_digest"]).map(str::to_owned),
+            environment: string(&b["environment"]).map(str::to_owned),
+            reporter: string(&b["reporter"]).map(str::to_owned),
+        };
+        let trust = match row["reporter_trust"].as_str() {
+            Some("trusted") => ReporterTrust::Trusted,
+            Some("untrusted") => ReporterTrust::Untrusted,
+            None => {
+                if binding.reporter.is_some() {
+                    ReporterTrust::Trusted
+                } else {
+                    ReporterTrust::Untrusted
+                }
+            }
+            _ => return Err("expected a supported reporter_trust"),
+        };
+        (binding, trust)
+    } else {
+        let check = string(&row["check"]).ok_or("expected a nonempty check")?;
+        let scope = &row["scope"];
+        if scope.is_null() {
+            (
+                CheckBinding {
+                    check: Some(check.to_owned()),
+                    ..CheckBinding::default()
+                },
+                ReporterTrust::Untrusted,
+            )
+        } else {
+            let binding = CheckBinding {
+                tree: Some(
+                    string(&scope["tree"])
+                        .ok_or("scope must name a tree")?
+                        .to_owned(),
+                ),
+                commit: None,
+                base: Some(
+                    string(&scope["base"])
+                        .ok_or("scope must name a base")?
+                        .to_owned(),
+                ),
+                check: Some(check.to_owned()),
+                workflow_digest: Some(
+                    string(&scope["workflow"])
+                        .ok_or("scope must name a workflow digest")?
+                        .to_owned(),
+                ),
+                environment: Some(
+                    string(&scope["environment"])
+                        .ok_or("scope must name an environment")?
+                        .to_owned(),
+                ),
+                reporter: Some(
+                    string(&scope["reporter"])
+                        .ok_or("scope must name a trusted reporter")?
+                        .to_owned(),
+                ),
+            };
+            (binding, ReporterTrust::Trusted)
+        }
+    };
+
+    let id = string(&row["id"])
+        .or_else(|| string(&row["result_id"]))
+        .ok_or("expected a nonempty id")?
+        .to_owned();
+    let exit_reason = match row["exit_reason"].as_str() {
+        Some("passed") => ExitReason::Passed,
+        Some("failed") => ExitReason::Failed,
+        Some("infrastructure") => ExitReason::Infrastructure,
+        Some("quota") => ExitReason::Quota,
+        Some("unknown") => ExitReason::Unknown,
+        None if is_canonical => match row["verdict"].as_str() {
+            Some("pass") => ExitReason::Passed,
+            Some("fail") => ExitReason::Failed,
+            _ => ExitReason::Unknown,
+        },
+        _ => return Err("expected a supported exit_reason"),
+    };
+    let verdict = match row["verdict"].as_str() {
+        Some("pass") => CheckVerdict::Pass,
+        Some("fail") => CheckVerdict::Fail,
+        Some("not_evaluated") => CheckVerdict::NotEvaluated,
+        None => match exit_reason {
+            ExitReason::Passed => CheckVerdict::Pass,
+            ExitReason::Failed | ExitReason::Infrastructure | ExitReason::Quota => {
+                CheckVerdict::Fail
+            }
+            ExitReason::Unknown => CheckVerdict::NotEvaluated,
+        },
+        _ => return Err("expected a supported verdict"),
+    };
+    let diagnostics = strings(&row["diagnostics"])
+        .ok_or("expected string diagnostics")?
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let passed_tests = strings(&row["passed_tests"])
+        .ok_or("expected string passed_tests")?
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let delayed_landings = strings(&row["delayed_landings"])
+        .ok_or("expected string delayed_landings")?
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+    Ok(BoundCiResult {
+        id,
+        binding,
+        reporter_trust,
+        verdict,
+        exit_reason,
+        diagnostics,
+        passed_tests,
+        delayed_landings,
+        identity_claims: IdentityClaims::default(),
+        ..BoundCiResult::default()
+    })
 }
 
 fn string(value: &Value) -> Option<&str> {

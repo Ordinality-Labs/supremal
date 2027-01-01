@@ -1,7 +1,8 @@
 use std::fs;
 use std::process::ExitCode;
 
-use forge_server::packet::packet_json;
+use forge_server::packet::packet_json_with_store;
+use forge_store::SqliteStore;
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
@@ -40,7 +41,15 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             return ExitCode::from(EXIT_UNREADABLE);
         }
     };
-    match packet_json(input.as_deref().unwrap_or("{}"), Some(target), max) {
+    let store = SqliteStore::configured_path()
+        .filter(|path| path.try_exists().ok() == Some(true))
+        .and_then(|path| SqliteStore::open_readonly(&path).ok());
+    match packet_json_with_store(
+        input.as_deref().unwrap_or("{}"),
+        Some(target),
+        max,
+        store.as_ref(),
+    ) {
         Ok(data) => {
             if json {
                 emit_json("packet", true, &data);

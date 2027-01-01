@@ -909,6 +909,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 .or_else(|| job.runner_name.clone())
                 .unwrap_or_else(|| record.runner_label.clone());
             let result = candidate.bind(ReportedCheck {
+                id: Some(format!("job:{}", job.id)),
                 name: Some(job.name.clone()),
                 workflow_digest: Some(policy.workflow_digest.clone()),
                 environment: Some(env_label),
@@ -919,6 +920,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                     .conclusion
                     .clone()
                     .or_else(|| latest_run.conclusion.clone()),
+                ..ReportedCheck::default()
             });
             self.store.append_ci_result(scope, &result)?;
             bound_results.push(result);

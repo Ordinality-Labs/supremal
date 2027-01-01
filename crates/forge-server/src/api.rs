@@ -311,9 +311,21 @@ fn reply(
         }
     };
     let value = match route {
-        Trunk => views::trunk(),
-        Next => views::next(page.map(|page| page.limit)),
-        Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
+        Trunk => SqliteStore::open_readonly(&state.db)
+            .map(|store| views::trunk_from_store(&store))
+            .unwrap_or_else(|_| views::trunk()),
+        Next => {
+            let limit = page.map(|page| page.limit);
+            SqliteStore::open_readonly(&state.db)
+                .map(|store| views::next_from_store(&store, limit))
+                .unwrap_or_else(|_| views::next(limit))
+        }
+        Why => {
+            let change = decode(path.trim_start_matches("/api/v1/why/"))?;
+            SqliteStore::open_readonly(&state.db)
+                .map(|store| views::why_from_store(&store, &change))
+                .unwrap_or_else(|_| views::why(&change))
+        }
         Incidents => views::incidents(),
         Doctor => views::doctor(
             SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),

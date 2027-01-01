@@ -401,8 +401,10 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
             conclusion: Some("FAILURE".to_owned()),
             started_at: None,
             completed_at: None,
+            ..CheckEntry::default()
         }],
         checks_complete: true,
+        ..RevisionRecord::default()
     }];
 
     merge_revisions(
@@ -418,8 +420,10 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
                 conclusion: Some("SUCCESS".to_owned()),
                 started_at: None,
                 completed_at: None,
+                ..CheckEntry::default()
             }],
             checks_complete: true,
+            ..RevisionRecord::default()
         },
     );
 

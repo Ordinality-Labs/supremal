@@ -182,6 +182,7 @@ mod tests {
 
     fn trusted_evidence() -> CiResult {
         CiResult {
+            id: "runner-1".into(),
             binding: CheckBinding {
                 commit: Some(REVISION.commit.into()),
                 tree: Some(REVISION.tree.into()),
@@ -194,6 +195,9 @@ mod tests {
             reporter_trust: ReporterTrust::Trusted,
             attempt: Some(RESULT.attempt),
             conclusion: Some("success".into()),
+            verdict: crate::trunk::CheckVerdict::Pass,
+            exit_reason: crate::failure_class::ExitReason::Passed,
+            ..CiResult::default()
         }
     }
 

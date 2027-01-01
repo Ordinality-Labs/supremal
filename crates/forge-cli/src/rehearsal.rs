@@ -643,6 +643,18 @@ fn evidence_json(evidence: NextStepEvidence<'_>) -> Value {
             "failure": failure,
             "repro_command": repro_command,
         }),
+        NextStepEvidence::NonCodeCheckFailure {
+            job,
+            failure,
+            class,
+            suggest_rerun,
+        } => json!({
+            "kind": "non_code_check_failure",
+            "job": job,
+            "failure": failure,
+            "class": class.as_str(),
+            "suggest_rerun": suggest_rerun,
+        }),
         NextStepEvidence::ConflictsWithTrunk { paths, landing } => json!({
             "kind": "conflicts_with_trunk",
             "paths": paths,

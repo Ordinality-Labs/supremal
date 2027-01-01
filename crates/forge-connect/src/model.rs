@@ -621,7 +621,7 @@ impl RateBudget {
 ///
 /// Unfamiliar `status` and `conclusion` strings are kept verbatim so future
 /// GitHub statuses are stored and displayed without dropping or guessing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckEntry {
     pub name: String,
     pub title: Option<String>,
@@ -629,13 +629,21 @@ pub struct CheckEntry {
     pub conclusion: Option<String>,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+    pub database_id: Option<u64>,
+    pub workflow_digest: Option<String>,
+    pub environment: Option<String>,
+    pub reporter: Option<String>,
+    pub attempt: Option<u32>,
+    pub diagnostics: Vec<String>,
 }
 
 /// A single revision (commit) of a proposal. Replaced revisions are kept with
 /// their checks after a force-push.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RevisionRecord {
     pub oid: String,
+    pub tree_oid: Option<String>,
+    pub parents: Vec<String>,
     pub committed_at: Option<String>,
     pub replaced_by: Option<String>,
     pub checks: Vec<CheckEntry>,
@@ -646,6 +654,10 @@ pub struct RevisionRecord {
 /// dropping previously observed revisions that were replaced by a force-push.
 pub fn merge_revisions(existing: &mut Vec<RevisionRecord>, incoming: RevisionRecord) {
     if let Some(found) = existing.iter_mut().find(|r| r.oid == incoming.oid) {
+        found.tree_oid = incoming.tree_oid.or_else(|| found.tree_oid.clone());
+        if !incoming.parents.is_empty() {
+            found.parents = incoming.parents;
+        }
         found.committed_at = incoming.committed_at.or_else(|| found.committed_at.clone());
         found.checks = incoming.checks;
         found.checks_complete = incoming.checks_complete;
@@ -659,7 +671,7 @@ pub fn merge_revisions(existing: &mut Vec<RevisionRecord>, incoming: RevisionRec
 }
 
 /// Raw-preserving GitHub pull request / change proposal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProposalRecord {
     pub account: Option<AccountId>,
     pub provider_id: String,
@@ -668,6 +680,7 @@ pub struct ProposalRecord {
     pub state: String,
     pub url: String,
     pub head_oid: Option<String>,
+    pub base_oid: Option<String>,
     pub base_ref: String,
     pub updated_at: String,
     pub checks: Vec<CheckEntry>,
@@ -676,11 +689,13 @@ pub struct ProposalRecord {
 }
 
 /// Trunk tip snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrunkTip {
     pub account: Option<AccountId>,
     pub branch: String,
     pub oid: String,
+    pub tree_oid: Option<String>,
+    pub parents: Vec<String>,
     pub committed_at: Option<String>,
     pub checks: Vec<CheckEntry>,
     pub checks_complete: bool,

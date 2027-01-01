@@ -8,13 +8,17 @@ use std::time::Duration;
 
 use forge_core::account::AccountId;
 use forge_core::action::ActionKind;
+use forge_core::ci_evidence::{BoundCiResult, IdentityClaims, ReporterTrust};
+use forge_store::ci_evidence::CiScope;
 use forge_store::profile::Profile;
 use forge_store::{SqliteStore, StoreError};
 use serde_json::Value;
 
 use crate::account::{AccountIdentity, ForgeProvider};
 use crate::action::Dispatch;
-use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate, is_oid};
+use crate::ci_evidence::{
+    CommitObject, ReportedCheck, TestedCandidate, is_oid, partial_result_from_check_entry,
+};
 use crate::contract::{
     ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
     ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
@@ -116,7 +120,20 @@ fn reported_check_run(
     verified: Option<&VerifiedRun<'_>>,
     reporter_trust: forge_core::ci_evidence::ReporterTrust,
 ) -> ReportedCheck {
+    let mut diagnostics = Vec::new();
+    if let Some(summary) = run["output"]["summary"]
+        .as_str()
+        .or_else(|| run["summary"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        diagnostics.push(summary.to_owned());
+    }
     ReportedCheck {
+        id: run["id"]
+            .as_u64()
+            .filter(|id| *id != 0)
+            .map(|id| format!("check-run:{id}")),
         name: run["name"].as_str().map(str::to_owned),
         reporter: run["app"]["id"]
             .as_u64()
@@ -131,7 +148,122 @@ fn reported_check_run(
             .map(str::to_owned),
         attempt: verified.and_then(|proof| proof.attempt),
         reporter_trust,
+        exit_reason: None,
+        diagnostics,
+        passed_tests: Vec::new(),
+        identity_claims: IdentityClaims::default(),
     }
+}
+
+/// Bind every check observed on a [`TrunkTip`] to its immutable commit object.
+pub fn bind_trunk_checks(
+    tip: &TrunkTip,
+    trust_policy: impl Fn(Option<&str>) -> ReporterTrust,
+) -> Vec<BoundCiResult> {
+    let object = CommitObject {
+        oid: tip.oid.clone(),
+        tree: tip.tree_oid.clone(),
+        parents: tip.parents.clone(),
+    };
+    let base = tip.parents.first().map(String::as_str);
+    let candidate = TestedCandidate::resolve(Some(&tip.oid), base, Some(&object));
+    tip.checks
+        .iter()
+        .map(|entry| {
+            let trust = trust_policy(entry.reporter.as_deref());
+            partial_result_from_check_entry(entry, candidate.clone(), trust)
+        })
+        .collect()
+}
+
+/// Resolve the live tested candidate for a [`ProposalRecord`] (using
+/// `resolve_pull_request_test_merge`, `resolve_merge_group`, or
+/// `mergify::resolve_batch_candidate` when matching event metadata is provided)
+/// and bind every check observed on the proposal into canonical [`BoundCiResult`]s.
+pub fn bind_proposal_checks(
+    proposal: &ProposalRecord,
+    event_hint: Option<&Value>,
+    trust_policy: impl Fn(Option<&str>) -> ReporterTrust,
+) -> Vec<BoundCiResult> {
+    let latest_rev = proposal.revisions.last();
+    let head_oid = proposal
+        .head_oid
+        .as_deref()
+        .or_else(|| latest_rev.map(|rev| rev.oid.as_str()));
+    let object = head_oid.map(|oid| CommitObject {
+        oid: oid.to_owned(),
+        tree: latest_rev.and_then(|rev| rev.tree_oid.clone()),
+        parents: latest_rev
+            .map(|rev| rev.parents.clone())
+            .unwrap_or_default(),
+    });
+    let candidate = match (event_hint, head_oid) {
+        (Some(event), Some(checkout_sha)) if event.get("merge_group").is_some() => {
+            resolve_merge_group(event, checkout_sha, object.as_ref())
+        }
+        (Some(event), Some(checkout_sha)) if event.get("batch_draft_sha").is_some() => {
+            crate::mergify::resolve_batch_candidate(
+                event["batch_draft_sha"].as_str(),
+                event["batch_base_sha"]
+                    .as_str()
+                    .or(proposal.base_oid.as_deref()),
+                checkout_sha,
+                object.as_ref(),
+            )
+        }
+        (Some(event), Some(checkout_sha)) if event.get("pull_request").is_some() => {
+            let checkout_ref = event["checkout_ref"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("refs/pull/{}/merge", proposal.number));
+            resolve_pull_request_test_merge(event, &checkout_ref, checkout_sha, object.as_ref())
+        }
+        _ => {
+            let base = proposal.base_oid.as_deref().or_else(|| {
+                object
+                    .as_ref()
+                    .and_then(|obj| obj.parents.first().map(String::as_str))
+            });
+            TestedCandidate::resolve(head_oid, base, object.as_ref())
+        }
+    };
+    proposal
+        .checks
+        .iter()
+        .map(|entry| {
+            let trust = trust_policy(entry.reporter.as_deref());
+            partial_result_from_check_entry(entry, candidate.clone(), trust)
+        })
+        .collect()
+}
+
+/// Bind and persist every observed trunk check into `SqliteStore::append_ci_result`.
+pub fn persist_trunk_checks(
+    store: &SqliteStore,
+    scope: CiScope<'_>,
+    tip: &TrunkTip,
+    trust_policy: impl Fn(Option<&str>) -> ReporterTrust,
+) -> Result<Vec<BoundCiResult>, StoreError> {
+    let bound = bind_trunk_checks(tip, trust_policy);
+    for result in &bound {
+        store.append_ci_result(scope, result)?;
+    }
+    Ok(bound)
+}
+
+/// Bind and persist every observed proposal check into `SqliteStore::append_ci_result`.
+pub fn persist_proposal_checks(
+    store: &SqliteStore,
+    scope: CiScope<'_>,
+    proposal: &ProposalRecord,
+    event_hint: Option<&Value>,
+    trust_policy: impl Fn(Option<&str>) -> ReporterTrust,
+) -> Result<Vec<BoundCiResult>, StoreError> {
+    let bound = bind_proposal_checks(proposal, event_hint, trust_policy);
+    for result in &bound {
+        store.append_ci_result(scope, result)?;
+    }
+    Ok(bound)
 }
 
 /// Default GitHub host when targeting github.com.
@@ -1107,6 +1239,8 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         let mut cursor: Option<String> = None;
         let mut checks = Vec::new();
         let mut oid: Option<String> = None;
+        let mut tree_oid: Option<String> = None;
+        let mut parents: Vec<String> = Vec::new();
         let mut committed_at: Option<String> = None;
         let mut complete = true;
         let mut partial_reason: Option<String> = None;
@@ -1119,6 +1253,8 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                             account: self.transport.account_id().cloned(),
                             branch: branch.to_owned(),
                             oid,
+                            tree_oid,
+                            parents,
                             committed_at,
                             checks,
                             checks_complete: false,
@@ -1191,6 +1327,16 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
 
             if oid.is_none() {
                 oid = target["oid"].as_str().map(ToOwned::to_owned);
+                tree_oid = target["tree"]["oid"].as_str().map(ToOwned::to_owned);
+                parents = target["parents"]["nodes"]
+                    .as_array()
+                    .map(|nodes| {
+                        nodes
+                            .iter()
+                            .filter_map(|p| p["oid"].as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 committed_at = target["committedDate"].as_str().map(ToOwned::to_owned);
             }
 
@@ -1224,6 +1370,8 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             account: self.transport.account_id().cloned(),
             branch: branch.to_owned(),
             oid,
+            tree_oid,
+            parents,
             committed_at,
             checks,
             checks_complete: complete,
@@ -1240,6 +1388,60 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 fetched_at_ms: now_ms,
             }
         }
+    }
+
+    /// Fetch the trunk tip via existing rollup queries and persist all observed
+    /// checks as canonical [`BoundCiResult`] records in `store`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_and_persist_trunk_tip(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        priority: RequestPriority,
+        now_ms: i64,
+        store: &SqliteStore,
+        trust_policy: impl Fn(Option<&str>) -> ReporterTrust,
+    ) -> Result<FetchOutcome<TrunkTip>, StoreError> {
+        let outcome = self.fetch_trunk_tip_with_priority(owner, repo, branch, priority, now_ms);
+        let repository = format!("{owner}/{repo}");
+        let scope = CiScope {
+            provider: "github",
+            instance: DEFAULT_GITHUB_HOST,
+            repository: &repository,
+        };
+        if let FetchOutcome::Complete { value, .. } | FetchOutcome::Partial { value, .. } = &outcome
+        {
+            persist_trunk_checks(store, scope, value, trust_policy)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Fetch open proposals via existing rollup queries and persist all observed
+    /// checks as canonical [`BoundCiResult`] records in `store`.
+    pub fn fetch_and_persist_open_changes(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        priority: RequestPriority,
+        now_ms: i64,
+        store: &SqliteStore,
+        trust_policy: impl Fn(Option<&str>) -> ReporterTrust,
+    ) -> Result<FetchOutcome<Vec<ProposalRecord>>, StoreError> {
+        let outcome = self.fetch_open_changes_with_priority(owner, repo, priority, now_ms);
+        let repository = format!("{owner}/{repo}");
+        let scope = CiScope {
+            provider: "github",
+            instance: DEFAULT_GITHUB_HOST,
+            repository: &repository,
+        };
+        if let FetchOutcome::Complete { value, .. } | FetchOutcome::Partial { value, .. } = &outcome
+        {
+            for proposal in value {
+                persist_proposal_checks(store, scope, proposal, None, &trust_policy)?;
+            }
+        }
+        Ok(outcome)
     }
 
     /// Read open pull requests with all check pages (including >100 checks) using
@@ -2257,6 +2459,52 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) {
             .get("conclusion")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
+        let database_id = node
+            .get("databaseId")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0);
+        let check_suite = &node["checkSuite"];
+        let reporter = check_suite["app"]["databaseId"]
+            .as_u64()
+            .filter(|id| *id > 0)
+            .map(|id| format!("github-app:{id}"))
+            .or_else(|| {
+                check_suite["app"]["slug"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|slug| format!("github-app:{slug}"))
+            })
+            .or_else(|| {
+                node["creator"]["login"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|login| format!("github-user:{login}"))
+            });
+        let workflow_run = &check_suite["workflowRun"];
+        let workflow_digest = workflow_run["file"]["oid"]
+            .as_str()
+            .or_else(|| workflow_run["workflow"]["path"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned);
+        let attempt = workflow_run["runNumber"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0);
+        let environment = node
+            .get("environment")
+            .or_else(|| node.get("runnerName"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned);
+        let mut diagnostics = Vec::new();
+        if let Some(summary) = node
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            diagnostics.push(summary.to_owned());
+        }
         out.push(CheckEntry {
             name: name.to_owned(),
             title: node
@@ -2273,6 +2521,12 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) {
                 .get("completedAt")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            database_id,
+            workflow_digest,
+            environment,
+            reporter,
+            attempt,
+            diagnostics,
         });
     }
 }
@@ -2299,6 +2553,10 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let base_oid = node
+        .get("baseRefOid")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
     let base_ref = node
         .get("baseRefName")
         .and_then(Value::as_str)
@@ -2315,6 +2573,16 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         .get("oid")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
+    let tree_oid = commit["tree"]["oid"].as_str().map(ToOwned::to_owned);
+    let parents = commit["parents"]["nodes"]
+        .as_array()
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter_map(|p| p["oid"].as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
     let committed_at = commit
         .get("committedDate")
         .and_then(Value::as_str)
@@ -2337,6 +2605,8 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         .map(|oid| {
             vec![RevisionRecord {
                 oid: oid.clone(),
+                tree_oid,
+                parents,
                 committed_at,
                 replaced_by: None,
                 checks: checks.clone(),
@@ -2353,6 +2623,7 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         state,
         url,
         head_oid,
+        base_oid,
         base_ref,
         updated_at,
         checks,
@@ -2372,11 +2643,11 @@ fn escape_gql(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name title status conclusion startedAt completedAt} ... on StatusContext{context state}}";
+const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{databaseId name title summary status conclusion startedAt completedAt checkSuite{app{databaseId slug} workflowRun{runNumber workflow{path} file{oid}}}} ... on StatusContext{context state creator{login}}}";
 
 fn trunk_query(owner: &str, repo: &str, branch: &str) -> String {
     format!(
-        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{ref(qualifiedName:\"refs/heads/{}\"){{target{{... on Commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}",
+        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{ref(qualifiedName:\"refs/heads/{}\"){{target{{... on Commit{{oid committedDate tree{{oid}} parents(first:2){{nodes{{oid}}}} statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}",
         escape_gql(owner),
         escape_gql(repo),
         escape_gql(branch),
@@ -2391,7 +2662,7 @@ fn prs_query(
     cursor: Option<&str>,
 ) -> String {
     format!(
-        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName updatedAt commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
+        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName baseRefOid updatedAt commits(last:1){{nodes{{commit{{oid committedDate tree{{oid}} parents(first:2){{nodes{{oid}}}} statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
         escape_gql(owner),
         escape_gql(repo),
         after_clause(cursor),

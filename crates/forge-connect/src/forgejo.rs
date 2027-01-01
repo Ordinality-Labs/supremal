@@ -292,6 +292,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
                 committed_at: field(commit, "timestamp"),
                 checks: Vec::new(),
                 checks_complete: false,
+                ..TrunkTip::default()
             })
         });
         let mut tip = match tip {
@@ -369,6 +370,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
             replaced_by: None,
             checks: checks.clone(),
             checks_complete: proposal.checks_complete,
+            ..RevisionRecord::default()
         });
         proposal.checks = checks;
         finish(proposal, reason, now_ms)
@@ -418,6 +420,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
                 replaced_by: None,
                 checks,
                 checks_complete: checks_reason.is_none(),
+                ..RevisionRecord::default()
             };
             if let Some(checks_reason) = checks_reason {
                 add_reason(&mut reason, &checks_reason);
@@ -946,6 +949,7 @@ fn proposal(v: &Value) -> Option<ProposalRecord> {
         state,
         url: field(v, "html_url")?,
         head_oid: field(&v["head"], "sha").filter(|s| !s.is_empty()),
+        base_oid: field(&v["base"], "sha").filter(|s| !s.is_empty()),
         base_ref: field(&v["base"], "ref")?,
         updated_at: field(v, "updated_at")?,
         checks: Vec::new(),
@@ -961,6 +965,7 @@ fn revision(v: &Value) -> Option<RevisionRecord> {
         replaced_by: None,
         checks: Vec::new(),
         checks_complete: false,
+        ..RevisionRecord::default()
     })
 }
 
@@ -987,6 +992,8 @@ fn check(v: &Value) -> Option<CheckEntry> {
         conclusion: None,
         started_at: field(v, "created_at"),
         completed_at: None,
+        database_id: v["id"].as_u64().filter(|id| *id > 0),
+        ..CheckEntry::default()
     })
 }
 

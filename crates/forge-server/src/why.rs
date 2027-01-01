@@ -4,6 +4,7 @@ mod replay;
 
 use std::fmt::Write as _;
 
+use forge_core::ci_evidence::EvaluatedCheck;
 use forge_core::next_step::NextStep;
 use forge_core::packet::redact_secrets;
 use forge_core::why::{
@@ -12,6 +13,7 @@ use forge_core::why::{
 use serde_json::{Value, json};
 
 use crate::mcp::{MAX_TEXT_BYTES, SCHEMA, bound_text};
+use crate::views::{applicability_status, claim_str, verdict_str};
 
 pub use replay::WhyReplay;
 
@@ -300,4 +302,45 @@ pub fn render_change_page_html(change: &ChangeExplanation) -> String {
     }
     out.push_str("</main></body></html>\n");
     out
+}
+
+pub fn render_bound_ci_html(checks: &[EvaluatedCheck]) -> String {
+    let mut out = String::from("<section><h2>Bound CI Checks</h2>");
+    if checks.is_empty() {
+        out.push_str("<p>No bound CI observations recorded.</p></section>");
+        return out;
+    }
+    out.push_str("<ul>");
+    for check in checks {
+        let class = check.failure_class.map_or("none", |c| c.as_str());
+        let claims = &check.identity_claims;
+        let _ = writeln!(
+            out,
+            "<li><strong>{}</strong> · verdict: <code>{}</code> · binding: <code>{}</code> · failure_class: <code>{}</code><br><small>{}</small><br><small>identity_claims: intent={}, content={}, review={}, tested_candidate={}</small></li>",
+            escape(&check.check_name),
+            verdict_str(check.verdict.verdict),
+            applicability_status(&check.applicability),
+            class,
+            escape(&check.applicability.explain()),
+            claim_str(claims.intent),
+            claim_str(claims.content),
+            claim_str(claims.review),
+            claim_str(claims.tested_candidate),
+        );
+    }
+    out.push_str("</ul></section>");
+    out
+}
+
+pub fn render_change_page_html_with_ci(
+    change: &ChangeExplanation,
+    checks: &[EvaluatedCheck],
+) -> String {
+    let base = render_change_page_html(change);
+    let section = render_bound_ci_html(checks);
+    base.replacen(
+        "</main></body></html>",
+        &format!("{section}</main></body></html>"),
+        1,
+    )
 }

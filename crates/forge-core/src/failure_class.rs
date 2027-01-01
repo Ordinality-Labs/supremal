@@ -4,6 +4,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::ci_evidence::{BoundCiResult, ReporterTrust};
 use crate::incident::{FailureSignature, parse_failure_signature};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,18 +62,19 @@ impl Scope<'_> {
     }
 }
 
-#[derive(Debug)]
-pub struct Attempt<'a> {
-    /// A distinct execution ID, not a diagnostic line or log summary ID.
-    pub id: &'a str,
-    pub check: &'a str,
-    pub scope: Option<Scope<'a>>,
-    pub exit_reason: ExitReason,
-    pub diagnostics: &'a [&'a str],
-    /// Names of tests observed passing, even if another test failed this check.
-    pub passed_tests: &'a [&'a str],
-    /// Landings held up by this attempt, identified by distinct change IDs.
-    pub delayed_landings: &'a [&'a str],
+fn bound_scope(result: &BoundCiResult) -> Option<Scope<'_>> {
+    if result.reporter_trust != ReporterTrust::Trusted {
+        return None;
+    }
+    let b = &result.binding;
+    let scope = Scope {
+        tree: b.tree.as_deref()?,
+        base: b.base.as_deref()?,
+        workflow: b.workflow_digest.as_deref()?,
+        environment: b.environment.as_deref()?,
+        reporter: b.reporter.as_deref()?,
+    };
+    scope.is_known().then_some(scope)
 }
 
 #[derive(Debug)]
@@ -157,10 +159,11 @@ fn provider_class(diagnostic: &str) -> Option<FailureClass> {
     }
 }
 
-fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
+fn evidence<'a>(attempt: &'a BoundCiResult) -> Vec<Evidence<'a>> {
     if attempt.exit_reason == ExitReason::Passed {
         return Vec::new();
     }
+    let check = attempt.binding.check.as_deref().unwrap_or("");
     let explicit = match attempt.exit_reason {
         ExitReason::Infrastructure => Some(FailureClass::Infrastructure),
         ExitReason::Quota => Some(FailureClass::Quota),
@@ -173,7 +176,7 @@ fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
         if diagnostic.is_empty() {
             continue;
         }
-        let signature = parse_failure_signature(attempt.check, diagnostic);
+        let signature = parse_failure_signature(check, diagnostic);
         let test = !signature.subject.is_empty()
             && matches!(signature.kind, "nextest-fail" | "unittest-fail");
         if test
@@ -201,7 +204,7 @@ fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
             }) {
                 provider = Some(Evidence {
                     class,
-                    signature: Some(parse_failure_signature(attempt.check, line)),
+                    signature: Some(parse_failure_signature(check, line)),
                     diagnostic: Some(diagnostic),
                     test: false,
                 });
@@ -249,70 +252,69 @@ struct TestCounts<'a> {
     delayed: BTreeSet<&'a str>,
 }
 
-/// Classify a snapshot of attempts. Ordering within the snapshot cannot turn a
-/// repeated failure into a flake. Missing comparison metadata never matches.
-pub fn classify<'a>(attempts: &[Attempt<'a>]) -> Report<'a> {
+/// Classify a snapshot of bound CI attempts. Ordering within the snapshot cannot turn a
+/// repeated failure into a flake. Missing or untrusted comparison metadata never matches.
+pub fn classify<'a>(attempts: &'a [BoundCiResult]) -> Report<'a> {
     let parsed: Vec<_> = attempts.iter().map(evidence).collect();
     let mut failure_history = BTreeMap::<_, BTreeSet<_>>::new();
     let mut pass_history = BTreeMap::<_, BTreeSet<_>>::new();
     let mut tests = BTreeMap::<_, TestCounts<'_>>::new();
 
     for (attempt, evidence) in attempts.iter().zip(&parsed) {
-        let scope = attempt.scope.filter(|scope| scope.is_known());
-        for &test in attempt.passed_tests {
-            tests
-                .entry((attempt.check, test))
-                .or_default()
-                .passed
-                .insert(attempt.id);
+        let check = attempt.binding.check.as_deref().unwrap_or("");
+        let id = attempt.id.as_str();
+        let scope = bound_scope(attempt);
+        for test in attempt.passed_tests.iter().map(String::as_str) {
+            tests.entry((check, test)).or_default().passed.insert(id);
             if let Some(scope) = scope {
                 pass_history
-                    .entry((scope, attempt.check, test))
+                    .entry((scope, check, test))
                     .or_default()
-                    .insert(attempt.id);
+                    .insert(id);
             }
         }
         for item in evidence {
             if let (Some(scope), Some(key)) = (scope, item.repeat_key()) {
                 failure_history
-                    .entry((scope, attempt.check, item.class.as_str(), key))
+                    .entry((scope, check, item.class.as_str(), key))
                     .or_default()
-                    .insert(attempt.id);
+                    .insert(id);
             }
             if let Some(signature) = item.signature.as_ref().filter(|_| item.test) {
-                let counts = tests
-                    .entry((attempt.check, &signature.subject))
-                    .or_default();
-                counts.failed.insert(attempt.id);
-                counts.delayed.extend(attempt.delayed_landings);
+                let counts = tests.entry((check, &signature.subject)).or_default();
+                counts.failed.insert(id);
+                counts
+                    .delayed
+                    .extend(attempt.delayed_landings.iter().map(String::as_str));
             }
         }
     }
 
     let mut report = Report::default();
     for (attempt, evidence) in attempts.iter().zip(&parsed) {
-        let scope = attempt.scope.filter(|scope| scope.is_known());
+        let check = attempt.binding.check.as_deref().unwrap_or("");
+        let id = attempt.id.as_str();
+        let scope = bound_scope(attempt);
         for item in evidence {
             let mut class = item.class;
             let mut matching_passes = 0;
             let mut matching_failures = 1;
             if let (Some(scope), Some(key)) = (scope, item.repeat_key()) {
-                matching_failures =
-                    failure_history[&(scope, attempt.check, class.as_str(), key)].len();
+                matching_failures = failure_history[&(scope, check, class.as_str(), key)].len();
                 if item.test {
                     let test = key.2;
-                    if let Some(passes) = pass_history.get(&(scope, attempt.check, test)) {
-                        matching_passes = passes.len() - usize::from(passes.contains(attempt.id));
+                    if let Some(passes) = pass_history.get(&(scope, check, test)) {
+                        matching_passes = passes.len() - usize::from(passes.contains(id));
                     }
                     if matching_failures == 1 && matching_passes > 0 {
                         class = FailureClass::Flaky;
-                        tests.entry((attempt.check, test)).or_default().flaky = true;
+                        tests.entry((check, test)).or_default().flaky = true;
                     }
                 }
             }
             report.failures.push(ClassifiedFailure {
-                attempt: attempt.id,
-                check: attempt.check,
+                attempt: id,
+                check,
                 class,
                 signature: item.signature.clone(),
                 diagnostic: item.diagnostic,
@@ -338,6 +340,7 @@ pub fn classify<'a>(attempts: &[Attempt<'a>]) -> Report<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ci_evidence::CheckBinding;
 
     const SCOPE: Scope<'static> = Scope {
         tree: "tree",
@@ -349,25 +352,52 @@ mod tests {
     const TEST: &str = "widget::integration test::renders";
     const FAIL: &str = "FAIL [ 0.201s] (1/2) widget::integration test::renders";
 
+    fn with_scope(mut result: BoundCiResult, scope: Option<Scope<'_>>) -> BoundCiResult {
+        match scope {
+            Some(s) => {
+                result.binding.tree = Some(s.tree.into());
+                result.binding.base = Some(s.base.into());
+                result.binding.workflow_digest = Some(s.workflow.into());
+                result.binding.environment = Some(s.environment.into());
+                result.binding.reporter = Some(s.reporter.into());
+                result.reporter_trust = ReporterTrust::Trusted;
+            }
+            None => {
+                result.binding.tree = None;
+                result.binding.base = None;
+                result.binding.workflow_digest = None;
+                result.binding.environment = None;
+                result.binding.reporter = None;
+                result.reporter_trust = ReporterTrust::Unknown;
+            }
+        }
+        result
+    }
+
     fn attempt(
         id: &'static str,
         exit_reason: ExitReason,
         diagnostics: &'static [&'static str],
-    ) -> Attempt<'static> {
-        Attempt {
-            id,
-            check: "windows",
-            scope: Some(SCOPE),
-            exit_reason,
-            diagnostics,
-            passed_tests: &[],
-            delayed_landings: &[],
-        }
+    ) -> BoundCiResult {
+        with_scope(
+            BoundCiResult {
+                id: id.into(),
+                binding: CheckBinding {
+                    check: Some("windows".into()),
+                    commit: Some("commit".into()),
+                    ..CheckBinding::default()
+                },
+                exit_reason,
+                diagnostics: diagnostics.iter().map(|s| (*s).into()).collect(),
+                ..BoundCiResult::default()
+            },
+            Some(SCOPE),
+        )
     }
 
     #[test]
     fn classifies_exit_reasons_and_diagnostics_without_guessing() {
-        let report = classify(&[
+        let attempts = [
             attempt("runner", ExitReason::Infrastructure, &[FAIL]),
             attempt(
                 "logs",
@@ -385,7 +415,8 @@ mod tests {
                 &["FAILED: static guardrail unit tests"],
             ),
             attempt("pass", ExitReason::Passed, &[FAIL]),
-        ]);
+        ];
+        let report = classify(&attempts);
         let classes: Vec<_> = report
             .failures
             .iter()
@@ -421,7 +452,7 @@ mod tests {
         const SUBJECT: &str = "test_paths (scripts.TestCases.test_paths) (path='crates/example";
         const CLIPPED: &str =
             "FAIL: test_paths (scripts.TestCases.test_paths) (path='crates/example";
-        let report = classify(&[
+        let attempts = [
             attempt("alone", ExitReason::Failed, &[CLIPPED]),
             attempt(
                 "mixed",
@@ -433,7 +464,8 @@ mod tests {
                 ExitReason::Failed,
                 &["FAIL: test_paths (scripts.TestCases"],
             ),
-        ]);
+        ];
+        let report = classify(&attempts);
         assert_eq!(report.failures.len(), 4);
         for id in ["alone", "mixed"] {
             let failure = report
@@ -454,7 +486,7 @@ mod tests {
 
     #[test]
     fn infrastructure_repeat_signatures_use_the_cause_line() {
-        let report = classify(&[
+        let attempts = [
             attempt(
                 "first",
                 ExitReason::Failed,
@@ -470,7 +502,8 @@ mod tests {
                 ExitReason::Failed,
                 &["Restoring cache failed\n  No space left on device"],
             ),
-        ]);
+        ];
+        let report = classify(&attempts);
         assert_eq!(report.failures.len(), 3);
         for (failure, (subject, count)) in report.failures.iter().zip([
             ("No space left on device", 2),
@@ -486,7 +519,7 @@ mod tests {
 
     #[test]
     fn recognizes_rust_syntax_and_visibility_ratchet_without_other_diagnostics() {
-        let report = classify(&[
+        let attempts = [
             attempt(
                 "syntax",
                 ExitReason::Failed,
@@ -509,7 +542,8 @@ mod tests {
                 ExitReason::Failed,
                 &["error: could not compile `pqvcs-cli` due to 1 previous error"],
             ),
-        ]);
+        ];
+        let report = classify(&attempts);
         assert_eq!(report.failures.len(), 4);
         for failure in &report.failures[..3] {
             assert_eq!(failure.class, FailureClass::Code);
@@ -523,75 +557,84 @@ mod tests {
     #[test]
     fn only_an_explicit_test_pass_in_a_matching_scope_is_flaky() {
         let failed = || attempt("failure", ExitReason::Failed, &[FAIL, FAIL]);
-        let passed = || Attempt {
-            passed_tests: &[TEST],
-            ..attempt("pass", ExitReason::Passed, &[])
+        let passed = || {
+            let mut a = attempt("pass", ExitReason::Passed, &[]);
+            a.passed_tests = alloc::vec![TEST.into()];
+            a
         };
         let nonmatches = [
             attempt("silent", ExitReason::Passed, &[]),
-            Attempt {
-                scope: None,
-                ..passed()
+            with_scope(passed(), None),
+            {
+                let mut a = passed();
+                a.id = "failure".into();
+                a
             },
-            Attempt {
-                id: "failure",
-                ..passed()
-            },
-            Attempt {
-                scope: Some(Scope {
+            with_scope(
+                passed(),
+                Some(Scope {
                     tree: "different-tree",
                     ..SCOPE
                 }),
-                ..passed()
-            },
-            Attempt {
-                scope: Some(Scope {
+            ),
+            with_scope(
+                passed(),
+                Some(Scope {
                     base: "different-base",
                     ..SCOPE
                 }),
-                ..passed()
-            },
-            Attempt {
-                scope: Some(Scope {
+            ),
+            with_scope(
+                passed(),
+                Some(Scope {
                     workflow: "different-workflow",
                     ..SCOPE
                 }),
-                ..passed()
-            },
-            Attempt {
-                scope: Some(Scope {
+            ),
+            with_scope(
+                passed(),
+                Some(Scope {
                     environment: "linux",
                     ..SCOPE
                 }),
-                ..passed()
-            },
-            Attempt {
-                scope: Some(Scope {
+            ),
+            with_scope(
+                passed(),
+                Some(Scope {
                     reporter: "other-reporter",
                     ..SCOPE
                 }),
-                ..passed()
+            ),
+            {
+                let mut a = passed();
+                a.binding.check = Some("other-check".into());
+                a
             },
-            Attempt {
-                check: "other-check",
-                ..passed()
+            {
+                let mut a = passed();
+                a.passed_tests = alloc::vec!["other-test".into()];
+                a
             },
-            Attempt {
-                passed_tests: &["other-test"],
-                ..passed()
+            {
+                let mut a = passed();
+                a.reporter_trust = ReporterTrust::Untrusted;
+                a
             },
         ];
         for pass in nonmatches {
-            let report = classify(&[failed(), pass]);
+            let pair = [failed(), pass];
+            let report = classify(&pair);
             assert_eq!(report.failures.len(), 1);
             assert_eq!(report.failures[0].class, FailureClass::Code);
             assert!(report.flaky_tests.is_empty());
         }
         let scope = Some(Scope { tree: "", ..SCOPE });
-        let report = classify(&[Attempt { scope, ..failed() }, Attempt { scope, ..passed() }]);
+        let pair = [with_scope(failed(), scope), with_scope(passed(), scope)];
+        let report = classify(&pair);
         assert_eq!(report.failures[0].class, FailureClass::Code);
 
-        let report = classify(&[passed(), failed()]);
+        let pair = [passed(), failed()];
+        let report = classify(&pair);
         assert_eq!(report.failures[0].class, FailureClass::Flaky);
         assert_eq!(report.failures[0].matching_passes, 1);
         assert_eq!(report.failures[0].matching_failures, 1);
@@ -600,12 +643,11 @@ mod tests {
 
     #[test]
     fn repeated_failure_overrides_a_pass_and_repeated_runner_loss_has_no_rerun() {
-        let report = classify(&[
+        let mut pass = attempt("pass", ExitReason::Passed, &[]);
+        pass.passed_tests = alloc::vec![TEST.into()];
+        let attempts = [
             attempt("fail", ExitReason::Failed, &[FAIL]),
-            Attempt {
-                passed_tests: &[TEST],
-                ..attempt("pass", ExitReason::Passed, &[])
-            },
+            pass,
             attempt(
                 "repeat",
                 ExitReason::Failed,
@@ -623,7 +665,8 @@ mod tests {
             ),
             attempt("opaque-loss", ExitReason::Infrastructure, &[]),
             attempt("opaque-loss-again", ExitReason::Infrastructure, &[]),
-        ]);
+        ];
+        let report = classify(&attempts);
         assert!(report.flaky_tests.is_empty());
         assert_eq!(report.failures.len(), 6);
         for failure in &report.failures[..2] {
@@ -645,25 +688,25 @@ mod tests {
 
     #[test]
     fn counts_attempts_and_distinct_landings_for_observed_flaky_tests() {
-        let report = classify(&[
-            Attempt {
-                delayed_landings: &["42", "43", "42"],
-                ..attempt("fail", ExitReason::Failed, &[FAIL, FAIL])
-            },
-            Attempt {
-                passed_tests: &[TEST, TEST],
-                ..attempt("pass", ExitReason::Passed, &[])
-            },
-            Attempt {
-                scope: Some(Scope {
-                    tree: "new-tree",
-                    ..SCOPE
-                }),
-                delayed_landings: &["43", "44"],
-                ..attempt("later", ExitReason::Failed, &[FAIL])
-            },
+        let mut fail = attempt("fail", ExitReason::Failed, &[FAIL, FAIL]);
+        fail.delayed_landings = alloc::vec!["42".into(), "43".into(), "42".into()];
+        let mut pass = attempt("pass", ExitReason::Passed, &[]);
+        pass.passed_tests = alloc::vec![TEST.into(), TEST.into()];
+        let mut later = with_scope(
+            attempt("later", ExitReason::Failed, &[FAIL]),
+            Some(Scope {
+                tree: "new-tree",
+                ..SCOPE
+            }),
+        );
+        later.delayed_landings = alloc::vec!["43".into(), "44".into()];
+        let attempts = [
+            fail,
+            pass,
+            later,
             attempt("unobserved-test", ExitReason::Passed, &[]),
-        ]);
+        ];
+        let report = classify(&attempts);
         assert_eq!(report.flaky_tests.len(), 1);
         let test = &report.flaky_tests[0];
         assert_eq!(test.test, TEST);
