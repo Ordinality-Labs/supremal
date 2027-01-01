@@ -18,7 +18,10 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::{Map, Value, json};
 
-use crate::migrations::{CURRENT_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION, read_user_version};
+use crate::migrations::{
+    CURRENT_SCHEMA_VERSION, DISPATCH_TRUNK_REF_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION,
+    read_user_version,
+};
 use crate::mirror::mirror_repository_name;
 use crate::roles::{FileDigest, FileStore};
 use crate::{
@@ -369,6 +372,8 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "minutes_used",
             "created_at_ms",
             "updated_at_ms",
+            "trunk_ref",
+            "trunk_sha",
         ],
         order_by: "id",
         autoincrement_col: None,
@@ -1014,7 +1019,7 @@ pub fn export_bundle(
         let rel_path = format!("records/{}.jsonl", spec.name);
         let dest = output_dir.join(&rel_path);
         let count = if table_exists(&tx, spec.name)? {
-            export_table_jsonl(&tx, spec, &dest)?
+            export_table_jsonl(&tx, spec, schema_version, &dest)?
         } else {
             write_synced(&dest, b"")?;
             0
@@ -1238,7 +1243,7 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<ExportManifest, Sto
                     })?;
                 let spec = find_table_spec(table_name)
                     .ok_or_else(|| damaged(&part.path, "unknown record table"))?;
-                let count = validate_jsonl_file(&abs, &part.path, spec)?;
+                let count = validate_jsonl_file(&abs, &part.path, spec, manifest.schema_version)?;
                 record_parts.insert(table_name.to_owned(), count);
             }
             "git_bundle" => {
@@ -1424,7 +1429,13 @@ pub fn restore_bundle(
             continue;
         }
         let rel = format!("records/{}.jsonl", spec.name);
-        import_table_jsonl(&tx, &bundle_dir.join(&rel), &rel, spec)?;
+        import_table_jsonl(
+            &tx,
+            &bundle_dir.join(&rel),
+            &rel,
+            spec,
+            manifest.schema_version,
+        )?;
     }
 
     // Replace trigger-generated api_events with the exact exported api_events rows.
@@ -1435,6 +1446,7 @@ pub fn restore_bundle(
             &bundle_dir.join("records/api_events.jsonl"),
             "records/api_events.jsonl",
             api_spec,
+            manifest.schema_version,
         )?;
     }
 
@@ -1793,12 +1805,30 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool, StoreError> {
     Ok(exists)
 }
 
+fn optional_dispatched_runs_column(spec: &TableSpec, col: &str, schema_version: u32) -> bool {
+    spec.name == "dispatched_runs"
+        && schema_version < DISPATCH_TRUNK_REF_SCHEMA_VERSION
+        && matches!(col, "trunk_ref" | "trunk_sha")
+}
+
 fn export_table_jsonl(
     conn: &Connection,
     spec: &TableSpec,
+    schema_version: u32,
     dest: &Path,
 ) -> Result<usize, StoreError> {
-    let cols = spec.columns.join(", ");
+    let cols = spec
+        .columns
+        .iter()
+        .map(|col| {
+            if optional_dispatched_runs_column(spec, col, schema_version) {
+                format!("NULL AS {col}")
+            } else {
+                (*col).to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let sql = format!(
         "SELECT {cols} FROM {} ORDER BY {}",
         spec.name, spec.order_by
@@ -1827,7 +1857,12 @@ fn export_table_jsonl(
     Ok(count)
 }
 
-fn validate_jsonl_file(abs: &Path, rel: &str, spec: &TableSpec) -> Result<usize, StoreError> {
+fn validate_jsonl_file(
+    abs: &Path,
+    rel: &str,
+    spec: &TableSpec,
+    schema_version: u32,
+) -> Result<usize, StoreError> {
     let file = File::open(abs).map_err(|err| damaged(rel, &err.to_string()))?;
     let reader = BufReader::new(file);
     let mut count = 0usize;
@@ -1845,7 +1880,9 @@ fn validate_jsonl_file(abs: &Path, rel: &str, spec: &TableSpec) -> Result<usize,
             .as_object()
             .ok_or_else(|| damaged(rel, &format!("line {}: expected JSON object", idx + 1)))?;
         for col in spec.columns {
-            if !obj.contains_key(*col) {
+            if !obj.contains_key(*col)
+                && !optional_dispatched_runs_column(spec, col, schema_version)
+            {
                 return Err(damaged(
                     rel,
                     &format!("line {}: missing column '{col}'", idx + 1),
@@ -1862,6 +1899,7 @@ fn import_table_jsonl(
     abs: &Path,
     rel: &str,
     spec: &TableSpec,
+    schema_version: u32,
 ) -> Result<usize, StoreError> {
     let cols = spec.columns.join(", ");
     let placeholders = (1..=spec.columns.len())
@@ -1902,9 +1940,16 @@ fn import_table_jsonl(
 
         let mut params = Vec::with_capacity(spec.columns.len());
         for col in spec.columns {
-            let v = obj.get(*col).ok_or_else(|| {
-                damaged(rel, &format!("line {}: missing column '{col}'", idx + 1))
-            })?;
+            let v = match obj.get(*col) {
+                Some(v) => v,
+                None if optional_dispatched_runs_column(spec, col, schema_version) => &Value::Null,
+                None => {
+                    return Err(damaged(
+                        rel,
+                        &format!("line {}: missing column '{col}'", idx + 1),
+                    ));
+                }
+            };
             params.push(json_to_sql_value(v, rel, idx + 1)?);
         }
         stmt.execute(rusqlite::params_from_iter(params))

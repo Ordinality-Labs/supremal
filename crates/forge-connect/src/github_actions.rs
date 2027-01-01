@@ -10,7 +10,7 @@ use forge_core::action::{ActionActors, ActionKind, ActionPreview, ActionState, A
 use forge_core::ci_evidence::{CiResult, ReporterTrust};
 use forge_core::routing::{
     DispatchRunState, EligibleRunner, JobRequirements, RejectedDestination, RequiredCheckAudit,
-    RunnerDestination, TrackedDispatch, billable_usage_from_ms, plan_fallback_order,
+    RunnerDestination, TrackedDispatch, TrustClass, billable_usage_from_ms, plan_fallback_order,
     plan_superseded_cancellations, verify_required_checks_unchanged,
 };
 use forge_store::ci_evidence::CiScope;
@@ -66,6 +66,14 @@ pub struct WorkflowJobSummary {
     pub completed_at_ms: Option<i64>,
 }
 
+/// Workflow inputs sent to `POST /repos/{repo}/actions/workflows/{workflow}/dispatches`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowDispatchInputs {
+    pub runner: String,
+    pub candidate_sha: Option<String>,
+    pub dispatch_id: Option<String>,
+}
+
 /// Transport abstraction for GitHub Actions dispatch, run monitoring, and cancellation.
 pub trait GitHubActionsTransport {
     /// Permanent account identity string used in action previews.
@@ -93,7 +101,7 @@ pub trait GitHubActionsTransport {
     }
 
     /// Send `POST /repos/{repo}/actions/workflows/{workflow}/dispatches` with
-    /// `{"ref": git_ref, "inputs": {"runner": runner_input}}`.
+    /// `{"ref": git_ref, "inputs": ...}`.
     ///
     /// Returns `Ok(Some(run_id))` if the host returns run details, or `Ok(None)`
     /// for standard `204 No Content`.
@@ -102,7 +110,7 @@ pub trait GitHubActionsTransport {
         repo: &str,
         workflow: &str,
         git_ref: &str,
-        runner_input: &str,
+        inputs: &WorkflowDispatchInputs,
         dispatch: Dispatch<'_>,
     ) -> Result<Option<u64>, TransportError>;
 
@@ -309,17 +317,12 @@ impl GitHubActionsTransport for GhCliActionsTransport {
         repo: &str,
         workflow: &str,
         git_ref: &str,
-        runner_input: &str,
+        inputs: &WorkflowDispatchInputs,
         dispatch: Dispatch<'_>,
     ) -> Result<Option<u64>, TransportError> {
         self.require_account(repo)?;
         validate_workflow(workflow)?;
-        let body = json!({
-            "ref": git_ref,
-            "inputs": {
-                "runner": runner_input,
-            }
-        });
+        let body = build_workflow_dispatch_body(git_ref, inputs);
         let endpoint = format!("repos/{repo}/actions/workflows/{workflow}/dispatches");
         let response = self.api_post(&endpoint, Some(&body), dispatch)?;
         Ok(response.and_then(|v| v["workflow_run_id"].as_u64()))
@@ -408,6 +411,8 @@ pub struct WorkflowDispatchRequest {
     pub repository: String,
     pub workflow: String,
     pub target_ref: String,
+    pub trunk_ref: Option<String>,
+    pub is_fork: bool,
     pub expected_revision: String,
     pub requirements: JobRequirements,
     pub destinations: Vec<RunnerDestination>,
@@ -524,6 +529,20 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             ));
         }
 
+        let is_untrusted =
+            request.is_fork || request.requirements.trust_class == TrustClass::Untrusted;
+        let dispatched_trunk_ref: Option<&str> = if is_untrusted {
+            let trunk = request.trunk_ref.as_deref().ok_or_else(|| {
+                DispatchError::InvalidInput(
+                    "untrusted or fork dispatch requires a non-empty trunk_ref".into(),
+                )
+            })?;
+            validate_trunk_ref(trunk, &request.target_ref, request.is_fork)?;
+            Some(trunk)
+        } else {
+            None
+        };
+
         let preferred: Vec<&str> = request.preferred_order.iter().map(String::as_str).collect();
         let plan = plan_fallback_order(&request.requirements, &request.destinations, &preferred);
 
@@ -540,18 +559,29 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 || rec.workflow != request.workflow
                 || rec.target_ref != request.target_ref
                 || rec.head_sha != request.expected_revision
+                || rec.trunk_ref.as_deref() != dispatched_trunk_ref
             {
                 return Err(DispatchError::Action(ActionError::Invalid(
                     "action id belongs to a different intent",
                 )));
             }
             if rec.github_run_id.is_none() {
+                let lookup_sha = match rec.trunk_sha.as_deref() {
+                    Some(sha) => sha.to_owned(),
+                    None => match rec.trunk_ref.as_deref() {
+                        Some(trunk_ref) => self
+                            .transport
+                            .read_ref_sha(&rec.repository, trunk_ref)
+                            .unwrap_or_else(|_| rec.head_sha.clone()),
+                        None => rec.head_sha.clone(),
+                    },
+                };
                 let empty = HashSet::new();
                 if let Ok(Some(run)) = find_dispatched_run(
                     self.transport,
                     &rec.repository,
                     &rec.workflow,
-                    &rec.head_sha,
+                    &lookup_sha,
                     rec.created_at_ms,
                     &empty,
                 ) {
@@ -598,12 +628,12 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                     c.destination_id == prev.destination_id && c.runner_label == prev.runner_label
                 })
             } else {
-                let prefix = format!(
-                    "gh-dispatch:{}:{}:{}:{}:",
-                    request.repository,
-                    request.workflow,
-                    request.target_ref,
-                    request.expected_revision
+                let prefix = dispatch_idempotency_key_prefix(
+                    &request.repository,
+                    &request.workflow,
+                    &request.target_ref,
+                    dispatched_trunk_ref,
+                    &request.expected_revision,
                 );
                 act.idempotency_key
                     .strip_prefix(&prefix)
@@ -661,6 +691,27 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             }
         };
 
+        let (dispatch_ref, dispatch_sha, trunk_sha_opt) =
+            if let Some(trunk_ref) = dispatched_trunk_ref {
+                let trunk_sha = if let Some(sha) = existing_record
+                    .as_ref()
+                    .filter(|rec| rec.trunk_ref.as_deref() == Some(trunk_ref))
+                    .and_then(|rec| rec.trunk_sha.clone())
+                {
+                    sha
+                } else {
+                    self.transport
+                        .read_ref_sha(&request.repository, trunk_ref)?
+                };
+                (trunk_ref, trunk_sha.clone(), Some(trunk_sha))
+            } else {
+                (
+                    request.target_ref.as_str(),
+                    request.expected_revision.clone(),
+                    None,
+                )
+            };
+
         // Snapshot existing workflow_dispatch run IDs only on a fresh first attempt.
         // On recovery/replay of an existing action, keep baseline empty so the run
         // started by the original attempt is never excluded from read-back.
@@ -668,11 +719,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             HashSet::new()
         } else {
             self.transport
-                .list_workflow_runs(
-                    &request.repository,
-                    &request.workflow,
-                    &request.expected_revision,
-                )
+                .list_workflow_runs(&request.repository, &request.workflow, &dispatch_sha)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|run| run.id)
@@ -680,13 +727,30 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         };
 
         let idempotency_key = format!(
-            "gh-dispatch:{}:{}:{}:{}:{}",
-            request.repository,
-            request.workflow,
-            request.target_ref,
-            request.expected_revision,
+            "{}{}",
+            dispatch_idempotency_key_prefix(
+                &request.repository,
+                &request.workflow,
+                &request.target_ref,
+                dispatched_trunk_ref,
+                &request.expected_revision,
+            ),
             chosen.runner_label
         );
+        let effect = match dispatched_trunk_ref {
+            Some(trunk_ref) => format!(
+                "dispatch {} from {} for {} ({}) with inputs.runner={}",
+                request.workflow,
+                trunk_ref,
+                request.target_ref,
+                request.expected_revision,
+                chosen.runner_label
+            ),
+            None => format!(
+                "dispatch {} on {} with inputs.runner={}",
+                request.workflow, request.target_ref, chosen.runner_label
+            ),
+        };
         let preview = ActionPreview {
             account: self.transport.account().to_owned(),
             target: ActionTarget {
@@ -694,10 +758,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 subject: request.target_ref.clone(),
             },
             expected_revision: request.expected_revision.clone(),
-            effect: format!(
-                "dispatch {} on {} with inputs.runner={}",
-                request.workflow, request.target_ref, chosen.runner_label
-            ),
+            effect,
             cost: format!(
                 "runs workflow on {} ({} micro-USD/min)",
                 chosen.destination_id, chosen.price_per_min_micro_usd
@@ -715,10 +776,18 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             approval: None,
         };
 
+        let dispatch_inputs = WorkflowDispatchInputs {
+            runner: chosen.runner_label.clone(),
+            candidate_sha: is_untrusted.then(|| request.expected_revision.clone()),
+            dispatch_id: is_untrusted.then(|| request.action_id.clone()),
+        };
+
         let adapter = WorkflowDispatchActionAdapter {
             transport: self.transport,
             workflow: &request.workflow,
-            runner_label: &chosen.runner_label,
+            dispatch_ref,
+            dispatch_sha: &dispatch_sha,
+            inputs: &dispatch_inputs,
             dispatch_window_start_ms,
             baseline_run_ids: &baseline_run_ids,
             observed_run_id: RefCell::new(None),
@@ -744,7 +813,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 self.transport,
                 &request.repository,
                 &request.workflow,
-                &request.expected_revision,
+                &dispatch_sha,
                 dispatch_window_start_ms,
                 &baseline_run_ids,
             )
@@ -765,6 +834,12 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             if prev.github_run_id.is_none() {
                 prev.github_run_id = run_id;
             }
+            if prev.trunk_ref.is_none() {
+                prev.trunk_ref = dispatched_trunk_ref.map(str::to_owned);
+            }
+            if prev.trunk_sha.is_none() {
+                prev.trunk_sha = trunk_sha_opt;
+            }
             if prev.status == "unconfirmed" && parsed_state == Some(ActionState::Confirmed) {
                 prev.status = "dispatched".to_owned();
                 prev.updated_at_ms = request.now_ms;
@@ -777,6 +852,8 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 repository: request.repository.clone(),
                 workflow: request.workflow.clone(),
                 target_ref: request.target_ref.clone(),
+                trunk_ref: dispatched_trunk_ref.map(str::to_owned),
+                trunk_sha: trunk_sha_opt,
                 head_sha: request.expected_revision.clone(),
                 runner_label: chosen.runner_label.clone(),
                 destination_id: chosen.destination_id.clone(),
@@ -823,6 +900,15 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         let run_id = if let Some(id) = record.github_run_id {
             id
         } else {
+            let lookup_sha = match record.trunk_sha.as_deref() {
+                Some(sha) => sha.to_owned(),
+                None => match record.trunk_ref.as_deref() {
+                    Some(trunk_ref) => {
+                        self.transport.read_ref_sha(&record.repository, trunk_ref)?
+                    }
+                    None => record.head_sha.clone(),
+                },
+            };
             let empty = HashSet::new();
             let mut found = None;
             for _ in 0..polls {
@@ -830,7 +916,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                     self.transport,
                     &record.repository,
                     &record.workflow,
-                    &record.head_sha,
+                    &lookup_sha,
                     record.created_at_ms,
                     &empty,
                 )? {
@@ -885,9 +971,14 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                     || job.runner_name.as_deref() == Some(record.runner_label.as_str())
             });
 
+        let candidate_sha = if record.trunk_ref.is_some() {
+            &record.head_sha
+        } else {
+            &latest_run.head_sha
+        };
         let commit_obj = self
             .transport
-            .get_commit_object(&record.repository, &latest_run.head_sha)?;
+            .get_commit_object(&record.repository, candidate_sha)?;
         let scope = CiScope {
             provider: "github",
             instance: self.transport.instance(),
@@ -897,7 +988,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         let mut bound_results = Vec::with_capacity(jobs.len());
         for job in &jobs {
             let candidate = TestedCandidate::resolve(
-                Some(&latest_run.head_sha),
+                Some(candidate_sha),
                 Some(&policy.base_sha),
                 Some(&commit_obj),
             );
@@ -1095,7 +1186,9 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
 struct WorkflowDispatchActionAdapter<'a, T: GitHubActionsTransport> {
     transport: &'a T,
     workflow: &'a str,
-    runner_label: &'a str,
+    dispatch_ref: &'a str,
+    dispatch_sha: &'a str,
+    inputs: &'a WorkflowDispatchInputs,
     dispatch_window_start_ms: i64,
     baseline_run_ids: &'a HashSet<u64>,
     observed_run_id: RefCell<Option<u64>>,
@@ -1116,7 +1209,7 @@ impl<T: GitHubActionsTransport> ActionTransport for WorkflowDispatchActionAdapte
             self.transport,
             &preview.target.repository,
             self.workflow,
-            &preview.expected_revision,
+            self.dispatch_sha,
             self.dispatch_window_start_ms,
             self.baseline_run_ids,
         )?;
@@ -1136,8 +1229,8 @@ impl<T: GitHubActionsTransport> ActionTransport for WorkflowDispatchActionAdapte
         let maybe_id = self.transport.dispatch_workflow(
             &preview.target.repository,
             self.workflow,
-            &preview.target.subject,
-            self.runner_label,
+            self.dispatch_ref,
+            self.inputs,
             dispatch,
         )?;
         if let Some(id) = maybe_id {
@@ -1146,7 +1239,7 @@ impl<T: GitHubActionsTransport> ActionTransport for WorkflowDispatchActionAdapte
         } else {
             Ok(format!(
                 "dispatched {} with runner={}",
-                self.workflow, self.runner_label
+                self.workflow, self.inputs.runner
             ))
         }
     }
@@ -1222,6 +1315,52 @@ fn compute_run_usage(run: &WorkflowRunSummary, jobs: &[WorkflowJobSummary]) -> (
         (total_secs, total_mins)
     } else {
         billable_usage_from_ms(run.started_at_ms, run.updated_at_ms)
+    }
+}
+
+fn normalize_branch_ref(git_ref: &str) -> &str {
+    git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref)
+}
+
+fn validate_trunk_ref(
+    trunk_ref: &str,
+    target_ref: &str,
+    is_fork: bool,
+) -> Result<(), DispatchError> {
+    if trunk_ref.trim().is_empty()
+        || trunk_ref
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || trunk_ref.contains(':')
+        || trunk_ref.contains("..")
+        || trunk_ref.starts_with("pull/")
+        || trunk_ref.starts_with("refs/pull/")
+        || trunk_ref.starts_with("refs/remotes/")
+    {
+        return Err(DispatchError::InvalidInput(format!(
+            "invalid or unverified trunk_ref for untrusted dispatch: {trunk_ref}"
+        )));
+    }
+    if is_fork && normalize_branch_ref(trunk_ref) == normalize_branch_ref(target_ref) {
+        return Err(DispatchError::InvalidInput(format!(
+            "trunk_ref ({trunk_ref}) must not match fork target_ref ({target_ref})"
+        )));
+    }
+    Ok(())
+}
+
+fn dispatch_idempotency_key_prefix(
+    repository: &str,
+    workflow: &str,
+    target_ref: &str,
+    trunk_ref: Option<&str>,
+    expected_revision: &str,
+) -> String {
+    match trunk_ref {
+        Some(trunk) => format!(
+            "gh-dispatch:{repository}:{workflow}:{target_ref}:trunk={trunk}:{expected_revision}:"
+        ),
+        None => format!("gh-dispatch:{repository}:{workflow}:{target_ref}:{expected_revision}:"),
     }
 }
 
@@ -1372,6 +1511,21 @@ pub fn parse_iso8601_ms(ts: &str) -> Option<i64> {
     Some(total_secs * 1_000)
 }
 
+fn build_workflow_dispatch_body(git_ref: &str, inputs: &WorkflowDispatchInputs) -> Value {
+    let mut input_map = serde_json::Map::new();
+    input_map.insert("runner".into(), Value::String(inputs.runner.clone()));
+    if let Some(ref candidate_sha) = inputs.candidate_sha {
+        input_map.insert("candidate_sha".into(), Value::String(candidate_sha.clone()));
+    }
+    if let Some(ref dispatch_id) = inputs.dispatch_id {
+        input_map.insert("dispatch_id".into(), Value::String(dispatch_id.clone()));
+    }
+    json!({
+        "ref": git_ref,
+        "inputs": Value::Object(input_map),
+    })
+}
+
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
@@ -1380,4 +1534,50 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_dispatch_body_includes_candidate_sha_and_dispatch_id_when_present() {
+        let trusted = build_workflow_dispatch_body(
+            "refs/heads/feat",
+            &WorkflowDispatchInputs {
+                runner: "ord-local".into(),
+                candidate_sha: None,
+                dispatch_id: None,
+            },
+        );
+        assert_eq!(
+            trusted,
+            json!({
+                "ref": "refs/heads/feat",
+                "inputs": {
+                    "runner": "ord-local",
+                }
+            })
+        );
+
+        let untrusted = build_workflow_dispatch_body(
+            "refs/heads/main",
+            &WorkflowDispatchInputs {
+                runner: "ubuntu-untrusted".into(),
+                candidate_sha: Some("4444444444444444444444444444444444444444".into()),
+                dispatch_id: Some("dispatch-fork-1".into()),
+            },
+        );
+        assert_eq!(
+            untrusted,
+            json!({
+                "ref": "refs/heads/main",
+                "inputs": {
+                    "runner": "ubuntu-untrusted",
+                    "candidate_sha": "4444444444444444444444444444444444444444",
+                    "dispatch_id": "dispatch-fork-1",
+                }
+            })
+        );
+    }
 }

@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = DISPATCH_TRUNK_REF_SCHEMA_VERSION;
 
+pub const DISPATCH_TRUNK_REF_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -496,6 +497,25 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (23);
                 PRAGMA user_version = 23;",
+            )?;
+            tx.commit()
+        }
+        DISPATCH_TRUNK_REF_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            let existing_columns = {
+                let mut stmt = tx.prepare("PRAGMA table_info(dispatched_runs)")?;
+                stmt.query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            if !existing_columns.iter().any(|col| col == "trunk_ref") {
+                tx.execute_batch("ALTER TABLE dispatched_runs ADD COLUMN trunk_ref TEXT;")?;
+            }
+            if !existing_columns.iter().any(|col| col == "trunk_sha") {
+                tx.execute_batch("ALTER TABLE dispatched_runs ADD COLUMN trunk_sha TEXT;")?;
+            }
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                 PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }

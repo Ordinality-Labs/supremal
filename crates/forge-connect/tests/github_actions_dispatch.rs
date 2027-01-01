@@ -5,12 +5,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use forge_connect::TransportError;
-use forge_connect::action::Dispatch;
+use forge_connect::action::{ActionError, Dispatch};
 use forge_connect::ci_evidence::CommitObject;
 use forge_connect::github_actions::{
     DispatchError, EvidenceBindingPolicy, GITHUB_ACTIONS_REPORTER, GitHubActionsDispatcher,
-    GitHubActionsTransport, WorkflowDispatchRequest, WorkflowJobSummary, WorkflowRunSummary,
-    parse_iso8601_ms,
+    GitHubActionsTransport, WorkflowDispatchInputs, WorkflowDispatchRequest, WorkflowJobSummary,
+    WorkflowRunSummary, parse_iso8601_ms,
 };
 use forge_core::action::{ActionActors, ActionClass, ActionKind, ActionState, ActorRole, Grant};
 use forge_core::ci_evidence::{CheckBinding, ReporterTrust};
@@ -23,9 +23,15 @@ use forge_store::ci_evidence::CiScope;
 const REPO: &str = "Ordinality-Labs/ordinality";
 const WORKFLOW: &str = "check.yml";
 const REF: &str = "refs/heads/feat/routing";
+const TRUNK_REF: &str = "refs/heads/main";
+const FORK_REF: &str = "pull/42";
 const HEAD_SHA: &str = "1111111111111111111111111111111111111111";
 const NEW_SHA: &str = "2222222222222222222222222222222222222222";
+const TRUNK_SHA: &str = "3333333333333333333333333333333333333333";
+const FORK_SHA: &str = "4444444444444444444444444444444444444444";
 const TREE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const TRUNK_TREE_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const FORK_TREE_SHA: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const BASE_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const WORKFLOW_DIGEST: &str = "sha256:check-yml-trunk-pinned-digest";
 const NOW: i64 = 1_735_640_000_000;
@@ -76,7 +82,7 @@ struct FakeGitHubActions {
     unavailable_runners: Mutex<HashSet<String>>,
     dispatch_behaviors: Mutex<VecDeque<DispatchBehavior>>,
     fail_list_runs: Mutex<bool>,
-    dispatched_calls: Mutex<Vec<(String, String, String)>>,
+    dispatched_calls: Mutex<Vec<(String, String, WorkflowDispatchInputs)>>,
     cancelled_runs: Mutex<Vec<u64>>,
     runs: Mutex<HashMap<u64, VecDeque<WorkflowRunSummary>>>,
     planned_runs: Mutex<HashMap<u64, VecDeque<WorkflowRunSummary>>>,
@@ -89,6 +95,8 @@ impl FakeGitHubActions {
     fn new() -> Self {
         let mut ref_shas = HashMap::new();
         ref_shas.insert(REF.into(), HEAD_SHA.into());
+        ref_shas.insert(TRUNK_REF.into(), TRUNK_SHA.into());
+        ref_shas.insert(FORK_REF.into(), FORK_SHA.into());
 
         let mut commits = HashMap::new();
         commits.insert(
@@ -97,6 +105,22 @@ impl FakeGitHubActions {
                 oid: HEAD_SHA.into(),
                 tree: Some(TREE_SHA.into()),
                 parents: vec![BASE_SHA.into()],
+            },
+        );
+        commits.insert(
+            TRUNK_SHA.into(),
+            CommitObject {
+                oid: TRUNK_SHA.into(),
+                tree: Some(TRUNK_TREE_SHA.into()),
+                parents: vec![BASE_SHA.into()],
+            },
+        );
+        commits.insert(
+            FORK_SHA.into(),
+            CommitObject {
+                oid: FORK_SHA.into(),
+                tree: Some(FORK_TREE_SHA.into()),
+                parents: vec![TRUNK_SHA.into()],
             },
         );
 
@@ -163,14 +187,14 @@ impl GitHubActionsTransport for FakeGitHubActions {
         _repo: &str,
         workflow: &str,
         git_ref: &str,
-        runner_input: &str,
+        inputs: &WorkflowDispatchInputs,
         dispatch: Dispatch<'_>,
     ) -> Result<Option<u64>, TransportError> {
         dispatch.start(|| {
             self.dispatched_calls.lock().unwrap().push((
                 workflow.to_owned(),
                 git_ref.to_owned(),
-                runner_input.to_owned(),
+                inputs.clone(),
             ));
             let behavior = self
                 .dispatch_behaviors
@@ -406,6 +430,8 @@ fn sample_request(action_id: &str, grant_id: Option<&str>) -> WorkflowDispatchRe
         repository: REPO.into(),
         workflow: WORKFLOW.into(),
         target_ref: REF.into(),
+        trunk_ref: None,
+        is_fork: false,
         expected_revision: HEAD_SHA.into(),
         requirements: trusted_linux_requirements(),
         destinations: vec![
@@ -530,7 +556,15 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
     assert_eq!(outcome.run_id, Some(9001));
     assert_eq!(
         *transport.dispatched_calls.lock().unwrap(),
-        vec![(WORKFLOW.into(), REF.into(), "ord-local".into())]
+        vec![(
+            WORKFLOW.into(),
+            REF.into(),
+            WorkflowDispatchInputs {
+                runner: "ord-local".into(),
+                candidate_sha: None,
+                dispatch_id: None,
+            }
+        )]
     );
 
     let policy = EvidenceBindingPolicy {
@@ -1024,4 +1058,318 @@ fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
         assert_eq!(followed.record.github_run_id, Some(9001));
         assert_eq!(followed.bound_results.len(), 1);
     }
+}
+
+fn untrusted_linux_requirements() -> JobRequirements {
+    JobRequirements {
+        platform: "linux".into(),
+        arch: "x64".into(),
+        required_tools: vec!["cargo".into(), "git".into()],
+        trust_class: TrustClass::Untrusted,
+        network: Network::Limited,
+        needs_secrets: false,
+        region: None,
+        licence: None,
+    }
+}
+
+fn fork_request(
+    action_id: &str,
+    grant_id: Option<&str>,
+    trunk_ref: Option<&str>,
+) -> WorkflowDispatchRequest {
+    WorkflowDispatchRequest {
+        action_id: action_id.into(),
+        repository: REPO.into(),
+        workflow: WORKFLOW.into(),
+        target_ref: FORK_REF.into(),
+        trunk_ref: trunk_ref.map(str::to_owned),
+        is_fork: true,
+        expected_revision: FORK_SHA.into(),
+        requirements: untrusted_linux_requirements(),
+        destinations: vec![
+            runner_dest("ord-local", "ord-local", TrustClass::Trusted, true, "linux"),
+            runner_dest(
+                "gh-linux-untrusted",
+                "ubuntu-untrusted",
+                TrustClass::Untrusted,
+                false,
+                "linux",
+            ),
+        ],
+        preferred_order: vec!["ord-local".into()],
+        actors: actors(),
+        grant_id: grant_id.map(str::to_owned),
+        now_ms: NOW,
+        policy_allowed: true,
+    }
+}
+
+#[test]
+fn untrusted_and_fork_dispatches_reject_missing_or_unverified_trunk_ref() {
+    let mut temp = TempStore::new("reject-missing-trunk");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    let transport = FakeGitHubActions::new();
+
+    // 1. Fork request omitting trunk_ref
+    let missing_fork = fork_request("fork-no-trunk", Some("grant-dispatch"), None);
+    // 2. Non-fork Untrusted request omitting trunk_ref
+    let mut missing_untrusted = sample_request("untrusted-no-trunk", Some("grant-dispatch"));
+    missing_untrusted.requirements = untrusted_linux_requirements();
+    missing_untrusted.is_fork = false;
+    missing_untrusted.trunk_ref = None;
+    // 3. Whitespace-only trunk_ref
+    let blank_trunk = fork_request("fork-blank-trunk", Some("grant-dispatch"), Some("   "));
+    // 4. PR ref as trunk_ref
+    let pr_trunk = fork_request("fork-pr-trunk", Some("grant-dispatch"), Some("pull/42"));
+    let refs_pr_trunk = fork_request(
+        "fork-refs-pr-trunk",
+        Some("grant-dispatch"),
+        Some("refs/pull/42/head"),
+    );
+    // 5. Cross-repo fork ref syntax
+    let colon_trunk = fork_request(
+        "fork-colon-trunk",
+        Some("grant-dispatch"),
+        Some("external-user:main"),
+    );
+    // 6. Fork target_ref matching trunk_ref
+    let mut same_as_fork = fork_request(
+        "fork-same-ref",
+        Some("grant-dispatch"),
+        Some("refs/heads/fork-branch"),
+    );
+    same_as_fork.target_ref = "fork-branch".into();
+
+    let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+    for req in [
+        missing_fork,
+        missing_untrusted,
+        blank_trunk,
+        pr_trunk,
+        refs_pr_trunk,
+        colon_trunk,
+        same_as_fork,
+    ] {
+        let err = dispatcher.dispatch(&req).unwrap_err();
+        assert!(
+            matches!(err, DispatchError::InvalidInput(_)),
+            "expected InvalidInput for {}, got {err:?}",
+            req.action_id
+        );
+    }
+    assert!(transport.dispatched_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn untrusted_fork_dispatch_posts_trunk_ref_with_candidate_inputs_and_binds_candidate_evidence() {
+    let mut temp = TempStore::new("fork-trunk-dispatch");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    // 204 No Content with delayed run correlation
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(None));
+    *transport.fail_list_runs.lock().unwrap() = true;
+    transport.set_run_progression(
+        9001,
+        vec![WorkflowRunSummary {
+            id: 9001,
+            event: "workflow_dispatch".into(),
+            // GitHub Actions records trunk's SHA as head_sha for trunk-dispatched runs.
+            head_sha: TRUNK_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 2_000),
+            updated_at_ms: Some(NOW + 62_000),
+        }],
+    );
+    transport.set_jobs(
+        9001,
+        vec![WorkflowJobSummary {
+            id: 601,
+            name: "check (linux)".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            runner_name: Some("untrusted-vm-01".into()),
+            labels: vec!["ubuntu-untrusted".into()],
+            started_at_ms: Some(NOW + 2_000),
+            completed_at_ms: Some(NOW + 62_000),
+        }],
+    );
+
+    let req = fork_request("dispatch-fork-1", Some("grant-dispatch"), Some(TRUNK_REF));
+    let policy = EvidenceBindingPolicy {
+        workflow_digest: WORKFLOW_DIGEST.into(),
+        base_sha: TRUNK_SHA.into(),
+        reporter: GITHUB_ACTIONS_REPORTER.into(),
+        reporter_trust: ReporterTrust::Trusted,
+        required_checks: vec!["check (linux)".into()],
+    };
+
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let outcome = dispatcher.dispatch(&req).unwrap();
+
+        assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
+        assert_eq!(outcome.chosen.destination_id, "gh-linux-untrusted");
+        assert_eq!(outcome.chosen.runner_label, "ubuntu-untrusted");
+        assert_eq!(outcome.run_id, None);
+        assert!(
+            outcome
+                .action
+                .idempotency_key
+                .contains(&format!("trunk={TRUNK_REF}"))
+        );
+        assert!(outcome.action.payload.contains(TRUNK_REF));
+        assert_eq!(outcome.record.target_ref, FORK_REF);
+        assert_eq!(outcome.record.trunk_ref.as_deref(), Some(TRUNK_REF));
+        assert_eq!(outcome.record.trunk_sha.as_deref(), Some(TRUNK_SHA));
+        assert_eq!(outcome.record.head_sha, FORK_SHA);
+
+        assert_eq!(
+            *transport.dispatched_calls.lock().unwrap(),
+            vec![(
+                WORKFLOW.into(),
+                TRUNK_REF.into(),
+                WorkflowDispatchInputs {
+                    runner: "ubuntu-untrusted".into(),
+                    candidate_sha: Some(FORK_SHA.into()),
+                    dispatch_id: Some("dispatch-fork-1".into()),
+                }
+            )]
+        );
+
+        // GitHub now lists the trunk-dispatched run; follow_and_bind correlates by TRUNK_SHA
+        // and binds CiResult evidence to the candidate commit (FORK_SHA / FORK_TREE_SHA).
+        *transport.fail_list_runs.lock().unwrap() = false;
+        let followed = dispatcher
+            .follow_and_bind("dispatch-fork-1", &policy, 3, NOW + 70_000)
+            .unwrap();
+        assert_eq!(followed.run.id, 9001);
+        assert_eq!(followed.run.head_sha, TRUNK_SHA);
+        assert!(followed.runner_verified);
+        assert!(followed.required_checks.unchanged);
+        assert_eq!(followed.bound_results.len(), 1);
+    }
+
+    let stored = temp
+        .store
+        .list_ci_results(CiScope {
+            provider: "github",
+            instance: "github.com",
+            repository: REPO,
+        })
+        .unwrap();
+    assert_eq!(stored.len(), 1);
+    let expected_candidate = CheckBinding {
+        tree: Some(FORK_TREE_SHA.into()),
+        commit: Some(FORK_SHA.into()),
+        base: Some(TRUNK_SHA.into()),
+        check: Some("check (linux)".into()),
+        workflow_digest: Some(WORKFLOW_DIGEST.into()),
+        environment: Some("ubuntu-untrusted".into()),
+        reporter: Some(GITHUB_ACTIONS_REPORTER.into()),
+    };
+    assert!(stored[0].compare(&expected_candidate).satisfies());
+    assert_ne!(stored[0].binding.commit.as_deref(), Some(TRUNK_SHA));
+    assert_ne!(stored[0].binding.tree.as_deref(), Some(TRUNK_TREE_SHA));
+}
+
+#[test]
+fn replaying_confirmed_untrusted_dispatch_validates_trunk_ref_target_ref_and_revision() {
+    let mut temp = TempStore::new("replay-untrusted-intent");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9601)));
+
+    let req = fork_request(
+        "dispatch-fork-replay",
+        Some("grant-dispatch"),
+        Some(TRUNK_REF),
+    );
+    let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+    let first = dispatcher.dispatch(&req).unwrap();
+    assert_eq!(first.run_id, Some(9601));
+
+    // Exact replay returns cached outcome without re-dispatching.
+    let replayed = dispatcher.dispatch(&req).unwrap();
+    assert_eq!(replayed.run_id, Some(9601));
+    assert_eq!(transport.dispatched_calls.lock().unwrap().len(), 1);
+
+    // Mismatched trunk_ref must fail.
+    let mut diff_trunk = req.clone();
+    diff_trunk.trunk_ref = Some("refs/heads/release".into());
+    assert!(matches!(
+        dispatcher.dispatch(&diff_trunk),
+        Err(DispatchError::Action(ActionError::Invalid(_)))
+    ));
+
+    // Mismatched target_ref must fail.
+    let mut diff_target = req.clone();
+    diff_target.target_ref = "pull/99".into();
+    assert!(matches!(
+        dispatcher.dispatch(&diff_target),
+        Err(DispatchError::Action(ActionError::Invalid(_)))
+    ));
+
+    // Mismatched expected_revision must fail.
+    let mut diff_rev = req.clone();
+    diff_rev.expected_revision = NEW_SHA.into();
+    assert!(matches!(
+        dispatcher.dispatch(&diff_rev),
+        Err(DispatchError::Action(ActionError::Invalid(_)))
+    ));
+
+    // Replaying an untrusted dispatch as trusted (trunk_ref = None) must fail.
+    let mut as_trusted = req.clone();
+    as_trusted.is_fork = false;
+    as_trusted.trunk_ref = None;
+    as_trusted.requirements = trusted_linux_requirements();
+    assert!(matches!(
+        dispatcher.dispatch(&as_trusted),
+        Err(DispatchError::Action(ActionError::Invalid(_)))
+    ));
+}
+
+#[test]
+fn untrusted_lost_dispatch_reply_recovers_via_trunk_sha_without_duplicate_run() {
+    let mut temp = TempStore::new("fork-lost-reply");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::DropReplyAfterHostCreated(9555));
+
+    let req = fork_request(
+        "dispatch-fork-lost",
+        Some("grant-dispatch"),
+        Some(TRUNK_REF),
+    );
+    let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+    let outcome = dispatcher.dispatch(&req).unwrap();
+
+    assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
+    assert_eq!(outcome.run_id, Some(9555));
+    assert_eq!(outcome.record.trunk_ref.as_deref(), Some(TRUNK_REF));
+    assert_eq!(outcome.record.trunk_sha.as_deref(), Some(TRUNK_SHA));
+    assert_eq!(outcome.record.head_sha, FORK_SHA);
+    assert_eq!(transport.dispatched_calls.lock().unwrap().len(), 1);
 }

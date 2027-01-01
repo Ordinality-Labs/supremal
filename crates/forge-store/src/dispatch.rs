@@ -2,7 +2,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::migrations::DISPATCH_RUNS_SCHEMA_VERSION;
+use crate::migrations::{DISPATCH_RUNS_SCHEMA_VERSION, DISPATCH_TRUNK_REF_SCHEMA_VERSION};
 use crate::{SqliteStore, StoreError};
 
 /// Durable record of a workflow run dispatched by Supremal.
@@ -13,6 +13,8 @@ pub struct DispatchedRunRecord {
     pub repository: String,
     pub workflow: String,
     pub target_ref: String,
+    pub trunk_ref: Option<String>,
+    pub trunk_sha: Option<String>,
     pub head_sha: String,
     pub runner_label: String,
     pub destination_id: String,
@@ -55,8 +57,9 @@ impl SqliteStore {
             "INSERT INTO dispatched_runs
              (id, idempotency_key, repository, workflow, target_ref, head_sha,
               runner_label, destination_id, github_run_id, status, conclusion,
-              superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+              superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms,
+              trunk_ref, trunk_sha)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
               github_run_id = COALESCE(excluded.github_run_id, dispatched_runs.github_run_id),
               status = excluded.status,
@@ -64,7 +67,9 @@ impl SqliteStore {
               superseded_by = COALESCE(excluded.superseded_by, dispatched_runs.superseded_by),
               duration_secs = excluded.duration_secs,
               minutes_used = excluded.minutes_used,
-              updated_at_ms = excluded.updated_at_ms",
+              updated_at_ms = excluded.updated_at_ms,
+              trunk_ref = COALESCE(excluded.trunk_ref, dispatched_runs.trunk_ref),
+              trunk_sha = COALESCE(excluded.trunk_sha, dispatched_runs.trunk_sha)",
             params![
                 record.id,
                 record.idempotency_key,
@@ -82,6 +87,8 @@ impl SqliteStore {
                 minutes_used,
                 record.created_at_ms,
                 record.updated_at_ms,
+                record.trunk_ref,
+                record.trunk_sha,
             ],
         )?;
         Ok(())
@@ -89,18 +96,25 @@ impl SqliteStore {
 
     /// Look up a dispatched run by its Supremal dispatch/action ID.
     pub fn get_dispatched_run(&self, id: &str) -> Result<Option<DispatchedRunRecord>, StoreError> {
-        if self.schema_version()? < DISPATCH_RUNS_SCHEMA_VERSION {
+        let version = self.schema_version()?;
+        if version < DISPATCH_RUNS_SCHEMA_VERSION {
             return Ok(None);
         }
+        let sql = if version < DISPATCH_TRUNK_REF_SCHEMA_VERSION {
+            "SELECT id, idempotency_key, repository, workflow, target_ref, head_sha,
+                    runner_label, destination_id, github_run_id, status, conclusion,
+                    superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms,
+                    NULL, NULL
+             FROM dispatched_runs WHERE id = ?1"
+        } else {
+            "SELECT id, idempotency_key, repository, workflow, target_ref, head_sha,
+                    runner_label, destination_id, github_run_id, status, conclusion,
+                    superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms,
+                    trunk_ref, trunk_sha
+             FROM dispatched_runs WHERE id = ?1"
+        };
         self.conn
-            .query_row(
-                "SELECT id, idempotency_key, repository, workflow, target_ref, head_sha,
-                        runner_label, destination_id, github_run_id, status, conclusion,
-                        superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms
-                 FROM dispatched_runs WHERE id = ?1",
-                [id],
-                row_to_record,
-            )
+            .query_row(sql, [id], row_to_record)
             .optional()
             .map_err(StoreError::from)
     }
@@ -110,17 +124,28 @@ impl SqliteStore {
         &self,
         repository: &str,
     ) -> Result<Vec<DispatchedRunRecord>, StoreError> {
-        if self.schema_version()? < DISPATCH_RUNS_SCHEMA_VERSION {
+        let version = self.schema_version()?;
+        if version < DISPATCH_RUNS_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
+        let sql = if version < DISPATCH_TRUNK_REF_SCHEMA_VERSION {
             "SELECT id, idempotency_key, repository, workflow, target_ref, head_sha,
                     runner_label, destination_id, github_run_id, status, conclusion,
-                    superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms
+                    superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms,
+                    NULL, NULL
              FROM dispatched_runs
              WHERE repository = ?1
-             ORDER BY created_at_ms, id",
-        )?;
+             ORDER BY created_at_ms, id"
+        } else {
+            "SELECT id, idempotency_key, repository, workflow, target_ref, head_sha,
+                    runner_label, destination_id, github_run_id, status, conclusion,
+                    superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms,
+                    trunk_ref, trunk_sha
+             FROM dispatched_runs
+             WHERE repository = ?1
+             ORDER BY created_at_ms, id"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([repository], row_to_record)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -131,18 +156,30 @@ impl SqliteStore {
         repository: &str,
         target_ref: &str,
     ) -> Result<Vec<DispatchedRunRecord>, StoreError> {
-        if self.schema_version()? < DISPATCH_RUNS_SCHEMA_VERSION {
+        let version = self.schema_version()?;
+        if version < DISPATCH_RUNS_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
+        let sql = if version < DISPATCH_TRUNK_REF_SCHEMA_VERSION {
             "SELECT id, idempotency_key, repository, workflow, target_ref, head_sha,
                     runner_label, destination_id, github_run_id, status, conclusion,
-                    superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms
+                    superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms,
+                    NULL, NULL
              FROM dispatched_runs
              WHERE repository = ?1 AND target_ref = ?2
                AND status NOT IN ('completed', 'cancelled', 'failed', 'superseded')
-             ORDER BY created_at_ms, id",
-        )?;
+             ORDER BY created_at_ms, id"
+        } else {
+            "SELECT id, idempotency_key, repository, workflow, target_ref, head_sha,
+                    runner_label, destination_id, github_run_id, status, conclusion,
+                    superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms,
+                    trunk_ref, trunk_sha
+             FROM dispatched_runs
+             WHERE repository = ?1 AND target_ref = ?2
+               AND status NOT IN ('completed', 'cancelled', 'failed', 'superseded')
+             ORDER BY created_at_ms, id"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params![repository, target_ref], row_to_record)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -187,6 +224,8 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchedRunRecor
         repository: row.get(2)?,
         workflow: row.get(3)?,
         target_ref: row.get(4)?,
+        trunk_ref: row.get(16)?,
+        trunk_sha: row.get(17)?,
         head_sha: row.get(5)?,
         runner_label: row.get(6)?,
         destination_id: row.get(7)?,
@@ -215,6 +254,8 @@ mod tests {
             repository: "Ordinality-Labs/ordinality".into(),
             workflow: "check.yml".into(),
             target_ref: "refs/heads/feat".into(),
+            trunk_ref: None,
+            trunk_sha: None,
             head_sha: head_sha.into(),
             runner_label: "ord-local".into(),
             destination_id: "ord-local".into(),
@@ -313,6 +354,89 @@ mod tests {
         assert_eq!(record.superseded_by.as_deref(), Some("new-sha"));
         assert_eq!(record.duration_secs, 125);
         assert_eq!(record.minutes_used, 3);
+        assert_eq!(record.trunk_ref, None);
+        assert_eq!(record.trunk_sha, None);
+
+        let mut trunk_record = sample("dispatch-trunk", 5003, "candidate-sha");
+        trunk_record.trunk_ref = Some("refs/heads/main".into());
+        trunk_record.trunk_sha = Some("trunk-tip-sha".into());
+        store.upsert_dispatched_run(&trunk_record).unwrap();
+        let loaded_trunk = store.get_dispatched_run("dispatch-trunk").unwrap().unwrap();
+        assert_eq!(loaded_trunk.trunk_ref.as_deref(), Some("refs/heads/main"));
+        assert_eq!(loaded_trunk.trunk_sha.as_deref(), Some("trunk-tip-sha"));
+        assert_eq!(loaded_trunk.head_sha, "candidate-sha");
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_reads_v23_readonly_and_adds_trunk_columns() {
+        let db = temp_db("dispatched-runs-v24");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=23 {
+            if version == 10 {
+                conn.execute_batch(
+                    "ALTER TABLE profile_accounts ADD COLUMN credential_key TEXT;
+                     ALTER TABLE profile_accounts DROP COLUMN credential_owned;
+                     INSERT INTO schema_migrations (version) VALUES (10);
+                     PRAGMA user_version = 10;",
+                )
+                .unwrap();
+            } else {
+                crate::migrations::apply_migration(&mut conn, version).unwrap();
+            }
+        }
+        conn.execute(
+            "INSERT INTO dispatched_runs
+             (id, idempotency_key, repository, workflow, target_ref, head_sha,
+              runner_label, destination_id, github_run_id, status, created_at_ms, updated_at_ms)
+             VALUES ('legacy-1', 'legacy-key', 'Ordinality-Labs/ordinality', 'check.yml',
+                     'refs/heads/feat', 'legacy-sha', 'ord-local', 'ord-local', 7001,
+                     'in_progress', 1000, 1000)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let readonly = SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(
+            readonly.schema_version().unwrap(),
+            crate::migrations::HOSTED_REPOS_SCHEMA_VERSION
+        );
+        let legacy = readonly.get_dispatched_run("legacy-1").unwrap().unwrap();
+        assert_eq!(legacy.head_sha, "legacy-sha");
+        assert_eq!(legacy.trunk_ref, None);
+        assert_eq!(legacy.trunk_sha, None);
+        assert_eq!(
+            readonly
+                .list_active_dispatched_runs("Ordinality-Labs/ordinality", "refs/heads/feat")
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(readonly);
+
+        let store = SqliteStore::open(&db).unwrap();
+        assert_eq!(
+            store.schema_version().unwrap(),
+            crate::CURRENT_SCHEMA_VERSION
+        );
+        assert!(
+            crate::backup_path_for(&db, crate::migrations::HOSTED_REPOS_SCHEMA_VERSION).exists()
+        );
+        let preserved = store.get_dispatched_run("legacy-1").unwrap().unwrap();
+        assert_eq!(preserved.trunk_ref, None);
+        assert_eq!(preserved.trunk_sha, None);
+
+        let mut fork_rec = sample("fork-1", 7002, "candidate-sha");
+        fork_rec.target_ref = "pull/42".into();
+        fork_rec.trunk_ref = Some("refs/heads/main".into());
+        fork_rec.trunk_sha = Some("trunk-sha".into());
+        store.upsert_dispatched_run(&fork_rec).unwrap();
+        let loaded = store.get_dispatched_run("fork-1").unwrap().unwrap();
+        assert_eq!(loaded.trunk_ref.as_deref(), Some("refs/heads/main"));
+        assert_eq!(loaded.trunk_sha.as_deref(), Some("trunk-sha"));
+        assert_eq!(loaded.head_sha, "candidate-sha");
         drop(store);
         cleanup(&db);
     }
