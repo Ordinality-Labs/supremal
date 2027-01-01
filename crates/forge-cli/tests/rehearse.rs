@@ -3,6 +3,7 @@ mod common;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 use common::CheckoutGuard;
 use serde_json::Value;
@@ -224,16 +225,23 @@ fn rehearsal_discovers_heads_caches_pairs_and_surfaces_queue_guidance() {
     assert_eq!(data["shown"], 1);
 }
 
+fn python_bin() -> &'static str {
+    static PYTHON: OnceLock<&'static str> = OnceLock::new();
+    PYTHON.get_or_init(|| {
+        ["python3", "python"]
+            .into_iter()
+            .find(|program| {
+                Command::new(program)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+            })
+            .expect("python3 or python is required for Ordinality rehearsal tests")
+    })
+}
+
 fn run_with_mock_ord(repo: &Repo, scenario: &str, args: &[&str], exit_code: i32) -> Output {
-    let python = ["python3", "python"]
-        .into_iter()
-        .find(|program| {
-            Command::new(program)
-                .arg("--version")
-                .output()
-                .is_ok_and(|out| out.status.success())
-        })
-        .expect("python3 or python is required for Ordinality rehearsal tests");
+    let python = python_bin();
     let script = repo.scratch().join("mock_ord.py");
     fs::write(&script, include_str!("../../forge-git/tests/mock_ord.py")).unwrap();
     #[cfg(windows)]
