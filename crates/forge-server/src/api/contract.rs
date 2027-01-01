@@ -9,7 +9,7 @@ pub fn openapi_document() -> Value {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Route {
+pub(super) enum Route<'a> {
     Trunk,
     Next,
     Why,
@@ -25,10 +25,14 @@ pub(super) enum Route {
     SubmitAction,
     Events,
     OpenApi,
+    Repos(crate::hosted_repo::Route<'a>),
 }
 
-pub(super) fn route(method: &str, path: &str) -> Result<Route> {
+pub(super) fn route<'a>(method: &str, path: &'a str) -> Result<Route<'a>> {
     use Route::*;
+    if let Some(route) = crate::hosted_repo::route(method, path) {
+        return route.map(Repos);
+    }
     let route = match path {
         "/api/v1/trunk" => Trunk,
         "/api/v1/next" => Next,

@@ -18,6 +18,7 @@
         <button type="button" role="tab" id="landing-tab" aria-controls="landing-panel" aria-selected="true" data-view="landing" data-message="landing"></button>
         <button type="button" role="tab" id="trunk-tab" aria-controls="trunk-panel" aria-selected="false" data-view="trunk" data-message="trunk" tabindex="-1"></button>
         <button type="button" role="tab" id="reviews-tab" aria-controls="reviews-panel" aria-selected="false" data-view="reviews" data-message="reviews" tabindex="-1"></button>
+        <button type="button" role="tab" id="repositories-tab" aria-controls="repositories-panel" aria-selected="false" data-view="repositories" data-message="repositories" tabindex="-1"></button>
       </div>
       <div class="toolbar" role="group" data-label="viewControls">
         <button type="button" id="commands-button" aria-haspopup="dialog" aria-controls="command-palette" aria-keyshortcuts="Control+K Meta+K" data-message="commands"></button>
@@ -39,6 +40,25 @@
     <div id="reviews-panel" role="tabpanel" aria-labelledby="reviews-tab" tabindex="0" hidden>
       <h1 data-message="reviews"></h1>
       <div class="view-status"></div>
+      <div class="content"></div>
+    </div>
+    <div id="repositories-panel" role="tabpanel" aria-labelledby="repositories-tab" tabindex="0" hidden>
+      <h1 data-message="repositories"></h1>
+      <div class="view-status"></div>
+      <form data-repo-action="create">
+        <label for="repo-create-name" data-message="repoName"></label>
+        <input id="repo-create-name" name="name" required maxlength="100">
+        <label for="repo-description" data-message="repoDescription"></label>
+        <input id="repo-description" name="description" maxlength="1000">
+        <label><input type="checkbox" name="public"> <span data-message="repoPublic"></span></label>
+        <button type="submit" data-message="repoCreate"></button>
+      </form>
+      <form data-repo-action="show">
+        <label for="repo-find" data-message="repoAddress"></label>
+        <input id="repo-find" name="address" required maxlength="201">
+        <button type="submit" data-message="repoShow"></button>
+      </form>
+      <p class="repo-result" role="status" aria-live="polite" aria-atomic="true"></p>
       <div class="content"></div>
     </div>
   </main>
