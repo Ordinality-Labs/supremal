@@ -96,11 +96,53 @@ pub fn run(args: &[String]) -> ExitCode {
     } else {
         println!("Supremal API: http://{address}/api/v1\nSession token: {token}");
     }
-    if let Err(error) = io::stdout().flush().and_then(|()| server.wait()) {
+    if let Err(error) = io::stdout().flush().and_then(|()| wait_for_server(server)) {
         eprintln!("sup serve: {error}");
         return ExitCode::from(EXIT_UNREADABLE);
     }
     ExitCode::from(EXIT_OK)
+}
+
+#[cfg(unix)]
+mod signals {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handle_shutdown_signal(_signal: libc::c_int) {
+        STOP_REQUESTED.store(true, Ordering::Release);
+    }
+
+    pub fn install() -> io::Result<&'static AtomicBool> {
+        STOP_REQUESTED.store(false, Ordering::Release);
+        for sig in [libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: `handle_shutdown_signal` only performs an atomic store,
+            // which is async-signal-safe, and `sigaction` is initialized to zero.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = handle_shutdown_signal as *const () as usize;
+                libc::sigemptyset(&raw mut action.sa_mask);
+                action.sa_flags = 0;
+                if libc::sigaction(sig, &raw const action, std::ptr::null_mut()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        Ok(&STOP_REQUESTED)
+    }
+}
+
+fn wait_for_server(server: Server) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let stop = signals::install()?;
+        server.wait_until_signaled(stop)
+    }
+    #[cfg(not(unix))]
+    {
+        server.wait()
+    }
 }
 
 fn run_git(args: &[String]) -> ExitCode {

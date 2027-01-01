@@ -11,5 +11,8 @@ forge-git = { path = "../forge-git" }
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
 serde_json = "=1.0.158"
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "=0.2.192"
+
 [lints]
 workspace = true

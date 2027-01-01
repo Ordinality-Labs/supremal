@@ -553,3 +553,166 @@ fn invalid_record(index: usize) -> rusqlite::Error {
         )),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{cleanup, temp_db};
+    use forge_core::routing::TrustClass;
+    use forge_core::runner::{
+        ChangeRequest, JobBudget, JobOutcome, LogStream, RunnerConstraints, TrunkPolicy,
+        resolve_job_policy,
+    };
+
+    fn test_constraints() -> RunnerConstraints {
+        RunnerConstraints {
+            platform: "linux".into(),
+            arch: "x86_64".into(),
+            tools: vec!["cargo".into()],
+        }
+    }
+
+    fn test_runner(store: &mut SqliteStore, id: &str, trust_class: TrustClass) {
+        store
+            .register_runner(RunnerRecord {
+                id: id.into(),
+                status: RunnerStatus::Pending,
+                trust_class,
+                capabilities: test_constraints(),
+            })
+            .unwrap();
+        store.approve_runner(id).unwrap();
+    }
+
+    fn test_job(id: &str, publishes: bool, max_duration_secs: u64) -> JobSpec {
+        let trust_class = if publishes {
+            TrustClass::Protected
+        } else {
+            TrustClass::Untrusted
+        };
+        let policy = TrunkPolicy {
+            checks: vec!["test".into()],
+            trust_class,
+            runner: test_constraints(),
+            budget: JobBudget {
+                max_duration_secs,
+                max_cost_micro_usd: 100,
+            },
+            secrets: vec![],
+        };
+        JobSpec {
+            id: id.into(),
+            repository: "owner/repo".into(),
+            policy: resolve_job_policy(&policy, &ChangeRequest::default(), false),
+            publishes,
+            protected_approved: publishes,
+        }
+    }
+
+    #[test]
+    fn wall_clock_jumps_forward_and_backward_preserve_runner_lease_fencing() {
+        let db = temp_db("runner-clock-jumps");
+        let mut store = SqliteStore::open(&db).unwrap();
+        test_runner(&mut store, "r1", TrustClass::Untrusted);
+        test_runner(&mut store, "r2", TrustClass::Untrusted);
+        test_runner(&mut store, "pub-r", TrustClass::Protected);
+
+        store
+            .enqueue_runner_job(test_job("job-1", false, 2))
+            .unwrap();
+        store
+            .enqueue_runner_job(test_job("job-pub", true, 2))
+            .unwrap();
+
+        // Lease job-1 at t = 1_000 for 500ms -> expires_at_ms = 1_500, hard budget deadline = 3_000.
+        let lease = store
+            .lease_runner_job("r1", 1_000, 500)
+            .unwrap()
+            .unwrap()
+            .lease
+            .unwrap();
+        assert_eq!(lease.expires_at_ms, 1_500);
+        assert_eq!(lease.fence, 1);
+
+        // Backward clock jump (1_000 -> 800):
+        // - expire_runner_leases(800) must not drop the active lease.
+        // - r2 cannot steal the lease.
+        // - renew_runner_lease(800, 500) must keep expires_at_ms monotonic (>= 1_500).
+        // - renew_runner_lease(800, 100_000) must still cap at leased_at + max_duration (3_000).
+        store.expire_runner_leases(800).unwrap();
+        assert!(store.lease_runner_job("r2", 800, 500).unwrap().is_none());
+        let renewed = store.renew_runner_lease((&lease).into(), 800, 500).unwrap();
+        assert_eq!(renewed.expires_at_ms, 1_500);
+        let capped = store
+            .renew_runner_lease((&lease).into(), 800, 100_000)
+            .unwrap();
+        assert_eq!(capped.expires_at_ms, 3_000);
+        store
+            .append_runner_log(
+                (&lease).into(),
+                800,
+                &LogChunk {
+                    stream: LogStream::Stdout,
+                    text: "logged during backward jump".into(),
+                },
+            )
+            .unwrap();
+
+        // Forward clock jump (800 -> 10_000, past 3_000 deadline):
+        // - r1's old lease is rejected as expired / stale fence.
+        // - r2 immediately receives job-1 with incremented fence = 2.
+        assert!(matches!(
+            store.renew_runner_lease((&lease).into(), 10_000, 500),
+            Err(RunnerStoreError::Domain(RunnerError::ExpiredLease))
+        ));
+        let replacement = store
+            .lease_runner_job("r2", 10_000, 500)
+            .unwrap()
+            .unwrap()
+            .lease
+            .unwrap();
+        assert_eq!(replacement.fence, 2);
+        assert!(matches!(
+            store.submit_runner_result(
+                (&lease).into(),
+                10_050,
+                JobResultSubmission {
+                    outcome: JobOutcome::Passed,
+                    artifacts: vec![],
+                }
+            ),
+            Err(RunnerStoreError::Domain(RunnerError::StaleFence))
+        ));
+        assert_eq!(
+            store
+                .submit_runner_result(
+                    (&replacement).into(),
+                    10_050,
+                    JobResultSubmission {
+                        outcome: JobOutcome::Passed,
+                        artifacts: vec![],
+                    }
+                )
+                .unwrap()
+                .status,
+            JobStatus::Completed
+        );
+
+        // Publishing job leased at t = 10_000 becomes Uncertain (never silently re-run) on forward jump.
+        let pub_lease = store
+            .lease_runner_job("pub-r", 10_000, 500)
+            .unwrap()
+            .unwrap()
+            .lease
+            .unwrap();
+        assert_eq!(pub_lease.expires_at_ms, 10_500);
+        store.expire_runner_leases(20_000).unwrap();
+        assert_eq!(
+            store.get_runner_job("job-pub").unwrap().unwrap().status,
+            JobStatus::Uncertain
+        );
+
+        drop(store);
+        cleanup(&db);
+    }
+}

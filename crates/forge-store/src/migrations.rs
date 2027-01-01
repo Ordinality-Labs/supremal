@@ -54,7 +54,10 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
         if current > 0 {
             let backup = backup_path_for(db_path, version);
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            std::fs::copy(db_path, &backup)?;
+            if let Err(err) = std::fs::copy(db_path, &backup) {
+                let _ = std::fs::remove_file(&backup);
+                return Err(StoreError::from(err));
+            }
         }
         let result = if next == 10 {
             let canonical = std::fs::canonicalize(db_path)?;
@@ -62,9 +65,12 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
         } else {
             apply_migration(conn, next)
         };
-        result.map_err(|err| StoreError::Migration {
-            version: next,
-            message: err.to_string(),
+        result.map_err(|err| match StoreError::from(err) {
+            disk @ StoreError::DiskFull { .. } => disk,
+            other => StoreError::Migration {
+                version: next,
+                message: other.to_string(),
+            },
         })?;
         version = next;
     }

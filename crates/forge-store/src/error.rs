@@ -99,6 +99,23 @@ impl std::error::Error for StoreError {
 
 impl From<std::io::Error> for StoreError {
     fn from(err: std::io::Error) -> Self {
+        if err.kind() == std::io::ErrorKind::StorageFull || is_enospc(&err) {
+            return Self::DiskFull {
+                message: err.to_string(),
+            };
+        }
         Self::Io(err)
+    }
+}
+
+fn is_enospc(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(28)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
     }
 }

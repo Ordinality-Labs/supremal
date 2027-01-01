@@ -453,3 +453,272 @@ fn fingerprint(fields: &[&str]) -> String {
 fn failed(reason: &str) -> TransportError {
     TransportError::Failed(reason.into())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use forge_core::routing::TrustClass;
+    use forge_core::runner_report::{Revision, RunnerResult};
+
+    use super::*;
+
+    const COMMIT: &str = "1111111111111111111111111111111111111111";
+    const TREE: &str = "2222222222222222222222222222222222222222";
+    const LOG_URL: &str = "https://logs.example/runs/1";
+
+    struct TempStore(PathBuf);
+
+    impl TempStore {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "sup-runner-report-crash-{label}-{}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn open(&self) -> SqliteStore {
+            SqliteStore::open(self.0.join("store.db")).unwrap()
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_report() -> RunnerReport<'static> {
+        let rev = Revision {
+            commit: COMMIT,
+            tree: TREE,
+        };
+        RunnerReport::new(
+            RunnerResult {
+                tested: rev,
+                check: "build",
+                attempt: 1,
+                conclusion: Conclusion::Success,
+                log_url: LOG_URL,
+            },
+            rev,
+            TrustClass::Trusted,
+        )
+        .unwrap()
+    }
+
+    struct StatefulHost {
+        host: Host,
+        posted: Option<Value>,
+        post_count: usize,
+        patch_count: usize,
+    }
+
+    impl StatefulHost {
+        fn new(host: Host) -> Self {
+            Self {
+                host,
+                posted: None,
+                post_count: 0,
+                patch_count: 0,
+            }
+        }
+    }
+
+    impl Transport for StatefulHost {
+        fn request(
+            &mut self,
+            method: &str,
+            url: &str,
+            _authorization: &str,
+            body: Option<&Value>,
+        ) -> Result<ForgejoHttpResponse, TransportError> {
+            let ok = |value: Value| {
+                Ok(ForgejoHttpResponse {
+                    status: 200,
+                    body: value.to_string(),
+                    total_count: None,
+                })
+            };
+            match self.host {
+                Host::GitHub => {
+                    if method == "GET" && url.ends_with("/app") {
+                        return ok(json!({"id": 77}));
+                    }
+                    if method == "POST" && url.ends_with("/access_tokens") {
+                        return ok(json!({"token": "fixture_install_token"}));
+                    }
+                    if method == "GET" && url.contains("/check-runs?") {
+                        let runs = match &self.posted {
+                            Some(run) => vec![run.clone()],
+                            None => vec![],
+                        };
+                        return ok(json!({"check_runs": runs}));
+                    }
+                    if method == "POST" && url.ends_with("/check-runs") {
+                        self.post_count += 1;
+                        let mut run = body.unwrap().clone();
+                        run["id"] = json!(901);
+                        run["app"] = json!({"id": 77});
+                        self.posted = Some(run);
+                        return ok(json!({"id": 901}));
+                    }
+                    if method == "PATCH" {
+                        self.patch_count += 1;
+                        return ok(json!({"id": 901}));
+                    }
+                }
+                Host::GitLab => {
+                    if method == "GET" && url.contains("/repository/commits/") {
+                        let statuses = match &self.posted {
+                            Some(status) => vec![status.clone()],
+                            None => vec![],
+                        };
+                        return ok(Value::Array(statuses));
+                    }
+                    if method == "POST" && url.contains("/statuses/") {
+                        self.post_count += 1;
+                        let mut status = body.unwrap().clone();
+                        status["status"] = status["state"].clone();
+                        self.posted = Some(status);
+                        return ok(json!({"id": 1}));
+                    }
+                }
+                Host::Forgejo => {
+                    if method == "GET" && url.contains("/commits/") {
+                        let statuses = match &self.posted {
+                            Some(status) => vec![status.clone()],
+                            None => vec![],
+                        };
+                        return ok(Value::Array(statuses));
+                    }
+                    if method == "POST" && url.contains("/statuses/") {
+                        self.post_count += 1;
+                        let mut status = body.unwrap().clone();
+                        status["status"] = status["state"].clone();
+                        self.posted = Some(status);
+                        return ok(json!({"id": 1}));
+                    }
+                }
+            }
+            Err(failed(&format!("unexpected {method} {url}")))
+        }
+    }
+
+    #[test]
+    fn crash_after_send_recovers_idempotently_across_all_hosts_without_duplicate_writes() {
+        let report = sample_report();
+        let cases = [
+            (
+                "github",
+                Host::GitHub,
+                "https://api.github.com",
+                "org/repo",
+                Authorization::GitHubApp {
+                    installation_id: 9,
+                    jwt: "fixture.jwt.value",
+                },
+            ),
+            (
+                "gitlab",
+                Host::GitLab,
+                "https://gitlab.example",
+                "group/repo",
+                Authorization::GitLabToken("fixture_gitlab_token"),
+            ),
+            (
+                "forgejo",
+                Host::Forgejo,
+                "https://forgejo.example",
+                "org/repo",
+                Authorization::ForgejoToken("fixture_forgejo_token"),
+            ),
+        ];
+
+        for (label, host_kind, origin, repo, auth) in cases {
+            let temp = TempStore::new(label);
+            let dest = Destination::new(host_kind, origin, repo).unwrap();
+            let stream = dest.stream_id(&report);
+            let result = report.result();
+            let payload = fingerprint(&[
+                &stream,
+                &result.attempt.to_string(),
+                result.conclusion.as_str(),
+                result.log_url,
+            ]);
+            let mut transport = StatefulHost::new(host_kind);
+
+            // Simulate process crash right after remote POST succeeds and before finish_runner_delivery.
+            {
+                let mut store = temp.open();
+                assert_eq!(
+                    store
+                        .start_runner_delivery(&stream, result.attempt, &payload)
+                        .unwrap(),
+                    StartDelivery::Send
+                );
+                let auth_copy = match auth {
+                    Authorization::GitHubApp {
+                        installation_id,
+                        jwt,
+                    } => Authorization::GitHubApp {
+                        installation_id,
+                        jwt,
+                    },
+                    Authorization::GitLabToken(t) => Authorization::GitLabToken(t),
+                    Authorization::ForgejoToken(t) => Authorization::ForgejoToken(t),
+                };
+                send(&mut transport, &dest, auth_copy, &report, &stream).unwrap();
+                assert_eq!(
+                    transport.post_count, 1,
+                    "{label}: initial send should POST once"
+                );
+                // Crash here: store is dropped without calling finish_runner_delivery.
+            }
+
+            // On restart, delivery is still pending locally, but remote host already has the result.
+            let mut reopened = temp.open();
+            let pending = reopened.latest_runner_delivery(&stream).unwrap().unwrap();
+            assert!(
+                !pending.delivered,
+                "{label}: expected pending delivery after crash"
+            );
+            assert_eq!(pending.tries, 1);
+
+            let outcome = publish(&mut reopened, &mut transport, &dest, auth, &report).unwrap();
+            assert_eq!(outcome, Outcome::Delivered, "{label}");
+            assert_eq!(
+                transport.post_count, 1,
+                "{label}: retry after crash-after-send must not issue a duplicate POST"
+            );
+            assert_eq!(
+                transport.patch_count, 0,
+                "{label}: retry after crash-after-send must not issue an unnecessary PATCH"
+            );
+            let completed = reopened.latest_runner_delivery(&stream).unwrap().unwrap();
+            assert!(completed.delivered);
+            assert_eq!(completed.tries, 2);
+
+            // Subsequent publish is a local no-op.
+            let second_auth = match host_kind {
+                Host::GitHub => Authorization::GitHubApp {
+                    installation_id: 9,
+                    jwt: "fixture.jwt.value",
+                },
+                Host::GitLab => Authorization::GitLabToken("fixture_gitlab_token"),
+                Host::Forgejo => Authorization::ForgejoToken("fixture_forgejo_token"),
+            };
+            assert_eq!(
+                publish(&mut reopened, &mut transport, &dest, second_auth, &report).unwrap(),
+                Outcome::AlreadyDelivered
+            );
+            assert_eq!(transport.post_count, 1);
+            assert!(reopened.integrity_check().unwrap());
+        }
+    }
+}

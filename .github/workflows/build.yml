@@ -29,6 +29,18 @@ jobs:
       - name: Verify recorded landing baseline
         run: python -m unittest scripts.test_baseline_report -v
       - run: cargo nextest run --locked --workspace --no-tests fail
+      - name: Run bounded-filesystem ENOSPC fault tests
+        if: inputs.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          enospc_dir="$(mktemp -d)"
+          cleanup() {
+            sudo umount "$enospc_dir" 2>/dev/null || true
+            rmdir "$enospc_dir" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          sudo mount -t tmpfs -o "size=8m,uid=$(id -u),gid=$(id -g)" tmpfs "$enospc_dir"
+          SUP_ENOSPC_DIR="$enospc_dir" cargo nextest run --locked -p forge-store --test fault_harness -E 'test(=real_enospc_writes_migrations_and_readonly_without_shm)' --run-ignored only --no-tests fail
       - name: Reproduce recorded failures in isolated containers
         if: inputs.os == 'ubuntu-latest'
         env:

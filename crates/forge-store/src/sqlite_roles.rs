@@ -14,7 +14,8 @@ use crate::{
 impl From<rusqlite::Error> for StoreError {
     fn from(err: rusqlite::Error) -> Self {
         if let rusqlite::Error::SqliteFailure(inner, msg) = &err
-            && inner.code == rusqlite::ErrorCode::DiskFull
+            && (inner.code == rusqlite::ErrorCode::DiskFull
+                || inner.extended_code.get() == rusqlite::ffi::SQLITE_IOERR_SHMSIZE)
         {
             return Self::DiskFull {
                 message: msg.clone().unwrap_or_else(|| inner.to_string()),

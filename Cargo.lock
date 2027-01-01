@@ -170,6 +170,7 @@ dependencies = [
  "forge-git",
  "forge-server",
  "forge-store",
+ "libc",
  "rusqlite",
  "serde_json",
 ]
@@ -223,6 +224,7 @@ version = "0.1.0"
 dependencies = [
  "forge-core",
  "forge-git",
+ "libc",
  "rusqlite",
  "serde_json",
 ]

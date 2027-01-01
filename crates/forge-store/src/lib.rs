@@ -200,8 +200,13 @@ impl SqliteStore {
     pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
-        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let found = migrations::read_user_version(&conn)?;
+        let (conn, found) = match open_readonly_standard(&path) {
+            Ok(opened) => opened,
+            Err(err) if should_try_immutable_readonly(&path, &err) => {
+                open_readonly_immutable(&path).map_err(|_| err)?
+            }
+            Err(err) => return Err(err),
+        };
         if found > CURRENT_SCHEMA_VERSION {
             return Err(StoreError::SchemaTooNew {
                 found,
@@ -726,6 +731,66 @@ impl SqliteStore {
             .execute_batch(&format!("PRAGMA max_page_count = {pages};"))?;
         Ok(())
     }
+}
+
+fn open_readonly_standard(path: &Path) -> Result<(Connection, u32), StoreError> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let found = migrations::read_user_version(&conn)?;
+    Ok((conn, found))
+}
+
+fn should_try_immutable_readonly(path: &Path, err: &StoreError) -> bool {
+    if !matches!(
+        err,
+        StoreError::DiskFull { .. } | StoreError::Backend { .. } | StoreError::Io(_)
+    ) || !path.is_file()
+    {
+        return false;
+    }
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    match std::fs::metadata(&wal_path) {
+        Ok(meta) => meta.len() == 0,
+        Err(meta_err) => meta_err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn open_readonly_immutable(path: &Path) -> Result<(Connection, u32), StoreError> {
+    let uri = sqlite_immutable_uri(path)?;
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    let found = migrations::read_user_version(&conn)?;
+    Ok((conn, found))
+}
+
+fn sqlite_immutable_uri(path: &Path) -> Result<String, StoreError> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let raw = absolute.to_str().ok_or_else(|| {
+        StoreError::InvalidInput("database path is not valid UTF-8 for read-only URI".into())
+    })?;
+    let normalized = raw.replace('\\', "/");
+    let mut encoded = String::with_capacity(normalized.len() + 24);
+    encoded.push_str("file://");
+    if !normalized.starts_with('/') {
+        encoded.push('/');
+    }
+    for ch in normalized.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            other => encoded.push(other),
+        }
+    }
+    encoded.push_str("?immutable=1");
+    Ok(encoded)
 }
 
 const ACTION_SELECT: &str =

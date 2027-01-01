@@ -118,6 +118,16 @@ impl Server {
         self.join()
     }
 
+    pub fn wait_until_signaled(self, stop: &AtomicBool) -> io::Result<()> {
+        while !stop.load(Ordering::Acquire) {
+            if self.thread.as_ref().is_none_or(JoinHandle::is_finished) {
+                return self.wait();
+            }
+            thread::park_timeout(POLL);
+        }
+        self.shutdown()
+    }
+
     pub fn shutdown(mut self) -> io::Result<()> {
         self.state.stop.store(true, Ordering::Relaxed);
         self.join()

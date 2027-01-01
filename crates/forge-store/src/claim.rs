@@ -224,7 +224,7 @@ impl ClaimStore {
         active_claim(&tx, id, now)?.require_owner(actor)?;
         tx.execute(
             "UPDATE claims SET expires_at_ms = ?1 WHERE id = ?2",
-            params![now, id],
+            params![i64::MIN, id],
         )?;
         tx.commit()?;
         Ok(())
@@ -642,5 +642,73 @@ mod tests {
         ));
         store.release(owner, held[0].id, || 1).unwrap();
         assert!(store.claim(owner, &fourth, &id, 10, || 1).is_ok());
+    }
+
+    #[test]
+    fn wall_clock_jumps_forward_and_backward_preserve_claim_safety() {
+        let temp = TestDb::new("claim-clock-jumps");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let work = work(Scope::Incident, "clock");
+        let a = agent("a");
+        let b = agent("b");
+
+        let da = Delegation {
+            expires_at_ms: 10_000,
+            ..delegation(a, &work, 3)
+        };
+        let db = Delegation {
+            expires_at_ms: 10_000,
+            ..delegation(b, &work, 3)
+        };
+        store.issue_delegation(HUMAN, &da, || 1_000).unwrap();
+        store.issue_delegation(HUMAN, &db, || 1_000).unwrap();
+
+        // Claim at t = 1_000 with ttl = 500 -> expires_at_ms = 1_500.
+        let claim = store.claim(a, &work, &da.id, 500, || 1_000).unwrap();
+        assert_eq!(claim.expires_at_ms, 1_500);
+
+        // Backward wall-clock jump (NTP step back from 1_000 to 600):
+        // Heartbeat must not shrink expires_at_ms, and another agent still cannot claim it.
+        let renewed = store.heartbeat(a, claim.id, 500, || 600).unwrap();
+        assert_eq!(renewed.expires_at_ms, 1_500);
+        assert!(matches!(
+            store.claim(b, &work, &db.id, 500, || 600),
+            Err(ClaimError::Refused(Refusal::Held))
+        ));
+
+        // Release at t = 1_100, then jump backward to t = 500:
+        // Released claim must never resurrect after a backward clock jump.
+        store.release(a, claim.id, || 1_100).unwrap();
+        assert!(store.list_claims(500).unwrap().is_empty());
+        assert!(matches!(
+            store.heartbeat(a, claim.id, 500, || 500),
+            Err(ClaimError::Refused(Refusal::Inactive))
+        ));
+
+        // Forward wall-clock jump (laptop sleep from 1_100 to 5_000):
+        // New claim at t = 1_200 expires cleanly at t = 5_000 and allows replacement.
+        let second = store.claim(b, &work, &db.id, 500, || 1_200).unwrap();
+        assert_eq!(second.expires_at_ms, 1_700);
+        assert!(store.list_claims(5_000).unwrap().is_empty());
+        assert!(matches!(
+            store.heartbeat(b, second.id, 500, || 5_000),
+            Err(ClaimError::Refused(Refusal::Inactive))
+        ));
+
+        // Forward jump past delegation expiry refuses new claims cleanly.
+        let third_work = work_for_change("after-sleep");
+        let dc = Delegation {
+            expires_at_ms: 2_000,
+            ..delegation(a, &third_work, 1)
+        };
+        store.issue_delegation(HUMAN, &dc, || 1_000).unwrap();
+        assert!(matches!(
+            store.claim(a, &third_work, &dc.id, 500, || 5_000),
+            Err(ClaimError::Refused(Refusal::DelegationExpired))
+        ));
+    }
+
+    fn work_for_change(target: &str) -> Work {
+        work(Scope::Change, target)
     }
 }

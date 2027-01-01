@@ -1176,4 +1176,172 @@ mod tests {
         drop(store);
         cleanup(&db);
     }
+
+    #[test]
+    fn wall_clock_jumps_forward_and_backward_prevent_double_spending() {
+        let db = temp_db("budget-clock-jumps");
+        let mut store = BudgetStore::open(&db).unwrap();
+        store
+            .set_budget(
+                DAILY,
+                Limits {
+                    money: Some(15),
+                    minutes: Some(20),
+                },
+            )
+            .unwrap();
+        let midday = DAY_MS + 12 * 3_600_000;
+        store
+            .set_credit("ci", "account", credit(8, midday + 50), &[])
+            .unwrap();
+
+        // Reserve on Day 1 at midday (consumes 10 money, 7 minutes, holds 8 credit).
+        let first = store.reserve(job("jump-1"), || Ok(midday)).unwrap();
+        assert_eq!(first.state, JobState::Reserved);
+        assert_eq!(first.estimate.net_money, Some(2));
+
+        // Backward wall-clock jump within Day 1 (midday - 10_000):
+        // Existing reservation still counts against the daily budget and credit balance.
+        let second = store
+            .reserve(job("jump-2"), || Ok(midday - 10_000))
+            .unwrap();
+        assert_eq!(second.state, JobState::PendingApproval);
+        assert_eq!(second.estimate.net_money, Some(10));
+
+        // Forward wall-clock jump across credit expiry and into Day 2:
+        // Expired credit is ignored (net_money == list_money == 10), and Day 2 has its own budget.
+        let day2_time = 2 * DAY_MS + 1_000;
+        let third = store.reserve(job("jump-3"), || Ok(day2_time)).unwrap();
+        assert_eq!(third.state, JobState::Reserved);
+        assert_eq!(third.estimate.net_money, Some(10));
+
+        // Backward jump from Day 2 back to Day 1:
+        // Account-level holds from both Day 1 and Day 2 still apply so quota/credit cannot double-spend.
+        let back_to_day1 = store
+            .reserve(
+                JobRequest {
+                    quota_minutes: Some(15),
+                    ..job("jump-back")
+                },
+                || Ok(midday - 5_000),
+            )
+            .unwrap();
+        assert_eq!(back_to_day1.state, JobState::PendingApproval);
+        assert!(
+            back_to_day1
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("provider account quota exceeded"),
+            "got {:?}",
+            back_to_day1.reason
+        );
+
+        // Negative wall-clock timestamps fail cleanly without panicking.
+        assert!(store.reserve(job("negative-clock"), || Ok(-1)).is_err());
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn orphaned_reserved_holds_survive_crash_and_recover_via_cancel_or_settle() {
+        let db = temp_db("budget-orphaned-reserved");
+        {
+            let mut store = BudgetStore::open(&db).unwrap();
+            store
+                .set_budget(
+                    DAILY,
+                    Limits {
+                        money: Some(25),
+                        minutes: Some(20),
+                    },
+                )
+                .unwrap();
+            store
+                .set_credit("ci", "account", credit(10, NOW + 1_000), &[])
+                .unwrap();
+            assert_eq!(
+                store
+                    .reserve(job("orphan-cancel"), || Ok(NOW))
+                    .unwrap()
+                    .state,
+                JobState::Reserved
+            );
+            assert_eq!(
+                store
+                    .reserve(job("orphan-settle"), || Ok(NOW))
+                    .unwrap()
+                    .state,
+                JobState::Reserved
+            );
+            // Simulate process crash before either reservation is canceled or settled.
+        }
+
+        // After restart, both orphaned holds remain reserved and block over-reservation.
+        let mut reopened = BudgetStore::open(&db).unwrap();
+        assert_eq!(
+            reopened.status("orphan-cancel").unwrap().unwrap().state,
+            JobState::Reserved
+        );
+        assert_eq!(
+            reopened.status("orphan-settle").unwrap().unwrap().state,
+            JobState::Reserved
+        );
+        assert!(reopened.reserve(job("orphan-cancel"), || Ok(NOW)).is_err());
+        let blocked = reopened.reserve(job("over-budget"), || Ok(NOW)).unwrap();
+        assert_eq!(blocked.state, JobState::PendingApproval);
+        assert_eq!(
+            reopened.list(1).unwrap()[0].reserved,
+            Usage {
+                money: 20,
+                minutes: 14,
+            }
+        );
+
+        // Recover one orphan via cancel (releases held budget) and the other via settle.
+        assert_eq!(
+            reopened.cancel("orphan-cancel").unwrap().state,
+            JobState::Canceled
+        );
+        assert_eq!(
+            reopened
+                .settle(
+                    "orphan-settle",
+                    Cost {
+                        money: 9,
+                        minutes: 6,
+                    },
+                    4
+                )
+                .unwrap()
+                .state,
+            JobState::Settled
+        );
+
+        let usage = &reopened.list(1).unwrap()[0];
+        assert_eq!(usage.reserved, Usage::default());
+        assert_eq!(
+            usage.spent,
+            Usage {
+                money: 9,
+                minutes: 6,
+            }
+        );
+
+        // Budget freed by canceling the orphaned hold is now available for new work.
+        assert_eq!(
+            reopened
+                .reserve(job("after-recovery"), || Ok(NOW))
+                .unwrap()
+                .state,
+            JobState::Reserved
+        );
+        drop(reopened);
+
+        let ro = SqliteStore::open_readonly(&db).unwrap();
+        assert!(ro.integrity_check().unwrap());
+        drop(ro);
+        cleanup(&db);
+    }
 }

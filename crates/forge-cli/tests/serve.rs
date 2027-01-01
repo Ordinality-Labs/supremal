@@ -192,3 +192,209 @@ fn git_mode_rejects_malformed_options_and_plaintext_remote_bind() {
             .contains("requires TLS")
     );
 }
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("sup-cli-serve-{label}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn seed_db_with_due_backup(root: &std::path::Path) -> std::path::PathBuf {
+    let db = root.join("sup.db");
+    let mut store = SqliteStore::open(&db).unwrap();
+    for i in 0..10_i64 {
+        let payload = format!(r#"{{"pr":{i}}}"#);
+        store
+            .append_observation(&forge_store::ObservationInput {
+                provider: "github".into(),
+                instance: "github.com".into(),
+                account: "acct-1".into(),
+                native_id: format!("pr/{i}"),
+                observed_at_ms: 1_000 + i,
+                occurred_at_ms: 1_000 + i,
+                payload_digest: forge_store::sha256_hex(payload.as_bytes()),
+                payload,
+            })
+            .unwrap();
+    }
+    drop(store);
+
+    let backup_dest = root.join("backups");
+    std::fs::create_dir_all(&backup_dest).unwrap();
+    let backup_state = forge_store::backup::BackupState {
+        schedule: Some(forge_store::backup::BackupSchedule {
+            interval_secs: 60,
+            destination: backup_dest,
+            retain: Some(2),
+            configured_at_ms: 1,
+        }),
+        ..Default::default()
+    };
+    let data_root = forge_store::StorageConfig::data_root(Some(&db));
+    backup_state.save(&data_root).unwrap();
+    db
+}
+
+fn http_get_ok(addr: &str, token: &str, target: &str) -> bool {
+    let Ok(mut conn) = TcpStream::connect(addr) else {
+        return false;
+    };
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
+    if write!(
+        conn,
+        "GET /api/v1/{target} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let mut raw = String::new();
+    conn.read_to_string(&mut raw).is_ok() && raw.starts_with("HTTP/1.1 200 ")
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_shuts_down_cleanly_on_sigterm_during_requests_and_backup() {
+    let root = TempDir::new("sigterm");
+    let db = seed_db_with_due_backup(&root.0);
+
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+            .arg(&db)
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let startup: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(startup["ok"], true);
+    let addr = startup["data"]["address"].as_str().unwrap().to_owned();
+    let token = startup["data"]["session_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    assert!(http_get_ok(&addr, &token, "trunk"));
+
+    let stop_traffic = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let traffic_flag = std::sync::Arc::clone(&stop_traffic);
+    let traffic_addr = addr.clone();
+    let traffic_token = token.clone();
+    let traffic = std::thread::spawn(move || {
+        while !traffic_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = http_get_ok(&traffic_addr, &traffic_token, "doctor");
+        }
+    });
+
+    // Give the background backup and HTTP traffic a brief window to overlap before SIGTERM.
+    std::thread::park_timeout(Duration::from_millis(50));
+    let pid = child.0.id() as libc::pid_t;
+    // SAFETY: `pid` is a live child process spawned by this test.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+
+    let status = child.0.wait().unwrap();
+    stop_traffic.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = traffic.join();
+
+    assert!(
+        status.success(),
+        "expected clean exit 0 on SIGTERM, got {status}"
+    );
+
+    let reopened = SqliteStore::open(&db).unwrap();
+    assert!(reopened.integrity_check().unwrap());
+    assert_eq!(reopened.observation_count().unwrap(), 10);
+}
+
+#[test]
+fn serve_recovers_cleanly_after_sigkill_during_requests_and_backup() {
+    let root = TempDir::new("sigkill");
+    let db = seed_db_with_due_backup(&root.0);
+
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+            .arg(&db)
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let startup: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(startup["ok"], true);
+    let addr = startup["data"]["address"].as_str().unwrap().to_owned();
+    let token = startup["data"]["session_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    assert!(http_get_ok(&addr, &token, "trunk"));
+
+    let stop_traffic = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let traffic_flag = std::sync::Arc::clone(&stop_traffic);
+    let traffic_addr = addr.clone();
+    let traffic_token = token.clone();
+    let traffic = std::thread::spawn(move || {
+        while !traffic_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = http_get_ok(&traffic_addr, &traffic_token, "doctor");
+        }
+    });
+
+    std::thread::park_timeout(Duration::from_millis(50));
+    child.0.kill().unwrap();
+    let status = child.0.wait().unwrap();
+    stop_traffic.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = traffic.join();
+    assert!(!status.success());
+
+    let reopened = SqliteStore::open(&db).unwrap();
+    assert!(reopened.integrity_check().unwrap());
+    assert_eq!(reopened.observation_count().unwrap(), 10);
+    drop(reopened);
+
+    // Restarting `sup serve` against the same database succeeds immediately.
+    let mut restarted = Process(
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+            .arg(&db)
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut restart_line = String::new();
+    BufReader::new(restarted.0.stdout.take().unwrap())
+        .read_line(&mut restart_line)
+        .unwrap();
+    let restart_startup: Value = serde_json::from_str(&restart_line).unwrap();
+    assert_eq!(restart_startup["ok"], true);
+    let restart_addr = restart_startup["data"]["address"].as_str().unwrap();
+    let restart_token = restart_startup["data"]["session_token"].as_str().unwrap();
+    assert!(http_get_ok(restart_addr, restart_token, "trunk"));
+    assert!(http_get_ok(restart_addr, restart_token, "doctor"));
+}
