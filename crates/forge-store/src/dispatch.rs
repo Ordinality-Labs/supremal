@@ -235,10 +235,13 @@ mod tests {
         let old = SqliteStore::open(&db).unwrap();
         old.conn
             .execute_batch(
-                "DROP TABLE push_outbox;
-                 DROP TABLE push_record_refs;
-                 DROP TABLE push_records;
-                 DROP TABLE repo_refs;
+                "DROP TABLE IF EXISTS mirror_remote_refs;
+                 DROP TABLE IF EXISTS mirror_retained_commits;
+                 DROP TABLE IF EXISTS repository_mirrors;
+                 DROP TABLE IF EXISTS push_outbox;
+                 DROP TABLE IF EXISTS push_record_refs;
+                 DROP TABLE IF EXISTS push_records;
+                 DROP TABLE IF EXISTS repo_refs;
                  DROP TABLE runner_report_deliveries;
                  DROP TABLE runner_job_logs;
                  DROP TABLE runner_jobs;
