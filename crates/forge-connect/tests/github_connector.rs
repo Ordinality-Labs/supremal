@@ -2,11 +2,11 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use forge_connect::{
-    CheckEntry, DEFAULT_BACKGROUND_REMOTE_FLOOR, DEFAULT_FOREGROUND_REMOTE_FLOOR,
-    DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector, GraphQlTransport,
-    OPEN_CHANGES_POLL_INTERVAL_MS, REMOTE_LOW_THRESHOLD, RateBudget, RateBudgetKey,
-    RateBudgetState, RateBudgetStore, RateLimitSnapshot, RequestPriority, RevisionRecord,
-    TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, parse_rfc3339_ms,
+    CheckEntry, Connector, ConnectorScope, DEFAULT_BACKGROUND_REMOTE_FLOOR,
+    DEFAULT_FOREGROUND_REMOTE_FLOOR, DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector,
+    GraphQlTransport, OPEN_CHANGES_POLL_INTERVAL_MS, REMOTE_LOW_THRESHOLD, RateBudget,
+    RateBudgetKey, RateBudgetState, RateBudgetStore, RateLimitSnapshot, RecordRef, RequestPriority,
+    RevisionRecord, TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, parse_rfc3339_ms,
     with_offline_fallback,
 };
 
@@ -253,6 +253,9 @@ fn recorded_fixtures_classify_all_six_outcomes() {
     if let FetchOutcome::Partial { value, reason, .. } = out {
         assert_eq!(value.len(), 1);
         assert!(reason.contains("Something went wrong"));
+        assert!(!reason.contains("endCursor"));
+        assert!(!value[0].checks_complete);
+        assert!(!value[0].revisions[0].checks_complete);
     }
 
     // 3. Denied
@@ -1195,4 +1198,362 @@ fn steady_state_background_polling_stays_above_reserve_floors() {
     assert_eq!(budget.remaining_budget(), 640);
     assert!(budget.can_spend_for(1, RequestPriority::Background, 3_540_000));
     assert!(budget.can_spend_for(1, RequestPriority::History, 3_540_000));
+}
+
+#[test]
+fn multi_error_envelopes_classify_by_highest_severity() {
+    // 1. INTERNAL followed by RATE_LIMITED -> RateLimited
+    let mut body = pr_page(check_rollup("ci", None), None);
+    body["errors"] = serde_json::json!([
+        {"type": "INTERNAL", "message": "transient shard error"},
+        {"type": "RATE_LIMITED", "message": "API rate limit exceeded"}
+    ]);
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(body.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let outcome = connector.fetch_open_changes("o", "r", 1_000);
+    let FetchOutcome::RateLimited { message, .. } = outcome else {
+        panic!("expected RateLimited, got {outcome:?}");
+    };
+    assert!(message.contains("rate limit"));
+
+    // 2. FORBIDDEN followed by RATE_LIMITED -> RateLimited takes precedence over Denied
+    let mut body = pr_page(check_rollup("ci", None), None);
+    body["errors"] = serde_json::json!([
+        {"type": "FORBIDDEN", "message": "resource not accessible"},
+        {"type": "RATE_LIMITED", "message": "secondary rate limit hit"}
+    ]);
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(body.to_string())]),
+        RateBudget::default_at(0),
+    );
+    assert!(matches!(
+        connector.fetch_open_changes("o", "r", 1_000),
+        FetchOutcome::RateLimited { .. }
+    ));
+
+    // 3. INTERNAL followed by FORBIDDEN / INSUFFICIENT_SCOPES -> Denied
+    for err_type in ["FORBIDDEN", "INSUFFICIENT_SCOPES"] {
+        let mut body = pr_page(check_rollup("ci", None), None);
+        body["errors"] = serde_json::json!([
+            {"type": "INTERNAL", "message": "transient error"},
+            {"type": err_type, "message": "missing scope"}
+        ]);
+        let mut connector = GitHubConnector::new(
+            MockTransport::from_responses([Ok(body.to_string())]),
+            RateBudget::default_at(0),
+        );
+        let outcome = connector.fetch_open_changes("o", "r", 1_000);
+        let FetchOutcome::Denied { message, .. } = outcome else {
+            panic!("expected Denied for {err_type}, got {outcome:?}");
+        };
+        assert_eq!(message, "missing scope");
+    }
+
+    // 4. INTERNAL followed by repository-level NOT_FOUND -> Deleted
+    let deleted_body = serde_json::json!({
+        "data": {"repository": null},
+        "errors": [
+            {"type": "INTERNAL", "message": "transient error"},
+            {"type": "NOT_FOUND", "path": ["repository"], "message": "Could not resolve to a Repository"}
+        ]
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(deleted_body.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let outcome = connector.fetch_open_changes("o", "r", 1_000);
+    let FetchOutcome::Deleted {
+        target, message, ..
+    } = outcome
+    else {
+        panic!("expected Deleted, got {outcome:?}");
+    };
+    assert_eq!(target, "o/r");
+    assert!(message.contains("Could not resolve to a Repository"));
+
+    // 5. Multiple non-terminal errors join messages into Partial (or Denied when data is null)
+    let mut partial_body = pr_page(check_rollup("ci", None), None);
+    partial_body["errors"] = serde_json::json!([
+        {"type": "INTERNAL", "message": "first partial error"},
+        {"type": "INTERNAL", "message": "second partial error"}
+    ]);
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(partial_body.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Partial for multiple non-terminal errors");
+    };
+    assert!(reason.contains("first partial error"));
+    assert!(reason.contains("second partial error"));
+    assert!(!value[0].checks_complete);
+    assert!(!value[0].revisions[0].checks_complete);
+
+    let null_data_body = serde_json::json!({
+        "data": null,
+        "errors": [
+            {"type": "INTERNAL", "message": "first fatal error"},
+            {"type": "INTERNAL", "message": "second fatal error"}
+        ]
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(null_data_body.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Denied { message, .. } = connector.fetch_open_changes("o", "r", 1_000) else {
+        panic!("expected Denied when data is null");
+    };
+    assert!(message.contains("first fatal error"));
+    assert!(message.contains("second fatal error"));
+}
+
+#[test]
+fn contract_read_one_keeps_node_not_found_as_node_deletion_with_multiple_errors() {
+    let body = serde_json::json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4999, "limit": 5000, "resetAt": "2026-12-31T04:00:00Z"},
+            "viewer": {"id": "U_1", "databaseId": 1, "login": "octocat"},
+            "repository": null,
+            "node": null
+        },
+        "errors": [
+            {"type": "INTERNAL", "message": "secondary field failed"},
+            {"type": "NOT_FOUND", "path": ["node"], "message": "Could not resolve to a node with the global id of 'PR_missing'."}
+        ]
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(body.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let scope = ConnectorScope {
+        host: "github.com".to_owned(),
+        repository: Some("o/r".to_owned()),
+        account: None,
+    };
+    let outcome = connector.read_one(
+        &scope,
+        &RecordRef {
+            provider_id: "PR_missing".to_owned(),
+        },
+        1_000,
+    );
+    let FetchOutcome::Deleted {
+        target, message, ..
+    } = outcome
+    else {
+        panic!("expected node Deleted outcome, got {outcome:?}");
+    };
+    assert_eq!(target, "PR_missing");
+    assert!(message.contains("PR_missing"));
+}
+
+#[test]
+fn null_or_malformed_pull_request_nodes_return_partial() {
+    let mixed = serde_json::json!({
+        "data": {
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [
+                        null,
+                        {"title": "missing number"},
+                        {
+                            "number": 42,
+                            "commits": {"nodes": [{"commit": {
+                                "oid": "pr-head",
+                                "statusCheckRollup": check_rollup("ci", None)
+                            }}]}
+                        }
+                    ]
+                }
+            }
+        }
+    });
+    let only_null = serde_json::json!({
+        "data": {
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [null]
+                }
+            }
+        }
+    });
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(mixed.to_string()),
+            Ok(only_null.to_string()),
+            Ok(mixed.to_string()),
+        ]),
+        RateBudget::default_at(0),
+    );
+
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Partial when PR page has null/malformed nodes");
+    };
+    assert_eq!(value.len(), 1);
+    assert_eq!(value[0].number, 42);
+    assert!(reason.contains("invalid pull request"));
+
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Partial rather than Empty when all PR nodes are null");
+    };
+    assert!(value.is_empty());
+    assert!(reason.contains("invalid pull request"));
+
+    let FetchOutcome::Partial { value, reason, .. } =
+        connector.fetch_closed_history("o", "r", 10, 1_000)
+    else {
+        panic!("expected Partial for closed history with malformed PR node");
+    };
+    assert_eq!(value.len(), 1);
+    assert!(reason.contains("invalid pull request"));
+}
+
+#[test]
+fn dropped_check_nodes_flag_partial_across_open_changes_and_trunk() {
+    // 1. Open PR page 1 with null and unnamed check nodes (hasNextPage == false)
+    let bad_rollup = serde_json::json!({
+        "contexts": {
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": [
+                null,
+                {"status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"name": "valid-check", "status": "COMPLETED", "conclusion": "SUCCESS"}
+            ]
+        }
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(pr_page(bad_rollup, None).to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Partial when PR check node is dropped");
+    };
+    assert_eq!(value[0].checks.len(), 1);
+    assert_eq!(value[0].checks[0].name, "valid-check");
+    assert!(!value[0].checks_complete);
+    assert!(!value[0].revisions[0].checks_complete);
+    assert!(reason.contains("dropped malformed check node"));
+
+    // 2. Open PR page 1 with dropped check node AND hasNextPage == true + healthy page 2
+    //    must still fetch page 2 while keeping checks_complete == false.
+    let bad_page1_rollup = serde_json::json!({
+        "contexts": {
+            "pageInfo": {"hasNextPage": true, "endCursor": "CUR_1"},
+            "nodes": [
+                null,
+                {"name": "page1-check", "status": "COMPLETED", "conclusion": "SUCCESS"}
+            ]
+        }
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(pr_page(bad_page1_rollup, None).to_string()),
+            Ok(check_page("page2-check", None)),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Partial when page 1 drops a check node before healthy page 2");
+    };
+    assert_eq!(value[0].checks.len(), 2);
+    assert_eq!(value[0].checks[0].name, "page1-check");
+    assert_eq!(value[0].checks[1].name, "page2-check");
+    assert!(!value[0].checks_complete);
+    assert!(!value[0].revisions[0].checks_complete);
+    assert!(reason.contains("dropped malformed check node"));
+
+    // 3. Open PR page 2 (fetch_remaining_checks) drops a check node -> Partial + checks_complete == false
+    let bad_page2 = serde_json::json!({
+        "data": {"repository": {"object": {"statusCheckRollup": {"contexts": {
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": [
+                {"status": "IN_PROGRESS"},
+                {"context": "status-ctx", "state": "SUCCESS"}
+            ]
+        }}}}}
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(pr_page(check_rollup("first", Some("CUR_2")), None).to_string()),
+            Ok(bad_page2.to_string()),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Partial when follow-up check page drops a node");
+    };
+    assert_eq!(value[0].checks.len(), 2);
+    assert_eq!(value[0].checks[1].name, "status-ctx");
+    assert!(!value[0].checks_complete);
+    assert!(!value[0].revisions[0].checks_complete);
+    assert!(reason.contains("dropped malformed check node"));
+
+    // 4. Trunk tip page 1 missing `nodes` array -> Partial + checks_complete == false
+    let trunk_missing_nodes = serde_json::json!({
+        "data": {"repository": {"ref": {"target": {
+            "oid": "trunk-sha",
+            "statusCheckRollup": {"contexts": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}
+        }}}}
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(trunk_missing_nodes.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } =
+        connector.fetch_trunk_tip("o", "r", "main", 1_000)
+    else {
+        panic!("expected Partial when trunk contexts.nodes is missing");
+    };
+    assert!(!value.checks_complete);
+    assert!(reason.contains("missing check nodes"));
+
+    // 5. Trunk tip page 2 drops a check node -> Partial + checks_complete == false
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(trunk_page(Some("CUR_T"))), Ok(bad_page2.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } =
+        connector.fetch_trunk_tip("o", "r", "main", 1_000)
+    else {
+        panic!("expected Partial when trunk page 2 drops a check node");
+    };
+    assert_eq!(value.checks.len(), 2);
+    assert!(!value.checks_complete);
+    assert!(reason.contains("dropped malformed check node"));
+}
+
+#[test]
+fn page_errors_keep_checks_incomplete_even_when_follow_up_check_page_succeeds() {
+    let mut page1 = pr_page(check_rollup("first", Some("CUR_1")), None);
+    page1["errors"] = serde_json::json!([
+        {"type": "INTERNAL", "message": "partial error on page 1"}
+    ]);
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(page1.to_string()), Ok(check_page("second", None))]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 1_000)
+    else {
+        panic!("expected Partial when page 1 has errors and page 2 succeeds");
+    };
+    assert_eq!(value[0].checks.len(), 2);
+    assert_eq!(value[0].checks[0].name, "first");
+    assert_eq!(value[0].checks[1].name, "second");
+    assert!(!value[0].checks_complete);
+    assert!(!value[0].revisions[0].checks_complete);
+    assert!(reason.contains("partial error on page 1"));
+    assert!(!reason.contains("endCursor"));
 }
