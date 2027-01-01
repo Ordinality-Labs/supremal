@@ -46,7 +46,7 @@ impl BareGitDataStore {
                     "refusing to initialize Git in a nonempty directory",
                 ));
             }
-            let mut command = git();
+            let mut command = forge_git::safe_git_command_durable(None, &[]);
             command.args(["init", "--bare", "--template="]);
             if let Some(format) = format {
                 command.arg(format!("--ref-format={format}"));
@@ -79,7 +79,7 @@ impl BareGitDataStore {
     }
 
     pub(crate) fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = git();
+        let mut cmd = forge_git::safe_git_command_durable(None, &[]);
         cmd.arg("--git-dir").arg(&self.0).args(args);
         cmd
     }
@@ -234,27 +234,6 @@ pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
-}
-
-pub(crate) fn git() -> Command {
-    let mut cmd = Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
-            cmd.env_remove(key);
-        }
-    }
-    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", null)
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .args(["-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync", "-c"])
-        .arg(format!("core.hooksPath={null}"));
-    cmd
 }
 
 pub(crate) fn checked(output: Output) -> Result<Vec<u8>, StoreError> {

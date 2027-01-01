@@ -669,6 +669,14 @@ pub fn safe_git_command(
     safe_git_command_with_auth(cwd, args, scratch_objects, &auth)
 }
 
+/// Build a hardened `git` command with durable fsync (`core.fsync=all`,
+/// `core.fsyncMethod=fsync`), hooks, filters, external diff tools, fsmonitor,
+/// submodule recursion, global/system Git config disabled, `GIT_*` environment
+/// variables scrubbed, and credentials stripped.
+pub fn safe_git_command_durable(cwd: Option<&Path>, args: &[&str]) -> Command {
+    build_safe_git_command(cwd, args, None, &RemoteAuth::Anonymous, true)
+}
+
 /// Build a hardened `git` command with hooks, filters, external diff tools,
 /// fsmonitor, submodule recursion, and global/system Git config disabled, while
 /// applying scoped authentication according to `auth`.
@@ -677,6 +685,16 @@ pub fn safe_git_command_with_auth(
     args: &[&str],
     scratch_objects: Option<(&Path, &Path)>,
     auth: &RemoteAuth,
+) -> Command {
+    build_safe_git_command(cwd, args, scratch_objects, auth, false)
+}
+
+fn build_safe_git_command(
+    cwd: Option<&Path>,
+    args: &[&str],
+    scratch_objects: Option<(&Path, &Path)>,
+    auth: &RemoteAuth,
+    durable: bool,
 ) -> Command {
     let mut cmd = Command::new("git");
     if let Some(dir) = cwd {
@@ -710,16 +728,30 @@ pub fn safe_git_command_with_auth(
         "-c",
         "credential.helper=",
     ]);
+    if durable {
+        cmd.args(["-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync"]);
+    }
     if matches!(auth, RemoteAuth::GhCli { .. }) {
         cmd.args(["-c", "credential.helper=!gh auth git-credential"]);
     }
     cmd.args(args);
 
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env_remove("GIT_DIR");
+    cmd.env_remove("GIT_WORK_TREE");
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.env("GIT_CONFIG_GLOBAL", null_device());
     cmd.env("GIT_TERMINAL_PROMPT", "0");
-    cmd.env_remove("GIT_DIR");
-    cmd.env_remove("GIT_WORK_TREE");
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
 
     match auth {
         RemoteAuth::Anonymous => {

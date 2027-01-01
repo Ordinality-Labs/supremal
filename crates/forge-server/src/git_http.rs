@@ -700,24 +700,8 @@ fn repository(root: &Path, repo: &str) -> http::Result<PathBuf> {
 }
 
 fn repository_git(path: &Path) -> Command {
-    let mut git = Command::new("git");
-    for (name, _) in std::env::vars_os() {
-        if name
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
-            git.env_remove(name);
-        }
-    }
-    git.env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
-        .current_dir(path)
-        .stdin(Stdio::null())
+    let mut git = forge_git::safe_git_command(Some(path), &[], None, false);
+    git.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     git

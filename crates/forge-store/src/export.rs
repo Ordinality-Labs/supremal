@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
@@ -1094,13 +1094,13 @@ pub fn export_bundle(
                 create_private_dir_all(parent)?;
             }
             checked_git(
-                git_cmd()
-                    .current_dir(&repo_path)
-                    .arg("--git-dir=.")
-                    .args(["bundle", "create"])
-                    .arg(std::path::absolute(&bundle_abs)?)
-                    .arg("--all")
-                    .output()?,
+                forge_git::safe_git_command_durable(
+                    Some(&repo_path),
+                    &["--git-dir=.", "bundle", "create"],
+                )
+                .arg(std::path::absolute(&bundle_abs)?)
+                .arg("--all")
+                .output()?,
             )?;
             restrict_file_permissions(&bundle_abs)?;
             let bundle_refs = list_bundle_heads(&bundle_abs)?;
@@ -1499,7 +1499,7 @@ pub fn restore_bundle(
             let bundle_abs = bundle_dir.join(bundle_rel);
             // Verify packfile and prerequisites inside the target bare repo.
             checked_git(
-                git_cmd()
+                forge_git::safe_git_command_durable(None, &[])
                     .arg("--git-dir")
                     .arg(&repo_target)
                     .args(["bundle", "verify"])
@@ -1509,7 +1509,7 @@ pub fn restore_bundle(
             .map_err(|err| damaged(bundle_rel, &format!("git bundle verify failed: {err}")))?;
             // Fetch all refs from the bundle into the bare repository.
             checked_git(
-                git_cmd()
+                forge_git::safe_git_command_durable(None, &[])
                     .arg("--git-dir")
                     .arg(&repo_target)
                     .args(["fetch", "--no-tags"])
@@ -1532,7 +1532,7 @@ pub fn restore_bundle(
             && head_ref.starts_with("refs/")
         {
             let _ = checked_git(
-                git_cmd()
+                forge_git::safe_git_command_durable(None, &[])
                     .arg("--git-dir")
                     .arg(&repo_target)
                     .args(["symbolic-ref", "HEAD", head_ref])
@@ -2063,11 +2063,11 @@ fn validate_repo_name(name: &str) -> Result<(), StoreError> {
 }
 
 fn read_symbolic_head(repo: &Path) -> Result<Option<String>, StoreError> {
-    let output = git_cmd()
-        .current_dir(repo)
-        .arg("--git-dir=.")
-        .args(["symbolic-ref", "-q", "HEAD"])
-        .output()?;
+    let output = forge_git::safe_git_command_durable(
+        Some(repo),
+        &["--git-dir=.", "symbolic-ref", "-q", "HEAD"],
+    )
+    .output()?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -2199,11 +2199,16 @@ fn is_bare_repo_dir(path: &Path) -> Result<bool, StoreError> {
 
 fn list_bare_repo_refs(repo: &Path) -> Result<Vec<(String, String)>, StoreError> {
     let output = checked_git(
-        git_cmd()
-            .current_dir(repo)
-            .arg("--git-dir=.")
-            .args(["for-each-ref", "--format=%(refname) %(objectname)", "refs/"])
-            .output()?,
+        forge_git::safe_git_command_durable(
+            Some(repo),
+            &[
+                "--git-dir=.",
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/",
+            ],
+        )
+        .output()?,
     )?;
     let text = std::str::from_utf8(&output).map_err(|_| StoreError::Backend {
         backend: "bare-git".into(),
@@ -2226,8 +2231,7 @@ fn list_bare_repo_refs(repo: &Path) -> Result<Vec<(String, String)>, StoreError>
 
 fn list_bundle_heads(bundle: &Path) -> Result<Vec<(String, String)>, StoreError> {
     let output = checked_git(
-        git_cmd()
-            .args(["bundle", "list-heads"])
+        forge_git::safe_git_command_durable(None, &["bundle", "list-heads"])
             .arg(bundle)
             .output()?,
     )?;
@@ -2250,27 +2254,6 @@ fn list_bundle_heads(bundle: &Path) -> Result<Vec<(String, String)>, StoreError>
     }
     refs.sort();
     Ok(refs)
-}
-
-fn git_cmd() -> Command {
-    let mut cmd = Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
-            cmd.env_remove(key);
-        }
-    }
-    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", null)
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .args(["-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync", "-c"])
-        .arg(format!("core.hooksPath={null}"));
-    cmd
 }
 
 fn checked_git(output: Output) -> Result<Vec<u8>, StoreError> {

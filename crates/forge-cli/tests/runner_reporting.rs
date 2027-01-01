@@ -193,3 +193,170 @@ fn report_rejects_missing_store_path_in_json_mode() {
             .contains("Usage: sup runner report")
     );
 }
+
+#[test]
+fn report_isolates_untrusted_repo_from_inherited_git_env_and_local_hooks_and_fsmonitor() {
+    let dir = std::env::temp_dir().join(format!("sup-runner-hardening-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let repo = dir.join("target-repo");
+    let decoy = dir.join("decoy-repo");
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "--initial-branch=main"]);
+    std::fs::write(repo.join("file.txt"), "trusted content\n").unwrap();
+    run_git(&repo, &["add", "file.txt"]);
+    run_git(&repo, &["commit", "-m", "target commit"]);
+    let commit = run_git(&repo, &["rev-parse", "HEAD^{commit}"]);
+    let tree = run_git(&repo, &["rev-parse", "HEAD^{tree}"]);
+
+    std::fs::create_dir_all(&decoy).unwrap();
+    run_git(&decoy, &["init", "--initial-branch=main"]);
+    std::fs::write(decoy.join("decoy.txt"), "decoy content\n").unwrap();
+    run_git(&decoy, &["add", "decoy.txt"]);
+    run_git(&decoy, &["commit", "-m", "decoy commit"]);
+
+    let marker = dir.join("hostile-executed");
+    let hooks_dir = dir.join("hostile-hooks");
+    std::fs::create_dir_all(&hooks_dir).unwrap();
+    let fsmonitor_cmd = if cfg!(windows) {
+        let script = dir.join("fsmonitor.cmd");
+        std::fs::write(
+            &script,
+            format!("@echo pwned > \"{}\"\r\n@exit /b 1\r\n", marker.display()),
+        )
+        .unwrap();
+        script.to_string_lossy().into_owned()
+    } else {
+        let script = dir.join("fsmonitor.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho pwned > \"{}\"\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        script.to_string_lossy().into_owned()
+    };
+
+    run_git(
+        &repo,
+        &["config", "--local", "core.fsmonitor", &fsmonitor_cmd],
+    );
+    run_git(
+        &repo,
+        &[
+            "config",
+            "--local",
+            "core.hooksPath",
+            &hooks_dir.to_string_lossy(),
+        ],
+    );
+
+    let db = dir.join("supremal.db");
+    let dest = Destination::new(Host::Forgejo, "https://forge.example", "owner/repo").unwrap();
+    let revision = Revision {
+        commit: &commit,
+        tree: &tree,
+    };
+    let expected_report = RunnerReport::new(
+        RunnerResult {
+            tested: revision,
+            check: "build",
+            attempt: 1,
+            conclusion: Conclusion::Success,
+            log_url: "https://logs.example/build",
+        },
+        revision,
+        TrustClass::Untrusted,
+    )
+    .unwrap();
+    let stream = dest.stream_id(&expected_report);
+    let mut store = SqliteStore::open(&db).unwrap();
+    store.start_runner_delivery(&stream, 2, "newer").unwrap();
+    store.finish_runner_delivery(&stream, 2, None).unwrap();
+    drop(store);
+
+    let target = dir.join("target.json");
+    let result = dir.join("result.json");
+    std::fs::write(
+        &target,
+        json!({
+            "host": "forgejo",
+            "repository": "owner/repo",
+            "origin": "https://forge.example",
+            "git_dir": repo,
+            "current_ref": "refs/heads/main",
+            "store": db,
+            "check": "build",
+            "trust_class": "untrusted",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &result,
+        json!({
+            "commit": commit,
+            "tree": tree,
+            "attempt": 1,
+            "conclusion": "success",
+            "log_url": "https://logs.example/build",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["runner", "report", "--json"])
+        .arg(&target)
+        .arg(&result)
+        .env("GIT_DIR", decoy.join(".git"))
+        .env("GIT_WORK_TREE", &decoy)
+        .env(
+            "GIT_CONFIG_PARAMETERS",
+            format!("'core.fsmonitor={fsmonitor_cmd}' 'core.bare=true'"),
+        )
+        .env_remove("SUP_FORGEJO_REPORT_TOKEN")
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "runner report failed under hostile env/config:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["outcome"], "superseded");
+    assert!(
+        !marker.exists(),
+        "hostile core.fsmonitor or hook script must never execute"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
