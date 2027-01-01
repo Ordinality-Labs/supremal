@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashMap, time::Duration};
 
@@ -10,8 +11,9 @@ use forge_core::derived::DerivedFileConfig;
 use forge_core::diff::DiffLimits;
 use forge_git::{
     CacheKey, GitError, LandingComparison, ManagedMirror, MergeKind, PrHeadFetchResult,
-    RehearsalCache, RehearsalLimits, RemoteAuth, TrialMergeResult, pr_head_ref, rehearse,
-    safe_git_command, safe_git_command_with_auth,
+    PrRefLayout, RedactedToken, RehearsalCache, RehearsalLimits, RemoteAuth,
+    SCRUBBED_AUTH_ENV_VARS, TrialMergeResult, pr_head_ref, rehearse, safe_git_command,
+    safe_git_command_with_auth,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -1015,18 +1017,24 @@ fn rejects_option_injection_arguments() {
         Err(GitError::InvalidArg(_))
     ));
     assert!(matches!(
-        mirror.fetch_remote_pr_heads("--upload-pack=evil", &[1], &RemoteAuth::Anonymous),
+        mirror.fetch_remote_pr_heads(
+            "--upload-pack=evil",
+            &[1],
+            &PrRefLayout::GitHub,
+            &RemoteAuth::Anonymous,
+        ),
         Err(GitError::InvalidArg(_))
     ));
     assert!(matches!(
-        mirror.fetch_remote_pr_heads("", &[1], &RemoteAuth::Anonymous),
+        mirror.fetch_remote_pr_heads("", &[1], &PrRefLayout::GitHub, &RemoteAuth::Anonymous),
         Err(GitError::InvalidArg(_))
     ));
     assert!(matches!(
         mirror.fetch_remote_pr_heads(
             "https://example.invalid/repo.git\n--bad",
             &[1],
-            &RemoteAuth::Anonymous
+            &PrRefLayout::GitHub,
+            &RemoteAuth::Anonymous,
         ),
         Err(GitError::InvalidArg(_))
     ));
@@ -1250,13 +1258,23 @@ fn fetches_remote_pr_heads_runs_trial_merge_and_preserves_refs_on_local_refresh(
     // Empty PR list returns empty result immediately.
     let remote_str = remote.to_string_lossy().into_owned();
     let empty = mirror
-        .fetch_remote_pr_heads(&remote_str, &[], &RemoteAuth::Anonymous)
+        .fetch_remote_pr_heads(
+            &remote_str,
+            &[],
+            &PrRefLayout::GitHub,
+            &RemoteAuth::Anonymous,
+        )
         .unwrap();
     assert_eq!(empty, PrHeadFetchResult::default());
 
     // Fetch PR heads (with a duplicate number to verify deduplication).
     let fetched = mirror
-        .fetch_remote_pr_heads(&remote_str, &[12, 13, 14, 12], &RemoteAuth::Anonymous)
+        .fetch_remote_pr_heads(
+            &remote_str,
+            &[12, 13, 14, 12],
+            &PrRefLayout::GitHub,
+            &RemoteAuth::Anonymous,
+        )
         .unwrap();
     assert_eq!(
         fetched,
@@ -1333,7 +1351,12 @@ fn fetch_remote_pr_heads_reports_missing_refs_and_propagates_remote_errors() {
 
     // Mixed batch: PR 7 exists, PR 99 does not.
     let partial = mirror
-        .fetch_remote_pr_heads(&remote_str, &[7, 99], &RemoteAuth::Anonymous)
+        .fetch_remote_pr_heads(
+            &remote_str,
+            &[7, 99],
+            &PrRefLayout::GitHub,
+            &RemoteAuth::Anonymous,
+        )
         .unwrap();
     assert_eq!(
         partial,
@@ -1348,7 +1371,12 @@ fn fetch_remote_pr_heads_reports_missing_refs_and_propagates_remote_errors() {
     // Single missing PR deletes any previously fetched stale ref and reports missing.
     git_ok(&remote, &["update-ref", "-d", "refs/pull/7/head"]);
     let gone = mirror
-        .fetch_remote_pr_heads(&remote_str, &[7], &RemoteAuth::Anonymous)
+        .fetch_remote_pr_heads(
+            &remote_str,
+            &[7],
+            &PrRefLayout::GitHub,
+            &RemoteAuth::Anonymous,
+        )
         .unwrap();
     assert_eq!(
         gone,
@@ -1365,6 +1393,7 @@ fn fetch_remote_pr_heads_reports_missing_refs_and_propagates_remote_errors() {
         mirror.fetch_remote_pr_heads(
             &missing_remote.to_string_lossy(),
             &[7],
+            &PrRefLayout::GitHub,
             &RemoteAuth::Anonymous,
         ),
         Err(GitError::CommandFailed { .. })
@@ -1429,7 +1458,8 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
         &["fetch"],
         None,
         &RemoteAuth::GhCli { config_dir: None },
-    );
+    )
+    .unwrap();
     let gh_default_args = args_of(&gh_default);
     let reset_pos = gh_default_args
         .iter()
@@ -1448,7 +1478,7 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
         Some(&Some("1".to_owned()))
     );
     assert!(gh_default_envs.contains_key("GIT_CONFIG_GLOBAL"));
-    assert!(!gh_default_envs.contains_key("GH_CONFIG_DIR"));
+    assert_eq!(gh_default_envs.get("GH_CONFIG_DIR"), Some(&None));
     assert_eq!(gh_default_envs.get("GIT_ASKPASS"), Some(&None));
     assert_eq!(gh_default_envs.get("SSH_ASKPASS"), Some(&None));
 
@@ -1461,7 +1491,8 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
         &RemoteAuth::GhCli {
             config_dir: Some(acct_dir.clone()),
         },
-    );
+    )
+    .unwrap();
     let gh_scoped_envs = env_map(&gh_scoped);
     assert_eq!(
         gh_scoped_envs
@@ -1473,4 +1504,431 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
     assert_eq!(gh_scoped_envs.get("GITHUB_TOKEN"), Some(&None));
     assert_eq!(gh_scoped_envs.get("GIT_ASKPASS"), Some(&None));
     assert_eq!(gh_scoped_envs.get("SSH_ASKPASS"), Some(&None));
+}
+
+#[test]
+fn fetch_remote_pr_heads_supports_multi_forge_and_custom_layouts() {
+    let custom_with_suffix = PrRefLayout::custom("refs/changes", "head").unwrap();
+    let custom_no_suffix = PrRefLayout::custom("refs/reviews/", "").unwrap();
+    let cases = [
+        ("github", PrRefLayout::GitHub),
+        ("forgejo", PrRefLayout::Forgejo),
+        ("gitlab", PrRefLayout::GitLab),
+        ("azure", PrRefLayout::AzureDevOpsMerge),
+        ("custom-suffix", custom_with_suffix),
+        ("custom-nosuffix", custom_no_suffix),
+    ];
+
+    for (label, layout) in cases {
+        let root = temp_dir(&format!("layout-{label}"));
+        let source = root.join("source");
+        let remote = root.join("remote.git");
+        let fork = root.join("fork");
+        let data = root.join("data");
+        fs::create_dir_all(&source).unwrap();
+        let base = init_repo(&source);
+
+        git_ok(
+            &root,
+            &[
+                "clone",
+                "--bare",
+                &source.to_string_lossy(),
+                &remote.to_string_lossy(),
+            ],
+        );
+        git_ok(
+            &root,
+            &["clone", &remote.to_string_lossy(), &fork.to_string_lossy()],
+        );
+        git_ok(&fork, &["config", "user.name", "Fork Author"]);
+        git_ok(&fork, &["config", "user.email", "fork@example.invalid"]);
+
+        let mut expected_oids = BTreeMap::new();
+        for pr in [10_u64, 11_u64] {
+            git_ok(&fork, &["checkout", "-b", &format!("pr-{pr}"), &base]);
+            fs::write(fork.join(format!("file-{pr}.txt")), format!("pr {pr}\n")).unwrap();
+            git_ok(&fork, &["add", "."]);
+            git_ok(&fork, &["commit", "-m", &format!("pr {pr}")]);
+            let oid = git_ok(&fork, &["rev-parse", "HEAD"]);
+            let remote_ref = layout.remote_ref(pr).unwrap();
+            git_ok(&fork, &["push", "origin", &format!("HEAD:{remote_ref}")]);
+            expected_oids.insert(pr, oid);
+        }
+
+        let mirror = ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+        let remote_str = remote.to_string_lossy().into_owned();
+
+        // Batch fetch succeeds and populates refs/supremal/pull/<n>/head.
+        let batch = mirror
+            .fetch_remote_pr_heads(&remote_str, &[10, 11], &layout, &RemoteAuth::Anonymous)
+            .unwrap();
+        assert_eq!(
+            batch,
+            PrHeadFetchResult {
+                fetched: expected_oids.clone(),
+                missing: Vec::new(),
+            },
+            "batch fetch failed for layout {label}"
+        );
+        assert_eq!(
+            mirror.rev_parse(&pr_head_ref(10)).unwrap(),
+            expected_oids[&10]
+        );
+        assert_eq!(
+            mirror.rev_parse(&pr_head_ref(11)).unwrap(),
+            expected_oids[&11]
+        );
+
+        // Partial missing refs fall back to per-PR fetches.
+        let partial = mirror
+            .fetch_remote_pr_heads(&remote_str, &[10, 99], &layout, &RemoteAuth::Anonymous)
+            .unwrap();
+        assert_eq!(
+            partial,
+            PrHeadFetchResult {
+                fetched: BTreeMap::from([(10, expected_oids[&10].clone())]),
+                missing: vec![99],
+            },
+            "partial fetch failed for layout {label}"
+        );
+
+        // Deleting a remote PR ref causes single-PR and mixed-batch fetches to clean stale refs.
+        let ref_10 = layout.remote_ref(10).unwrap();
+        git_ok(&remote, &["update-ref", "-d", &ref_10]);
+        let after_delete = mirror
+            .fetch_remote_pr_heads(&remote_str, &[10, 11], &layout, &RemoteAuth::Anonymous)
+            .unwrap();
+        assert_eq!(
+            after_delete,
+            PrHeadFetchResult {
+                fetched: BTreeMap::from([(11, expected_oids[&11].clone())]),
+                missing: vec![10],
+            },
+            "stale cleanup failed for layout {label}"
+        );
+        assert!(mirror.rev_parse(&pr_head_ref(10)).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn pr_ref_layout_custom_rejects_invalid_components() {
+    assert_eq!(
+        PrRefLayout::GitHub.remote_ref(42).unwrap(),
+        "refs/pull/42/head"
+    );
+    assert_eq!(
+        PrRefLayout::Forgejo.remote_ref(42).unwrap(),
+        "refs/pull/42/head"
+    );
+    assert_eq!(
+        PrRefLayout::GitLab.remote_ref(42).unwrap(),
+        "refs/merge-requests/42/head"
+    );
+    assert_eq!(
+        PrRefLayout::AzureDevOpsMerge.remote_ref(42).unwrap(),
+        "refs/pull/42/merge"
+    );
+    assert_eq!(
+        PrRefLayout::custom("refs/custom/", "/head")
+            .unwrap()
+            .remote_ref(42)
+            .unwrap(),
+        "refs/custom/42/head"
+    );
+
+    let invalid_cases = [
+        ("heads/pull", "head"),
+        ("", "head"),
+        ("-refs/pull", "head"),
+        ("refs/../escape", "head"),
+        ("refs/pull", "../head"),
+        ("refs/my pull", "head"),
+        ("refs/pull", "my head"),
+        ("refs/pull\n", "head"),
+        ("refs/pull\0", "head"),
+        ("refs/pull", "head\r"),
+        ("refs/pull", "head\x1b"),
+        ("refs/pull:evil", "head"),
+        ("refs/pull", "head:evil"),
+        ("refs/pull\\evil", "head"),
+        ("refs//pull", "head"),
+        ("refs/pull", "head/"),
+        ("refs/pull", "/"),
+    ];
+
+    let root = temp_dir("invalid-layout");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    init_repo(&source);
+    let mirror = ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+
+    for (prefix, suffix) in invalid_cases {
+        assert!(
+            matches!(
+                PrRefLayout::custom(prefix, suffix),
+                Err(GitError::InvalidArg(_))
+            ),
+            "expected PrRefLayout::custom({prefix:?}, {suffix:?}) to fail"
+        );
+        let direct = PrRefLayout::Custom {
+            prefix: prefix.to_owned(),
+            suffix: suffix.to_owned(),
+        };
+        assert!(
+            matches!(direct.remote_ref(1), Err(GitError::InvalidArg(_))),
+            "expected direct remote_ref({prefix:?}, {suffix:?}) to fail"
+        );
+        assert!(
+            matches!(
+                mirror.fetch_remote_pr_heads(
+                    "https://example.invalid/repo.git",
+                    &[],
+                    &direct,
+                    &RemoteAuth::Anonymous,
+                ),
+                Err(GitError::InvalidArg(_))
+            ),
+            "expected fetch_remote_pr_heads({prefix:?}, {suffix:?}) to reject invalid layout"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn safe_git_command_scrubs_all_forge_env_vars_and_preserves_inherit_env() {
+    let env_map = |cmd: &Command| -> BTreeMap<String, Option<String>> {
+        cmd.get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    };
+
+    // Anonymous scrubs every variable in SCRUBBED_AUTH_ENV_VARS.
+    let anon = safe_git_command_with_auth(None, &["fetch"], None, &RemoteAuth::Anonymous).unwrap();
+    let anon_envs = env_map(&anon);
+    for var in SCRUBBED_AUTH_ENV_VARS {
+        assert_eq!(
+            anon_envs.get(*var),
+            Some(&None),
+            "Anonymous mode must scrub {var}"
+        );
+    }
+
+    // InheritEnv leaves every variable in SCRUBBED_AUTH_ENV_VARS untouched.
+    let inherit =
+        safe_git_command_with_auth(None, &["fetch"], None, &RemoteAuth::InheritEnv).unwrap();
+    let inherit_envs = env_map(&inherit);
+    for var in SCRUBBED_AUTH_ENV_VARS {
+        assert!(
+            !inherit_envs.contains_key(*var),
+            "InheritEnv mode must not scrub {var}"
+        );
+    }
+
+    // GhCli (default) scrubs every variable in SCRUBBED_AUTH_ENV_VARS.
+    let gh_default = safe_git_command_with_auth(
+        None,
+        &["fetch"],
+        None,
+        &RemoteAuth::GhCli { config_dir: None },
+    )
+    .unwrap();
+    let gh_default_envs = env_map(&gh_default);
+    for var in SCRUBBED_AUTH_ENV_VARS {
+        assert_eq!(
+            gh_default_envs.get(*var),
+            Some(&None),
+            "GhCli(None) mode must scrub {var}"
+        );
+    }
+
+    // GhCli (scoped) scrubs every variable except GH_CONFIG_DIR which is set to the account dir.
+    let acct_dir = PathBuf::from("/tmp/supremal-scoped-gh");
+    let gh_scoped = safe_git_command_with_auth(
+        None,
+        &["fetch"],
+        None,
+        &RemoteAuth::GhCli {
+            config_dir: Some(acct_dir.clone()),
+        },
+    )
+    .unwrap();
+    let gh_scoped_envs = env_map(&gh_scoped);
+    for var in SCRUBBED_AUTH_ENV_VARS {
+        if *var == "GH_CONFIG_DIR" {
+            assert_eq!(
+                gh_scoped_envs.get(*var).and_then(|v| v.as_deref()),
+                Some(OsStr::new(&acct_dir).to_string_lossy().as_ref())
+            );
+        } else {
+            assert_eq!(
+                gh_scoped_envs.get(*var),
+                Some(&None),
+                "GhCli(Some) mode must scrub {var}"
+            );
+        }
+    }
+
+    // BasicToken scrubs every variable except GIT_ASKPASS which points to the ephemeral helper.
+    let synthetic_credential = format!("unit-{}-cred-{}", "forgejo", 42);
+    let basic = safe_git_command_with_auth(
+        None,
+        &["fetch"],
+        None,
+        &RemoteAuth::BasicToken {
+            username: "oauth2".to_owned(),
+            token: RedactedToken::new(synthetic_credential),
+        },
+    )
+    .unwrap();
+    let askpass_path = basic.askpass_path().expect("BasicToken creates askpass");
+    let basic_envs = env_map(&basic);
+    for var in SCRUBBED_AUTH_ENV_VARS {
+        if *var == "GIT_ASKPASS" {
+            assert_eq!(
+                basic_envs.get(*var).and_then(|v| v.as_deref()),
+                Some(askpass_path.to_string_lossy().as_ref())
+            );
+        } else {
+            assert_eq!(
+                basic_envs.get(*var),
+                Some(&None),
+                "BasicToken mode must scrub {var}"
+            );
+        }
+    }
+}
+
+#[test]
+fn basic_token_auth_redacts_debug_hides_args_delivers_credentials_and_cleans_up() {
+    let synthetic_value = format!("tok-{}-val-{}-bang!", "gitlab", 9001);
+    let token = RedactedToken::new(synthetic_value.clone());
+    let auth = RemoteAuth::BasicToken {
+        username: "oauth2".to_owned(),
+        token: token.clone(),
+    };
+
+    // Debug output is always redacted and never contains the raw credential.
+    let token_dbg = format!("{token:?}");
+    let auth_dbg = format!("{auth:?}");
+    assert_eq!(token_dbg, "RedactedToken([REDACTED])");
+    assert!(auth_dbg.contains("[REDACTED]"));
+    assert!(!token_dbg.contains(&synthetic_value));
+    assert!(!auth_dbg.contains(&synthetic_value));
+
+    let askpass_script_path: PathBuf;
+    let askpass_parent_dir: PathBuf;
+    {
+        let mut cmd =
+            safe_git_command_with_auth(None, &["credential", "fill"], None, &auth).unwrap();
+
+        // Command arguments keep all hardening flags and never contain the raw token.
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().all(|arg| !arg.contains(&synthetic_value)));
+        assert!(args.contains(&"credential.helper=".to_owned()));
+        assert!(!args.contains(&"credential.helper=!gh auth git-credential".to_owned()));
+        assert!(args.contains(&"filter.lfs.clean=".to_owned()));
+        assert!(args.contains(&"submodule.recurse=false".to_owned()));
+
+        let script = cmd
+            .askpass_path()
+            .expect("BasicToken command must create ephemeral askpass helper")
+            .to_path_buf();
+        let parent = script
+            .parent()
+            .expect("askpass script has parent")
+            .to_path_buf();
+        assert!(script.exists());
+
+        // The askpass script on disk never contains the raw credential value.
+        let script_contents = fs::read_to_string(&script).unwrap();
+        assert!(!script_contents.contains(&synthetic_value));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script_mode = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+            let dir_mode = fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+            assert_eq!(script_mode & 0o077, 0, "askpass script must be owner-only");
+            assert_eq!(dir_mode & 0o077, 0, "askpass directory must be owner-only");
+        }
+
+        // End-to-end check: `git credential fill` invokes our GIT_ASKPASS helper
+        // even with GIT_TERMINAL_PROMPT=0 and receives the exact username and token.
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"protocol=https\nhost=example.invalid\n\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "git credential fill failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("username=oauth2\n"));
+        assert!(stdout.contains(&format!("password={synthetic_value}\n")));
+
+        askpass_script_path = script;
+        askpass_parent_dir = parent;
+    }
+
+    // Dropping SafeGitCommand deterministically cleans up the ephemeral askpass helper.
+    assert!(
+        !askpass_script_path.exists(),
+        "ephemeral askpass script must be removed on drop"
+    );
+    assert!(
+        !askpass_parent_dir.exists(),
+        "ephemeral askpass directory must be removed on drop"
+    );
+
+    // Invalid BasicToken inputs fail with InvalidArg and never echo the raw token.
+    let bad_value = format!("bad-{}-cred\nline2", "azure");
+    let bad_err = safe_git_command_with_auth(
+        None,
+        &["fetch"],
+        None,
+        &RemoteAuth::BasicToken {
+            username: "user".to_owned(),
+            token: RedactedToken::new(bad_value.clone()),
+        },
+    )
+    .err()
+    .expect("newline in token must fail");
+    assert!(matches!(bad_err, GitError::InvalidArg(_)));
+    assert!(!bad_err.to_string().contains(&bad_value));
+
+    assert!(matches!(
+        safe_git_command_with_auth(
+            None,
+            &["fetch"],
+            None,
+            &RemoteAuth::BasicToken {
+                username: "user".to_owned(),
+                token: RedactedToken::new(""),
+            },
+        ),
+        Err(GitError::InvalidArg(_))
+    ));
 }

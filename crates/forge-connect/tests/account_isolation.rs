@@ -608,3 +608,48 @@ esac
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn forge_provider_maps_to_expected_pr_ref_layouts() {
+    assert_eq!(
+        ForgeProvider::GitHub.pr_ref_layout(),
+        forge_git::PrRefLayout::GitHub
+    );
+    assert_eq!(
+        ForgeProvider::Forgejo.pr_ref_layout(),
+        forge_git::PrRefLayout::Forgejo
+    );
+    assert_eq!(
+        ForgeProvider::GitLab.pr_ref_layout(),
+        forge_git::PrRefLayout::GitLab
+    );
+    assert_eq!(
+        ForgeProvider::AzureDevOps.pr_ref_layout(),
+        forge_git::PrRefLayout::AzureDevOpsMerge
+    );
+
+    assert_eq!(
+        forge_git::PrRefLayout::from(ForgeProvider::GitHub)
+            .remote_ref(42)
+            .unwrap(),
+        "refs/pull/42/head"
+    );
+    assert_eq!(
+        forge_git::PrRefLayout::from(ForgeProvider::Forgejo)
+            .remote_ref(42)
+            .unwrap(),
+        "refs/pull/42/head"
+    );
+    assert_eq!(
+        forge_git::PrRefLayout::from(ForgeProvider::GitLab)
+            .remote_ref(42)
+            .unwrap(),
+        "refs/merge-requests/42/head"
+    );
+    assert_eq!(
+        forge_git::PrRefLayout::from(ForgeProvider::AzureDevOps)
+            .remote_ref(42)
+            .unwrap(),
+        "refs/pull/42/merge"
+    );
+}

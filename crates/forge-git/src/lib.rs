@@ -18,6 +18,8 @@ pub use open_rehearsal::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::io::Write;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,6 +77,58 @@ impl From<std::io::Error> for GitError {
     }
 }
 
+/// Secret token value held transiently in memory for Git authentication.
+///
+/// `Debug` is always redacted and `Display` is intentionally not implemented
+/// so credentials cannot leak into logs or error messages.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedToken(String);
+
+impl RedactedToken {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Expose the raw token value for an authenticated Git invocation.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for RedactedToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RedactedToken([REDACTED])")
+    }
+}
+
+/// Environment variables scrubbed in `Anonymous` and scoped authentication modes
+/// so ambient forge credentials and askpass/config overrides cannot leak across
+/// repositories or accounts.
+pub const SCRUBBED_AUTH_ENV_VARS: &[&str] = &[
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GH_CONFIG_DIR",
+    "GITLAB_TOKEN",
+    "GL_TOKEN",
+    "FORGEJO_TOKEN",
+    "GITEA_TOKEN",
+    "AZURE_DEVOPS_EXT_PAT",
+    "SYSTEM_ACCESSTOKEN",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+];
+
+const INTERNAL_ASKPASS_USERNAME_ENV: &str = "SUPREMAL_GIT_AUTH_USERNAME";
+const INTERNAL_ASKPASS_TOKEN_ENV: &str = "SUPREMAL_GIT_AUTH_TOKEN";
+
 /// Authentication mode for remote Git operations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum RemoteAuth {
@@ -86,6 +140,65 @@ pub enum RemoteAuth {
     /// Authenticate HTTPS fetches via `gh auth git-credential`, optionally scoped
     /// to a specific `GH_CONFIG_DIR` per account (Design §11).
     GhCli { config_dir: Option<PathBuf> },
+    /// Authenticate HTTPS fetches with an explicit username and redacted token
+    /// delivered through an ephemeral `GIT_ASKPASS` helper.
+    BasicToken {
+        username: String,
+        token: RedactedToken,
+    },
+}
+
+/// Remote Git ref layout for pull or merge request heads on a forge.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PrRefLayout {
+    /// GitHub pull request heads (`refs/pull/<n>/head`).
+    GitHub,
+    /// Forgejo / Gitea pull request heads (`refs/pull/<n>/head`).
+    Forgejo,
+    /// GitLab merge request heads (`refs/merge-requests/<n>/head`).
+    GitLab,
+    /// Azure DevOps pull request merge refs (`refs/pull/<n>/merge`).
+    AzureDevOpsMerge,
+    /// Validated custom layout (`<prefix>/<n>` or `<prefix>/<n>/<suffix>`).
+    Custom { prefix: String, suffix: String },
+}
+
+impl PrRefLayout {
+    /// Construct and validate a [`PrRefLayout::Custom`] ref layout.
+    pub fn custom(prefix: impl Into<String>, suffix: impl Into<String>) -> Result<Self, GitError> {
+        let layout = Self::Custom {
+            prefix: prefix.into(),
+            suffix: suffix.into(),
+        };
+        layout.validate()?;
+        Ok(layout)
+    }
+
+    /// Validate that this ref layout produces safe Git ref names.
+    pub fn validate(&self) -> Result<(), GitError> {
+        self.remote_ref(1).map(|_| ())
+    }
+
+    /// Format and validate the remote ref name for pull/merge request `pr_number`.
+    pub fn remote_ref(&self, pr_number: u64) -> Result<String, GitError> {
+        let remote_ref = match self {
+            Self::GitHub | Self::Forgejo => format!("refs/pull/{pr_number}/head"),
+            Self::GitLab => format!("refs/merge-requests/{pr_number}/head"),
+            Self::AzureDevOpsMerge => format!("refs/pull/{pr_number}/merge"),
+            Self::Custom { prefix, suffix } => {
+                validate_custom_pr_ref_components(prefix, suffix)?;
+                let base = prefix.trim_end_matches('/');
+                let tail = suffix.trim_start_matches('/');
+                if tail.is_empty() {
+                    format!("{base}/{pr_number}")
+                } else {
+                    format!("{base}/{pr_number}/{tail}")
+                }
+            }
+        };
+        validate_safe_rev("pr_ref", &remote_ref)?;
+        Ok(remote_ref)
+    }
 }
 
 /// Result of fetching remote pull request heads into `refs/supremal/pull/<n>/head`.
@@ -93,7 +206,7 @@ pub enum RemoteAuth {
 pub struct PrHeadFetchResult {
     /// Successfully fetched pull request numbers mapped to their resolved commit OIDs.
     pub fetched: BTreeMap<u64, String>,
-    /// Sorted pull request numbers whose `refs/pull/<n>/head` ref was absent on the remote.
+    /// Sorted pull request numbers whose remote PR ref was absent on the remote.
     pub missing: Vec<u64>,
 }
 
@@ -407,21 +520,23 @@ impl ManagedMirror {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 
-    /// Fetch remote pull request head refs (`refs/pull/<n>/head`) into the mirror's
-    /// isolated `refs/supremal/pull/<n>/head` namespace without touching the user's
-    /// local checkout.
+    /// Fetch remote pull/merge request refs described by `layout` into the
+    /// mirror's isolated `refs/supremal/pull/<n>/head` namespace without
+    /// touching the user's local checkout.
     ///
     /// Returns the resolved commit OID for every fetched PR and explicitly lists
-    /// any PR numbers whose `refs/pull/<n>/head` ref was absent on the remote.
+    /// any PR numbers whose remote ref was absent on the remote.
     /// Authentication, network, or other non-missing-ref fetch errors are returned
     /// directly as [`GitError::CommandFailed`].
     pub fn fetch_remote_pr_heads(
         &self,
         remote: &str,
         pr_numbers: &[u64],
+        layout: &PrRefLayout,
         auth: &RemoteAuth,
     ) -> Result<PrHeadFetchResult, GitError> {
         validate_safe_remote(remote)?;
+        layout.validate()?;
         if pr_numbers.is_empty() {
             return Ok(PrHeadFetchResult::default());
         }
@@ -432,8 +547,8 @@ impl ManagedMirror {
 
         let refspecs: Vec<String> = unique_prs
             .iter()
-            .map(|pr| format!("+refs/pull/{pr}/head:{}", pr_head_ref(*pr)))
-            .collect();
+            .map(|pr| Ok(format!("+{}:{}", layout.remote_ref(*pr)?, pr_head_ref(*pr))))
+            .collect::<Result<_, GitError>>()?;
         let out = self.run_pr_fetch(remote, &refspecs, auth)?;
 
         if out.status.success() {
@@ -472,7 +587,8 @@ impl ManagedMirror {
         let mut result = PrHeadFetchResult::default();
         for &pr in &unique_prs {
             let ref_name = pr_head_ref(pr);
-            let refspec = format!("+refs/pull/{pr}/head:{ref_name}");
+            let remote_ref = layout.remote_ref(pr)?;
+            let refspec = format!("+{remote_ref}:{ref_name}");
             let single = self.run_pr_fetch(remote, std::slice::from_ref(&refspec), auth)?;
             if single.status.success() {
                 match self.rev_parse(&ref_name) {
@@ -508,7 +624,7 @@ impl ManagedMirror {
         let mut args = Vec::with_capacity(5 + refspecs.len());
         args.extend(["fetch", "--no-tags", "--no-auto-maintenance", "--", remote]);
         args.extend(refspecs.iter().map(String::as_str));
-        let mut cmd = safe_git_command_with_auth(Some(&self.mirror_dir), &args, None, auth);
+        let mut cmd = safe_git_command_with_auth(Some(&self.mirror_dir), &args, None, auth)?;
         cmd.env("LC_ALL", "C");
         cmd.output().map_err(GitError::from)
     }
@@ -652,6 +768,140 @@ fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
+/// A hardened `git` [`Command`] paired with any ephemeral authentication
+/// helper resources that must live until the command finishes.
+pub struct SafeGitCommand {
+    command: Command,
+    _askpass_guard: Option<AskpassGuard>,
+}
+
+impl SafeGitCommand {
+    pub fn command(&self) -> &Command {
+        &self.command
+    }
+
+    pub fn command_mut(&mut self) -> &mut Command {
+        &mut self.command
+    }
+
+    /// Return the path to the ephemeral `GIT_ASKPASS` helper script, if one was
+    /// created for this command.
+    pub fn askpass_path(&self) -> Option<&Path> {
+        self._askpass_guard.as_ref().map(AskpassGuard::path)
+    }
+}
+
+impl Deref for SafeGitCommand {
+    type Target = Command;
+
+    fn deref(&self) -> &Self::Target {
+        &self.command
+    }
+}
+
+impl DerefMut for SafeGitCommand {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.command
+    }
+}
+
+struct AskpassGuard {
+    dir: PathBuf,
+    script_path: PathBuf,
+}
+
+impl AskpassGuard {
+    fn create() -> Result<Self, GitError> {
+        let temp_root = std::env::temp_dir();
+        let pid = std::process::id();
+        let mut dir = None;
+        for _ in 0..64 {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let candidate = temp_root.join(format!("supremal-askpass-{pid}-{id}"));
+            match create_owner_only_dir(&candidate) {
+                Ok(()) => {
+                    dir = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let dir = dir.ok_or_else(|| {
+            GitError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to allocate unique ephemeral askpass directory",
+            ))
+        })?;
+
+        let script_path = dir.join("askpass.sh");
+        if let Err(err) = write_askpass_script(&script_path) {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(err.into());
+        }
+
+        Ok(Self { dir, script_path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.script_path
+    }
+}
+
+impl Drop for AskpassGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.script_path);
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+const ASKPASS_SCRIPT: &[u8] = b"#!/bin/sh\ncase \"$1\" in\n  [Uu]sername*) printf '%s\\n' \"$SUPREMAL_GIT_AUTH_USERNAME\" ;;\n  *) printf '%s\\n' \"$SUPREMAL_GIT_AUTH_TOKEN\" ;;\nesac\n";
+
+fn create_owner_only_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
+fn write_askpass_script(path: &Path) -> std::io::Result<()> {
+    // On Unix, Git invokes GIT_ASKPASS directly via execve, which requires the
+    // owner execute bit (0o700: rwx------, strictly owner-only with zero group
+    // or other permissions). No secret is written to the file itself; secrets
+    // are passed exclusively through private child-process environment variables.
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o700)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)?;
+
+    file.write_all(ASKPASS_SCRIPT)?;
+    file.flush()?;
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+
+    Ok(())
+}
+
 /// Build a hardened `git` command with hooks, filters, external diff tools,
 /// fsmonitor, and submodule recursion disabled, and credentials stripped unless
 /// `allow_credentials` is true.
@@ -667,6 +917,8 @@ pub fn safe_git_command(
         RemoteAuth::Anonymous
     };
     safe_git_command_with_auth(cwd, args, scratch_objects, &auth)
+        .expect("Anonymous and InheritEnv modes do not create askpass helpers")
+        .command
 }
 
 /// Build a hardened `git` command with hooks, filters, external diff tools,
@@ -677,7 +929,7 @@ pub fn safe_git_command_with_auth(
     args: &[&str],
     scratch_objects: Option<(&Path, &Path)>,
     auth: &RemoteAuth,
-) -> Command {
+) -> Result<SafeGitCommand, GitError> {
     let mut cmd = Command::new("git");
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -723,23 +975,27 @@ pub fn safe_git_command_with_auth(
     cmd.env_remove("GIT_DIR");
     cmd.env_remove("GIT_WORK_TREE");
 
+    let mut askpass_guard = None;
+
     match auth {
         RemoteAuth::Anonymous => {
-            cmd.env_remove("GH_TOKEN");
-            cmd.env_remove("GITHUB_TOKEN");
-            cmd.env_remove("GH_CONFIG_DIR");
-            cmd.env_remove("GIT_ASKPASS");
-            cmd.env_remove("SSH_ASKPASS");
+            scrub_auth_env_vars(&mut cmd);
         }
         RemoteAuth::InheritEnv => {}
         RemoteAuth::GhCli { config_dir } => {
-            cmd.env_remove("GIT_ASKPASS");
-            cmd.env_remove("SSH_ASKPASS");
+            scrub_auth_env_vars(&mut cmd);
             if let Some(dir) = config_dir {
                 cmd.env("GH_CONFIG_DIR", dir);
-                cmd.env_remove("GH_TOKEN");
-                cmd.env_remove("GITHUB_TOKEN");
             }
+        }
+        RemoteAuth::BasicToken { username, token } => {
+            validate_basic_token_auth(username, token)?;
+            scrub_auth_env_vars(&mut cmd);
+            let guard = AskpassGuard::create()?;
+            cmd.env("GIT_ASKPASS", guard.path());
+            cmd.env(INTERNAL_ASKPASS_USERNAME_ENV, username);
+            cmd.env(INTERNAL_ASKPASS_TOKEN_ENV, token.expose());
+            askpass_guard = Some(guard);
         }
     }
 
@@ -748,7 +1004,37 @@ pub fn safe_git_command_with_auth(
         cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate);
     }
 
-    cmd
+    Ok(SafeGitCommand {
+        command: cmd,
+        _askpass_guard: askpass_guard,
+    })
+}
+
+fn scrub_auth_env_vars(cmd: &mut Command) {
+    for var in SCRUBBED_AUTH_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.env_remove(INTERNAL_ASKPASS_USERNAME_ENV);
+    cmd.env_remove(INTERNAL_ASKPASS_TOKEN_ENV);
+}
+
+fn validate_basic_token_auth(username: &str, token: &RedactedToken) -> Result<(), GitError> {
+    if username.contains(['\0', '\n', '\r']) {
+        return Err(GitError::InvalidArg(
+            "basic auth username must not contain control characters".to_owned(),
+        ));
+    }
+    if token.is_empty() {
+        return Err(GitError::InvalidArg(
+            "basic auth token must not be empty".to_owned(),
+        ));
+    }
+    if token.expose().contains(['\0', '\n', '\r']) {
+        return Err(GitError::InvalidArg(
+            "basic auth token must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn run_git(
@@ -781,6 +1067,34 @@ pub(crate) fn validate_safe_rev(field: &str, value: &str) -> Result<(), GitError
         return Err(GitError::InvalidArg(format!(
             "{field} must not be empty or start with '-'"
         )));
+    }
+    Ok(())
+}
+
+fn validate_custom_pr_ref_components(prefix: &str, suffix: &str) -> Result<(), GitError> {
+    if !prefix.starts_with("refs/") {
+        return Err(GitError::InvalidArg(
+            "custom PR ref prefix must start with 'refs/'".to_owned(),
+        ));
+    }
+    for (field, value) in [("prefix", prefix), ("suffix", suffix)] {
+        if value.contains("..")
+            || value.contains("//")
+            || value.contains(':')
+            || value.contains('\\')
+            || value
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(GitError::InvalidArg(format!(
+                "custom PR ref {field} contains invalid ref characters"
+            )));
+        }
+    }
+    if suffix.ends_with('/') {
+        return Err(GitError::InvalidArg(
+            "custom PR ref suffix must not end with '/'".to_owned(),
+        ));
     }
     Ok(())
 }

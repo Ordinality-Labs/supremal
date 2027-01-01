@@ -29,6 +29,22 @@ impl ForgeProvider {
             Self::AzureDevOps => "azure_devops",
         }
     }
+
+    /// Return the remote pull/merge request ref layout used by this forge provider.
+    pub const fn pr_ref_layout(&self) -> forge_git::PrRefLayout {
+        match self {
+            Self::GitHub => forge_git::PrRefLayout::GitHub,
+            Self::GitLab => forge_git::PrRefLayout::GitLab,
+            Self::Forgejo => forge_git::PrRefLayout::Forgejo,
+            Self::AzureDevOps => forge_git::PrRefLayout::AzureDevOpsMerge,
+        }
+    }
+}
+
+impl From<ForgeProvider> for forge_git::PrRefLayout {
+    fn from(provider: ForgeProvider) -> Self {
+        provider.pr_ref_layout()
+    }
 }
 
 impl fmt::Display for ForgeProvider {
