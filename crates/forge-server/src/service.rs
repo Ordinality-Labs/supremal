@@ -5,10 +5,13 @@
 //! the 3-consecutive-run 20% performance regression rule.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
 
 use forge_core::account::AccountId;
 use forge_store::profile::Profile;
 use forge_store::{SqliteStore, StoreError};
+use serde_json::{Value, json};
 
 /// Design §19 idle memory budget: 150 MB.
 pub const IDLE_MEMORY_BUDGET_BYTES: u64 = 150 * 1024 * 1024;
@@ -110,6 +113,12 @@ impl ProfileNotifications {
             notification,
         }))
     }
+
+    pub fn clear(&mut self, account: &AccountId, kind: NotifyKind, key: &str) {
+        if let Some(gate) = self.gates.get_mut(account) {
+            gate.clear(kind, key);
+        }
+    }
 }
 
 /// Plan returned when resuming after sleep, network loss, restart, or kill.
@@ -133,6 +142,68 @@ impl ServiceCheckpoint {
             last_poll_ms,
             last_observation_seq,
         }
+    }
+
+    /// Sidecar checkpoint file path for the given SQLite database.
+    pub fn checkpoint_path(db: &Path) -> PathBuf {
+        let file_name = db
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("supremal.db");
+        db.with_file_name(format!("{file_name}.sync-checkpoint.json"))
+    }
+
+    /// Load a previously persisted checkpoint for `db`, if present.
+    pub fn load(db: &Path) -> io::Result<Option<Self>> {
+        let path = Self::checkpoint_path(db);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let value: Value = serde_json::from_slice(&bytes)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                let last_poll_ms = value
+                    .get("last_poll_ms")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "missing last_poll_ms")
+                    })?;
+                let last_observation_seq = value
+                    .get("last_observation_seq")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "missing last_observation_seq")
+                    })?;
+                Ok(Some(Self {
+                    last_poll_ms,
+                    last_observation_seq,
+                }))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Atomically persist the checkpoint next to `db` via temp-file + rename.
+    pub fn save(&self, db: &Path) -> io::Result<()> {
+        let path = Self::checkpoint_path(db);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = json!({
+            "last_poll_ms": self.last_poll_ms,
+            "last_observation_seq": self.last_observation_seq,
+        })
+        .to_string();
+        let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+        std::fs::write(&temp, body.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&temp, &path)?;
+        Ok(())
     }
 
     /// Compute whether the service slept or stalled and where to resume without

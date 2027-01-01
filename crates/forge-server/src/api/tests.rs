@@ -740,6 +740,7 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
                 },
                 Box::new(Mock(Arc::clone(&sends))),
             )),
+            None,
         )
         .unwrap()
     };
@@ -817,4 +818,230 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn concurrent_api_writes_succeed_without_writer_locked_while_sync_is_active() {
+    use crate::sync::{PollKind, SyncRuntime, SyncTarget};
+    use forge_connect::{
+        ActionResult, CapabilityReport, ChangedPage, Connector, ConnectorAction, ConnectorIdentity,
+        ConnectorRecord, ConnectorRegistry, ConnectorScope, FetchOutcome, ListChangedRequest,
+        RecordRef,
+    };
+    use std::sync::atomic::AtomicU64;
+
+    struct RapidConnector {
+        polls: Arc<AtomicU64>,
+    }
+
+    impl Connector for RapidConnector {
+        fn id(&self) -> &str {
+            "rapid"
+        }
+
+        fn identify(
+            &mut self,
+            _scope: &ConnectorScope,
+            now_ms: i64,
+        ) -> FetchOutcome<ConnectorIdentity> {
+            FetchOutcome::Complete {
+                value: ConnectorIdentity {
+                    provider_id: "rapid".into(),
+                    name: Some("rapid".into()),
+                    raw_provider: json!({"id": "rapid"}),
+                },
+                fetched_at_ms: now_ms,
+            }
+        }
+
+        fn list_changed(
+            &mut self,
+            scope: &ConnectorScope,
+            _request: &ListChangedRequest,
+            now_ms: i64,
+        ) -> FetchOutcome<ChangedPage> {
+            let n = self.polls.fetch_add(1, Ordering::Relaxed) + 1;
+            let record = ConnectorRecord {
+                provider_id: format!("pr-{n}"),
+                kind: "pull_request".into(),
+                number: Some(n),
+                title: Some(format!("Concurrent PR {n}")),
+                state: Some("OPEN".into()),
+                url: Some(format!("https://github.com/org/repo/pull/{n}")),
+                updated_at: Some("2026-12-30T22:00:00Z".into()),
+                repository: scope.repository.clone(),
+                renamed_from: None,
+                transferred_from: None,
+                raw_provider: json!({
+                    "number": n,
+                    "title": format!("Concurrent PR {n}"),
+                    "state": "OPEN",
+                    "headRefOid": format!("sha-{n}"),
+                    "headRefName": format!("branch-{n}"),
+                    "baseRefName": "main"
+                }),
+            };
+            FetchOutcome::Complete {
+                value: ChangedPage {
+                    records: vec![record],
+                    complete: true,
+                    next_cursor: None,
+                },
+                fetched_at_ms: now_ms,
+            }
+        }
+
+        fn read_one(
+            &mut self,
+            _scope: &ConnectorScope,
+            _target: &RecordRef,
+            now_ms: i64,
+        ) -> FetchOutcome<ConnectorRecord> {
+            FetchOutcome::Empty {
+                fetched_at_ms: now_ms,
+            }
+        }
+
+        fn capabilities(&mut self, scope: &ConnectorScope) -> CapabilityReport {
+            CapabilityReport {
+                scope: scope.clone(),
+                entries: Vec::new(),
+            }
+        }
+
+        fn act(&mut self, _scope: &ConnectorScope, _action: &ConnectorAction) -> ActionResult {
+            ActionResult::Unconfirmed {
+                reason: "read-only".into(),
+            }
+        }
+    }
+
+    let db = Database::new();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let polls = Arc::new(AtomicU64::new(0));
+
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    forge_connect::action::ActionPipeline::new(&mut store, &Mock(Arc::clone(&sends)))
+        .create_grant(
+            &Grant {
+                id: "grant-concurrent".into(),
+                actor: "bot".into(),
+                repository: "org/repo".into(),
+                max_class: ActionClass::A1,
+                kinds: vec![ActionKind::AddLabel],
+                expires_at_ms: i64::MAX,
+                rate_limit_count: 20,
+                rate_limit_window_ms: 60000,
+                issued_by: "alice".into(),
+                issued_by_role: ActorRole::Human,
+            },
+            claims::now_ms(),
+        )
+        .unwrap();
+    drop(store);
+
+    let polls_for_sync = Arc::clone(&polls);
+    let sync_factory = Box::new(move || {
+        let mut registry = ConnectorRegistry::default();
+        registry
+            .register(RapidConnector {
+                polls: polls_for_sync,
+            })
+            .unwrap();
+        let target = SyncTarget::new(
+            "rapid",
+            ConnectorScope {
+                host: "github.com".into(),
+                account: Some("acct".into()),
+                repository: Some("org/repo".into()),
+            },
+            PollKind::OpenChanges,
+        )
+        .with_interval_ms(1);
+        SyncRuntime::new(registry, vec![target])
+    });
+
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(actions::Actions::new(
+            ActionIdentity {
+                actor: "bot".into(),
+                account: "login".into(),
+            },
+            Box::new(Mock(Arc::clone(&sends))),
+        )),
+        Some(sync_factory),
+    )
+    .unwrap();
+
+    // Perform concurrent API writes (review draft save/delete + action submission)
+    // while the background sync thread is continuously writing observations & views.
+    for i in 1..=8 {
+        let draft_id = format!("concurrent-draft-{i}");
+        let draft_body = json!({
+            "id": draft_id,
+            "provider": "github",
+            "instance": "github.com",
+            "account": "alice",
+            "repository": "org/repo",
+            "change": format!("{i}"),
+            "revision": "head",
+            "body": format!("review note {i}")
+        })
+        .to_string();
+        let save = request(
+            &server,
+            &format!(
+                "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{draft_body}",
+                head(&server, "POST", "/api/v1/reviews/drafts"),
+                draft_body.len()
+            ),
+        );
+        assert_eq!(save.0, 200, "save draft {i} failed: {}", save.2);
+
+        let action_body = json!({
+            "kind": "add_label",
+            "repository": "org/repo",
+            "subject": format!("pull/{i}"),
+            "expected_revision": "head",
+            "label": "ready",
+            "grant_id": "grant-concurrent"
+        })
+        .to_string();
+        let action = request(
+            &server,
+            &format!(
+                "{}Idempotency-Key: concurrent-key-{i}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{action_body}",
+                head(&server, "POST", "/api/v1/actions"),
+                action_body.len()
+            ),
+        );
+        assert_eq!(action.0, 200, "submit action {i} failed: {}", action.2);
+
+        let del = request(
+            &server,
+            &format!(
+                "{}\r\n",
+                head(
+                    &server,
+                    "DELETE",
+                    &format!("/api/v1/reviews/drafts?id={draft_id}")
+                )
+            ),
+        );
+        assert_eq!(del.0, 200, "delete draft {i} failed: {}", del.2);
+    }
+
+    // Wait briefly until at least one sync poll has completed.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while polls.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+    assert!(
+        polls.load(Ordering::Relaxed) > 0,
+        "expected background sync to run at least one poll"
+    );
+
+    server.shutdown().unwrap();
 }

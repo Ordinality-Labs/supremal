@@ -297,14 +297,26 @@ fn cmd_init(json: bool) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
+fn open_readonly_store() -> Option<SqliteStore> {
+    let path = SqliteStore::configured_path()
+        .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_STORE_PATH));
+    path.is_file()
+        .then(|| SqliteStore::open_readonly(&path).ok())
+        .flatten()
+}
+
 fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
-    let response = views::trunk();
+    let store = open_readonly_store();
+    let response = views::trunk_from_store(store.as_ref());
     let health = response["data"]["health"].as_str().expect("trunk health");
     let host_gate = response["data"]["host_gate"].as_str().expect("host gate");
+    let reason = response["data"]["reason"].as_str().unwrap_or("unknown");
     if json {
         println!("{response}");
-    } else {
+    } else if reason == "no_observations" {
         println!("Trunk: {health} (host gate: {host_gate}, reason: no observations yet)");
+    } else {
+        println!("Trunk: {health} (host gate: {host_gate}, reason: {reason})");
     }
     ExitCode::from(if fail_on_broken && health == "broken" {
         EXIT_FAILED
@@ -314,7 +326,8 @@ fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
 }
 
 fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
-    let response = views::next(limit);
+    let store = open_readonly_store();
+    let response = views::next_from_store(store.as_ref(), limit, None);
     let data = &response["data"];
     if json {
         println!("{response}");
@@ -323,6 +336,14 @@ fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
             "Next steps: {} of {} open changes (partial: {}).",
             data["shown"], data["total"], data["partial"]
         );
+        if let Some(items) = data["items"].as_array() {
+            for item in items {
+                let change = item["change"].as_str().unwrap_or("unknown");
+                let step = item["step"].as_str().unwrap_or("unknown");
+                let reason = item["reason_code"].as_str().unwrap_or("unknown");
+                println!("  - {change}: {step} ({reason})");
+            }
+        }
     }
     ExitCode::from(if response["ok"] == true {
         EXIT_OK
@@ -350,20 +371,44 @@ fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
         return ExitCode::from(EXIT_UNREADABLE);
     }
 
+    let store = open_readonly_store();
+    let response = views::why_from_store(store.as_ref(), raw_change);
     if json {
-        println!("{}", views::why(raw_change));
+        println!("{response}");
     } else {
-        println!(
-            "Change {}: unknown (data_missing_or_stale — no observations recorded yet).",
-            redact_secrets(raw_change)
-        );
+        let step = response["data"]["step"].as_str().unwrap_or("unknown");
+        let reason_code = response["data"]["reason_code"]
+            .as_str()
+            .unwrap_or("data_missing_or_stale");
+        if reason_code == "data_missing_or_stale" {
+            println!(
+                "Change {}: unknown (data_missing_or_stale — no observations recorded yet).",
+                redact_secrets(raw_change)
+            );
+        } else {
+            println!(
+                "Change {}: {step} ({reason_code}).",
+                redact_secrets(raw_change)
+            );
+        }
     }
     ExitCode::from(EXIT_OK)
 }
 
 fn cmd_incident(json: bool) -> ExitCode {
+    let store = open_readonly_store();
+    let response = views::incidents_from_store(store.as_ref(), None, None);
     if json {
-        println!("{}", views::incidents());
+        println!("{response}");
+    } else if let Some(items) = response["data"]["open_incidents"].as_array()
+        && !items.is_empty()
+    {
+        println!("Open incidents: {}.", items.len());
+        for incident in items {
+            let id = incident["id"].as_str().unwrap_or("unknown");
+            let cause = incident["cause"].as_str().unwrap_or("unknown");
+            println!("  - {id}: {cause}");
+        }
     } else {
         println!("Open incidents: none.");
     }

@@ -5,12 +5,19 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use forge_connect::{
+    ConnectorRegistry, ConnectorScope, GhCliTransport, GitHubConnector, RateBudget,
+};
+use forge_core::account::AccountId;
 use forge_core::git_http::GitTransferLimits;
 use forge_server::api::{ActionIdentity, Server};
+use forge_server::claims;
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
 };
+use forge_server::sync::{PollKind, SyncRuntime, SyncTarget};
 use forge_store::SqliteStore;
+use forge_store::profile::Profile;
 use serde_json::json;
 
 use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
@@ -23,11 +30,22 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut db = None;
     let mut actor = None;
     let mut account = None;
+    let mut repos: Vec<String> = Vec::new();
     let mut json = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "--json" && !json {
             json = true;
+            continue;
+        }
+        if arg == "--repo" {
+            let Some(value) = args
+                .next()
+                .filter(|arg| !arg.trim().is_empty() && !arg.starts_with("--"))
+            else {
+                return usage();
+            };
+            repos.push(value.clone());
             continue;
         }
         let slot = match arg.as_str() {
@@ -59,8 +77,8 @@ pub fn run(args: &[String]) -> ExitCode {
         .or_else(SqliteStore::configured_path)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
     let server = match (actor, account) {
-        (None, None) => Server::bind(addr, db),
-        (Some(actor), Some(account)) => Server::bind_with_actions(
+        (None, None) if repos.is_empty() => Server::bind(addr, db),
+        (Some(actor), Some(account)) if repos.is_empty() => Server::bind_with_actions(
             addr,
             db,
             ActionIdentity {
@@ -68,22 +86,58 @@ pub fn run(args: &[String]) -> ExitCode {
                 account: account.clone(),
             },
         ),
+        (Some(actor), Some(account)) => {
+            let Some(profile) = Profile::from_database(&db) else {
+                return serve_error(json, "sync with --repo requires a profile database");
+            };
+            let Some(account_id) = AccountId::parse(account) else {
+                return serve_error(
+                    json,
+                    "sync with --repo requires a permanent account ID (PROVIDER:HOST:USER-ID)",
+                );
+            };
+            let host = account_id.instance().to_owned();
+            let account_str = account_id.to_string();
+            let targets: Vec<SyncTarget> = repos
+                .into_iter()
+                .map(|repo| {
+                    SyncTarget::new(
+                        "github",
+                        ConnectorScope {
+                            host: host.clone(),
+                            account: Some(account_str.clone()),
+                            repository: Some(repo),
+                        },
+                        PollKind::OpenChanges,
+                    )
+                })
+                .collect();
+            let identity = ActionIdentity {
+                actor: actor.clone(),
+                account: account_str,
+            };
+            Server::bind_with_sync(
+                addr,
+                db,
+                Some(identity),
+                Box::new(move || {
+                    let mut registry = ConnectorRegistry::default();
+                    if let Ok(transport) = GhCliTransport::new(profile, account_id) {
+                        let connector = GitHubConnector::new(
+                            transport,
+                            RateBudget::default_at(claims::now_ms()),
+                        );
+                        let _ = registry.register(connector);
+                    }
+                    SyncRuntime::new(registry, targets)
+                }),
+            )
+        }
         _ => return usage(),
     };
     let server = match server {
         Ok(server) => server,
-        Err(error) => {
-            if json {
-                emit_json(
-                    "serve",
-                    false,
-                    &json!({"error":error.to_string()}).to_string(),
-                );
-            } else {
-                eprintln!("sup serve: {error}");
-            }
-            return ExitCode::from(EXIT_UNREADABLE);
-        }
+        Err(error) => return serve_error(json, &error.to_string()),
     };
     let address = server.local_addr();
     let token = server.session_token();
@@ -238,9 +292,18 @@ fn scaled(value: &str, factor: u64) -> Option<u64> {
         .checked_mul(factor)
 }
 
+fn serve_error(json: bool, error: &str) -> ExitCode {
+    if json {
+        emit_json("serve", false, &json!({"error": error}).to_string());
+    } else {
+        eprintln!("sup serve: {error}");
+    }
+    ExitCode::from(EXIT_UNREADABLE)
+}
+
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
+        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID [--repo OWNER/REPO]] [--json]"
     );
     ExitCode::from(EXIT_USAGE)
 }

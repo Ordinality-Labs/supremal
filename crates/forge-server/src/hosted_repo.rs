@@ -1,6 +1,7 @@
 //! Local repository management shared by the API, web app and CLI output.
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use forge_core::hosted_repo::{
     HostedRepo, HostedRepoId, RepoLimits, RepoRuleError, RepoVisibility,
@@ -75,6 +76,7 @@ pub(crate) fn route<'a>(method: &str, path: &'a str) -> Option<Result<Route<'a>>
 pub(crate) fn reply(
     route: Route<'_>,
     db: &Path,
+    writer_mutex: Option<&Mutex<()>>,
     actor: &str,
     request: &Request,
     query: Query,
@@ -135,6 +137,13 @@ pub(crate) fn reply(
         }
         _ => json!({}),
     };
+    let _guard = writer_mutex
+        .map(|mutex| {
+            mutex
+                .lock()
+                .map_err(|_| Fault::new(503, "store_error", "writer lock poisoned"))
+        })
+        .transpose()?;
     let mut store = SqliteStore::open(db).map_err(Fault::store)?;
     if let Some(expected) = query.get("expected_id")
         && let Rename(owner, name)

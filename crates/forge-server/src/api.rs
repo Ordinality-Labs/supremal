@@ -10,8 +10,8 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use forge_store::review::{parse_review_draft, review_draft_json, review_item_jso
 use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
+use crate::sync::{SyncFactory, with_writer_retry};
 use crate::{claims, views};
 use http::{Fault, Request, Result, decode};
 
@@ -36,6 +37,7 @@ pub struct Server {
     addr: SocketAddr,
     state: Arc<State>,
     thread: Option<JoinHandle<io::Result<()>>>,
+    sync_thread: Option<JoinHandle<()>>,
 }
 
 struct State {
@@ -46,11 +48,36 @@ struct State {
     storage: StorageConfig,
     stop: AtomicBool,
     actions: Option<actions::Actions>,
+    writer_mutex: Mutex<()>,
+}
+
+impl State {
+    pub(super) fn with_writer<T>(
+        &self,
+        f: impl FnOnce(&mut SqliteStore) -> Result<T>,
+    ) -> Result<T> {
+        let mut inner_err: Option<Fault> = None;
+        let result = with_writer_retry(&self.db, &self.writer_mutex, |store| match f(store) {
+            Ok(value) => Ok(Some(value)),
+            Err(fault) => {
+                inner_err = Some(fault);
+                Ok(None)
+            }
+        });
+        if let Some(fault) = inner_err {
+            return Err(fault);
+        }
+        match result {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => unreachable!("None only returned when inner_err is Some"),
+            Err(err) => Err(Fault::store(err)),
+        }
+    }
 }
 
 impl Server {
     pub fn bind(addr: SocketAddr, db: impl AsRef<Path>) -> io::Result<Self> {
-        Self::start(addr, db.as_ref(), None)
+        Self::start(addr, db.as_ref(), None, None)
     }
 
     /// Bind a write-enabled session to a trusted, launch-time actor and account.
@@ -60,10 +87,34 @@ impl Server {
         identity: ActionIdentity,
     ) -> io::Result<Self> {
         let db = db.as_ref();
-        Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
+        Self::start(
+            addr,
+            db,
+            Some(actions::Actions::github(identity, db)?),
+            None,
+        )
     }
 
-    fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
+    /// Bind a session with an embedded background sync runtime.
+    pub fn bind_with_sync(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        identity: Option<ActionIdentity>,
+        sync: SyncFactory,
+    ) -> io::Result<Self> {
+        let db = db.as_ref();
+        let actions = identity
+            .map(|id| actions::Actions::github(id, db))
+            .transpose()?;
+        Self::start(addr, db, actions, Some(sync))
+    }
+
+    fn start(
+        addr: SocketAddr,
+        db: &Path,
+        actions: Option<actions::Actions>,
+        sync: Option<SyncFactory>,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -92,7 +143,28 @@ impl Server {
             storage,
             stop: AtomicBool::new(false),
             actions,
+            writer_mutex: Mutex::new(()),
         });
+        let sync_thread = match sync {
+            Some(factory) => {
+                let state = Arc::clone(&state);
+                let handle = thread::Builder::new()
+                    .name("sup-sync".into())
+                    .spawn(move || {
+                        let mut runtime = factory();
+                        while !state.stop.load(Ordering::Relaxed) {
+                            let _ =
+                                runtime.sync_once(&state.db, &state.writer_mutex, claims::now_ms());
+                            if state.stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            thread::park_timeout(POLL);
+                        }
+                    })?;
+                Some(handle)
+            }
+            None => None,
+        };
         let thread = {
             let state = Arc::clone(&state);
             thread::Builder::new()
@@ -103,6 +175,7 @@ impl Server {
             addr,
             state,
             thread: Some(thread),
+            sync_thread,
         })
     }
 
@@ -124,6 +197,10 @@ impl Server {
     }
 
     fn join(&mut self) -> io::Result<()> {
+        if let Some(sync_thread) = self.sync_thread.take() {
+            sync_thread.thread().unpark();
+            let _ = sync_thread.join();
+        }
         self.thread.take().map_or(Ok(()), |thread| {
             thread
                 .join()
@@ -295,9 +372,15 @@ fn reply(
             .actions
             .as_ref()
             .map_or("local", actions::Actions::actor);
-        return crate::hosted_repo::reply(route, &state.db, actor, request, params, || {
-            request.body(stream, buffered)
-        });
+        return crate::hosted_repo::reply(
+            route,
+            &state.db,
+            Some(&state.writer_mutex),
+            actor,
+            request,
+            params,
+            || request.body(stream, buffered),
+        );
     }
     let page = match route {
         Next | Incidents | Claims | Actions | Reviews | ReviewDrafts => Some(Page::parse(&params)?),
@@ -311,10 +394,33 @@ fn reply(
         }
     };
     let value = match route {
-        Trunk => views::trunk(),
-        Next => views::next(page.map(|page| page.limit)),
-        Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
-        Incidents => views::incidents(),
+        Trunk => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            views::trunk_from_store(Some(&store))
+        }
+        Next => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            views::next_from_store(
+                Some(&store),
+                page.as_ref().map(|page| page.limit),
+                page.as_ref().and_then(|page| page.cursor.as_deref()),
+            )
+        }
+        Why => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            views::why_from_store(
+                Some(&store),
+                &decode(path.trim_start_matches("/api/v1/why/"))?,
+            )
+        }
+        Incidents => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            views::incidents_from_store(
+                Some(&store),
+                page.as_ref().map(|page| page.limit),
+                page.as_ref().and_then(|page| page.cursor.as_deref()),
+            )
+        }
         Doctor => views::doctor(
             SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
             Ok(&state.storage),
@@ -364,8 +470,7 @@ fn reply(
         SaveReviewDraft => {
             let draft = parse_review_draft(&request.body(stream, buffered)?)
                 .map_err(|_| Fault::bad_request("invalid review draft"))?;
-            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
-            store.save_review_draft(&draft).map_err(Fault::store)?;
+            state.with_writer(|store| store.save_review_draft(&draft).map_err(Fault::store))?;
             views::envelope("reviews draft save", true, review_draft_json(&draft))
         }
         DeleteReviewDraft => {
@@ -373,8 +478,9 @@ fn reply(
                 .get("id")
                 .filter(|id| !id.trim().is_empty())
                 .ok_or_else(|| Fault::bad_request("review draft id is required"))?;
-            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
-            if !store.delete_review_draft(id).map_err(Fault::store)? {
+            let deleted =
+                state.with_writer(|store| store.delete_review_draft(id).map_err(Fault::store))?;
+            if !deleted {
                 return Err(Fault::new(404, "not_found", "unknown review draft"));
             }
             views::envelope(
