@@ -19,6 +19,42 @@ jobs:
     runs-on: ${{ inputs.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Add Windows Defender exclusions
+        if: inputs.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command Add-MpPreference -ErrorAction SilentlyContinue)) {
+            Write-Host "::warning::Windows Defender cmdlet Add-MpPreference is unavailable; skipping exclusions."
+            exit 0
+          }
+          $cargoHome = if ($env:CARGO_HOME) {
+            $env:CARGO_HOME
+          } elseif ($env:USERPROFILE) {
+            Join-Path $env:USERPROFILE ".cargo"
+          } else {
+            $null
+          }
+          $workspaceTarget = if ($env:GITHUB_WORKSPACE) {
+            Join-Path $env:GITHUB_WORKSPACE "target"
+          } else {
+            $null
+          }
+          $paths = @(
+            $env:GITHUB_WORKSPACE
+            $cargoHome
+            $workspaceTarget
+            $env:CARGO_TARGET_DIR
+            $env:TEMP
+            $env:RUNNER_TEMP
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          if ($paths.Count -eq 0) {
+            exit 0
+          }
+          try {
+            Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+          } catch {
+            Write-Host "::warning::Failed to add Windows Defender exclusions: $($_.Exception.Message)"
+          }
       - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
