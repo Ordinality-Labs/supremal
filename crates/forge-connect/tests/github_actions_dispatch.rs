@@ -430,6 +430,10 @@ fn sample_request(action_id: &str, grant_id: Option<&str>) -> WorkflowDispatchRe
         grant_id: grant_id.map(str::to_owned),
         now_ms: NOW,
         policy_allowed: true,
+        spending_job_id: None,
+        predicted_wait_secs: None,
+        predicted_run_secs: None,
+        predicted_cost_micro_usd: None,
     }
 }
 
@@ -494,6 +498,7 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
                 conclusion: Some("success".into()),
                 runner_name: Some("ord-local-01".into()),
                 labels: vec!["self-hosted".into(), "ord-local".into()],
+                created_at_ms: Some(NOW + 1_000),
                 started_at_ms: Some(NOW + 5_000),
                 completed_at_ms: Some(NOW + 95_000),
             },
@@ -504,6 +509,7 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
                 conclusion: Some("success".into()),
                 runner_name: Some("GitHub Actions 4".into()),
                 labels: vec!["ubuntu-latest".into()],
+                created_at_ms: Some(NOW + 1_000),
                 started_at_ms: Some(NOW + 5_000),
                 completed_at_ms: Some(NOW + 25_000),
             },
@@ -514,6 +520,7 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
                 conclusion: Some("success".into()),
                 runner_name: Some("GitHub Actions 7".into()),
                 labels: vec!["ubuntu-latest".into()],
+                created_at_ms: Some(NOW + 1_000),
                 started_at_ms: Some(NOW + 5_000),
                 completed_at_ms: Some(NOW + 20_000),
             },
@@ -675,6 +682,7 @@ fn cancelling_superseded_runs_stops_older_work_and_records_minutes_used() {
                 conclusion: Some("cancelled".into()),
                 runner_name: Some("ord-local-01".into()),
                 labels: vec!["ord-local".into()],
+                created_at_ms: Some(NOW + 2_000),
                 started_at_ms: Some(NOW + 10_000),
                 completed_at_ms: Some(NOW + 75_000),
             },
@@ -685,6 +693,7 @@ fn cancelling_superseded_runs_stops_older_work_and_records_minutes_used() {
                 conclusion: Some("cancelled".into()),
                 runner_name: Some("GitHub Actions 2".into()),
                 labels: vec!["ubuntu-latest".into()],
+                created_at_ms: Some(NOW + 3_000),
                 started_at_ms: Some(NOW + 10_000),
                 completed_at_ms: Some(NOW + 70_000),
             },
@@ -922,6 +931,7 @@ fn replaying_confirmed_dispatch_preserves_completed_status_and_minutes() {
             conclusion: Some("success".into()),
             runner_name: Some("ord-local-01".into()),
             labels: vec!["ord-local".into()],
+            created_at_ms: Some(NOW + 1_000),
             started_at_ms: Some(NOW + 5_000),
             completed_at_ms: Some(NOW + 125_000),
         }],
@@ -996,6 +1006,7 @@ fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
             conclusion: Some("success".into()),
             runner_name: Some("ord-local-01".into()),
             labels: vec!["ord-local".into()],
+            created_at_ms: Some(NOW + 100),
             started_at_ms: Some(NOW + 1_000),
             completed_at_ms: Some(NOW + 61_000),
         }],
@@ -1024,4 +1035,197 @@ fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
         assert_eq!(followed.record.github_run_id, Some(9001));
         assert_eq!(followed.bound_results.len(), 1);
     }
+}
+
+#[test]
+fn dispatch_follow_and_cancel_record_predicted_and_actual_telemetry_and_enrich_checks() {
+    use forge_connect::CheckEntry;
+    use forge_connect::github_actions::{
+        populate_check_runner_labels_from_store, resolve_check_runner_labels_on_demand,
+    };
+
+    let mut temp = TempStore::new("telemetry-and-enrichment");
+    create_grant(
+        &mut temp.store,
+        "grant-telemetry",
+        vec![ActionKind::DispatchJob, ActionKind::CancelJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9501)));
+    transport.set_run_progression(
+        9501,
+        vec![WorkflowRunSummary {
+            id: 9501,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 1,
+            created_at_ms: NOW,
+            started_at_ms: Some(NOW + 6_000),
+            updated_at_ms: Some(NOW + 96_000),
+        }],
+    );
+    transport.set_jobs(
+        9501,
+        vec![WorkflowJobSummary {
+            id: 601,
+            name: "check (linux)".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            runner_name: Some("ord-local-01".into()),
+            labels: vec!["self-hosted".into(), "ord-local".into()],
+            created_at_ms: Some(NOW + 1_000),
+            started_at_ms: Some(NOW + 11_000),
+            completed_at_ms: Some(NOW + 101_000),
+        }],
+    );
+
+    let mut req = sample_request("dispatch-telemetry-1", Some("grant-telemetry"));
+    req.spending_job_id = Some("spend-job-42".into());
+    req.predicted_wait_secs = Some(8);
+    req.predicted_run_secs = Some(95);
+    req.predicted_cost_micro_usd = Some(12_000);
+
+    let policy = EvidenceBindingPolicy {
+        workflow_digest: WORKFLOW_DIGEST.into(),
+        base_sha: BASE_SHA.into(),
+        reporter: GITHUB_ACTIONS_REPORTER.into(),
+        reporter_trust: ReporterTrust::Trusted,
+        required_checks: vec!["check (linux)".into()],
+    };
+
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let outcome = dispatcher.dispatch(&req).unwrap();
+        assert_eq!(
+            outcome.record.spending_job_id.as_deref(),
+            Some("spend-job-42")
+        );
+        assert_eq!(outcome.record.price_per_min_micro_usd, Some(6_000));
+        assert_eq!(outcome.record.predicted_wait_secs, Some(8));
+        assert_eq!(outcome.record.predicted_run_secs, Some(95));
+        assert_eq!(outcome.record.predicted_cost_micro_usd, Some(12_000));
+
+        let followed = dispatcher
+            .follow_and_bind("dispatch-telemetry-1", &policy, 2, NOW + 110_000)
+            .unwrap();
+        // 1 job waited 10s (11_000 - 1_000), ran 90s -> 2 billable minutes * 6_000 = 12_000 micro-USD.
+        assert_eq!(followed.actual_wait_secs, Some(10));
+        assert_eq!(followed.duration_secs, 90);
+        assert_eq!(followed.minutes_used, 2);
+        assert_eq!(followed.actual_cost_micro_usd, Some(12_000));
+        assert_eq!(followed.record.actual_wait_secs, Some(10));
+        assert_eq!(followed.record.actual_cost_micro_usd, Some(12_000));
+        assert_eq!(
+            followed.record.spending_job_id.as_deref(),
+            Some("spend-job-42")
+        );
+    }
+
+    // Local store enrichment populates runner_labels with zero REST calls.
+    let mut local_checks = vec![CheckEntry {
+        name: "check (linux)".into(),
+        title: None,
+        status: Some("COMPLETED".into()),
+        conclusion: Some("SUCCESS".into()),
+        submitted_at: Some("2026-12-30T01:00:00Z".into()),
+        started_at: Some("2026-12-30T01:00:10Z".into()),
+        completed_at: Some("2026-12-30T01:01:40Z".into()),
+        runner_labels: Vec::new(),
+    }];
+    let enriched =
+        populate_check_runner_labels_from_store(&temp.store, REPO, HEAD_SHA, &mut local_checks)
+            .unwrap();
+    assert_eq!(enriched, 1);
+    assert_eq!(local_checks[0].runner_labels, vec!["ord-local".to_owned()]);
+
+    // On-demand REST lookup resolves full job labels only when explicitly invoked.
+    let mut rest_checks = vec![CheckEntry {
+        name: "check (linux)".into(),
+        title: None,
+        status: Some("COMPLETED".into()),
+        conclusion: Some("SUCCESS".into()),
+        submitted_at: None,
+        started_at: None,
+        completed_at: None,
+        runner_labels: Vec::new(),
+    }];
+    let rest_enriched =
+        resolve_check_runner_labels_on_demand(&transport, REPO, 9501, &mut rest_checks).unwrap();
+    assert_eq!(rest_enriched, 1);
+    assert_eq!(
+        rest_checks[0].runner_labels,
+        vec!["self-hosted".to_owned(), "ord-local".to_owned()]
+    );
+
+    // Superseded cancellation also persists actual_wait_secs and actual_cost_micro_usd.
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9502)));
+    transport.set_run_progression(
+        9502,
+        vec![WorkflowRunSummary {
+            id: 9502,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("cancelled".into()),
+            run_attempt: 1,
+            created_at_ms: NOW,
+            started_at_ms: Some(NOW + 7_000),
+            updated_at_ms: Some(NOW + 72_000),
+        }],
+    );
+    transport.set_jobs(
+        9502,
+        vec![WorkflowJobSummary {
+            id: 602,
+            name: "check (linux)".into(),
+            status: "completed".into(),
+            conclusion: Some("cancelled".into()),
+            runner_name: Some("ord-local-01".into()),
+            labels: vec!["ord-local".into()],
+            created_at_ms: Some(NOW + 2_000),
+            started_at_ms: Some(NOW + 7_000),
+            completed_at_ms: Some(NOW + 72_000),
+        }],
+    );
+    let mut cancel_req = sample_request("dispatch-telemetry-cancel", Some("grant-telemetry"));
+    cancel_req.target_ref = "refs/heads/cancel-telemetry".into();
+    transport
+        .ref_shas
+        .lock()
+        .unwrap()
+        .insert("refs/heads/cancel-telemetry".into(), HEAD_SHA.into());
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&cancel_req).unwrap();
+        transport
+            .ref_shas
+            .lock()
+            .unwrap()
+            .insert("refs/heads/cancel-telemetry".into(), NEW_SHA.into());
+        let cancelled = dispatcher
+            .cancel_superseded(
+                REPO,
+                "refs/heads/cancel-telemetry",
+                NEW_SHA,
+                &actors(),
+                Some("grant-telemetry"),
+                NOW + 80_000,
+            )
+            .unwrap();
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].actual_wait_secs, Some(5));
+        assert_eq!(cancelled[0].duration_secs, 65);
+        assert_eq!(cancelled[0].minutes_used, 2);
+        assert_eq!(cancelled[0].actual_cost_micro_usd, Some(12_000));
+    }
+    let stored_cancel = temp
+        .store
+        .get_dispatched_run("dispatch-telemetry-cancel")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_cancel.actual_wait_secs, Some(5));
+    assert_eq!(stored_cancel.actual_cost_micro_usd, Some(12_000));
 }

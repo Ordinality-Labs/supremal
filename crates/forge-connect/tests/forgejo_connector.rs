@@ -434,8 +434,10 @@ fn revisions_keep_force_pushed_heads_and_distinguish_ancestors() {
             title: None,
             status: Some("success".to_owned()),
             conclusion: None,
+            submitted_at: None,
             started_at: None,
             completed_at: None,
+            runner_labels: Vec::new(),
         }],
         checks_complete: true,
     };

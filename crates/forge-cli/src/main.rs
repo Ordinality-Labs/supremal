@@ -71,6 +71,9 @@ fn main() -> ExitCode {
         "reproduce" => return reproduce::run(&args[1..]),
         "reviews" => return review::run(&args[1..]),
         "route-sim" => return routing::run(&args[1..]),
+        "report" if args.get(1).is_some_and(|sub| sub == "routing") => {
+            return routing::run_report(&args[2..]);
+        }
         "runner" => return runner::run(&args[1..]),
         _ => {}
     }

@@ -627,8 +627,10 @@ pub struct CheckEntry {
     pub title: Option<String>,
     pub status: Option<String>,
     pub conclusion: Option<String>,
+    pub submitted_at: Option<String>,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+    pub runner_labels: Vec<String>,
 }
 
 /// A single revision (commit) of a proposal. Replaced revisions are kept with

@@ -24,6 +24,7 @@ use crate::action::{
 };
 use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate};
 use crate::github::GhCliTransport;
+use crate::model::CheckEntry;
 
 /// Default GitHub Actions reporter identity (GitHub Actions App ID 15368).
 pub const GITHUB_ACTIONS_REPORTER: &str = "github-app:15368";
@@ -62,6 +63,7 @@ pub struct WorkflowJobSummary {
     pub conclusion: Option<String>,
     pub runner_name: Option<String>,
     pub labels: Vec<String>,
+    pub created_at_ms: Option<i64>,
     pub started_at_ms: Option<i64>,
     pub completed_at_ms: Option<i64>,
 }
@@ -416,6 +418,10 @@ pub struct WorkflowDispatchRequest {
     pub grant_id: Option<String>,
     pub now_ms: i64,
     pub policy_allowed: bool,
+    pub spending_job_id: Option<String>,
+    pub predicted_wait_secs: Option<u64>,
+    pub predicted_run_secs: Option<u64>,
+    pub predicted_cost_micro_usd: Option<u64>,
 }
 
 /// Result of dispatching a workflow through the action pipeline.
@@ -449,6 +455,8 @@ pub struct FollowedRunOutcome {
     pub runner_verified: bool,
     pub duration_secs: u64,
     pub minutes_used: u64,
+    pub actual_wait_secs: Option<u64>,
+    pub actual_cost_micro_usd: Option<u64>,
     pub record: DispatchedRunRecord,
 }
 
@@ -459,6 +467,8 @@ pub struct CancelledRunOutcome {
     pub action: ActionRecord,
     pub duration_secs: u64,
     pub minutes_used: u64,
+    pub actual_wait_secs: Option<u64>,
+    pub actual_cost_micro_usd: Option<u64>,
 }
 
 /// Errors from GitHub Actions dispatch, follow, or cancellation.
@@ -765,6 +775,21 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             if prev.github_run_id.is_none() {
                 prev.github_run_id = run_id;
             }
+            if prev.spending_job_id.is_none() {
+                prev.spending_job_id = request.spending_job_id.clone();
+            }
+            if prev.price_per_min_micro_usd.is_none() {
+                prev.price_per_min_micro_usd = Some(chosen.price_per_min_micro_usd);
+            }
+            if prev.predicted_wait_secs.is_none() {
+                prev.predicted_wait_secs = request.predicted_wait_secs;
+            }
+            if prev.predicted_run_secs.is_none() {
+                prev.predicted_run_secs = request.predicted_run_secs;
+            }
+            if prev.predicted_cost_micro_usd.is_none() {
+                prev.predicted_cost_micro_usd = request.predicted_cost_micro_usd;
+            }
             if prev.status == "unconfirmed" && parsed_state == Some(ActionState::Confirmed) {
                 prev.status = "dispatched".to_owned();
                 prev.updated_at_ms = request.now_ms;
@@ -788,6 +813,13 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 minutes_used: 0,
                 created_at_ms: dispatch_window_start_ms,
                 updated_at_ms: request.now_ms,
+                spending_job_id: request.spending_job_id.clone(),
+                price_per_min_micro_usd: Some(chosen.price_per_min_micro_usd),
+                predicted_wait_secs: request.predicted_wait_secs,
+                predicted_run_secs: request.predicted_run_secs,
+                predicted_cost_micro_usd: request.predicted_cost_micro_usd,
+                actual_wait_secs: None,
+                actual_cost_micro_usd: None,
             }
         };
         if matches!(
@@ -873,7 +905,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         }
 
         let jobs = self.transport.list_run_jobs(&record.repository, run_id)?;
-        let (duration_secs, minutes_used) = compute_run_usage(&latest_run, &jobs);
+        let usage = compute_run_usage(&latest_run, &jobs, record.price_per_min_micro_usd);
 
         let observed_names: Vec<String> = jobs.iter().map(|j| j.name.clone()).collect();
         let required_checks =
@@ -930,8 +962,10 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             "completed".to_owned()
         };
         record.conclusion = latest_run.conclusion.clone();
-        record.duration_secs = duration_secs;
-        record.minutes_used = minutes_used;
+        record.duration_secs = usage.duration_secs;
+        record.minutes_used = usage.minutes_used;
+        record.actual_wait_secs = usage.actual_wait_secs;
+        record.actual_cost_micro_usd = usage.actual_cost_micro_usd;
         record.updated_at_ms = now_ms;
         self.store.upsert_dispatched_run(&record)?;
 
@@ -941,8 +975,10 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             bound_results,
             required_checks,
             runner_verified,
-            duration_secs,
-            minutes_used,
+            duration_secs: usage.duration_secs,
+            minutes_used: usage.minutes_used,
+            actual_wait_secs: usage.actual_wait_secs,
+            actual_cost_micro_usd: usage.actual_cost_micro_usd,
             record,
         })
     }
@@ -1020,71 +1056,75 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 })
             })?;
 
-            let (duration_secs, minutes_used) =
-                if ActionState::parse(&action.state) == Some(ActionState::Confirmed) {
-                    let run = self.transport.get_workflow_run(repository, run_id)?;
-                    let jobs = self.transport.list_run_jobs(repository, run_id)?;
-                    let (secs, mins) = compute_run_usage(&run, &jobs);
-                    if run.status == "completed" && run.conclusion.as_deref() == Some("cancelled") {
-                        self.store.record_run_cancellation(
-                            run_id,
-                            current_revision,
-                            secs,
-                            mins,
-                            now_ms,
-                        )?;
-                    } else if let Some(mut rec) = active_records
-                        .iter()
-                        .find(|r| r.github_run_id == Some(run_id))
-                        .cloned()
-                    {
-                        if run.status == "completed" {
-                            rec.status = "completed".to_owned();
-                            rec.conclusion = run.conclusion.clone();
-                        } else {
-                            rec.status = "cancelling".to_owned();
-                            rec.superseded_by = Some(current_revision.to_owned());
-                        }
-                        rec.duration_secs = secs;
-                        rec.minutes_used = mins;
+            let matching_rec = active_records
+                .iter()
+                .find(|r| r.github_run_id == Some(run_id));
+            let rate = matching_rec.and_then(|r| r.price_per_min_micro_usd);
+
+            let usage = if ActionState::parse(&action.state) == Some(ActionState::Confirmed) {
+                let run = self.transport.get_workflow_run(repository, run_id)?;
+                let jobs = self.transport.list_run_jobs(repository, run_id)?;
+                let usage = compute_run_usage(&run, &jobs, rate);
+                if run.status == "completed" && run.conclusion.as_deref() == Some("cancelled") {
+                    self.store.record_run_cancellation_with_telemetry(
+                        run_id,
+                        current_revision,
+                        usage.duration_secs,
+                        usage.minutes_used,
+                        usage.actual_wait_secs,
+                        usage.actual_cost_micro_usd,
+                        now_ms,
+                    )?;
+                } else if let Some(mut rec) = matching_rec.cloned() {
+                    if run.status == "completed" {
+                        rec.status = "completed".to_owned();
+                        rec.conclusion = run.conclusion.clone();
+                    } else {
+                        rec.status = "cancelling".to_owned();
+                        rec.superseded_by = Some(current_revision.to_owned());
+                    }
+                    rec.duration_secs = usage.duration_secs;
+                    rec.minutes_used = usage.minutes_used;
+                    rec.actual_wait_secs = usage.actual_wait_secs;
+                    rec.actual_cost_micro_usd = usage.actual_cost_micro_usd;
+                    rec.updated_at_ms = now_ms;
+                    self.store.upsert_dispatched_run(&rec)?;
+                }
+                usage
+            } else if let Ok(run) = self.transport.get_workflow_run(repository, run_id) {
+                // If the run already finished before cancellation took effect, record
+                // its true terminal outcome and final job usage so it does not stay active.
+                // If listing jobs fails, leave the run active so a later pass records
+                // accurate job-level usage instead of falling back to workflow elapsed time.
+                if run.status == "completed"
+                    && let Ok(jobs) = self.transport.list_run_jobs(repository, run_id)
+                {
+                    let usage = compute_run_usage(&run, &jobs, rate);
+                    if let Some(mut rec) = matching_rec.cloned() {
+                        rec.status = "completed".to_owned();
+                        rec.conclusion = run.conclusion.clone();
+                        rec.duration_secs = usage.duration_secs;
+                        rec.minutes_used = usage.minutes_used;
+                        rec.actual_wait_secs = usage.actual_wait_secs;
+                        rec.actual_cost_micro_usd = usage.actual_cost_micro_usd;
                         rec.updated_at_ms = now_ms;
                         self.store.upsert_dispatched_run(&rec)?;
                     }
-                    (secs, mins)
-                } else if let Ok(run) = self.transport.get_workflow_run(repository, run_id) {
-                    // If the run already finished before cancellation took effect, record
-                    // its true terminal outcome and final job usage so it does not stay active.
-                    // If listing jobs fails, leave the run active so a later pass records
-                    // accurate job-level usage instead of falling back to workflow elapsed time.
-                    if run.status == "completed"
-                        && let Ok(jobs) = self.transport.list_run_jobs(repository, run_id)
-                    {
-                        let (secs, mins) = compute_run_usage(&run, &jobs);
-                        if let Some(mut rec) = active_records
-                            .iter()
-                            .find(|r| r.github_run_id == Some(run_id))
-                            .cloned()
-                        {
-                            rec.status = "completed".to_owned();
-                            rec.conclusion = run.conclusion.clone();
-                            rec.duration_secs = secs;
-                            rec.minutes_used = mins;
-                            rec.updated_at_ms = now_ms;
-                            self.store.upsert_dispatched_run(&rec)?;
-                        }
-                        (secs, mins)
-                    } else {
-                        (0, 0)
-                    }
+                    usage
                 } else {
-                    (0, 0)
-                };
+                    RunUsage::default()
+                }
+            } else {
+                RunUsage::default()
+            };
 
             outcomes.push(CancelledRunOutcome {
                 run_id,
                 action,
-                duration_secs,
-                minutes_used,
+                duration_secs: usage.duration_secs,
+                minutes_used: usage.minutes_used,
+                actual_wait_secs: usage.actual_wait_secs,
+                actual_cost_micro_usd: usage.actual_cost_micro_usd,
             });
         }
 
@@ -1206,10 +1246,25 @@ fn find_dispatched_run<T: GitHubActionsTransport>(
         .max_by_key(|run| (run.created_at_ms, run.id)))
 }
 
-fn compute_run_usage(run: &WorkflowRunSummary, jobs: &[WorkflowJobSummary]) -> (u64, u64) {
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RunUsage {
+    duration_secs: u64,
+    minutes_used: u64,
+    actual_wait_secs: Option<u64>,
+    actual_cost_micro_usd: Option<u64>,
+}
+
+fn compute_run_usage(
+    run: &WorkflowRunSummary,
+    jobs: &[WorkflowJobSummary],
+    price_per_min_micro_usd: Option<u64>,
+) -> RunUsage {
     let mut total_secs = 0u64;
     let mut total_mins = 0u64;
     let mut any_job_timed = false;
+    let mut total_wait_ms = 0u64;
+    let mut any_job_waited = false;
+
     for job in jobs {
         if job.started_at_ms.is_some() && job.completed_at_ms.is_some() {
             any_job_timed = true;
@@ -1217,12 +1272,91 @@ fn compute_run_usage(run: &WorkflowRunSummary, jobs: &[WorkflowJobSummary]) -> (
             total_secs = total_secs.saturating_add(secs);
             total_mins = total_mins.saturating_add(mins);
         }
+        let created = job
+            .created_at_ms
+            .or_else(|| (run.created_at_ms > 0).then_some(run.created_at_ms));
+        if let (Some(created_ms), Some(started_ms)) = (created, job.started_at_ms) {
+            any_job_waited = true;
+            let wait_ms = u64::try_from(started_ms.saturating_sub(created_ms).max(0)).unwrap_or(0);
+            total_wait_ms = total_wait_ms.saturating_add(wait_ms);
+        }
     }
-    if any_job_timed {
+
+    let (duration_secs, minutes_used) = if any_job_timed {
         (total_secs, total_mins)
     } else {
         billable_usage_from_ms(run.started_at_ms, run.updated_at_ms)
+    };
+
+    let actual_wait_secs = if any_job_waited {
+        Some(total_wait_ms / 1_000)
+    } else if run.created_at_ms > 0 {
+        run.started_at_ms.map(|started_ms| {
+            u64::try_from(started_ms.saturating_sub(run.created_at_ms).max(0)).unwrap_or(0) / 1_000
+        })
+    } else {
+        None
+    };
+
+    let actual_cost_micro_usd =
+        price_per_min_micro_usd.map(|rate| minutes_used.saturating_mul(rate));
+
+    RunUsage {
+        duration_secs,
+        minutes_used,
+        actual_wait_secs,
+        actual_cost_micro_usd,
     }
+}
+
+/// Populate `CheckEntry.runner_labels` from local `dispatched_runs` metadata without
+/// making any GitHub REST API calls.
+pub fn populate_check_runner_labels_from_store(
+    store: &SqliteStore,
+    repository: &str,
+    head_sha: &str,
+    checks: &mut [CheckEntry],
+) -> Result<usize, StoreError> {
+    let labels = store.dispatched_runner_labels_for_commit(repository, head_sha)?;
+    if labels.is_empty() {
+        return Ok(0);
+    }
+    let mut updated = 0usize;
+    for check in checks {
+        if check.runner_labels.is_empty() {
+            check.runner_labels = labels.clone();
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
+/// Optional on-demand REST lookup to populate `CheckEntry.runner_labels` from
+/// GitHub Actions job summaries for a specific workflow run.
+///
+/// Callers should invoke this only on demand (never inside the steady-state GraphQL
+/// polling loop) so `RateBudget` remains protected.
+pub fn resolve_check_runner_labels_on_demand<T: GitHubActionsTransport>(
+    transport: &T,
+    repository: &str,
+    run_id: u64,
+    checks: &mut [CheckEntry],
+) -> Result<usize, TransportError> {
+    let jobs = transport.list_run_jobs(repository, run_id)?;
+    let mut updated = 0usize;
+    for check in checks {
+        if !check.runner_labels.is_empty() {
+            continue;
+        }
+        if let Some(job) = jobs
+            .iter()
+            .find(|job| job.name == check.name && !job.labels.is_empty())
+        {
+            check.runner_labels = job.labels.clone();
+            updated += 1;
+        }
+    }
+    Ok(updated)
 }
 
 fn validate_repo(repo: &str) -> Result<(), TransportError> {
@@ -1309,6 +1443,7 @@ fn parse_workflow_job(value: &Value) -> Result<WorkflowJobSummary, TransportErro
                 .collect()
         })
         .unwrap_or_default();
+    let created_at_ms = value["created_at"].as_str().and_then(parse_iso8601_ms);
     let started_at_ms = value["started_at"].as_str().and_then(parse_iso8601_ms);
     let completed_at_ms = value["completed_at"].as_str().and_then(parse_iso8601_ms);
     Ok(WorkflowJobSummary {
@@ -1318,6 +1453,7 @@ fn parse_workflow_job(value: &Value) -> Result<WorkflowJobSummary, TransportErro
         conclusion,
         runner_name,
         labels,
+        created_at_ms,
         started_at_ms,
         completed_at_ms,
     })

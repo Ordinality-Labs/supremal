@@ -1057,8 +1057,10 @@ fn check(raw: &Value, fallback_name: Option<&str>) -> Option<CheckEntry> {
         title: None,
         status: Some(status.into()),
         conclusion: conclusion.map(str::to_owned),
+        submitted_at: owned_field(raw, "created_at"),
         started_at: owned_field(raw, "started_at"),
         completed_at: owned_field(raw, "finished_at"),
+        runner_labels: Vec::new(),
     })
 }
 

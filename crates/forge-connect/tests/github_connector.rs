@@ -399,8 +399,10 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
             title: None,
             status: Some("COMPLETED".to_owned()),
             conclusion: Some("FAILURE".to_owned()),
+            submitted_at: None,
             started_at: None,
             completed_at: None,
+            runner_labels: Vec::new(),
         }],
         checks_complete: true,
     }];
@@ -416,8 +418,10 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
                 title: None,
                 status: Some("COMPLETED".to_owned()),
                 conclusion: Some("SUCCESS".to_owned()),
+                submitted_at: None,
                 started_at: None,
                 completed_at: None,
+                runner_labels: Vec::new(),
             }],
             checks_complete: true,
         },
@@ -1172,4 +1176,84 @@ fn steady_state_background_polling_stays_above_reserve_floors() {
     assert_eq!(budget.remaining_budget(), 640);
     assert!(budget.can_spend_for(1, RequestPriority::Background, 3_540_000));
     assert!(budget.can_spend_for(1, RequestPriority::History, 3_540_000));
+}
+
+#[test]
+fn graphql_check_sync_captures_created_at_for_check_runs_and_status_contexts() {
+    let response = serde_json::json!({
+        "data": {
+            "rateLimit": { "cost": 1, "remaining": 4999, "limit": 5000, "resetAt": "2026-12-30T02:00:00Z" },
+            "repository": {
+                "ref": {
+                    "target": {
+                        "oid": "abc123def",
+                        "committedDate": "2026-12-30T01:00:00Z",
+                        "statusCheckRollup": {
+                            "contexts": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": [
+                                    {
+                                        "__typename": "CheckRun",
+                                        "name": "check (linux)",
+                                        "title": "Build and test",
+                                        "status": "COMPLETED",
+                                        "conclusion": "SUCCESS",
+                                        "createdAt": "2026-12-30T01:00:05Z",
+                                        "startedAt": "2026-12-30T01:00:15Z",
+                                        "completedAt": "2026-12-30T01:02:00Z"
+                                    },
+                                    {
+                                        "__typename": "StatusContext",
+                                        "context": "ci/external",
+                                        "state": "SUCCESS",
+                                        "createdAt": "2026-12-30T01:00:08Z"
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(response)]),
+        RateBudget::default_at(0),
+    );
+    let outcome = connector.fetch_trunk_tip("Ordinality-Labs", "ordinality", "main", 1_000);
+    let FetchOutcome::Complete { value: tip, .. } = outcome else {
+        panic!("expected Complete outcome, got {outcome:?}");
+    };
+    let queries = connector.into_inner().queries;
+    assert_eq!(queries.len(), 1);
+    let query = &queries[0];
+    assert!(
+        query.contains(
+            "... on CheckRun{name title status conclusion createdAt startedAt completedAt}"
+        ),
+        "expected CheckRun createdAt in query: {query}"
+    );
+    assert!(
+        query.contains("... on StatusContext{context state createdAt}"),
+        "expected StatusContext createdAt in query: {query}"
+    );
+    assert_eq!(tip.checks.len(), 2);
+    assert_eq!(tip.checks[0].name, "check (linux)");
+    assert_eq!(
+        tip.checks[0].submitted_at.as_deref(),
+        Some("2026-12-30T01:00:05Z")
+    );
+    assert_eq!(
+        tip.checks[0].started_at.as_deref(),
+        Some("2026-12-30T01:00:15Z")
+    );
+    assert!(tip.checks[0].runner_labels.is_empty());
+    assert_eq!(tip.checks[1].name, "ci/external");
+    assert_eq!(
+        tip.checks[1].submitted_at.as_deref(),
+        Some("2026-12-30T01:00:08Z")
+    );
+    assert!(tip.checks[1].runner_labels.is_empty());
 }

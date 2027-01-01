@@ -980,13 +980,16 @@ fn extend_revisions(
 }
 
 fn check(v: &Value) -> Option<CheckEntry> {
+    let created_at = field(v, "created_at");
     Some(CheckEntry {
         name: field(v, "context")?,
         title: field(v, "description"),
         status: Some(field(v, "status")?),
         conclusion: None,
-        started_at: field(v, "created_at"),
+        submitted_at: created_at.clone(),
+        started_at: created_at,
         completed_at: None,
+        runner_labels: Vec::new(),
     })
 }
 

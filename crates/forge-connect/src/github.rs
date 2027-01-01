@@ -2265,6 +2265,10 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) {
                 .map(ToOwned::to_owned),
             status,
             conclusion,
+            submitted_at: node
+                .get("createdAt")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
             started_at: node
                 .get("startedAt")
                 .and_then(Value::as_str)
@@ -2273,6 +2277,7 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) {
                 .get("completedAt")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            runner_labels: Vec::new(),
         });
     }
 }
@@ -2372,7 +2377,7 @@ fn escape_gql(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name title status conclusion startedAt completedAt} ... on StatusContext{context state}}";
+const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name title status conclusion createdAt startedAt completedAt} ... on StatusContext{context state createdAt}}";
 
 fn trunk_query(owner: &str, repo: &str, branch: &str) -> String {
     format!(

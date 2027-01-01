@@ -8,15 +8,16 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = DISPATCH_TELEMETRY_SCHEMA_VERSION;
 
+pub(crate) const DISPATCH_TELEMETRY_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
 pub(crate) const RATE_BUDGET_SCHEMA_VERSION: u32 = 20;
 pub(crate) const RUNNER_REPORT_SCHEMA_VERSION: u32 = 19;
 pub(crate) const RUNNER_SCHEMA_VERSION: u32 = 18;
-const BUDGET_SCHEMA_VERSION: u32 = 17;
+pub(crate) const BUDGET_SCHEMA_VERSION: u32 = 17;
 pub(crate) const DISPATCH_RUNS_SCHEMA_VERSION: u32 = 16;
 pub(crate) const RESULT_APPLICABILITY_SCHEMA_VERSION: u32 = 15;
 pub(crate) const CI_EVIDENCE_SCHEMA_VERSION: u32 = 14;
@@ -708,6 +709,39 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 );
                 INSERT INTO schema_migrations (version) VALUES (22);
                 PRAGMA user_version = 22;",
+            )?;
+            tx.commit()
+        }
+        DISPATCH_TELEMETRY_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            let mut existing = std::collections::HashSet::new();
+            {
+                let mut stmt = tx.prepare("PRAGMA table_info(dispatched_runs)")?;
+                let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                for col in cols {
+                    existing.insert(col?);
+                }
+            }
+            for (column, definition) in [
+                ("spending_job_id", "TEXT"),
+                ("price_per_min_micro_usd", "INTEGER"),
+                ("predicted_wait_secs", "INTEGER"),
+                ("predicted_run_secs", "INTEGER"),
+                ("predicted_cost_micro_usd", "INTEGER"),
+                ("actual_wait_secs", "INTEGER"),
+                ("actual_cost_micro_usd", "INTEGER"),
+            ] {
+                if !existing.contains(column) {
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE dispatched_runs ADD COLUMN {column} {definition};"
+                    ))?;
+                }
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS dispatched_runs_spending_job
+                     ON dispatched_runs (spending_job_id);
+                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                 PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }
