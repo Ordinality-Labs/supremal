@@ -591,7 +591,7 @@ fn user_checkout_and_hooks_stay_byte_identical_and_hostile_hooks_never_run() {
 
     // 3. Trial merge on the managed mirror.
     let merge = reopened.trial_merge(&commit_a, &commit_b).unwrap();
-    assert!(merge.clean);
+    assert!(merge.result().clean);
 
     // 4. Rehearsal on both the hostile dirty source repo and the managed mirror.
     let source_rehearsal = rehearse(
@@ -665,6 +665,7 @@ fn user_checkout_and_hooks_stay_byte_identical_and_hostile_hooks_never_run() {
         reopened_again
             .trial_merge(&commit_a, &commit_b)
             .unwrap()
+            .result()
             .clean
     );
     let _ = rehearse(
@@ -850,7 +851,13 @@ fn hostile_global_config_child_process() {
         assert!(wt.path().join("hello.txt").exists());
     }
     let reopened = ManagedMirror::ensure_from_local(&data, "repo-global", &source).unwrap();
-    assert!(reopened.trial_merge(&head, &commit_a).unwrap().clean);
+    assert!(
+        reopened
+            .trial_merge(&head, &commit_a)
+            .unwrap()
+            .result()
+            .clean
+    );
     let rehearsal = rehearse(
         &source,
         &head,
