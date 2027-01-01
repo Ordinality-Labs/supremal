@@ -63,6 +63,8 @@ const messages = Object.freeze({
   expand: "Expand",
   beforeImage: "Before",
   afterImage: "After",
+  beforeImageAlt: "Before: {path}",
+  afterImageAlt: "After: {path}",
   noTextChanges: "No text changes.",
   binaryPreview: "Binary file ({bytes} bytes) — preview unavailable",
   reviewer: "Reviewer",
@@ -100,10 +102,15 @@ const messages = Object.freeze({
   daysAgo: "{count}d ago",
   hoursAgo: "{count}h ago",
   minutesAgo: "{count}m ago",
+  inDays: "In {count}d",
+  inHours: "In {count}h",
+  inMinutes: "In {count}m",
+  inSeconds: "In {count}s",
   localAge: "{age} · {time}",
   utcTime: "{time} (UTC)",
   timeDetail: " local time; {utc}",
   bidiControl: "Bidirectional control character {point} ({name})",
+  invisibleControl: "Invisible control character {point} ({name})",
   retry: "Retry",
   offline: "Offline",
   offlineCached: "Showing last-known observations. They may be out of date.",
@@ -174,6 +181,8 @@ const messages = Object.freeze({
   reviewLoadEmpty: "{complete} {detail}",
   utcOn: "UTC time shown.",
   utcOff: "UTC time hidden.",
+  utcSavedOn: "UTC time enabled for views with timestamps.",
+  utcSavedOff: "UTC time disabled for views with timestamps.",
 });
 
 if (typeof module !== "undefined") module.exports = messages;
