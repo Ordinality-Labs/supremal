@@ -6,12 +6,13 @@ pub(crate) mod http;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -26,16 +27,44 @@ use http::{Fault, Request, Result, decode};
 pub use actions::ActionIdentity;
 pub use contract::openapi_document;
 
-const POLL: Duration = Duration::from_millis(50);
+const SSE_POLL: Duration = Duration::from_millis(50);
 const BACKUP_POLL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REQUESTS_PER_CONNECTION: usize = 1000;
 const MAX_CONNECTIONS: usize = 32;
+const MAX_SSE_CONNECTIONS: usize = 8;
+const MAX_JSON_WORKERS: usize = MAX_CONNECTIONS - MAX_SSE_CONNECTIONS;
 const MAX_PAGE: usize = 100;
+
+#[derive(Clone, Copy)]
+struct ServerConfig {
+    backup_poll: Duration,
+    idle_timeout: Duration,
+    max_requests_per_connection: usize,
+    max_json_workers: usize,
+    max_sse_connections: usize,
+    max_queued_connections: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            backup_poll: BACKUP_POLL,
+            idle_timeout: IDLE_TIMEOUT,
+            max_requests_per_connection: MAX_REQUESTS_PER_CONNECTION,
+            max_json_workers: MAX_JSON_WORKERS,
+            max_sse_connections: MAX_SSE_CONNECTIONS,
+            max_queued_connections: MAX_CONNECTIONS,
+        }
+    }
+}
 
 pub struct Server {
     addr: SocketAddr,
     state: Arc<State>,
     thread: Option<JoinHandle<io::Result<()>>>,
+    backup_thread: Option<JoinHandle<()>>,
 }
 
 struct State {
@@ -45,7 +74,248 @@ struct State {
     db: PathBuf,
     storage: StorageConfig,
     stop: AtomicBool,
+    shutdown_lock: Mutex<bool>,
+    shutdown_cv: Condvar,
+    config: ServerConfig,
+    json_pool: Pool<TcpStream>,
+    sse_pool: Pool<SseJob>,
     actions: Option<actions::Actions>,
+}
+
+impl State {
+    fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        {
+            let mut stopped = self
+                .shutdown_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *stopped = true;
+            self.shutdown_cv.notify_all();
+        }
+        self.json_pool.shutdown();
+        self.sse_pool.shutdown();
+    }
+
+    fn wait_for_stop(&self, timeout: Duration) -> bool {
+        if self.stop.load(Ordering::Acquire) {
+            return true;
+        }
+        let guard = self
+            .shutdown_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (stopped, _) = self
+            .shutdown_cv
+            .wait_timeout_while(guard, timeout, |stopped| !*stopped)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *stopped || self.stop.load(Ordering::Acquire)
+    }
+}
+
+struct SseJob {
+    stream: TcpStream,
+    store: SqliteStore,
+    after: i64,
+    end: i64,
+}
+
+struct PoolQueue<T> {
+    queue: VecDeque<T>,
+    closed: bool,
+    active: usize,
+    spawned: usize,
+}
+
+struct Pool<T> {
+    name: &'static str,
+    cap: usize,
+    max_queue: usize,
+    inner: Mutex<PoolQueue<T>>,
+    available: Condvar,
+    space: Condvar,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl<T> Pool<T> {
+    fn new(name: &'static str, cap: usize, max_queue: usize) -> Self {
+        Self {
+            name,
+            cap: cap.max(1),
+            max_queue: max_queue.max(1),
+            inner: Mutex::new(PoolQueue {
+                queue: VecDeque::new(),
+                closed: false,
+                active: 0,
+                spawned: 0,
+            }),
+            available: Condvar::new(),
+            space: Condvar::new(),
+            workers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn submit_blocking<F>(&self, job: T, spawn_worker: F) -> io::Result<bool>
+    where
+        F: FnOnce(&'static str) -> io::Result<JoinHandle<()>>,
+    {
+        let need_spawn = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !guard.closed && guard.queue.len() >= self.max_queue {
+                guard = self
+                    .space
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if guard.closed {
+                return Ok(false);
+            }
+            guard.queue.push_back(job);
+            let need_spawn =
+                guard.active + guard.queue.len() > guard.spawned && guard.spawned < self.cap;
+            if need_spawn {
+                guard.spawned += 1;
+            }
+            need_spawn
+        };
+        if need_spawn {
+            match spawn_worker(self.name) {
+                Ok(handle) => {
+                    self.workers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(handle);
+                }
+                Err(error) => {
+                    let mut guard = self
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.spawned = guard.spawned.saturating_sub(1);
+                    return Err(error);
+                }
+            }
+        }
+        self.available.notify_one();
+        Ok(true)
+    }
+
+    fn try_submit<F>(&self, job: T, spawn_worker: F) -> std::result::Result<(), T>
+    where
+        F: FnOnce(&'static str) -> io::Result<JoinHandle<()>>,
+    {
+        let need_spawn = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.closed || guard.active + guard.queue.len() >= self.cap {
+                return Err(job);
+            }
+            guard.queue.push_back(job);
+            let need_spawn =
+                guard.active + guard.queue.len() > guard.spawned && guard.spawned < self.cap;
+            if need_spawn {
+                guard.spawned += 1;
+            }
+            need_spawn
+        };
+        if need_spawn {
+            match spawn_worker(self.name) {
+                Ok(handle) => {
+                    self.workers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(handle);
+                }
+                Err(_) => {
+                    let mut guard = self
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.spawned = guard.spawned.saturating_sub(1);
+                    if let Some(job) = guard.queue.pop_back() {
+                        return Err(job);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        self.available.notify_one();
+        Ok(())
+    }
+
+    fn pop(&self) -> Option<T> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.queue.is_empty() && !guard.closed {
+            guard = self
+                .available
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if guard.closed {
+            return None;
+        }
+        let job = guard.queue.pop_front()?;
+        guard.active += 1;
+        self.space.notify_one();
+        Some(job)
+    }
+
+    fn finish(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.active = guard.active.saturating_sub(1);
+        self.space.notify_one();
+    }
+
+    fn is_saturated(&self) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !guard.queue.is_empty()
+    }
+
+    fn shutdown(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed = true;
+        guard.queue.clear();
+        self.available.notify_all();
+        self.space.notify_all();
+    }
+
+    fn join(&self) {
+        self.shutdown();
+        let workers = std::mem::take(
+            &mut *self
+                .workers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for worker in workers {
+            let _ = worker.join();
+        }
+    }
+
+    #[cfg(test)]
+    fn spawned_workers(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .spawned
+    }
 }
 
 impl Server {
@@ -64,6 +334,15 @@ impl Server {
     }
 
     fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
+        Self::start_with_config(addr, db, actions, ServerConfig::default())
+    }
+
+    fn start_with_config(
+        addr: SocketAddr,
+        db: &Path,
+        actions: Option<actions::Actions>,
+        config: ServerConfig,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -74,7 +353,6 @@ impl Server {
             StorageConfig::load(&StorageConfig::data_root(Some(db))).map_err(io::Error::other)?;
         let listener = TcpListener::bind(addr)?;
         let addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
         let mut entropy = [0; 32];
         getrandom::fill(&mut entropy).map_err(|err| io::Error::other(err.to_string()))?;
         let token = entropy
@@ -91,18 +369,46 @@ impl Server {
             db: db.to_owned(),
             storage,
             stop: AtomicBool::new(false),
+            shutdown_lock: Mutex::new(false),
+            shutdown_cv: Condvar::new(),
+            config,
+            json_pool: Pool::new(
+                "sup-api-worker",
+                config.max_json_workers,
+                config.max_queued_connections,
+            ),
+            sse_pool: Pool::new(
+                "sup-api-sse",
+                config.max_sse_connections,
+                config.max_sse_connections,
+            ),
             actions,
         });
-        let thread = {
+        let backup_thread = {
             let state = Arc::clone(&state);
             thread::Builder::new()
+                .name("sup-api-backup".into())
+                .spawn(move || backup_loop(&state))?
+        };
+        let thread = {
+            let accept_state = Arc::clone(&state);
+            match thread::Builder::new()
                 .name("sup-api".into())
-                .spawn(move || accept(listener, &state))?
+                .spawn(move || accept(listener, &accept_state))
+            {
+                Ok(thread) => thread,
+                Err(error) => {
+                    state.signal_stop();
+                    let _ = backup_thread.join();
+                    return Err(error);
+                }
+            }
         };
         Ok(Self {
             addr,
             state,
             thread: Some(thread),
+            backup_thread: Some(backup_thread),
         })
     }
 
@@ -119,136 +425,260 @@ impl Server {
     }
 
     pub fn shutdown(mut self) -> io::Result<()> {
-        self.state.stop.store(true, Ordering::Relaxed);
+        self.stop();
         self.join()
     }
 
+    fn stop(&self) {
+        self.state.signal_stop();
+        if self.thread.is_some() {
+            let _ = TcpStream::connect(self.addr);
+        }
+    }
+
     fn join(&mut self) -> io::Result<()> {
-        self.thread.take().map_or(Ok(()), |thread| {
+        let accept_result = self.thread.take().map_or(Ok(()), |thread| {
             thread
                 .join()
                 .map_err(|_| io::Error::other("API server thread panicked"))?
-        })
+        });
+        self.state.signal_stop();
+        self.state.json_pool.join();
+        self.state.sse_pool.join();
+        if let Some(backup) = self.backup_thread.take() {
+            let _ = backup.join();
+        }
+        accept_result
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.state.stop.store(true, Ordering::Relaxed);
+        self.stop();
         let _ = self.join();
     }
 }
 
+fn backup_loop(state: &State) {
+    let data_root = StorageConfig::data_root(Some(&state.db));
+    loop {
+        if state.stop.load(Ordering::Acquire) {
+            break;
+        }
+        if let Ok(Some(backup_state)) = forge_store::backup::BackupState::load_optional(&data_root)
+            && backup_state.is_due(claims::now_ms())
+        {
+            let source = forge_store::export::ExportSource::with_database(
+                data_root.clone(),
+                state.db.clone(),
+            );
+            let _ =
+                forge_store::backup::run_scheduled_backup(&source, claims::now_ms(), false, None);
+        }
+        if state.wait_for_stop(state.config.backup_poll) {
+            break;
+        }
+    }
+}
+
 fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
-    let backup_running = Arc::new(AtomicBool::new(false));
-    let mut last_backup_check: Option<Instant> = None;
     let result = loop {
-        workers.retain(|worker| !worker.is_finished());
-        if state.stop.load(Ordering::Relaxed) {
+        if state.stop.load(Ordering::Acquire) {
             break Ok(());
         }
-        if !backup_running.load(Ordering::Relaxed)
-            && last_backup_check.is_none_or(|t| t.elapsed() >= BACKUP_POLL)
-        {
-            last_backup_check = Some(Instant::now());
-            let data_root = StorageConfig::data_root(Some(&state.db));
-            if let Ok(Some(backup_state)) =
-                forge_store::backup::BackupState::load_optional(&data_root)
-                && backup_state.is_due(claims::now_ms())
-                && backup_running
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                let db = state.db.clone();
-                let flag = Arc::clone(&backup_running);
-                if let Ok(worker) = thread::Builder::new().spawn(move || {
-                    let source = forge_store::export::ExportSource::with_database(data_root, db);
-                    let _ = forge_store::backup::run_scheduled_backup(
-                        &source,
-                        claims::now_ms(),
-                        false,
-                        None,
-                    );
-                    flag.store(false, Ordering::Release);
-                }) {
-                    workers.push(worker);
-                } else {
-                    backup_running.store(false, Ordering::Release);
-                }
-            }
-        }
-        if workers.len() >= MAX_CONNECTIONS {
-            thread::park_timeout(POLL);
-            continue;
-        }
         match listener.accept() {
-            Ok((stream, peer)) if peer.ip().is_loopback() => {
-                let state = Arc::clone(state);
-                let worker = thread::Builder::new().spawn(move || {
-                    let _ = serve(stream, &state);
-                });
-                match worker {
-                    Ok(worker) => workers.push(worker),
+            Ok((stream, peer)) => {
+                if state.stop.load(Ordering::Acquire) {
+                    drop(stream);
+                    break Ok(());
+                }
+                if !peer.ip().is_loopback() {
+                    continue;
+                }
+                let worker_state = Arc::clone(state);
+                match state.json_pool.submit_blocking(stream, move |name| {
+                    thread::Builder::new()
+                        .name(name.into())
+                        .spawn(move || json_worker(&worker_state))
+                }) {
+                    Ok(true) => {}
+                    Ok(false) => break Ok(()),
                     Err(error) => break Err(error),
                 }
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::park_timeout(POLL),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => break Err(e),
+            Err(e) => {
+                if state.stop.load(Ordering::Acquire) {
+                    break Ok(());
+                }
+                break Err(e);
+            }
         }
     };
-    state.stop.store(true, Ordering::Relaxed);
-    for worker in workers {
-        let _ = worker.join();
-    }
+    state.signal_stop();
     result
 }
 
-fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
+fn json_worker(state: &Arc<State>) {
+    while let Some(stream) = state.json_pool.pop() {
+        let _ = serve(stream, state);
+        state.json_pool.finish();
+    }
+}
+
+fn sse_worker(state: &Arc<State>) {
+    while let Some(mut job) = state.sse_pool.pop() {
+        let _ = events(
+            &mut job.stream,
+            state,
+            &job.store,
+            job.after,
+            job.end,
+            false,
+        );
+        state.sse_pool.finish();
+    }
+}
+
+fn serve(mut stream: TcpStream, state: &Arc<State>) -> io::Result<()> {
     stream.set_nonblocking(false)?;
+    let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    let handled: Result<io::Result<()>> = (|| {
-        let (request, buffered) = Request::head(&mut stream)?;
-        check_access(&request, state)?;
-        let (path, query) = request
-            .target
-            .split_once('?')
-            .unwrap_or((&request.target, ""));
-        let route = contract::route(&request.method, path)?;
-        let params = http::Query::parse(query)?;
-        if route == contract::Route::Events {
-            let after = params.sequence("after")?;
-            let last_id = request
-                .header("last-event-id")
-                .map(http::sequence)
-                .transpose()?;
-            let once = params.flag("once")?;
-            params.only(&["after", "once"])?;
-            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
-            let end = if once {
-                store.latest_api_event().map_err(Fault::store)?
-            } else {
-                i64::MAX
-            };
-            return Ok(events(
-                &mut stream,
-                state,
-                &store,
-                last_id.or(after).unwrap_or(0),
-                end,
-                once,
-            ));
+    let mut buffered = Vec::new();
+    let mut requests_served = 0usize;
+    loop {
+        if state.stop.load(Ordering::Acquire) {
+            return Ok(());
         }
-        let response = reply(route, &request, path, params, buffered, &mut stream, state)?;
-        Ok(http::json_reply(&mut stream, response.0, &response.1))
-    })();
-    match handled {
-        Ok(result) => result,
-        Err(fault) => http::json_reply(&mut stream, fault.status, &fault.json()),
+        let idle = if requests_served == 0 {
+            None
+        } else {
+            Some(state.config.idle_timeout)
+        };
+        let request = match Request::read_head(&mut stream, &mut buffered, idle, Some(&state.stop))
+        {
+            Ok(Some(request)) => request,
+            Ok(None) => return Ok(()),
+            Err(fault) => {
+                return http::json_reply_with_connection(
+                    &mut stream,
+                    fault.status,
+                    &fault.json(),
+                    false,
+                );
+            }
+        };
+        requests_served += 1;
+        let mut body_consumed = false;
+        let handled: Result<ServeAction> = (|| {
+            check_access(&request, state)?;
+            let (path, query) = request
+                .target
+                .split_once('?')
+                .unwrap_or((&request.target, ""));
+            let route = contract::route(&request.method, path)?;
+            let params = http::Query::parse(query)?;
+            if route == contract::Route::Events {
+                let after = params.sequence("after")?;
+                let last_id = request
+                    .header("last-event-id")
+                    .map(http::sequence)
+                    .transpose()?;
+                let once = params.flag("once")?;
+                params.only(&["after", "once"])?;
+                let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+                let end = if once {
+                    store.latest_api_event().map_err(Fault::store)?
+                } else {
+                    i64::MAX
+                };
+                return Ok(ServeAction::Events {
+                    store,
+                    after: last_id.or(after).unwrap_or(0),
+                    end,
+                    once,
+                });
+            }
+            let mut conn = RequestStream {
+                stream: &mut stream,
+                buffered: &mut buffered,
+                body_consumed: &mut body_consumed,
+            };
+            let response = reply(route, &request, path, params, &mut conn, state)?;
+            Ok(ServeAction::Json(response.0, response.1))
+        })();
+
+        let (status, body) = match handled {
+            Ok(ServeAction::Events {
+                store,
+                after,
+                end,
+                once: true,
+            }) => {
+                return events(&mut stream, state, &store, after, end, true);
+            }
+            Ok(ServeAction::Events {
+                store,
+                after,
+                end,
+                once: false,
+            }) => {
+                let worker_state = Arc::clone(state);
+                let job = SseJob {
+                    stream,
+                    store,
+                    after,
+                    end,
+                };
+                return match state.sse_pool.try_submit(job, move |name| {
+                    thread::Builder::new()
+                        .name(name.into())
+                        .spawn(move || sse_worker(&worker_state))
+                }) {
+                    Ok(()) => Ok(()),
+                    Err(mut job) => {
+                        let fault = Fault::new(
+                            503,
+                            "sse_limit_reached",
+                            "too many concurrent event streams",
+                        );
+                        http::json_reply_with_connection(
+                            &mut job.stream,
+                            fault.status,
+                            &fault.json(),
+                            false,
+                        )
+                    }
+                };
+            }
+            Ok(ServeAction::Json(status, value)) => (status, value),
+            Err(fault) => (fault.status, fault.json()),
+        };
+
+        let framing_fault = matches!(status, 400 | 408 | 413 | 431);
+        let unconsumed_body = request.has_body() && !body_consumed;
+        let keep_alive = !framing_fault
+            && !unconsumed_body
+            && !request.wants_close()
+            && !state.stop.load(Ordering::Acquire)
+            && requests_served < state.config.max_requests_per_connection
+            && !state.json_pool.is_saturated();
+        http::json_reply_with_connection(&mut stream, status, &body, keep_alive)?;
+        if !keep_alive {
+            return Ok(());
+        }
     }
+}
+
+enum ServeAction {
+    Json(u16, Value),
+    Events {
+        store: SqliteStore,
+        after: i64,
+        end: i64,
+        once: bool,
+    },
 }
 
 fn check_access(request: &Request, state: &State) -> Result<()> {
@@ -280,13 +710,18 @@ fn check_access(request: &Request, state: &State) -> Result<()> {
     Ok(())
 }
 
+struct RequestStream<'a> {
+    stream: &'a mut TcpStream,
+    buffered: &'a mut Vec<u8>,
+    body_consumed: &'a mut bool,
+}
+
 fn reply(
     route: contract::Route<'_>,
     request: &Request,
     path: &str,
     params: http::Query,
-    buffered: Vec<u8>,
-    stream: &mut TcpStream,
+    conn: &mut RequestStream<'_>,
     state: &State,
 ) -> Result<(u16, Value)> {
     use contract::Route::*;
@@ -296,7 +731,9 @@ fn reply(
             .as_ref()
             .map_or("local", actions::Actions::actor);
         return crate::hosted_repo::reply(route, &state.db, actor, request, params, || {
-            request.body(stream, buffered)
+            let value = request.read_body(conn.stream, conn.buffered, Some(&state.stop))?;
+            *conn.body_consumed = true;
+            Ok(value)
         });
     }
     let page = match route {
@@ -362,7 +799,9 @@ fn reply(
             )
         }
         SaveReviewDraft => {
-            let draft = parse_review_draft(&request.body(stream, buffered)?)
+            let body = request.read_body(conn.stream, conn.buffered, Some(&state.stop))?;
+            *conn.body_consumed = true;
+            let draft = parse_review_draft(&body)
                 .map_err(|_| Fault::bad_request("invalid review draft"))?;
             let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
             store.save_review_draft(&draft).map_err(Fault::store)?;
@@ -391,7 +830,15 @@ fn reply(
                 .map(|item| (item.id.clone(), actions::action_json(&item)));
             views::envelope("actions", true, page.expect("actions page").apply(items))
         }
-        SubmitAction => return actions::submit(state, request, stream, buffered),
+        SubmitAction => {
+            return actions::submit(
+                state,
+                request,
+                conn.stream,
+                conn.buffered,
+                conn.body_consumed,
+            );
+        }
         Events | Repos(_) => unreachable!(),
     };
     Ok((200, value))
@@ -460,9 +907,9 @@ fn events(
     end: i64,
     once: bool,
 ) -> io::Result<()> {
-    http::headers(stream, 200, "text/event-stream", None)?;
+    http::headers(stream, 200, "text/event-stream", None, false)?;
     let mut last_write = Instant::now();
-    while !state.stop.load(Ordering::Relaxed) {
+    while !state.stop.load(Ordering::Acquire) {
         let batch = store
             .api_events_after(after, MAX_PAGE as u32)
             .map_err(io::Error::other)?;
@@ -490,7 +937,9 @@ fn events(
                 stream.write_all(b": keep-alive\n\n")?;
                 last_write = Instant::now();
             }
-            thread::park_timeout(POLL);
+            if state.wait_for_stop(SSE_POLL) {
+                break;
+            }
         }
     }
     Ok(())

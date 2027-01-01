@@ -112,7 +112,8 @@ pub(super) fn submit(
     state: &State,
     request: &Request,
     stream: &mut TcpStream,
-    buffered: Vec<u8>,
+    buffered: &mut Vec<u8>,
+    body_consumed: &mut bool,
 ) -> Result<(u16, Value)> {
     let key = request
         .header("idempotency-key")
@@ -120,7 +121,9 @@ pub(super) fn submit(
             !key.is_empty() && key.len() <= 128 && key.bytes().all(|b| b.is_ascii_graphic())
         })
         .ok_or_else(|| Fault::bad_request("valid Idempotency-Key required"))?;
-    let input = Input::parse(request.body(stream, buffered)?)?;
+    let body = request.read_body(stream, buffered, Some(&state.stop))?;
+    *body_consumed = true;
+    let input = Input::parse(body)?;
     let actions = state.actions.as_ref().ok_or_else(|| {
         Fault::new(
             403,

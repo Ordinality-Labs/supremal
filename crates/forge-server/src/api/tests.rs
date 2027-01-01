@@ -49,12 +49,49 @@ fn connect(server: &Server, head: &str) -> TcpStream {
     stream
 }
 
+fn read_response(reader: &mut BufReader<TcpStream>) -> (u16, String, String) {
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert_ne!(
+            n, 0,
+            "unexpected EOF while reading response headers: {headers}"
+        );
+        if line == "\r\n" {
+            break;
+        }
+        headers.push_str(&line);
+    }
+    let status = headers
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let content_length = headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().unwrap())
+    });
+    let body = if let Some(len) = content_length {
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).unwrap();
+        String::from_utf8(buf).unwrap()
+    } else {
+        let mut body = String::new();
+        reader.read_to_string(&mut body).unwrap();
+        body
+    };
+    (status, headers, body)
+}
+
 fn request(server: &Server, head: &str) -> (u16, String, String) {
-    let mut response = String::new();
-    connect(server, head).read_to_string(&mut response).unwrap();
-    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-    let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (status, headers.to_owned(), body.to_owned())
+    let mut reader = BufReader::new(connect(server, head));
+    read_response(&mut reader)
 }
 
 fn head(server: &Server, method: &str, path: &str) -> String {
@@ -817,4 +854,429 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+fn has_header(headers: &str, name: &str, expected: &str) -> bool {
+    headers.lines().any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.eq_ignore_ascii_case(name) && v.trim().eq_ignore_ascii_case(expected)
+        })
+    })
+}
+
+#[test]
+fn keep_alive_reuses_connection_preserves_buffered_bytes_and_closes_cleanly_on_eof() {
+    let db = Database::new();
+    let server = db.bind();
+    let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // First GET request on the connection.
+    let get_trunk = format!("{}\r\n", head(&server, "GET", "/api/v1/trunk"));
+    stream.write_all(get_trunk.as_bytes()).unwrap();
+    let mut reader = BufReader::new(stream);
+    let (status, headers, body) = read_response(&mut reader);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        has_header(&headers, "connection", "keep-alive"),
+        "{headers}"
+    );
+    assert!(
+        has_header(&headers, "cache-control", "no-store"),
+        "{headers}"
+    );
+    assert!(
+        has_header(&headers, "x-content-type-options", "nosniff"),
+        "{headers}"
+    );
+    assert!(
+        has_header(&headers, "cross-origin-resource-policy", "same-origin"),
+        "{headers}"
+    );
+
+    // Send a POST with body AND a subsequent GET in one write to verify trailing
+    // buffered bytes are preserved across Request::read_body and Request::read_head.
+    let draft = json!({
+        "id": "ka-draft", "provider": "github", "instance": "github.com", "account": "alice",
+        "repository": "owner/repo", "change": "7", "revision": "rev1", "body": "kept alive"
+    });
+    let payload = draft.to_string();
+    let post_then_get = format!(
+        "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}{}\r\n",
+        head(&server, "POST", "/api/v1/reviews/drafts"),
+        payload.len(),
+        payload,
+        head(&server, "GET", "/api/v1/reviews/drafts"),
+    );
+    reader
+        .get_mut()
+        .write_all(post_then_get.as_bytes())
+        .unwrap();
+
+    let (post_status, post_headers, post_body) = read_response(&mut reader);
+    assert_eq!(post_status, 200, "{post_body}");
+    assert!(
+        has_header(&post_headers, "connection", "keep-alive"),
+        "{post_headers}"
+    );
+
+    let (list_status, list_headers, list_body) = read_response(&mut reader);
+    assert_eq!(list_status, 200, "{list_body}");
+    assert!(
+        has_header(&list_headers, "connection", "keep-alive"),
+        "{list_headers}"
+    );
+    let listed: Value = serde_json::from_str(&list_body).unwrap();
+    assert_eq!(listed["data"]["items"], json!([draft]));
+
+    // Half-close client write side at idle boundary; server must close cleanly without 400.
+    reader.get_ref().shutdown(Shutdown::Write).unwrap();
+    let mut trailing = Vec::new();
+    reader.read_to_end(&mut trailing).unwrap();
+    assert!(
+        trailing.is_empty(),
+        "expected clean EOF on idle close, got: {:?}",
+        String::from_utf8_lossy(&trailing)
+    );
+    assert_eq!(server.state.json_pool.spawned_workers(), 1);
+}
+
+#[test]
+fn connection_close_opt_out_and_max_requests_per_connection() {
+    let db = Database::new();
+    let server = Server::start_with_config(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        None,
+        ServerConfig {
+            max_requests_per_connection: 3,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Explicit Connection: close opt-out closes immediately.
+    let close_req = format!(
+        "{}Connection: close\r\n\r\n",
+        head(&server, "GET", "/api/v1/trunk")
+    );
+    let mut reader = BufReader::new(connect(&server, &close_req));
+    let (status, headers, _) = read_response(&mut reader);
+    assert_eq!(status, 200);
+    assert!(has_header(&headers, "connection", "close"), "{headers}");
+    let mut trailing = Vec::new();
+    reader.read_to_end(&mut trailing).unwrap();
+    assert!(trailing.is_empty());
+
+    // Bounded max requests per connection: first 2 keep-alive, 3rd closes.
+    let get_req = format!("{}\r\n", head(&server, "GET", "/api/v1/trunk"));
+    let mut reader = BufReader::new(connect(&server, &get_req));
+    for i in 1..=3 {
+        if i > 1 {
+            reader.get_mut().write_all(get_req.as_bytes()).unwrap();
+        }
+        let (status, headers, _) = read_response(&mut reader);
+        assert_eq!(status, 200);
+        let expected = if i < 3 { "keep-alive" } else { "close" };
+        assert!(
+            has_header(&headers, "connection", expected),
+            "request {i}: {headers}"
+        );
+    }
+    let mut trailing = Vec::new();
+    reader.read_to_end(&mut trailing).unwrap();
+    assert!(trailing.is_empty());
+}
+
+#[test]
+fn idle_keep_alive_timeout_closes_cleanly_without_error() {
+    let db = Database::new();
+    let server = Server::start_with_config(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        None,
+        ServerConfig {
+            idle_timeout: Duration::from_millis(80),
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
+
+    let get_req = format!("{}\r\n", head(&server, "GET", "/api/v1/trunk"));
+    let mut reader = BufReader::new(connect(&server, &get_req));
+    let (status, headers, _) = read_response(&mut reader);
+    assert_eq!(status, 200);
+    assert!(
+        has_header(&headers, "connection", "keep-alive"),
+        "{headers}"
+    );
+
+    let started = Instant::now();
+    let mut trailing = Vec::new();
+    reader.read_to_end(&mut trailing).unwrap();
+    assert!(
+        trailing.is_empty(),
+        "expected clean EOF after idle timeout, got: {:?}",
+        String::from_utf8_lossy(&trailing)
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn framing_faults_and_unconsumed_body_emit_connection_close() {
+    let db = Database::new();
+    let server = db.bind();
+
+    // 400 malformed request.
+    let (status, headers, _) = request(&server, "NOT_HTTP\r\n\r\n");
+    assert_eq!(status, 400);
+    assert!(has_header(&headers, "connection", "close"), "{headers}");
+
+    // 431 header too large.
+    let huge_header = format!(
+        "{}X-Pad: {}\r\n\r\n",
+        head(&server, "GET", "/api/v1/trunk"),
+        "a".repeat(9000)
+    );
+    let (status, headers, _) = request(&server, &huge_header);
+    assert_eq!(status, 431);
+    assert!(has_header(&headers, "connection", "close"), "{headers}");
+
+    // 413 body too large.
+    let huge_body_head = format!(
+        "{}Content-Type: application/json\r\nContent-Length: 9000\r\n\r\n",
+        head(&server, "POST", "/api/v1/reviews/drafts"),
+    );
+    let (status, headers, _) = request(&server, &huge_body_head);
+    assert_eq!(status, 413);
+    assert!(has_header(&headers, "connection", "close"), "{headers}");
+
+    // Unconsumed body on 415 forces Connection: close to avoid stream desync.
+    let wrong_ct = format!(
+        "{}Content-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
+        head(&server, "POST", "/api/v1/reviews/drafts"),
+    );
+    let (status, headers, _) = request(&server, &wrong_ct);
+    assert_eq!(status, 415);
+    assert!(has_header(&headers, "connection", "close"), "{headers}");
+}
+
+#[test]
+fn worker_pool_saturation_and_sse_isolation() {
+    let db = Database::new();
+    let server = Server::start_with_config(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        None,
+        ServerConfig {
+            max_json_workers: 2,
+            max_sse_connections: 1,
+            max_queued_connections: 8,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Open 1 live SSE stream (saturates the 1-slot SSE pool).
+    let mut sse = BufReader::new(connect(
+        &server,
+        &format!("{}\r\n", head(&server, "GET", "/api/v1/events")),
+    ));
+    let mut line = String::new();
+    let mut sse_headers = String::new();
+    loop {
+        line.clear();
+        assert_ne!(sse.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        sse_headers.push_str(&line);
+    }
+    assert!(sse_headers.starts_with("HTTP/1.1 200 "), "{sse_headers}");
+    assert!(
+        has_header(&sse_headers, "connection", "close"),
+        "{sse_headers}"
+    );
+
+    // A second live SSE stream must be rejected with 503 without starving JSON workers.
+    let (status, headers, _) = request(
+        &server,
+        &format!("{}\r\n", head(&server, "GET", "/api/v1/events")),
+    );
+    assert_eq!(status, 503);
+    assert!(has_header(&headers, "connection", "close"), "{headers}");
+
+    // Concurrent JSON requests exceeding max_json_workers=2 still all succeed cleanly.
+    let addr = server.local_addr();
+    let req = format!("{}\r\n", head(&server, "GET", "/api/v1/trunk"));
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let req = req.clone();
+        handles.push(thread::spawn(move || {
+            for _ in 0..4 {
+                let mut stream = TcpStream::connect(addr).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream.write_all(req.as_bytes()).unwrap();
+                let mut reader = BufReader::new(stream);
+                let (status, _, _) = read_response(&mut reader);
+                assert_eq!(status, 200);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert!(server.state.json_pool.spawned_workers() <= 2);
+    assert_eq!(server.state.sse_pool.spawned_workers(), 1);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn shutdown_and_drop_exit_within_200ms_with_idle_keep_alive_and_sse() {
+    let db = Database::new();
+    for use_shutdown in [true, false] {
+        let server = db.bind();
+        let get_req = format!("{}\r\n", head(&server, "GET", "/api/v1/trunk"));
+
+        // Keep 2 idle keep-alive sockets open.
+        let mut idle_clients = Vec::new();
+        for _ in 0..2 {
+            let mut reader = BufReader::new(connect(&server, &get_req));
+            let (status, headers, _) = read_response(&mut reader);
+            assert_eq!(status, 200);
+            assert!(has_header(&headers, "connection", "keep-alive"));
+            idle_clients.push(reader);
+        }
+
+        // Keep 2 live SSE streams open.
+        let mut sse_clients = Vec::new();
+        for _ in 0..2 {
+            let mut reader = BufReader::new(connect(
+                &server,
+                &format!("{}\r\n", head(&server, "GET", "/api/v1/events")),
+            ));
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            sse_clients.push(reader);
+        }
+
+        let started = Instant::now();
+        if use_shutdown {
+            server.shutdown().unwrap();
+        } else {
+            drop(server);
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "shutdown (explicit={use_shutdown}) took {elapsed:?}, expected < 200ms"
+        );
+        drop(idle_clients);
+        drop(sse_clients);
+    }
+}
+
+#[test]
+fn scheduled_backup_triggers_on_cadence_and_does_not_block_shutdown() {
+    let db = Database::new();
+    let data_root = StorageConfig::data_root(Some(&db.0));
+    let dest = db.0.parent().unwrap().join("backups");
+    forge_store::backup::configure_backup_schedule(
+        &data_root,
+        3600,
+        &dest,
+        Some(2),
+        claims::now_ms(),
+    )
+    .unwrap();
+
+    let server = Server::start_with_config(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        None,
+        ServerConfig {
+            backup_poll: Duration::from_millis(20),
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut completed = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(state)) = forge_store::backup::BackupState::load_optional(&data_root)
+            && !state.is_due(claims::now_ms())
+        {
+            completed = true;
+            break;
+        }
+        thread::park_timeout(Duration::from_millis(10));
+    }
+    assert!(completed, "scheduled backup did not trigger on cadence");
+
+    let started = Instant::now();
+    server.shutdown().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "shutdown after scheduled backup took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn sequential_loopback_latency_beats_old_50ms_poll_floor() {
+    let db = Database::new();
+    let server = db.bind();
+    let keep_alive_req = format!("{}\r\n", head(&server, "GET", "/api/v1/trunk"));
+    let close_req = format!(
+        "{}Connection: close\r\n\r\n",
+        head(&server, "GET", "/api/v1/trunk")
+    );
+
+    // 50 sequential requests on a reused keep-alive connection.
+    let stream = TcpStream::connect(server.local_addr()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let _ = stream.set_nodelay(true);
+    let mut reader = BufReader::new(stream);
+    let ka_started = Instant::now();
+    for _ in 0..50 {
+        reader
+            .get_mut()
+            .write_all(keep_alive_req.as_bytes())
+            .unwrap();
+        let (status, headers, _) = read_response(&mut reader);
+        assert_eq!(status, 200);
+        assert!(has_header(&headers, "connection", "keep-alive"));
+    }
+    let ka_elapsed = ka_started.elapsed();
+    assert!(
+        ka_elapsed < Duration::from_millis(1000),
+        "50 kept-alive requests took {ka_elapsed:?} (old 50ms poll floor was ~2500ms)"
+    );
+    drop(reader);
+
+    // 50 sequential requests on fresh TCP connections.
+    let fresh_started = Instant::now();
+    for _ in 0..50 {
+        let (status, headers, _) = request(&server, &close_req);
+        assert_eq!(status, 200);
+        assert!(has_header(&headers, "connection", "close"));
+    }
+    let fresh_elapsed = fresh_started.elapsed();
+    assert!(
+        fresh_elapsed < Duration::from_millis(1000),
+        "50 fresh-connection requests took {fresh_elapsed:?} (old 50ms poll floor was ~2500ms)"
+    );
 }

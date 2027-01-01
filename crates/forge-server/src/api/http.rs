@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -10,6 +12,7 @@ use crate::SCHEMA;
 const MAX_HEAD: usize = 8192;
 const MAX_BODY: usize = 8192;
 const READ_BUDGET: Duration = Duration::from_secs(2);
+const SHUTDOWN_POLL: Duration = Duration::from_millis(25);
 
 pub(crate) type Result<T> = std::result::Result<T, Fault>;
 
@@ -54,16 +57,44 @@ impl Fault {
 pub(crate) struct Request {
     pub method: String,
     pub target: String,
+    pub version: u8,
     headers: BTreeMap<String, String>,
 }
 
 impl Request {
     pub fn head(stream: &mut TcpStream) -> Result<(Self, Vec<u8>)> {
-        let mut bytes = Vec::new();
+        let mut buffered = Vec::new();
+        let request = Self::read_head(stream, &mut buffered, None, None)?
+            .ok_or_else(|| Fault::bad_request("incomplete HTTP request"))?;
+        Ok((request, buffered))
+    }
+
+    pub fn read_head(
+        stream: &mut TcpStream,
+        buffered: &mut Vec<u8>,
+        idle_timeout: Option<Duration>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Option<Self>> {
+        if !buffered.is_empty() {
+            if let Some((request, end)) = Self::parse_head(buffered)? {
+                buffered.drain(..end);
+                return Ok(Some(request));
+            }
+        } else if let Some(idle) = idle_timeout {
+            let Some(chunk) = read_idle(stream, idle, stop)? else {
+                return Ok(None);
+            };
+            buffered.extend_from_slice(&chunk);
+            if let Some((request, end)) = Self::parse_head(buffered)? {
+                buffered.drain(..end);
+                return Ok(Some(request));
+            }
+        }
+
         let start = Instant::now();
         let mut buffer = [0; 1024];
         loop {
-            let remaining = MAX_HEAD - bytes.len();
+            let remaining = MAX_HEAD.saturating_sub(buffered.len());
             if remaining == 0 {
                 return Err(Fault::new(
                     431,
@@ -72,10 +103,16 @@ impl Request {
                 ));
             }
             let capacity = buffer.len().min(remaining);
-            let count = read(stream, &mut buffer[..capacity], start)?;
-            bytes.extend_from_slice(&buffer[..count]);
-            if let Some((request, end)) = Self::parse_head(&bytes)? {
-                return Ok((request, bytes.split_off(end)));
+            let at_boundary = buffered.is_empty();
+            match read(stream, &mut buffer[..capacity], start, stop, at_boundary)? {
+                ReadOutcome::Data(count) => {
+                    buffered.extend_from_slice(&buffer[..count]);
+                    if let Some((request, end)) = Self::parse_head(buffered)? {
+                        buffered.drain(..end);
+                        return Ok(Some(request));
+                    }
+                }
+                ReadOutcome::Closed => return Ok(None),
             }
         }
     }
@@ -112,6 +149,7 @@ impl Request {
         let request = Self {
             method: request.method.expect("complete request method").to_owned(),
             target: target.to_owned(),
+            version: request.version.unwrap_or(1),
             headers: fields,
         };
         if request.header("transfer-encoding").is_some() || request.header("expect").is_some() {
@@ -124,7 +162,36 @@ impl Request {
         self.headers.get(key).map(String::as_str)
     }
 
+    pub fn wants_close(&self) -> bool {
+        let has_token = |target: &str| {
+            self.header("connection").is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case(target))
+            })
+        };
+        if self.version == 0 {
+            !has_token("keep-alive")
+        } else {
+            has_token("close")
+        }
+    }
+
+    pub fn has_body(&self) -> bool {
+        self.header("content-length")
+            .is_some_and(|value| sequence(value).map_or(true, |count| count > 0))
+    }
+
     pub fn body(&self, stream: &mut TcpStream, mut buffered: Vec<u8>) -> Result<Value> {
+        self.read_body(stream, &mut buffered, None)
+    }
+
+    pub fn read_body(
+        &self,
+        stream: &mut TcpStream,
+        buffered: &mut Vec<u8>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Value> {
         if self
             .header("content-type")
             .and_then(|t| t.split(';').next())
@@ -149,36 +216,118 @@ impl Request {
         }
         let count = count as usize;
         let start = Instant::now();
-        let mut read_to = buffered.len().min(count);
-        buffered.resize(count, 0);
-        while read_to < count {
-            read_to += read(stream, &mut buffered[read_to..], start)?;
+        let mut buffer = [0; 1024];
+        while buffered.len() < count {
+            let need = (count - buffered.len()).min(buffer.len());
+            match read(stream, &mut buffer[..need], start, stop, false)? {
+                ReadOutcome::Data(n) => buffered.extend_from_slice(&buffer[..n]),
+                ReadOutcome::Closed => {
+                    return Err(Fault::bad_request("incomplete HTTP request"));
+                }
+            }
         }
-        serde_json::from_slice(&buffered).map_err(|_| Fault::bad_request("invalid JSON body"))
+        let parsed = serde_json::from_slice(&buffered[..count])
+            .map_err(|_| Fault::bad_request("invalid JSON body"));
+        buffered.drain(..count);
+        parsed
     }
 }
 
-fn read(stream: &mut TcpStream, buffer: &mut [u8], start: Instant) -> Result<usize> {
-    let remaining = READ_BUDGET.saturating_sub(start.elapsed());
-    let timeout = || Fault::new(408, "request_timeout", "request read timed out");
-    if remaining.is_zero() {
-        return Err(timeout());
-    }
-    stream
-        .set_read_timeout(Some(remaining))
-        .map_err(|_| timeout())?;
-    match stream.read(buffer) {
-        Ok(0) => Err(Fault::bad_request("incomplete HTTP request")),
-        Ok(n) => Ok(n),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) =>
-        {
-            Err(timeout())
+enum ReadOutcome {
+    Data(usize),
+    Closed,
+}
+
+fn is_stopped(stop: Option<&AtomicBool>) -> bool {
+    stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn read_idle(
+    stream: &mut TcpStream,
+    idle_timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<Option<Vec<u8>>> {
+    let start = Instant::now();
+    let mut buffer = [0; 1024];
+    loop {
+        if is_stopped(stop) {
+            return Ok(None);
         }
-        Err(_) => Err(Fault::bad_request("could not read HTTP request")),
+        let remaining = idle_timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        let slice = if stop.is_some() {
+            remaining.min(SHUTDOWN_POLL)
+        } else {
+            remaining
+        };
+        if stream.set_read_timeout(Some(slice)).is_err() {
+            return Ok(None);
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => return Ok(None),
+            Ok(n) => return Ok(Some(buffer[..n].to_vec())),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+}
+
+fn read(
+    stream: &mut TcpStream,
+    buffer: &mut [u8],
+    start: Instant,
+    stop: Option<&AtomicBool>,
+    allow_clean_eof: bool,
+) -> Result<ReadOutcome> {
+    let timeout = || Fault::new(408, "request_timeout", "request read timed out");
+    loop {
+        if is_stopped(stop) {
+            return Ok(ReadOutcome::Closed);
+        }
+        let remaining = READ_BUDGET.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(timeout());
+        }
+        let slice = if stop.is_some() {
+            remaining.min(SHUTDOWN_POLL)
+        } else {
+            remaining
+        };
+        stream
+            .set_read_timeout(Some(slice))
+            .map_err(|_| timeout())?;
+        match stream.read(buffer) {
+            Ok(0) => {
+                if allow_clean_eof {
+                    return Ok(ReadOutcome::Closed);
+                }
+                return Err(Fault::bad_request("incomplete HTTP request"));
+            }
+            Ok(n) => return Ok(ReadOutcome::Data(n)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if stop.is_none() || start.elapsed() >= READ_BUDGET {
+                    return Err(timeout());
+                }
+            }
+            Err(_) => return Err(Fault::bad_request("could not read HTTP request")),
+        }
     }
 }
 
@@ -256,9 +405,26 @@ pub(crate) fn decode(input: &str) -> Result<String> {
 }
 
 pub(crate) fn json_reply(stream: &mut TcpStream, status: u16, value: &Value) -> io::Result<()> {
+    json_reply_with_connection(stream, status, value, false)
+}
+
+pub(crate) fn json_reply_with_connection(
+    stream: &mut TcpStream,
+    status: u16,
+    value: &Value,
+    keep_alive: bool,
+) -> io::Result<()> {
     let body = value.to_string();
-    headers(stream, status, "application/json", Some(body.len()))?;
-    stream.write_all(body.as_bytes())
+    let mut response = String::with_capacity(256 + body.len());
+    format_headers(
+        &mut response,
+        status,
+        "application/json",
+        Some(body.len()),
+        keep_alive,
+    );
+    response.push_str(&body);
+    stream.write_all(response.as_bytes())
 }
 
 pub(super) fn headers(
@@ -266,7 +432,20 @@ pub(super) fn headers(
     status: u16,
     media: &str,
     len: Option<usize>,
+    keep_alive: bool,
 ) -> io::Result<()> {
+    let mut response = String::with_capacity(256);
+    format_headers(&mut response, status, media, len, keep_alive);
+    stream.write_all(response.as_bytes())
+}
+
+fn format_headers(
+    out: &mut String,
+    status: u16,
+    media: &str,
+    len: Option<usize>,
+    keep_alive: bool,
+) {
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -283,16 +462,19 @@ pub(super) fn headers(
         503 => "Service Unavailable",
         _ => "Error",
     };
-    let length = len.map_or_else(String::new, |length| {
-        format!("Content-Length: {length}\r\n")
-    });
+    let connection = if keep_alive { "keep-alive" } else { "close" };
     let authenticate = if status == 401 {
         "WWW-Authenticate: Bearer\r\n"
     } else {
         ""
     };
     write!(
-        stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {media}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nConnection: close\r\n{authenticate}{length}\r\n"
+        out,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {media}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nConnection: {connection}\r\n{authenticate}"
     )
+    .expect("write to String");
+    if let Some(length) = len {
+        write!(out, "Content-Length: {length}\r\n").expect("write to String");
+    }
+    out.push_str("\r\n");
 }
