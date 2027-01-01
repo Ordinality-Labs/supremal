@@ -1,6 +1,7 @@
 //! Durable authorization, execution, and read-back of host actions.
 
 mod github;
+mod mergify;
 
 use std::fmt;
 use std::io::Read;
@@ -18,7 +19,11 @@ use forge_store::{
 
 use crate::TransportError;
 
-pub use github::{AddLabelAction, GhCliActionTransport, GitHubRefresh, GitHubSubject};
+pub use github::{
+    AddLabelAction, GhCliActionTransport, GitHubActionTransport, GitHubRefresh, GitHubSubject,
+};
+pub(crate) use mergify::host_pause_revision;
+pub use mergify::{MERGIFY_QUEUE_ACCOUNT, MergifyQueueActionTransport};
 
 #[cfg(test)]
 mod stop_tests;
@@ -227,7 +232,23 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
     pub fn execute(
         &mut self,
         request: &ActionRequest,
+        conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
+    ) -> Result<ActionRecord, ActionError> {
+        self.execute_with_hook(request, conditions, |_, _, _, _, _, _| Ok(false))
+    }
+
+    pub fn execute_with_hook(
+        &mut self,
+        request: &ActionRequest,
         mut conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
+        mut on_transition: impl FnMut(
+            &mut SqliteStore,
+            &ActionRequest,
+            ActionState,
+            ActionState,
+            Option<&str>,
+            &NewActionLogEntry,
+        ) -> Result<bool, StoreError>,
     ) -> Result<ActionRecord, ActionError> {
         let generation = self.store.automation_generation()?;
         if self.store.is_automation_stopped()? {
@@ -312,6 +333,7 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
                             ActionState::Superseded,
                             ActionDenial::Permission.reason(),
                             conditions(preview)?.now_ms,
+                            &mut on_transition,
                         )?;
                         break;
                     }
@@ -327,6 +349,7 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
                                 ActionState::Sending,
                                 "send started",
                                 live.now_ms,
+                                &mut on_transition,
                             )?;
                             // Once Sending is durable, a crash or error must go through read-back.
                             let (next, detail) = match self
@@ -342,6 +365,7 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
                                 next,
                                 &detail,
                                 live.now_ms,
+                                &mut on_transition,
                             )?;
                             state = next;
                             continue;
@@ -368,7 +392,7 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
                 }
                 ActionState::Confirmed | ActionState::Superseded | ActionState::Refused => break,
             };
-            self.transition(request, state, next, &detail, now)?;
+            self.transition(request, state, next, &detail, now, &mut on_transition)?;
             state = next;
         }
 
@@ -457,6 +481,14 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
         next: ActionState,
         detail: &str,
         now: i64,
+        on_transition: &mut impl FnMut(
+            &mut SqliteStore,
+            &ActionRequest,
+            ActionState,
+            ActionState,
+            Option<&str>,
+            &NewActionLogEntry,
+        ) -> Result<bool, StoreError>,
     ) -> Result<(), ActionError> {
         if !previous.can_transition_to(next) {
             return Err(ActionError::Invalid("invalid action state transition"));
@@ -468,11 +500,12 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
             | ActionState::Sending => None,
             _ => Some(detail),
         };
-        self.store.update_action_state(
-            previous.as_str(),
-            outcome,
-            &event(request, next, next.as_str(), detail, now),
-        )?;
+        let entry = event(request, next, next.as_str(), detail, now);
+        if on_transition(self.store, request, previous, next, outcome, &entry)? {
+            return Ok(());
+        }
+        self.store
+            .update_action_state(previous.as_str(), outcome, &entry)?;
         Ok(())
     }
 }
@@ -535,7 +568,7 @@ fn grant_record(grant: &Grant, now: i64) -> GrantRecord {
     }
 }
 
-fn parse_grant(record: GrantRecord) -> Result<Grant, ActionError> {
+pub(crate) fn parse_grant(record: GrantRecord) -> Result<Grant, ActionError> {
     Ok(Grant {
         id: record.id,
         actor: record.actor,

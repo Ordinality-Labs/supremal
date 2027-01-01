@@ -127,6 +127,12 @@ pub trait MergifyHttpTransport {
     fn get(&mut self, url: &str, mergify_version: &str) -> Result<String, TransportError>;
 }
 
+impl<T: MergifyHttpTransport + ?Sized> MergifyHttpTransport for &mut T {
+    fn get(&mut self, url: &str, mergify_version: &str) -> Result<String, TransportError> {
+        (**self).get(url, mergify_version)
+    }
+}
+
 pub const QUEUE_PAUSE_API_VERSION: &str = "2026-11-20";
 
 /// Separate write transport, using an application key with only `merge_queue_pause: write`.
@@ -144,6 +150,27 @@ pub trait MergifyQueuePauseTransport {
         version: &str,
         dispatch: Dispatch<'_>,
     ) -> Result<(), TransportError>;
+}
+
+impl<T: MergifyQueuePauseTransport + ?Sized> MergifyQueuePauseTransport for &mut T {
+    fn put_pause(
+        &mut self,
+        url: &str,
+        version: &str,
+        body: &Value,
+        dispatch: Dispatch<'_>,
+    ) -> Result<String, TransportError> {
+        (**self).put_pause(url, version, body, dispatch)
+    }
+
+    fn delete_pause(
+        &mut self,
+        url: &str,
+        version: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError> {
+        (**self).delete_pause(url, version, dispatch)
+    }
 }
 
 pub struct CurlMergifyQueuePauseTransport {

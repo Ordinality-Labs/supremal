@@ -248,6 +248,19 @@ impl AddLabelAction {
     }
 }
 
+/// ActionTransport for GitHub writes that exposes its bound permanent account identity.
+pub trait GitHubActionTransport: ActionTransport {
+    fn account(&self) -> &str;
+
+    fn authorize_for_store(
+        &self,
+        _store: &SqliteStore,
+        _repository: &str,
+    ) -> Result<(), TransportError> {
+        Ok(())
+    }
+}
+
 /// GitHub transport restricted to a profile and permanent account identity.
 pub struct GhCliActionTransport {
     account: String,
@@ -260,6 +273,19 @@ impl GhCliActionTransport {
             account: transport.account().to_string(),
             transport,
         }
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub(crate) fn authorize_for_store(
+        &self,
+        store: &SqliteStore,
+        repository: &str,
+    ) -> Result<(), TransportError> {
+        self.transport.require_store(store)?;
+        self.transport.require_repository(repository)
     }
 
     fn require_account(&self, repository: &str) -> Result<(), TransportError> {
@@ -301,6 +327,20 @@ impl GhCliActionTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         Ok(command)
+    }
+}
+
+impl GitHubActionTransport for GhCliActionTransport {
+    fn account(&self) -> &str {
+        self.account()
+    }
+
+    fn authorize_for_store(
+        &self,
+        store: &SqliteStore,
+        repository: &str,
+    ) -> Result<(), TransportError> {
+        self.authorize_for_store(store, repository)
     }
 }
 
