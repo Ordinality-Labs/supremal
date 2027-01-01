@@ -315,13 +315,29 @@ fn reply(
         Next => views::next(page.map(|page| page.limit)),
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
         Incidents => views::incidents(),
-        Doctor => views::doctor(
-            SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
-            Ok(&state.storage),
-            forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
-                &state.db,
-            ))),
-        ),
+        Doctor => {
+            let (warnings, hosting) = match SqliteStore::open_readonly(&state.db) {
+                Ok(store) => (
+                    store.queue_pause_warnings(),
+                    store.hosting_health().map(Some),
+                ),
+                Err(err) => {
+                    let message = err.to_string();
+                    (
+                        Err(err),
+                        Err(forge_store::StoreError::InvalidInput(message)),
+                    )
+                }
+            };
+            views::doctor(
+                warnings,
+                Ok(&state.storage),
+                forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
+                    &state.db,
+                ))),
+                hosting,
+            )
+        }
         Landing => views::landing_report(),
         OpenApi => openapi_document(),
         Claims => {

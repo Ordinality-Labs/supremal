@@ -15,6 +15,7 @@ pub mod export;
 mod filesystem;
 mod git_data;
 pub mod hosted_repo;
+pub mod hosting_health;
 pub mod migrations;
 pub mod mirror;
 pub mod profile;
@@ -41,6 +42,7 @@ pub use automation::{AutomationFence, StopStoreSummary};
 pub use error::StoreError;
 pub use filesystem::FilesystemFileStore;
 pub use git_data::BareGitDataStore;
+pub use hosting_health::{HostingHealth, hosting_health};
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
 pub use records::{
