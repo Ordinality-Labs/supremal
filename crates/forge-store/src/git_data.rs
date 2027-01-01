@@ -89,13 +89,7 @@ impl BareGitDataStore {
     }
 
     pub(crate) fn check_ref(&self, name: &str) -> Result<(), StoreError> {
-        if !name.starts_with("refs/")
-            || !self
-                .command(&["check-ref-format", name])
-                .output()?
-                .status
-                .success()
-        {
+        if !is_valid_full_ref_name(name) {
             return Err(StoreError::InvalidInput(
                 "expected a full Git ref name under refs/".into(),
             ));
@@ -215,7 +209,7 @@ pub(crate) fn sync_file(path: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 #[allow(clippy::permissions_set_readonly_false)]
-fn make_writable(path: &Path) -> std::io::Result<()> {
+pub(crate) fn make_writable(path: &Path) -> std::io::Result<()> {
     let mut permissions = match std::fs::metadata(path) {
         Ok(metadata) => metadata.permissions(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -295,5 +289,86 @@ fn kind_name(kind: GitObjectKind) -> &'static str {
         GitObjectKind::Tree => "tree",
         GitObjectKind::Commit => "commit",
         GitObjectKind::Tag => "tag",
+    }
+}
+
+/// Validate a full Git ref name under `refs/` according to `git-check-ref-format(1)`.
+pub(crate) fn is_valid_full_ref_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("refs/") else {
+        return false;
+    };
+    if rest.is_empty() || name.ends_with('/') || name.ends_with('.') {
+        return false;
+    }
+    if name.contains("..") || name.contains("@{") {
+        return false;
+    }
+    for byte in name.bytes() {
+        if byte < 0x20
+            || byte == 0x7f
+            || matches!(byte, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        {
+            return false;
+        }
+    }
+    for component in rest.split('/') {
+        if component.is_empty() || component.starts_with('.') || component.ends_with(".lock") {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_process_ref_validation_matches_git_check_ref_format() {
+        let cases = [
+            "refs/heads/main",
+            "refs/heads/feature/sub-branch_1.0",
+            "refs/tags/v1.2.3",
+            "refs/heads/@",
+            "refs/heads/foo@bar",
+            "refs/heads/foo./bar",
+            "refs/heads/foo.",
+            "refs/heads/.hidden",
+            "refs/heads/dir/.hidden",
+            "refs/heads/main.lock",
+            "refs/heads/dir.lock/main",
+            "refs/heads/a..b",
+            "refs/heads/a//b",
+            "refs/heads/trailing/",
+            "refs/",
+            "HEAD",
+            "heads/main",
+            "refs/heads/bad space",
+            "refs/heads/bad~1",
+            "refs/heads/bad^1",
+            "refs/heads/bad:ref",
+            "refs/heads/bad?ref",
+            "refs/heads/bad*ref",
+            "refs/heads/bad[ref",
+            "refs/heads/bad\\ref",
+            "refs/heads/bad@{0}",
+            "refs/heads/bad\x01ctrl",
+            "refs/heads/bad\x7fdel",
+        ];
+
+        for name in cases {
+            let expected = name.starts_with("refs/")
+                && git()
+                    .args(["check-ref-format", name])
+                    .output()
+                    .expect("run git check-ref-format")
+                    .status
+                    .success();
+            assert_eq!(
+                is_valid_full_ref_name(name),
+                expected,
+                "mismatch for ref name {name:?}"
+            );
+        }
     }
 }

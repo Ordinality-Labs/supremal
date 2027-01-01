@@ -852,3 +852,197 @@ fn ten_thousand_randomized_restart_states() {
     }
     assert!(stops.into_iter().all(|count| count > 0));
 }
+
+#[test]
+fn concurrent_quarantine_survives_repair_while_abandoned_quarantine_is_removed() {
+    let fixture = Fixture::new();
+    let objects = fixture.root.join("repo.git/objects");
+
+    // Seed an abandoned legacy quarantine directory (no lock file) and an
+    // abandoned locked-then-unlocked quarantine directory + lock file pair.
+    let abandoned_legacy = objects.join("incoming-abandoned-legacy");
+    fs::create_dir_all(abandoned_legacy.join("pack")).unwrap();
+    let abandoned_locked = objects.join("incoming-abandoned-locked");
+    fs::create_dir_all(abandoned_locked.join("pack")).unwrap();
+    let abandoned_lock_file = objects.join("incoming-abandoned-locked.lock");
+    fs::write(&abandoned_lock_file, b"").unwrap();
+
+    let quarantined = Barrier::new(2);
+    let repaired = Barrier::new(2);
+
+    std::thread::scope(|scope| {
+        let pusher = scope.spawn(|| {
+            fixture.repo.push_with_checkpoints(
+                &Access,
+                &policy(),
+                PushRequest::new("allowed", &fixture.updates(), &fixture.pack),
+                |at| {
+                    if at == PushCheckpoint::Quarantined {
+                        // Signal repair thread while holding active quarantine
+                        // and NOT holding the repository lock.
+                        quarantined.wait();
+                        repaired.wait();
+                    }
+                    Ok(())
+                },
+            )
+        });
+
+        quarantined.wait();
+        // If push held lock_repository across quarantine/index-pack, this call
+        // would deadlock. Running it here also tests live quarantine protection.
+        fixture.repo.repair_from_git().unwrap();
+
+        assert!(!abandoned_legacy.exists());
+        assert!(!abandoned_locked.exists());
+        assert!(!abandoned_lock_file.exists());
+        let live_quarantines = fs::read_dir(&objects)
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (entry.file_type().unwrap().is_dir() && name.starts_with("incoming-supremal-"))
+                    .then_some(name)
+            })
+            .count();
+        assert_eq!(
+            live_quarantines, 1,
+            "live concurrent quarantine must survive repair_locked"
+        );
+
+        repaired.wait();
+        let receipt = pusher.join().unwrap().unwrap();
+        assert_eq!(receipt.updated, [MAIN, OTHER]);
+    });
+
+    fixture.assert_consistent(2, 2);
+}
+
+#[test]
+fn dirty_flag_recovers_pending_record_on_next_push_without_reopen() {
+    let fixture = Fixture::new();
+    let receipt = fixture
+        .repo
+        .push_with_checkpoints(
+            &Access,
+            &policy(),
+            PushRequest::new("allowed", &fixture.updates(), &fixture.pack),
+            |at| {
+                if at == PushCheckpoint::Record {
+                    Err(io::ErrorKind::StorageFull.into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+    assert!(receipt.record_pending);
+
+    // Without calling PushRepository::open or repair_from_git, the next push
+    // must detect the dirty state / pending record, run repair_locked, and
+    // proceed cleanly.
+    let second = fixture
+        .repo
+        .push(
+            &Access,
+            &policy(),
+            PushRequest::new("allowed", &[change(OTHER, Some(&fixture.next), None)], &[]),
+        )
+        .unwrap();
+    assert_eq!(second.updated, [OTHER]);
+    assert!(!second.record_pending);
+    assert_eq!(fixture.git.read_ref(OTHER).unwrap(), None);
+    assert_eq!(
+        fixture.git.read_ref(MAIN).unwrap(),
+        Some(fixture.next.clone())
+    );
+    // 1 seed + 1 recovered push (1 index outbox) + 1 delete push (2 outbox).
+    fixture.assert_consistent(3, 3);
+}
+
+#[test]
+fn batched_hundred_blob_fifty_ref_push_with_secret_scanning() {
+    let fixture = Fixture::new();
+    let src_dir = fixture.root.join("batch-source.git");
+    let src = BareGitDataStore::open(&src_dir).unwrap();
+
+    let mut oids = Vec::with_capacity(102);
+    let mut tree_entries = Vec::new();
+    for i in 0..100 {
+        let content = format!("clean blob payload {i:03} with benign text\n");
+        let blob = src
+            .write_object(GitObjectKind::Blob, content.as_bytes())
+            .unwrap();
+        oids.push(blob.clone());
+        tree_entries.extend_from_slice(format!("100644 file-{i:03}\0").as_bytes());
+        for pair in (0..blob.len()).step_by(2) {
+            tree_entries.push(u8::from_str_radix(&blob[pair..pair + 2], 16).unwrap());
+        }
+    }
+    let tree = src
+        .write_object(GitObjectKind::Tree, &tree_entries)
+        .unwrap();
+    oids.push(tree.clone());
+    let commit = src
+        .write_object(GitObjectKind::Commit, &commit_data(&tree, "batch-100"))
+        .unwrap();
+    oids.push(commit.clone());
+
+    let mut child = command(&src_dir, &["pack-objects", "--stdout"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for oid in &oids {
+            writeln!(stdin, "{oid}").unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let pack = output.stdout;
+
+    let updates: Vec<RefUpdate> = (0..50)
+        .map(|i| change(&format!("refs/heads/batch-{i:02}"), None, Some(&commit)))
+        .collect();
+    let scan_policy = PushPolicy {
+        max_pack_bytes: 1024 * 1024,
+        max_object_bytes: 1024 * 1024,
+        secret_patterns: vec![
+            b"forbidden-token-alpha".to_vec(),
+            b"forbidden-token-beta".to_vec(),
+            b"forbidden-token-gamma".to_vec(),
+            b"forbidden-token-delta".to_vec(),
+        ],
+        ..policy()
+    };
+
+    let receipt = fixture
+        .repo
+        .push(
+            &Access,
+            &scan_policy,
+            PushRequest::new("allowed", &updates, &pack),
+        )
+        .unwrap();
+    assert_eq!(receipt.updated.len(), 50);
+    assert!(receipt.conflicts.is_empty());
+    fixture.assert_consistent(2, 2);
+
+    // Reject if a pattern matches one of the newly packed blobs.
+    let reject_policy = PushPolicy {
+        secret_patterns: vec![b"clean blob payload 077".to_vec()],
+        ..scan_policy
+    };
+    let fixture2 = Fixture::new();
+    assert!(matches!(
+        fixture2.repo.push(
+            &Access,
+            &reject_policy,
+            PushRequest::new("allowed", &updates, &pack),
+        ),
+        Err(PushError::Policy(PolicyDenial::Secret))
+    ));
+    fixture2.assert_unpublished();
+}

@@ -245,70 +245,84 @@ pub fn scan_blob_for_secrets(bytes: &[u8]) -> SecretScanResult<'static> {
         b"OPENSSH PRIVATE KEY-----",
         b"PGP PRIVATE KEY BLOCK-----",
     ];
-    let mut offset = 0;
-    while let Some(rel) = find_bytes(&bytes[offset..], PEM_PREFIX) {
-        let pos = offset + rel;
-        let tail = &bytes[pos + PEM_PREFIX.len()..];
-        if PEM_SUFFIXES.iter().any(|suffix| tail.starts_with(suffix)) {
-            return SecretScanResult::Found {
-                rule: "secret-private-key",
-            };
-        }
-        offset = pos + PEM_PREFIX.len();
+
+    if bytes.len() < 4 {
+        return SecretScanResult::Clean;
     }
 
-    const PATTERNS: &[(&[u8], &str)] = &[
-        (b"ghp_", "secret-github-token"),
-        (b"gho_", "secret-github-token"),
-        (b"ghs_", "secret-github-token"),
-        (b"ghu_", "secret-github-token"),
-        (b"ghr_", "secret-github-token"),
-        (b"github_pat_", "secret-github-token"),
-        (b"glpat-", "secret-gitlab-token"),
-        (b"xoxb-", "secret-slack-token"),
-        (b"xoxp-", "secret-slack-token"),
-        (b"xoxa-", "secret-slack-token"),
-        (b"xoxr-", "secret-slack-token"),
-        (b"xoxs-", "secret-slack-token"),
-        (b"AKIA", "secret-aws-access-key"),
-    ];
-
-    for (needle, rule) in PATTERNS {
-        let mut offset = 0;
-        while let Some(rel) = find_bytes(&bytes[offset..], needle) {
-            let pos = offset + rel;
-            let tail = &bytes[pos + needle.len()..];
-            if *rule == "secret-aws-access-key" {
-                if tail.len() >= 16
-                    && tail[..16]
-                        .iter()
-                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-                {
-                    return SecretScanResult::Found { rule };
+    let limit = bytes.len() - 4;
+    let mut i = 0;
+    while i <= limit {
+        match bytes[i] {
+            b'-' => {
+                if bytes[i..].starts_with(PEM_PREFIX) {
+                    let tail = &bytes[i + PEM_PREFIX.len()..];
+                    if PEM_SUFFIXES.iter().any(|suffix| tail.starts_with(suffix)) {
+                        return SecretScanResult::Found {
+                            rule: "secret-private-key",
+                        };
+                    }
                 }
-            } else {
-                let token_len = tail
-                    .iter()
-                    .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || **b == b'-')
-                    .count();
-                if token_len >= 12 {
+            }
+            b'A' => {
+                if bytes[i + 1] == b'K' && bytes[i + 2] == b'I' && bytes[i + 3] == b'A' {
+                    let tail = &bytes[i + 4..];
+                    if tail.len() >= 16
+                        && tail[..16]
+                            .iter()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    {
+                        return SecretScanResult::Found {
+                            rule: "secret-aws-access-key",
+                        };
+                    }
+                }
+            }
+            b'g' => {
+                let rest = &bytes[i..];
+                let (prefix_len, rule) = if rest[1] == b'h'
+                    && rest[3] == b'_'
+                    && matches!(rest[2], b'p' | b'o' | b's' | b'u' | b'r')
+                {
+                    (4, "secret-github-token")
+                } else if rest.starts_with(b"github_pat_") {
+                    (11, "secret-github-token")
+                } else if rest.starts_with(b"glpat-") {
+                    (6, "secret-gitlab-token")
+                } else {
+                    (0, "")
+                };
+                if prefix_len != 0 && has_token_tail(&rest[prefix_len..]) {
                     return SecretScanResult::Found { rule };
                 }
             }
-            offset = pos + needle.len();
+            b'x' => {
+                let rest = &bytes[i..];
+                if rest.len() >= 5
+                    && rest[1] == b'o'
+                    && rest[2] == b'x'
+                    && rest[4] == b'-'
+                    && matches!(rest[3], b'b' | b'p' | b'a' | b'r' | b's')
+                    && has_token_tail(&rest[5..])
+                {
+                    return SecretScanResult::Found {
+                        rule: "secret-slack-token",
+                    };
+                }
+            }
+            _ => {}
         }
+        i += 1;
     }
 
     SecretScanResult::Clean
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+fn has_token_tail(tail: &[u8]) -> bool {
+    tail.len() >= 12
+        && tail[..12]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
 }
 
 fn check_write<'a>(
@@ -725,6 +739,38 @@ mod tests {
         assert_eq!(
             scan_blob_for_secrets(b"example AKIA_NOT_A_KEY"),
             SecretScanResult::Clean
+        );
+        assert_eq!(scan_blob_for_secrets(b""), SecretScanResult::Clean);
+        assert_eq!(scan_blob_for_secrets(b"abc"), SecretScanResult::Clean);
+
+        let mut gl = alloc::string::String::from("token=");
+        gl.push_str("glpat-");
+        gl.push_str("abcdefghij12");
+        assert_eq!(
+            scan_blob_for_secrets(gl.as_bytes()),
+            SecretScanResult::Found {
+                rule: "secret-gitlab-token"
+            }
+        );
+
+        let mut slack = alloc::string::String::from("hook=");
+        slack.push_str("xoxb-");
+        slack.push_str("1234567890ab");
+        assert_eq!(
+            scan_blob_for_secrets(slack.as_bytes()),
+            SecretScanResult::Found {
+                rule: "secret-slack-token"
+            }
+        );
+
+        let mut pat = alloc::string::String::from("pat=");
+        pat.push_str("github_pat_");
+        pat.push_str("ABCDEFGHIJ12");
+        assert_eq!(
+            scan_blob_for_secrets(pat.as_bytes()),
+            SecretScanResult::Found {
+                rule: "secret-github-token"
+            }
         );
     }
 }

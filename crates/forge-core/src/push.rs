@@ -1,7 +1,8 @@
 //! Policy and reconciliation for hosted Git pushes.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,13 +96,137 @@ impl PushPolicy {
         Ok(())
     }
 
+    pub fn secret_matcher(&self) -> Option<SecretMatcher> {
+        SecretMatcher::new(&self.secret_patterns)
+    }
+
     pub fn check_content(&self, bytes: &[u8]) -> Result<(), PolicyDenial> {
-        if self.secret_patterns.iter().any(|pattern| {
-            !pattern.is_empty() && bytes.windows(pattern.len()).any(|window| window == pattern)
-        }) {
+        if let Some(matcher) = self.secret_matcher()
+            && matcher.matches(bytes)
+        {
             return Err(PolicyDenial::Secret);
         }
         Ok(())
+    }
+}
+
+/// Compiled single-pass multi-pattern matcher for literal secret byte patterns.
+///
+/// Uses an Aho-Corasick automaton with a direct 256-entry root transition table
+/// so non-matching bytes stay in the root state in O(1) time without external
+/// dependencies.
+#[derive(Clone, Debug)]
+pub struct SecretMatcher {
+    root_next: [u32; 256],
+    nodes: Vec<AutomatonNode>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AutomatonNode {
+    edges: Vec<(u8, u32)>,
+    fail: u32,
+    matched: bool,
+}
+
+impl AutomatonNode {
+    fn find_edge(&self, byte: u8) -> Option<u32> {
+        self.edges
+            .iter()
+            .find_map(|&(b, next)| (b == byte).then_some(next))
+    }
+}
+
+impl SecretMatcher {
+    /// Build a compiled matcher from `patterns`, returning `None` if there are
+    /// no nonempty patterns.
+    pub fn new(patterns: &[Vec<u8>]) -> Option<Self> {
+        let mut nodes = vec![AutomatonNode::default()];
+        let mut has_pattern = false;
+
+        for pattern in patterns {
+            if pattern.is_empty() {
+                continue;
+            }
+            has_pattern = true;
+            let mut cur = 0usize;
+            for &byte in pattern {
+                if let Some(next) = nodes[cur].find_edge(byte) {
+                    cur = next as usize;
+                } else {
+                    let next = nodes.len() as u32;
+                    nodes.push(AutomatonNode::default());
+                    nodes[cur].edges.push((byte, next));
+                    cur = next as usize;
+                }
+            }
+            nodes[cur].matched = true;
+        }
+
+        if !has_pattern {
+            return None;
+        }
+
+        let mut root_next = [0u32; 256];
+        let mut queue = VecDeque::new();
+        for &(byte, child) in &nodes[0].edges {
+            root_next[byte as usize] = child;
+            queue.push_back(child);
+        }
+
+        while let Some(u) = queue.pop_front() {
+            let edge_count = nodes[u as usize].edges.len();
+            for edge_idx in 0..edge_count {
+                let (byte, v) = nodes[u as usize].edges[edge_idx];
+                let mut f = nodes[u as usize].fail;
+                while f != 0 && nodes[f as usize].find_edge(byte).is_none() {
+                    f = nodes[f as usize].fail;
+                }
+                let target = if f == 0 {
+                    root_next[byte as usize]
+                } else {
+                    nodes[f as usize].find_edge(byte).unwrap_or(0)
+                };
+                nodes[v as usize].fail = target;
+                if nodes[target as usize].matched {
+                    nodes[v as usize].matched = true;
+                }
+                queue.push_back(v);
+            }
+        }
+
+        Some(Self { root_next, nodes })
+    }
+
+    /// Scan `bytes` in a single pass, returning `true` if any pattern matches.
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        let mut state = 0usize;
+        for &byte in bytes {
+            if state == 0 {
+                state = self.root_next[byte as usize] as usize;
+                if state != 0 && self.nodes[state].matched {
+                    return true;
+                }
+                continue;
+            }
+            loop {
+                if let Some(next) = self.nodes[state].find_edge(byte) {
+                    state = next as usize;
+                    if self.nodes[state].matched {
+                        return true;
+                    }
+                    break;
+                }
+                state = self.nodes[state].fail as usize;
+                if state == 0 {
+                    state = self.root_next[byte as usize] as usize;
+                    if state != 0 && self.nodes[state].matched {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -127,4 +252,46 @@ pub fn reconcile_refs(stored: &Refs, git: &Refs) -> Vec<RefUpdate> {
         }
     }
     updates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy_with_patterns(patterns: &[&[u8]]) -> PushPolicy {
+        PushPolicy {
+            protected_refs: Vec::new(),
+            max_pack_bytes: u64::MAX,
+            max_object_bytes: u64::MAX,
+            secret_patterns: patterns.iter().map(|p| p.to_vec()).collect(),
+            require_signed_commits: false,
+        }
+    }
+
+    #[test]
+    fn secret_matcher_ignores_empty_patterns() {
+        let policy = policy_with_patterns(&[b""]);
+        assert!(policy.secret_matcher().is_none());
+        assert_eq!(policy.check_content(b"anything"), Ok(()));
+    }
+
+    #[test]
+    fn secret_matcher_handles_overlapping_and_prefix_patterns() {
+        let policy = policy_with_patterns(&[b"ababc", b"bab", b"xyz", b"c"]);
+        assert_eq!(policy.check_content(b"plain text without needles"), Ok(()));
+        assert_eq!(policy.check_content(b"ababd"), Err(PolicyDenial::Secret));
+        assert_eq!(policy.check_content(b"zzxyz"), Err(PolicyDenial::Secret));
+        assert_eq!(policy.check_content(b"c"), Err(PolicyDenial::Secret));
+
+        let nested = policy_with_patterns(&[b"abcdef", b"bcd"]);
+        assert_eq!(nested.check_content(b"xxbcdeyy"), Err(PolicyDenial::Secret));
+        assert_eq!(nested.check_content(b"xxabceyy"), Ok(()));
+    }
+
+    #[test]
+    fn secret_matcher_handles_failure_link_backtracking() {
+        let policy = policy_with_patterns(&[b"aaaab", b"aab"]);
+        assert_eq!(policy.check_content(b"aaaaaa"), Ok(()));
+        assert_eq!(policy.check_content(b"aaaaaab"), Err(PolicyDenial::Secret));
+    }
 }

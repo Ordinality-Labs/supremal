@@ -2,18 +2,21 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use forge_core::push::{
-    PolicyDenial, Publication, PushAccess, PushPolicy, RefUpdate, Refs, publication, reconcile_refs,
+    PolicyDenial, Publication, PushAccess, PushPolicy, RefUpdate, Refs, SecretMatcher, publication,
+    reconcile_refs,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+#[cfg(windows)]
+use crate::git_data::make_writable;
 use crate::git_data::{
     backend, check_id, checked, lock_repository, output_str, sync_dir, sync_file,
 };
@@ -124,11 +127,17 @@ pub enum PushCheckpoint {
     Recorded,
 }
 
+struct PushDb {
+    conn: Connection,
+    dirty: bool,
+    last_tables_list: Option<String>,
+}
+
 pub struct PushRepository {
     name: String,
     git: BareGitDataStore,
     root: PathBuf,
-    db: Mutex<Connection>,
+    db: Mutex<PushDb>,
 }
 
 impl PushRepository {
@@ -157,7 +166,11 @@ impl PushRepository {
             name,
             git,
             root,
-            db: Mutex::new(SqliteStore::open_transactional(database.as_ref())?),
+            db: Mutex::new(PushDb {
+                conn: SqliteStore::open_transactional(database.as_ref())?,
+                dirty: true,
+                last_tables_list: None,
+            }),
         };
         repo.repair_from_git()?;
         Ok(repo)
@@ -185,17 +198,16 @@ impl PushRepository {
             .filter(|access| access.can_write && !access.actor.is_empty())
             .ok_or(PushError::Unauthorized)?;
         point(Authenticated)?;
-        let _lock = lock_repository(&self.root)?;
-        let mut db = self
-            .db
-            .lock()
-            .map_err(|_| backend("push database lock poisoned"))?;
-        let refs = self.repair_locked(&mut db)?;
         validate_updates(request.updates)?;
+        for update in request.updates {
+            self.git.check_ref(&update.name)?;
+        }
+        policy.check_pack_size(request.pack.len() as u64)?;
+        policy.check_refs(&access, request.updates)?;
 
         point(CreateQuarantine)?;
-        let quarantine = Quarantine::new(&self.root.join("objects"))?;
         let objects = self.root.join("objects");
+        let quarantine = Quarantine::new(&objects)?;
         let isolated = |args: &[&str]| {
             let mut command = self.git.command(args);
             // Git accepts C-quoted entries in the alternate object directory list.
@@ -207,11 +219,10 @@ impl PushRepository {
                     .replace('"', "\\\"")
             );
             command
-                .env("GIT_OBJECT_DIRECTORY", &quarantine.0)
+                .env("GIT_OBJECT_DIRECTORY", &quarantine.path)
                 .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate);
             command
         };
-        policy.check_pack_size(request.pack.len() as u64)?;
         let mut pack = Pack::default();
         if !request.pack.is_empty() {
             point(ReceivePack)?;
@@ -235,12 +246,11 @@ impl PushRepository {
         }
         point(Quarantined)?;
 
-        policy.check_refs(&access, request.updates)?;
         let mut signature_verified = BTreeSet::new();
         if let Some(index) = pack.files.last() {
             let output = checked(
                 isolated(&["verify-pack", "-v", "--"])
-                    .arg(quarantine.0.join("pack").join(index))
+                    .arg(quarantine.path.join("pack").join(index))
                     .output()?,
             )?;
             let mut packed_objects = BTreeSet::new();
@@ -251,43 +261,86 @@ impl PushRepository {
                     packed_objects.insert(oid);
                 }
             }
-            let input = packed_objects
-                .iter()
-                .map(|oid| format!("{oid}\n"))
-                .collect::<String>();
-            let existing = run_input(
-                self.git.command(&["cat-file", "--batch-check"]),
-                input.as_bytes(),
-            )?;
-            let mut missing = String::new();
-            for line in output_str(&existing)?.lines() {
-                if let Some(oid) = line.strip_suffix(" missing") {
-                    missing.push_str(oid);
-                    missing.push('\n');
+            if !packed_objects.is_empty() {
+                let input = packed_objects
+                    .iter()
+                    .map(|oid| format!("{oid}\n"))
+                    .collect::<String>();
+                let existing = run_input(
+                    self.git.command(&["cat-file", "--batch-check"]),
+                    input.as_bytes(),
+                )?;
+                let mut missing = String::new();
+                let mut missing_count = 0usize;
+                for line in output_str(&existing)?.lines() {
+                    if let Some(oid) = line.strip_suffix(" missing") {
+                        missing.push_str(oid);
+                        missing.push('\n');
+                        missing_count += 1;
+                    }
                 }
-            }
-            let metadata = run_input(isolated(&["cat-file", "--batch-check"]), missing.as_bytes())?;
-            for line in output_str(&metadata)?.lines() {
-                let mut fields = line.split_ascii_whitespace();
-                let (Some(oid), Some(kind), Some(size)) =
-                    (fields.next(), fields.next(), fields.next())
-                else {
-                    return Err(backend("invalid object metadata from Git").into());
-                };
-                let size = size
-                    .parse()
-                    .map_err(|_| backend("invalid object size from Git"))?;
-                policy.check_object_size(size)?;
-                if !policy.secret_patterns.is_empty() {
-                    let bytes = checked(isolated(&["cat-file", kind, oid]).output()?)?;
-                    policy.check_content(&bytes)?;
-                }
-                if policy.require_signed_commits && kind == "commit" {
-                    verify_commit(&isolated, oid)?;
-                    signature_verified.insert(oid.to_owned());
+                if missing_count > 0 {
+                    let commits_to_verify = if let Some(matcher) = policy.secret_matcher() {
+                        inspect_and_scan_batch(
+                            isolated(&["cat-file", "--batch"]),
+                            missing.as_bytes(),
+                            missing_count,
+                            policy,
+                            &matcher,
+                        )?
+                    } else {
+                        let metadata = run_input(
+                            isolated(&["cat-file", "--batch-check"]),
+                            missing.as_bytes(),
+                        )?;
+                        let mut commits = Vec::new();
+                        for line in output_str(&metadata)?.lines() {
+                            let mut fields = line.split_ascii_whitespace();
+                            let (Some(oid), Some(kind), Some(size)) =
+                                (fields.next(), fields.next(), fields.next())
+                            else {
+                                return Err(backend("invalid object metadata from Git").into());
+                            };
+                            let size = size
+                                .parse()
+                                .map_err(|_| backend("invalid object size from Git"))?;
+                            policy.check_object_size(size)?;
+                            if policy.require_signed_commits && kind == "commit" {
+                                commits.push(oid.to_owned());
+                            }
+                        }
+                        commits
+                    };
+                    if policy.require_signed_commits && !commits_to_verify.is_empty() {
+                        verify_commits(&isolated, &commits_to_verify)?;
+                        signature_verified.extend(commits_to_verify);
+                    }
                 }
             }
         }
+
+        let _lock = lock_repository(&self.root)?;
+        let mut state = self
+            .db
+            .lock()
+            .map_err(|_| backend("push database lock poisoned"))?;
+        let current_tables = self.read_tables_list()?;
+        let needs_repair = state.dirty
+            || state.last_tables_list.as_deref() != Some(current_tables.as_str())
+            || has_pending_push(&state.conn, &self.name)?;
+        let refs = if needs_repair {
+            self.repair_locked(&mut state)?
+        } else {
+            stored_refs(&state.conn, &self.name)?
+        };
+        let before_tables: BTreeSet<String> = state
+            .last_tables_list
+            .as_deref()
+            .unwrap_or(&current_tables)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+
         let (conflicts, updates): (Vec<_>, Vec<_>) = request
             .updates
             .iter()
@@ -300,9 +353,6 @@ impl PushRepository {
             return Err(PushError::RefConflict(conflicts));
         }
         let updates = updates.into_iter().cloned().collect::<Vec<_>>();
-        for update in &updates {
-            self.git.check_ref(&update.name)?;
-        }
         let targets = updates
             .iter()
             .filter_map(|update| update.new.as_deref())
@@ -314,17 +364,24 @@ impl PushRepository {
                 "--missing=error",
                 "--no-object-names",
             ]);
-            let reachable = checked(walk.args(&targets).args(["--not", "--all"]).output()?)?;
+            checked(walk.args(&targets).args(["--not", "--all"]).output()?)?;
             if policy.require_signed_commits {
-                for oid in output_str(&reachable)?.lines() {
+                let mut commit_walk = isolated(&["rev-list", "--no-object-names"]);
+                let commits = checked(
+                    commit_walk
+                        .args(&targets)
+                        .args(["--not", "--all"])
+                        .output()?,
+                )?;
+                let mut unverified = Vec::new();
+                for oid in output_str(&commits)?.lines() {
                     check_id(oid)?;
-                    if signature_verified.contains(oid) {
-                        continue;
+                    if !signature_verified.contains(oid) {
+                        unverified.push(oid.to_owned());
                     }
-                    let kind = checked(isolated(&["cat-file", "-t", oid]).output()?)?;
-                    if output_str(&kind)?.trim_end() == "commit" {
-                        verify_commit(&isolated, oid)?;
-                    }
+                }
+                if !unverified.is_empty() {
+                    verify_commits(&isolated, &unverified)?;
                 }
             }
         }
@@ -336,7 +393,7 @@ impl PushRepository {
         let mut transaction =
             RefTransaction::spawn(isolated(&["update-ref", "--no-deref", "--stdin"]))?;
         let id = insert_intent(
-            &mut db,
+            &mut state.conn,
             &self.name,
             &access.actor,
             &updates,
@@ -352,19 +409,15 @@ impl PushRepository {
                 let target = destination.join(name);
                 if pack.created.contains(name) {
                     point(PromoteObject)?;
-                    let mut source = File::open(quarantine.0.join("pack").join(name))?;
-                    let staged = quarantine.0.join(name);
-                    let mut file = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&staged)?;
-                    io::copy(&mut source, &mut file)?;
-                    file.sync_all()?;
-                    drop(file);
-                    fs::hard_link(staged, &target)?;
-                    installed.push(target.clone());
+                    let source = quarantine.path.join("pack").join(name);
+                    #[cfg(windows)]
+                    make_writable(&source)?;
+                    sync_file(&source)?;
+                    fs::hard_link(&source, &target)?;
+                    installed.push(target);
+                } else {
+                    sync_file(&target)?;
                 }
-                sync_file(&target)?;
             }
             sync_dir(&destination)?;
             sync_dir(&objects)?;
@@ -388,11 +441,17 @@ impl PushRepository {
                     },
                 );
             }
-            self.sync_refs().map_err(PushError::PublicationUncertain)?;
-            Ok::<_, PushError>(())
+            let after_tables = self
+                .sync_refs_since(Some(&before_tables))
+                .map_err(PushError::PublicationUncertain)?;
+            Ok::<String, PushError>(after_tables)
         })();
         match publish {
-            Err(error @ PushError::PublicationUncertain(_)) => return Err(error),
+            Err(error @ PushError::PublicationUncertain(_)) => {
+                state.dirty = true;
+                state.last_tables_list = None;
+                return Err(error);
+            }
             Err(error) => {
                 if !commit_attempted && !installed.is_empty() {
                     for path in installed.iter().rev() {
@@ -400,16 +459,23 @@ impl PushRepository {
                     }
                     sync_dir(&destination)?;
                 }
-                self.repair_locked(&mut db)?;
+                state.dirty = true;
+                state.last_tables_list = None;
+                self.repair_locked(&mut state)?;
                 return Err(error);
             }
-            Ok(()) => {}
+            Ok(after_tables) => {
+                state.last_tables_list = Some(after_tables);
+            }
         }
 
         let record_pending = point(RefsDurable).is_err()
             || point(Record).is_err()
-            || finish_push(&mut db, &self.name, id, &updates, true).is_err();
-        if !record_pending {
+            || finish_push(&mut state.conn, &self.name, id, &updates, true).is_err();
+        if record_pending {
+            state.dirty = true;
+            state.last_tables_list = None;
+        } else {
             let _ = point(Recorded);
         }
         Ok(PushReceipt {
@@ -422,26 +488,34 @@ impl PushRepository {
 
     pub fn repair_from_git(&self) -> Result<(), StoreError> {
         let _lock = lock_repository(&self.root)?;
-        let mut db = self
+        let mut state = self
             .db
             .lock()
             .map_err(|_| backend("push database lock poisoned"))?;
-        self.repair_locked(&mut db).map(|_| ())
+        self.repair_locked(&mut state).map(|_| ())
     }
 
-    fn sync_refs(&self) -> Result<(), StoreError> {
+    fn read_tables_list(&self) -> Result<String, StoreError> {
+        Ok(fs::read_to_string(self.root.join("reftable/tables.list"))?)
+    }
+
+    fn sync_refs_since(&self, before: Option<&BTreeSet<String>>) -> Result<String, StoreError> {
         let directory = self.root.join("reftable");
         let list = directory.join("tables.list");
-        for table in fs::read_to_string(&list)?.lines() {
-            sync_file(&directory.join(table))?;
+        let content = fs::read_to_string(&list)?;
+        for table in content.lines() {
+            if before.is_none_or(|existing| !existing.contains(table)) {
+                sync_file(&directory.join(table))?;
+            }
         }
         sync_file(&list)?;
         sync_dir(&directory)?;
         sync_dir(&self.root)?;
-        Ok(())
+        Ok(content)
     }
 
-    fn repair_locked(&self, db: &mut Connection) -> Result<Refs, StoreError> {
+    fn repair_locked(&self, state: &mut PushDb) -> Result<Refs, StoreError> {
+        let db = &mut state.conn;
         let pending = db
             .query_row(
                 "SELECT id, git_pid FROM push_records WHERE repository = ?1 AND accepted = 0",
@@ -453,21 +527,13 @@ impl PushRepository {
             wait_for_git(pid)?;
             remove_if_exists(&self.root.join("reftable/tables.list.lock"))?;
         }
-        let objects = self.root.join("objects");
-        for entry in fs::read_dir(&objects)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir()
-                && entry.file_name().to_string_lossy().starts_with("incoming-")
-            {
-                remove_quarantine(&entry.path())?;
-            }
-        }
+        cleanup_abandoned_quarantines(&self.root.join("objects"))?;
         let git_refs = self.git.list_refs()?.into_iter().collect::<Refs>();
         if let Some((id, _)) = pending {
             let updates = record_updates(db, id)?;
             match publication(&updates, &git_refs) {
                 Publication::Published => {
-                    self.sync_refs()?;
+                    self.sync_refs_since(None)?;
                     finish_push(db, &self.name, id, &updates, false)?;
                 }
                 Publication::Unpublished | Publication::Diverged => {
@@ -487,17 +553,127 @@ impl PushRepository {
             apply_refs(&tx, &self.name, &drift)?;
             tx.commit()?;
         }
+        state.last_tables_list = Some(self.read_tables_list()?);
+        state.dirty = false;
         Ok(git_refs)
     }
 }
 
-fn verify_commit(isolated: &impl Fn(&[&str]) -> Command, oid: &str) -> Result<(), PushError> {
-    if !isolated(&["verify-commit", "--raw", oid])
-        .output()?
-        .status
-        .success()
-    {
-        return Err(PolicyDenial::SignatureRequired.into());
+fn inspect_and_scan_batch(
+    mut command: Command,
+    missing_input: &[u8],
+    expected_count: usize,
+    policy: &PushPolicy,
+    matcher: &SecretMatcher,
+) -> Result<Vec<String>, PushError> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("piped Git stdin");
+    let stdout = child.stdout.take().expect("piped Git stdout");
+
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(missing_input));
+        let mut reader = BufReader::new(stdout);
+        let mut header = String::new();
+        let mut body = Vec::new();
+        let mut commits = Vec::new();
+        let mut seen = 0usize;
+        let mut early_err: Option<PushError> = None;
+
+        loop {
+            header.clear();
+            let read_bytes = match reader.read_line(&mut header) {
+                Ok(n) => n,
+                Err(error) => {
+                    early_err = Some(error.into());
+                    break;
+                }
+            };
+            if read_bytes == 0 {
+                break;
+            }
+            let line = header.trim_end_matches(['\r', '\n']);
+            let mut fields = line.split_ascii_whitespace();
+            let (Some(oid), Some(kind), Some(size_str)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                early_err = Some(backend("invalid object metadata from Git").into());
+                break;
+            };
+            let size: u64 = match size_str.parse() {
+                Ok(size) => size,
+                Err(_) => {
+                    early_err = Some(backend("invalid object size from Git").into());
+                    break;
+                }
+            };
+            if let Err(denial) = policy.check_object_size(size) {
+                early_err = Some(denial.into());
+                break;
+            }
+            let size_usize = match usize::try_from(size) {
+                Ok(size) => size,
+                Err(_) => {
+                    early_err = Some(backend("object size exceeds addressable memory").into());
+                    break;
+                }
+            };
+            body.resize(size_usize, 0);
+            if let Err(error) = reader.read_exact(&mut body) {
+                early_err = Some(error.into());
+                break;
+            }
+            let mut delimiter = [0u8; 1];
+            if let Err(error) = reader.read_exact(&mut delimiter) {
+                early_err = Some(error.into());
+                break;
+            }
+            if delimiter[0] != b'\n' {
+                early_err = Some(backend("unexpected delimiter from Git cat-file --batch").into());
+                break;
+            }
+            if matcher.matches(&body) {
+                early_err = Some(PolicyDenial::Secret.into());
+                break;
+            }
+            if policy.require_signed_commits && kind == "commit" {
+                commits.push(oid.to_owned());
+            }
+            seen += 1;
+        }
+
+        drop(reader);
+        if let Some(error) = early_err {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writer.join();
+            return Err(error);
+        }
+
+        let output = child.wait_with_output()?;
+        writer.join().expect("Git stdin writer panicked")?;
+        checked(output)?;
+        if seen != expected_count {
+            return Err(backend("truncated output from Git cat-file --batch").into());
+        }
+        Ok(commits)
+    })
+}
+
+fn verify_commits(
+    isolated: &impl Fn(&[&str]) -> Command,
+    oids: &[String],
+) -> Result<(), PushError> {
+    const CHUNK_SIZE: usize = 256;
+    for chunk in oids.chunks(CHUNK_SIZE) {
+        let mut command = isolated(&["verify-commit", "--raw", "--"]);
+        command.args(chunk);
+        if !command.output()?.status.success() {
+            return Err(PolicyDenial::SignatureRequired.into());
+        }
     }
     Ok(())
 }
@@ -525,24 +701,116 @@ fn validate_updates(updates: &[RefUpdate]) -> Result<(), StoreError> {
     Ok(())
 }
 
-struct Quarantine(PathBuf);
+struct Quarantine {
+    path: PathBuf,
+    lock_path: PathBuf,
+    lock: Option<File>,
+}
 
 impl Quarantine {
     fn new(objects: &Path) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = objects.join(format!("incoming-supremal-{}-{id}", std::process::id()));
-        fs::create_dir(&path)?;
-        let guard = Self(path);
-        fs::create_dir(guard.0.join("pack"))?;
-        Ok(guard)
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let base = format!("incoming-supremal-{}-{id}", std::process::id());
+            let lock_path = objects.join(format!("{base}.lock"));
+            let lock_file = match OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            };
+            lock_file.lock()?;
+            if !lock_path.try_exists()? {
+                drop(lock_file);
+                continue;
+            }
+            let path = objects.join(&base);
+            let guard = Self {
+                path,
+                lock_path,
+                lock: Some(lock_file),
+            };
+            fs::create_dir(&guard.path)?;
+            fs::create_dir(guard.path.join("pack"))?;
+            return Ok(guard);
+        }
     }
 }
 
 impl Drop for Quarantine {
     fn drop(&mut self) {
-        let _ = remove_quarantine(&self.0);
+        let _ = remove_quarantine(&self.path);
+        drop(self.lock.take());
+        let _ = remove_if_exists(&self.lock_path);
     }
+}
+
+fn cleanup_abandoned_quarantines(objects: &Path) -> io::Result<()> {
+    let mut lock_files = Vec::new();
+    for entry in fs::read_dir(objects)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("incoming-") {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            let lock_path = objects.join(format!("{name_str}.lock"));
+            if lock_path.try_exists()? {
+                let lock_file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                match lock_file.try_lock() {
+                    Ok(()) => {
+                        let _ = remove_quarantine(&entry.path());
+                        drop(lock_file);
+                        remove_if_exists(&lock_path)?;
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        // Active concurrent quarantine: leave untouched.
+                    }
+                    Err(TryLockError::Error(error)) => return Err(error),
+                }
+            } else {
+                remove_quarantine(&entry.path())?;
+            }
+        } else if file_type.is_file() && name_str.ends_with(".lock") {
+            lock_files.push(entry.path());
+        }
+    }
+    for lock_path in lock_files {
+        let Some(name) = lock_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(dir_name) = name.strip_suffix(".lock") else {
+            continue;
+        };
+        if objects.join(dir_name).try_exists()? {
+            continue;
+        }
+        let lock_file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        match lock_file.try_lock() {
+            Ok(()) => {
+                drop(lock_file);
+                remove_if_exists(&lock_path)?;
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn remove_quarantine(path: &Path) -> io::Result<()> {
@@ -733,6 +1001,18 @@ impl Drop for RefTransaction {
         }
         let _ = self.child.wait();
     }
+}
+
+fn has_pending_push(db: &Connection, repository: &str) -> Result<bool, StoreError> {
+    let exists = db
+        .query_row(
+            "SELECT 1 FROM push_records WHERE repository = ?1 AND accepted = 0",
+            [repository],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(exists)
 }
 
 fn stored_refs(db: &Connection, repository: &str) -> Result<Refs, StoreError> {
