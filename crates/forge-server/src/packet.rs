@@ -103,7 +103,7 @@ fn packet_input(
             Some(_) => return Err(InputError::Invalid),
             None => PacketTarget::Change(id.to_owned()),
         },
-        (None, None, None) => PacketTarget::Change(String::new()),
+        (None, None, None) => return Err(InputError::Invalid),
         _ => return Err(InputError::Invalid),
     };
     let mut input = PacketInput::new(target);
@@ -443,5 +443,16 @@ mod tests {
         let out = mcp_packet_json(&req).unwrap();
         assert!(!out.contains(&token));
         assert!(out.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn requires_a_target_unless_supplied_by_cli() {
+        let error = packet_json("{}", None, None).unwrap_err();
+        assert!(matches!(error, InputError::Invalid));
+
+        let cli_packet = packet_json("{}", Some("pr-42"), None).unwrap();
+        assert!(cli_packet.contains(r#""target_kind":"change""#));
+        assert!(cli_packet.contains(r#""source":"change_id""#));
+        assert!(cli_packet.contains(r#""text":"pr-42""#));
     }
 }
