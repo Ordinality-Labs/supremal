@@ -7,7 +7,7 @@ use forge_core::review::{
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
-use crate::migrations::REVIEW_SCHEMA_VERSION;
+use crate::migrations::{PAGINATION_INDEX_SCHEMA_VERSION, REVIEW_SCHEMA_VERSION};
 use crate::{SqliteStore, StoreError};
 
 fn invalid() -> StoreError {
@@ -37,13 +37,14 @@ impl SqliteStore {
         )?;
         for item in items {
             tx.execute(
-                "INSERT INTO review_items (provider, instance, account, id, payload)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO review_items (provider, instance, account, id, sort_key, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     source.provider,
                     source.instance,
                     source.account,
                     item.id,
+                    review_item_sort_key(item),
                     review_item_json(item).to_string()
                 ],
             )?;
@@ -61,6 +62,47 @@ impl SqliteStore {
             .map(|row| parse_review_item(&decode(&row?)?))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(build_review_inbox(items))
+    }
+
+    /// List a bounded page of review items ordered by `sort_key ASC` after an optional cursor.
+    pub fn list_review_items_page(
+        &self,
+        after_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ReviewInboxItem>, StoreError> {
+        let version = self.schema_version()?;
+        if version < REVIEW_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        if version < PAGINATION_INDEX_SCHEMA_VERSION {
+            let mut items = self
+                .list_review_items()?
+                .into_iter()
+                .map(|item| (review_item_sort_key(&item), item))
+                .filter(|(key, _)| after_key.is_none_or(|cursor| key.as_str() > cursor))
+                .collect::<Vec<_>>();
+            items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            items.truncate(limit);
+            return Ok(items.into_iter().map(|(_, item)| item).collect());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        if let Some(after_key) = after_key {
+            let mut query = self.conn.prepare(
+                "SELECT payload FROM review_items WHERE sort_key > ?1 ORDER BY sort_key ASC LIMIT ?2",
+            )?;
+            query
+                .query_map(params![after_key, limit], |row| row.get::<_, String>(0))?
+                .map(|row| parse_review_item(&decode(&row?)?))
+                .collect()
+        } else {
+            let mut query = self
+                .conn
+                .prepare("SELECT payload FROM review_items ORDER BY sort_key ASC LIMIT ?1")?;
+            query
+                .query_map(params![limit], |row| row.get::<_, String>(0))?
+                .map(|row| parse_review_item(&decode(&row?)?))
+                .collect()
+        }
     }
 
     pub fn save_review_draft(&self, draft: &ReviewDraft) -> Result<(), StoreError> {
@@ -103,12 +145,68 @@ impl SqliteStore {
             .collect()
     }
 
+    /// List a bounded page of review drafts ordered by ID (`id ASC`) after an optional cursor.
+    pub fn list_review_drafts_page(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ReviewDraft>, StoreError> {
+        if self.schema_version()? < REVIEW_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        if let Some(after_id) = after_id {
+            let mut query = self.conn.prepare(
+                "SELECT payload FROM review_drafts WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
+            )?;
+            query
+                .query_map(params![after_id, limit], |row| row.get::<_, String>(0))?
+                .map(|row| parse_review_draft(&decode(&row?)?))
+                .collect()
+        } else {
+            let mut query = self
+                .conn
+                .prepare("SELECT payload FROM review_drafts ORDER BY id ASC LIMIT ?1")?;
+            query
+                .query_map(params![limit], |row| row.get::<_, String>(0))?
+                .map(|row| parse_review_draft(&decode(&row?)?))
+                .collect()
+        }
+    }
+
     pub fn delete_review_draft(&self, id: &str) -> Result<bool, StoreError> {
         Ok(self
             .conn
             .execute("DELETE FROM review_drafts WHERE id = ?1", [id])?
             != 0)
     }
+}
+
+pub fn review_item_sort_key(item: &ReviewInboxItem) -> String {
+    let source = &item.target.source;
+    json!([
+        item.kind.next_action() as u8,
+        source.provider,
+        source.instance,
+        source.account,
+        item.id,
+    ])
+    .to_string()
+}
+
+pub(crate) fn review_item_sort_key_from_payload(
+    provider: &str,
+    instance: &str,
+    account: &str,
+    id: &str,
+    payload: &str,
+) -> String {
+    let next_action = serde_json::from_str::<Value>(payload)
+        .ok()
+        .and_then(|value| value.get("kind").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|kind| ReviewItemKind::parse(&kind))
+        .map_or(u8::MAX, |kind| kind.next_action() as u8);
+    json!([next_action, provider, instance, account, id]).to_string()
 }
 
 pub fn review_draft_json(draft: &ReviewDraft) -> Value {

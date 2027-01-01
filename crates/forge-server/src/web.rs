@@ -1,16 +1,20 @@
 //! Embedded forge views and local repository management.
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
+use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
 mod redaction;
-use crate::api::http::{self, Query, Request};
-use crate::hosted_repo;
+use crate::api::http::{self, Fault, Query, Request};
+use crate::hosted_repo::{self, StoreAccess};
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -23,6 +27,8 @@ const MESSAGES: &str = include_str!("../../../web/messages.js");
 const SCRIPT: &str = include_str!("../../../web/app.js");
 const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const WEB_WORKERS: usize = 16;
+const WEB_QUEUE_CAPACITY: usize = 64;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum DataStatus {
@@ -258,10 +264,41 @@ pub struct WebServer {
     session_token: String,
     session_cookie_name: String,
     database: Option<PathBuf>,
+    writer_lock: Mutex<()>,
+    stop: AtomicBool,
     landing: String,
     trunk: String,
     diff: String,
     views: String,
+}
+
+struct WebStoreAccess<'a> {
+    db: &'a Path,
+    writer_lock: &'a Mutex<()>,
+}
+
+impl StoreAccess for WebStoreAccess<'_> {
+    fn with_readonly<T>(&self, f: impl FnOnce(&SqliteStore) -> http::Result<T>) -> http::Result<T> {
+        let store = SqliteStore::open_readonly(self.db).map_err(Fault::store)?;
+        f(&store)
+    }
+
+    fn with_writer<T>(
+        &self,
+        f: impl FnOnce(&mut SqliteStore) -> http::Result<T>,
+    ) -> http::Result<T> {
+        let _guard = self
+            .writer_lock
+            .lock()
+            .map_err(|_| Fault::new(503, "store_unavailable", "the local store is unavailable"))?;
+        let mut store = SqliteStore::open(self.db).map_err(Fault::store)?;
+        f(&mut store)
+    }
+}
+
+struct WebQueue {
+    streams: VecDeque<TcpStream>,
+    closed: bool,
 }
 
 impl WebServer {
@@ -289,6 +326,8 @@ impl WebServer {
             session_token,
             session_cookie_name,
             database,
+            writer_lock: Mutex::new(()),
+            stop: AtomicBool::new(false),
             landing: payload["landing"].to_string(),
             trunk: payload["trunk"].to_string(),
             diff: payload["diff"].to_string(),
@@ -304,15 +343,89 @@ impl WebServer {
         format!("{}/?token={}", self.origin, self.session_token())
     }
 
-    pub fn serve(&self) -> io::Result<()> {
-        for stream in self.listener.incoming() {
-            // A malformed or disconnected client must not stop the listener.
-            let _ = self.handle(stream?);
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(addr) = self.listener.local_addr()
+            && let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(100))
+        {
+            let _ = stream.shutdown(Shutdown::Both);
         }
-        Ok(())
+    }
+
+    pub fn serve(&self) -> io::Result<()> {
+        let queue = Mutex::new(WebQueue {
+            streams: VecDeque::with_capacity(WEB_WORKERS),
+            closed: false,
+        });
+        let not_empty = Condvar::new();
+        let not_full = Condvar::new();
+
+        std::thread::scope(|scope| {
+            for _ in 0..WEB_WORKERS {
+                scope.spawn(|| {
+                    loop {
+                        let stream = {
+                            let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(stream) = guard.streams.pop_front() {
+                                    not_full.notify_one();
+                                    break Some(stream);
+                                }
+                                if guard.closed {
+                                    break None;
+                                }
+                                guard = not_empty.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let Some(stream) = stream else {
+                            break;
+                        };
+                        // A malformed or disconnected client must not stop the worker.
+                        let _ = self.handle(stream);
+                    }
+                });
+            }
+
+            let result = loop {
+                if self.stop.load(Ordering::Acquire) {
+                    break Ok(());
+                }
+                match self.listener.accept() {
+                    Ok((stream, _)) => {
+                        if self.stop.load(Ordering::Acquire) {
+                            break Ok(());
+                        }
+                        let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.streams.len() >= WEB_QUEUE_CAPACITY
+                            && !guard.closed
+                            && !self.stop.load(Ordering::Acquire)
+                        {
+                            guard = not_full.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if guard.closed || self.stop.load(Ordering::Acquire) {
+                            break Ok(());
+                        }
+                        guard.streams.push_back(stream);
+                        not_empty.notify_one();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => break Err(e),
+                }
+            };
+
+            {
+                let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                guard.closed = true;
+                guard.streams.clear();
+                not_empty.notify_all();
+                not_full.notify_all();
+            }
+            result
+        })
     }
 
     fn handle(&self, mut stream: TcpStream) -> io::Result<()> {
+        let _ = stream.set_nodelay(true);
         stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
         let response = match Request::head(&mut stream) {
             Ok((request, buffered)) => match self.authorize(&request) {
@@ -325,10 +438,15 @@ impl WebServer {
                     if let Some(db) = &self.database
                         && let Some(route) = hosted_repo::route(&request.method, path)
                     {
+                        let store_access = WebStoreAccess {
+                            db,
+                            writer_lock: &self.writer_lock,
+                        };
                         let result = route.and_then(|route| {
                             hosted_repo::reply(
                                 route,
                                 db,
+                                &store_access,
                                 "local",
                                 &request,
                                 Query::parse(query)?,

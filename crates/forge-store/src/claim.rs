@@ -45,6 +45,34 @@ impl SqliteStore {
         let path = path.as_ref();
         Ok(ClaimStore(Self::open_transactional(path)?, path.to_owned()))
     }
+
+    /// List a bounded page of active claims ordered by ID (`id ASC`) after an optional ID cursor.
+    pub fn list_claims_page(
+        &self,
+        now_ms: i64,
+        after_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<Claim>, StoreError> {
+        if is_stopped(&self.conn, &self.path)? {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        if let Some(after_id) = after_id {
+            let mut stmt = self.conn.prepare(&format!(
+                "{CLAIM_SELECT} WHERE expires_at_ms > ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3"
+            ))?;
+            Ok(stmt
+                .query_map(params![now_ms, after_id, limit], read_claim)?
+                .collect::<Result<_, _>>()?)
+        } else {
+            let mut stmt = self.conn.prepare(&format!(
+                "{CLAIM_SELECT} WHERE expires_at_ms > ?1 ORDER BY id ASC LIMIT ?2"
+            ))?;
+            Ok(stmt
+                .query_map(params![now_ms, limit], read_claim)?
+                .collect::<Result<_, _>>()?)
+        }
+    }
 }
 
 impl ClaimStore {

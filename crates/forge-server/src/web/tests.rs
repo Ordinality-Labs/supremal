@@ -450,3 +450,48 @@ fn builds_and_serializes_200_rows_under_budget() {
         "200-row build and serialization p95: {p95:?}"
     );
 }
+
+#[test]
+fn stalled_client_does_not_block_concurrent_web_ui_requests() {
+    let views = Views::from_json(&snapshot()).unwrap();
+    let server = std::sync::Arc::new(WebServer::bind(0, &views).unwrap());
+    let address = server.listener.local_addr().unwrap();
+    let token = server.session_token().to_owned();
+
+    let serve_handle = {
+        let server = std::sync::Arc::clone(&server);
+        std::thread::spawn(move || server.serve())
+    };
+
+    // Open a stalled TCP connection that sends no bytes at all.
+    let _stalled = TcpStream::connect(address).unwrap();
+
+    // Concurrent UI requests must complete promptly without waiting for REQUEST_TIMEOUT (2s).
+    let started = Instant::now();
+    for path in ["/", "/api/v1/views/landing", "/api/v1/views/trunk"] {
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            client,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected response for {path}: {response}"
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "stalled client delayed concurrent UI requests: {:?}",
+        started.elapsed()
+    );
+
+    drop(_stalled);
+    server.shutdown();
+    serve_handle.join().unwrap().unwrap();
+}

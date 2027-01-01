@@ -233,7 +233,7 @@ impl SqliteStore {
     }
 
     pub fn writer_is_open(&self) -> Result<bool, StoreError> {
-        match crate::WriterLock::acquire(&self.path) {
+        match crate::WriterLock::try_acquire(&self.path) {
             Ok(_) => Ok(false),
             Err(StoreError::WriterLocked { .. }) => Ok(true),
             Err(error) => Err(error),

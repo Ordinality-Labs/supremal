@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = PAGINATION_INDEX_SCHEMA_VERSION;
 
+pub(crate) const PAGINATION_INDEX_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -708,6 +709,53 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 );
                 INSERT INTO schema_migrations (version) VALUES (22);
                 PRAGMA user_version = 22;",
+            )?;
+            tx.commit()
+        }
+        PAGINATION_INDEX_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_claims_expires_id ON claims (expires_at_ms, id);",
+            )?;
+            let has_sort_key: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('review_items') WHERE name = 'sort_key')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_sort_key {
+                tx.execute_batch(
+                    "ALTER TABLE review_items ADD COLUMN sort_key TEXT NOT NULL DEFAULT '';",
+                )?;
+            }
+            let existing: Vec<(String, String, String, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT provider, instance, account, id, payload FROM review_items WHERE sort_key = ''",
+                )?;
+                stmt.query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+            };
+            for (provider, instance, account, id, payload) in existing {
+                let sort_key = crate::review::review_item_sort_key_from_payload(
+                    &provider, &instance, &account, &id, &payload,
+                );
+                tx.execute(
+                    "UPDATE review_items SET sort_key = ?1
+                      WHERE provider = ?2 AND instance = ?3 AND account = ?4 AND id = ?5",
+                    rusqlite::params![sort_key, provider, instance, account, id],
+                )?;
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_review_items_sort_key ON review_items (sort_key);
+                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                 PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }

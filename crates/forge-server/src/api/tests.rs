@@ -49,12 +49,43 @@ fn connect(server: &Server, head: &str) -> TcpStream {
     stream
 }
 
-fn request(server: &Server, head: &str) -> (u16, String, String) {
-    let mut response = String::new();
-    connect(server, head).read_to_string(&mut response).unwrap();
-    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+fn read_http_response(stream: &mut TcpStream) -> (u16, String, String) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut chunk).unwrap();
+        assert_ne!(n, 0, "unexpected EOF before response headers");
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let headers = String::from_utf8(buf[..header_end - 4].to_vec()).unwrap();
     let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (status, headers.to_owned(), body.to_owned())
+    let content_length = headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().unwrap())
+    });
+    let mut body_bytes = buf.split_off(header_end);
+    if let Some(len) = content_length {
+        while body_bytes.len() < len {
+            let n = stream.read(&mut chunk).unwrap();
+            assert_ne!(n, 0, "unexpected EOF before Content-Length satisfied");
+            body_bytes.extend_from_slice(&chunk[..n]);
+        }
+        body_bytes.truncate(len);
+    } else {
+        stream.read_to_end(&mut body_bytes).unwrap();
+    }
+    let body = String::from_utf8(body_bytes).unwrap();
+    (status, headers, body)
+}
+
+fn request(server: &Server, head: &str) -> (u16, String, String) {
+    let mut stream = connect(server, head);
+    read_http_response(&mut stream)
 }
 
 fn head(server: &Server, method: &str, path: &str) -> String {
@@ -817,4 +848,422 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn http11_keep_alive_reuses_connection_honors_close_and_caps_requests() {
+    let db = Database::new();
+    let server = db.bind();
+
+    // Reuse one persistent TCP connection across multiple sequential requests.
+    let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    for _ in 0..5 {
+        let req = format!("{}\r\n", head(&server, "GET", "/api/v1/trunk"));
+        stream.write_all(req.as_bytes()).unwrap();
+        let (status, headers, body) = read_http_response(&mut stream);
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("connection: keep-alive"),
+            "expected keep-alive header, got:\n{headers}"
+        );
+    }
+
+    // Explicit Connection: close closes the socket after replying.
+    let close_req = format!(
+        "{}Connection: close\r\n\r\n",
+        head(&server, "GET", "/api/v1/trunk")
+    );
+    stream.write_all(close_req.as_bytes()).unwrap();
+    let (status, headers, _) = read_http_response(&mut stream);
+    assert_eq!(status, 200);
+    assert!(
+        headers.to_ascii_lowercase().contains("connection: close"),
+        "expected close header, got:\n{headers}"
+    );
+    let mut eof = [0u8; 1];
+    assert_eq!(stream.read(&mut eof).unwrap(), 0);
+
+    // Per-connection request cap closes cleanly after MAX_KEEP_ALIVE_REQUESTS.
+    let mut capped = TcpStream::connect(server.local_addr()).unwrap();
+    capped
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let req = format!("{}\r\n", head(&server, "GET", "/api/v1/trunk"));
+    for i in 1..=MAX_KEEP_ALIVE_REQUESTS {
+        capped.write_all(req.as_bytes()).unwrap();
+        let (status, headers, _) = read_http_response(&mut capped);
+        assert_eq!(status, 200);
+        if i < MAX_KEEP_ALIVE_REQUESTS {
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("connection: keep-alive")
+            );
+        } else {
+            assert!(headers.to_ascii_lowercase().contains("connection: close"));
+        }
+    }
+    assert_eq!(capped.read(&mut eof).unwrap(), 0);
+}
+
+#[test]
+fn twelve_concurrent_review_draft_writes_succeed_with_zero_503s() {
+    let db = Database::new();
+    let server = Arc::new(db.bind());
+    let barrier = Arc::new(std::sync::Barrier::new(12));
+    let mut handles = Vec::new();
+    for i in 0..12 {
+        let server = Arc::clone(&server);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let draft = json!({
+                "id": format!("draft-{i:02}"),
+                "provider": "github",
+                "instance": "github.com",
+                "account": "alice",
+                "repository": "owner/repo",
+                "change": format!("{i}"),
+                "revision": "abc",
+                "body": format!("concurrent note {i}"),
+            })
+            .to_string();
+            let req = format!(
+                "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{draft}",
+                head(&server, "POST", "/api/v1/reviews/drafts"),
+                draft.len()
+            );
+            barrier.wait();
+            request(&server, &req)
+        }));
+    }
+    let mut ok = 0usize;
+    let mut service_unavailable = 0usize;
+    for handle in handles {
+        let (status, _, body) = handle.join().unwrap();
+        if status == 200 {
+            ok += 1;
+        } else if status == 503 {
+            service_unavailable += 1;
+        } else {
+            panic!("unexpected status {status}: {body}");
+        }
+    }
+    assert_eq!(service_unavailable, 0);
+    assert_eq!(ok, 12);
+
+    // Verify all 12 drafts persisted and paginate cleanly in ID order.
+    let page1 = get(&server, "/api/v1/reviews/drafts?limit=5");
+    assert_eq!(page1["data"]["items"].as_array().unwrap().len(), 5);
+    assert_eq!(page1["data"]["has_more"], true);
+    let cursor1 = page1["data"]["next_cursor"].as_str().unwrap();
+    let page2 = get(
+        &server,
+        &format!("/api/v1/reviews/drafts?limit=5&cursor={cursor1}"),
+    );
+    assert_eq!(page2["data"]["items"].as_array().unwrap().len(), 5);
+    assert_eq!(page2["data"]["has_more"], true);
+    let cursor2 = page2["data"]["next_cursor"].as_str().unwrap();
+    let page3 = get(
+        &server,
+        &format!("/api/v1/reviews/drafts?limit=5&cursor={cursor2}"),
+    );
+    assert_eq!(page3["data"]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page3["data"]["has_more"], false);
+    let ids: Vec<_> = page1["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(page2["data"]["items"].as_array().unwrap())
+        .chain(page3["data"]["items"].as_array().unwrap())
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    let expected: Vec<String> = (0..12).map(|i| format!("draft-{i:02}")).collect();
+    let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+    assert_eq!(ids, expected_refs);
+}
+
+#[test]
+fn thirty_two_open_sse_streams_do_not_block_api_requests_and_receive_events() {
+    let db = Database::new();
+    let server = db.bind();
+    let mut streams = Vec::with_capacity(32);
+    for _ in 0..32 {
+        let mut reader = BufReader::new(connect(
+            &server,
+            &format!("{}\r\n", head(&server, "GET", "/api/v1/events?after=0")),
+        ));
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("HTTP/1.1 200 "), "got: {line}");
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        streams.push(reader);
+    }
+
+    // While all 32 SSE streams remain open, normal GET requests complete promptly.
+    let started = Instant::now();
+    for path in [
+        "/api/v1/trunk",
+        "/api/v1/actions?limit=10",
+        "/api/v1/claims?limit=10",
+    ] {
+        let response = get(&server, path);
+        assert_eq!(response["ok"], true, "{path}: {response}");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "33rd+ HTTP requests were delayed: {:?}",
+        started.elapsed()
+    );
+
+    // A single event fans out to all 32 subscribers.
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    append(&mut store, "fanout-1");
+    drop(store);
+    for reader in &mut streams {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line.starts_with("id: ") {
+                break;
+            }
+        }
+        assert_eq!(line, "id: 1\n");
+    }
+
+    server.shutdown().unwrap();
+    for reader in &mut streams {
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() != 0 {
+            line.clear();
+        }
+    }
+}
+
+#[test]
+fn review_items_pagination_preserves_sort_order_and_cursors() {
+    let db = Database::new();
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    let source = ReviewAccount {
+        provider: "github".into(),
+        instance: "github.com".into(),
+        account: "reviewer".into(),
+    };
+    let make_item = |id: &str, kind: ReviewItemKind| ReviewInboxItem {
+        id: id.into(),
+        kind,
+        target: ReviewTarget {
+            source: source.clone(),
+            repository: "owner/repo".into(),
+            change: id.into(),
+        },
+        title: format!("Title {id}"),
+        facts: FourFacts {
+            host_says: HostSays {
+                approval_state: None,
+                approval_rules: None,
+            },
+            supremal_saw: SupremalSaw {
+                revision: "abc".into(),
+                trunk: None,
+                rehearsal: None,
+                observed_at_ms: 1,
+            },
+            proof_verifies: ProofVerifies::NotRequired,
+            allowed_now: AllowedNow {
+                actions: vec![ActionKind::Comment],
+            },
+        },
+        approvals: Vec::new(),
+    };
+    store
+        .replace_review_items(
+            &source,
+            &[
+                make_item("m-1", ReviewItemKind::Mention),
+                make_item("r-2", ReviewItemKind::ReviewRequest),
+                make_item("t-1", ReviewItemKind::OpenThread),
+                make_item("r-1", ReviewItemKind::ReviewRequest),
+                make_item("m-2", ReviewItemKind::Mention),
+            ],
+        )
+        .unwrap();
+    drop(store);
+
+    let server = db.bind();
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let path = match &cursor {
+            Some(c) => format!("/api/v1/reviews?limit=2&cursor={c}"),
+            None => "/api/v1/reviews?limit=2".into(),
+        };
+        let page = get(&server, &path);
+        for item in page["data"]["items"].as_array().unwrap() {
+            collected.push(item["id"].as_str().unwrap().to_owned());
+        }
+        if page["data"]["has_more"].as_bool().unwrap() {
+            cursor = Some(page["data"]["next_cursor"].as_str().unwrap().to_owned());
+        } else {
+            break;
+        }
+    }
+    assert_eq!(collected, ["r-1", "r-2", "t-1", "m-1", "m-2"]);
+}
+
+#[test]
+#[ignore = "20k-observation performance benchmark"]
+fn benchmark_20k_dataset_meets_latency_and_concurrency_targets() {
+    let db = Database::new();
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    for i in 0..20_000 {
+        append(&mut store, &format!("obs-{i:05}"));
+    }
+    for i in 0..1_000 {
+        store
+            .record_action(&forge_store::NewAction {
+                id: format!("act-{i:05}"),
+                idempotency_key: format!("key-{i:05}"),
+                action_class: "A1".into(),
+                state: "confirmed".into(),
+                actor: "bot".into(),
+                account: "login".into(),
+                grant_id: None,
+                payload: "{}".into(),
+                outcome: None,
+                created_at_ms: i,
+                updated_at_ms: i,
+            })
+            .unwrap();
+    }
+    drop(store);
+
+    let mut claim_store = SqliteStore::open_claims(&db.0).unwrap();
+    let human = Actor {
+        name: "owner",
+        role: ActorRole::Human,
+    };
+    let bot = Actor {
+        name: "bot",
+        role: ActorRole::Agent,
+    };
+    for i in 0..1_000 {
+        let work = Work {
+            repository: "org/repo".into(),
+            scope: Scope::Change,
+            target: format!("pr-{i}"),
+        };
+        let delegation = Delegation {
+            id: format!("del-{i:05}"),
+            agent: "bot".into(),
+            work: work.clone(),
+            expires_at_ms: i64::MAX,
+            max_attempts: 1,
+        };
+        claim_store
+            .issue_delegation(human, &delegation, claims::now_ms)
+            .unwrap();
+        claim_store
+            .claim(bot, &work, &delegation.id, 60_000, claims::now_ms)
+            .unwrap();
+    }
+    drop(claim_store);
+
+    let server = Arc::new(db.bind());
+
+    // 1. Sequential GET /api/v1/actions?limit=100 and GET /api/v1/claims?limit=100 over keep-alive.
+    for path in ["/api/v1/actions?limit=100", "/api/v1/claims?limit=100"] {
+        let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let req = format!("{}\r\n", head(&server, "GET", path));
+        let mut latencies = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let start = Instant::now();
+            stream.write_all(req.as_bytes()).unwrap();
+            let (status, _, body) = read_http_response(&mut stream);
+            let elapsed = start.elapsed();
+            assert_eq!(status, 200, "{path}: {body}");
+            latencies.push(elapsed);
+        }
+        latencies.sort_unstable();
+        let p50 = latencies[latencies.len() / 2];
+        let p95 = latencies[(latencies.len() * 95) / 100];
+        println!("{path}: p50={p50:?}, p95={p95:?}");
+        assert!(
+            p50 < Duration::from_millis(5),
+            "{path} p50 {p50:?} exceeded 5ms target"
+        );
+    }
+
+    // 2. 12-way concurrent POST /api/v1/reviews/drafts -> 12/12 HTTP 200, 0 HTTP 503.
+    let barrier = Arc::new(std::sync::Barrier::new(12));
+    let mut handles = Vec::new();
+    for i in 0..12 {
+        let server = Arc::clone(&server);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let draft = json!({
+                "id": format!("bench-draft-{i:02}"),
+                "provider": "github",
+                "instance": "github.com",
+                "account": "alice",
+                "repository": "owner/repo",
+                "change": format!("{i}"),
+                "revision": "abc",
+                "body": "bench note",
+            })
+            .to_string();
+            let req = format!(
+                "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{draft}",
+                head(&server, "POST", "/api/v1/reviews/drafts"),
+                draft.len()
+            );
+            barrier.wait();
+            request(&server, &req).0
+        }));
+    }
+    let statuses: Vec<u16> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    println!("12-way concurrent draft writes: {statuses:?}");
+    assert!(statuses.iter().all(|&s| s == 200));
+
+    // 3. 32 open SSE streams + 33rd GET completes without timeout.
+    let mut sse_streams = Vec::with_capacity(32);
+    for _ in 0..32 {
+        let mut reader = BufReader::new(connect(
+            &server,
+            &format!("{}\r\n", head(&server, "GET", "/api/v1/events?after=20000")),
+        ));
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("HTTP/1.1 200 "));
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        sse_streams.push(reader);
+    }
+    let start = Instant::now();
+    let res = get(&server, "/api/v1/actions?limit=100");
+    let sse_get_elapsed = start.elapsed();
+    assert_eq!(res["ok"], true);
+    println!("33rd GET with 32 open SSE streams: {sse_get_elapsed:?}");
+    assert!(sse_get_elapsed < Duration::from_millis(50));
+    drop(sse_streams);
 }

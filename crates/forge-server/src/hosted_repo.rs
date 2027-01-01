@@ -72,9 +72,15 @@ pub(crate) fn route<'a>(method: &str, path: &'a str) -> Option<Result<Route<'a>>
     })
 }
 
+pub(crate) trait StoreAccess {
+    fn with_readonly<T>(&self, f: impl FnOnce(&SqliteStore) -> Result<T>) -> Result<T>;
+    fn with_writer<T>(&self, f: impl FnOnce(&mut SqliteStore) -> Result<T>) -> Result<T>;
+}
+
 pub(crate) fn reply(
     route: Route<'_>,
     db: &Path,
+    store_access: &impl StoreAccess,
     actor: &str,
     request: &Request,
     query: Query,
@@ -94,10 +100,11 @@ pub(crate) fn reply(
                 Some(_) => return Err(Fault::bad_request("include_deleted must be true or false")),
             };
             let items = if db.try_exists().map_err(|err| Fault::store(err.into()))? {
-                SqliteStore::open_readonly(db)
-                    .map_err(Fault::store)?
-                    .list_hosted_repos(actor, include_deleted)
-                    .map_err(fault)?
+                store_access.with_readonly(|store| {
+                    store
+                        .list_hosted_repos(actor, include_deleted)
+                        .map_err(fault)
+                })?
             } else {
                 Vec::new()
             };
@@ -115,10 +122,9 @@ pub(crate) fn reply(
             if !db.try_exists().map_err(|err| Fault::store(err.into()))? {
                 return Err(fault(HostedRepoError::NotFound));
             }
-            let lookup = SqliteStore::open_readonly(db)
-                .map_err(Fault::store)?
-                .get_hosted_repo(actor, &owner, &name)
-                .map_err(fault)?;
+            let lookup = store_access.with_readonly(|store| {
+                store.get_hosted_repo(actor, &owner, &name).map_err(fault)
+            })?;
             return Ok((
                 200,
                 views::envelope("repo show", true, lookup_json(&lookup)),
@@ -135,77 +141,78 @@ pub(crate) fn reply(
         }
         _ => json!({}),
     };
-    let mut store = SqliteStore::open(db).map_err(Fault::store)?;
-    if let Some(expected) = query.get("expected_id")
-        && let Rename(owner, name)
-        | Archive(owner, name)
-        | Unarchive(owner, name)
-        | Delete(owner, name) = route
-    {
-        let current = store
-            .get_hosted_repo(actor, &decode(owner)?, &decode(name)?)
-            .map_err(fault)?;
-        if current.repo.id.0 != expected {
-            return Err(fault(HostedRepoError::NotFound));
+    let repo = store_access.with_writer(|store| {
+        if let Some(expected) = query.get("expected_id")
+            && let Rename(owner, name)
+            | Archive(owner, name)
+            | Unarchive(owner, name)
+            | Delete(owner, name) = route
+        {
+            let current = store
+                .get_hosted_repo(actor, &decode(owner)?, &decode(name)?)
+                .map_err(fault)?;
+            if current.repo.id.0 != expected {
+                return Err(fault(HostedRepoError::NotFound));
+            }
         }
-    }
-    let now = claims::now_ms();
-    let limits = RepoLimits::default();
-    let repo = match route {
-        Create => {
-            let visibility = match optional_text(&data, "visibility")? {
-                None | Some("private") => RepoVisibility::Private,
-                Some("public") => RepoVisibility::Public,
-                _ => return Err(Fault::bad_request("visibility must be private or public")),
-            };
-            store.create_hosted_repo(
+        let now = claims::now_ms();
+        let limits = RepoLimits::default();
+        match route {
+            Create => {
+                let visibility = match optional_text(&data, "visibility")? {
+                    None | Some("private") => RepoVisibility::Private,
+                    Some("public") => RepoVisibility::Public,
+                    _ => return Err(Fault::bad_request("visibility must be private or public")),
+                };
+                store.create_hosted_repo(
+                    actor,
+                    NewHostedRepo {
+                        owner: optional_text(&data, "owner")?.unwrap_or(actor),
+                        name: required_text(&data, "name")?,
+                        visibility,
+                        description: optional_text(&data, "description")?.unwrap_or_default(),
+                    },
+                    limits,
+                    now,
+                )
+            }
+            Rename(owner, name) => store.rename_hosted_repo(
                 actor,
-                NewHostedRepo {
-                    owner: optional_text(&data, "owner")?.unwrap_or(actor),
-                    name: required_text(&data, "name")?,
-                    visibility,
-                    description: optional_text(&data, "description")?.unwrap_or_default(),
+                &decode(owner)?,
+                &decode(name)?,
+                required_text(&data, "new_name")?,
+                now,
+            ),
+            Archive(owner, name) => {
+                store.archive_hosted_repo(actor, &decode(owner)?, &decode(name)?, now)
+            }
+            Unarchive(owner, name) => {
+                store.unarchive_hosted_repo(actor, &decode(owner)?, &decode(name)?, now)
+            }
+            Delete(owner, name) => {
+                store.delete_hosted_repo(actor, &decode(owner)?, &decode(name)?, now)
+            }
+            RestoreName(owner, name) => store.restore_hosted_repo(
+                actor,
+                RestoreTarget::Name {
+                    owner: &decode(owner)?,
+                    name: &decode(name)?,
                 },
+                optional_text(&data, "new_name")?,
                 limits,
                 now,
-            )
+            ),
+            RestoreId(id) => store.restore_hosted_repo(
+                actor,
+                RestoreTarget::Id(&HostedRepoId(decode(id)?)),
+                optional_text(&data, "new_name")?,
+                limits,
+                now,
+            ),
+            List | Show(..) => unreachable!(),
         }
-        Rename(owner, name) => store.rename_hosted_repo(
-            actor,
-            &decode(owner)?,
-            &decode(name)?,
-            required_text(&data, "new_name")?,
-            now,
-        ),
-        Archive(owner, name) => {
-            store.archive_hosted_repo(actor, &decode(owner)?, &decode(name)?, now)
-        }
-        Unarchive(owner, name) => {
-            store.unarchive_hosted_repo(actor, &decode(owner)?, &decode(name)?, now)
-        }
-        Delete(owner, name) => {
-            store.delete_hosted_repo(actor, &decode(owner)?, &decode(name)?, now)
-        }
-        RestoreName(owner, name) => store.restore_hosted_repo(
-            actor,
-            RestoreTarget::Name {
-                owner: &decode(owner)?,
-                name: &decode(name)?,
-            },
-            optional_text(&data, "new_name")?,
-            limits,
-            now,
-        ),
-        RestoreId(id) => store.restore_hosted_repo(
-            actor,
-            RestoreTarget::Id(&HostedRepoId(decode(id)?)),
-            optional_text(&data, "new_name")?,
-            limits,
-            now,
-        ),
-        List | Show(..) => unreachable!(),
-    }
-    .map_err(fault)?;
+        .map_err(fault)
+    })?;
     Ok((
         if route == Create { 201 } else { 200 },
         views::envelope("repo", true, repo_json(&repo)),

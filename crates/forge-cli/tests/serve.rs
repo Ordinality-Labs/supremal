@@ -65,7 +65,7 @@ fn serve_and_cli_json_agree_including_store_doctor_warnings() {
         conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         write!(
             conn,
-            "GET /api/v1/{target} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            "GET /api/v1/{target} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
         let mut raw = String::new();

@@ -57,6 +57,10 @@ pub(crate) enum WriteBoundary {
     Durable,
 }
 
+const WRITER_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
+const WRITER_LOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+const WRITER_LOCK_MAX_BACKOFF: Duration = Duration::from_millis(20);
+
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
 struct WriterLock {
     _file: File,
@@ -64,7 +68,15 @@ struct WriterLock {
 }
 
 impl WriterLock {
+    pub(crate) fn try_acquire(db_path: &Path) -> Result<Self, StoreError> {
+        Self::acquire_with_timeout(db_path, Duration::ZERO)
+    }
+
     fn acquire(db_path: &Path) -> Result<Self, StoreError> {
+        Self::acquire_with_timeout(db_path, WRITER_LOCK_TIMEOUT)
+    }
+
+    fn acquire_with_timeout(db_path: &Path, timeout: Duration) -> Result<Self, StoreError> {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -81,15 +93,26 @@ impl WriterLock {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self {
-                _file: file,
-                _path: lock_path,
-            }),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                Err(StoreError::WriterLocked { path: lock_path })
+        let started = Instant::now();
+        let mut backoff = WRITER_LOCK_INITIAL_BACKOFF;
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(Self {
+                        _file: file,
+                        _path: lock_path,
+                    });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return Err(StoreError::WriterLocked { path: lock_path });
+                    }
+                    std::thread::park_timeout(backoff.min(remaining));
+                    backoff = (backoff * 2).min(WRITER_LOCK_MAX_BACKOFF);
+                }
+                Err(std::fs::TryLockError::Error(err)) => return Err(StoreError::Io(err)),
             }
-            Err(std::fs::TryLockError::Error(err)) => Err(StoreError::Io(err)),
         }
     }
 }
@@ -201,6 +224,7 @@ impl SqliteStore {
         Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
         let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         let found = migrations::read_user_version(&conn)?;
         if found > CURRENT_SCHEMA_VERSION {
             return Err(StoreError::SchemaTooNew {
@@ -500,6 +524,30 @@ impl SqliteStore {
         let rows = stmt.query_map([], action_row)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    /// List a bounded page of actions ordered by ID (`id ASC`) after an optional cursor.
+    pub fn list_actions_page(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ActionRecord>, StoreError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        if let Some(after_id) = after_id {
+            let mut stmt = self.conn.prepare(&format!(
+                "{ACTION_SELECT} WHERE id > ?1 ORDER BY id ASC LIMIT ?2"
+            ))?;
+            let rows = stmt.query_map(params![after_id, limit], action_row)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(&format!("{ACTION_SELECT} ORDER BY id ASC LIMIT ?1"))?;
+            let rows = stmt.query_map(params![limit], action_row)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)
+        }
     }
 
     pub fn save_grant(&mut self, grant: &GrantRecord) -> Result<(), StoreError> {
@@ -1375,6 +1423,57 @@ mod tests {
         assert!(reader.integrity_check().unwrap());
 
         drop(reader);
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn writer_lock_retries_transient_contention_and_succeeds() {
+        let db = temp_db("writer-lock-retry");
+        let holder = SqliteStore::open(&db).unwrap();
+        let db_for_thread = db.clone();
+        let contender = std::thread::spawn(move || SqliteStore::open(&db_for_thread));
+        std::thread::park_timeout(Duration::from_millis(40));
+        drop(holder);
+        let acquired = contender
+            .join()
+            .unwrap()
+            .expect("expected retry to succeed");
+        drop(acquired);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn paginated_queries_use_indexes_without_temp_sort() {
+        let db = temp_db("paginated-indexes");
+        let store = SqliteStore::open(&db).unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = store
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        for sql in [
+            "SELECT id FROM actions WHERE id > 'a' ORDER BY id ASC LIMIT 10",
+            "SELECT id FROM claims WHERE expires_at_ms > 0 AND id > 5 ORDER BY id ASC LIMIT 10",
+            "SELECT payload FROM review_drafts WHERE id > 'a' ORDER BY id ASC LIMIT 10",
+            "SELECT payload FROM review_items WHERE sort_key > 'a' ORDER BY sort_key ASC LIMIT 10",
+        ] {
+            let detail = plan(sql);
+            assert!(
+                !detail.contains("USE TEMP B-TREE"),
+                "unexpected temp sort for `{sql}`: {detail}"
+            );
+            assert!(
+                detail.contains("SEARCH"),
+                "expected index search for `{sql}`: {detail}"
+            );
+        }
         drop(store);
         cleanup(&db);
     }

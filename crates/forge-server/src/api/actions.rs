@@ -1,7 +1,6 @@
 use std::io;
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::Mutex;
 
 use forge_connect::GhCliTransport;
 use forge_connect::action::{
@@ -10,12 +9,13 @@ use forge_connect::action::{
 };
 use forge_core::account::AccountId;
 use forge_core::action::{ActionActors, ActionState};
+use forge_store::ActionRecord;
 use forge_store::profile::Profile;
-use forge_store::{ActionRecord, SqliteStore};
 use serde_json::{Value, json};
 
 use super::http::{Fault, Request, Result};
 use super::{State, claims, views};
+use crate::hosted_repo::StoreAccess;
 
 /// The session cannot choose its action actor or provider account per request.
 pub struct ActionIdentity {
@@ -26,7 +26,6 @@ pub struct ActionIdentity {
 pub(super) struct Actions {
     identity: ActionIdentity,
     transport: Box<dyn ActionTransport + Send + Sync>,
-    serial: Mutex<()>,
 }
 
 impl Actions {
@@ -63,7 +62,6 @@ impl Actions {
         Self {
             identity,
             transport,
-            serial: Mutex::new(()),
         }
     }
 }
@@ -112,7 +110,7 @@ pub(super) fn submit(
     state: &State,
     request: &Request,
     stream: &mut TcpStream,
-    buffered: Vec<u8>,
+    buffered: &mut Vec<u8>,
 ) -> Result<(u16, Value)> {
     let key = request
         .header("idempotency-key")
@@ -120,7 +118,7 @@ pub(super) fn submit(
             !key.is_empty() && key.len() <= 128 && key.bytes().all(|b| b.is_ascii_graphic())
         })
         .ok_or_else(|| Fault::bad_request("valid Idempotency-Key required"))?;
-    let input = Input::parse(request.body(stream, buffered)?)?;
+    let input = Input::parse(request.body_from_buffer(stream, buffered)?)?;
     let actions = state.actions.as_ref().ok_or_else(|| {
         Fault::new(
             403,
@@ -129,36 +127,38 @@ pub(super) fn submit(
         )
     })?;
     let request = prepare(input, &actions.identity, key)?;
-    let _lock = actions.serial.lock().map_err(|_| unavailable())?;
-    let mut store = SqliteStore::open(&state.db).map_err(Fault::store)?;
-    if let Some(previous) = store
-        .get_action_by_idempotency_key(key)
-        .map_err(Fault::store)?
-    {
-        if !request.matches_record(&previous) {
-            return Err(Fault::new(
-                409,
-                "idempotency_conflict",
-                "key belongs to a different action intent",
-            ));
+    let outcome = state.with_writer(|store| {
+        if let Some(previous) = store
+            .get_action_by_idempotency_key(key)
+            .map_err(Fault::store)?
+        {
+            if !request.matches_record(&previous) {
+                return Err(Fault::new(
+                    409,
+                    "idempotency_conflict",
+                    "key belongs to a different action intent",
+                ));
+            }
+            if matches!(
+                ActionState::parse(&previous.state),
+                Some(ActionState::Confirmed | ActionState::Refused | ActionState::Superseded)
+            ) {
+                return result(&previous);
+            }
         }
-        if matches!(
-            ActionState::parse(&previous.state),
-            Some(ActionState::Confirmed | ActionState::Refused | ActionState::Superseded)
-        ) {
-            return result(&previous);
-        }
-    }
-    let record = ActionPipeline::new(&mut store, actions.transport.as_ref())
-        .execute(&request, |_| {
-            Ok(ActionConditions {
-                now_ms: claims::now_ms(),
-                permission_allowed: true,
-                policy_allowed: true,
+        let record = ActionPipeline::new(store, actions.transport.as_ref())
+            .execute(&request, |_| {
+                Ok(ActionConditions {
+                    now_ms: claims::now_ms(),
+                    permission_allowed: true,
+                    policy_allowed: true,
+                })
             })
-        })
-        .map_err(|_| unavailable())?;
-    result(&record)
+            .map_err(|_| unavailable())?;
+        result(&record)
+    });
+    state.events.notify();
+    outcome
 }
 
 fn prepare(input: Input, identity: &ActionIdentity, key: &str) -> Result<ActionRequest> {
