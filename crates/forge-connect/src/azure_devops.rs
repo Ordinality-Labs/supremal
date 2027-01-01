@@ -6,6 +6,7 @@ mod http;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use forge_core::account::AccountId;
 use forge_core::action::ActionKind;
 use serde_json::Value;
 
@@ -31,6 +32,7 @@ const QUEUE_REASON: &str = "Azure DevOps has no native merge queue; Supremal can
 
 pub struct AzureDevOpsConnector<T = CurlAzureTransport> {
     transport: T,
+    account: Option<String>,
     identity: Cache<ConnectorScope, ConnectorIdentity>,
     projects: Cache<PageKey, ChangedPage>,
     changes: Cache<PageKey, ChangedPage>,
@@ -51,6 +53,7 @@ impl<T: AzureHttpTransport> AzureDevOpsConnector<T> {
     pub fn new(transport: T) -> Self {
         Self {
             transport,
+            account: None,
             identity: Cache(None),
             projects: Cache(None),
             changes: Cache(None),
@@ -59,13 +62,49 @@ impl<T: AzureHttpTransport> AzureDevOpsConnector<T> {
         }
     }
 
+    pub fn with_account(mut self, account: impl Into<String>) -> Result<Self, TransportError> {
+        let account = account.into();
+        if !valid_identifier(&account) {
+            return Err(TransportError::Failed(
+                "invalid Azure DevOps account binding".to_owned(),
+            ));
+        }
+        self.account = Some(account);
+        Ok(self)
+    }
+
+    pub fn for_account(transport: T, account: &AccountId) -> Result<Self, TransportError> {
+        if account.provider() != "azure-devops" {
+            return Err(TransportError::Failed(
+                "expected an azure-devops account".to_owned(),
+            ));
+        }
+        Self::new(transport).with_account(account.to_string())
+    }
+
+    pub fn account(&self) -> Option<&str> {
+        self.account.as_deref()
+    }
+
+    pub fn read_repository(&mut self, scope: &ConnectorScope, now_ms: i64) -> FetchOutcome<Value> {
+        let Some(locator) = Locator::parse(scope, self.account.as_deref()) else {
+            return invalid_scope(now_ms);
+        };
+        let Some(repo_url) = locator.repo_url() else {
+            return invalid_scope(now_ms);
+        };
+        let url = format!("{repo_url}?api-version=7.1");
+        let result = read(&mut self.transport, &url).map(|(value, _)| value);
+        Cache(None).finish(scope.clone(), result, None, now_ms)
+    }
+
     pub fn list_projects(
         &mut self,
         scope: &ConnectorScope,
         request: &ListChangedRequest,
         now_ms: i64,
     ) -> FetchOutcome<ChangedPage> {
-        let Some(locator) = Locator::parse(scope) else {
+        let Some(locator) = Locator::parse(scope, self.account.as_deref()) else {
             return invalid_scope(now_ms);
         };
         let mut url = format!(
@@ -95,7 +134,7 @@ impl<T: AzureHttpTransport> Connector for AzureDevOpsConnector<T> {
     }
 
     fn identify(&mut self, scope: &ConnectorScope, now_ms: i64) -> FetchOutcome<ConnectorIdentity> {
-        let Some(locator) = Locator::parse(scope) else {
+        let Some(locator) = Locator::parse(scope, self.account.as_deref()) else {
             return invalid_scope(now_ms);
         };
         let url = format!(
@@ -123,7 +162,9 @@ impl<T: AzureHttpTransport> Connector for AzureDevOpsConnector<T> {
         if scope.repository.is_none() {
             return self.list_projects(scope, request, now_ms);
         }
-        let Some(repo_url) = Locator::parse(scope).and_then(|locator| locator.repo_url()) else {
+        let Some(repo_url) =
+            Locator::parse(scope, self.account.as_deref()).and_then(|locator| locator.repo_url())
+        else {
             return invalid_scope(now_ms);
         };
         let offset = match request.cursor.as_deref() {
@@ -164,7 +205,9 @@ impl<T: AzureHttpTransport> Connector for AzureDevOpsConnector<T> {
         target: &RecordRef,
         now_ms: i64,
     ) -> FetchOutcome<ConnectorRecord> {
-        let Some(repo_url) = Locator::parse(scope).and_then(|locator| locator.repo_url()) else {
+        let Some(repo_url) =
+            Locator::parse(scope, self.account.as_deref()).and_then(|locator| locator.repo_url())
+        else {
             return invalid_scope(now_ms);
         };
         let Ok(number) = target.provider_id.parse::<u64>() else {
@@ -246,7 +289,12 @@ struct Locator<'a> {
 }
 
 impl<'a> Locator<'a> {
-    fn parse(scope: &'a ConnectorScope) -> Option<Self> {
+    fn parse(scope: &'a ConnectorScope, bound_account: Option<&str>) -> Option<Self> {
+        if let Some(expected) = bound_account
+            && scope.account.as_deref() != Some(expected)
+        {
+            return None;
+        }
         let host = scope.host.strip_prefix("https://").unwrap_or(&scope.host);
         let host = host.strip_suffix('/').unwrap_or(host);
         let host_org = if host.eq_ignore_ascii_case(HOST) {

@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = UNIFIED_ACCOUNTS_SCHEMA_VERSION;
 
+pub const UNIFIED_ACCOUNTS_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -708,6 +709,78 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 );
                 INSERT INTO schema_migrations (version) VALUES (22);
                 PRAGMA user_version = 22;",
+            )?;
+            tx.commit()
+        }
+        UNIFIED_ACCOUNTS_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            let has_account_id = {
+                let mut stmt = tx.prepare("PRAGMA table_info(credential_refs)")?;
+                let mut rows = stmt.query([])?;
+                let mut found = false;
+                while let Some(row) = rows.next()? {
+                    if row.get::<_, String>(1)? == "account_id" {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !has_account_id {
+                tx.execute_batch(
+                    "ALTER TABLE credential_refs ADD COLUMN account_id TEXT REFERENCES profile_accounts(id);",
+                )?;
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS credential_refs_account ON credential_refs (account_id);",
+            )?;
+            let refs = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, provider, instance, provider_user_id, status FROM credential_refs",
+                )?;
+                stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+            };
+            for (cred_id, provider, instance, user_id, status) in refs {
+                let Some(host) = forge_core::auth::host_from_instance(&instance) else {
+                    continue;
+                };
+                let Some(account) = forge_core::account::AccountId::new(&provider, host, &user_id)
+                else {
+                    continue;
+                };
+                let active = i32::from(status == "active");
+                let account_str = account.to_string();
+                tx.execute(
+                    "INSERT INTO profile_accounts (id, provider, instance, active, credential_key)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT (id) DO UPDATE SET
+                        active = max(profile_accounts.active, excluded.active),
+                        credential_key = coalesce(profile_accounts.credential_key, excluded.credential_key)",
+                    rusqlite::params![
+                        account_str,
+                        account.provider(),
+                        account.instance(),
+                        active,
+                        cred_id
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE credential_refs SET account_id = ?1 WHERE id = ?2",
+                    rusqlite::params![account_str, cred_id],
+                )?;
+            }
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                 PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }

@@ -5,6 +5,7 @@ pub enum Provider {
     GitHub,
     GitLab,
     Forgejo,
+    AzureDevOps,
 }
 
 impl Provider {
@@ -13,6 +14,7 @@ impl Provider {
             Self::GitHub => "github",
             Self::GitLab => "gitlab",
             Self::Forgejo => "forgejo",
+            Self::AzureDevOps => "azure-devops",
         }
     }
 
@@ -21,6 +23,7 @@ impl Provider {
             "github" => Some(Self::GitHub),
             "gitlab" => Some(Self::GitLab),
             "forgejo" => Some(Self::Forgejo),
+            "azure-devops" => Some(Self::AzureDevOps),
             _ => None,
         }
     }
@@ -29,14 +32,28 @@ impl Provider {
         match self {
             Self::GitHub | Self::GitLab => Flow::Device,
             Self::Forgejo => Flow::LoopbackPkce,
+            Self::AzureDevOps => Flow::Cli,
         }
     }
+}
+
+/// Extract the lowercase-comparable hostname component from a provider instance URL or host string.
+pub fn host_from_instance(instance: &str) -> Option<&str> {
+    let trimmed = instance.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = rest.split('/').next()?;
+    let host = authority.split(':').next()?;
+    if host.is_empty() { None } else { Some(host) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flow {
     Device,
     LoopbackPkce,
+    Cli,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +76,7 @@ pub const fn identity_scopes(provider: Provider) -> &'static [Scope] {
             name: "read:user",
             explanation: "Read your Forgejo user information to identify your account.",
         }],
+        Provider::AzureDevOps => &[],
     }
 }
 
@@ -160,6 +178,25 @@ mod tests {
             assert_eq!(permission.name, scope);
             assert!(!permission.explanation.is_empty());
         }
+        assert!(identity_scopes(Provider::AzureDevOps).is_empty());
+        assert_eq!(Provider::AzureDevOps.as_str(), "azure-devops");
+        assert_eq!(Provider::parse("azure-devops"), Some(Provider::AzureDevOps));
+        assert_eq!(Provider::AzureDevOps.flow(), Flow::Cli);
+    }
+
+    #[test]
+    fn host_from_instance_extracts_hostname() {
+        assert_eq!(host_from_instance("https://github.com"), Some("github.com"));
+        assert_eq!(
+            host_from_instance("https://forge.example.com:8443/sub"),
+            Some("forge.example.com")
+        );
+        assert_eq!(host_from_instance("gitlab.com"), Some("gitlab.com"));
+        assert_eq!(
+            host_from_instance("https://dev.azure.com/org"),
+            Some("dev.azure.com")
+        );
+        assert_eq!(host_from_instance(""), None);
     }
 
     #[test]

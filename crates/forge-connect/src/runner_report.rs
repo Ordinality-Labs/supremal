@@ -2,10 +2,12 @@
 
 use std::fmt;
 
+use forge_core::account::AccountId;
 use forge_core::runner_report::{Conclusion, RunnerReport};
 use forge_store::{SqliteStore, StoreError, runner_report::StartDelivery, sha256_hex};
 use serde_json::{Value, json};
 
+use crate::broker::ProfileCredentialBroker;
 use crate::{ForgejoHttpResponse, TransportError, forgejo::http};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,11 +24,18 @@ pub struct Destination {
     source_ref: Option<String>,
 }
 
-/// A short-lived JWT supplied by the operator's GitHub App signer, not a PAT.
+/// A short-lived JWT supplied by the operator's GitHub App signer, a profile-brokered account, or an explicit token.
 pub enum Authorization<'a> {
-    GitHubApp { installation_id: u64, jwt: &'a str },
+    GitHubApp {
+        installation_id: u64,
+        jwt: &'a str,
+    },
     GitLabToken(&'a str),
     ForgejoToken(&'a str),
+    ProfileAccount {
+        broker: &'a ProfileCredentialBroker,
+        account: &'a AccountId,
+    },
 }
 
 pub trait Transport {
@@ -310,90 +319,51 @@ fn send(
             )?;
         }
         (Host::GitLab, Authorization::GitLabToken(token)) if valid_token(token) => {
-            let auth = format!("Bearer {token}");
-            let sha = result.tested.commit;
-            let repo = dest.repository.replace('/', "%2F");
-            let base = format!("{}/api/v4/projects/{repo}", dest.origin);
-            let mut wanted = json!({
-                "name": report.name(),
-                "state": match result.conclusion {
-                    Conclusion::Success => "success",
-                    Conclusion::Failure => "failed",
-                    Conclusion::Cancelled => "canceled",
-                },
-                "description": summary,
-                "target_url": result.log_url,
-            });
-            let mut list = format!(
-                "{base}/repository/commits/{sha}/statuses?name={}&order_by=id&sort=desc",
-                report.name().replace('/', "%2F")
-            );
-            if let Some(source_ref) = &dest.source_ref {
-                wanted["ref"] = json!(source_ref);
-                list.push_str("&ref=");
-                list.push_str(&crate::gitlab::segment(source_ref));
-            }
-            let statuses = request(transport, "GET", &list, &auth, None)?;
-            if let Some(status) = array(&statuses)?.iter().find(|status| {
-                status["name"] == wanted["name"]
-                    && (dest.source_ref.is_none() || status["ref"] == wanted["ref"])
-            }) && status["status"] == wanted["state"]
-                && same_details(status, &wanted)
-            {
-                return Ok(());
-            }
-            request(
+            send_gitlab(
                 transport,
-                "POST",
-                &format!("{base}/statuses/{sha}"),
-                &auth,
-                Some(&wanted),
+                dest,
+                &format!("Bearer {token}"),
+                report,
+                &summary,
+            )?;
+        }
+        (Host::GitLab, Authorization::ProfileAccount { broker, account }) => {
+            if account.provider() != "gitlab" {
+                return Err(failed(
+                    "profile account provider does not match GitLab reporting host",
+                ));
+            }
+            let token = broker.resolve_token(account)?;
+            if !valid_token(token.expose_secret()) {
+                return Err(failed("invalid brokered GitLab reporting token"));
+            }
+            send_gitlab(
+                transport,
+                dest,
+                &format!("Bearer {}", token.expose_secret()),
+                report,
+                &summary,
             )?;
         }
         (Host::Forgejo, Authorization::ForgejoToken(token)) if valid_token(token) => {
-            let auth = format!("token {token}");
-            let sha = result.tested.commit;
-            let base = format!("{}/api/v1/repos/{}", dest.origin, dest.repository);
-            let wanted = json!({
-                "context": report.name(),
-                "state": match result.conclusion {
-                    Conclusion::Success => "success",
-                    Conclusion::Failure => "failure",
-                    Conclusion::Cancelled => "error",
-                },
-                "description": summary,
-                "target_url": result.log_url,
-            });
-            for page in 1.. {
-                let statuses = request(
-                    transport,
-                    "GET",
-                    &format!(
-                        "{base}/commits/{sha}/statuses?sort=highestindex&limit=50&page={page}"
-                    ),
-                    &auth,
-                    None,
-                )?;
-                let statuses = array(&statuses)?;
-                if let Some(status) = statuses
-                    .iter()
-                    .find(|status| status["context"] == wanted["context"])
-                {
-                    if status["status"] == wanted["state"] && same_details(status, &wanted) {
-                        return Ok(());
-                    }
-                    break;
-                }
-                if statuses.len() < 50 {
-                    break;
-                }
+            send_forgejo(transport, dest, &format!("token {token}"), report, &summary)?;
+        }
+        (Host::Forgejo, Authorization::ProfileAccount { broker, account }) => {
+            if account.provider() != "forgejo" {
+                return Err(failed(
+                    "profile account provider does not match Forgejo reporting host",
+                ));
             }
-            request(
+            let token = broker.resolve_token(account)?;
+            if !valid_token(token.expose_secret()) {
+                return Err(failed("invalid brokered Forgejo reporting token"));
+            }
+            send_forgejo(
                 transport,
-                "POST",
-                &format!("{base}/statuses/{sha}"),
-                &auth,
-                Some(&wanted),
+                dest,
+                &token.authorization_header(),
+                report,
+                &summary,
             )?;
         }
         _ => {
@@ -402,6 +372,107 @@ fn send(
             ));
         }
     }
+    Ok(())
+}
+
+fn send_gitlab(
+    transport: &mut impl Transport,
+    dest: &Destination,
+    auth: &str,
+    report: &RunnerReport<'_>,
+    summary: &str,
+) -> Result<(), TransportError> {
+    let result = report.result();
+    let sha = result.tested.commit;
+    let repo = dest.repository.replace('/', "%2F");
+    let base = format!("{}/api/v4/projects/{repo}", dest.origin);
+    let mut wanted = json!({
+        "name": report.name(),
+        "state": match result.conclusion {
+            Conclusion::Success => "success",
+            Conclusion::Failure => "failed",
+            Conclusion::Cancelled => "canceled",
+        },
+        "description": summary,
+        "target_url": result.log_url,
+    });
+    let mut list = format!(
+        "{base}/repository/commits/{sha}/statuses?name={}&order_by=id&sort=desc",
+        report.name().replace('/', "%2F")
+    );
+    if let Some(source_ref) = &dest.source_ref {
+        wanted["ref"] = json!(source_ref);
+        list.push_str("&ref=");
+        list.push_str(&crate::gitlab::segment(source_ref));
+    }
+    let statuses = request(transport, "GET", &list, auth, None)?;
+    if let Some(status) = array(&statuses)?.iter().find(|status| {
+        status["name"] == wanted["name"]
+            && (dest.source_ref.is_none() || status["ref"] == wanted["ref"])
+    }) && status["status"] == wanted["state"]
+        && same_details(status, &wanted)
+    {
+        return Ok(());
+    }
+    request(
+        transport,
+        "POST",
+        &format!("{base}/statuses/{sha}"),
+        auth,
+        Some(&wanted),
+    )?;
+    Ok(())
+}
+
+fn send_forgejo(
+    transport: &mut impl Transport,
+    dest: &Destination,
+    auth: &str,
+    report: &RunnerReport<'_>,
+    summary: &str,
+) -> Result<(), TransportError> {
+    let result = report.result();
+    let sha = result.tested.commit;
+    let base = format!("{}/api/v1/repos/{}", dest.origin, dest.repository);
+    let wanted = json!({
+        "context": report.name(),
+        "state": match result.conclusion {
+            Conclusion::Success => "success",
+            Conclusion::Failure => "failure",
+            Conclusion::Cancelled => "error",
+        },
+        "description": summary,
+        "target_url": result.log_url,
+    });
+    for page in 1.. {
+        let statuses = request(
+            transport,
+            "GET",
+            &format!("{base}/commits/{sha}/statuses?sort=highestindex&limit=50&page={page}"),
+            auth,
+            None,
+        )?;
+        let statuses = array(&statuses)?;
+        if let Some(status) = statuses
+            .iter()
+            .find(|status| status["context"] == wanted["context"])
+        {
+            if status["status"] == wanted["state"] && same_details(status, &wanted) {
+                return Ok(());
+            }
+            break;
+        }
+        if statuses.len() < 50 {
+            break;
+        }
+    }
+    request(
+        transport,
+        "POST",
+        &format!("{base}/statuses/{sha}"),
+        auth,
+        Some(&wanted),
+    )?;
     Ok(())
 }
 

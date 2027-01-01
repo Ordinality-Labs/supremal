@@ -1,7 +1,10 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use forge_core::account::AccountId;
+
 use crate::TransportError;
+use crate::broker::ProfileCredentialBroker;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitLabHttpResponse {
@@ -16,8 +19,16 @@ pub trait GitLabHttpTransport {
     fn get(&mut self, url: &str) -> Result<GitLabHttpResponse, TransportError>;
 }
 
+enum GitLabCredentialSource {
+    Static(Option<String>),
+    Broker {
+        broker: ProfileCredentialBroker,
+        account: AccountId,
+    },
+}
+
 pub struct CurlGitLabTransport {
-    token: Option<String>,
+    source: GitLabCredentialSource,
 }
 
 impl CurlGitLabTransport {
@@ -30,12 +41,39 @@ impl CurlGitLabTransport {
         }) {
             return Err(failed("invalid GitLab access token"));
         }
-        Ok(Self { token })
+        Ok(Self {
+            source: GitLabCredentialSource::Static(token),
+        })
+    }
+
+    pub fn for_account(
+        broker: ProfileCredentialBroker,
+        account: AccountId,
+    ) -> Result<Self, TransportError> {
+        if account.provider() != "gitlab" {
+            return Err(failed("expected a gitlab account for CurlGitLabTransport"));
+        }
+        Ok(Self {
+            source: GitLabCredentialSource::Broker { broker, account },
+        })
+    }
+
+    pub fn resolve_authorization(&self) -> Result<Option<String>, TransportError> {
+        match &self.source {
+            GitLabCredentialSource::Static(token) => {
+                Ok(token.as_ref().map(|t| format!("Bearer {t}")))
+            }
+            GitLabCredentialSource::Broker { broker, account } => {
+                let token = broker.resolve_token(account)?;
+                Ok(Some(format!("Bearer {}", token.expose_secret())))
+            }
+        }
     }
 }
 
 impl GitLabHttpTransport for CurlGitLabTransport {
     fn get(&mut self, url: &str) -> Result<GitLabHttpResponse, TransportError> {
+        let authorization = self.resolve_authorization()?;
         let mut child = Command::new("curl")
             .args([
                 "--disable",
@@ -66,8 +104,8 @@ impl GitLabHttpTransport for CurlGitLabTransport {
                 .stdin
                 .take()
                 .ok_or_else(|| failed("missing curl stdin"))?;
-            if let Some(token) = &self.token {
-                writeln!(stdin, "header = \"Authorization: Bearer {token}\"")
+            if let Some(authorization) = &authorization {
+                writeln!(stdin, "header = \"Authorization: {authorization}\"")
                     .map_err(|_| failed("could not configure curl request"))?;
             }
             Ok(())

@@ -4,8 +4,10 @@ pub(crate) mod http;
 
 use std::fmt;
 
+use forge_core::account::AccountId;
 use serde_json::{Value, json};
 
+use crate::broker::ProfileCredentialBroker;
 use crate::github::outcome_from_transport;
 use crate::model::{
     CheckEntry, FetchOutcome, ProposalRecord, RevisionRecord, TransportError, TrunkTip,
@@ -133,6 +135,19 @@ pub struct ForgejoConnector<T> {
     base_url: String,
     authenticated: bool,
     flavor: ForgeFlavor,
+    account: Option<AccountId>,
+}
+
+impl ForgejoConnector<CurlForgejoTransport> {
+    pub fn for_account(
+        broker: ProfileCredentialBroker,
+        account: AccountId,
+        base_url: &str,
+        flavor: ForgeFlavor,
+    ) -> Result<Self, TransportError> {
+        let transport = CurlForgejoTransport::for_account(broker, account.clone())?;
+        Self::new(transport, base_url, flavor, true)?.with_account(account)
+    }
 }
 
 impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
@@ -166,7 +181,22 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
             base_url: base_url.to_owned(),
             authenticated,
             flavor,
+            account: None,
         })
+    }
+
+    pub fn with_account(mut self, account: AccountId) -> Result<Self, TransportError> {
+        if account.provider() != "forgejo" {
+            return Err(TransportError::Failed(
+                "expected a forgejo account for ForgejoConnector".to_owned(),
+            ));
+        }
+        self.account = Some(account);
+        Ok(self)
+    }
+
+    pub fn account(&self) -> Option<&AccountId> {
+        self.account.as_ref()
     }
 
     pub fn identify(&mut self, now_ms: i64) -> FetchOutcome<HostIdentity> {

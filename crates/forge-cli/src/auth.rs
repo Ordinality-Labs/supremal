@@ -10,6 +10,7 @@ use forge_connect::auth::{
 };
 use forge_core::auth::{CredentialRef, CredentialStatus, Provider, identity_scopes};
 use forge_store::SqliteStore;
+use forge_store::profile::Profile;
 
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, redact_secrets};
 
@@ -39,6 +40,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut instance = None;
     let mut client_id = None;
     let mut reference = None;
+    let mut profile = None;
     let mut store = None;
     let (pairs, remainder) = rest.as_chunks::<2>();
     for pair in pairs {
@@ -47,6 +49,7 @@ pub fn run(args: &[String]) -> ExitCode {
             ("login", "--instance") => &mut instance,
             ("login", "--client-id") => &mut client_id,
             ("status" | "logout", "--id") => &mut reference,
+            ("login" | "status" | "logout", "--profile") => &mut profile,
             ("login" | "status" | "logout", "--store") => &mut store,
             _ => return usage(),
         };
@@ -63,13 +66,25 @@ pub fn run(args: &[String]) -> ExitCode {
             return usage();
         }
     }
-    if !remainder.is_empty() || (command == "logout" && reference.is_none()) {
+    if !remainder.is_empty()
+        || (command == "logout" && reference.is_none())
+        || (profile.is_some() && store.is_some())
+    {
         return usage();
     }
-    let path = store
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("SUP_STORE_PATH").map(PathBuf::from))
-        .unwrap_or_else(|| DEFAULT_STORE_PATH.into());
+    let path = if let Some(profile_name) = profile {
+        let root = std::env::var_os("SUP_DATA_DIR")
+            .map_or_else(|| PathBuf::from(".supremal"), PathBuf::from);
+        match Profile::new(&root, profile_name) {
+            Ok(profile) => profile.database(),
+            Err(err) => return failure(&AuthError::from(err)),
+        }
+    } else {
+        store
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("SUP_STORE_PATH").map(PathBuf::from))
+            .unwrap_or_else(|| DEFAULT_STORE_PATH.into())
+    };
     let mut secrets = OsCredentialStore;
     let mut http = CurlOAuthTransport;
     let result = match command.as_str() {
@@ -81,10 +96,12 @@ pub fn run(args: &[String]) -> ExitCode {
                 return usage();
             };
             let instance = match (instance, provider) {
-                (Some(instance), _) => instance,
+                (Some(instance), Provider::GitHub | Provider::GitLab | Provider::Forgejo) => {
+                    instance
+                }
                 (None, Provider::GitHub) => "https://github.com",
                 (None, Provider::GitLab) => "https://gitlab.com",
-                (None, Provider::Forgejo) => return usage(),
+                (None, Provider::Forgejo) | (_, Provider::AzureDevOps) => return usage(),
             };
             OAuthConfig::new(provider, instance, client_id).and_then(|config| {
                 for permission in identity_scopes(provider) {
@@ -205,7 +222,7 @@ fn no_account(reference: Option<&str>) -> u8 {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: sup auth login --provider github|gitlab|forgejo --client-id ID [--instance HTTPS_URL] [--store PATH]\n       sup auth status [--id ID] [--store PATH]\n       sup auth logout --id ID [--store PATH]"
+        "Usage: sup auth login --provider github|gitlab|forgejo --client-id ID [--instance HTTPS_URL] [--profile NAME | --store PATH]\n       sup auth status [--id ID] [--profile NAME | --store PATH]\n       sup auth logout --id ID [--profile NAME | --store PATH]"
     );
     ExitCode::from(EXIT_USAGE)
 }

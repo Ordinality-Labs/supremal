@@ -1,8 +1,10 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use forge_core::account::AccountId;
 use serde_json::Value;
 
+use crate::broker::ProfileCredentialBroker;
 use crate::model::TransportError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,8 +23,16 @@ pub trait ForgejoHttpTransport {
     ) -> Result<ForgejoHttpResponse, TransportError>;
 }
 
+enum ForgejoCredentialSource {
+    Static(Option<String>),
+    Broker {
+        broker: ProfileCredentialBroker,
+        account: AccountId,
+    },
+}
+
 pub struct CurlForgejoTransport {
-    token: Option<String>,
+    source: ForgejoCredentialSource,
 }
 
 impl CurlForgejoTransport {
@@ -35,7 +45,35 @@ impl CurlForgejoTransport {
         }) {
             return Err(failed("invalid Forgejo/Gitea access token"));
         }
-        Ok(Self { token })
+        Ok(Self {
+            source: ForgejoCredentialSource::Static(token),
+        })
+    }
+
+    pub fn for_account(
+        broker: ProfileCredentialBroker,
+        account: AccountId,
+    ) -> Result<Self, TransportError> {
+        if account.provider() != "forgejo" {
+            return Err(failed(
+                "expected a forgejo account for CurlForgejoTransport",
+            ));
+        }
+        Ok(Self {
+            source: ForgejoCredentialSource::Broker { broker, account },
+        })
+    }
+
+    pub fn resolve_authorization(&self) -> Result<Option<String>, TransportError> {
+        match &self.source {
+            ForgejoCredentialSource::Static(token) => {
+                Ok(token.as_ref().map(|token| format!("token {token}")))
+            }
+            ForgejoCredentialSource::Broker { broker, account } => {
+                let token = broker.resolve_token(account)?;
+                Ok(Some(token.authorization_header()))
+            }
+        }
     }
 }
 
@@ -46,7 +84,7 @@ impl ForgejoHttpTransport for CurlForgejoTransport {
         url: &str,
         body: Option<&Value>,
     ) -> Result<ForgejoHttpResponse, TransportError> {
-        let authorization = self.token.as_ref().map(|token| format!("token {token}"));
+        let authorization = self.resolve_authorization()?;
         request(method, url, body, authorization.as_deref())
     }
 }

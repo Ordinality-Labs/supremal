@@ -6,9 +6,10 @@ mod tests;
 
 use std::{fmt, time::Duration};
 
+use forge_core::account::AccountId;
 use forge_core::auth::{
     CredentialRef, CredentialStatus, Flow, Provider, TokenHealth, evaluate_token_health,
-    identity_scopes,
+    host_from_instance, identity_scopes,
 };
 use forge_store::{SqliteStore, StoreError};
 use serde_json::Value;
@@ -107,7 +108,8 @@ pub struct OAuthConfig {
 impl OAuthConfig {
     pub fn new(provider: Provider, instance: &str, client_id: &str) -> Result<Self, AuthError> {
         let instance = instance.trim_end_matches('/');
-        if !valid_instance(instance)
+        if provider == Provider::AzureDevOps
+            || !valid_instance(instance)
             || (provider == Provider::GitHub && instance != "https://github.com")
             || client_id.is_empty()
             || !client_id
@@ -128,6 +130,7 @@ impl OAuthConfig {
             Provider::GitHub => "/login/oauth/access_token",
             Provider::GitLab => "/oauth/token",
             Provider::Forgejo => "/login/oauth/access_token",
+            Provider::AzureDevOps => "",
         })
     }
 
@@ -306,6 +309,17 @@ struct Account {
     login: String,
 }
 
+pub(crate) fn decode_oauth_access_token(
+    encoded: SecretString,
+) -> Result<(Provider, String, SecretString), AuthError> {
+    let (cfg, tokens) = Tokens::decode(encoded)?;
+    Ok((cfg.provider, cfg.instance, tokens.access))
+}
+
+fn random_credential_key() -> Result<String, AuthError> {
+    loopback::random_id().map(|suffix| format!("cred_{suffix}"))
+}
+
 fn verify_account_on_host(
     cfg: &OAuthConfig,
     http: &mut impl OAuthHttpTransport,
@@ -315,6 +329,7 @@ fn verify_account_on_host(
         Provider::GitHub => "https://api.github.com/user".to_owned(),
         Provider::GitLab => cfg.url("/api/v4/user"),
         Provider::Forgejo => cfg.url("/api/v1/user"),
+        Provider::AzureDevOps => return Err(AuthError::InvalidConfiguration),
     };
     let response = http.request(OAuthRequest::get(&url, Some(&tokens.access)))?;
     if response.status == 401 {
@@ -363,15 +378,19 @@ pub fn sign_in(
     open_database: impl FnOnce() -> Result<SqliteStore, StoreError>,
     prompt: impl FnOnce(SignInPrompt<'_>),
 ) -> Result<CredentialRef, AuthError> {
-    let id = loopback::random_id().map(|suffix| format!("cred_{suffix}"))?;
+    let probe_id = random_credential_key()?;
     let probe = SecretString::new("supremal-store-check".to_owned());
-    secrets.put(&id, &probe)?;
-    secrets.delete(&id)?;
+    secrets.put(&probe_id, &probe)?;
+    secrets.delete(&probe_id)?;
     let tokens = match cfg.provider.flow() {
         Flow::Device => device_flow(cfg, http, clock, prompt)?,
         Flow::LoopbackPkce => loopback::flow(cfg, http, clock, prompt)?,
+        Flow::Cli => return Err(AuthError::InvalidConfiguration),
     };
     let account = verify_account_on_host(cfg, http, &tokens)?.ok_or(AuthError::Denied)?;
+    let host = host_from_instance(&cfg.instance).ok_or(AuthError::InvalidConfiguration)?;
+    let account_id = AccountId::new(cfg.provider.as_str(), host, &account.id)
+        .ok_or(AuthError::InvalidResponse)?;
     let mut db = open_database()?;
     let previous = db.credential_ref_for_account(cfg.provider, &cfg.instance, &account.id)?;
     if previous
@@ -380,9 +399,13 @@ pub fn sign_in(
     {
         return Err(AuthError::StoreUnavailable);
     }
+    let credential_id = match previous.as_ref() {
+        Some(row) => row.id.clone(),
+        None => random_credential_key()?,
+    };
     let now = clock.now_ms();
     let row = CredentialRef {
-        id: previous.as_ref().map_or(id, |row| row.id.clone()),
+        id: credential_id,
         provider: cfg.provider,
         instance: cfg.instance.clone(),
         provider_user_id: account.id,
@@ -397,7 +420,8 @@ pub fn sign_in(
     secrets.put(&row.id, &tokens.encode(cfg))?;
     if let Err(err) = db.save_credential_ref(&row) {
         if previous.is_none() {
-            secrets.delete(&row.id)?;
+            let _ = secrets.delete(&row.id);
+            let _ = db.clear_account_credential(&account_id);
         }
         return Err(err.into());
     }
@@ -510,7 +534,7 @@ fn device_flow(
     let (path, uri_field) = match cfg.provider {
         Provider::GitHub => ("/login/device/code", "verification_uri"),
         Provider::GitLab => ("/oauth/authorize_device", "verification_uri"),
-        Provider::Forgejo => return Err(AuthError::InvalidConfiguration),
+        Provider::Forgejo | Provider::AzureDevOps => return Err(AuthError::InvalidConfiguration),
     };
     let scope = cfg.scopes();
     let challenge = http

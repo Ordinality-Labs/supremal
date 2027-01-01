@@ -24,7 +24,23 @@ impl CredentialStore for OsCredentialStore {
     }
 }
 
+fn is_profile_credential_key(id: &str) -> bool {
+    (id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        || id.strip_prefix("cred_").is_some_and(|suffix| {
+            suffix.len() == 43
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        })
+}
+
 fn validate(id: &str) -> Result<(), AuthError> {
+    if is_profile_credential_key(id) {
+        return Ok(());
+    }
     let id = id.strip_prefix("cred_").unwrap_or(id);
     if id.len() == 43
         && id
@@ -108,7 +124,12 @@ mod native {
     }
 
     fn target(id: &str) -> Vec<u16> {
-        format!("supremal/oauth/{id}\0").encode_utf16().collect()
+        let prefix = if super::is_profile_credential_key(id) {
+            "supremal/profile/oauth"
+        } else {
+            "supremal/oauth"
+        };
+        format!("{prefix}/{id}\0").encode_utf16().collect()
     }
 
     fn last_error() -> AuthError {
@@ -190,9 +211,14 @@ mod native {
     pub(super) const BACKEND: &str = "secret-service";
 
     fn run(args: &[&str], id: &str, value: Option<&str>) -> Result<Output, AuthError> {
-        let mut child = Command::new("secret-tool")
-            .args(args)
-            .args(["supremal-oauth", id])
+        let mut command = Command::new("secret-tool");
+        command.args(args);
+        if super::is_profile_credential_key(id) {
+            command.args(["service", "supremal.profile.oauth", "account", id]);
+        } else {
+            command.args(["supremal-oauth", id]);
+        }
+        let mut child = command
             .stdin(if value.is_some() {
                 Stdio::piped()
             } else {
@@ -257,8 +283,17 @@ mod native {
     use super::AuthError;
 
     pub(super) const BACKEND: &str = "macos-keychain";
-    const SERVICE: &str = "Supremal OAuth";
+    const LEGACY_SERVICE: &str = "Supremal OAuth";
+    const PROFILE_SERVICE: &str = "Supremal Profile OAuth";
     type ItemRef = *mut c_void;
+
+    fn service_for(id: &str) -> &'static str {
+        if super::is_profile_credential_key(id) {
+            PROFILE_SERVICE
+        } else {
+            LEGACY_SERVICE
+        }
+    }
 
     #[link(name = "Security", kind = "framework")]
     unsafe extern "C" {
@@ -312,13 +347,14 @@ mod native {
         data: *mut ItemRef,
         item: *mut ItemRef,
     ) -> Result<(), AuthError> {
+        let service = service_for(id);
         let id_len = u32::try_from(id.len()).map_err(|_| AuthError::StoreFailure)?;
         // SAFETY: strings are alive and measured in bytes; outputs are writable or null.
         checked(unsafe {
             SecKeychainFindGenericPassword(
                 ptr::null_mut(),
-                SERVICE.len() as u32,
-                SERVICE.as_ptr(),
+                service.len() as u32,
+                service.as_ptr(),
                 id_len,
                 id.as_ptr(),
                 size,
@@ -329,6 +365,7 @@ mod native {
     }
 
     pub(super) fn put(id: &str, secret: &str) -> Result<(), AuthError> {
+        let service = service_for(id);
         let mut item = ptr::null_mut();
         let size = u32::try_from(secret.len()).map_err(|_| AuthError::StoreFailure)?;
         match find(id, ptr::null_mut(), ptr::null_mut(), &mut item) {
@@ -351,8 +388,8 @@ mod native {
                 checked(unsafe {
                     SecKeychainAddGenericPassword(
                         ptr::null_mut(),
-                        SERVICE.len() as u32,
-                        SERVICE.as_ptr(),
+                        service.len() as u32,
+                        service.as_ptr(),
                         id_len,
                         id.as_ptr(),
                         size,

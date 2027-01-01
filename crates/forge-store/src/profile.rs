@@ -50,6 +50,12 @@ impl Profile {
             .join(sha256_hex(account.to_string().as_bytes()))
     }
 
+    pub fn az_config(&self, account: &AccountId) -> PathBuf {
+        self.directory
+            .join("az")
+            .join(sha256_hex(account.to_string().as_bytes()))
+    }
+
     #[cfg(unix)]
     pub(crate) fn secure_directory(&self) -> Result<(), StoreError> {
         use std::fs::{self, DirBuilder, Permissions};
@@ -184,6 +190,7 @@ impl SqliteStore {
             return Err(invalid("account is not registered in this profile"));
         }
         tx.execute("DELETE FROM repository_cache WHERE account = ?1", [&id])?;
+        tx.execute("DELETE FROM credential_refs WHERE account_id = ?1", [&id])?;
         tx.commit()?;
         Ok(())
     }
@@ -252,6 +259,77 @@ impl SqliteStore {
                 "more than one account fits this repository; explicitly bind an account",
             )),
         }
+    }
+
+    pub fn resolve_repository_account_by_instance(
+        &self,
+        instance: &str,
+        repository: &str,
+    ) -> Result<AccountId, StoreError> {
+        let instance = instance.to_ascii_lowercase();
+        let repository = repository_key(repository)?;
+        let mut binding_stmt = self.conn.prepare(
+            "SELECT b.account, a.active
+             FROM repository_bindings b JOIN profile_accounts a ON a.id = b.account
+             WHERE b.instance = ?1 AND b.repository = ?2",
+        )?;
+        let bindings: Vec<(String, bool)> = binding_stmt
+            .query_map(params![instance, repository], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        match bindings.as_slice() {
+            [(account, true)] => return stored_id(account),
+            [(_, false)] => {
+                return Err(invalid(
+                    "the repository's bound account is disconnected; explicitly bind another account",
+                ));
+            }
+            [] => {}
+            _ => {
+                return Err(invalid(
+                    "more than one provider binding fits this repository; specify provider:host",
+                ));
+            }
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM profile_accounts
+             WHERE active = 1 AND instance = ?1 LIMIT 2",
+        )?;
+        let accounts: Vec<String> = stmt
+            .query_map(params![instance], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        match accounts.as_slice() {
+            [account] => stored_id(account),
+            [] => Err(invalid(
+                "no active account for this repository in the selected profile",
+            )),
+            _ => Err(invalid(
+                "more than one account fits this repository; explicitly bind an account",
+            )),
+        }
+    }
+
+    pub fn cached_repository_by_instance(
+        &self,
+        instance: &str,
+        repository: &str,
+    ) -> Result<Option<CachedRepository>, StoreError> {
+        let repository = repository_key(repository)?;
+        let account = self.resolve_repository_account_by_instance(instance, &repository)?;
+        let payload = self
+            .conn
+            .query_row(
+                "SELECT payload FROM repository_cache WHERE account = ?1 AND repository = ?2",
+                params![account.to_string(), repository],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(payload.map(|payload| CachedRepository {
+            account,
+            repository,
+            payload,
+        }))
     }
 
     pub fn cache_repository(&mut self, row: &CachedRepository) -> Result<(), StoreError> {
@@ -339,10 +417,10 @@ fn repository_key(name: &str) -> Result<String, StoreError> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
     };
-    if !name
-        .split_once('/')
-        .is_some_and(|(owner, repo)| valid(owner) && valid(repo))
-    {
+    let mut parts = name.split('/');
+    let first = parts.next();
+    let second = parts.next();
+    if !matches!((first, second), (Some(a), Some(b)) if valid(a) && valid(b)) || !parts.all(valid) {
         return Err(invalid("expected an owner/repository name"));
     }
     Ok(name.to_ascii_lowercase())

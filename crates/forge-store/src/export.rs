@@ -288,6 +288,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "expires_at_ms",
             "created_at_ms",
             "updated_at_ms",
+            "account_id",
         ],
         order_by: "id",
         autoincrement_col: None,
@@ -1674,7 +1675,7 @@ fn default_excluded_items() -> Vec<ExcludedItem> {
         ExcludedItem {
             item: "secrets".into(),
             category: "credentials".into(),
-            reason: "OS credential store tokens and isolated CLI configs (gh/) are never exported; reconnect listed accounts after restore.".into(),
+            reason: "OS credential store tokens and isolated CLI configs (gh/, az/) are never exported; reconnect listed accounts after restore.".into(),
         },
         ExcludedItem {
             item: "profile_accounts.credential_key".into(),
@@ -1714,8 +1715,85 @@ fn collect_reconnect_items(
     out: &mut Vec<ReconnectItem>,
 ) -> Result<(), StoreError> {
     let mut seen = BTreeSet::new();
+    let has_accounts = table_exists(conn, "profile_accounts")?;
+    let has_creds = table_exists(conn, "credential_refs")?;
 
-    if table_exists(conn, "credential_refs")? {
+    if has_accounts {
+        let has_account_id_col = has_creds && column_exists(conn, "credential_refs", "account_id")?;
+        if has_account_id_col {
+            let mut stmt = conn.prepare(
+                "SELECT a.id, a.provider, a.instance, c.login, c.scopes, c.status
+                   FROM profile_accounts a
+                   LEFT JOIN credential_refs c ON c.account_id = a.id
+                  WHERE a.active = 1
+                  ORDER BY a.id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, provider, instance, login, scopes, status) = row?;
+                if status.as_deref() == Some("revoked") {
+                    continue;
+                }
+                if seen.insert(id.clone()) {
+                    let is_oauth = login.is_some();
+                    out.push(ReconnectItem {
+                        provider,
+                        instance,
+                        account_id: id,
+                        login,
+                        scopes,
+                        source: "profile_accounts".into(),
+                        reason: if is_oauth {
+                            "Sign in again to restore OS credential store token.".into()
+                        } else {
+                            "Reconnect profile account credentials after restore.".into()
+                        },
+                    });
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, provider, instance
+                   FROM profile_accounts
+                  WHERE active = 1
+                  ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, provider, instance) = row?;
+                if seen.insert(id.clone()) {
+                    out.push(ReconnectItem {
+                        provider,
+                        instance,
+                        account_id: id,
+                        login: None,
+                        scopes: None,
+                        source: "profile_accounts".into(),
+                        reason: "Reconnect profile account credentials after restore.".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Include any unlinked legacy credential_refs rows (e.g. from pre-v24 databases),
+    // deduplicated by canonical AccountId.
+    if has_creds {
         let mut stmt = conn.prepare(
             "SELECT provider, instance, provider_user_id, login, scopes, status
                FROM credential_refs
@@ -1736,52 +1814,35 @@ fn collect_reconnect_items(
             if status == "revoked" {
                 continue;
             }
-            let key = (provider.clone(), instance.clone(), user_id.clone());
-            seen.insert(key);
-            out.push(ReconnectItem {
-                provider,
-                instance,
-                account_id: user_id,
-                login: Some(login),
-                scopes: Some(scopes),
-                source: "credential_refs".into(),
-                reason: "Sign in again to restore OS credential store token.".into(),
-            });
-        }
-    }
-
-    if table_exists(conn, "profile_accounts")? {
-        let mut stmt = conn.prepare(
-            "SELECT id, provider, instance, active
-               FROM profile_accounts
-              WHERE active = 1
-              ORDER BY id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, provider, instance) = row?;
-            let key = (provider.clone(), instance.clone(), id.clone());
-            if seen.insert(key) {
+            let canonical_id = forge_core::auth::host_from_instance(&instance)
+                .and_then(|host| forge_core::account::AccountId::new(&provider, host, &user_id))
+                .map_or_else(|| user_id.clone(), |acct| acct.to_string());
+            if seen.insert(canonical_id.clone()) {
                 out.push(ReconnectItem {
                     provider,
                     instance,
-                    account_id: id,
-                    login: None,
-                    scopes: None,
-                    source: "profile_accounts".into(),
-                    reason: "Reconnect profile account credentials after restore.".into(),
+                    account_id: canonical_id,
+                    login: Some(login),
+                    scopes: Some(scopes),
+                    source: "credential_refs".into(),
+                    reason: "Sign in again to restore OS credential store token.".into(),
                 });
             }
         }
     }
 
     Ok(())
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool, StoreError> {

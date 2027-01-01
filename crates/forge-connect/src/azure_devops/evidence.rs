@@ -73,7 +73,7 @@ impl<T: AzureHttpTransport> AzureDevOpsConnector<T> {
         number: u64,
         now_ms: i64,
     ) -> FetchOutcome<AzurePullRequestEvidence> {
-        let Some(locator) = Locator::parse(scope) else {
+        let Some(locator) = Locator::parse(scope, self.account.as_deref()) else {
             return invalid_scope(now_ms);
         };
         let (Some(repo_url), Some(project_url)) = (locator.repo_url(), locator.project_url())

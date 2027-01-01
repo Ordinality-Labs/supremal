@@ -1,5 +1,9 @@
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use forge_core::account::AccountId;
+use forge_store::profile::Profile;
 
 use crate::TransportError;
 use crate::auth::SecretString;
@@ -24,16 +28,64 @@ impl AzureTokenProvider for AzureCredential {
     }
 }
 
-pub struct AzCliTokenProvider;
+pub struct AzCliTokenProvider {
+    config_dir: Option<PathBuf>,
+    executable: PathBuf,
+}
+
+impl Default for AzCliTokenProvider {
+    fn default() -> Self {
+        Self {
+            config_dir: None,
+            executable: PathBuf::from(if cfg!(windows) { "az.cmd" } else { "az" }),
+        }
+    }
+}
+
+impl AzCliTokenProvider {
+    pub fn for_profile(profile: &Profile, account: &AccountId) -> Result<Self, TransportError> {
+        if account.provider() != "azure-devops" {
+            return Err(failed(
+                "expected an azure-devops account for AzCliTokenProvider",
+            ));
+        }
+        Ok(Self::with_config_dir(profile.az_config(account)))
+    }
+
+    pub fn with_config_dir(config_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            config_dir: Some(config_dir.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_executable(mut self, executable: impl Into<PathBuf>) -> Self {
+        self.executable = executable.into();
+        self
+    }
+
+    pub fn config_dir(&self) -> Option<&Path> {
+        self.config_dir.as_deref()
+    }
+
+    pub fn build_command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(&self.executable);
+        command.args(args);
+        if let Some(config_dir) = &self.config_dir {
+            command
+                .env("AZURE_CONFIG_DIR", config_dir)
+                .env_remove("AZURE_DEVOPS_EXT_PAT")
+                .env_remove("SYSTEM_ACCESSTOKEN");
+        }
+        command.stdin(Stdio::null()).stderr(Stdio::null());
+        command
+    }
+}
 
 impl AzureTokenProvider for AzCliTokenProvider {
     fn token(&mut self) -> Result<AzureCredential, TransportError> {
-        let executable = if cfg!(windows) { "az.cmd" } else { "az" };
         az_token(|args| {
-            Command::new(executable)
-                .args(args)
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
+            self.build_command(args)
                 .output()
                 .ok()
                 .filter(|output| output.status.success())
@@ -84,7 +136,7 @@ pub struct CurlAzureTransport<P = AzCliTokenProvider> {
 
 impl Default for CurlAzureTransport {
     fn default() -> Self {
-        Self::new(AzCliTokenProvider)
+        Self::new(AzCliTokenProvider::default())
     }
 }
 

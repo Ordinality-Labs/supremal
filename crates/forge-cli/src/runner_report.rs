@@ -1,15 +1,18 @@
 use std::env;
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use forge_connect::ProfileCredentialBroker;
 use forge_connect::runner_report::{
     Authorization, CurlTransport, Destination, Host, Outcome, publish,
 };
+use forge_core::account::AccountId;
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
 use forge_store::SqliteStore;
+use forge_store::profile::Profile;
 use serde_json::{Value, json};
 
 use crate::runner::Options;
@@ -126,25 +129,68 @@ fn report(
         },
         trust_class,
     )?;
-    let token = env::var(match host {
-        Host::GitHub => "SUP_GITHUB_APP_JWT",
-        Host::GitLab => "SUP_GITLAB_REPORT_TOKEN",
-        Host::Forgejo => "SUP_FORGEJO_REPORT_TOKEN",
-    })
-    .unwrap_or_default();
-    let auth = match host {
-        Host::GitHub => Authorization::GitHubApp {
-            installation_id: target["installation_id"].as_u64().unwrap_or_default(),
-            jwt: &token,
+    let profile_auth = match (target.get("profile"), target.get("account")) {
+        (Some(profile_value), Some(account_value)) => {
+            if !matches!(host, Host::GitLab | Host::Forgejo) {
+                return Err(
+                    "profile account authentication is only supported for gitlab and forgejo runner reporting"
+                        .into(),
+                );
+            }
+            let profile_name = profile_value
+                .as_str()
+                .ok_or("invalid runner report profile")?;
+            let account_str = account_value
+                .as_str()
+                .ok_or("invalid runner report account")?;
+            let account = AccountId::parse(account_str).ok_or("invalid runner report account")?;
+            let root = env::var_os("SUP_DATA_DIR")
+                .map_or_else(|| PathBuf::from(".supremal"), PathBuf::from);
+            let profile = Profile::new(&root, profile_name)?;
+            let broker = ProfileCredentialBroker::new(profile)?;
+            Some((broker, account))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(
+                "runner report requires both profile and account when using profile authentication"
+                    .into(),
+            );
+        }
+    };
+    let token = if profile_auth.is_some() {
+        String::new()
+    } else {
+        env::var(match host {
+            Host::GitHub => "SUP_GITHUB_APP_JWT",
+            Host::GitLab => "SUP_GITLAB_REPORT_TOKEN",
+            Host::Forgejo => "SUP_FORGEJO_REPORT_TOKEN",
+        })
+        .unwrap_or_default()
+    };
+    let store_path = match store_override {
+        Some(path) => PathBuf::from(path),
+        None => match target.get("store").and_then(Value::as_str) {
+            Some(path) => PathBuf::from(path),
+            None => match &profile_auth {
+                Some((broker, _)) => broker.profile().database(),
+                None => return Err("missing or invalid store".into()),
+            },
         },
-        Host::GitLab => Authorization::GitLabToken(&token),
-        Host::Forgejo => Authorization::ForgejoToken(&token),
     };
-    let store = match store_override {
-        Some(path) => path,
-        None => field(&target, "store")?,
+    let auth = if let Some((broker, account)) = &profile_auth {
+        Authorization::ProfileAccount { broker, account }
+    } else {
+        match host {
+            Host::GitHub => Authorization::GitHubApp {
+                installation_id: target["installation_id"].as_u64().unwrap_or_default(),
+                jwt: &token,
+            },
+            Host::GitLab => Authorization::GitLabToken(&token),
+            Host::Forgejo => Authorization::ForgejoToken(&token),
+        }
     };
-    let mut store = SqliteStore::open(store)?;
+    let mut store = SqliteStore::open(&store_path)?;
     Ok(publish(
         &mut store,
         &mut CurlTransport,

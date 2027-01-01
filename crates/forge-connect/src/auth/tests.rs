@@ -99,6 +99,7 @@ fn config(provider: Provider) -> OAuthConfig {
         Provider::GitHub => "https://github.com",
         Provider::GitLab => "https://gitlab.example",
         Provider::Forgejo => "https://forge.example",
+        Provider::AzureDevOps => unreachable!("Azure DevOps does not use interactive OAuth"),
     };
     OAuthConfig::new(provider, instance, "app-test").unwrap()
 }
