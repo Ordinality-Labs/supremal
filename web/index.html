@@ -63,10 +63,11 @@
     </div>
   </main>
   <div id="live-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+  <div id="live-alert" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
   <dialog id="command-palette" role="dialog" aria-modal="true" aria-labelledby="command-title">
     <h2 id="command-title" data-message="commands"></h2>
     <label for="command-search" data-message="searchCommands"></label>
-    <input id="command-search" type="text" role="combobox" aria-expanded="true" aria-controls="command-options" aria-autocomplete="list" autocomplete="off">
+    <input id="command-search" type="text" role="combobox" aria-expanded="false" aria-controls="command-options" aria-autocomplete="list" autocomplete="off">
     <p id="command-matches" role="status" aria-live="polite" aria-atomic="true"></p>
     <ul id="command-options" role="listbox" data-label="matchingCommands"></ul>
     <label><input id="character-shortcuts" type="checkbox" checked> <span data-message="enableCharacterShortcuts"></span></label>

@@ -237,8 +237,10 @@ test("view landmarks, section headings, live regions and accessibility styles ar
     assert.match(index, new RegExp(`id="${view}-panel" role="tabpanel" aria-labelledby="${view}-tab" tabindex="0"[^>]*>\\s*<h1 data-message="${view}">`));
   }
   assert.match(index, /id="live-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"/);
+  assert.match(index, /id="live-alert" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"/);
+  assert.doesNotMatch(index, /class="view-status"[^>]*(?:role="alert"|aria-live)/);
   assert.match(index, /id="command-palette" role="dialog" aria-modal="true" aria-labelledby="command-title"/);
-  assert.match(index, /<label for="command-search" data-message="searchCommands">.*role="combobox" aria-expanded="true" aria-controls="command-options".*id="command-matches" role="status".*id="command-options" role="listbox"/s);
+  assert.match(index, /<label for="command-search" data-message="searchCommands">.*role="combobox" aria-expanded="false" aria-controls="command-options".*id="command-matches" role="status".*id="command-options" role="listbox"/s);
   for (const html of [renderLanding(landing), renderTrunk(trunk)]) {
     let level = 1;
     for (const [, heading] of html.matchAll(/<h([1-6])\b/g)) {
@@ -269,12 +271,14 @@ function keyboardFixture(t, views = { landing, trunk }) {
       this.children = [];
       this.attributes = new Map();
       this.listeners = new Map();
-      this.textContent = "";
+      this.text = "";
       this.value = "";
       this.checked = true;
       this.innerHTML = "";
       if (id) elements.set(id, this);
     }
+    get textContent() { return this.children.length ? this.children.map(child => child.textContent).join("") : this.text; }
+    set textContent(value) { this.text = String(value); this.children = []; }
     querySelector(selector) { return this.children.find(child => child.selector === selector); }
     contains(target) { return target === this || (!!target?.parent && this.contains(target.parent)); }
     closest(selector) {
@@ -340,7 +344,8 @@ function keyboardFixture(t, views = { landing, trunk }) {
   for (const id of ["command-search", "command-options", "command-matches", "command-close", "character-shortcuts"]) {
     new Element(id, dialog, id === "command-search");
   }
-  for (const id of ["live-announcer", "utc-toggle", "commands-button"]) new Element(id, document);
+  for (const id of ["live-announcer", "live-alert", "utc-toggle", "commands-button"]) new Element(id, document);
+  const navigator = { onLine: true };
   document.querySelector = () => skip;
   document.querySelectorAll = selector => selector === '[role="tab"]' ? tabs : [];
   document.getElementById = id => elements.get(id) ?? null;
@@ -350,7 +355,7 @@ function keyboardFixture(t, views = { landing, trunk }) {
     const key = url.startsWith("/api/repos?") ? "repositories" : url.split("/").at(-1);
     return { ok: !fail, json: async () => structuredClone(views[key] ?? null) };
   };
-  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine: true }, fetch })) {
+  for (const [key, value] of Object.entries({ document, window, location, history, navigator, fetch })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
@@ -358,9 +363,10 @@ function keyboardFixture(t, views = { landing, trunk }) {
   tabs[0].focus();
   start();
   return {
-    get: document.getElementById, document, skip, calls, location,
+    get: document.getElementById, document, window, navigator, skip, calls, location,
     makeEditable: () => new Element("", document, true),
     rejectNext: () => { fail = true; },
+    acceptNext: () => { fail = false; },
     settle: () => new Promise(resolve => setImmediate(resolve)),
     key: (target, key, options) => target.dispatch("keydown", { key, ...options }),
   };
@@ -379,7 +385,7 @@ test("loading and refreshing announce empty, partial, and offline observations",
   views.landing = { ...landing, data_status: "offline" };
   key(get("landing-tab"), "r");
   await settle();
-  assert.match(live.textContent, /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
+  assert.match(get("live-alert").textContent, /Could not refresh Landing observations\. Offline\. Showing last-known observations/);
 });
 
 test("keyboard palette filters commands, tracks selection, traps focus and runs the selected action", async t => {
@@ -465,7 +471,7 @@ test("view shortcuts, refresh, UTC, and skip work without stealing editing keys"
   rejectNext();
   key(document.activeElement, "r");
   await settle();
-  assert.match(live.textContent, /Could not refresh Trunk observations\. Offline\. Showing last-known observations/);
+  assert.match(get("live-alert").textContent, /Could not refresh Trunk observations\. Offline\. Showing last-known observations/);
   assert.match(get("trunk-panel").querySelector(".view-status").innerHTML, /Offline.*Retry/);
   assert.deepEqual(calls, ["/api/v1/views/landing", ...Array(3).fill("/api/v1/views/trunk")]);
   key(document.activeElement, "k", { metaKey: true });
@@ -492,7 +498,7 @@ test("Reviews is reachable with a keyboard shortcut and announces a missing diff
   assert.equal(get("live-announcer").textContent, "Reviews view");
   await settle();
   assert.equal(calls.at(-1), "/api/v1/views/reviews");
-  assert.equal(get("live-announcer").textContent, "Reviews observations loaded. No review diff available.");
+  assert.equal(get("live-announcer").textContent, "Reviews view. Reviews observations loaded. No review diff available.");
 });
 
 test("refresh preserves the Reviews workspace when the comparison has not changed", async t => {
@@ -530,8 +536,119 @@ test("refresh preserves the Reviews workspace when the comparison has not change
   rejectNext();
   key(tab, "r");
   await settle();
-  assert.match(get("live-announcer").textContent, /Could not refresh Reviews observations/);
+  assert.match(get("live-alert").textContent, /Could not refresh Reviews observations/);
   assert.equal(withClass(root, "review-path")[0].textContent, "changed.rs");
+});
+
+test("window offline event repaints status banner and announces assertively without duplicating polite region", async t => {
+  const { get, window, navigator, settle } = keyboardFixture(t);
+  const live = get("live-announcer");
+  const alert = get("live-alert");
+  await settle();
+  const politeBefore = live.textContent;
+  navigator.onLine = false;
+  window.dispatch("offline");
+  assert.match(get("landing-panel").querySelector(".view-status").innerHTML, /Offline.*last-known observations.*Retry/);
+  assert.equal(alert.textContent, "Offline. Showing last-known observations. They may be out of date.");
+  assert.equal(live.textContent, politeBefore);
+});
+
+test("window offline event without cached observations announces empty offline notice assertively", async t => {
+  const { get, window, settle } = keyboardFixture(t, { landing: { data_status: "empty" }, trunk });
+  await settle();
+  window.dispatch("offline");
+  assert.match(get("landing-panel").querySelector(".view-status").innerHTML, /No observations are available offline.*Retry/);
+  assert.equal(get("live-alert").textContent, "Offline. No observations are available offline. Check that Supremal is running and retry.");
+});
+
+test("repeated identical refreshes and offline retries alternate live-region slots on every attempt", async t => {
+  const { get, key, rejectNext, settle } = keyboardFixture(t);
+  const live = get("live-announcer");
+  const alert = get("live-alert");
+  await settle();
+
+  key(get("landing-tab"), "r");
+  await settle();
+  const firstRefreshSlots = live.children.map(slot => slot.textContent);
+  assert.equal(live.textContent, "Landing observations refreshed.");
+
+  key(get("landing-tab"), "r");
+  await settle();
+  const secondRefreshSlots = live.children.map(slot => slot.textContent);
+  assert.equal(live.textContent, "Landing observations refreshed.");
+  assert.notDeepEqual(secondRefreshSlots, firstRefreshSlots);
+
+  rejectNext();
+  key(get("landing-tab"), "r");
+  await settle();
+  const firstFailureSlots = alert.children.map(slot => slot.textContent);
+  assert.match(alert.textContent, /Could not refresh Landing observations\. Offline/);
+
+  key(get("landing-tab"), "r");
+  await settle();
+  const secondFailureSlots = alert.children.map(slot => slot.textContent);
+  assert.match(alert.textContent, /Could not refresh Landing observations\. Offline/);
+  assert.notDeepEqual(secondFailureSlots, firstFailureSlots);
+});
+
+test("uncached tab switches preserve viewChanged alongside load outcome and cached switches announce viewChanged only", async t => {
+  const { get, key, settle } = keyboardFixture(t);
+  const live = get("live-announcer");
+  await settle();
+  assert.equal(live.textContent, "Landing observations loaded.");
+
+  key(get("landing-tab"), "2");
+  assert.equal(live.textContent, "Trunk view");
+  await settle();
+  assert.equal(live.textContent, "Trunk view. Trunk observations loaded.");
+
+  key(get("trunk-tab"), "1");
+  assert.equal(live.textContent, "Landing view");
+  await settle();
+  assert.equal(live.textContent, "Landing view");
+});
+
+test("command palette assigns stable semantic IDs and toggles aria-expanded dynamically", async t => {
+  const { get, key, settle } = keyboardFixture(t);
+  await settle();
+  const trigger = get("commands-button");
+  const search = get("command-search");
+  const list = get("command-options");
+
+  assert.equal(search.getAttribute("aria-expanded"), "false");
+
+  trigger.focus();
+  key(trigger, "k", { ctrlKey: true });
+  assert.equal(search.getAttribute("aria-expanded"), "true");
+  const initialActive = search.getAttribute("aria-activedescendant");
+  assert.equal(initialActive, "command-view-landing");
+  assert.ok(list.children.every(option => !option.id.startsWith("command-option-")));
+
+  search.value = "STATE trunk";
+  search.dispatch("input");
+  const filteredActive = search.getAttribute("aria-activedescendant");
+  assert.equal(filteredActive, "command-section-trunkState");
+  assert.notEqual(filteredActive, initialActive);
+  assert.equal(search.getAttribute("aria-expanded"), "true");
+
+  search.value = "refresh";
+  search.dispatch("input");
+  assert.equal(search.getAttribute("aria-activedescendant"), "command-action-refresh");
+  assert.equal(search.getAttribute("aria-expanded"), "true");
+
+  search.value = "no-such-command";
+  search.dispatch("input");
+  assert.equal(search.getAttribute("aria-expanded"), "false");
+  assert.equal(search.getAttribute("aria-activedescendant"), null);
+
+  search.value = "utc";
+  search.dispatch("input");
+  assert.equal(search.getAttribute("aria-expanded"), "true");
+  assert.equal(search.getAttribute("aria-activedescendant"), "command-action-utc");
+
+  key(search, "Escape");
+  assert.equal(search.getAttribute("aria-expanded"), "false");
+  assert.equal(search.getAttribute("aria-activedescendant"), null);
 });
 
 class Element {

@@ -592,6 +592,7 @@ function start() {
   const panels = tabs.map(tab => document.getElementById(tab.getAttribute("aria-controls")));
   const skipLink = document.querySelector(".skip");
   const announcer = document.getElementById("live-announcer");
+  const alertAnnouncer = document.getElementById("live-alert");
   const utcButton = document.getElementById("utc-toggle");
   const commandsButton = document.getElementById("commands-button");
   const dialog = document.getElementById("command-palette");
@@ -604,8 +605,10 @@ function start() {
   const cache = new Map();
   const pending = new Map();
   const failures = new Set();
+  const pendingTransitions = new Set();
   const renderers = [renderLanding, renderTrunk];
   const repoIndex = tabs.findIndex(tab => tab.dataset.view === "repositories");
+  let browserOffline = !navigator.onLine;
   let repositoryRequestPending = false;
   let renderedReview = Symbol();
   let cachedReviewSnapshot;
@@ -616,9 +619,27 @@ function start() {
   let results = [];
   let selected = -1;
 
-  function announce(key, params) {
-    announcer.textContent = t(key, params);
+  function createChannel(region) {
+    const slots = [document.createElement("span"), document.createElement("span")];
+    region.replaceChildren(...slots);
+    return { slots, slot: 1 };
   }
+
+  const politeChannel = createChannel(announcer);
+  const assertiveChannel = alertAnnouncer ? createChannel(alertAnnouncer) : politeChannel;
+
+  function announceText(message, { priority = "polite" } = {}) {
+    const channel = priority === "assertive" ? assertiveChannel : politeChannel;
+    channel.slot = 1 - channel.slot;
+    channel.slots[1 - channel.slot].textContent = "";
+    channel.slots[channel.slot].textContent = message;
+  }
+
+  function announce(key, params, options) {
+    announceText(t(key, params), options);
+  }
+
+  search.setAttribute("aria-expanded", "false");
 
   function paint() {
     const panel = panels[active];
@@ -629,7 +650,7 @@ function start() {
     const reviews = tabs[active].dataset.view === "reviews";
     const repositories = active === repoIndex;
     const markup = renderStatus((reviews || repositories) && data ? { data_status: "ready" } : data, {
-      offline: !navigator.onLine || failures.has(active),
+      offline: browserOffline || !navigator.onLine || failures.has(active),
       loading: pending.has(active),
     });
     if (status.innerHTML !== markup) status.innerHTML = markup;
@@ -683,18 +704,28 @@ function start() {
       if (index === active) {
         paint();
         const data = cache.get(index);
-        const offline = !navigator.onLine || failures.has(index);
+        const offline = browserOffline || !navigator.onLine || failures.has(index);
         const status = viewStatus(data, { offline }, plainText);
         const view = t(tabs[index].dataset.view);
-        const complete = t(offline || data?.data_status === "offline"
+        const failed = offline || data?.data_status === "offline";
+        const complete = t(failed
           ? (refresh ? "viewRefreshFailed" : "viewLoadFailed")
           : (refresh ? "viewRefreshed" : "viewLoaded"), { view });
+        let outcome = complete;
         if (status) {
           const [label, , , detail] = status;
-          announce("viewStatus", { complete, status: t(label), detail });
+          outcome = t("viewStatus", { complete, status: t(label), detail });
         } else if (tabs[index].dataset.view === "reviews" && !data) {
-          announce("reviewLoadEmpty", { complete, detail: t("noReviewDiff") });
-        } else announcer.textContent = complete;
+          outcome = t("reviewLoadEmpty", { complete, detail: t("noReviewDiff") });
+        }
+        const transitioned = pendingTransitions.delete(index);
+        if (failed) {
+          announceText(outcome, { priority: "assertive" });
+        } else if (transitioned) {
+          announce("viewChangedOutcome", { viewChanged: t("viewChanged", { view }), outcome });
+        } else {
+          announceText(outcome);
+        }
         if (dialog.open) updateCommands();
       }
     }
@@ -745,10 +776,12 @@ function start() {
   }
 
   function select(index, focus = false) {
+    const previous = active;
     const changed = active !== index;
     const restoreFocus = active !== index &&
       (tabs[active] === document.activeElement || panels[active].contains(document.activeElement));
     active = index;
+    if (changed) pendingTransitions.delete(previous);
     tabs.forEach((tab, i) => {
       tab.setAttribute("aria-selected", String(i === active));
       tab.tabIndex = i === active ? 0 : -1;
@@ -760,7 +793,10 @@ function start() {
     if (changed) announce("viewChanged", { view });
     if (focus || restoreFocus) tabs[active].focus();
     paint();
-    if (!cache.has(active) || failures.has(active)) void load(active);
+    if (!cache.has(active) || failures.has(active)) {
+      if (changed) pendingTransitions.add(active);
+      void load(active);
+    }
     if (dialog.open) updateCommands();
   }
 
@@ -785,19 +821,21 @@ function start() {
 
   function commands() {
     const views = tabs.map((tab, index) => ({
+      id: `command-view-${tab.dataset.view}`,
       label: t("switchView", { view: t(tab.dataset.view) }),
       run: () => navigate(index),
     }));
     const sections = SECTIONS[active].flatMap(key => {
       const id = `${key}-heading`;
       return document.getElementById(id) ? [{
+        id: `command-section-${key}`,
         label: t("jumpTo", { section: t(key) }),
         run: () => document.getElementById(id)?.focus(),
       }] : [];
     });
     return [...views, ...sections,
-      { label: t("refresh"), run: () => load(active, true) },
-      { label: t("toggleUtc"), run: toggleUtc },
+      { id: "command-action-refresh", label: t("refresh"), run: () => load(active, true) },
+      { id: "command-action-utc", label: t("toggleUtc"), run: toggleUtc },
     ];
   }
 
@@ -813,22 +851,25 @@ function start() {
 
   function updateCommands() {
     const filtered = filterCommands(commands(), search.value);
-    if (matches.textContent && filtered.length === results.length &&
-        filtered.every((command, index) => command.label === results[index].label)) return;
-    results = filtered;
-    list.replaceChildren(...results.map((command, index) => {
-      const option = document.createElement("li");
-      option.id = `command-option-${index}`;
-      option.setAttribute("role", "option");
-      option.textContent = command.label;
-      option.addEventListener("click", () => execute(index));
-      return option;
-    }));
-    highlight(results.length ? 0 : -1);
-    list.scrollTop = 0;
-    const count = results.length;
-    const message = t(count === 0 ? "noMatches" : count === 1 ? "oneMatch" : "matches", { count });
-    if (matches.textContent !== message) matches.textContent = message;
+    const unchanged = matches.textContent && filtered.length === results.length &&
+      filtered.every((command, index) => command.id === results[index].id && command.label === results[index].label);
+    if (!unchanged) {
+      results = filtered;
+      list.replaceChildren(...results.map((command, index) => {
+        const option = document.createElement("li");
+        option.id = command.id;
+        option.setAttribute("role", "option");
+        option.textContent = command.label;
+        option.addEventListener("click", () => execute(index));
+        return option;
+      }));
+      highlight(results.length ? 0 : -1);
+      list.scrollTop = 0;
+      const count = results.length;
+      const message = t(count === 0 ? "noMatches" : count === 1 ? "oneMatch" : "matches", { count });
+      if (matches.textContent !== message) matches.textContent = message;
+    }
+    search.setAttribute("aria-expanded", String(Boolean(dialog.open && results.length > 0)));
   }
 
   function openPalette() {
@@ -843,6 +884,8 @@ function start() {
 
   function closePalette() {
     dialog.close();
+    search.setAttribute("aria-expanded", "false");
+    search.removeAttribute("aria-activedescendant");
     const previous = returnFocus?.isConnected ? returnFocus : document.getElementById(returnFocusId);
     const target = previous && !previous.closest("[hidden]") ? previous : commandsButton;
     target.focus();
@@ -918,8 +961,16 @@ function start() {
     panels[active].focus();
   });
   window.addEventListener("hashchange", fromHash);
-  window.addEventListener("offline", paint);
-  window.addEventListener("online", () => load(active));
+  window.addEventListener("offline", () => {
+    browserOffline = true;
+    paint();
+    const [label, , , detail] = viewStatus(cache.get(active), { offline: true }, plainText);
+    announce("offlineNotice", { status: t(label), detail }, { priority: "assertive" });
+  });
+  window.addEventListener("online", () => {
+    browserOffline = false;
+    void load(active);
+  });
   fromHash();
 }
 
