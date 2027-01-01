@@ -76,7 +76,7 @@ fn cached_merge_from_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Re
 impl SqliteStore {
     pub fn get_rehearsal(&self, key: RehearsalKey<'_>) -> Result<Option<CachedMerge>, StoreError> {
         let (kind, left, right) = key.parts()?;
-        let mut statement = self.conn.prepare_cached(
+        let mut statement = self.conn.prepare(
             "SELECT clean, tree_oid, conflict_paths, computed_at_ms FROM rehearsal_cache
              WHERE kind = ?1 AND left_commit = ?2 AND right_commit = ?3 AND attributes = ?4",
         )?;
@@ -92,7 +92,7 @@ impl SqliteStore {
         kind: RehearsalKind,
         attributes: &str,
     ) -> Result<Vec<(String, String, CachedMerge)>, StoreError> {
-        let mut statement = self.conn.prepare_cached(
+        let mut statement = self.conn.prepare(
             "SELECT left_commit, right_commit, clean, tree_oid, conflict_paths, computed_at_ms
              FROM rehearsal_cache
              WHERE kind = ?1 AND attributes = ?2",
