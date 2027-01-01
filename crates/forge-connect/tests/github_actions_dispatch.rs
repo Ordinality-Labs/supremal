@@ -5,14 +5,19 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use forge_connect::TransportError;
-use forge_connect::action::Dispatch;
+use forge_connect::action::{
+    ActionConditions, ActionError, ActionPipeline, ActionRequest, ActionTransport, Dispatch,
+};
 use forge_connect::ci_evidence::CommitObject;
 use forge_connect::github_actions::{
     DispatchError, EvidenceBindingPolicy, GITHUB_ACTIONS_REPORTER, GitHubActionsDispatcher,
     GitHubActionsTransport, WorkflowDispatchRequest, WorkflowJobSummary, WorkflowRunSummary,
     parse_iso8601_ms,
 };
-use forge_core::action::{ActionActors, ActionClass, ActionKind, ActionState, ActorRole, Grant};
+use forge_core::action::{
+    ActionActors, ActionClass, ActionKind, ActionPreview, ActionState, ActionTarget, ActorRole,
+    Grant,
+};
 use forge_core::ci_evidence::{CheckBinding, ReporterTrust};
 use forge_core::routing::{
     Destination, HardLimitViolation, JobRequirements, Network, RunnerDestination, TrustClass,
@@ -76,6 +81,8 @@ struct FakeGitHubActions {
     unavailable_runners: Mutex<HashSet<String>>,
     dispatch_behaviors: Mutex<VecDeque<DispatchBehavior>>,
     fail_list_runs: Mutex<bool>,
+    fail_list_runs_after: Mutex<Option<usize>>,
+    list_runs_calls: AtomicU64,
     dispatched_calls: Mutex<Vec<(String, String, String)>>,
     cancelled_runs: Mutex<Vec<u64>>,
     runs: Mutex<HashMap<u64, VecDeque<WorkflowRunSummary>>>,
@@ -106,6 +113,8 @@ impl FakeGitHubActions {
             unavailable_runners: Mutex::new(HashSet::new()),
             dispatch_behaviors: Mutex::new(VecDeque::new()),
             fail_list_runs: Mutex::new(false),
+            fail_list_runs_after: Mutex::new(None),
+            list_runs_calls: AtomicU64::new(0),
             dispatched_calls: Mutex::new(Vec::new()),
             cancelled_runs: Mutex::new(Vec::new()),
             runs: Mutex::new(HashMap::new()),
@@ -129,6 +138,13 @@ impl FakeGitHubActions {
 
     fn set_jobs(&self, run_id: u64, job_list: Vec<WorkflowJobSummary>) {
         self.jobs.lock().unwrap().insert(run_id, job_list);
+    }
+
+    fn add_existing_run(&self, run: WorkflowRunSummary) {
+        self.runs
+            .lock()
+            .unwrap()
+            .insert(run.id, VecDeque::from([run]));
     }
 }
 
@@ -245,7 +261,14 @@ impl GitHubActionsTransport for FakeGitHubActions {
         _workflow: &str,
         head_sha: &str,
     ) -> Result<Vec<WorkflowRunSummary>, TransportError> {
-        if *self.fail_list_runs.lock().unwrap() {
+        let call_index = self.list_runs_calls.fetch_add(1, Ordering::Relaxed) as usize;
+        if *self.fail_list_runs.lock().unwrap()
+            || self
+                .fail_list_runs_after
+                .lock()
+                .unwrap()
+                .is_some_and(|after| call_index >= after)
+        {
             return Err(TransportError::Failed("github api unreachable".into()));
         }
         let runs = self.runs.lock().unwrap();
@@ -306,6 +329,11 @@ impl GitHubActionsTransport for FakeGitHubActions {
             if let Some(queue) = self.runs.lock().unwrap().get_mut(&run_id)
                 && let Some(front) = queue.front_mut()
             {
+                if front.is_terminal() {
+                    return Err(TransportError::Failed(format!(
+                        "409 Conflict: workflow run {run_id} is already completed"
+                    )));
+                }
                 front.status = "completed".into();
                 front.conclusion = Some("cancelled".into());
             }
@@ -1024,4 +1052,401 @@ fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
         assert_eq!(followed.record.github_run_id, Some(9001));
         assert_eq!(followed.bound_results.len(), 1);
     }
+}
+
+#[test]
+fn recovery_with_preexisting_run_within_60s_does_not_confirm_unsent_dispatch() {
+    let mut temp = TempStore::new("recovery-preexisting-60s");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    // Pre-existing workflow_dispatch run on the same SHA created 30s before this dispatch.
+    transport.add_existing_run(WorkflowRunSummary {
+        id: 8999,
+        event: "workflow_dispatch".into(),
+        head_sha: HEAD_SHA.into(),
+        status: "completed".into(),
+        conclusion: Some("success".into()),
+        run_attempt: 1,
+        created_at_ms: NOW - 30_000,
+        started_at_ms: Some(NOW - 29_000),
+        updated_at_ms: Some(NOW - 10_000),
+    });
+
+    // Baseline snapshot succeeds (call 0 -> captures [8999]); read-back fails (call 1+)
+    // after the first dispatch fails before reaching the host.
+    transport.push_dispatch_behavior(DispatchBehavior::FailBeforeHost);
+    *transport.fail_list_runs_after.lock().unwrap() = Some(1);
+
+    let req = sample_request("dispatch-preexisting-60s", Some("grant-dispatch"));
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let first = dispatcher.dispatch(&req).unwrap();
+        assert_eq!(first.action.state, ActionState::Unconfirmed.as_str());
+        assert_eq!(first.run_id, None);
+        assert_eq!(first.record.baseline_run_ids, vec![8999]);
+    }
+
+    let persisted_unconfirmed = temp
+        .store
+        .get_dispatched_run("dispatch-preexisting-60s")
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted_unconfirmed.status, "unconfirmed");
+    assert_eq!(persisted_unconfirmed.baseline_run_ids, vec![8999]);
+
+    // Network recovers. Recovery must reload baseline_run_ids = [8999], exclude run 8999
+    // instead of falsely confirming it, retry cleanly, and bind the new run 9002.
+    *transport.fail_list_runs_after.lock().unwrap() = None;
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9002)));
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let second = dispatcher.dispatch(&req).unwrap();
+        assert_eq!(second.action.state, ActionState::Confirmed.as_str());
+        assert_eq!(second.run_id, Some(9002));
+        assert_ne!(second.run_id, Some(8999));
+    }
+    assert_eq!(transport.dispatched_calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn ambiguous_unmatched_runs_leave_readback_unconfirmed() {
+    let mut temp = TempStore::new("ambiguous-readback");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    // Simulate two unmatched runs appearing after dispatch (e.g. concurrent manual dispatch).
+    transport.push_dispatch_behavior(DispatchBehavior::DropReplyAfterHostCreated(9351));
+    *transport.fail_list_runs.lock().unwrap() = true;
+
+    let req = sample_request("dispatch-ambiguous", Some("grant-dispatch"));
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let first = dispatcher.dispatch(&req).unwrap();
+        assert_eq!(first.action.state, ActionState::Unconfirmed.as_str());
+    }
+
+    // Add a second unmatched run within the 60s window before recovery read-back.
+    transport.add_existing_run(WorkflowRunSummary {
+        id: 9352,
+        event: "workflow_dispatch".into(),
+        head_sha: HEAD_SHA.into(),
+        status: "queued".into(),
+        conclusion: None,
+        run_attempt: 1,
+        created_at_ms: NOW + 60,
+        started_at_ms: None,
+        updated_at_ms: Some(NOW + 60),
+    });
+    *transport.fail_list_runs.lock().unwrap() = false;
+
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let second = dispatcher.dispatch(&req).unwrap();
+        assert_eq!(second.action.state, ActionState::Unconfirmed.as_str());
+        assert_eq!(second.run_id, None);
+    }
+    // Never retried blindly when attribution is ambiguous.
+    assert_eq!(transport.dispatched_calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn cancelling_already_completed_run_does_not_retry_and_records_true_status_and_usage() {
+    let mut temp = TempStore::new("cancel-completed-race");
+    create_grant(
+        &mut temp.store,
+        "grant-ci",
+        vec![ActionKind::DispatchJob, ActionKind::CancelJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9111)));
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9112)));
+
+    let req1 = sample_request("dispatch-completed-success", Some("grant-ci"));
+    let mut req2 = sample_request("dispatch-completed-failure", Some("grant-ci"));
+    req2.workflow = "lint.yml".into();
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        assert_eq!(dispatcher.dispatch(&req1).unwrap().run_id, Some(9111));
+        assert_eq!(dispatcher.dispatch(&req2).unwrap().run_id, Some(9112));
+    }
+
+    // Both runs finish before POST /cancel arrives (one with success, one with failure).
+    transport.add_existing_run(WorkflowRunSummary {
+        id: 9111,
+        event: "workflow_dispatch".into(),
+        head_sha: HEAD_SHA.into(),
+        status: "completed".into(),
+        conclusion: Some("success".into()),
+        run_attempt: 1,
+        created_at_ms: NOW + 10,
+        started_at_ms: Some(NOW + 5_000),
+        updated_at_ms: Some(NOW + 75_000),
+    });
+    transport.set_jobs(
+        9111,
+        vec![
+            WorkflowJobSummary {
+                id: 301,
+                name: "check (linux)".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                runner_name: Some("ord-local-01".into()),
+                labels: vec!["ord-local".into()],
+                started_at_ms: Some(NOW + 5_000),
+                completed_at_ms: Some(NOW + 75_000), // 70s -> 2 billable min
+            },
+            WorkflowJobSummary {
+                id: 302,
+                name: "Gitleaks secret scan".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                runner_name: Some("GitHub Actions 3".into()),
+                labels: vec!["ubuntu-latest".into()],
+                started_at_ms: Some(NOW + 5_000),
+                completed_at_ms: Some(NOW + 45_000), // 40s -> 1 billable min
+            },
+        ],
+    );
+
+    transport.add_existing_run(WorkflowRunSummary {
+        id: 9112,
+        event: "workflow_dispatch".into(),
+        head_sha: HEAD_SHA.into(),
+        status: "completed".into(),
+        conclusion: Some("failure".into()),
+        run_attempt: 1,
+        created_at_ms: NOW + 15,
+        started_at_ms: Some(NOW + 6_000),
+        updated_at_ms: Some(NOW + 36_000),
+    });
+    transport.set_jobs(
+        9112,
+        vec![WorkflowJobSummary {
+            id: 303,
+            name: "check (linux)".into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            runner_name: Some("ord-local-01".into()),
+            labels: vec!["ord-local".into()],
+            started_at_ms: Some(NOW + 6_000),
+            completed_at_ms: Some(NOW + 36_000), // 30s -> 1 billable min
+        }],
+    );
+
+    transport
+        .ref_shas
+        .lock()
+        .unwrap()
+        .insert(REF.into(), NEW_SHA.into());
+
+    let outcomes = {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher
+            .cancel_superseded(
+                REPO,
+                REF,
+                NEW_SHA,
+                &actors(),
+                Some("grant-ci"),
+                NOW + 80_000,
+            )
+            .unwrap()
+    };
+
+    assert_eq!(outcomes.len(), 2);
+    // At most one cancel attempt per already-completed run (no redundant retry).
+    assert_eq!(*transport.cancelled_runs.lock().unwrap(), vec![9111, 9112]);
+    assert_eq!(outcomes[0].action.state, ActionState::Confirmed.as_str());
+    assert_eq!(outcomes[0].duration_secs, 110);
+    assert_eq!(outcomes[0].minutes_used, 3);
+    assert_eq!(outcomes[1].action.state, ActionState::Confirmed.as_str());
+    assert_eq!(outcomes[1].duration_secs, 30);
+    assert_eq!(outcomes[1].minutes_used, 1);
+
+    let persisted_success = temp
+        .store
+        .get_dispatched_run("dispatch-completed-success")
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted_success.status, "completed");
+    assert_eq!(persisted_success.conclusion.as_deref(), Some("success"));
+    assert_eq!(persisted_success.duration_secs, 110);
+    assert_eq!(persisted_success.minutes_used, 3);
+
+    let persisted_failure = temp
+        .store
+        .get_dispatched_run("dispatch-completed-failure")
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted_failure.status, "completed");
+    assert_eq!(persisted_failure.conclusion.as_deref(), Some("failure"));
+    assert_eq!(persisted_failure.duration_secs, 30);
+    assert_eq!(persisted_failure.minutes_used, 1);
+}
+
+struct ConfirmedDispatchActionTransport;
+
+impl ActionTransport for ConfirmedDispatchActionTransport {
+    fn read_revision(&self, _repository: &str, _target: &str) -> Result<String, TransportError> {
+        Ok(HEAD_SHA.into())
+    }
+
+    fn read_effect_applied(&self, _preview: &ActionPreview) -> Result<bool, TransportError> {
+        Ok(true)
+    }
+
+    fn send(
+        &self,
+        _preview: &ActionPreview,
+        dispatch: Dispatch<'_>,
+    ) -> Result<String, TransportError> {
+        dispatch.start(|| Ok("dispatched workflow run 9501".into()))
+    }
+}
+
+#[test]
+fn replay_after_crash_before_dispatched_runs_backfills_even_when_destination_ineligible() {
+    let mut temp = TempStore::new("crash-window-backfill");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    // Simulate a crash right after ActionPipeline::execute commits `actions` as Confirmed
+    // and before `upsert_dispatched_run` writes `dispatched_runs`.
+    let action_request = ActionRequest {
+        id: "dispatch-crash-window".into(),
+        preview: ActionPreview {
+            account: "github:github.com:42".into(),
+            target: ActionTarget {
+                repository: REPO.into(),
+                subject: REF.into(),
+            },
+            expected_revision: HEAD_SHA.into(),
+            effect: format!("dispatch {WORKFLOW} on {REF} with inputs.runner=ord-local"),
+            cost: "runs workflow on ord-local (6000 micro-USD/min)".into(),
+            action_class: ActionKind::DispatchJob.class(),
+            action_kind: ActionKind::DispatchJob,
+            idempotency_key: format!("gh-dispatch:{REPO}:{WORKFLOW}:{REF}:{HEAD_SHA}:ord-local"),
+        },
+        actors: actors(),
+        grant_id: Some("grant-dispatch".into()),
+        approval: None,
+    };
+    let committed = ActionPipeline::new(&mut temp.store, &ConfirmedDispatchActionTransport)
+        .execute(&action_request, |_| {
+            Ok(ActionConditions {
+                now_ms: NOW,
+                policy_allowed: true,
+                permission_allowed: true,
+            })
+        })
+        .unwrap();
+    assert_eq!(committed.state, ActionState::Confirmed.as_str());
+    assert!(
+        temp.store
+            .get_dispatched_run("dispatch-crash-window")
+            .unwrap()
+            .is_none()
+    );
+
+    // On replay, remove `ord-local` from eligible destinations completely.
+    let mut replay_req = sample_request("dispatch-crash-window", Some("grant-dispatch"));
+    replay_req
+        .destinations
+        .retain(|d| d.destination.id != "ord-local");
+    replay_req.now_ms = NOW + 5_000;
+
+    let transport = FakeGitHubActions::new();
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let outcome = dispatcher.dispatch(&replay_req).unwrap();
+        assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
+        assert_eq!(outcome.run_id, Some(9501));
+        assert_eq!(outcome.chosen.destination_id, "ord-local");
+        assert_eq!(outcome.chosen.runner_label, "ord-local");
+        assert_eq!(outcome.record.status, "dispatched");
+        assert_eq!(outcome.record.github_run_id, Some(9501));
+    }
+    assert!(transport.dispatched_calls.lock().unwrap().is_empty());
+
+    let backfilled = temp
+        .store
+        .get_dispatched_run("dispatch-crash-window")
+        .unwrap()
+        .unwrap();
+    assert_eq!(backfilled.status, "dispatched");
+    assert_eq!(backfilled.github_run_id, Some(9501));
+    assert_eq!(backfilled.destination_id, "ord-local");
+    assert_eq!(backfilled.runner_label, "ord-local");
+}
+
+#[test]
+fn confirmed_replay_rejects_mismatched_actors_or_grant_id() {
+    let mut temp = TempStore::new("replay-intent-mismatch");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    create_grant(
+        &mut temp.store,
+        "grant-other",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9601)));
+
+    let req = sample_request("dispatch-intent-check", Some("grant-dispatch"));
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        let outcome = dispatcher.dispatch(&req).unwrap();
+        assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
+        assert_eq!(outcome.run_id, Some(9601));
+
+        let mut wrong_initiator = req.clone();
+        wrong_initiator.actors.initiator = "human:mallory".into();
+        let err = dispatcher.dispatch(&wrong_initiator).unwrap_err();
+        assert!(
+            matches!(err, DispatchError::Action(ActionError::Invalid(_))),
+            "expected ActionError::Invalid for mismatched initiator, got {err:?}"
+        );
+
+        let mut wrong_agent = req.clone();
+        wrong_agent.actors.agent = Some("agent:imposter".into());
+        let err = dispatcher.dispatch(&wrong_agent).unwrap_err();
+        assert!(
+            matches!(err, DispatchError::Action(ActionError::Invalid(_))),
+            "expected ActionError::Invalid for mismatched agent, got {err:?}"
+        );
+
+        let mut wrong_grant = req.clone();
+        wrong_grant.grant_id = Some("grant-other".into());
+        let err = dispatcher.dispatch(&wrong_grant).unwrap_err();
+        assert!(
+            matches!(err, DispatchError::Action(ActionError::Invalid(_))),
+            "expected ActionError::Invalid for mismatched grant_id, got {err:?}"
+        );
+
+        let mut missing_grant = req.clone();
+        missing_grant.grant_id = None;
+        let err = dispatcher.dispatch(&missing_grant).unwrap_err();
+        assert!(
+            matches!(err, DispatchError::Action(ActionError::Invalid(_))),
+            "expected ActionError::Invalid for missing grant_id, got {err:?}"
+        );
+    }
+    assert_eq!(transport.dispatched_calls.lock().unwrap().len(), 1);
 }

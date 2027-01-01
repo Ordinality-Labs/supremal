@@ -333,14 +333,25 @@ impl GitHubActionsTransport for GhCliActionsTransport {
     ) -> Result<Vec<WorkflowRunSummary>, TransportError> {
         self.require_account(repo)?;
         validate_workflow(workflow)?;
-        let endpoint = format!(
-            "repos/{repo}/actions/workflows/{workflow}/runs?event=workflow_dispatch&head_sha={head_sha}&per_page=20"
-        );
-        let value = self.api_get(&endpoint)?;
-        let runs = value["workflow_runs"]
-            .as_array()
-            .ok_or_else(|| TransportError::Failed("missing workflow_runs array".into()))?;
-        runs.iter().map(parse_workflow_run).collect()
+        const PER_PAGE: usize = 100;
+        const MAX_PAGES: usize = 10;
+        let mut all_runs = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let endpoint = format!(
+                "repos/{repo}/actions/workflows/{workflow}/runs?event=workflow_dispatch&head_sha={head_sha}&per_page={PER_PAGE}&page={page}"
+            );
+            let value = self.api_get(&endpoint)?;
+            let runs = value["workflow_runs"]
+                .as_array()
+                .ok_or_else(|| TransportError::Failed("missing workflow_runs array".into()))?;
+            for run in runs {
+                all_runs.push(parse_workflow_run(run)?);
+            }
+            if runs.len() < PER_PAGE {
+                break;
+            }
+        }
+        Ok(all_runs)
     }
 
     fn get_workflow_run(
@@ -528,51 +539,124 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         let plan = plan_fallback_order(&request.requirements, &request.destinations, &preferred);
 
         let existing_action = self.store.get_action(&request.action_id)?;
-        let existing_record = self.store.get_dispatched_run(&request.action_id)?;
+        let mut existing_record = self.store.get_dispatched_run(&request.action_id)?;
 
-        // Fast-path replay of an already-confirmed dispatch: verify intent matches,
-        // backfill a delayed github_run_id if still missing, and return the saved outcome
-        // without re-checking runner availability or re-entering the pipeline.
-        if let (Some(act), Some(mut rec)) = (&existing_action, existing_record.clone())
+        // Fast-path replay of an already-confirmed dispatch: validate full ActionRequest
+        // intent against the stored ActionRecord, backfill dispatched_runs if missing after
+        // a crash, backfill a delayed github_run_id if still absent, and return the saved
+        // outcome without requiring the prior destination to remain in plan.eligible.
+        if let Some(act) = &existing_action
             && ActionState::parse(&act.state) == Some(ActionState::Confirmed)
         {
-            if rec.repository != request.repository
-                || rec.workflow != request.workflow
-                || rec.target_ref != request.target_ref
-                || rec.head_sha != request.expected_revision
-            {
+            let prefix = format!(
+                "gh-dispatch:{}:{}:{}:{}:",
+                request.repository, request.workflow, request.target_ref, request.expected_revision
+            );
+            let parsed_cost = parse_cost_destination(&act.payload);
+            let (chosen, mut rec, needs_upsert) = if let Some(rec) = existing_record {
+                let chosen = plan
+                    .eligible
+                    .iter()
+                    .find(|c| {
+                        c.destination_id == rec.destination_id && c.runner_label == rec.runner_label
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| EligibleRunner {
+                        destination_id: rec.destination_id.clone(),
+                        runner_label: rec.runner_label.clone(),
+                        reliability_bps: 0,
+                        price_per_min_micro_usd: parsed_cost
+                            .as_ref()
+                            .filter(|(dest, _)| dest == &rec.destination_id)
+                            .map(|(_, price)| *price)
+                            .unwrap_or(0),
+                    });
+                (chosen, rec, false)
+            } else {
+                let runner_label = act
+                    .idempotency_key
+                    .strip_prefix(&prefix)
+                    .ok_or(DispatchError::Action(ActionError::Invalid(
+                        "action id belongs to a different intent",
+                    )))?
+                    .to_owned();
+                let (destination_id, price_per_min_micro_usd) = parsed_cost
+                    .or_else(|| {
+                        plan.eligible
+                            .iter()
+                            .find(|c| c.runner_label == runner_label)
+                            .map(|c| (c.destination_id.clone(), c.price_per_min_micro_usd))
+                    })
+                    .ok_or(DispatchError::Action(ActionError::Invalid(
+                        "action id belongs to a different intent",
+                    )))?;
+                let chosen = plan
+                    .eligible
+                    .iter()
+                    .find(|c| c.destination_id == destination_id && c.runner_label == runner_label)
+                    .cloned()
+                    .unwrap_or_else(|| EligibleRunner {
+                        destination_id: destination_id.clone(),
+                        runner_label: runner_label.clone(),
+                        reliability_bps: 0,
+                        price_per_min_micro_usd,
+                    });
+                let rec = DispatchedRunRecord {
+                    id: act.id.clone(),
+                    idempotency_key: act.idempotency_key.clone(),
+                    repository: request.repository.clone(),
+                    workflow: request.workflow.clone(),
+                    target_ref: request.target_ref.clone(),
+                    head_sha: request.expected_revision.clone(),
+                    runner_label,
+                    destination_id,
+                    github_run_id: parse_outcome_run_id(act.outcome.as_deref()),
+                    status: "dispatched".to_owned(),
+                    conclusion: None,
+                    superseded_by: None,
+                    duration_secs: 0,
+                    minutes_used: 0,
+                    created_at_ms: act.created_at_ms,
+                    updated_at_ms: request.now_ms,
+                    baseline_run_ids: Vec::new(),
+                };
+                (chosen, rec, true)
+            };
+
+            let action_request =
+                build_dispatch_action_request(request, self.transport.account(), &chosen);
+            if !action_request.matches_record(act) {
                 return Err(DispatchError::Action(ActionError::Invalid(
                     "action id belongs to a different intent",
                 )));
             }
+
+            let mut dirty = needs_upsert;
             if rec.github_run_id.is_none() {
-                let empty = HashSet::new();
-                if let Ok(Some(run)) = find_dispatched_run(
-                    self.transport,
-                    &rec.repository,
-                    &rec.workflow,
-                    &rec.head_sha,
-                    rec.created_at_ms,
-                    &empty,
-                ) {
-                    rec.github_run_id = Some(run.id);
+                if let Some(id) = parse_outcome_run_id(act.outcome.as_deref()) {
+                    rec.github_run_id = Some(id);
                     rec.updated_at_ms = request.now_ms;
-                    self.store.upsert_dispatched_run(&rec)?;
+                    dirty = true;
+                } else {
+                    let baseline: HashSet<u64> = rec.baseline_run_ids.iter().copied().collect();
+                    if let Ok(Some(run)) = find_dispatched_run(
+                        self.transport,
+                        &rec.repository,
+                        &rec.workflow,
+                        &rec.head_sha,
+                        rec.created_at_ms,
+                        &baseline,
+                    ) {
+                        rec.github_run_id = Some(run.id);
+                        rec.updated_at_ms = request.now_ms;
+                        dirty = true;
+                    }
                 }
             }
-            let chosen = plan
-                .eligible
-                .iter()
-                .find(|c| {
-                    c.destination_id == rec.destination_id && c.runner_label == rec.runner_label
-                })
-                .cloned()
-                .unwrap_or_else(|| EligibleRunner {
-                    destination_id: rec.destination_id.clone(),
-                    runner_label: rec.runner_label.clone(),
-                    reliability_bps: 0,
-                    price_per_min_micro_usd: 0,
-                });
+            if dirty {
+                self.store.upsert_dispatched_run(&rec)?;
+            }
+
             return Ok(DispatchOutcome {
                 action: act.clone(),
                 run_id: rec.github_run_id,
@@ -661,13 +745,17 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             }
         };
 
-        // Snapshot existing workflow_dispatch run IDs only on a fresh first attempt.
-        // On recovery/replay of an existing action, keep baseline empty so the run
-        // started by the original attempt is never excluded from read-back.
-        let baseline_run_ids: HashSet<u64> = if existing_action.is_some() {
-            HashSet::new()
+        // Snapshot existing workflow_dispatch run IDs on a fresh dispatch and persist them
+        // in an initial `pending` dispatched_runs row before entering ActionPipeline.
+        // On recovery, reload the persisted baseline_run_ids so pre-existing runs are
+        // still excluded while the newly dispatched run remains attributable.
+        let baseline_vec: Vec<u64> = if let Some(ref rec) = existing_record {
+            rec.baseline_run_ids.clone()
+        } else if existing_action.is_some() {
+            Vec::new()
         } else {
-            self.transport
+            let mut ids: Vec<u64> = self
+                .transport
                 .list_workflow_runs(
                     &request.repository,
                     &request.workflow,
@@ -676,44 +764,40 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|run| run.id)
-                .collect()
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
         };
+        let baseline_run_ids: HashSet<u64> = baseline_vec.iter().copied().collect();
 
-        let idempotency_key = format!(
-            "gh-dispatch:{}:{}:{}:{}:{}",
-            request.repository,
-            request.workflow,
-            request.target_ref,
-            request.expected_revision,
-            chosen.runner_label
-        );
-        let preview = ActionPreview {
-            account: self.transport.account().to_owned(),
-            target: ActionTarget {
+        let action_request =
+            build_dispatch_action_request(request, self.transport.account(), &chosen);
+        let idempotency_key = action_request.preview.idempotency_key.clone();
+
+        if existing_action.is_none() && existing_record.is_none() {
+            let initial_record = DispatchedRunRecord {
+                id: request.action_id.clone(),
+                idempotency_key: idempotency_key.clone(),
                 repository: request.repository.clone(),
-                subject: request.target_ref.clone(),
-            },
-            expected_revision: request.expected_revision.clone(),
-            effect: format!(
-                "dispatch {} on {} with inputs.runner={}",
-                request.workflow, request.target_ref, chosen.runner_label
-            ),
-            cost: format!(
-                "runs workflow on {} ({} micro-USD/min)",
-                chosen.destination_id, chosen.price_per_min_micro_usd
-            ),
-            action_class: ActionKind::DispatchJob.class(),
-            action_kind: ActionKind::DispatchJob,
-            idempotency_key: idempotency_key.clone(),
-        };
-
-        let action_request = ActionRequest {
-            id: request.action_id.clone(),
-            preview,
-            actors: request.actors.clone(),
-            grant_id: request.grant_id.clone(),
-            approval: None,
-        };
+                workflow: request.workflow.clone(),
+                target_ref: request.target_ref.clone(),
+                head_sha: request.expected_revision.clone(),
+                runner_label: chosen.runner_label.clone(),
+                destination_id: chosen.destination_id.clone(),
+                github_run_id: None,
+                status: "pending".to_owned(),
+                conclusion: None,
+                superseded_by: None,
+                duration_secs: 0,
+                minutes_used: 0,
+                created_at_ms: dispatch_window_start_ms,
+                updated_at_ms: request.now_ms,
+                baseline_run_ids: baseline_vec.clone(),
+            };
+            self.store.upsert_dispatched_run(&initial_record)?;
+            existing_record = Some(initial_record);
+        }
 
         let adapter = WorkflowDispatchActionAdapter {
             transport: self.transport,
@@ -761,12 +845,15 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             _ => "dispatched",
         };
 
+        let had_existing_record = existing_record.is_some();
         let record = if let Some(mut prev) = existing_record {
             if prev.github_run_id.is_none() {
                 prev.github_run_id = run_id;
             }
-            if prev.status == "unconfirmed" && parsed_state == Some(ActionState::Confirmed) {
-                prev.status = "dispatched".to_owned();
+            if prev.status == "pending"
+                || (prev.status == "unconfirmed" && parsed_state == Some(ActionState::Confirmed))
+            {
+                prev.status = default_status.to_owned();
                 prev.updated_at_ms = request.now_ms;
             }
             prev
@@ -788,12 +875,15 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 minutes_used: 0,
                 created_at_ms: dispatch_window_start_ms,
                 updated_at_ms: request.now_ms,
+                baseline_run_ids: baseline_vec,
             }
         };
-        if matches!(
-            parsed_state,
-            Some(ActionState::Confirmed | ActionState::Unconfirmed)
-        ) {
+        if had_existing_record
+            || matches!(
+                parsed_state,
+                Some(ActionState::Confirmed | ActionState::Unconfirmed)
+            )
+        {
             self.store.upsert_dispatched_run(&record)?;
         }
 
@@ -823,7 +913,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         let run_id = if let Some(id) = record.github_run_id {
             id
         } else {
-            let empty = HashSet::new();
+            let baseline: HashSet<u64> = record.baseline_run_ids.iter().copied().collect();
             let mut found = None;
             for _ in 0..polls {
                 if let Some(run) = find_dispatched_run(
@@ -832,7 +922,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                     &record.workflow,
                     &record.head_sha,
                     record.created_at_ms,
-                    &empty,
+                    &baseline,
                 )? {
                     found = Some(run.id);
                     break;
@@ -1171,7 +1261,7 @@ impl<T: GitHubActionsTransport> ActionTransport for CancelRunActionAdapter<'_, T
         let run = self
             .transport
             .get_workflow_run(&preview.target.repository, self.run_id)?;
-        Ok(run.is_cancelled())
+        Ok(run.is_cancelled() || run.is_terminal())
     }
 
     fn send(
@@ -1185,6 +1275,64 @@ impl<T: GitHubActionsTransport> ActionTransport for CancelRunActionAdapter<'_, T
     }
 }
 
+fn build_dispatch_action_request(
+    request: &WorkflowDispatchRequest,
+    account: &str,
+    chosen: &EligibleRunner,
+) -> ActionRequest {
+    let idempotency_key = format!(
+        "gh-dispatch:{}:{}:{}:{}:{}",
+        request.repository,
+        request.workflow,
+        request.target_ref,
+        request.expected_revision,
+        chosen.runner_label
+    );
+    let preview = ActionPreview {
+        account: account.to_owned(),
+        target: ActionTarget {
+            repository: request.repository.clone(),
+            subject: request.target_ref.clone(),
+        },
+        expected_revision: request.expected_revision.clone(),
+        effect: format!(
+            "dispatch {} on {} with inputs.runner={}",
+            request.workflow, request.target_ref, chosen.runner_label
+        ),
+        cost: format!(
+            "runs workflow on {} ({} micro-USD/min)",
+            chosen.destination_id, chosen.price_per_min_micro_usd
+        ),
+        action_class: ActionKind::DispatchJob.class(),
+        action_kind: ActionKind::DispatchJob,
+        idempotency_key,
+    };
+    ActionRequest {
+        id: request.action_id.clone(),
+        preview,
+        actors: request.actors.clone(),
+        grant_id: request.grant_id.clone(),
+        approval: None,
+    }
+}
+
+fn parse_cost_destination(payload: &str) -> Option<(String, u64)> {
+    let value: Value = serde_json::from_str(payload).ok()?;
+    let cost = value["cost"].as_str()?;
+    let rest = cost.strip_prefix("runs workflow on ")?;
+    let (destination_id, price_part) = rest.rsplit_once(" (")?;
+    let price_str = price_part.strip_suffix(" micro-USD/min)")?;
+    let price = price_str.parse::<u64>().ok()?;
+    Some((destination_id.to_owned(), price))
+}
+
+fn parse_outcome_run_id(outcome: Option<&str>) -> Option<u64> {
+    outcome?
+        .strip_prefix("dispatched workflow run ")?
+        .parse::<u64>()
+        .ok()
+}
+
 fn find_dispatched_run<T: GitHubActionsTransport>(
     transport: &T,
     repo: &str,
@@ -1195,7 +1343,7 @@ fn find_dispatched_run<T: GitHubActionsTransport>(
 ) -> Result<Option<WorkflowRunSummary>, TransportError> {
     let runs = transport.list_workflow_runs(repo, workflow, head_sha)?;
     let min_created_at_ms = dispatch_window_start_ms.saturating_sub(60_000);
-    Ok(runs
+    let mut candidates: Vec<WorkflowRunSummary> = runs
         .into_iter()
         .filter(|run| {
             run.event == "workflow_dispatch"
@@ -1203,7 +1351,14 @@ fn find_dispatched_run<T: GitHubActionsTransport>(
                 && run.created_at_ms >= min_created_at_ms
                 && !baseline_run_ids.contains(&run.id)
         })
-        .max_by_key(|run| (run.created_at_ms, run.id)))
+        .collect();
+    match candidates.len() {
+        0 => Ok(None),
+        1 => Ok(candidates.pop()),
+        count => Err(TransportError::Failed(format!(
+            "ambiguous workflow_dispatch read-back: found {count} unmatched candidate runs for {repo} {workflow}@{head_sha}"
+        ))),
+    }
 }
 
 fn compute_run_usage(run: &WorkflowRunSummary, jobs: &[WorkflowJobSummary]) -> (u64, u64) {

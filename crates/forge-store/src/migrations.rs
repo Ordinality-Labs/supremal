@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = DISPATCH_BASELINE_SCHEMA_VERSION;
 
+pub(crate) const DISPATCH_BASELINE_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -496,6 +497,24 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (23);
                 PRAGMA user_version = 23;",
+            )?;
+            tx.commit()
+        }
+        DISPATCH_BASELINE_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            let has_column: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('dispatched_runs') WHERE name = 'baseline_run_ids')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_column {
+                tx.execute_batch(
+                    "ALTER TABLE dispatched_runs ADD COLUMN baseline_run_ids TEXT NOT NULL DEFAULT '[]';",
+                )?;
+            }
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                 PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }
