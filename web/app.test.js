@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const { escapeHtml, formatAge, plainText, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -138,8 +138,11 @@ test("bidi controls are visible, escaped and described in RTL and mixed-script t
   const badge = safeText(`עברית العربية 工程 <em>${controls}`);
   assert.match(badge, /^<bdi dir="auto">עברית العربية 工程 &lt;em&gt;/);
   assert.equal((badge.match(/class="bidi-mark"/g) ?? []).length, 12);
+  assert.doesNotMatch(badge, /aria-label=/);
   for (const [point, name] of [["202E", "RLO"], ["2066", "LRI"], ["200F", "RLM"]]) {
-    assert.ok(badge.includes(`aria-label="Bidirectional control character U+${point} (${name})"`));
+    const description = `Bidirectional control character U+${point} (${name})`;
+    assert.ok(badge.includes(`title="${description}"`));
+    assert.ok(badge.includes(`<span aria-hidden="true">U+${point}</span><span class="sr-only">${description}</span>`));
   }
   const row = { ...landing.groups[0].changes[0], change: "اسم\u202E", account: "שם\u200F", reason: "سبب\u2066" };
   const landingHtml = renderLanding({ ...landing, groups: [{ bucket: "decide", changes: [row] }] });
@@ -149,6 +152,47 @@ test("bidi controls are visible, escaped and described in RTL and mixed-script t
   const trunkHtml = renderTrunk({ ...trunk, checks: [check], exposure }, now, { showUtc: true });
   assert.match(trunkHtml, /בדיקה.*U\+202E.*history-visible.*0123456789ab.*U\+2066.*history-time.*class="utc".*مسار.*U\+200F/s);
   for (const html of [badge, landingHtml, trunkHtml]) assert.doesNotMatch(html, /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/);
+});
+
+test("invisible Unicode controls are badged accurately while preserving normal whitespace", () => {
+  const cases = [
+    ["\u200B", "U+200B", "ZWSP"],
+    ["\u200C", "U+200C", "ZWNJ"],
+    ["\u200D", "U+200D", "ZWJ"],
+    ["\u2060", "U+2060", "WJ"],
+    ["\uFEFF", "U+FEFF", "BOM"],
+    ["\u00AD", "U+00AD", "SHY"],
+    ["\u2028", "U+2028", "LS"],
+    ["\u2029", "U+2029", "PS"],
+    ["\u0000", "U+0000", "NUL"],
+    ["\u0007", "U+0007", "C0"],
+    ["\u000B", "U+000B", "VT"],
+    ["\u000C", "U+000C", "FF"],
+    ["\u001B", "U+001B", "ESC"],
+    ["\u007F", "U+007F", "DEL"],
+    ["\u0085", "U+0085", "C1"],
+    ["\u{E0000}", "U+E0000", "TAG"],
+    ["\u{E0001}", "U+E0001", "TAG"],
+    ["\u{E0061}", "U+E0061", "TAG"],
+    ["\u{E007F}", "U+E007F", "TAG"],
+  ];
+  const sample = cases.map(([ch]) => ch).join("");
+  const html = safeText(`ok\tline1\nline2\r${sample}`);
+  assert.doesNotMatch(html, /aria-label=/);
+  assert.equal((html.match(/class="bidi-mark"/g) ?? []).length, cases.length);
+  assert.ok(html.startsWith('<bdi dir="auto">ok\tline1\nline2\r<span class="bidi-mark"'));
+  assert.equal(plainText("a\tb\nc\rd"), "a\tb\nc\rd");
+  assert.equal(safeText("a\tb\nc\rd"), '<bdi dir="auto">a\tb\nc\rd</bdi>');
+  for (const [ch, point, name] of cases) {
+    const description = `Invisible control character ${point} (${name})`;
+    assert.equal(plainText(`x${ch}y`), `x[${description}]y`);
+    assert.ok(html.includes(`title="${description}"`));
+    assert.ok(html.includes(`<span aria-hidden="true">${point}</span><span class="sr-only">${description}</span>`));
+  }
+  const hiddenCommit = { ...trunk.checks[0], history: [{ commit: "0123456789ab\u{E0001}", verdict: "pass", age: 0 }] };
+  const trunkHtml = renderTrunk({ ...trunk, checks: [hiddenCommit] }, now);
+  assert.match(trunkHtml, /history-visible.*0123456789ab.*U\+E0001/s);
+  assert.doesNotMatch(trunkHtml, /\u{E0001}/u);
 });
 
 test("diffs name the file and hunk, summarize changes and label each line once", () => {
@@ -712,11 +756,40 @@ test("Reviews labels real diff sections and lines, and isolates bidi controls in
   assert.match(withClass(root, "diff-added")[0].textContent, /^Added line 5:/);
   assert.match(root.querySelector("option").textContent, /ملف\[Bidirectional control character U\+202E \(RLO\)\]/);
   assert.equal(root.querySelector("code").querySelector("bdi").attributes.get("dir"), "auto");
-  assert.deepEqual(withClass(root, "bidi-mark").map(el => el.attributes.get("aria-label")), [
+  const marks = withClass(root, "bidi-mark");
+  const expected = [
     "Bidirectional control character U+202E (RLO)", "Bidirectional control character U+200F (RLM)",
     "Bidirectional control character U+2066 (LRI)",
-  ]);
+  ];
+  assert.ok(marks.every(el => !el.attributes.has("aria-label")));
+  assert.deepEqual(marks.map(el => el.attributes.get("title")), expected);
+  assert.deepEqual(marks.map(el => withClass(el, "sr-only")[0].textContent), expected);
   assert.doesNotMatch(root.textContent, /[\u202E\u200F\u2066]/);
+});
+
+test("Reviews badges zero-width, C0/C1, separator, and astral-plane tag controls without aria-label while preserving whitespace", () => {
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([textFile("file\u200B.rs", [
+    { kind: "added", new_line: 1, text: "\tindented\u0000\u0085\u2028\u{E0001}\n" },
+    { kind: "context", old_line: 1, new_line: 2, text: "plain\ttext\r\n" },
+  ])]));
+  assert.equal(root.querySelector("option").textContent, "file[Invisible control character U+200B (ZWSP)].rs");
+  const marks = withClass(root, "bidi-mark");
+  const expected = [
+    ["U+200B", "Invisible control character U+200B (ZWSP)"],
+    ["U+0000", "Invisible control character U+0000 (NUL)"],
+    ["U+0085", "Invisible control character U+0085 (C1)"],
+    ["U+2028", "Invisible control character U+2028 (LS)"],
+    ["U+E0001", "Invisible control character U+E0001 (TAG)"],
+  ];
+  assert.ok(marks.every(el => !el.attributes.has("aria-label")));
+  assert.deepEqual(marks.map(el => el.attributes.get("title")), expected.map(([, desc]) => desc));
+  assert.deepEqual(marks.map(el => withClass(el, "sr-only")[0].textContent), expected.map(([, desc]) => desc));
+  assert.deepEqual(marks.map(el => el.children[0].textContent), expected.map(([point]) => point));
+  const codes = nodes(root, el => el.tagName === "code");
+  assert.ok(codes[0].textContent.includes("\tindented"));
+  assert.equal(codes[1].textContent, "plain\ttext\r\n");
+  assert.doesNotMatch(root.textContent, /[\u200B\u0000\u0085\u2028\u{E0001}]/u);
 });
 
 test("Reviews announces both sides of unified context and the corresponding split line numbers", () => {

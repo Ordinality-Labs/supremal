@@ -26,12 +26,17 @@ const SECTIONS = [
   [],
 ];
 const LOCAL_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-const BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
-const BIDI_PARTS = new RegExp(`(${BIDI.source})`);
+const INVISIBLE_CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u061C\u200B-\u200F\u2028-\u202E\u2060\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/gu;
+const INVISIBLE_CONTROL_PARTS = new RegExp(`(${INVISIBLE_CONTROL.source})`, "u");
 const BIDI_NAMES = {
   "061C": "ALM", "200E": "LRM", "200F": "RLM", "202A": "LRE", "202B": "RLE",
   "202C": "PDF", "202D": "LRO", "202E": "RLO", "2066": "LRI", "2067": "RLI",
   "2068": "FSI", "2069": "PDI",
+};
+const CONTROL_NAMES = {
+  "0000": "NUL", "0008": "BS", "000B": "VT", "000C": "FF", "001B": "ESC",
+  "007F": "DEL", "00AD": "SHY", "200B": "ZWSP", "200C": "ZWNJ", "200D": "ZWJ",
+  "2028": "LS", "2029": "PS", "2060": "WJ", "FEFF": "BOM",
 };
 
 function escapeHtml(value) {
@@ -40,19 +45,31 @@ function escapeHtml(value) {
 }
 
 function bidiInfo(character) {
-  const hex = character.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0");
-  return { point: `U+${hex}`, name: BIDI_NAMES[hex] };
+  const codePoint = character.codePointAt(0);
+  const hex = codePoint.toString(16).toUpperCase().padStart(4, "0");
+  const isBidi = Object.hasOwn(BIDI_NAMES, hex);
+  const name = isBidi ? BIDI_NAMES[hex]
+    : CONTROL_NAMES[hex]
+    ?? (codePoint >= 0xE0000 && codePoint <= 0xE007F ? "TAG"
+      : codePoint <= 0x1F ? "C0"
+      : codePoint >= 0x80 && codePoint <= 0x9F ? "C1"
+      : "control");
+  return { point: `U+${hex}`, name, isBidi };
+}
+
+function controlDescription(info) {
+  return info.isBidi ? t("bidiControl", info) : t("invisibleControl", info);
 }
 
 function plainText(value) {
-  return String(value ?? t("unknown")).replace(BIDI, character => `[${t("bidiControl", bidiInfo(character))}]`);
+  return String(value ?? t("unknown")).replace(INVISIBLE_CONTROL, character => `[${controlDescription(bidiInfo(character))}]`);
 }
 
 function safeText(value) {
-  const html = escapeHtml(value).replace(BIDI, character => {
+  const html = escapeHtml(value).replace(INVISIBLE_CONTROL, character => {
     const info = bidiInfo(character);
-    const description = escapeHtml(t("bidiControl", info));
-    return `<span class="bidi-mark" dir="ltr" title="${description}" aria-label="${description}"><span aria-hidden="true">${info.point}</span><span class="sr-only">${description}</span></span>`;
+    const description = escapeHtml(controlDescription(info));
+    return `<span class="bidi-mark" dir="ltr" title="${description}"><span aria-hidden="true">${info.point}</span><span class="sr-only">${description}</span></span>`;
   });
   return `<bdi dir="auto">${html}</bdi>`;
 }
@@ -176,7 +193,7 @@ function renderTrunk(data, now = Date.now(), options) {
     ${check.history.length ? `<ul class="history" role="list" aria-label="${escapeHtml(t("recentHistory"))}">${check.history.map(entry => {
       const [key, glyph, tone] = verdict(entry.verdict);
       const text = t(key);
-      const shortCommit = entry.commit.search(BIDI) < 0 ? Array.from(entry.commit).slice(0, 12).join("") : entry.commit;
+      const shortCommit = entry.commit.search(INVISIBLE_CONTROL) < 0 ? Array.from(entry.commit).slice(0, 12).join("") : entry.commit;
       return `<li class="history-mark state-${tone}" title="${escapeHtml(t("commitTitle", { commit: plainText(entry.commit), verdict: text }))}">
         <span class="history-visible" aria-hidden="true">${code(shortCommit)} ${glyph} ${text}</span>
         <span class="sr-only">${t("commitHistoryItem", { commit: safeText(entry.commit), verdict: text, age: formatAge(entry.age, now) })}</span>
@@ -258,16 +275,15 @@ function isolated(value) {
   return typeof value === "function" ? value : parent => {
     const bdi = node(parent, "bdi", "");
     bdi.setAttribute("dir", "auto");
-    for (const [index, part] of String(value ?? t("unknown")).split(BIDI_PARTS).entries()) {
+    for (const [index, part] of String(value ?? t("unknown")).split(INVISIBLE_CONTROL_PARTS).entries()) {
       if (!part) continue;
       if (index % 2 === 0) node(bdi, "span", "", part);
       else {
         const info = bidiInfo(part);
-        const description = t("bidiControl", info);
+        const description = controlDescription(info);
         const badge = node(bdi, "span", "bidi-mark");
         badge.setAttribute("dir", "ltr");
         badge.setAttribute("title", description);
-        badge.setAttribute("aria-label", description);
         node(badge, "span", "", info.point).setAttribute("aria-hidden", "true");
         node(badge, "span", "sr-only", description);
       }
@@ -923,5 +939,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, plainText, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
 else start();

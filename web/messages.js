@@ -104,6 +104,7 @@ const messages = Object.freeze({
   utcTime: "{time} (UTC)",
   timeDetail: " local time; {utc}",
   bidiControl: "Bidirectional control character {point} ({name})",
+  invisibleControl: "Invisible control character {point} ({name})",
   retry: "Retry",
   offline: "Offline",
   offlineCached: "Showing last-known observations. They may be out of date.",
