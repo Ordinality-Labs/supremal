@@ -285,3 +285,59 @@ fn links_agent_runs_and_explains_what_local_undo_cannot_reverse() {
         Err(VcsError::InvalidJson(_))
     ));
 }
+
+#[test]
+fn rejects_hostile_arguments_and_invalid_json_run_ids() {
+    let repo = Repo::new();
+    let adapter = ord("colocated");
+
+    for bad in ["", "--all", "-r", "rev\0bad", "rev\nbad", "rev\x1bbad"] {
+        assert!(
+            matches!(
+                adapter.change_history(&repo.0, bad),
+                Err(VcsError::Git(forge_git::GitError::InvalidArg(_)))
+            ),
+            "expected change_history to reject {bad:?}"
+        );
+        assert!(
+            matches!(
+                adapter.rehearse_pairs(&repo.0, bad, &["a".into(), "b".into()]),
+                Err(VcsError::Git(forge_git::GitError::InvalidArg(_)))
+            ),
+            "expected rehearse_pairs trunk to reject {bad:?}"
+        );
+        assert!(
+            matches!(
+                adapter.rehearse_pairs(&repo.0, "main", &["a".into(), bad.into()]),
+                Err(VcsError::Git(forge_git::GitError::InvalidArg(_)))
+            ),
+            "expected rehearse_pairs head to reject {bad:?}"
+        );
+        assert!(
+            matches!(
+                adapter.explain_undo(&repo.0, Some(bad), &[]),
+                Err(VcsError::Git(forge_git::GitError::InvalidArg(_)))
+            ),
+            "expected explain_undo run_id to reject {bad:?}"
+        );
+    }
+
+    for bad_run_id in ["run 1", "../escape", "a/b", "a\\b"] {
+        assert!(
+            matches!(
+                adapter.explain_undo(&repo.0, Some(bad_run_id), &[]),
+                Err(VcsError::Git(forge_git::GitError::InvalidArg(_)))
+            ),
+            "expected explain_undo to reject run_id {bad_run_id:?}"
+        );
+    }
+
+    assert!(matches!(
+        ord("hostile-run-id").agent_runs(&repo.0),
+        Err(VcsError::InvalidJson(_))
+    ));
+    assert!(matches!(
+        ord("hostile-run-id-control").agent_runs(&repo.0),
+        Err(VcsError::InvalidJson(_))
+    ));
+}

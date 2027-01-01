@@ -247,16 +247,18 @@ impl GitHubActionsTransport for GhCliActionsTransport {
     }
 
     fn read_ref_sha(&self, repo: &str, git_ref: &str) -> Result<String, TransportError> {
-        self.require_account(repo)?;
         if let Some(number) = git_ref.strip_prefix("pull/") {
+            validate_pull_number(number)?;
+            self.require_account(repo)?;
             let value = self.api_get(&format!("repos/{repo}/pulls/{number}"))?;
             return value["head"]["sha"]
                 .as_str()
                 .map(str::to_owned)
                 .ok_or_else(|| TransportError::Failed("missing pull head sha".into()));
         }
-        let trimmed = git_ref.strip_prefix("refs/").unwrap_or(git_ref);
-        let value = self.api_get(&format!("repos/{repo}/git/ref/{trimmed}"))?;
+        let encoded = validate_and_encode_git_ref(git_ref)?;
+        self.require_account(repo)?;
+        let value = self.api_get(&format!("repos/{repo}/git/ref/{encoded}"))?;
         value["object"]["sha"]
             .as_str()
             .map(str::to_owned)
@@ -331,8 +333,9 @@ impl GitHubActionsTransport for GhCliActionsTransport {
         workflow: &str,
         head_sha: &str,
     ) -> Result<Vec<WorkflowRunSummary>, TransportError> {
-        self.require_account(repo)?;
         validate_workflow(workflow)?;
+        validate_hex_sha("head_sha", head_sha)?;
+        self.require_account(repo)?;
         let endpoint = format!(
             "repos/{repo}/actions/workflows/{workflow}/runs?event=workflow_dispatch&head_sha={head_sha}&per_page=20"
         );
@@ -369,6 +372,7 @@ impl GitHubActionsTransport for GhCliActionsTransport {
     }
 
     fn get_commit_object(&self, repo: &str, sha: &str) -> Result<CommitObject, TransportError> {
+        validate_hex_sha("sha", sha)?;
         self.require_account(repo)?;
         let value = self.api_get(&format!("repos/{repo}/git/commits/{sha}"))?;
         let oid = value["sha"]
@@ -1264,6 +1268,70 @@ fn validate_workflow(workflow: &str) -> Result<(), TransportError> {
     }
 }
 
+fn validate_hex_sha(field: &str, sha: &str) -> Result<(), TransportError> {
+    if matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(TransportError::Failed(format!("invalid {field}: {sha}")))
+    }
+}
+
+fn validate_pull_number(number: &str) -> Result<(), TransportError> {
+    if !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && number.parse::<u64>().is_ok_and(|n| n > 0)
+    {
+        Ok(())
+    } else {
+        Err(TransportError::Failed(format!(
+            "invalid pull request reference: pull/{number}"
+        )))
+    }
+}
+
+fn validate_and_encode_git_ref(git_ref: &str) -> Result<String, TransportError> {
+    if git_ref.is_empty()
+        || git_ref.starts_with('-')
+        || git_ref.contains('\\')
+        || git_ref.contains('?')
+        || git_ref.contains('#')
+        || git_ref.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(TransportError::Failed(format!(
+            "invalid git ref: {git_ref}"
+        )));
+    }
+    let trimmed = git_ref.strip_prefix("refs/").unwrap_or(git_ref);
+    if trimmed.is_empty() {
+        return Err(TransportError::Failed(format!(
+            "invalid git ref: {git_ref}"
+        )));
+    }
+    let mut encoded = Vec::new();
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." || segment.contains("..") {
+            return Err(TransportError::Failed(format!(
+                "invalid git ref: {git_ref}"
+            )));
+        }
+        encoded.push(percent_encode_path_segment(segment));
+    }
+    Ok(encoded.join("/"))
+}
+
+fn percent_encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 fn parse_workflow_run(value: &Value) -> Result<WorkflowRunSummary, TransportError> {
     let id = value["id"]
         .as_u64()
@@ -1380,4 +1448,106 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod transport_hardening_tests {
+    use super::*;
+    use forge_core::account::AccountId;
+    use forge_store::profile::Profile;
+
+    fn test_transport() -> (std::path::PathBuf, GhCliActionsTransport) {
+        let root =
+            std::env::temp_dir().join(format!("sup-gh-actions-hardening-{}", std::process::id()));
+        let profile = Profile::new(&root, "test").unwrap();
+        let account = AccountId::new("github", "github.com", "42").unwrap();
+        let gh = GhCliTransport::new(profile, account).unwrap();
+        (root, GhCliActionsTransport::new(gh))
+    }
+
+    #[test]
+    fn percent_encodes_ref_segments_and_rejects_traversal_and_query_injection() {
+        assert_eq!(
+            validate_and_encode_git_ref("refs/heads/feat/routing").unwrap(),
+            "heads/feat/routing"
+        );
+        assert_eq!(
+            validate_and_encode_git_ref("refs/heads/feat/a+b@1%20c").unwrap(),
+            "heads/feat/a%2Bb%401%2520c"
+        );
+        assert_eq!(
+            validate_and_encode_git_ref("heads/release-1.0_rc~1").unwrap(),
+            "heads/release-1.0_rc~1"
+        );
+
+        for hostile in [
+            "",
+            "refs/",
+            "--hostname",
+            "refs/heads/../pulls/1",
+            "refs/heads/a/./b",
+            "refs/heads/a..b",
+            "refs/heads//main",
+            "refs/heads/main/",
+            "refs/heads/main?per_page=1",
+            "refs/heads/main#frag",
+            "refs/heads/main\\evil",
+            "refs/heads/main\nX-Injected: 1",
+            "refs/heads/main with space",
+        ] {
+            assert!(
+                validate_and_encode_git_ref(hostile).is_err(),
+                "expected ref {hostile:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_rejects_hostile_refs_and_non_hex_shas_before_api_call() {
+        let (root, transport) = test_transport();
+        let repo = "Ordinality-Labs/supremal";
+
+        for bad_ref in [
+            "pull/",
+            "pull/0",
+            "pull/12/../issues",
+            "pull/12?state=all",
+            "pull/abc",
+            "refs/heads/../../secret",
+            "refs/heads/main?foo=bar",
+            "refs/heads/main#frag",
+            "refs/heads/main\r\n",
+        ] {
+            let err = transport.read_ref_sha(repo, bad_ref).unwrap_err();
+            assert!(
+                matches!(err, TransportError::Failed(ref msg) if msg.contains("invalid")),
+                "expected invalid ref error for {bad_ref:?}, got {err:?}"
+            );
+        }
+
+        for bad_sha in [
+            "",
+            "not-a-sha",
+            "1234",
+            "111111111111111111111111111111111111111g",
+            "1111111111111111111111111111111111111111&per_page=100",
+            "../../repos/other/repo/git/commits/1111111111111111111111111111111111111111",
+        ] {
+            let runs_err = transport
+                .list_workflow_runs(repo, "ci.yml", bad_sha)
+                .unwrap_err();
+            assert!(
+                matches!(runs_err, TransportError::Failed(ref msg) if msg.contains("invalid head_sha")),
+                "expected invalid head_sha error for {bad_sha:?}, got {runs_err:?}"
+            );
+
+            let commit_err = transport.get_commit_object(repo, bad_sha).unwrap_err();
+            assert!(
+                matches!(commit_err, TransportError::Failed(ref msg) if msg.contains("invalid sha")),
+                "expected invalid sha error for {bad_sha:?}, got {commit_err:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

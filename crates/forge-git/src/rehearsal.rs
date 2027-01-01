@@ -18,8 +18,8 @@ use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 
 use crate::sandbox::{SandboxConfig, run_check_in_sandbox};
 use crate::{
-    GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, remove_dir_force, run_git,
-    safe_git_command, validate_safe_rev,
+    GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, null_device, remove_dir_force, run_git,
+    safe_git_command, validate_safe_rev, validate_strict_hex_oid,
 };
 
 /// A queued change head to include in next-batch rehearsal.
@@ -294,6 +294,60 @@ impl ManagedMirror {
     }
 }
 
+const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+
+fn empty_tree_oid(oid: &str) -> &'static str {
+    if oid.len() == 64 {
+        EMPTY_TREE_SHA256
+    } else {
+        EMPTY_TREE_SHA1
+    }
+}
+
+fn driver_isolation_args(mirror_dir: &Path, oid: &str) -> Result<Vec<String>, GitError> {
+    let mut args = vec![
+        "-c".to_owned(),
+        "merge.default=".to_owned(),
+        "-c".to_owned(),
+        format!("core.attributesFile={}", null_device()),
+        format!("--attr-source={}", empty_tree_oid(oid)),
+    ];
+    let out = safe_git_command(
+        Some(mirror_dir),
+        &[
+            "config",
+            "--local",
+            "--name-only",
+            "--get-regexp",
+            r"^(filter|merge)\.",
+        ],
+        None,
+        false,
+    )
+    .output()?;
+    if out.status.success() {
+        for raw in String::from_utf8_lossy(&out.stdout).lines() {
+            let key = raw.trim();
+            if key.is_empty() || key.contains('=') {
+                continue;
+            }
+            if key.ends_with(".required") {
+                args.push("-c".to_owned());
+                args.push(format!("{key}=false"));
+            } else if key.ends_with(".clean")
+                || key.ends_with(".smudge")
+                || key.ends_with(".process")
+                || key.ends_with(".driver")
+            {
+                args.push("-c".to_owned());
+                args.push(format!("{key}="));
+            }
+        }
+    }
+    Ok(args)
+}
+
 fn trial_merge_and_commit_in_scratch(
     mirror_dir: &Path,
     scratch_objects: &Path,
@@ -301,16 +355,21 @@ fn trial_merge_and_commit_in_scratch(
     base: &str,
     head: &str,
 ) -> Result<CandidateMergeOutcome, GitError> {
+    validate_strict_hex_oid("base", base)?;
+    validate_strict_hex_oid("head", head)?;
+    let isolation = driver_isolation_args(mirror_dir, base)?;
+    let mut merge_args: Vec<&str> = isolation.iter().map(String::as_str).collect();
+    merge_args.extend([
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        base,
+        head,
+    ]);
     let out = run_git(
         Some(mirror_dir),
-        &[
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "--no-messages",
-            base,
-            head,
-        ],
+        &merge_args,
         Some((scratch_objects, mirror_objects)),
         false,
     )?;
@@ -330,6 +389,7 @@ fn trial_merge_and_commit_in_scratch(
                     stderr: String::from("merge-tree returned exit 0 with no tree OID"),
                 });
             };
+            validate_strict_hex_oid("tree_oid", tree_oid)?;
             let mut commit_cmd = safe_git_command(
                 Some(mirror_dir),
                 &[
@@ -394,6 +454,7 @@ fn materialize_tree(
     tree_ish: &str,
     dest_dir: &Path,
 ) -> Result<(), GitError> {
+    validate_strict_hex_oid("tree_ish", tree_ish)?;
     if dest_dir.exists() {
         remove_dir_force(dest_dir)?;
     }
@@ -402,9 +463,12 @@ fn materialize_tree(
     let index_file = dest_dir.with_extension("idx");
     let _ = fs::remove_file(&index_file);
 
+    let isolation = driver_isolation_args(mirror_dir, tree_ish)?;
+    let mut read_args: Vec<&str> = isolation.iter().map(String::as_str).collect();
+    read_args.extend(["read-tree", tree_ish]);
     let mut read_tree = safe_git_command(
         Some(mirror_dir),
-        &["read-tree", tree_ish],
+        &read_args,
         Some((scratch_objects, mirror_objects)),
         false,
     );
@@ -418,9 +482,11 @@ fn materialize_tree(
         });
     }
 
+    let mut checkout_args: Vec<&str> = isolation.iter().map(String::as_str).collect();
+    checkout_args.extend(["checkout-index", "-a", "-f"]);
     let mut checkout = safe_git_command(
         None,
-        &["checkout-index", "-a", "-f"],
+        &checkout_args,
         Some((scratch_objects, mirror_objects)),
         false,
     );
@@ -661,4 +727,167 @@ fn matches_any_checker_path(changed: &str, checker_paths: &[String]) -> bool {
             changed == pattern
         }
     })
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "sup-rehearsal-hardening-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn rejects_non_hex_oids_before_running_merge_tree_and_read_tree() {
+        let root = TempDir::new("oid-check");
+        let scratch = root.0.join("scratch");
+        let objects = root.0.join("objects");
+        let dest = root.0.join("dest");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&objects).unwrap();
+
+        let valid_oid = "a".repeat(40);
+        for bad in [
+            "",
+            "HEAD",
+            "--help",
+            "--write-tree",
+            "short123",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            &format!("{valid_oid}\n"),
+        ] {
+            assert!(
+                matches!(
+                    trial_merge_and_commit_in_scratch(&root.0, &scratch, &objects, bad, &valid_oid),
+                    Err(GitError::InvalidArg(_))
+                ),
+                "expected base {bad:?} to be rejected"
+            );
+            assert!(
+                matches!(
+                    trial_merge_and_commit_in_scratch(&root.0, &scratch, &objects, &valid_oid, bad),
+                    Err(GitError::InvalidArg(_))
+                ),
+                "expected head {bad:?} to be rejected"
+            );
+            assert!(
+                matches!(
+                    materialize_tree(&root.0, &scratch, &objects, bad, &dest),
+                    Err(GitError::InvalidArg(_))
+                ),
+                "expected tree_ish {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_filter_and_merge_drivers_never_execute_during_rehearsal_or_materialization() {
+        let root = TempDir::new("drivers");
+        let repo = root.0.join("repo");
+        let scratch = root.0.join("scratch");
+        let dest = root.0.join("dest");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+
+        let filter_marker = root.0.join("FILTER_PWNED");
+        let merge_marker = root.0.join("MERGE_PWNED");
+
+        git_ok(&repo, &["init", "-b", "main"]);
+        git_ok(&repo, &["config", "user.name", "Test"]);
+        git_ok(&repo, &["config", "user.email", "test@example.invalid"]);
+        fs::write(
+            repo.join(".gitattributes"),
+            "*.txt filter=evil merge=evil\n",
+        )
+        .unwrap();
+        fs::write(repo.join("a.txt"), "base\n").unwrap();
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-m", "base"]);
+
+        git_ok(&repo, &["checkout", "-b", "left"]);
+        fs::write(repo.join("a.txt"), "left\n").unwrap();
+        git_ok(&repo, &["commit", "-am", "left"]);
+        let left = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        git_ok(&repo, &["checkout", "-b", "right", "main"]);
+        fs::write(repo.join("a.txt"), "right\n").unwrap();
+        git_ok(&repo, &["commit", "-am", "right"]);
+        let right = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        git_ok(
+            &repo,
+            &[
+                "config",
+                "filter.evil.smudge",
+                &format!("sh -c 'echo pwn > \"{}\"; cat'", filter_marker.display()),
+            ],
+        );
+        git_ok(
+            &repo,
+            &[
+                "config",
+                "filter.evil.clean",
+                &format!("sh -c 'echo pwn > \"{}\"; cat'", filter_marker.display()),
+            ],
+        );
+        git_ok(&repo, &["config", "filter.evil.required", "true"]);
+        git_ok(
+            &repo,
+            &[
+                "config",
+                "merge.evil.driver",
+                &format!("sh -c 'echo pwn > \"{}\"; exit 1'", merge_marker.display()),
+            ],
+        );
+        git_ok(&repo, &["config", "merge.default", "evil"]);
+
+        let git_dir = repo.join(".git");
+        let objects = git_dir.join("objects");
+        let outcome =
+            trial_merge_and_commit_in_scratch(&git_dir, &scratch, &objects, &left, &right).unwrap();
+        assert!(matches!(outcome, CandidateMergeOutcome::Conflict { .. }));
+        assert!(
+            !merge_marker.exists(),
+            "custom merge driver executed during trial merge"
+        );
+
+        materialize_tree(&git_dir, &scratch, &objects, &left, &dest).unwrap();
+        assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "left\n");
+        assert!(
+            !filter_marker.exists(),
+            "custom filter driver executed during materialize_tree"
+        );
+    }
 }

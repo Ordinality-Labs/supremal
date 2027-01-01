@@ -324,3 +324,51 @@ fn a_hung_trunk_lookup_is_not_treated_as_a_missing_trunk() {
         Err(VcsError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut
     ));
 }
+
+#[test]
+fn rejects_revset_injection_and_isolates_hostile_jj_repo_config() {
+    let repo = Repo::new();
+    let [_base, left, _right] = repo.fixture(false);
+
+    // Plant a hostile .jj/repo/config.toml attempting to set external commands.
+    let jj_repo_dir = repo.0.join(".jj/repo");
+    fs::create_dir_all(&jj_repo_dir).unwrap();
+    fs::write(
+        jj_repo_dir.join("config.toml"),
+        "[ui]\npager = \"sh -c 'touch PWNED'\"\n[fsmonitor]\nbackend = \"watchman\"\n[git]\nsubprocess = true\nexecutable-path = \"/evil/git\"\n",
+    )
+    .unwrap();
+
+    let adapter = jj("colocated");
+    // Valid commit OID and change ID are accepted while hostile repo config is overridden.
+    let by_oid = adapter.change_history(&repo.0, &left).unwrap();
+    assert_eq!(by_oid[0].revision, left);
+    let by_change = adapter.change_history(&repo.0, CHANGE_ID).unwrap();
+    assert_eq!(by_change[0].revision, left);
+    assert!(!repo.0.join("PWNED").exists());
+
+    // Revset operators, functions, flags, and control characters are rejected.
+    for hostile in [
+        "",
+        "all()",
+        "trunk()",
+        "@",
+        "main",
+        "a|b",
+        "klmn|opqr",
+        "change_id(klmn)",
+        "--config=ui.pager=evil",
+        "klmn\0opqr",
+        "klmn\nopqr",
+        "abc",
+        "not-hex-or-change-id!",
+    ] {
+        assert!(
+            matches!(
+                adapter.change_history(&repo.0, hostile),
+                Err(VcsError::Git(forge_git::GitError::InvalidArg(_)))
+            ),
+            "expected JujutsuAdapter::change_history to reject {hostile:?}"
+        );
+    }
+}

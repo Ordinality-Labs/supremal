@@ -648,8 +648,21 @@ fn resolve_common_dir(repo: &Path) -> Result<PathBuf, GitError> {
     Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
-fn null_device() -> &'static str {
+pub(crate) fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
+}
+
+pub(crate) fn scrub_git_config_env(cmd: &mut Command) {
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_CONFIG_GLOBAL", null_device());
+    cmd.env("GIT_ATTR_NOSYSTEM", "1");
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd.env_remove("GIT_CONFIG");
+    cmd.env_remove("GIT_CONFIG_PARAMETERS");
+    cmd.env_remove("GIT_CONFIG_COUNT");
+    cmd.env_remove("GIT_CONFIG_SYSTEM");
+    cmd.env_remove("GIT_DIR");
+    cmd.env_remove("GIT_WORK_TREE");
 }
 
 /// Build a hardened `git` command with hooks, filters, external diff tools,
@@ -694,6 +707,8 @@ pub fn safe_git_command_with_auth(
         "-c",
         "core.longpaths=true",
         "-c",
+        &format!("core.attributesFile={}", null_device()),
+        "-c",
         "diff.external=",
         "-c",
         "diff.tool=",
@@ -715,11 +730,8 @@ pub fn safe_git_command_with_auth(
     }
     cmd.args(args);
 
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
-    cmd.env("GIT_CONFIG_GLOBAL", null_device());
+    scrub_git_config_env(&mut cmd);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
-    cmd.env_remove("GIT_DIR");
-    cmd.env_remove("GIT_WORK_TREE");
 
     match auth {
         RemoteAuth::Anonymous => {
@@ -775,9 +787,18 @@ fn validate_safe_name(field: &str, value: &str) -> Result<(), GitError> {
 }
 
 pub(crate) fn validate_safe_rev(field: &str, value: &str) -> Result<(), GitError> {
-    if value.is_empty() || value.starts_with('-') || value.contains('\0') {
+    if value.is_empty() || value.starts_with('-') || value.chars().any(char::is_control) {
         return Err(GitError::InvalidArg(format!(
-            "{field} must not be empty or start with '-'"
+            "{field} must not be empty, start with '-', or contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_strict_hex_oid(field: &str, value: &str) -> Result<(), GitError> {
+    if !matches!(value.len(), 40 | 64) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(GitError::InvalidArg(format!(
+            "{field} must be a 40- or 64-character hex commit or tree OID"
         )));
     }
     Ok(())

@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::derived::host_program;
 use crate::vcs::{VcsAdapter, VcsError};
+use crate::{GitError, scrub_git_config_env};
 
 const CLI_SCHEMA: &str = "ordinality.cli.v1";
 const REHEARSAL_SCHEMA: &str = "pqvcs/rehearsal/v1";
@@ -100,12 +101,13 @@ impl OrdinalityAdapter {
         command
             .current_dir(repo)
             .args(&self.prefix_args)
-            .args(args)
             .arg("--json")
+            .args(args)
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .env_remove("GIT_ASKPASS")
             .env_remove("SSH_ASKPASS");
+        scrub_git_config_env(&mut command);
         let out = match self.budget {
             Some((started, timeout)) => timed_output(
                 &mut command,
@@ -245,7 +247,9 @@ impl VcsAdapter for OrdinalityAdapter {
     }
 
     fn change_history(&self, repo: &Path, rev: &str) -> Result<Vec<RevisionRecord>, VcsError> {
-        let data = self.run(repo, "evolog", &["evolog", "-r", rev])?;
+        validate_ord_arg("revision", rev)?;
+        let rev_arg = format!("--revision={rev}");
+        let data = self.run(repo, "evolog", &["evolog", &rev_arg])?;
         array(&data, "entries")?
             .iter()
             .map(|row| {
@@ -269,11 +273,19 @@ impl VcsAdapter for OrdinalityAdapter {
         if heads.len() < 2 {
             return Ok(Some(Vec::new()));
         }
-        let limit = heads.len().clamp(256, 1024).to_string();
-        let mut args = vec!["rehearse", "pairs", "--base", trunk, "--limit", &limit];
+        validate_ord_arg("trunk", trunk)?;
         for head in heads {
-            args.extend(["--candidate", head]);
+            validate_ord_arg("candidate", head)?;
         }
+        let limit = heads.len().clamp(256, 1024).to_string();
+        let base_arg = format!("--base={trunk}");
+        let candidate_args: Vec<String> = heads
+            .iter()
+            .map(|head| format!("--candidate={head}"))
+            .collect();
+        let mut args: Vec<&str> = Vec::with_capacity(5 + candidate_args.len());
+        args.extend(["rehearse", "pairs", &base_arg, "--limit", &limit]);
+        args.extend(candidate_args.iter().map(String::as_str));
         let data = self.run(repo, "rehearse pairs", &args)?;
         Ok(Some(parse_pairs(&data, heads)?))
     }
@@ -284,7 +296,10 @@ impl VcsAdapter for OrdinalityAdapter {
             .iter()
             .map(|run| {
                 let id: String = field(run, "run_id")?;
-                let detail = self.run(repo, "agent show", &["agent", "show", &id])?;
+                if !is_valid_run_id(&id) {
+                    return Err(invalid(format!("invalid run_id {id:?}")));
+                }
+                let detail = self.run(repo, "agent show", &["agent", "show", "--", &id])?;
                 let run_id = field(&detail, "run_id")?;
                 if id != run_id {
                     return Err(invalid("agent show returned a different run_id"));
@@ -318,9 +333,16 @@ impl VcsAdapter for OrdinalityAdapter {
         run_id: Option<&str>,
         revisions: &[RevisionRecord],
     ) -> Result<Option<UndoExplanation>, VcsError> {
+        let run_arg = match run_id {
+            Some(id) => {
+                validate_ord_run_id(id)?;
+                Some(format!("--run={id}"))
+            }
+            None => None,
+        };
         let mut args = vec!["undo"];
-        if let Some(id) = run_id {
-            args.extend(["--run", id]);
+        if let Some(arg) = run_arg.as_deref() {
+            args.push(arg);
         }
         args.push("--dry-run");
         let data = self.run(repo, "undo", &args)?;
@@ -430,6 +452,36 @@ fn pair_key<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
 
 fn invalid(message: impl Into<String>) -> VcsError {
     VcsError::InvalidJson(message.into())
+}
+
+fn validate_ord_arg(field: &str, value: &str) -> Result<(), VcsError> {
+    if value.is_empty() || value.starts_with('-') || value.chars().any(char::is_control) {
+        return Err(VcsError::Git(GitError::InvalidArg(format!(
+            "{field} must not be empty, start with '-', or contain control characters"
+        ))));
+    }
+    Ok(())
+}
+
+fn is_valid_run_id(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.contains("..")
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+fn validate_ord_run_id(value: &str) -> Result<(), VcsError> {
+    if !is_valid_run_id(value) {
+        return Err(VcsError::Git(GitError::InvalidArg(
+            "run_id must not be empty, start with '-', or contain whitespace, path separators, or control characters"
+                .to_owned(),
+        )));
+    }
+    Ok(())
 }
 
 fn array<'a>(data: &'a Value, key: &str) -> Result<&'a [Value], VcsError> {

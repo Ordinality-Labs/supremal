@@ -2369,7 +2369,22 @@ fn after_clause(cursor: Option<&str>) -> String {
 }
 
 fn escape_gql(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+                use std::fmt::Write as _;
+                let _ = write!(escaped, "\\u{:04x}", c as u32);
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name title status conclusion startedAt completedAt} ... on StatusContext{context state}}";
@@ -2658,5 +2673,28 @@ esac
         );
         drop(store);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn escape_gql_escapes_quotes_backslashes_and_control_characters() {
+        assert_eq!(escape_gql("plain-ref_1/2"), "plain-ref_1/2");
+        assert_eq!(escape_gql(r#"a\b"c"#), r#"a\\b\"c"#);
+        assert_eq!(
+            escape_gql("line1\nline2\r\tindented"),
+            r"line1\nline2\r\tindented"
+        );
+        assert_eq!(
+            escape_gql("null\0bell\x07esc\x1bdel\x7f"),
+            r"null\u0000bell\u0007esc\u001bdel\u007f"
+        );
+        assert_eq!(
+            escape_gql("sep\u{2028}para\u{2029}"),
+            r"sep\u2028para\u2029"
+        );
+
+        let hostile_query = trunk_query("org", "repo", "main\"\n} query { viewer { login } #");
+        assert!(!hostile_query.contains('\n'));
+        assert!(!hostile_query.contains('\r'));
+        assert!(hostile_query.contains(r#"refs/heads/main\"\n} query { viewer { login } #""#));
     }
 }

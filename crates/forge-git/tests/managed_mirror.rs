@@ -962,6 +962,18 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
     assert_eq!(anon_envs.get("GH_CONFIG_DIR"), Some(&None));
     assert_eq!(anon_envs.get("GIT_ASKPASS"), Some(&None));
     assert_eq!(anon_envs.get("SSH_ASKPASS"), Some(&None));
+    assert_eq!(anon_envs.get("GIT_CONFIG"), Some(&None));
+    assert_eq!(anon_envs.get("GIT_CONFIG_PARAMETERS"), Some(&None));
+    assert_eq!(anon_envs.get("GIT_CONFIG_COUNT"), Some(&None));
+    assert_eq!(anon_envs.get("GIT_CONFIG_SYSTEM"), Some(&None));
+    assert_eq!(
+        anon_envs.get("GIT_ATTR_NOSYSTEM"),
+        Some(&Some("1".to_owned()))
+    );
+    assert_eq!(
+        anon_envs.get("GIT_NO_REPLACE_OBJECTS"),
+        Some(&Some("1".to_owned()))
+    );
 
     // InheritEnv mode preserves allow_credentials=true behavior without enabling gh helper.
     let inherit = safe_git_command(None, &["fetch"], None, true);

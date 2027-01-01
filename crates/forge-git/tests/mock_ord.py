@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -7,7 +8,26 @@ scenario, *args = sys.argv[1:]
 shared = args[:2] if scenario == "shared" else None
 if shared:
     args = args[2:]
-assert args.pop() == "--json", args
+assert args.pop(0) == "--json", args
+assert not (
+    {
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+    }
+    & os.environ.keys()
+)
+assert os.environ.get("GIT_CONFIG_NOSYSTEM") == "1"
+assert os.environ.get("GIT_ATTR_NOSYSTEM") == "1"
+assert os.environ.get("GIT_NO_REPLACE_OBJECTS") == "1"
+assert os.environ.get("GIT_CONFIG_GLOBAL") in ("/dev/null", "NUL")
 command = " ".join(args[:2]) if args[0] in ("agent", "rehearse") else args[0]
 envelope = {"schema": "ordinality.cli.v1", "command": command, "ok": True}
 run_id = "run-001"
@@ -45,7 +65,7 @@ elif command == "log":
          "remotes": [], "description": "Local change"},
     ]}
 elif command == "evolog":
-    assert args == ["evolog", "-r", revision]
+    assert args == ["evolog", f"--revision={revision}"], args
     data = {"entries": [
         {"change_id": change, "revision": f"ord-revision:{i}",
          "predecessors": [f"ord-revision:{i-1}"] if i > 1 else [],
@@ -57,23 +77,28 @@ elif command == "evolog":
                              "predecessors": [], "description": "Published change"}]}
 elif command == "agent list":
     assert args == ["agent", "list"]
-    data = {"runs": [] if scenario == "empty" else [{"run_id": run_id}]}
+    if scenario == "hostile-run-id":
+        data = {"runs": [{"run_id": "--stat"}]}
+    elif scenario == "hostile-run-id-control":
+        data = {"runs": [{"run_id": "run-001\n--stat"}]}
+    else:
+        data = {"runs": [] if scenario == "empty" else [{"run_id": run_id}]}
 elif command == "agent show":
-    assert args == ["agent", "show", run_id]
+    assert args == ["agent", "show", "--", run_id], args
     data = {"run_id": run_id, "status": "completed", "workload": "tests",
             "started_at": "start", "ended_at": "end", "undone": False,
             "changed_paths": ["a.txt"], "timeline": [{"revision": None}, {"revision": revision}]}
 elif command == "undo":
-    assert args in (["undo", "--run", run_id, "--dry-run"], ["undo", "--dry-run"])
+    assert args in (["undo", f"--run={run_id}", "--dry-run"], ["undo", "--dry-run"]), args
     data = {"schema": "pqvcs/undo/v1", "dry_run": scenario != "unsafe-undo"}
-    if "--run" in args:
+    if any(arg.startswith("--run=") for arg in args):
         data.update(run_id=run_id, plans=[{"path": "a.txt", "action": "restore"}])
     else:
         data["working_copy_changes"] = []
 elif command == "rehearse pairs":
-    assert args[2] == "--base" and args[4:6] == ["--limit", "256"]
-    assert args[6::2] == ["--candidate", "--candidate"]
-    left, right = args[7::2]
+    assert args[2].startswith("--base=") and args[3:5] == ["--limit", "256"], args
+    assert len(args) == 7 and all(a.startswith("--candidate=") for a in args[5:]), args
+    left, right = [a.split("=", 1)[1] for a in args[5:]]
     # M9's rename-vs-edit: Ordinality sees the old path as modify/delete.
     data = {"schema": "pqvcs/rehearsal/v1", "stage": "pairs", "complete": True,
             "candidates": [

@@ -12,7 +12,9 @@ use forge_core::vcs::{
 use crate::derived::host_program;
 use crate::ordinality::timed_output;
 use crate::vcs::{VcsAdapter, VcsError, pair_verdict};
-use crate::{RehearsalLimits, rehearse, resolve_commits, validate_safe_rev};
+use crate::{
+    GitError, RehearsalLimits, null_device, rehearse, resolve_commits, scrub_git_config_env,
+};
 
 #[derive(Clone, Default)]
 pub struct JujutsuAdapter {
@@ -135,12 +137,21 @@ impl JujutsuAdapter {
                 "--color=never",
                 "--at-operation=@",
                 "--config=ui.log-word-wrap=false",
+                "--config=ui.paginate=\"never\"",
+                "--config=ui.pager=\"\"",
+                "--config=ui.diff-formatter=\":summary\"",
+                "--config=fsmonitor.backend=\"none\"",
+                "--config=git.subprocess=false",
+                "--config=git.executable-path=\"git\"",
+                "--config=signing.behavior=\"drop\"",
             ])
             .args(args)
+            .env("JJ_CONFIG", null_device())
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .env_remove("GIT_ASKPASS")
             .env_remove("SSH_ASKPASS");
+        scrub_git_config_env(&mut command);
         let out = match self.budget {
             Some((started, timeout)) => timed_output(
                 &mut command,
@@ -186,17 +197,25 @@ impl VcsAdapter for JujutsuAdapter {
     }
 
     fn change_history(&self, repo: &Path, rev: &str) -> Result<Vec<RevisionRecord>, VcsError> {
-        validate_safe_rev("revision", rev).map_err(VcsError::Git)?;
+        let is_change_id =
+            (1..=32).contains(&rev.len()) && rev.bytes().all(|byte| (b'k'..=b'z').contains(&byte));
+        let is_commit_oid =
+            (4..=64).contains(&rev.len()) && rev.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if !is_change_id && !is_commit_oid {
+            return Err(VcsError::Git(GitError::InvalidArg(
+                "revision must be a commit OID or Jujutsu change ID".to_owned(),
+            )));
+        }
         let template = revision_template(true);
         let evolog = |rev| self.run(repo, &["evolog", "--no-graph", "-r", rev, "-T", &template]);
-        let is_change_id = rev.bytes().all(|byte| (b'k'..=b'z').contains(&byte));
         let output = if is_change_id && rev.len() == 32 {
             evolog(&format!("change_id({rev})"))
+        } else if is_commit_oid {
+            evolog(&format!("commit_id({rev})"))
         } else {
             match evolog(rev) {
                 Err(VcsError::CommandError { message, .. })
-                    if is_change_id
-                        && message.starts_with("Error: Change ID `")
+                    if message.starts_with("Error: Change ID `")
                         && message
                             .lines()
                             .next()

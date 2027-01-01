@@ -6,11 +6,43 @@ import sys
 import time
 
 scenario, *args = sys.argv[1:]
-assert args[:5] == ["--ignore-working-copy", "--no-pager", "--color=never",
-                    "--at-operation=@", "--config=ui.log-word-wrap=false"], args
-args = args[5:]
+expected_prefix = [
+    "--ignore-working-copy",
+    "--no-pager",
+    "--color=never",
+    "--at-operation=@",
+    "--config=ui.log-word-wrap=false",
+    '--config=ui.paginate="never"',
+    '--config=ui.pager=""',
+    '--config=ui.diff-formatter=":summary"',
+    '--config=fsmonitor.backend="none"',
+    "--config=git.subprocess=false",
+    '--config=git.executable-path="git"',
+    '--config=signing.behavior="drop"',
+]
+assert args[: len(expected_prefix)] == expected_prefix, args
+args = args[len(expected_prefix) :]
 assert args[0] in ("root", "log", "evolog") or args == ["git", "root"], args
-assert not ({"GH_TOKEN", "GITHUB_TOKEN", "GIT_ASKPASS", "SSH_ASKPASS"} & os.environ.keys())
+assert not (
+    {
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+    }
+    & os.environ.keys()
+)
+assert os.environ.get("JJ_CONFIG") in ("/dev/null", "NUL")
+assert os.environ.get("GIT_CONFIG_NOSYSTEM") == "1"
+assert os.environ.get("GIT_ATTR_NOSYSTEM") == "1"
+assert os.environ.get("GIT_NO_REPLACE_OBJECTS") == "1"
+assert os.environ.get("GIT_CONFIG_GLOBAL") in ("/dev/null", "NUL")
 
 workspace = next((path for path in (Path.cwd(), *Path.cwd().parents)
                   if (path / "jj-fixture.json").is_file()), None)
@@ -52,7 +84,7 @@ change_id = "klmnopqrstuvzyxwklmnopqrstuvzyxw"
 if args[0] == "evolog" and args[3] == change_id[:8]:
     sys.exit(f"Error: Change ID {chr(96)}{args[3]}{chr(96)} is divergent")
 assert args[3] in (("all()",) if args[0] == "log" else (
-    f"change_id({change_id})", f"change_id({change_id[:8]})")), args
+    f"change_id({change_id})", f"change_id({change_id[:8]})", f"commit_id({left})")), args
 assert "predecessors.map" in args[5] if args[0] == "evolog" else "predecessors.map" not in args[5]
 
 if scenario == "malformed":
