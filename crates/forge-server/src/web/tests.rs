@@ -78,11 +78,19 @@ fn loopback_serves_assets_and_views() {
         ("/app.css", "text/css; charset=utf-8", CSS),
         ("/messages.js", "text/javascript; charset=utf-8", MESSAGES),
         ("/app.js", "text/javascript; charset=utf-8", SCRIPT),
-        ("/api/v1/views/landing", "application/json", &server.landing),
-        ("/api/v1/views/trunk", "application/json", &server.trunk),
+        (
+            "/api/v1/views/landing",
+            "application/json",
+            &server.state.landing,
+        ),
+        (
+            "/api/v1/views/trunk",
+            "application/json",
+            &server.state.trunk,
+        ),
         ("/api/v1/views/reviews", "application/json", "null"),
         ("/api/diff", "application/json", "null"),
-        ("/api/views", "application/json", &server.views),
+        ("/api/views", "application/json", &server.state.views),
         ("/nonexistent", TEXT, "Not found."),
     ];
     for (path, content_type, body) in paths {
@@ -173,7 +181,7 @@ fn repository_routes_use_web_session_and_origin_checks() {
     let server = WebServer::bind_with_repositories(0, &Views::default(), &database).unwrap();
     let auth = format!(
         "Cookie: {}={}\r\n",
-        server.session_cookie_name,
+        server.state.session_cookie_name,
         server.session_token()
     );
     let list = request(&server, "/api/repos", &auth);
@@ -252,18 +260,18 @@ fn session_url_bootstraps_a_private_cookie_for_one_launch() {
     assert!(token != other.session_token());
 
     let url = server.url();
-    let path = url.strip_prefix(&server.origin).unwrap();
+    let path = url.strip_prefix(&server.state.origin).unwrap();
     let redirect = request(&server, path, "");
     assert!(redirect.starts_with("HTTP/1.1 303 See Other\r\n"));
     assert!(redirect.contains("\r\nLocation: /\r\n"));
     assert!(redirect.contains("\r\nReferrer-Policy: no-referrer\r\n"));
     assert!(redirect.contains(&format!(
         "\r\nSet-Cookie: sup_session_{}={token}; HttpOnly; SameSite=Strict; Path=/\r\n",
-        server.port
+        server.state.port
     )));
     let cookie = format!(
         "Cookie: unrelated=1; sup_session_{}={token}\r\n",
-        server.port
+        server.state.port
     );
     for path in [
         "/",
@@ -277,8 +285,8 @@ fn session_url_bootstraps_a_private_cookie_for_one_launch() {
     assert!(request(&other, "/", &cookie).starts_with("HTTP/1.1 401 Unauthorized\r\n"));
     let shared_cookie_jar = format!(
         "Cookie: sup_session_{}={token}; sup_session_{}={}\r\n",
-        server.port,
-        other.port,
+        server.state.port,
+        other.state.port,
         other.session_token()
     );
     for instance in [&server, &other] {
@@ -287,7 +295,7 @@ fn session_url_bootstraps_a_private_cookie_for_one_launch() {
                 .starts_with("HTTP/1.1 200 OK\r\n")
         );
     }
-    let wrong_name = format!("Cookie: sup_session_{}={token}\r\n", other.port);
+    let wrong_name = format!("Cookie: sup_session_{}={token}\r\n", other.state.port);
     assert!(request(&server, "/", &wrong_name).starts_with("HTTP/1.1 401 Unauthorized\r\n"));
     let bearer = format!("Authorization: Bearer {}\r\n", other.session_token());
     assert!(request(&server, "/", &bearer).starts_with("HTTP/1.1 401 Unauthorized\r\n"));
@@ -301,8 +309,8 @@ fn session_url_bootstraps_a_private_cookie_for_one_launch() {
 #[test]
 fn rejects_other_hosts_and_origins_and_non_read_requests() {
     let server = WebServer::bind(0, &Views::default()).unwrap();
-    let host = &server.host;
-    let origin = &server.origin;
+    let host = &server.state.host;
+    let origin = &server.state.origin;
     let auth = format!("Authorization: Bearer {}", server.session_token());
     assert_eq!(
         server
@@ -335,9 +343,197 @@ fn rejects_other_hosts_and_origins_and_non_read_requests() {
 }
 
 #[test]
+fn enforces_sec_fetch_site_allowlist_and_request_framing_rules() {
+    let server = WebServer::bind(0, &Views::default()).unwrap();
+    let host = &server.state.host;
+    let origin = &server.state.origin;
+    let token = server.session_token();
+    let auth = format!("Authorization: Bearer {token}");
+    let cookie = format!("Cookie: {}={token}", server.state.session_cookie_name);
+
+    for allowed in ["same-origin", "none"] {
+        assert_eq!(
+            server
+                .route(&format!(
+                    "GET / HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: {allowed}\r\n{auth}"
+                ))
+                .0,
+            "200 OK",
+            "{allowed}"
+        );
+    }
+    for denied in [
+        "same-site",
+        "cross-site",
+        "SAME-ORIGIN",
+        "NONE",
+        "CROSS-SITE",
+        "unknown",
+        "",
+    ] {
+        assert_eq!(
+            server.route(&format!(
+                "GET / HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: {denied}\r\n{auth}"
+            )),
+            FORBIDDEN,
+            "{denied}"
+        );
+    }
+
+    // Duplicate Host and Origin are forbidden origin violations.
+    for headers in [
+        format!("Host: {host}\r\nHost: {host}\r\n{auth}"),
+        format!("Host: {host}\r\nOrigin: {origin}\r\nOrigin: {origin}\r\n{auth}"),
+    ] {
+        assert_eq!(
+            server.route(&format!("GET / HTTP/1.1\r\n{headers}")),
+            FORBIDDEN,
+            "{headers}"
+        );
+    }
+
+    // Duplicate security/auth headers and unsupported framing are rejected with 400 Bad Request.
+    for headers in [
+        format!("Host: {host}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: none\r\n{auth}"),
+        format!("Host: {host}\r\n{auth}\r\n{auth}"),
+        format!("Host: {host}\r\n{cookie}\r\n{cookie}"),
+        format!("Host: {host}\r\nTransfer-Encoding: chunked\r\n{auth}"),
+        format!("Host: {host}\r\nExpect: 100-continue\r\n{auth}"),
+    ] {
+        assert_eq!(
+            server.route(&format!("GET / HTTP/1.1\r\n{headers}")),
+            BAD_REQUEST,
+            "{headers}"
+        );
+    }
+
+    // Non-origin-form targets and unsupported HTTP versions are rejected with 400 Bad Request.
+    for request_line in [
+        "GET http://127.0.0.1/ HTTP/1.1",
+        "GET //evil.invalid/ HTTP/1.1",
+        "GET /#fragment HTTP/1.1",
+        "GET * HTTP/1.1",
+        "GET / HTTP/2.0",
+    ] {
+        assert_eq!(
+            server.route(&format!("{request_line}\r\nHost: {host}\r\n{auth}")),
+            BAD_REQUEST,
+            "{request_line}"
+        );
+    }
+    assert_eq!(
+        server
+            .route(&format!("GET / HTTP/1.0\r\nHost: {host}\r\n{auth}"))
+            .0,
+        "200 OK"
+    );
+}
+
+#[test]
+fn rejects_options_preflight_before_auth_and_uses_constant_time_token_checks() {
+    let server = WebServer::bind(0, &Views::default()).unwrap();
+    let host = &server.state.host;
+    let token = server.session_token();
+    let auth = format!("Authorization: Bearer {token}");
+    let cookie = format!("Cookie: {}={token}", server.state.session_cookie_name);
+
+    for req in [
+        format!("OPTIONS / HTTP/1.1\r\nHost: {host}"),
+        format!("OPTIONS / HTTP/1.1\r\nHost: {host}\r\n{auth}"),
+        format!("OPTIONS / HTTP/1.1\r\nHost: {host}\r\n{cookie}"),
+        format!("OPTIONS /?token={token} HTTP/1.1\r\nHost: {host}"),
+    ] {
+        assert_eq!(server.route(&req), FORBIDDEN, "{req}");
+    }
+
+    // Also verify OPTIONS over the wire returns 403 without CORS or Set-Cookie headers.
+    let wire_options = web_request(&server, "OPTIONS", "/", "", "");
+    assert!(wire_options.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+    assert!(
+        !wire_options
+            .to_ascii_lowercase()
+            .contains("access-control-")
+    );
+    assert!(!wire_options.contains("Set-Cookie:"));
+
+    // Synthetic/dynamic mismatched tokens (same length and different length) are rejected.
+    let mut one_char_off = token.to_owned();
+    let replacement = if one_char_off.ends_with('0') {
+        "1"
+    } else {
+        "0"
+    };
+    one_char_off.replace_range(one_char_off.len() - 1.., replacement);
+    let all_zeros = "0".repeat(token.len());
+    let short_token = "short";
+
+    for wrong in [one_char_off.as_str(), all_zeros.as_str(), short_token] {
+        assert_eq!(
+            server.route(&format!(
+                "GET / HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {wrong}"
+            )),
+            UNAUTHORIZED
+        );
+        assert_eq!(
+            server.route(&format!(
+                "GET / HTTP/1.1\r\nHost: {host}\r\nCookie: {}={wrong}",
+                server.state.session_cookie_name
+            )),
+            UNAUTHORIZED
+        );
+        assert_eq!(
+            server.route(&format!("GET /?token={wrong} HTTP/1.1\r\nHost: {host}")),
+            UNAUTHORIZED
+        );
+    }
+}
+
+#[test]
+fn serve_handles_concurrent_requests_under_stalled_connection() {
+    let server = WebServer::bind(0, &Views::default()).unwrap();
+    let address = server.listener.local_addr().unwrap();
+    let token = server.session_token().to_owned();
+
+    std::thread::scope(|scope| {
+        let serve_thread = scope.spawn(|| server.serve().unwrap());
+
+        // Open a stalled connection that sends only an incomplete HTTP request head.
+        let mut stalled = TcpStream::connect(address).unwrap();
+        stalled.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+
+        // While the first connection is stalled, a second authenticated request must complete
+        // promptly without waiting for REQUEST_TIMEOUT (2s).
+        let started = Instant::now();
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            client,
+            "GET /api/v1/views/landing HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(
+            elapsed < REQUEST_TIMEOUT,
+            "concurrent request waited for stalled peer: {elapsed:?}"
+        );
+
+        // Close the stalled peer before stopping the server so worker join finishes immediately.
+        drop(stalled);
+        server.stop();
+        serve_thread.join().unwrap();
+    });
+}
+
+#[test]
 fn port_80_accepts_default_port_forms_only_for_matching_loopback_hosts() {
     let mut server = WebServer::bind(0, &Views::default()).unwrap();
-    server.port = 80;
+    Arc::get_mut(&mut server.state).unwrap().port = 80;
     let auth = format!("Authorization: Bearer {}", server.session_token());
     let status = |host: &str, origin: &str| {
         server
