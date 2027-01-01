@@ -210,7 +210,7 @@ impl Stream {
     pub fn success(&mut self, action: GitAction, advertise: bool) -> Result<()> {
         let kind = if advertise { "advertisement" } else { "result" };
         let head = format!(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-cache\r\nContent-Type: application/x-{}-{kind}\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Type: application/x-{}-{kind}\r\nTransfer-Encoding: chunked\r\n\r\n",
             action.service()
         );
         self.write_all(head.as_bytes()).map_err(Fault::io)
@@ -247,7 +247,7 @@ impl Stream {
         let body = fault.render_body();
         write!(
             self,
-            "HTTP/1.1 {} {reason}\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: text/plain; charset=utf-8\r\n{auth}{retry_after}Content-Length: {}\r\n\r\n{body}",
+            "HTTP/1.1 {} {reason}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Type: text/plain; charset=utf-8\r\n{auth}{retry_after}Content-Length: {}\r\n\r\n{body}",
             fault.status,
             body.len()
         )
