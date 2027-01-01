@@ -113,6 +113,10 @@ const messages = Object.freeze({
   daysAgo: "{count}d ago",
   hoursAgo: "{count}h ago",
   minutesAgo: "{count}m ago",
+  inDays: "In {count}d",
+  inHours: "In {count}h",
+  inMinutes: "In {count}m",
+  inSeconds: "In {count}s",
   localAge: "{age} · {time}",
   utcTime: "{time} (UTC)",
   timeDetail: " local time; {utc}",
@@ -187,6 +191,8 @@ const messages = Object.freeze({
   reviewLoadEmpty: "{complete} {detail}",
   utcOn: "UTC time shown.",
   utcOff: "UTC time hidden.",
+  utcSavedOn: "UTC time enabled for views with timestamps.",
+  utcSavedOff: "UTC time disabled for views with timestamps.",
 });
 
 if (typeof module !== "undefined") module.exports = messages;
