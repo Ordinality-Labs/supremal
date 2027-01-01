@@ -69,11 +69,13 @@ impl ActionKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActorRole {
-    Human,
-    Agent,
-    RepositoryText,
+named_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ActorRole {
+        Human => "human",
+        Agent => "agent",
+        RepositoryText => "repository_text",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +104,7 @@ pub struct Grant {
     pub rate_limit_window_ms: i64,
     pub issued_by: String,
     pub issued_by_role: ActorRole,
+    pub revoked_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +142,10 @@ pub fn validate_grant_widen(role: ActorRole, replacement: &Grant) -> Result<(), 
 }
 
 pub fn validate_grant_renew(role: ActorRole) -> Result<(), GrantError> {
+    validate_automation_resume(role)
+}
+
+pub fn validate_grant_revoke(role: ActorRole) -> Result<(), GrantError> {
     validate_automation_resume(role)
 }
 
@@ -222,6 +229,7 @@ pub enum ActionDenial {
     Identity,
     HumanApproval,
     Grant,
+    GrantRevoked,
     RateLimit,
     Permission,
     Policy,
@@ -236,6 +244,7 @@ impl ActionDenial {
             Self::Identity => "incomplete or inconsistent action identity",
             Self::HumanApproval => "this preview requires a person's approval",
             Self::Grant => "no matching unexpired grant",
+            Self::GrantRevoked => "grant has been revoked",
             Self::RateLimit => "grant rate limit reached",
             Self::Permission => "live permission denied",
             Self::Policy => "policy disallows the action",
@@ -297,11 +306,19 @@ pub fn authorize_and_recheck(
                     && grant.actor == actors.requesting_actor()
                     && grant.repository == preview.target.repository
                     && grant.max_class >= preview.action_class
-                    && grant.kinds.contains(&preview.action_kind)
-                    && grant.expires_at_ms > check.now_ms =>
+                    && grant.kinds.contains(&preview.action_kind) =>
             {
-                (check.recent_grant_actions >= u64::from(grant.rate_limit_count))
-                    .then_some(ActionDenial::RateLimit)
+                if grant
+                    .revoked_at_ms
+                    .is_some_and(|revoked_at| revoked_at <= check.now_ms)
+                {
+                    Some(ActionDenial::GrantRevoked)
+                } else if grant.expires_at_ms <= check.now_ms {
+                    Some(ActionDenial::Grant)
+                } else {
+                    (check.recent_grant_actions >= u64::from(grant.rate_limit_count))
+                        .then_some(ActionDenial::RateLimit)
+                }
             }
             _ => Some(ActionDenial::Grant),
         }
@@ -320,5 +337,131 @@ pub fn authorize_and_recheck(
         Some(reason) if current_revision.is_some() => Authorization::Superseded(reason),
         Some(reason) => Authorization::Refused(reason),
         None => Authorization::Allowed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    fn sample_preview() -> ActionPreview {
+        ActionPreview {
+            account: "acct".into(),
+            target: ActionTarget {
+                repository: "org/repo".into(),
+                subject: "pull/1".into(),
+            },
+            expected_revision: "rev-1".into(),
+            effect: "add label".into(),
+            cost: "none".into(),
+            action_class: ActionClass::A1,
+            action_kind: ActionKind::AddLabel,
+            idempotency_key: "key-1".into(),
+        }
+    }
+
+    fn sample_actors() -> ActionActors {
+        ActionActors {
+            initiator: "person".into(),
+            agent: Some("agent".into()),
+            executor: "sup".into(),
+            account: "acct".into(),
+        }
+    }
+
+    fn sample_grant() -> Grant {
+        Grant {
+            id: "grant-1".into(),
+            actor: "agent".into(),
+            repository: "org/repo".into(),
+            max_class: ActionClass::A1,
+            kinds: vec![ActionKind::AddLabel],
+            expires_at_ms: 1_000,
+            rate_limit_count: 5,
+            rate_limit_window_ms: 60_000,
+            issued_by: "person".into(),
+            issued_by_role: ActorRole::Human,
+            revoked_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn actor_role_round_trips_strings() {
+        for (role, text) in [
+            (ActorRole::Human, "human"),
+            (ActorRole::Agent, "agent"),
+            (ActorRole::RepositoryText, "repository_text"),
+        ] {
+            assert_eq!(role.as_str(), text);
+            assert_eq!(ActorRole::parse(text), Some(role));
+        }
+        assert_eq!(ActorRole::parse("unknown"), None);
+    }
+
+    #[test]
+    fn validate_grant_revoke_requires_human() {
+        assert_eq!(validate_grant_revoke(ActorRole::Human), Ok(()));
+        assert_eq!(
+            validate_grant_revoke(ActorRole::Agent),
+            Err(GrantError::HumanRequired)
+        );
+        assert_eq!(
+            validate_grant_revoke(ActorRole::RepositoryText),
+            Err(GrantError::HumanRequired)
+        );
+    }
+
+    #[test]
+    fn authorize_and_recheck_denies_revoked_and_non_human_grants() {
+        let preview = sample_preview();
+        let actors = sample_actors();
+
+        let mut revoked = sample_grant();
+        revoked.revoked_at_ms = Some(500);
+
+        let check_at_revocation = AuthorizationCheck {
+            automation_stopped: false,
+            preview: &preview,
+            actors: &actors,
+            grant: Some(&revoked),
+            approval: None,
+            now_ms: 500,
+            recent_grant_actions: 0,
+            permission_allowed: true,
+            policy_allowed: true,
+        };
+        assert_eq!(
+            authorize_and_recheck(&check_at_revocation, None),
+            Authorization::Refused(ActionDenial::GrantRevoked)
+        );
+        assert_eq!(
+            authorize_and_recheck(&check_at_revocation, Some("rev-1")),
+            Authorization::Superseded(ActionDenial::GrantRevoked)
+        );
+
+        // Before the revocation timestamp, the grant is still valid.
+        let check_before = AuthorizationCheck {
+            now_ms: 499,
+            ..check_at_revocation
+        };
+        assert_eq!(
+            authorize_and_recheck(&check_before, Some("rev-1")),
+            Authorization::Allowed
+        );
+
+        // A persisted grant with a non-human issuer role is rejected.
+        let mut agent_issued = sample_grant();
+        agent_issued.issued_by_role = ActorRole::Agent;
+        let check_agent = AuthorizationCheck {
+            grant: Some(&agent_issued),
+            now_ms: 500,
+            ..check_at_revocation
+        };
+        assert_eq!(
+            authorize_and_recheck(&check_agent, Some("rev-1")),
+            Authorization::Superseded(ActionDenial::Grant)
+        );
     }
 }

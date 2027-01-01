@@ -120,7 +120,10 @@ fn seed_reference_workload(root: &Path) -> (String, String) {
             rate_limit_count: 10,
             rate_limit_window_ms: 60_000,
             issued_by: "human:daniel".into(),
+            issued_by_role: "human".into(),
             created_at_ms: 1_700_000_001_000,
+            revoked_at_ms: None,
+            revoked_by: None,
         })
         .unwrap();
 

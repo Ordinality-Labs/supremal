@@ -252,6 +252,7 @@ fn install(store: &mut SqliteStore, preview: &ActionPreview) {
                 rate_limit_window_ms: 50,
                 issued_by: "human".into(),
                 issued_by_role: ActorRole::Human,
+                revoked_at_ms: None,
             },
             10,
         )

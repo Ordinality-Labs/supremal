@@ -773,6 +773,7 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
                 rate_limit_window_ms: 60000,
                 issued_by: "alice".into(),
                 issued_by_role: ActorRole::Human,
+                revoked_at_ms: None,
             },
             claims::now_ms(),
         )

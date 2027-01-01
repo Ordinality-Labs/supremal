@@ -335,6 +335,7 @@ fn create_grant(store: &mut SqliteStore, id: &str, kinds: Vec<ActionKind>) {
         rate_limit_window_ms: 60_000,
         issued_by: "human:daniel".into(),
         issued_by_role: ActorRole::Human,
+        revoked_at_ms: None,
     };
     let kinds_csv = grant
         .kinds
@@ -352,7 +353,10 @@ fn create_grant(store: &mut SqliteStore, id: &str, kinds: Vec<ActionKind>) {
         rate_limit_count: grant.rate_limit_count,
         rate_limit_window_ms: grant.rate_limit_window_ms,
         issued_by: grant.issued_by,
+        issued_by_role: grant.issued_by_role.as_str().into(),
         created_at_ms: NOW,
+        revoked_at_ms: grant.revoked_at_ms,
+        revoked_by: None,
     };
     store.save_grant(&record).unwrap();
 }

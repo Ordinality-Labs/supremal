@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = GRANT_REVOCATION_SCHEMA_VERSION;
 
+pub const GRANT_REVOCATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -496,6 +497,30 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (23);
                 PRAGMA user_version = 23;",
+            )?;
+            tx.commit()
+        }
+        GRANT_REVOCATION_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            let existing_columns = {
+                let mut stmt = tx.prepare("PRAGMA table_info(action_grants)")?;
+                stmt.query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            if !existing_columns.iter().any(|col| col == "issued_by_role") {
+                tx.execute_batch(
+                    "ALTER TABLE action_grants ADD COLUMN issued_by_role TEXT NOT NULL DEFAULT 'human';",
+                )?;
+            }
+            if !existing_columns.iter().any(|col| col == "revoked_at_ms") {
+                tx.execute_batch("ALTER TABLE action_grants ADD COLUMN revoked_at_ms INTEGER;")?;
+            }
+            if !existing_columns.iter().any(|col| col == "revoked_by") {
+                tx.execute_batch("ALTER TABLE action_grants ADD COLUMN revoked_by TEXT;")?;
+            }
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }
@@ -1212,5 +1237,58 @@ mod tests {
         }
         drop((store, backup));
         crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_upgrades_v5_and_v23_grants_with_human_role_default() {
+        let db_v5 = crate::tests::temp_db("migration-grant-revocation-v5");
+        let mut conn = Connection::open(&db_v5).unwrap();
+        for version in 1..=5 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO action_grants VALUES ('grant-v5', 'bot', 'org/repo', 'A1', 'add_label', 900, 3, 60, 'alice', 10)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db_v5).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db_v5, 5).exists());
+        let grant = store.get_grant("grant-v5").unwrap().unwrap();
+        assert_eq!(grant.issued_by, "alice");
+        assert_eq!(grant.issued_by_role, "human");
+        assert_eq!(grant.revoked_at_ms, None);
+        assert_eq!(grant.revoked_by, None);
+        drop(store);
+        crate::tests::cleanup(&db_v5);
+
+        let db_v23 = crate::tests::temp_db("migration-grant-revocation-v23");
+        let mut conn = Connection::open(&db_v23).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db_v23).unwrap()).unwrap();
+        for version in 11..=HOSTED_REPOS_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO action_grants VALUES ('grant-v23', 'bot', 'org/repo', 'A1', 'add_label', 900, 3, 60, 'bob', 20)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db_v23).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db_v23, HOSTED_REPOS_SCHEMA_VERSION).exists());
+        let grant = store.get_grant("grant-v23").unwrap().unwrap();
+        assert_eq!(grant.issued_by, "bob");
+        assert_eq!(grant.issued_by_role, "human");
+        assert_eq!(grant.revoked_at_ms, None);
+        assert_eq!(grant.revoked_by, None);
+        drop(store);
+        crate::tests::cleanup(&db_v23);
     }
 }

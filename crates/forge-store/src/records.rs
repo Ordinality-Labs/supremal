@@ -193,7 +193,10 @@ pub struct GrantRecord {
     pub rate_limit_count: u32,
     pub rate_limit_window_ms: i64,
     pub issued_by: String,
+    pub issued_by_role: String,
     pub created_at_ms: i64,
+    pub revoked_at_ms: Option<i64>,
+    pub revoked_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

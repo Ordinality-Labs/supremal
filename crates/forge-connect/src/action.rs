@@ -10,7 +10,7 @@ use std::time::Duration;
 use forge_core::action::{
     ActionActors, ActionClass, ActionDenial, ActionKind, ActionPreview, ActionState, ActorRole,
     Authorization, AuthorizationCheck, Grant, GrantError, HumanApproval, authorize_and_recheck,
-    validate_grant_create, validate_grant_renew, validate_grant_widen,
+    validate_grant_create, validate_grant_renew, validate_grant_revoke, validate_grant_widen,
 };
 use forge_store::{
     ActionRecord, GrantRecord, NewAction, NewActionLogEntry, SqliteStore, StoreError,
@@ -179,21 +179,42 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
     pub fn create_grant(&mut self, grant: &Grant, now_ms: i64) -> Result<(), ActionError> {
         let generation = self.store.automation_generation()?;
         validate_grant_create(grant)?;
-        if grant.expires_at_ms <= now_ms || self.store.get_grant(&grant.id)?.is_some() {
-            return Err(ActionError::Invalid("grant is expired or already exists"));
+        if grant.expires_at_ms <= now_ms
+            || grant.revoked_at_ms.is_some()
+            || self.store.get_grant(&grant.id)?.is_some()
+        {
+            return Err(ActionError::Invalid(
+                "grant is expired, revoked, or already exists",
+            ));
         }
         Ok(self
             .store
             .save_grant_for_generation(&grant_record(grant, now_ms), generation)?)
     }
 
-    pub fn widen_grant(&mut self, role: ActorRole, replacement: &Grant) -> Result<(), ActionError> {
+    pub fn widen_grant(
+        &mut self,
+        role: ActorRole,
+        replacement: &Grant,
+        now_ms: i64,
+    ) -> Result<(), ActionError> {
         let generation = self.store.automation_generation()?;
         validate_grant_widen(role, replacement)?;
+        if replacement.expires_at_ms <= now_ms {
+            return Err(ActionError::Invalid("replacement grant is expired"));
+        }
+        if replacement.revoked_at_ms.is_some() {
+            return Err(ActionError::Invalid(
+                "replacement grant cannot start revoked",
+            ));
+        }
         let existing = self
             .store
             .get_grant(&replacement.id)?
             .ok_or(ActionError::Invalid("unknown grant"))?;
+        if existing.revoked_at_ms.is_some() {
+            return Err(ActionError::Invalid("cannot widen a revoked grant"));
+        }
         if replacement.actor != existing.actor || replacement.repository != existing.repository {
             return Err(ActionError::Invalid(
                 "grant actor and repository cannot change",
@@ -217,11 +238,29 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
             .store
             .get_grant(id)?
             .ok_or(ActionError::Invalid("unknown grant"))?;
+        if record.revoked_at_ms.is_some() {
+            return Err(ActionError::Invalid("cannot renew a revoked grant"));
+        }
         if expires_at_ms <= record.expires_at_ms {
             return Err(ActionError::Invalid("renewal must extend the grant expiry"));
         }
         record.expires_at_ms = expires_at_ms;
         Ok(self.store.save_grant_for_generation(&record, generation)?)
+    }
+
+    pub fn revoke_grant(
+        &mut self,
+        role: ActorRole,
+        id: &str,
+        revoked_by: &str,
+        now_ms: i64,
+    ) -> Result<(), ActionError> {
+        validate_grant_revoke(role)?;
+        if revoked_by.trim().is_empty() {
+            return Err(ActionError::Invalid("revoker must not be empty"));
+        }
+        self.store.revoke_grant(id, revoked_by, now_ms)?;
+        Ok(())
     }
 
     pub fn execute(
@@ -531,7 +570,10 @@ fn grant_record(grant: &Grant, now: i64) -> GrantRecord {
         rate_limit_count: grant.rate_limit_count,
         rate_limit_window_ms: grant.rate_limit_window_ms,
         issued_by: grant.issued_by.clone(),
+        issued_by_role: grant.issued_by_role.as_str().to_owned(),
         created_at_ms: now,
+        revoked_at_ms: grant.revoked_at_ms,
+        revoked_by: None,
     }
 }
 
@@ -551,6 +593,8 @@ fn parse_grant(record: GrantRecord) -> Result<Grant, ActionError> {
         rate_limit_count: record.rate_limit_count,
         rate_limit_window_ms: record.rate_limit_window_ms,
         issued_by: record.issued_by,
-        issued_by_role: ActorRole::Human,
+        issued_by_role: ActorRole::parse(&record.issued_by_role)
+            .ok_or(ActionError::Invalid("unknown grant issuer role"))?,
+        revoked_at_ms: record.revoked_at_ms,
     })
 }

@@ -10,8 +10,8 @@ use forge_connect::action::{
     Dispatch, GitHubSubject,
 };
 use forge_core::action::{
-    ActionActors, ActionKind, ActionPreview, ActionState, ActorRole, Grant, GrantError,
-    HumanApproval,
+    ActionActors, ActionDenial, ActionKind, ActionPreview, ActionState, ActorRole, Grant,
+    GrantError, HumanApproval,
 };
 use forge_store::SqliteStore;
 
@@ -219,6 +219,7 @@ fn grant(kinds: Vec<ActionKind>) -> Grant {
         rate_limit_window_ms: 60,
         issued_by: "person".to_owned(),
         issued_by_role: ActorRole::Human,
+        revoked_at_ms: None,
     }
 }
 
@@ -576,7 +577,7 @@ fn only_a_person_can_create_widen_or_renew_a_grant() {
     let replacement = grant(vec![ActionKind::AddLabel, ActionKind::PushBranch]);
     for role in [ActorRole::Agent, ActorRole::RepositoryText] {
         assert!(matches!(
-            pipeline.widen_grant(role, &replacement),
+            pipeline.widen_grant(role, &replacement, NOW),
             Err(ActionError::Grant(GrantError::HumanRequired))
         ));
         assert!(matches!(
@@ -589,7 +590,7 @@ fn only_a_person_can_create_widen_or_renew_a_grant() {
     assert_eq!(before.expires_at_ms, NOW + 20);
     let mut pipeline = ActionPipeline::new(&mut store, &host);
     pipeline
-        .widen_grant(ActorRole::Human, &replacement)
+        .widen_grant(ActorRole::Human, &replacement, NOW)
         .unwrap();
     pipeline
         .renew_grant(ActorRole::Human, "grant", NOW + 40)
@@ -685,4 +686,150 @@ fn branch_push_requires_a_grant_and_supersedes_when_the_head_moves() {
     let req = request("rehearsed-push", ActionKind::PushBranch);
     assert_eq!(execute(&mut store, &host, &req), ActionState::Confirmed);
     assert_eq!(host.sends.get(), 1);
+}
+
+#[test]
+fn only_a_person_can_revoke_a_grant_and_revoked_grants_cannot_widen_or_renew() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    let valid = grant(vec![ActionKind::AddLabel]);
+    let mut pipeline = ActionPipeline::new(&mut store, &host);
+    pipeline.create_grant(&valid, NOW).unwrap();
+
+    for role in [ActorRole::Agent, ActorRole::RepositoryText] {
+        assert!(matches!(
+            pipeline.revoke_grant(role, "grant", "operator", NOW + 1),
+            Err(ActionError::Grant(GrantError::HumanRequired))
+        ));
+    }
+    assert!(matches!(
+        pipeline.revoke_grant(ActorRole::Human, "grant", "   ", NOW + 1),
+        Err(ActionError::Invalid(_))
+    ));
+
+    let mut expired_replacement = grant(vec![ActionKind::AddLabel, ActionKind::PushBranch]);
+    expired_replacement.expires_at_ms = NOW;
+    assert!(matches!(
+        pipeline.widen_grant(ActorRole::Human, &expired_replacement, NOW),
+        Err(ActionError::Invalid(_))
+    ));
+
+    pipeline
+        .revoke_grant(ActorRole::Human, "grant", "operator", NOW + 5)
+        .unwrap();
+
+    let replacement = grant(vec![ActionKind::AddLabel, ActionKind::PushBranch]);
+    assert!(matches!(
+        pipeline.widen_grant(ActorRole::Human, &replacement, NOW + 6),
+        Err(ActionError::Invalid(_))
+    ));
+    assert!(matches!(
+        pipeline.renew_grant(ActorRole::Human, "grant", NOW + 100),
+        Err(ActionError::Invalid(_))
+    ));
+
+    let record = store.get_grant("grant").unwrap().unwrap();
+    assert_eq!(record.revoked_at_ms, Some(NOW + 5));
+    assert_eq!(record.revoked_by.as_deref(), Some("operator"));
+}
+
+#[test]
+fn revoking_a_grant_before_send_supersedes_an_approved_action() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    install(&mut store, &host);
+    let req = request("approved-then-revoked", ActionKind::AddLabel);
+
+    // Pause after approval by failing read_revision on first execute, then revoke grant, then re-execute.
+    struct FailOnceRevision {
+        failed: Cell<bool>,
+        inner: Host,
+    }
+    impl ActionTransport for FailOnceRevision {
+        fn read_revision(&self, repo: &str, target: &str) -> Result<String, TransportError> {
+            if !self.failed.replace(true) {
+                return Err(TransportError::Failed("pause after approval".to_owned()));
+            }
+            self.inner.read_revision(repo, target)
+        }
+        fn read_effect_applied(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
+            self.inner.read_effect_applied(preview)
+        }
+        fn send(
+            &self,
+            preview: &ActionPreview,
+            dispatch: Dispatch<'_>,
+        ) -> Result<String, TransportError> {
+            self.inner.send(preview, dispatch)
+        }
+    }
+
+    let transport = FailOnceRevision {
+        failed: Cell::new(false),
+        inner: host,
+    };
+    assert!(
+        ActionPipeline::new(&mut store, &transport)
+            .execute(&req, conditions)
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .get_action("approved-then-revoked")
+            .unwrap()
+            .unwrap()
+            .state,
+        "approved"
+    );
+
+    ActionPipeline::new(&mut store, &transport)
+        .revoke_grant(ActorRole::Human, "grant", "operator", NOW)
+        .unwrap();
+
+    let final_record = ActionPipeline::new(&mut store, &transport)
+        .execute(&req, conditions)
+        .unwrap();
+    assert_eq!(final_record.state, ActionState::Superseded.as_str());
+    assert_eq!(
+        final_record.outcome.as_deref(),
+        Some(ActionDenial::GrantRevoked.reason())
+    );
+    assert_eq!(transport.inner.sends.get(), 0);
+}
+
+#[test]
+fn persisted_grant_with_agent_issuer_role_is_rejected_during_authorization() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    store
+        .save_grant(&forge_store::GrantRecord {
+            id: "grant".to_owned(),
+            actor: "agent".to_owned(),
+            repository: "org/repo".to_owned(),
+            max_class: "A1".to_owned(),
+            kinds: "add_label".to_owned(),
+            expires_at_ms: NOW + 20,
+            rate_limit_count: 10,
+            rate_limit_window_ms: 60,
+            issued_by: "rogue-agent".to_owned(),
+            issued_by_role: "agent".to_owned(),
+            created_at_ms: NOW,
+            revoked_at_ms: None,
+            revoked_by: None,
+        })
+        .unwrap();
+
+    let req = request("corrupted-issuer", ActionKind::AddLabel);
+    let record = ActionPipeline::new(&mut store, &host)
+        .execute(&req, conditions)
+        .unwrap();
+    assert_eq!(record.state, ActionState::Refused.as_str());
+    assert_eq!(
+        record.outcome.as_deref(),
+        Some(ActionDenial::Grant.reason())
+    );
+    assert_eq!(host.sends.get(), 0);
 }

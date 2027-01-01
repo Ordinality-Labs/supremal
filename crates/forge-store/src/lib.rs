@@ -517,14 +517,16 @@ impl SqliteStore {
         let changed = self.conn.execute(
             "INSERT INTO action_grants
                 (id, actor, repository, max_class, kinds, expires_at_ms, rate_limit_count,
-                 rate_limit_window_ms, issued_by, created_at_ms)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
-             FROM automation_state WHERE singleton = 1 AND NOT stopped AND generation = ?11
+                 rate_limit_window_ms, issued_by, issued_by_role, created_at_ms,
+                 revoked_at_ms, revoked_by)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+             FROM automation_state WHERE singleton = 1 AND NOT stopped AND generation = ?14
              ON CONFLICT(id) DO UPDATE SET
                 actor = excluded.actor, repository = excluded.repository,
                 max_class = excluded.max_class, kinds = excluded.kinds,
                 expires_at_ms = excluded.expires_at_ms, rate_limit_count = excluded.rate_limit_count,
-                rate_limit_window_ms = excluded.rate_limit_window_ms, issued_by = excluded.issued_by",
+                rate_limit_window_ms = excluded.rate_limit_window_ms, issued_by = excluded.issued_by,
+                issued_by_role = excluded.issued_by_role",
             params![
                 grant.id,
                 grant.actor,
@@ -535,7 +537,10 @@ impl SqliteStore {
                 grant.rate_limit_count,
                 grant.rate_limit_window_ms,
                 grant.issued_by,
+                grant.issued_by_role,
                 grant.created_at_ms,
+                grant.revoked_at_ms,
+                grant.revoked_by,
                 generation
             ],
         )?;
@@ -543,6 +548,40 @@ impl SqliteStore {
             return Err(StoreError::AutomationStopped);
         }
         Ok(())
+    }
+
+    pub fn revoke_grant(
+        &mut self,
+        id: &str,
+        revoked_by: &str,
+        revoked_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        if revoked_by.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "revoked_by must not be empty".to_owned(),
+            ));
+        }
+        let changed = self.conn.execute(
+            "UPDATE action_grants
+                SET revoked_at_ms = ?1, revoked_by = ?2
+              WHERE id = ?3 AND revoked_at_ms IS NULL",
+            params![revoked_at_ms, revoked_by, id],
+        )?;
+        if changed == 1 {
+            return Ok(());
+        }
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM action_grants WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            Err(StoreError::InvalidInput(format!(
+                "grant {id} is already revoked"
+            )))
+        } else {
+            Err(StoreError::InvalidInput(format!("unknown grant {id}")))
+        }
     }
 
     pub fn get_grant(&self, id: &str) -> Result<Option<GrantRecord>, StoreError> {
@@ -734,7 +773,8 @@ const ACTION_SELECT: &str =
 
 const GRANT_SELECT: &str =
     "SELECT id, actor, repository, max_class, kinds, expires_at_ms, rate_limit_count,
-            rate_limit_window_ms, issued_by, created_at_ms FROM action_grants";
+            rate_limit_window_ms, issued_by, issued_by_role, created_at_ms,
+            revoked_at_ms, revoked_by FROM action_grants";
 
 fn read_view_meta(conn: &Connection) -> Result<Option<ViewMeta>, StoreError> {
     Ok(conn
@@ -778,7 +818,10 @@ fn grant_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GrantRecord> {
         rate_limit_count: row.get(6)?,
         rate_limit_window_ms: row.get(7)?,
         issued_by: row.get(8)?,
-        created_at_ms: row.get(9)?,
+        issued_by_role: row.get(9)?,
+        created_at_ms: row.get(10)?,
+        revoked_at_ms: row.get(11)?,
+        revoked_by: row.get(12)?,
     })
 }
 
@@ -1375,6 +1418,63 @@ mod tests {
         assert!(reader.integrity_check().unwrap());
 
         drop(reader);
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn revoke_grant_persists_metadata_rejects_invalid_and_survives_save_conflict() {
+        let db = temp_db("grant-revoke");
+        let mut store = SqliteStore::open(&db).unwrap();
+        let grant = GrantRecord {
+            id: "grant-1".to_owned(),
+            actor: "agent".to_owned(),
+            repository: "org/repo".to_owned(),
+            max_class: "A1".to_owned(),
+            kinds: "add_label".to_owned(),
+            expires_at_ms: 1_000,
+            rate_limit_count: 5,
+            rate_limit_window_ms: 60_000,
+            issued_by: "alice".to_owned(),
+            issued_by_role: "human".to_owned(),
+            created_at_ms: 100,
+            revoked_at_ms: None,
+            revoked_by: None,
+        };
+        store.save_grant(&grant).unwrap();
+
+        assert!(matches!(
+            store.revoke_grant("missing", "alice", 200),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.revoke_grant("grant-1", "   ", 200),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        store.revoke_grant("grant-1", "alice", 250).unwrap();
+        let loaded = store.get_grant("grant-1").unwrap().unwrap();
+        assert_eq!(loaded.issued_by_role, "human");
+        assert_eq!(loaded.revoked_at_ms, Some(250));
+        assert_eq!(loaded.revoked_by.as_deref(), Some("alice"));
+
+        assert!(matches!(
+            store.revoke_grant("grant-1", "bob", 300),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        // Conflict updates via save_grant must not clear revocation metadata.
+        let mut updated = grant.clone();
+        updated.expires_at_ms = 2_000;
+        updated.revoked_at_ms = None;
+        updated.revoked_by = None;
+        store.save_grant(&updated).unwrap();
+
+        let after_save = store.get_grant("grant-1").unwrap().unwrap();
+        assert_eq!(after_save.expires_at_ms, 2_000);
+        assert_eq!(after_save.revoked_at_ms, Some(250));
+        assert_eq!(after_save.revoked_by.as_deref(), Some("alice"));
+
         drop(store);
         cleanup(&db);
     }
