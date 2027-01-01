@@ -1,10 +1,13 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use forge_core::batch_rehearsal::{BreakageKind, CandidateCheckSpec, CandidateStatus};
+use forge_core::batch_rehearsal::{
+    BreakageKind, CandidateCheckSpec, CandidateMergeOutcome, CandidateStatus,
+};
 use forge_core::check_class::{
     CheckClass, CheckClassification, ClassChangeActor, ClassTransition, PairCheckObservation,
 };
@@ -570,5 +573,305 @@ fn grandchild_holding_output_pipe_does_not_hang_past_timeout() {
         Some(NotEvaluatedReason::TimedOut)
     );
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn git_ok_with_stdin(dir: &Path, args: &[&str], stdin_bytes: &[u8]) -> String {
+    let mut child = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn commit_tree_entries(
+    dir: &Path,
+    parent: Option<&str>,
+    entries: &[(&str, &str)],
+    message: &str,
+) -> String {
+    let mut tree_input = Vec::new();
+    for (name, content) in entries {
+        let blob_oid =
+            git_ok_with_stdin(dir, &["hash-object", "-w", "--stdin"], content.as_bytes());
+        tree_input.extend_from_slice(format!("100644 blob {blob_oid}\t").as_bytes());
+        tree_input.extend_from_slice(name.as_bytes());
+        tree_input.push(0);
+    }
+    let tree_oid = git_ok_with_stdin(dir, &["mktree", "-z"], &tree_input);
+
+    let mut args = vec!["commit-tree", &tree_oid];
+    if let Some(parent_oid) = parent {
+        args.push("-p");
+        args.push(parent_oid);
+    }
+    args.push("-m");
+    args.push(message);
+
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(&args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn preserves_non_ascii_and_edge_whitespace_conflict_paths_and_clean_merges() {
+    let root = temp_dir("nul-merge-tree");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    git_ok(&source, &["init", "--bare", "-b", "main"]);
+
+    let unicode_path = "café.txt";
+    let leading_space_path = " leading.txt";
+    let trailing_space_path = "trailing.txt ";
+    let clean_path = "clean.txt";
+
+    let trunk = commit_tree_entries(
+        &source,
+        None,
+        &[
+            (unicode_path, "base-unicode\n"),
+            (leading_space_path, "base-leading\n"),
+            (trailing_space_path, "base-trailing\n"),
+            (clean_path, "base-clean\n"),
+        ],
+        "initial trunk",
+    );
+    git_ok(&source, &["update-ref", "refs/heads/main", &trunk]);
+
+    let pr_clean = commit_tree_entries(
+        &source,
+        Some(&trunk),
+        &[
+            (unicode_path, "base-unicode\n"),
+            (leading_space_path, "base-leading\n"),
+            (trailing_space_path, "base-trailing\n"),
+            (clean_path, "updated-clean\n"),
+        ],
+        "clean update",
+    );
+    git_ok(&source, &["update-ref", "refs/heads/pr-clean", &pr_clean]);
+
+    let pr_unicode_left = commit_tree_entries(
+        &source,
+        Some(&trunk),
+        &[
+            (unicode_path, "left-unicode\n"),
+            (leading_space_path, "base-leading\n"),
+            (trailing_space_path, "base-trailing\n"),
+            (clean_path, "base-clean\n"),
+        ],
+        "unicode left",
+    );
+    git_ok(
+        &source,
+        &["update-ref", "refs/heads/pr-unicode-left", &pr_unicode_left],
+    );
+
+    let pr_unicode_right = commit_tree_entries(
+        &source,
+        Some(&trunk),
+        &[
+            (unicode_path, "right-unicode\n"),
+            (leading_space_path, "base-leading\n"),
+            (trailing_space_path, "base-trailing\n"),
+            (clean_path, "base-clean\n"),
+        ],
+        "unicode right",
+    );
+    git_ok(
+        &source,
+        &[
+            "update-ref",
+            "refs/heads/pr-unicode-right",
+            &pr_unicode_right,
+        ],
+    );
+
+    let pr_space_left = commit_tree_entries(
+        &source,
+        Some(&trunk),
+        &[
+            (unicode_path, "base-unicode\n"),
+            (leading_space_path, "left-leading\n"),
+            (trailing_space_path, "left-trailing\n"),
+            (clean_path, "base-clean\n"),
+        ],
+        "space left",
+    );
+    git_ok(
+        &source,
+        &["update-ref", "refs/heads/pr-space-left", &pr_space_left],
+    );
+
+    let pr_space_right = commit_tree_entries(
+        &source,
+        Some(&trunk),
+        &[
+            (unicode_path, "base-unicode\n"),
+            (leading_space_path, "right-leading\n"),
+            (trailing_space_path, "right-trailing\n"),
+            (clean_path, "base-clean\n"),
+        ],
+        "space right",
+    );
+    git_ok(
+        &source,
+        &["update-ref", "refs/heads/pr-space-right", &pr_space_right],
+    );
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "nul-merge-tree", &source).unwrap();
+
+    // 1. Clean cumulative merge across two disjoint changes (exercises exit-0 NUL parsing
+    //    and chaining commit-tree OIDs into the next merge-tree step).
+    let clean_report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 1,
+                    revision: pr_clean,
+                },
+                QueuedHead {
+                    change_id: 2,
+                    revision: pr_unicode_left.clone(),
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+    assert!(!clean_report.is_flagged());
+    assert!(clean_report.complete);
+    assert_eq!(clean_report.steps.len(), 2);
+    for step in &clean_report.steps {
+        assert_eq!(step.status, CandidateStatus::CleanTextMergeAndChecksPassed);
+        match &step.merge {
+            CandidateMergeOutcome::CleanTextMerge { tree_oid } => {
+                assert!(!tree_oid.is_empty());
+                assert!(!tree_oid.contains('\0'));
+            }
+            other => panic!("expected CleanTextMerge, got {other:?}"),
+        }
+    }
+
+    // 2. Non-ASCII filename conflict must report exact unquoted UTF-8 path.
+    let unicode_conflict = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 10,
+                    revision: pr_unicode_left,
+                },
+                QueuedHead {
+                    change_id: 11,
+                    revision: pr_unicode_right,
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+    assert!(unicode_conflict.is_flagged());
+    assert!(unicode_conflict.complete);
+    assert_eq!(unicode_conflict.steps.len(), 2);
+    assert_eq!(
+        unicode_conflict.steps[0].status,
+        CandidateStatus::CleanTextMergeAndChecksPassed
+    );
+    assert_eq!(
+        unicode_conflict.steps[1].status,
+        CandidateStatus::MergeConflict
+    );
+    assert_eq!(
+        unicode_conflict.steps[1].merge,
+        CandidateMergeOutcome::Conflict {
+            paths: vec![String::from(unicode_path)],
+        }
+    );
+    let unicode_breakage = unicode_conflict.first_breakage.as_ref().unwrap();
+    assert_eq!(unicode_breakage.position, 1);
+    assert_eq!(unicode_breakage.change_id, 11);
+    assert_eq!(
+        unicode_breakage.kind,
+        BreakageKind::MergeConflict {
+            paths: vec![String::from(unicode_path)],
+        }
+    );
+
+    // 3. Filenames with leading and trailing whitespace must not be trimmed.
+    let space_conflict = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 20,
+                    revision: pr_space_left,
+                },
+                QueuedHead {
+                    change_id: 21,
+                    revision: pr_space_right,
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+    assert!(space_conflict.is_flagged());
+    assert!(space_conflict.complete);
+    assert_eq!(space_conflict.steps.len(), 2);
+    assert_eq!(
+        space_conflict.steps[0].status,
+        CandidateStatus::CleanTextMergeAndChecksPassed
+    );
+    assert_eq!(
+        space_conflict.steps[1].status,
+        CandidateStatus::MergeConflict
+    );
+    let expected_space_paths = vec![
+        String::from(leading_space_path),
+        String::from(trailing_space_path),
+    ];
+    assert_eq!(
+        space_conflict.steps[1].merge,
+        CandidateMergeOutcome::Conflict {
+            paths: expected_space_paths.clone(),
+        }
+    );
+    let space_breakage = space_conflict.first_breakage.as_ref().unwrap();
+    assert_eq!(space_breakage.position, 1);
+    assert_eq!(space_breakage.change_id, 21);
+    assert_eq!(
+        space_breakage.kind,
+        BreakageKind::MergeConflict {
+            paths: expected_space_paths,
+        }
+    );
+
+    assert_eq!(fs::read_dir(mirror.scratch_dir()).unwrap().count(), 0);
     let _ = fs::remove_dir_all(&root);
 }
