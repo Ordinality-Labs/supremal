@@ -219,15 +219,30 @@ test("both token themes meet AA for all used foregrounds and component boundarie
   const themes = Array.from(tokens.matchAll(/:root\s*\{([^}]+)\}/g), ([, body]) =>
     Object.fromEntries(Array.from(body.matchAll(/--([\w-]+): #([\da-f]+);/g), ([, key, hex]) => [key, luminance(hex)])));
   assert.equal(themes.length, 2);
+  const backgrounds = ["page", "surface", "inset", "surface-positive", "surface-negative", "surface-caution", "surface-neutral"];
+  const foregrounds = ["text", "muted", "accent", "positive", "negative", "caution", "neutral"];
+  const borders = ["border", "border-subtle"];
   for (const [index, colors] of themes.entries()) {
     const ratio = (a, b) => (Math.max(colors[a], colors[b]) + .05) / (Math.min(colors[a], colors[b]) + .05);
-    for (const background of ["page", "surface", "inset"]) {
-      for (const foreground of ["text", "muted", "accent", "positive", "negative", "caution", "neutral"]) {
+    for (const background of backgrounds) {
+      assert.equal(typeof colors[background], "number", `theme ${index}: missing ${background}`);
+      for (const foreground of foregrounds) {
         assert.ok(ratio(foreground, background) >= 4.5, `theme ${index}: ${foreground} / ${background} = ${ratio(foreground, background)}`);
       }
-      assert.ok(ratio("border", background) >= 3, `theme ${index}: border / ${background} = ${ratio("border", background)}`);
+      for (const border of borders) {
+        assert.equal(typeof colors[border], "number", `theme ${index}: missing ${border}`);
+        assert.ok(ratio(border, background) >= 3, `theme ${index}: ${border} / ${background} = ${ratio(border, background)}`);
+      }
     }
   }
+  assert.match(tokens, /--scrim:/);
+  assert.match(tokens, /--space-half:/);
+  assert.match(tokens, /--corner-tight:/);
+  assert.match(css, /\.bidi-mark\s*\{[^}]*border-radius:\s*var\(--corner-tight\);[^}]*padding-inline:\s*var\(--space-1\);/);
+  assert.match(css, /#command-palette::backdrop\s*\{\s*background:\s*var\(--scrim\);\s*\}/);
+  assert.match(css, /#command-options\s*\{[^}]*padding:\s*var\(--space-1\);/);
+  assert.match(css, /\.diff-added,\s*\.diff-moved_to\s*\{[^}]*padding-inline-start:\s*var\(--space-half\);/);
+  assert.match(css, /\.diff-removed,\s*\.diff-moved_from\s*\{[^}]*padding-inline-start:\s*var\(--space-half\);/);
 });
 
 test("view landmarks, section headings, live regions and accessibility styles are present", () => {

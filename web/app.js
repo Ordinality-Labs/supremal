@@ -167,7 +167,7 @@ function renderTrunk(data, now = Date.now(), options) {
     ["account", safeText(row.account)], ["repository", safeText(row.repository)],
     ["reason", safeText(row.reason)], ["age", formatAge(row.age, now, options)],
   ];
-  const renderList = (key, rows, renderRow, empty) => `<section class="card" aria-labelledby="${key}-heading">${sectionHeading(key)}
+  const renderList = (key, rows, renderRow, empty) => `<section class="card list-card" aria-labelledby="${key}-heading">${sectionHeading(key)}
     ${rows.length ? `<ul class="rows" role="list">${rows.map(row => `<li>${renderRow(row)}</li>`).join("")}</ul>` : `<p class="muted">${t(empty)}</p>`}
     </section>`;
   return renderList("verdicts", data.checks, check => `
