@@ -71,11 +71,20 @@ jobs:
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
           echo "${GITLEAKS_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum -c -
           tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}" gitleaks
-      - name: Scan for secrets
+      - name: Scan source and history for secrets
         run: |
           set -euo pipefail
           "${RUNNER_TEMP}/gitleaks" dir --redact --exit-code 1 .
           "${RUNNER_TEMP}/gitleaks" git --redact --exit-code 1 --log-opts="HEAD" .
+      - name: Generate and scan seeded-secret canary artifacts
+        env:
+          SUP_CANARY_ARTIFACT_DIR: ${{ runner.temp }}/canary-artifacts
+        run: |
+          set -euo pipefail
+          rm -rf "${SUP_CANARY_ARTIFACT_DIR}"
+          cargo test --locked -p forge-cli --test canary_leakage -- --nocapture
+          test -d "${SUP_CANARY_ARTIFACT_DIR}"
+          "${RUNNER_TEMP}/gitleaks" dir --redact --exit-code 1 "${SUP_CANARY_ARTIFACT_DIR}"
 
   forgejo-gitea:
     name: Forgejo and Gitea integration

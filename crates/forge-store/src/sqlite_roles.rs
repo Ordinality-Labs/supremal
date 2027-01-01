@@ -8,7 +8,7 @@ use crate::roles::{
 };
 use crate::{
     DerivedRecord, NewAction, NewActionLogEntry, Observation, ObservationInput, RecordKind,
-    SqliteStore, StoreError, ViewMeta, automation,
+    SqliteStore, StoreError, ViewMeta, automation, redact_stored_text,
 };
 
 impl From<rusqlite::Error> for StoreError {
@@ -54,7 +54,8 @@ pub(super) fn upsert_derived(conn: &Connection, record: &DerivedRecord) -> Resul
          ON CONFLICT(id) DO UPDATE SET source_seq = excluded.source_seq, payload = excluded.payload",
         record.kind.table_name()
     );
-    conn.execute(&sql, params![record.id, record.source_seq, record.payload])?;
+    let payload = redact_stored_text(&record.payload);
+    conn.execute(&sql, params![record.id, record.source_seq, payload])?;
     Ok(())
 }
 
