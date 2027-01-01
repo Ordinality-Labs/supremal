@@ -14,8 +14,8 @@ use std::sync::atomic::Ordering;
 use forge_core::derived::{InvalidBudget, LooserCap, add_differences, check_looseness};
 
 use crate::{
-    GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, null_device, safe_git_command,
-    validate_safe_rev,
+    GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, WorktreeGuard, null_device,
+    safe_git_command, validate_safe_rev,
 };
 
 use self::config::{CONFIG_PATH, Config, RuleTools, is_config_path};
@@ -26,6 +26,29 @@ pub(crate) fn parse_diff_rules(bytes: &[u8]) -> Result<forge_core::derived::Deri
     Config::parse(bytes)
         .map(|config| config.files)
         .map_err(DerivedMergeError::InvalidConfig)
+}
+
+#[derive(Default)]
+pub(crate) struct DerivedConfig(Config);
+
+impl DerivedConfig {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.files.files.is_empty()
+    }
+
+    pub(crate) fn has_rule(&self, path: &str) -> bool {
+        self.0.files.rule_for(path).is_some()
+    }
+
+    pub(crate) fn has_regenerate_rule(&self) -> bool {
+        self.0.tools.values().any(|tools| tools.generator.is_some())
+    }
+}
+
+pub(crate) struct ResolvedDerivedCommit {
+    pub(crate) commit_oid: String,
+    pub(crate) tree_oid: String,
+    pub(crate) paths: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -135,29 +158,14 @@ impl ManagedMirror {
         self.resolve_derived_candidate(trusted_trunk, heads, false)
     }
 
-    pub(crate) fn resolve_derived_candidate(
+    pub(crate) fn load_derived_config(
         &self,
+        scratch_objects: &Path,
         trusted_trunk: &str,
-        heads: &[&str],
-        keep_empty_patch: bool,
-    ) -> Result<Option<DerivedPatch>> {
-        if heads.is_empty() {
-            return Ok(None);
-        }
-        let lease = self.open_disposable_lease()?;
-        lease.lock_shared()?;
-        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = self
-            .scratch_dir
-            .join(format!("derived-{}-{id}", std::process::id()));
-        fs::create_dir(&path)?;
-        let scratch = ScratchGuard {
-            path,
-            _lease: Some(lease),
-        };
+    ) -> Result<DerivedConfig> {
         let git = CandidateGit {
             mirror: &self.mirror_dir,
-            objects: &scratch.path,
+            objects: scratch_objects,
             alternate: self.mirror_dir.join("objects"),
         };
         let trunk = git.commit_oid(trusted_trunk)?;
@@ -167,6 +175,27 @@ impl ManagedMirror {
             }
             None => Config::default(),
         };
+        Ok(DerivedConfig(config))
+    }
+
+    pub(crate) fn resolve_derived_in_scratch(
+        &self,
+        scratch_objects: &Path,
+        trusted_tool_dir: Option<&Path>,
+        trusted_trunk: &str,
+        config: &DerivedConfig,
+        heads: &[&str],
+    ) -> Result<Option<ResolvedDerivedCommit>> {
+        if heads.is_empty() {
+            return Ok(None);
+        }
+        let git = CandidateGit {
+            mirror: &self.mirror_dir,
+            objects: scratch_objects,
+            alternate: self.mirror_dir.join("objects"),
+        };
+        let config = &config.0;
+        let trunk = git.commit_oid(trusted_trunk)?;
         let mut seen = BTreeSet::new();
         let mut tips = Vec::new();
         for &head in heads {
@@ -199,7 +228,7 @@ impl ManagedMirror {
         let mut previous = trunk.clone();
         let mut tree = String::new();
         for (index, (_, head)) in changes.iter().enumerate() {
-            let merge = git.merge(&previous, head, &config)?;
+            let merge = git.merge(&previous, head, config)?;
             affected.extend(merge.conflicts);
             tree = merge.tree;
             if index + 1 < changes.len() {
@@ -283,7 +312,15 @@ impl ManagedMirror {
         files.sort_by_key(|file| file.path);
 
         let candidate = self.create_worktree(&trunk)?;
-        let trusted = self.create_worktree(&trunk)?;
+        let owned_trusted = match trusted_tool_dir {
+            Some(_) => None,
+            None => Some(self.create_worktree(&trunk)?),
+        };
+        let trusted_path = trusted_tool_dir
+            .or_else(|| owned_trusted.as_ref().map(WorktreeGuard::path))
+            .expect("trusted tool directory");
+
+        let _ = fs::remove_file(git.index_path());
         git.checked_index(&["read-tree", &tree])?;
 
         for file in &files {
@@ -301,13 +338,7 @@ impl ManagedMirror {
         for file in &files {
             if let Some(generator) = &file.tools.generator {
                 let data = git
-                    .run_tool(
-                        generator,
-                        &trunk,
-                        trusted.path(),
-                        candidate.path(),
-                        file.path,
-                    )
+                    .run_tool(generator, &trunk, trusted_path, candidate.path(), file.path)
                     .map_err(|detail| DerivedMergeError::GeneratorFailed {
                         path: file.path.to_owned(),
                         detail,
@@ -328,7 +359,7 @@ impl ManagedMirror {
             git.run_tool(
                 &file.tools.check,
                 &trunk,
-                trusted.path(),
+                trusted_path,
                 candidate.path(),
                 file.path,
             )
@@ -338,6 +369,66 @@ impl ManagedMirror {
             })?;
             git.require_unchanged(candidate.path(), &tree)?;
         }
+        let _ = fs::remove_file(git.index_path());
+
+        let mut commit_args = vec![
+            "-c",
+            "user.name=Supremal",
+            "-c",
+            "user.email=supremal@localhost",
+            "-c",
+            "commit.gpgSign=false",
+            "commit-tree",
+            &tree,
+            "-p",
+            &trunk,
+        ];
+        for (_, head) in &changes {
+            commit_args.push("-p");
+            commit_args.push(head);
+        }
+        commit_args.extend(["-m", "Disposable derived candidate"]);
+        let commit_oid = git.text(&commit_args)?;
+
+        Ok(Some(ResolvedDerivedCommit {
+            commit_oid,
+            tree_oid: tree,
+            paths: files.iter().map(|file| file.path.to_owned()).collect(),
+        }))
+    }
+
+    pub(crate) fn resolve_derived_candidate(
+        &self,
+        trusted_trunk: &str,
+        heads: &[&str],
+        keep_empty_patch: bool,
+    ) -> Result<Option<DerivedPatch>> {
+        if heads.is_empty() {
+            return Ok(None);
+        }
+        let lease = self.open_disposable_lease()?;
+        lease.lock_shared()?;
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = self
+            .scratch_dir
+            .join(format!("derived-{}-{id}", std::process::id()));
+        fs::create_dir(&path)?;
+        let scratch = ScratchGuard {
+            path,
+            _lease: Some(lease),
+        };
+        let git = CandidateGit {
+            mirror: &self.mirror_dir,
+            objects: &scratch.path,
+            alternate: self.mirror_dir.join("objects"),
+        };
+        let trunk = git.commit_oid(trusted_trunk)?;
+        let config = self.load_derived_config(&scratch.path, &trunk)?;
+        let Some(resolved) =
+            self.resolve_derived_in_scratch(&scratch.path, None, &trunk, &config, heads)?
+        else {
+            return Ok(None);
+        };
 
         let patch = git.checked(
             None,
@@ -352,7 +443,7 @@ impl ManagedMirror {
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
                 &trunk,
-                &tree,
+                &resolved.tree_oid,
                 "--",
             ],
         )?;
@@ -361,7 +452,7 @@ impl ManagedMirror {
         }
         Ok(Some(DerivedPatch {
             trunk,
-            paths: files.iter().map(|file| file.path.to_owned()).collect(),
+            paths: resolved.paths,
             patch,
         }))
     }
@@ -624,10 +715,14 @@ impl CandidateGit<'_> {
         Ok(())
     }
 
+    fn index_path(&self) -> PathBuf {
+        self.objects.join("candidate-index")
+    }
+
     fn checked_index(&self, args: &[&str]) -> Result<Vec<u8>> {
         checked_output(
             self.command(None, args)
-                .env("GIT_INDEX_FILE", self.objects.join("candidate-index"))
+                .env("GIT_INDEX_FILE", self.index_path())
                 .output()?,
             args,
         )

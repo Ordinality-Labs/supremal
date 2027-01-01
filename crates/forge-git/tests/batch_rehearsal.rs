@@ -4,7 +4,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use forge_core::batch_rehearsal::{BreakageKind, CandidateCheckSpec, CandidateStatus};
+use forge_core::batch_rehearsal::{
+    BreakageKind, CandidateCheckSpec, CandidateMergeOutcome, CandidateStatus,
+};
 use forge_core::check_class::{
     CheckClass, CheckClassification, ClassChangeActor, ClassTransition, PairCheckObservation,
 };
@@ -568,6 +570,497 @@ fn grandchild_holding_output_pipe_does_not_hang_past_timeout() {
     assert_eq!(
         report_exit_zero.steps[0].checks[0].reason,
         Some(NotEvaluatedReason::TimedOut)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+const DERIVED_BASELINE_PATH: &str = "scripts/file-size-ratchet-baseline.json";
+
+const DERIVED_RATCHET_CHECK_PY: &str = r#"import json, pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+data = json.loads((tree / sys.argv[2]).read_text())
+limit = data["max_lines"]
+counts = {
+    p.name: len(p.read_text().splitlines())
+    for p in tree.glob("*.txt")
+}
+assert data["allowlist"] == {p: n for p, n in counts.items() if n > limit}, (data, counts)
+"#;
+
+fn large_file_body() -> String {
+    (1..=1000)
+        .map(|n| format!("line {n}\n"))
+        .collect::<String>()
+}
+
+fn write_ratchet_baseline(dir: &Path, lines: usize) {
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    let json = format!(
+        "{{\n  \"max_lines\": 500,\n  \"allowlist\": {{\n    \"large.txt\": {lines}\n  }}\n}}\n"
+    );
+    fs::write(dir.join(DERIVED_BASELINE_PATH), json).unwrap();
+}
+
+fn init_derived_ratchet_repo(dir: &Path) -> (String, String) {
+    git_ok(dir, &["init", "-b", "main"]);
+    git_ok(dir, &["config", "user.name", "Test"]);
+    git_ok(dir, &["config", "user.email", "test@example.invalid"]);
+
+    let base_text = large_file_body();
+    fs::write(dir.join("large.txt"), &base_text).unwrap();
+    fs::write(dir.join("other.txt"), "o1\n").unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("src").join("lib.rs"),
+        "pub fn val() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::write(
+        dir.join("scripts").join("check_ratchet.py"),
+        DERIVED_RATCHET_CHECK_PY,
+    )
+    .unwrap();
+    write_ratchet_baseline(dir, 1000);
+
+    let config = format!(
+        r#"{{
+  "derived_files": [
+    {{
+      "path": "{DERIVED_BASELINE_PATH}",
+      "rule": "add_differences",
+      "format": "file_size_ratchet",
+      "check": ["{py}", "{{tool}}/scripts/check_ratchet.py", "{{tree}}", "{{path}}"]
+    }}
+  ]
+}}
+"#,
+        py = python_exe()
+    );
+    fs::write(dir.join(".supremal.json"), config).unwrap();
+
+    git_ok(dir, &["add", "."]);
+    git_ok(dir, &["commit", "-m", "initial trunk with derived config"]);
+    let trunk = git_ok(dir, &["rev-parse", "HEAD"]);
+    (trunk, base_text)
+}
+
+fn derived_whole_tree_check() -> TrunkCheckCommand {
+    TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("file-size-ratchet"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        },
+        program: String::from(python_exe()),
+        args: vec![
+            String::from("{tool}/scripts/check_ratchet.py"),
+            String::from("{tree}"),
+            String::from(DERIVED_BASELINE_PATH),
+        ],
+        checker_paths: vec![String::from("scripts/check_ratchet.py")],
+        timeout: Duration::from_secs(15),
+        sandbox: None,
+    }
+}
+
+#[test]
+fn rehearses_conflicting_ratchet_baseline_in_either_order_and_continues_to_third_member() {
+    let root = temp_dir("derived-both-orders");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let (trunk, base_text) = init_derived_ratchet_repo(&source);
+
+    // Branch A adds 2 lines at the top of large.txt and updates baseline to 1002.
+    git_ok(&source, &["checkout", "-b", "branch-a", &trunk]);
+    fs::write(source.join("large.txt"), format!("a1\na2\n{base_text}")).unwrap();
+    write_ratchet_baseline(&source, 1002);
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "branch A"]);
+    let head_a = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Branch B adds 1 line at the bottom of large.txt and updates baseline to 1001.
+    git_ok(&source, &["checkout", "-b", "branch-b", &trunk]);
+    fs::write(source.join("large.txt"), format!("{base_text}b1\n")).unwrap();
+    write_ratchet_baseline(&source, 1001);
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "branch B"]);
+    let head_b = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Branch C is queued behind A and B and edits other.txt.
+    git_ok(&source, &["checkout", "-b", "branch-c", &trunk]);
+    fs::write(source.join("other.txt"), "o1\no2\n").unwrap();
+    git_ok(&source, &["add", "other.txt"]);
+    git_ok(&source, &["commit", "-m", "branch C"]);
+    let head_c = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "derived-orders", &source).unwrap();
+    let refs_before = git_ok(mirror.mirror_dir(), &["for-each-ref"]);
+
+    // Also include a second fast whole-tree check that asserts branch C is evaluated
+    // against the rebuilt 1003-line tree when present.
+    let checks = vec![
+        derived_whole_tree_check(),
+        TrunkCheckCommand {
+            spec: CandidateCheckSpec {
+                name: String::from("verify-third-sees-rebuilt"),
+                class: CheckClass::WholeTree,
+                fast: true,
+                requires_sandbox: false,
+            },
+            program: String::from(python_exe()),
+            args: vec![
+                String::from("-c"),
+                String::from(
+                    "import json, pathlib, sys; t = pathlib.Path(sys.argv[1]); \
+                     other = (t / 'other.txt').read_text(); \
+                     data = json.loads((t / 'scripts/file-size-ratchet-baseline.json').read_text()); \
+                     assert ('o2' not in other) or data['allowlist']['large.txt'] == 1003, (other, data)",
+                ),
+                String::from("{tree}"),
+            ],
+            checker_paths: Vec::new(),
+            timeout: Duration::from_secs(15),
+            sandbox: None,
+        },
+    ];
+
+    let orders = [
+        vec![
+            QueuedHead {
+                change_id: 1,
+                revision: head_a.clone(),
+            },
+            QueuedHead {
+                change_id: 2,
+                revision: head_b.clone(),
+            },
+            QueuedHead {
+                change_id: 3,
+                revision: head_c.clone(),
+            },
+        ],
+        vec![
+            QueuedHead {
+                change_id: 2,
+                revision: head_b,
+            },
+            QueuedHead {
+                change_id: 1,
+                revision: head_a,
+            },
+            QueuedHead {
+                change_id: 3,
+                revision: head_c,
+            },
+        ],
+    ];
+
+    for queue in orders {
+        let report = mirror.rehearse_next_batch(&trunk, &queue, &checks).unwrap();
+        assert!(report.complete, "expected complete rehearsal: {report:?}");
+        assert!(!report.is_flagged(), "unexpected breakage: {report:?}");
+        assert_eq!(report.covered_members, 3);
+        assert_eq!(report.total_members, 3);
+        assert!(matches!(
+            report.steps[0].merge,
+            CandidateMergeOutcome::CleanTextMerge { .. }
+        ));
+        assert!(matches!(
+            &report.steps[1].merge,
+            CandidateMergeOutcome::DerivedRebuilt { rebuilt_paths, .. }
+                if rebuilt_paths == &[DERIVED_BASELINE_PATH]
+        ));
+        assert!(matches!(
+            report.steps[2].merge,
+            CandidateMergeOutcome::CleanTextMerge { .. }
+        ));
+        for step in &report.steps {
+            assert_eq!(step.status, CandidateStatus::CleanTextMergeAndChecksPassed);
+            assert_eq!(step.checks.len(), 2);
+            assert!(step.checks.iter().all(|c| c.verdict == CheckVerdict::Pass));
+        }
+    }
+
+    // Mirror refs, source repo, scratch dir, and worktrees dir must remain untouched/clean.
+    assert_eq!(git_ok(mirror.mirror_dir(), &["for-each-ref"]), refs_before);
+    assert_eq!(git_ok(&source, &["rev-parse", "HEAD"]), trunk);
+    assert_eq!(git_ok(&source, &["status", "--porcelain"]), "");
+    assert_eq!(fs::read_dir(mirror.scratch_dir()).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(mirror.worktrees_dir()).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rehearsal_rejects_regenerated_cap_exceeding_looseness_budget() {
+    let root = temp_dir("derived-looseness-refused");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    git_ok(&source, &["init", "-b", "main"]);
+    git_ok(&source, &["config", "user.name", "Test"]);
+    git_ok(&source, &["config", "user.email", "test@example.invalid"]);
+    fs::write(source.join("caps.json"), "{\"a\": 10}\n").unwrap();
+    fs::write(source.join("src.txt"), "base\n").unwrap();
+    fs::create_dir_all(source.join("scripts")).unwrap();
+    // Generator tries to loosen cap "a" from 10 to 12 when no branch raised it.
+    fs::write(
+        source.join("scripts").join("gen.py"),
+        "import json; print(json.dumps({'a': 12}))\n",
+    )
+    .unwrap();
+    fs::write(
+        source.join("scripts").join("check.py"),
+        "import sys; sys.exit(0)\n",
+    )
+    .unwrap();
+    fs::write(
+        source.join(".supremal.json"),
+        format!(
+            r#"{{
+  "derived_files": [
+    {{
+      "path": "caps.json",
+      "rule": "regenerate",
+      "generate": ["{py}", "{{tool}}/scripts/gen.py", "{{tree}}"],
+      "check": ["{py}", "{{tool}}/scripts/check.py", "{{tree}}"]
+    }}
+  ]
+}}
+"#,
+            py = python_exe()
+        ),
+    )
+    .unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "trunk with regenerate rule"]);
+    let trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "pr-1", &trunk]);
+    fs::write(source.join("src.txt"), "base\nchange 1\n").unwrap();
+    git_ok(&source, &["add", "src.txt"]);
+    git_ok(&source, &["commit", "-m", "pr 1"]);
+    let pr_1 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "pr-2", &trunk]);
+    fs::write(source.join("other.txt"), "change 2\n").unwrap();
+    git_ok(&source, &["add", "other.txt"]);
+    git_ok(&source, &["commit", "-m", "pr 2"]);
+    let pr_2 = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "looseness", &source).unwrap();
+    let report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 10,
+                    revision: pr_1,
+                },
+                QueuedHead {
+                    change_id: 20,
+                    revision: pr_2,
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+
+    assert!(report.is_flagged());
+    assert!(!report.complete);
+    assert_eq!(report.covered_members, 1);
+    assert_eq!(report.total_members, 2);
+    assert!(matches!(
+        &report.steps[0].status,
+        CandidateStatus::DerivedResolutionFailed { path, reason }
+            if path == "caps.json" && reason.contains("caps exceed the budget")
+    ));
+    let breakage = report.first_breakage.as_ref().unwrap();
+    assert_eq!(breakage.position, 0);
+    assert_eq!(breakage.change_id, 10);
+    assert!(matches!(
+        &breakage.kind,
+        BreakageKind::DerivedResolutionFailed { path, reason }
+            if path == "caps.json" && reason.contains("caps exceed the budget")
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rehearsal_flags_derived_check_failure_and_halts_trailing_members() {
+    let root = temp_dir("derived-check-failed");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let (trunk, base_text) = init_derived_ratchet_repo(&source);
+
+    // Branch A adds 2 lines to large.txt but only bumps baseline by 1 (1001).
+    git_ok(&source, &["checkout", "-b", "branch-a", &trunk]);
+    fs::write(source.join("large.txt"), format!("a1\na2\n{base_text}")).unwrap();
+    write_ratchet_baseline(&source, 1001);
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "branch A undercounts"]);
+    let head_a = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Branch B adds 1 line and bumps baseline by 1 (1001) -> combined baseline is 1002
+    // while actual file has 1003 lines, so the derived per-rule check fails.
+    git_ok(&source, &["checkout", "-b", "branch-b", &trunk]);
+    fs::write(source.join("large.txt"), format!("{base_text}b1\n")).unwrap();
+    write_ratchet_baseline(&source, 1001);
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "branch B"]);
+    let head_b = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "branch-c", &trunk]);
+    fs::write(source.join("other.txt"), "o1\no2\n").unwrap();
+    git_ok(&source, &["add", "other.txt"]);
+    git_ok(&source, &["commit", "-m", "branch C"]);
+    let head_c = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "derived-check-fail", &source).unwrap();
+    let report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 1,
+                    revision: head_a,
+                },
+                QueuedHead {
+                    change_id: 2,
+                    revision: head_b,
+                },
+                QueuedHead {
+                    change_id: 3,
+                    revision: head_c,
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+
+    assert!(report.is_flagged());
+    assert!(!report.complete);
+    assert_eq!(report.covered_members, 2);
+    assert_eq!(report.total_members, 3);
+    assert!(matches!(
+        &report.steps[1].status,
+        CandidateStatus::DerivedResolutionFailed { path, reason }
+            if path == DERIVED_BASELINE_PATH && reason.contains("check failed")
+    ));
+    let breakage = report.first_breakage.as_ref().unwrap();
+    assert_eq!(breakage.position, 1);
+    assert_eq!(breakage.change_id, 2);
+    assert!(matches!(
+        &breakage.kind,
+        BreakageKind::DerivedResolutionFailed { path, .. }
+            if path == DERIVED_BASELINE_PATH
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rehearsal_halts_on_non_derived_source_conflict_and_ignores_queued_config_edits() {
+    let root = temp_dir("derived-source-conflict");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let (trunk, _) = init_derived_ratchet_repo(&source);
+
+    // Branch A edits src/lib.rs AND tries to add src/lib.rs to .supremal.json.
+    git_ok(&source, &["checkout", "-b", "branch-a", &trunk]);
+    fs::write(
+        source.join("src").join("lib.rs"),
+        "pub fn val() -> u32 { 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        source.join(".supremal.json"),
+        format!(
+            r#"{{
+  "derived_files": [
+    {{
+      "path": "src/lib.rs",
+      "rule": "add_differences",
+      "check": ["{py}", "{{tool}}/scripts/check_ratchet.py", "{{tree}}", "{{path}}"]
+    }}
+  ]
+}}
+"#,
+            py = python_exe()
+        ),
+    )
+    .unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "branch A"]);
+    let head_a = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Branch B edits src/lib.rs conflictingly.
+    git_ok(&source, &["checkout", "-b", "branch-b", &trunk]);
+    fs::write(
+        source.join("src").join("lib.rs"),
+        "pub fn val() -> u32 { 3 }\n",
+    )
+    .unwrap();
+    git_ok(&source, &["add", "src/lib.rs"]);
+    git_ok(&source, &["commit", "-m", "branch B"]);
+    let head_b = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "branch-c", &trunk]);
+    fs::write(source.join("other.txt"), "o1\no2\n").unwrap();
+    git_ok(&source, &["add", "other.txt"]);
+    git_ok(&source, &["commit", "-m", "branch C"]);
+    let head_c = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "source-conflict", &source).unwrap();
+    let report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 1,
+                    revision: head_a,
+                },
+                QueuedHead {
+                    change_id: 2,
+                    revision: head_b,
+                },
+                QueuedHead {
+                    change_id: 3,
+                    revision: head_c,
+                },
+            ],
+            &[derived_whole_tree_check()],
+        )
+        .unwrap();
+
+    assert!(report.is_flagged());
+    assert!(!report.complete);
+    assert_eq!(report.covered_members, 2);
+    assert_eq!(report.total_members, 3);
+    assert_eq!(report.steps[1].status, CandidateStatus::MergeConflict);
+    let breakage = report.first_breakage.as_ref().unwrap();
+    assert_eq!(breakage.position, 1);
+    assert_eq!(breakage.change_id, 2);
+    assert_eq!(
+        breakage.kind,
+        BreakageKind::MergeConflict {
+            paths: vec![String::from("src/lib.rs")],
+        }
     );
 
     let _ = fs::remove_dir_all(&root);

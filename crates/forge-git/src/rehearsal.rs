@@ -1,6 +1,6 @@
 //! Cumulative next-batch candidate rehearsal and trusted `{tool}`/`{tree}` check execution.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use forge_core::batch_rehearsal::{
 };
 use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 
+use crate::derived::DerivedMergeError;
 use crate::sandbox::{SandboxConfig, run_check_in_sandbox};
 use crate::{
     GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, remove_dir_force, run_git,
@@ -113,10 +114,21 @@ impl ManagedMirror {
         };
 
         let mirror_objects = self.mirror_dir.join("objects");
+        let derived_config = self
+            .load_derived_config(&scratch_objects, &trunk_oid)
+            .map_err(|err| match err {
+                DerivedMergeError::Git(git_err) => git_err,
+                other => GitError::InvalidArg(other.to_string()),
+            })?;
+        let trunk_tree_oid = if derived_config.has_regenerate_rule() {
+            Some(self.rev_parse(&format!("{trunk_oid}^{{tree}}"))?)
+        } else {
+            None
+        };
         let has_fast_whole_tree = checks
             .iter()
             .any(|c| c.spec.fast && c.spec.class.must_run_on_every_candidate());
-        if has_fast_whole_tree {
+        if has_fast_whole_tree || !derived_config.is_empty() {
             materialize_tree(
                 &self.mirror_dir,
                 &scratch_objects,
@@ -130,6 +142,23 @@ impl ManagedMirror {
         let checks_by_name: HashMap<&str, &TrunkCheckCommand> =
             checks.iter().map(|c| (c.spec.name.as_str(), c)).collect();
 
+        let head_oids: Vec<&str> = resolved_heads.iter().map(|(_, oid)| oid.as_str()).collect();
+        let head_derived_paths: Vec<Vec<String>> = if derived_config.is_empty() {
+            vec![Vec::new(); resolved_heads.len()]
+        } else {
+            let mut per_head = Vec::with_capacity(resolved_heads.len());
+            for (_, oid) in &resolved_heads {
+                let changed = self.changed_paths_from_trunk(&trunk_oid, oid)?;
+                let touched: Vec<String> = changed
+                    .into_iter()
+                    .filter(|p| derived_config.has_rule(p))
+                    .collect();
+                per_head.push(touched);
+            }
+            per_head
+        };
+        let mut derived_touch_counts: HashMap<&str, usize> = HashMap::new();
+        let mut merge_step_index = 0_usize;
         let mut merge_error: Option<GitError> = None;
         let mut check_error: Option<GitError> = None;
         let mut materialized_trees: HashMap<String, PathBuf> = HashMap::new();
@@ -140,9 +169,22 @@ impl ManagedMirror {
             &members,
             &specs,
             |base_commit, member| {
+                let pos = merge_step_index;
+                merge_step_index += 1;
+                let mut combines_multiple_derived_edits = false;
+                let unique_touched: HashSet<&str> =
+                    head_derived_paths[pos].iter().map(String::as_str).collect();
+                for path in unique_touched {
+                    let count = derived_touch_counts.entry(path).or_insert(0);
+                    *count += 1;
+                    if *count >= 2 {
+                        combines_multiple_derived_edits = true;
+                    }
+                }
                 if merge_error.is_some() {
                     return CandidateMergeOutcome::Conflict { paths: Vec::new() };
                 }
+                let cumulative_heads = &head_oids[..=pos];
                 match trial_merge_and_commit_in_scratch(
                     &self.mirror_dir,
                     &scratch_objects,
@@ -150,7 +192,55 @@ impl ManagedMirror {
                     base_commit,
                     &member.revision,
                 ) {
-                    Ok(outcome) => outcome,
+                    Ok(ScratchMerge::Clean {
+                        commit_oid,
+                        tree_oid,
+                    }) => {
+                        let needs_regenerate = derived_config.has_regenerate_rule()
+                            && trunk_tree_oid.as_deref() != Some(tree_oid.as_str());
+                        if !needs_regenerate && !combines_multiple_derived_edits {
+                            return CandidateMergeOutcome::CleanTextMerge {
+                                tree_oid: commit_oid,
+                            };
+                        }
+                        match self.resolve_derived_in_scratch(
+                            &scratch_objects,
+                            Some(&tool_dir),
+                            &trunk_oid,
+                            &derived_config,
+                            cumulative_heads,
+                        ) {
+                            Ok(Some(resolved)) => CandidateMergeOutcome::DerivedRebuilt {
+                                tree_oid: resolved.commit_oid,
+                                rebuilt_paths: resolved.paths,
+                            },
+                            Ok(None) => CandidateMergeOutcome::CleanTextMerge {
+                                tree_oid: commit_oid,
+                            },
+                            Err(err) => map_derived_error(err, &mut merge_error),
+                        }
+                    }
+                    Ok(ScratchMerge::Conflict { paths }) => {
+                        let derived_only =
+                            !paths.is_empty() && paths.iter().all(|p| derived_config.has_rule(p));
+                        if !derived_only {
+                            return CandidateMergeOutcome::Conflict { paths };
+                        }
+                        match self.resolve_derived_in_scratch(
+                            &scratch_objects,
+                            Some(&tool_dir),
+                            &trunk_oid,
+                            &derived_config,
+                            cumulative_heads,
+                        ) {
+                            Ok(Some(resolved)) => CandidateMergeOutcome::DerivedRebuilt {
+                                tree_oid: resolved.commit_oid,
+                                rebuilt_paths: resolved.paths,
+                            },
+                            Ok(None) => CandidateMergeOutcome::Conflict { paths },
+                            Err(err) => map_derived_error(err, &mut merge_error),
+                        }
+                    }
                     Err(err) => {
                         merge_error = Some(err);
                         CandidateMergeOutcome::Conflict { paths: Vec::new() }
@@ -294,13 +384,53 @@ impl ManagedMirror {
     }
 }
 
+enum ScratchMerge {
+    Clean {
+        commit_oid: String,
+        tree_oid: String,
+    },
+    Conflict {
+        paths: Vec<String>,
+    },
+}
+
+fn map_derived_error(
+    err: DerivedMergeError,
+    merge_error: &mut Option<GitError>,
+) -> CandidateMergeOutcome {
+    match err {
+        DerivedMergeError::Git(git_err) => {
+            *merge_error = Some(git_err);
+            CandidateMergeOutcome::Conflict { paths: Vec::new() }
+        }
+        DerivedMergeError::UnconfiguredConflict { path } => {
+            CandidateMergeOutcome::Conflict { paths: vec![path] }
+        }
+        DerivedMergeError::Refused { ref path, .. }
+        | DerivedMergeError::GeneratorFailed { ref path, .. }
+        | DerivedMergeError::CheckFailed { ref path, .. }
+        | DerivedMergeError::InvalidTable { ref path, .. }
+        | DerivedMergeError::InvalidBudget { ref path, .. } => {
+            let path = path.clone();
+            let reason = err.to_string();
+            CandidateMergeOutcome::DerivedFailed { path, reason }
+        }
+        DerivedMergeError::InvalidConfig(_)
+        | DerivedMergeError::UnsupportedConflict { .. }
+        | DerivedMergeError::UnsafeCandidate { .. } => CandidateMergeOutcome::DerivedFailed {
+            path: String::new(),
+            reason: err.to_string(),
+        },
+    }
+}
+
 fn trial_merge_and_commit_in_scratch(
     mirror_dir: &Path,
     scratch_objects: &Path,
     mirror_objects: &Path,
     base: &str,
     head: &str,
-) -> Result<CandidateMergeOutcome, GitError> {
+) -> Result<ScratchMerge, GitError> {
     let out = run_git(
         Some(mirror_dir),
         &[
@@ -308,6 +438,7 @@ fn trial_merge_and_commit_in_scratch(
             "--write-tree",
             "--name-only",
             "--no-messages",
+            "-z",
             base,
             head,
         ],
@@ -315,14 +446,14 @@ fn trial_merge_and_commit_in_scratch(
         false,
     )?;
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
     let code = out.status.code().unwrap_or(-1);
     match code {
         0 => {
-            let Some(tree_oid) = stdout
-                .lines()
+            let mut fields = out.stdout.split(|byte| *byte == 0);
+            let Some(tree_oid) = fields
                 .next()
-                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).trim().to_owned())
                 .filter(|s| !s.is_empty())
             else {
                 return Err(GitError::CommandFailed {
@@ -334,7 +465,7 @@ fn trial_merge_and_commit_in_scratch(
                 Some(mirror_dir),
                 &[
                     "commit-tree",
-                    tree_oid,
+                    &tree_oid,
                     "-p",
                     base,
                     "-p",
@@ -356,29 +487,26 @@ fn trial_merge_and_commit_in_scratch(
             let commit_out = commit_cmd.output()?;
             if !commit_out.status.success() {
                 return Err(GitError::CommandFailed {
-                    args: vec!["commit-tree".to_owned(), tree_oid.to_owned()],
+                    args: vec!["commit-tree".to_owned(), tree_oid],
                     stderr: String::from_utf8_lossy(&commit_out.stderr).into_owned(),
                 });
             }
             let commit_oid = String::from_utf8_lossy(&commit_out.stdout)
                 .trim()
                 .to_owned();
-            Ok(CandidateMergeOutcome::CleanTextMerge {
-                tree_oid: commit_oid,
+            Ok(ScratchMerge::Clean {
+                commit_oid,
+                tree_oid,
             })
         }
         1 => {
-            let mut lines = stdout.lines();
-            let _tree_oid = lines.next();
-            let mut paths = Vec::new();
-            for line in lines {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    break;
-                }
-                paths.push(trimmed.to_owned());
-            }
-            Ok(CandidateMergeOutcome::Conflict { paths })
+            let mut fields = out.stdout.split(|byte| *byte == 0);
+            let _tree_oid = fields.next();
+            let paths = fields
+                .take_while(|path| !path.is_empty())
+                .map(|path| String::from_utf8_lossy(path).into_owned())
+                .collect();
+            Ok(ScratchMerge::Conflict { paths })
         }
         _ => Err(GitError::CommandFailed {
             args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],

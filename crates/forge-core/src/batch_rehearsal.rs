@@ -35,7 +35,8 @@ pub struct CandidateCheckSpec {
 /// Outcome of merging the next queued change onto the accumulated candidate.
 ///
 /// Explicitly calls a merge success a `CleanTextMerge` (never "compatible",
-/// per Design §8).
+/// per Design §8), or `DerivedRebuilt` when configured derived-file rules were
+/// applied and verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CandidateMergeOutcome {
     CleanTextMerge {
@@ -43,8 +44,22 @@ pub enum CandidateMergeOutcome {
         /// step and as `{tree}` for whole-tree checks.
         tree_oid: String,
     },
+    /// Merged with configured derived-file rules applied and verified.
+    DerivedRebuilt {
+        /// Opaque handle (e.g. Git commit or tree OID) used as base for the next
+        /// step and as `{tree}` for whole-tree checks.
+        tree_oid: String,
+        /// Repository-relative derived paths rebuilt for this candidate.
+        rebuilt_paths: Vec<String>,
+    },
     Conflict {
         paths: Vec<String>,
+    },
+    /// Derived-file resolution failed (e.g. looseness budget refused, generator
+    /// failed, or per-rule derived check failed).
+    DerivedFailed {
+        path: String,
+        reason: String,
     },
 }
 
@@ -64,10 +79,14 @@ pub struct CandidateCheckOutcome {
 /// Overall status of one cumulative candidate step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CandidateStatus {
-    /// Clean text merge and every required fast whole-tree check passed.
+    /// Clean text merge (or verified derived rebuild) and every required fast
+    /// whole-tree check passed.
     CleanTextMergeAndChecksPassed,
     /// Text merge conflicted before checks could run.
     MergeConflict,
+    /// Derived-file resolution failed (refused looseness budget, generator
+    /// failure, or derived check failure) before whole-tree checks could run.
+    DerivedResolutionFailed { path: String, reason: String },
     /// Clean text merge, but at least one fast whole-tree check failed.
     CheckFailed { failing_checks: Vec<String> },
     /// Clean text merge, no failures, but at least one fast whole-tree check
@@ -91,6 +110,10 @@ pub struct CandidateStepResult {
 pub enum BreakageKind {
     MergeConflict {
         paths: Vec<String>,
+    },
+    DerivedResolutionFailed {
+        path: String,
+        reason: String,
     },
     CheckFailed {
         check: String,
@@ -189,7 +212,39 @@ where
                 }
                 break;
             }
-            CandidateMergeOutcome::CleanTextMerge { ref tree_oid } => {
+            CandidateMergeOutcome::DerivedFailed {
+                ref path,
+                ref reason,
+            } => {
+                if first_breakage.is_none() {
+                    first_breakage = Some(FirstBreakage {
+                        position,
+                        change_id: member.change_id,
+                        kind: BreakageKind::DerivedResolutionFailed {
+                            path: path.clone(),
+                            reason: reason.clone(),
+                        },
+                    });
+                }
+                let status = CandidateStatus::DerivedResolutionFailed {
+                    path: path.clone(),
+                    reason: reason.clone(),
+                };
+                steps.push(CandidateStepResult {
+                    position,
+                    added_change: member.change_id,
+                    included_changes: included_changes.clone(),
+                    merge,
+                    checks: Vec::new(),
+                    status,
+                });
+                // A refused budget or failed derived rebuild leaves whole-tree
+                // checks unevaluated and halts trailing members.
+                complete = false;
+                break;
+            }
+            CandidateMergeOutcome::CleanTextMerge { ref tree_oid }
+            | CandidateMergeOutcome::DerivedRebuilt { ref tree_oid, .. } => {
                 let candidate_tree = tree_oid.clone();
                 let mut check_outcomes = Vec::with_capacity(fast_whole_tree.len());
                 let mut failing_checks = Vec::new();
@@ -562,5 +617,127 @@ mod tests {
             Some(NotEvaluatedReason::SandboxUnavailable)
         );
         assert!(!report.complete);
+    }
+
+    #[test]
+    fn derived_rebuilt_candidate_runs_checks_and_advances_base() {
+        let queue = vec![member(1), member(2), member(3)];
+        let checks = vec![ratchet_spec()];
+        let mut seen_bases = Vec::new();
+        let mut checked_trees = Vec::new();
+
+        let report = rehearse_next_batch(
+            "trunk-0",
+            &queue,
+            &checks,
+            |base, m| {
+                seen_bases.push(String::from(base));
+                if m.change_id == 2 {
+                    CandidateMergeOutcome::DerivedRebuilt {
+                        tree_oid: format!("{base}+rebuilt-{}", m.change_id),
+                        rebuilt_paths: vec![String::from(
+                            "scripts/file-size-ratchet-baseline.json",
+                        )],
+                    }
+                } else {
+                    CandidateMergeOutcome::CleanTextMerge {
+                        tree_oid: format!("{base}+{}", m.change_id),
+                    }
+                }
+            },
+            |tree, spec, _| {
+                checked_trees.push(String::from(tree));
+                CandidateCheckOutcome {
+                    check: spec.name.clone(),
+                    class: spec.class,
+                    verdict: CheckVerdict::Pass,
+                    reason: None,
+                    used_trusted_trunk_tool: true,
+                    ran_in_sandbox: false,
+                    diagnostic: None,
+                }
+            },
+        );
+
+        assert!(report.complete);
+        assert!(!report.is_flagged());
+        assert_eq!(report.covered_members, 3);
+        assert_eq!(
+            seen_bases,
+            vec!["trunk-0", "trunk-0+1", "trunk-0+1+rebuilt-2"]
+        );
+        assert_eq!(
+            checked_trees,
+            vec!["trunk-0+1", "trunk-0+1+rebuilt-2", "trunk-0+1+rebuilt-2+3"]
+        );
+        assert_eq!(
+            report.steps[1].merge,
+            CandidateMergeOutcome::DerivedRebuilt {
+                tree_oid: String::from("trunk-0+1+rebuilt-2"),
+                rebuilt_paths: vec![String::from("scripts/file-size-ratchet-baseline.json")],
+            }
+        );
+        assert_eq!(
+            report.steps[1].status,
+            CandidateStatus::CleanTextMergeAndChecksPassed
+        );
+        assert_eq!(
+            report.steps[2].status,
+            CandidateStatus::CleanTextMergeAndChecksPassed
+        );
+    }
+
+    #[test]
+    fn derived_failure_flags_first_breakage_and_keeps_report_incomplete() {
+        let queue = vec![member(1), member(2)];
+        let checks = vec![ratchet_spec()];
+
+        let report = rehearse_next_batch(
+            "trunk-0",
+            &queue,
+            &checks,
+            |base, m| {
+                if m.change_id == 2 {
+                    CandidateMergeOutcome::DerivedFailed {
+                        path: String::from("caps.json"),
+                        reason: String::from("caps exceed the budget"),
+                    }
+                } else {
+                    CandidateMergeOutcome::CleanTextMerge {
+                        tree_oid: format!("{base}+{}", m.change_id),
+                    }
+                }
+            },
+            |_tree, spec, _| CandidateCheckOutcome {
+                check: spec.name.clone(),
+                class: spec.class,
+                verdict: CheckVerdict::Pass,
+                reason: None,
+                used_trusted_trunk_tool: true,
+                ran_in_sandbox: false,
+                diagnostic: None,
+            },
+        );
+
+        assert!(report.is_flagged());
+        assert!(!report.complete);
+        assert_eq!(report.covered_members, 2);
+        assert_eq!(
+            report.steps[1].status,
+            CandidateStatus::DerivedResolutionFailed {
+                path: String::from("caps.json"),
+                reason: String::from("caps exceed the budget"),
+            }
+        );
+        let breakage = report.first_breakage.as_ref().unwrap();
+        assert_eq!(breakage.position, 1);
+        assert_eq!(breakage.change_id, 2);
+        assert_eq!(
+            breakage.kind,
+            BreakageKind::DerivedResolutionFailed {
+                path: String::from("caps.json"),
+                reason: String::from("caps exceed the budget"),
+            }
+        );
     }
 }
