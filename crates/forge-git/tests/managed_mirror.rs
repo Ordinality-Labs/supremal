@@ -957,11 +957,11 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
         anon_envs.get("GIT_TERMINAL_PROMPT"),
         Some(&Some("0".to_owned()))
     );
-    assert_eq!(anon_envs.get("GH_TOKEN"), Some(&None));
-    assert_eq!(anon_envs.get("GITHUB_TOKEN"), Some(&None));
-    assert_eq!(anon_envs.get("GH_CONFIG_DIR"), Some(&None));
-    assert_eq!(anon_envs.get("GIT_ASKPASS"), Some(&None));
-    assert_eq!(anon_envs.get("SSH_ASKPASS"), Some(&None));
+    assert!(!anon_envs.contains_key("GH_TOKEN"));
+    assert!(!anon_envs.contains_key("GITHUB_TOKEN"));
+    assert!(!anon_envs.contains_key("GH_CONFIG_DIR"));
+    assert!(!anon_envs.contains_key("GIT_ASKPASS"));
+    assert!(!anon_envs.contains_key("SSH_ASKPASS"));
 
     // InheritEnv mode preserves allow_credentials=true behavior without enabling gh helper.
     let inherit = safe_git_command(None, &["fetch"], None, true);
@@ -969,8 +969,10 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
     assert!(inherit_args.contains(&"credential.helper=".to_owned()));
     assert!(!inherit_args.contains(&"credential.helper=!gh auth git-credential".to_owned()));
     let inherit_envs = env_map(&inherit);
-    assert!(!inherit_envs.contains_key("GH_TOKEN"));
-    assert!(!inherit_envs.contains_key("GITHUB_TOKEN"));
+    assert_eq!(
+        inherit_envs.get("GIT_CONFIG_NOSYSTEM"),
+        Some(&Some("1".to_owned()))
+    );
 
     // GhCli without explicit config_dir enables the gh credential helper and keeps hardening.
     let gh_default = safe_git_command_with_auth(
@@ -997,11 +999,10 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
         Some(&Some("1".to_owned()))
     );
     assert!(gh_default_envs.contains_key("GIT_CONFIG_GLOBAL"));
-    assert!(!gh_default_envs.contains_key("GH_CONFIG_DIR"));
-    assert_eq!(gh_default_envs.get("GIT_ASKPASS"), Some(&None));
-    assert_eq!(gh_default_envs.get("SSH_ASKPASS"), Some(&None));
+    assert!(!gh_default_envs.contains_key("GIT_ASKPASS"));
+    assert!(!gh_default_envs.contains_key("SSH_ASKPASS"));
 
-    // GhCli with explicit config_dir sets GH_CONFIG_DIR and clears ambient token overrides.
+    // GhCli with explicit config_dir sets GH_CONFIG_DIR and omits ambient token overrides.
     let acct_dir = PathBuf::from("/tmp/supremal-account-gh-config");
     let gh_scoped = safe_git_command_with_auth(
         None,
@@ -1018,8 +1019,86 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
             .and_then(|v| v.as_deref()),
         Some(OsStr::new(&acct_dir).to_string_lossy().as_ref())
     );
-    assert_eq!(gh_scoped_envs.get("GH_TOKEN"), Some(&None));
-    assert_eq!(gh_scoped_envs.get("GITHUB_TOKEN"), Some(&None));
-    assert_eq!(gh_scoped_envs.get("GIT_ASKPASS"), Some(&None));
-    assert_eq!(gh_scoped_envs.get("SSH_ASKPASS"), Some(&None));
+    assert!(!gh_scoped_envs.contains_key("GH_TOKEN"));
+    assert!(!gh_scoped_envs.contains_key("GITHUB_TOKEN"));
+    assert!(!gh_scoped_envs.contains_key("GIT_ASKPASS"));
+    assert!(!gh_scoped_envs.contains_key("SSH_ASKPASS"));
+}
+
+#[test]
+fn safe_git_command_strips_unallowlisted_secret_env_vars() {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    const SYNTHETIC_SECRETS: [(&str, &str); 5] = [
+        ("AWS_SECRET_ACCESS_KEY", "synthetic-aws-secret"),
+        ("SUP_GITLAB_REPORT_TOKEN", "synthetic-gitlab-token"),
+        ("GH_ENTERPRISE_TOKEN", "synthetic-ghe-token"),
+        ("GIT_SSH_COMMAND", "echo synthetic-ssh"),
+        ("SSLKEYLOGFILE", "/tmp/synthetic-sslkeylog"),
+    ];
+
+    let prior: Vec<(&str, Option<std::ffi::OsString>)> = SYNTHETIC_SECRETS
+        .iter()
+        .map(|&(k, _)| (k, std::env::var_os(k)))
+        .collect();
+    for &(k, v) in &SYNTHETIC_SECRETS {
+        // SAFETY: serialized by ENV_LOCK within this test binary.
+        unsafe { std::env::set_var(k, v) };
+    }
+
+    let python = ["python3", "python"]
+        .into_iter()
+        .find(|program| {
+            Command::new(program)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        })
+        .expect("python3 or python is required to inspect child env");
+    let alias_arg =
+        format!("alias.dumpenv=!{python} -c \"import os; print('\\n'.join(sorted(os.environ)))\"");
+
+    let check_child = |allow_credentials: bool| {
+        let output = safe_git_command(
+            None,
+            &["-c", &alias_arg, "dumpenv"],
+            None,
+            allow_credentials,
+        )
+        .output()
+        .expect("spawn git dumpenv");
+        assert!(
+            output.status.success(),
+            "git dumpenv failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let keys: BTreeSet<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .map(ToOwned::to_owned)
+            .collect();
+        for &(secret_key, _) in &SYNTHETIC_SECRETS {
+            assert!(
+                !keys.contains(secret_key),
+                "allow_credentials={allow_credentials} leaked {secret_key} into git child env: {keys:?}"
+            );
+        }
+    };
+
+    check_child(false);
+    check_child(true);
+
+    for (k, old) in prior {
+        // SAFETY: serialized by ENV_LOCK within this test binary.
+        unsafe {
+            match old {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
 }

@@ -8,6 +8,7 @@ pub mod ci_evidence;
 pub mod contract;
 mod credentials;
 pub use credentials::SystemSecretStore;
+mod curl_config;
 pub mod fixture;
 pub mod forgejo;
 pub mod github;

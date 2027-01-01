@@ -136,11 +136,8 @@ impl JujutsuAdapter {
                 "--at-operation=@",
                 "--config=ui.log-word-wrap=false",
             ])
-            .args(args)
-            .env_remove("GH_TOKEN")
-            .env_remove("GITHUB_TOKEN")
-            .env_remove("GIT_ASKPASS")
-            .env_remove("SSH_ASKPASS");
+            .args(args);
+        crate::apply_minimal_env(&mut command);
         let out = match self.budget {
             Some((started, timeout)) => timed_output(
                 &mut command,

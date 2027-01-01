@@ -238,7 +238,19 @@ fn start_queue_request(
     key: &str,
     timeout: &str,
 ) -> Result<std::process::Child, TransportError> {
-    let mut command = Command::new("curl");
+    start_queue_request_with_program("curl", method, url, version, body, key, timeout)
+}
+
+fn start_queue_request_with_program(
+    program: &str,
+    method: &str,
+    url: &str,
+    version: &str,
+    body: Option<&Value>,
+    key: &str,
+    timeout: &str,
+) -> Result<std::process::Child, TransportError> {
+    let mut command = Command::new(program);
     command
         .args([
             "--disable",
@@ -253,6 +265,7 @@ fn start_queue_request(
             "--config",
             "-",
         ])
+        .env_remove("SSLKEYLOGFILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -893,4 +906,73 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
         api_version: api_version.to_owned(),
         batches,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn start_queue_request_scrubs_sslkeylogfile_from_spawned_curl() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let prior = std::env::var_os("SSLKEYLOGFILE");
+        // SAFETY: serialized by ENV_LOCK within this test.
+        unsafe { std::env::set_var("SSLKEYLOGFILE", "/tmp/leaked-mergify-keylog") };
+
+        let dir =
+            std::env::temp_dir().join(format!("sup-mergify-curl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-curl");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+if [ "${SSLKEYLOGFILE+set}" = "set" ]; then
+  exit 99
+fi
+cat >/dev/null
+printf '{"ok":true}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let output = start_queue_request_with_program(
+            script.to_str().unwrap(),
+            "GET",
+            "https://api.mergify.com/v1/repos/org/repo/merge-queue/pause",
+            "2026-01-01",
+            None,
+            "test-mergify-key",
+            "5",
+        )
+        .and_then(|child| {
+            child
+                .wait_with_output()
+                .map_err(|_| TransportError::Failed("wait failed".to_owned()))
+        });
+
+        // SAFETY: serialized by ENV_LOCK within this test.
+        unsafe {
+            match prior {
+                Some(v) => std::env::set_var("SSLKEYLOGFILE", v),
+                None => std::env::remove_var("SSLKEYLOGFILE"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let output = output.expect("fake curl should run");
+        assert!(
+            output.status.success(),
+            "start_queue_request leaked SSLKEYLOGFILE (exit {:?})",
+            output.status.code()
+        );
+    }
 }

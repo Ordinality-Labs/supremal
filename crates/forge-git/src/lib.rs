@@ -652,6 +652,61 @@ fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
+/// Minimal cross-platform OS environment variables preserved after `env_clear()`.
+pub(crate) const MINIMAL_OS_ENV_ALLOWLIST: [&str; 8] = [
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+];
+
+/// Explicit credential and SSH agent environment variables allowed only when
+/// `allow_credentials` (`RemoteAuth::InheritEnv`) is requested.
+const CREDENTIAL_ENV_ALLOWLIST: [&str; 12] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_CONFIG_DIR",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "XDG_CONFIG_HOME",
+];
+
+/// User-home/config directory variables needed by `gh auth git-credential`.
+const GH_CONFIG_HOME_ALLOWLIST: [&str; 5] = [
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "XDG_CONFIG_HOME",
+];
+
+/// Ambient `gh` credential variables copied when `RemoteAuth::GhCli { config_dir: None }`.
+const GH_AMBIENT_CREDENTIAL_ALLOWLIST: [&str; 3] = ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"];
+
+/// Clear the child environment and copy only the minimal cross-platform OS allowlist.
+pub(crate) fn apply_minimal_env(cmd: &mut Command) {
+    cmd.env_clear();
+    copy_env_allowlist(cmd, &MINIMAL_OS_ENV_ALLOWLIST);
+}
+
+fn copy_env_allowlist(cmd: &mut Command, keys: &[&str]) {
+    for &key in keys {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+}
+
 /// Build a hardened `git` command with hooks, filters, external diff tools,
 /// fsmonitor, and submodule recursion disabled, and credentials stripped unless
 /// `allow_credentials` is true.
@@ -715,28 +770,23 @@ pub fn safe_git_command_with_auth(
     }
     cmd.args(args);
 
+    apply_minimal_env(&mut cmd);
+
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.env("GIT_CONFIG_GLOBAL", null_device());
     cmd.env("GIT_TERMINAL_PROMPT", "0");
-    cmd.env_remove("GIT_DIR");
-    cmd.env_remove("GIT_WORK_TREE");
 
     match auth {
-        RemoteAuth::Anonymous => {
-            cmd.env_remove("GH_TOKEN");
-            cmd.env_remove("GITHUB_TOKEN");
-            cmd.env_remove("GH_CONFIG_DIR");
-            cmd.env_remove("GIT_ASKPASS");
-            cmd.env_remove("SSH_ASKPASS");
+        RemoteAuth::Anonymous => {}
+        RemoteAuth::InheritEnv => {
+            copy_env_allowlist(&mut cmd, &CREDENTIAL_ENV_ALLOWLIST);
         }
-        RemoteAuth::InheritEnv => {}
         RemoteAuth::GhCli { config_dir } => {
-            cmd.env_remove("GIT_ASKPASS");
-            cmd.env_remove("SSH_ASKPASS");
+            copy_env_allowlist(&mut cmd, &GH_CONFIG_HOME_ALLOWLIST);
             if let Some(dir) = config_dir {
                 cmd.env("GH_CONFIG_DIR", dir);
-                cmd.env_remove("GH_TOKEN");
-                cmd.env_remove("GITHUB_TOKEN");
+            } else {
+                copy_env_allowlist(&mut cmd, &GH_AMBIENT_CREDENTIAL_ALLOWLIST);
             }
         }
     }

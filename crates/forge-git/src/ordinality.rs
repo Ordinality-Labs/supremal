@@ -101,11 +101,8 @@ impl OrdinalityAdapter {
             .current_dir(repo)
             .args(&self.prefix_args)
             .args(args)
-            .arg("--json")
-            .env_remove("GH_TOKEN")
-            .env_remove("GITHUB_TOKEN")
-            .env_remove("GIT_ASKPASS")
-            .env_remove("SSH_ASKPASS");
+            .arg("--json");
+        crate::apply_minimal_env(&mut command);
         let out = match self.budget {
             Some((started, timeout)) => timed_output(
                 &mut command,

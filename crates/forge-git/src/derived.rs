@@ -705,25 +705,8 @@ impl CandidateGit<'_> {
             }
         }
         let mut command = Command::new(program);
-        command
-            .current_dir(tool)
-            .args(args)
-            .env_clear()
-            .stdin(Stdio::null());
-        for key in [
-            "PATH",
-            "SYSTEMROOT",
-            "WINDIR",
-            "TEMP",
-            "TMP",
-            "TMPDIR",
-            "LANG",
-            "LC_ALL",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
+        command.current_dir(tool).args(args).stdin(Stdio::null());
+        crate::apply_minimal_env(&mut command);
         command
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("GIT_OBJECT_DIRECTORY", self.objects)

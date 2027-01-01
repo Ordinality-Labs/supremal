@@ -232,6 +232,7 @@ impl GhCliConfigTransport {
         for var in SCRUBBED_GH_ENV_VARS {
             cmd.env_remove(var);
         }
+        cmd.env_remove("SSLKEYLOGFILE");
         cmd.env("GH_CONFIG_DIR", &self.config.config_dir);
         cmd
     }
@@ -345,6 +346,7 @@ impl GhCliTransport {
             "GITHUB_ENTERPRISE_TOKEN",
             "GH_REPO",
             "GH_DEBUG",
+            "SSLKEYLOGFILE",
         ] {
             command.env_remove(var);
         }
@@ -2658,5 +2660,87 @@ esac
         );
         drop(store);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gh_transports_scrub_sslkeylogfile() {
+        let mut cmd = Command::new("gh");
+        GhCliTransport::scrub_environment(&mut cmd);
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "SSLKEYLOGFILE" && v.is_none())
+        );
+
+        let cfg = GhCliAccountConfig::github_com("/tmp/supremal-gh-ssl-test");
+        let cfg_transport = GhCliConfigTransport::new(cfg);
+        let cfg_cmd = cfg_transport.build_command();
+        assert!(
+            cfg_cmd
+                .get_envs()
+                .any(|(k, v)| k == "SSLKEYLOGFILE" && v.is_none())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_gh_processes_do_not_inherit_sslkeylogfile() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let prior = std::env::var_os("SSLKEYLOGFILE");
+        // SAFETY: serialized by ENV_LOCK within this test.
+        unsafe { std::env::set_var("SSLKEYLOGFILE", "/tmp/leaked-gh-keylog") };
+
+        let root =
+            std::env::temp_dir().join(format!("sup-gh-sslkeylog-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let fake_gh = root.join("fake-gh");
+        fs::write(
+            &fake_gh,
+            r#"#!/bin/sh
+set -eu
+if [ "${SSLKEYLOGFILE+set}" = "set" ]; then
+  exit 99
+fi
+printf '{"data":{}}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let profile = Profile::new(&root, "ssl-test").unwrap();
+        let account = AccountId::new("github", "github.com", "42").unwrap();
+        let mut transport = GhCliTransport::new(profile, account).unwrap();
+        transport.executable = fake_gh.clone();
+        let mut cmd = Command::new(&transport.executable);
+        transport.configure_token(&mut cmd, "test-token");
+        let status_transport = cmd.status().expect("spawn fake gh via GhCliTransport");
+
+        let mut cfg_transport =
+            GhCliConfigTransport::new(GhCliAccountConfig::github_com(root.join("gh-config")))
+                .with_gh_bin(&fake_gh);
+        let cfg_result = cfg_transport.execute("query { viewer { login } }");
+
+        // SAFETY: serialized by ENV_LOCK within this test.
+        unsafe {
+            match prior {
+                Some(v) => std::env::set_var("SSLKEYLOGFILE", v),
+                None => std::env::remove_var("SSLKEYLOGFILE"),
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(
+            status_transport.success(),
+            "GhCliTransport leaked SSLKEYLOGFILE to spawned gh process"
+        );
+        assert!(
+            cfg_result.is_ok(),
+            "GhCliConfigTransport leaked SSLKEYLOGFILE: {cfg_result:?}"
+        );
     }
 }

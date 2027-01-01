@@ -32,17 +32,22 @@ impl CurlGitLabTransport {
         }
         Ok(Self { token })
     }
-}
 
-impl GitLabHttpTransport for CurlGitLabTransport {
-    fn get(&mut self, url: &str) -> Result<GitLabHttpResponse, TransportError> {
-        let mut child = Command::new("curl")
+    fn build_request_command(
+        &self,
+        program: &str,
+        url: &str,
+    ) -> Result<(Command, String), TransportError> {
+        crate::curl_config::validate_url(url)?;
+        let proto = crate::curl_config::proto_for_url(url);
+        let mut command = Command::new(program);
+        command
             .args([
                 "--disable",
                 "--silent",
                 "--globoff",
                 "--proto",
-                "=http,https",
+                proto,
                 "--connect-timeout",
                 "5",
                 "--max-time",
@@ -53,12 +58,25 @@ impl GitLabHttpTransport for CurlGitLabTransport {
                 "-",
                 "--header",
                 "Accept: application/json",
-                "--url",
             ])
-            .arg(url)
+            .env_remove("SSLKEYLOGFILE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        let mut config = format!("url = {}\n", crate::curl_config::quoted(url));
+        if let Some(token) = &self.token {
+            config.push_str(&format!("header = \"Authorization: Bearer {token}\"\n"));
+        }
+        Ok((command, config))
+    }
+
+    fn get_with_program(
+        &mut self,
+        program: &str,
+        url: &str,
+    ) -> Result<GitLabHttpResponse, TransportError> {
+        let (mut command, config_body) = self.build_request_command(program, url)?;
+        let mut child = command
             .spawn()
             .map_err(|_| failed("could not start curl"))?;
         let config = (|| {
@@ -66,11 +84,9 @@ impl GitLabHttpTransport for CurlGitLabTransport {
                 .stdin
                 .take()
                 .ok_or_else(|| failed("missing curl stdin"))?;
-            if let Some(token) = &self.token {
-                writeln!(stdin, "header = \"Authorization: Bearer {token}\"")
-                    .map_err(|_| failed("could not configure curl request"))?;
-            }
-            Ok(())
+            stdin
+                .write_all(config_body.as_bytes())
+                .map_err(|_| failed("could not configure curl request"))
         })();
         let output = child
             .wait_with_output()
@@ -86,6 +102,12 @@ impl GitLabHttpTransport for CurlGitLabTransport {
         }
         config?;
         parse_response(&output.stdout)
+    }
+}
+
+impl GitLabHttpTransport for CurlGitLabTransport {
+    fn get(&mut self, url: &str) -> Result<GitLabHttpResponse, TransportError> {
+        self.get_with_program("curl", url)
     }
 }
 
@@ -174,5 +196,106 @@ mod tests {
         assert_eq!(linked.next_page.as_deref(), Some("2"));
         assert!(parse_response(b"unframed body").is_err());
         assert!(CurlGitLabTransport::new(Some("token\nurl = bad".into())).is_err());
+    }
+
+    #[test]
+    fn defaults_to_https_passes_url_via_stdin_and_rejects_bad_urls() {
+        let transport = CurlGitLabTransport::new(Some("glpat-test".into())).unwrap();
+        let (cmd, config) = transport
+            .build_request_command("curl", "https://gitlab.example.com/api/v4/projects")
+            .unwrap();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let proto_idx = args.iter().position(|a| a == "--proto").unwrap();
+        assert_eq!(args.get(proto_idx + 1).map(String::as_str), Some("=https"));
+        assert!(!args.iter().any(|a| a == "--url"));
+        assert!(!args.iter().any(|a| a.contains("gitlab.example.com")));
+        assert!(config.contains("url = \"https://gitlab.example.com/api/v4/projects\"\n"));
+        assert!(config.contains("header = \"Authorization: Bearer glpat-test\"\n"));
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "SSLKEYLOGFILE" && v.is_none())
+        );
+
+        let (non_loopback_http, _) = transport
+            .build_request_command("curl", "http://gitlab.example.com/api/v4/projects")
+            .unwrap();
+        let http_args: Vec<String> = non_loopback_http
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let idx = http_args.iter().position(|a| a == "--proto").unwrap();
+        assert_eq!(http_args.get(idx + 1).map(String::as_str), Some("=https"));
+
+        for bad_url in [
+            "https://gitlab.example.com/a\nheader = evil",
+            "https://gitlab.example.com/a\rb",
+            "https://gitlab.example.com/\"evil\"",
+            "https://gitlab.example.com/\x00",
+        ] {
+            assert!(transport.build_request_command("curl", bad_url).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_curl_process_has_no_sslkeylogfile_and_receives_url_on_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let prior = std::env::var_os("SSLKEYLOGFILE");
+        // SAFETY: serialized by ENV_LOCK within this test.
+        unsafe { std::env::set_var("SSLKEYLOGFILE", "/tmp/leaked-gitlab-keylog") };
+
+        let dir = std::env::temp_dir().join(format!("sup-gitlab-curl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-curl");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+if [ "${SSLKEYLOGFILE+set}" = "set" ]; then
+  exit 99
+fi
+for arg in "$@"; do
+  if [ "$arg" = "--url" ]; then
+    exit 98
+  fi
+done
+stdin_cfg=$(cat)
+case "$stdin_cfg" in
+  *'url = "https://gitlab.example.com/api/v4/version"'*) ;;
+  *) exit 97 ;;
+esac
+printf 'HTTP/1.1 200 OK\r\n\r\n{"version":"17.0"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut transport = CurlGitLabTransport::new(Some("glpat-test".into())).unwrap();
+        let res = transport.get_with_program(
+            script.to_str().unwrap(),
+            "https://gitlab.example.com/api/v4/version",
+        );
+
+        // SAFETY: serialized by ENV_LOCK within this test.
+        unsafe {
+            match prior {
+                Some(v) => std::env::set_var("SSLKEYLOGFILE", v),
+                None => std::env::remove_var("SSLKEYLOGFILE"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let response = res.expect("fake curl should succeed with scrubbed SSLKEYLOGFILE");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "{\"version\":\"17.0\"}");
     }
 }

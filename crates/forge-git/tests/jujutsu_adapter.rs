@@ -324,3 +324,48 @@ fn a_hung_trunk_lookup_is_not_treated_as_a_missing_trunk() {
         Err(VcsError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut
     ));
 }
+
+#[test]
+fn jujutsu_adapter_strips_unallowlisted_secret_env_vars() {
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    const SYNTHETIC_SECRETS: [(&str, &str); 5] = [
+        ("AWS_SECRET_ACCESS_KEY", "synthetic-aws-secret"),
+        ("SUP_GITLAB_REPORT_TOKEN", "synthetic-gitlab-token"),
+        ("GH_ENTERPRISE_TOKEN", "synthetic-ghe-token"),
+        ("GIT_SSH_COMMAND", "echo synthetic-ssh"),
+        ("SSLKEYLOGFILE", "/tmp/synthetic-sslkeylog"),
+    ];
+
+    let prior: Vec<(&str, Option<std::ffi::OsString>)> = SYNTHETIC_SECRETS
+        .iter()
+        .map(|&(k, _)| (k, std::env::var_os(k)))
+        .collect();
+    for &(k, v) in &SYNTHETIC_SECRETS {
+        // SAFETY: serialized by ENV_LOCK within this test binary.
+        unsafe { std::env::set_var(k, v) };
+    }
+
+    let repo = Repo::new();
+    let script = "import os, sys\nleaked = [k for k in ('AWS_SECRET_ACCESS_KEY','SUP_GITLAB_REPORT_TOKEN','GH_ENTERPRISE_TOKEN','GIT_SSH_COMMAND','SSLKEYLOGFILE') if k in os.environ]\nif leaked:\n    sys.stderr.write('leaked:' + ','.join(leaked))\n    sys.exit(1)\nprint(os.getcwd())\n";
+    let adapter = JujutsuAdapter::with_command(python(), ["-c", script]);
+    let result = adapter.probe(&repo.0);
+
+    for (k, old) in prior {
+        // SAFETY: serialized by ENV_LOCK within this test binary.
+        unsafe {
+            match old {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    assert!(
+        result.is_ok(),
+        "JujutsuAdapter leaked unallowlisted env vars: {result:?}"
+    );
+}

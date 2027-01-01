@@ -57,6 +57,17 @@ pub(crate) fn request(
     body: Option<&Value>,
     authorization: Option<&str>,
 ) -> Result<ForgejoHttpResponse, TransportError> {
+    request_with_program("curl", method, url, body, authorization)
+}
+
+fn build_request_command(
+    program: &str,
+    method: &str,
+    url: &str,
+    body: Option<&Value>,
+    authorization: Option<&str>,
+) -> Result<(Command, String), TransportError> {
+    crate::curl_config::validate_url(url)?;
     if authorization.is_some_and(|header| {
         !header
             .bytes()
@@ -64,13 +75,15 @@ pub(crate) fn request(
     }) {
         return Err(failed("invalid authorization header"));
     }
-    let mut child = Command::new("curl")
+    let proto = crate::curl_config::proto_for_url(url);
+    let mut command = Command::new(program);
+    command
         .args([
             "--disable",
             "--silent",
             "--globoff",
             "--proto",
-            "=http,https",
+            proto,
             "--connect-timeout",
             "5",
             "--max-time",
@@ -84,11 +97,33 @@ pub(crate) fn request(
             "--request",
         ])
         .arg(method)
-        .arg("--url")
-        .arg(url)
+        .env_remove("SSLKEYLOGFILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    let mut config = format!("url = {}\n", crate::curl_config::quoted(url));
+    if let Some(authorization) = authorization {
+        config.push_str(&format!("header = \"Authorization: {authorization}\"\n"));
+    }
+    if let Some(body) = body {
+        let body = body.to_string().replace('\\', "\\\\").replace('"', "\\\"");
+        config.push_str(&format!(
+            "header = \"Content-Type: application/json\"\ndata-binary = \"{body}\"\n"
+        ));
+    }
+    Ok((command, config))
+}
+
+fn request_with_program(
+    program: &str,
+    method: &str,
+    url: &str,
+    body: Option<&Value>,
+    authorization: Option<&str>,
+) -> Result<ForgejoHttpResponse, TransportError> {
+    let (mut command, config_body) =
+        build_request_command(program, method, url, body, authorization)?;
+    let mut child = command
         .spawn()
         .map_err(|_| failed("could not start curl"))?;
     let config_result = (|| {
@@ -96,20 +131,9 @@ pub(crate) fn request(
             .stdin
             .take()
             .ok_or_else(|| failed("missing curl stdin"))?;
-        let config_error = |_| failed("could not configure curl request");
-        if let Some(authorization) = authorization {
-            writeln!(config, "header = \"Authorization: {authorization}\"")
-                .map_err(config_error)?;
-        }
-        if let Some(body) = body {
-            let body = body.to_string().replace('\\', "\\\\").replace('"', "\\\"");
-            writeln!(
-                config,
-                "header = \"Content-Type: application/json\"\ndata-binary = \"{body}\""
-            )
-            .map_err(config_error)?;
-        }
-        Ok(())
+        config
+            .write_all(config_body.as_bytes())
+            .map_err(|_| failed("could not configure curl request"))
     })();
     let output = child
         .wait_with_output()
@@ -189,5 +213,121 @@ mod tests {
         for token in ["", "abc\nxyz", "abc\"xyz", "abc\\xyz", "abc xyz"] {
             assert!(CurlForgejoTransport::new(Some(token.to_owned())).is_err());
         }
+    }
+
+    #[test]
+    fn defaults_to_https_passes_url_via_stdin_and_rejects_bad_urls() {
+        let (cmd, config) = build_request_command(
+            "curl",
+            "GET",
+            "https://forgejo.example.com/api/v1/version",
+            None,
+            Some("token abc"),
+        )
+        .unwrap();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let proto_idx = args.iter().position(|a| a == "--proto").unwrap();
+        assert_eq!(args.get(proto_idx + 1).map(String::as_str), Some("=https"));
+        assert!(!args.iter().any(|a| a == "--url"));
+        assert!(!args.iter().any(|a| a.contains("forgejo.example.com")));
+        assert!(config.contains("url = \"https://forgejo.example.com/api/v1/version\"\n"));
+        assert!(config.contains("header = \"Authorization: token abc\"\n"));
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "SSLKEYLOGFILE" && v.is_none())
+        );
+
+        let (loopback_cmd, _) = build_request_command(
+            "curl",
+            "GET",
+            "http://127.0.0.1:3000/api/v1/version",
+            None,
+            None,
+        )
+        .unwrap();
+        let loopback_args: Vec<String> = loopback_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let idx = loopback_args.iter().position(|a| a == "--proto").unwrap();
+        assert_eq!(
+            loopback_args.get(idx + 1).map(String::as_str),
+            Some("=http,https")
+        );
+
+        for bad_url in [
+            "https://forgejo.example.com/a\nheader = evil",
+            "https://forgejo.example.com/a\rb",
+            "https://forgejo.example.com/\"evil\"",
+            "https://forgejo.example.com/\x00",
+        ] {
+            assert!(build_request_command("curl", "GET", bad_url, None, None).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_curl_process_has_no_sslkeylogfile_and_receives_url_on_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let prior = std::env::var_os("SSLKEYLOGFILE");
+        // SAFETY: serialized by ENV_LOCK within this test.
+        unsafe { std::env::set_var("SSLKEYLOGFILE", "/tmp/leaked-forgejo-keylog") };
+
+        let dir =
+            std::env::temp_dir().join(format!("sup-forgejo-curl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-curl");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+if [ "${SSLKEYLOGFILE+set}" = "set" ]; then
+  exit 99
+fi
+for arg in "$@"; do
+  if [ "$arg" = "--url" ]; then
+    exit 98
+  fi
+done
+stdin_cfg=$(cat)
+case "$stdin_cfg" in
+  *'url = "https://forgejo.example.com/api/v1/version"'*) ;;
+  *) exit 97 ;;
+esac
+printf 'HTTP/1.1 200 OK\r\n\r\n{"version":"10.0"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let res = request_with_program(
+            script.to_str().unwrap(),
+            "GET",
+            "https://forgejo.example.com/api/v1/version",
+            None,
+            Some("token abc"),
+        );
+
+        // SAFETY: serialized by ENV_LOCK within this test.
+        unsafe {
+            match prior {
+                Some(v) => std::env::set_var("SSLKEYLOGFILE", v),
+                None => std::env::remove_var("SSLKEYLOGFILE"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let response = res.expect("fake curl should succeed with scrubbed SSLKEYLOGFILE");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "{\"version\":\"10.0\"}");
     }
 }

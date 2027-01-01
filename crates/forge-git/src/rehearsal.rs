@@ -503,11 +503,8 @@ fn run_trusted_check(
         .current_dir(tool_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env_remove("GH_TOKEN")
-        .env_remove("GITHUB_TOKEN")
-        .env_remove("GIT_ASKPASS")
-        .env_remove("SSH_ASKPASS");
+        .stderr(Stdio::piped());
+    crate::apply_minimal_env(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -661,4 +658,88 @@ fn matches_any_checker_path(changed: &str, checker_paths: &[String]) -> bool {
             changed == pattern
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_core::check_class::CheckClass;
+    use std::sync::Mutex;
+
+    #[test]
+    fn run_trusted_check_strips_unallowlisted_secret_env_vars() {
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        const SYNTHETIC_SECRETS: [(&str, &str); 5] = [
+            ("AWS_SECRET_ACCESS_KEY", "synthetic-aws-secret"),
+            ("SUP_GITLAB_REPORT_TOKEN", "synthetic-gitlab-token"),
+            ("GH_ENTERPRISE_TOKEN", "synthetic-ghe-token"),
+            ("GIT_SSH_COMMAND", "echo synthetic-ssh"),
+            ("SSLKEYLOGFILE", "/tmp/synthetic-sslkeylog"),
+        ];
+
+        let prior: Vec<(&str, Option<std::ffi::OsString>)> = SYNTHETIC_SECRETS
+            .iter()
+            .map(|&(k, _)| (k, std::env::var_os(k)))
+            .collect();
+        for &(k, v) in &SYNTHETIC_SECRETS {
+            // SAFETY: serialized by ENV_LOCK within this test binary.
+            unsafe { std::env::set_var(k, v) };
+        }
+
+        let python = ["python3", "python"]
+            .into_iter()
+            .find(|program| {
+                Command::new(program)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+            })
+            .expect("python3 or python is required for run_trusted_check env test");
+
+        let root = std::env::temp_dir().join(format!("sup-rehearsal-env-{}", std::process::id()));
+        let tool_dir = root.join("tool");
+        let tree_dir = root.join("tree");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&tool_dir).unwrap();
+        fs::create_dir_all(&tree_dir).unwrap();
+
+        let cfg = TrunkCheckCommand {
+            spec: CandidateCheckSpec {
+                name: "env-check".to_owned(),
+                class: CheckClass::WholeTree,
+                fast: true,
+                requires_sandbox: false,
+            },
+            program: python.to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "import os, sys; leaked = [k for k in ('AWS_SECRET_ACCESS_KEY','SUP_GITLAB_REPORT_TOKEN','GH_ENTERPRISE_TOKEN','GIT_SSH_COMMAND','SSLKEYLOGFILE') if k in os.environ]; print(','.join(leaked)); sys.exit(1 if leaked else 0)".to_owned(),
+            ],
+            checker_paths: Vec::new(),
+            timeout: Duration::from_secs(10),
+            sandbox: None,
+        };
+
+        let outcome = run_trusted_check(&cfg, &tool_dir, &tree_dir);
+
+        for (k, old) in prior {
+            // SAFETY: serialized by ENV_LOCK within this test binary.
+            unsafe {
+                match old {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(
+            outcome.verdict,
+            CheckVerdict::Pass,
+            "run_trusted_check leaked env vars: {:?}",
+            outcome.diagnostic
+        );
+    }
 }
