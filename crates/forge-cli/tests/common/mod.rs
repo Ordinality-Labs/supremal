@@ -227,8 +227,7 @@ impl CheckoutGuard {
         collect_tree(&self.checkout, &self.checkout, &mut tree);
         tree.sort_by(|a, b| a.path.cmp(&b.path));
 
-        let head = self.git(&["rev-parse", "HEAD"]);
-        let branch = self.git(&["symbolic-ref", "--short", "HEAD"]);
+        let (head, branch) = self.read_head_and_branch();
         let global_config = fs::read(&self.global_config).unwrap();
 
         CheckoutSnapshot {
@@ -237,6 +236,35 @@ impl CheckoutGuard {
             branch,
             global_config,
         }
+    }
+
+    /// Reads `HEAD` OID and active branch directly from `.git/HEAD` and loose
+    /// refs when possible to avoid spawning two `git` subprocesses per
+    /// snapshot, falling back to `git` for packed refs or detached `HEAD`.
+    fn read_head_and_branch(&self) -> (String, String) {
+        let git_dir = self.checkout.join(".git");
+        if let Ok(head_contents) = fs::read_to_string(git_dir.join("HEAD")) {
+            let head_trimmed = head_contents.trim();
+            if let Some(ref_name) = head_trimmed.strip_prefix("ref: ") {
+                let mut ref_path = git_dir;
+                for component in ref_name.split('/') {
+                    ref_path.push(component);
+                }
+                if let Ok(oid) = fs::read_to_string(&ref_path) {
+                    let oid = oid.trim();
+                    if oid.len() >= 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        let branch = ref_name
+                            .strip_prefix("refs/heads/")
+                            .unwrap_or(ref_name)
+                            .to_owned();
+                        return (oid.to_owned(), branch);
+                    }
+                }
+            }
+        }
+        let head = self.git(&["rev-parse", "HEAD"]);
+        let branch = self.git(&["symbolic-ref", "--short", "HEAD"]);
+        (head, branch)
     }
 
     /// Verifies that the checkout, Unix modes, `HEAD`, active branch, and

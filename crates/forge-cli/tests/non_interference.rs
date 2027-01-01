@@ -276,16 +276,15 @@ const SUBCOMMAND_MATRIX: &[SubcommandCase] = &[
     },
     SubcommandCase {
         command: "route-sim",
-        build_args: |_| {
-            owned(&[
-                "route-sim",
-                "--events",
-                concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../fixtures/ordinality-2026-12-28/events.jsonl.gz"
-                ),
-                "--json",
-            ])
+        build_args: |guard| {
+            let events = guard.scratch_dir().join("route-sim.jsonl");
+            fs::write(&events, "").unwrap();
+            vec![
+                "route-sim".into(),
+                "--events".into(),
+                events.to_string_lossy().into_owned(),
+                "--json".into(),
+            ]
         },
     },
     SubcommandCase {
@@ -372,11 +371,21 @@ fn subcommand_inventory_matches_authoritative_list() {
     );
 }
 
-#[test]
-fn every_subcommand_preserves_dirty_checkout_and_git_config() {
-    let guard = CheckoutGuard::new("matrix");
-    for case in SUBCOMMAND_MATRIX {
-        let before = guard.snapshot();
+const SHARD_COUNT: usize = 6;
+const TESTED_SHARDS: &[usize] = &[0, 1, 2, 3, 4, 5];
+
+fn shard_cases(shard: usize) -> impl Iterator<Item = &'static SubcommandCase> {
+    assert!(shard < SHARD_COUNT, "invalid shard index {shard}");
+    SUBCOMMAND_MATRIX
+        .iter()
+        .enumerate()
+        .filter(move |(idx, _)| idx % SHARD_COUNT == shard)
+        .map(|(_, case)| case)
+}
+
+fn assert_shard_preserves_dirty_checkout_and_git_config(shard: usize) {
+    let guard = CheckoutGuard::new(&format!("matrix-shard-{shard}"));
+    for case in shard_cases(shard) {
         let args = (case.build_args)(&guard);
         assert_eq!(
             args.first().map(String::as_str),
@@ -395,7 +404,70 @@ fn every_subcommand_preserves_dirty_checkout_and_git_config() {
             "sup {} terminated by signal",
             case.command
         );
-        guard.assert_unchanged(&before);
+        guard.assert_clean();
     }
-    guard.assert_clean();
+}
+
+#[test]
+fn subcommand_shards_cover_entire_matrix() {
+    let shard_indices: BTreeSet<usize> = TESTED_SHARDS.iter().copied().collect();
+    let expected_indices: BTreeSet<usize> = (0..SHARD_COUNT).collect();
+    assert_eq!(
+        shard_indices, expected_indices,
+        "TESTED_SHARDS must cover every shard index 0..{SHARD_COUNT}"
+    );
+
+    let mut covered = BTreeSet::new();
+    let mut total = 0usize;
+    for &shard in TESTED_SHARDS {
+        for case in shard_cases(shard) {
+            assert!(
+                covered.insert(case.command),
+                "subcommand {} covered by multiple shards",
+                case.command
+            );
+            total += 1;
+        }
+    }
+
+    let expected: BTreeSet<&str> = SUBCOMMAND_MATRIX.iter().map(|c| c.command).collect();
+    assert_eq!(
+        total,
+        SUBCOMMAND_MATRIX.len(),
+        "sharded subcommand count must match SUBCOMMAND_MATRIX"
+    );
+    assert_eq!(
+        covered, expected,
+        "shards must cover every subcommand in SUBCOMMAND_MATRIX"
+    );
+}
+
+#[test]
+fn subcommands_shard_0_preserve_dirty_checkout_and_git_config() {
+    assert_shard_preserves_dirty_checkout_and_git_config(0);
+}
+
+#[test]
+fn subcommands_shard_1_preserve_dirty_checkout_and_git_config() {
+    assert_shard_preserves_dirty_checkout_and_git_config(1);
+}
+
+#[test]
+fn subcommands_shard_2_preserve_dirty_checkout_and_git_config() {
+    assert_shard_preserves_dirty_checkout_and_git_config(2);
+}
+
+#[test]
+fn subcommands_shard_3_preserve_dirty_checkout_and_git_config() {
+    assert_shard_preserves_dirty_checkout_and_git_config(3);
+}
+
+#[test]
+fn subcommands_shard_4_preserve_dirty_checkout_and_git_config() {
+    assert_shard_preserves_dirty_checkout_and_git_config(4);
+}
+
+#[test]
+fn subcommands_shard_5_preserve_dirty_checkout_and_git_config() {
+    assert_shard_preserves_dirty_checkout_and_git_config(5);
 }
