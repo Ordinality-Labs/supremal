@@ -7,8 +7,8 @@ use std::sync::atomic::Ordering;
 
 use forge_core::derived::DerivedFileConfig;
 use forge_core::diff::{
-    CommentAnchor, DEFAULT_MIN_MOVE_LINES, DiffLimits, FileChangeKind, FileDiff, FileKind,
-    ImageBlob, ReviewDiff, classify_file_kind, detect_moved_code, diff_since_last_review,
+    CommentAnchor, CommentSide, DEFAULT_MIN_MOVE_LINES, DiffLimits, FileChangeKind, FileDiff,
+    FileKind, ImageBlob, ReviewDiff, classify_file_kind, detect_moved_code, diff_since_last_review,
     parse_unified_diff, relocate_comments,
 };
 
@@ -34,7 +34,8 @@ pub fn compare_revisions(
     for file in &mut files {
         load_images(repo, &base, &head, file, limits)?;
     }
-    let contents = anchor_contents(repo, &head, anchors, &files, limits)?;
+    let base_contents = anchor_contents(repo, &base, anchors, CommentSide::Old, &[], limits)?;
+    let head_contents = anchor_contents(repo, &head, anchors, CommentSide::New, &files, limits)?;
     Ok(ReviewDiff {
         base_rev: base_rev.into(),
         head_rev: head_rev.into(),
@@ -43,7 +44,7 @@ pub fn compare_revisions(
         total_files: files.len(),
         total_additions: files.iter().map(|file| file.additions).sum(),
         total_deletions: files.iter().map(|file| file.deletions).sum(),
-        comments: relocate_comments(anchors, &files, &contents),
+        comments: relocate_comments(anchors, &[], &base_contents, &files, &head_contents),
         files,
     })
 }
@@ -177,9 +178,49 @@ pub fn compare_since_last_review(
     drop(scratch);
 
     if !anchors.is_empty() {
-        let rewrites = patch(repo, &old_head_id, &new_head_id, derived, limits)?;
-        let contents = anchor_contents(repo, &new_head_id, anchors, &rewrites, limits)?;
-        review.comments = relocate_comments(anchors, &rewrites, &contents);
+        let has_old = anchors.iter().any(|anchor| anchor.side == CommentSide::Old);
+        let has_new = anchors.iter().any(|anchor| anchor.side == CommentSide::New);
+        let base_rewrites = if has_old && old_base_id != new_base_id {
+            patch(repo, &old_base_id, &new_base_id, derived, limits)?
+        } else {
+            Vec::new()
+        };
+        let head_rewrites = if has_new && old_head_id != new_head_id {
+            patch(repo, &old_head_id, &new_head_id, derived, limits)?
+        } else {
+            Vec::new()
+        };
+        let base_contents = if has_old {
+            anchor_contents(
+                repo,
+                &new_base_id,
+                anchors,
+                CommentSide::Old,
+                &base_rewrites,
+                limits,
+            )?
+        } else {
+            BTreeMap::new()
+        };
+        let head_contents = if has_new {
+            anchor_contents(
+                repo,
+                &new_head_id,
+                anchors,
+                CommentSide::New,
+                &head_rewrites,
+                limits,
+            )?
+        } else {
+            BTreeMap::new()
+        };
+        review.comments = relocate_comments(
+            anchors,
+            &base_rewrites,
+            &base_contents,
+            &head_rewrites,
+            &head_contents,
+        );
     }
     Ok(review)
 }
@@ -681,11 +722,15 @@ fn base64(bytes: &[u8]) -> String {
 
 fn anchor_contents(
     repo: &Path,
-    head: &str,
+    revision: &str,
     anchors: &[CommentAnchor],
+    side: CommentSide,
     files: &[FileDiff],
     limits: &DiffLimits,
 ) -> Result<BTreeMap<String, Vec<String>>, DiffError> {
+    if !anchors.iter().any(|anchor| anchor.side == side) {
+        return Ok(BTreeMap::new());
+    }
     let renames: BTreeMap<_, _> = files
         .iter()
         .filter_map(|file| {
@@ -697,6 +742,7 @@ fn anchor_contents(
         .collect();
     let paths: BTreeSet<_> = anchors
         .iter()
+        .filter(|anchor| anchor.side == side)
         .map(|anchor| {
             renames
                 .get(anchor.path.as_str())
@@ -706,8 +752,8 @@ fn anchor_contents(
         .collect();
     let mut contents = BTreeMap::new();
     for path in paths {
-        if blob_size(repo, head, path)?.is_some_and(|size| size <= limits.max_file_bytes)
-            && let Ok(text) = String::from_utf8(show_blob(repo, head, path)?)
+        if blob_size(repo, revision, path)?.is_some_and(|size| size <= limits.max_file_bytes)
+            && let Ok(text) = String::from_utf8(show_blob(repo, revision, path)?)
         {
             let lines = text.split_terminator('\n').map(str::to_owned).collect();
             contents.insert(path.into(), lines);
@@ -723,7 +769,7 @@ mod tests {
     use std::process::Stdio;
     use std::sync::atomic::Ordering;
 
-    use forge_core::diff::{CommentPlacement, CommentSide, DiffLineKind, to_split_rows};
+    use forge_core::diff::{CommentPlacement, DiffLineKind, to_split_rows};
 
     use super::*;
     use crate::{NEXT_TEMP_ID, ScratchGuard};
@@ -1119,6 +1165,300 @@ mod tests {
         );
         repo.commit();
         assert!(matches!(placement(), CommentPlacement::Outdated { .. }));
+    }
+
+    #[test]
+    fn compare_revisions_relocates_old_side_anchors_against_base() {
+        let repo = Repo::new();
+        repo.put("edited.txt", "before\nremoved line\nafter\n");
+        repo.put("deleted.txt", "top\ngone line\nbottom\n");
+        let base = repo.commit();
+        repo.put("edited.txt", "before\nreplacement line\nafter\n");
+        repo.git(&["rm", "deleted.txt"]);
+        let head = repo.commit();
+
+        let anchors = [
+            CommentAnchor {
+                id: "old-removed".into(),
+                author: "Reviewer".into(),
+                body: "Why remove this?".into(),
+                path: "edited.txt".into(),
+                revision: base.clone(),
+                side: CommentSide::Old,
+                line: 2,
+                target_line: "removed line".into(),
+                context_before: vec!["before".into()],
+                context_after: vec!["after".into()],
+            },
+            CommentAnchor {
+                id: "old-deleted-file".into(),
+                author: "Reviewer".into(),
+                body: "Still in base".into(),
+                path: "deleted.txt".into(),
+                revision: base.clone(),
+                side: CommentSide::Old,
+                line: 2,
+                target_line: "gone line".into(),
+                context_before: vec!["top".into()],
+                context_after: vec!["bottom".into()],
+            },
+            CommentAnchor {
+                id: "new-deleted-file".into(),
+                author: "Reviewer".into(),
+                body: "Gone in head".into(),
+                path: "deleted.txt".into(),
+                revision: head.clone(),
+                side: CommentSide::New,
+                line: 2,
+                target_line: "gone line".into(),
+                context_before: vec!["top".into()],
+                context_after: vec!["bottom".into()],
+            },
+        ];
+
+        let review = compare_revisions(
+            &repo.0.path,
+            &base,
+            &head,
+            &DerivedFileConfig::default(),
+            &DiffLimits::default(),
+            &anchors,
+        )
+        .unwrap();
+
+        assert_eq!(
+            review.comments[0].placement,
+            CommentPlacement::Current {
+                path: "edited.txt".into(),
+                line: 2,
+                side: CommentSide::Old,
+            }
+        );
+        assert_eq!(
+            review.comments[1].placement,
+            CommentPlacement::Current {
+                path: "deleted.txt".into(),
+                line: 2,
+                side: CommentSide::Old,
+            }
+        );
+        assert_eq!(
+            review.comments[2].placement,
+            CommentPlacement::Outdated {
+                original_path: "deleted.txt".into(),
+                original_revision: head,
+                original_line: 2,
+                reason: "file deleted or unavailable".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn compare_since_last_review_relocates_old_and_new_anchors_across_base_shifts_and_renames() {
+        let repo = Repo::new();
+        repo.put(
+            "shared.txt",
+            "before\ntarget\nafter\nlong stable content for rename detection\n",
+        );
+        repo.put(
+            "removed.txt",
+            "keep-1\nkeep-2\nold-only\nkeep-3\nlong stable content for rename detection\n",
+        );
+        let old_base = repo.commit();
+
+        repo.git(&["checkout", "-b", "review"]);
+        // Head shifts the block far down in shared.txt and removes old-only from removed.txt.
+        repo.put(
+            "shared.txt",
+            concat!(
+                "h1\nh2\nh3\nh4\nh5\nh6\nh7\nh8\nh9\nh10\n",
+                "before\ntarget\nafter\nlong stable content for rename detection\n",
+            ),
+        );
+        repo.put(
+            "removed.txt",
+            "keep-1\nkeep-2\nkeep-3\nlong stable content for rename detection\n",
+        );
+        let old_head = repo.commit();
+
+        // Advance main: shift shared.txt by 3 lines and rename removed.txt -> renamed-base.txt.
+        repo.git(&["checkout", "main"]);
+        repo.put(
+            "shared.txt",
+            "b1\nb2\nb3\nbefore\ntarget\nafter\nlong stable content for rename detection\n",
+        );
+        repo.git(&["mv", "removed.txt", "renamed-base.txt"]);
+        let new_base = repo.commit();
+
+        // Rebase review branch onto main.
+        repo.git(&["checkout", "review"]);
+        repo.put(
+            "shared.txt",
+            concat!(
+                "b1\nb2\nb3\n",
+                "h1\nh2\nh3\nh4\nh5\nh6\nh7\nh8\nh9\nh10\n",
+                "before\ntarget\nafter\nlong stable content for rename detection\n",
+            ),
+        );
+        repo.git(&["rm", "-f", "removed.txt"]);
+        repo.put(
+            "renamed-base.txt",
+            "keep-1\nkeep-2\nkeep-3\nlong stable content for rename detection\n",
+        );
+        let new_head = repo.commit();
+
+        let anchors = [
+            CommentAnchor {
+                id: "old-shifted".into(),
+                author: "Reviewer".into(),
+                body: "Base line".into(),
+                path: "shared.txt".into(),
+                revision: old_base.clone(),
+                side: CommentSide::Old,
+                line: 2,
+                target_line: "target".into(),
+                context_before: vec!["before".into()],
+                context_after: vec!["after".into()],
+            },
+            CommentAnchor {
+                id: "new-shifted".into(),
+                author: "Reviewer".into(),
+                body: "Head line".into(),
+                path: "shared.txt".into(),
+                revision: old_head.clone(),
+                side: CommentSide::New,
+                line: 12,
+                target_line: "target".into(),
+                context_before: vec!["before".into()],
+                context_after: vec!["after".into()],
+            },
+            CommentAnchor {
+                id: "old-base-renamed".into(),
+                author: "Reviewer".into(),
+                body: "Deleted in head, renamed in base".into(),
+                path: "removed.txt".into(),
+                revision: old_base.clone(),
+                side: CommentSide::Old,
+                line: 3,
+                target_line: "old-only".into(),
+                context_before: vec!["keep-2".into()],
+                context_after: vec!["keep-3".into()],
+            },
+        ];
+
+        let review = compare_since_last_review(
+            &repo.0.path,
+            &old_base,
+            &old_head,
+            &new_base,
+            &new_head,
+            &DerivedFileConfig::default(),
+            &DiffLimits::default(),
+            &anchors,
+        )
+        .unwrap();
+
+        assert_eq!(
+            review.comments[0].placement,
+            CommentPlacement::Current {
+                path: "shared.txt".into(),
+                line: 5,
+                side: CommentSide::Old,
+            }
+        );
+        assert_eq!(
+            review.comments[1].placement,
+            CommentPlacement::Current {
+                path: "shared.txt".into(),
+                line: 15,
+                side: CommentSide::New,
+            }
+        );
+        assert_eq!(
+            review.comments[2].placement,
+            CommentPlacement::Current {
+                path: "renamed-base.txt".into(),
+                line: 3,
+                side: CommentSide::Old,
+            }
+        );
+
+        // If base modifies or deletes the file in old_base..new_base, Old anchors become Outdated.
+        repo.git(&["checkout", "main"]);
+        repo.put(
+            "shared.txt",
+            "b1\nb2\nb3\nbefore\nmodified-in-base\nafter\nlong stable content for rename detection\n",
+        );
+        repo.git(&["rm", "renamed-base.txt"]);
+        let modified_base = repo.commit();
+
+        let outdated_review = compare_since_last_review(
+            &repo.0.path,
+            &old_base,
+            &old_head,
+            &modified_base,
+            &new_head,
+            &DerivedFileConfig::default(),
+            &DiffLimits::default(),
+            &anchors,
+        )
+        .unwrap();
+
+        assert_eq!(
+            outdated_review.comments[0].placement,
+            CommentPlacement::Outdated {
+                original_path: "shared.txt".into(),
+                original_revision: old_base.clone(),
+                original_line: 2,
+                reason: "target line or surrounding context changed".into(),
+            }
+        );
+        assert_eq!(
+            outdated_review.comments[1].placement,
+            CommentPlacement::Current {
+                path: "shared.txt".into(),
+                line: 15,
+                side: CommentSide::New,
+            }
+        );
+        assert_eq!(
+            outdated_review.comments[2].placement,
+            CommentPlacement::Outdated {
+                original_path: "removed.txt".into(),
+                original_revision: old_base.clone(),
+                original_line: 3,
+                reason: "file deleted or unavailable".into(),
+            }
+        );
+
+        // When old_base == new_base, Old anchors still relocate against base without base rewrites.
+        let same_base_review = compare_since_last_review(
+            &repo.0.path,
+            &old_base,
+            &old_head,
+            &old_base,
+            &new_head,
+            &DerivedFileConfig::default(),
+            &DiffLimits::default(),
+            &anchors,
+        )
+        .unwrap();
+        assert_eq!(
+            same_base_review.comments[0].placement,
+            CommentPlacement::Current {
+                path: "shared.txt".into(),
+                line: 2,
+                side: CommentSide::Old,
+            }
+        );
+        assert_eq!(
+            same_base_review.comments[2].placement,
+            CommentPlacement::Current {
+                path: "removed.txt".into(),
+                line: 3,
+                side: CommentSide::Old,
+            }
+        );
     }
 
     #[test]
