@@ -139,6 +139,7 @@ fn main() -> ExitCode {
     let mut json = false;
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
+    let mut db: Option<&str> = None;
     let mut input = None;
     let mut events = None;
     let mut html = None;
@@ -213,6 +214,21 @@ fn main() -> ExitCode {
                 }
                 i += 1;
             }
+            "--db" => {
+                if command != "next" {
+                    eprintln!("--db is only supported by next");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                let Some(val) = rest
+                    .get(i + 1)
+                    .filter(|val| !val.is_empty() && !val.starts_with('-'))
+                else {
+                    eprintln!("Missing value for --db");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                db = Some(val.as_str());
+                i += 1;
+            }
             other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
             other if other.starts_with('-') && command == "rehearse" => return rehearse::usage(),
             other if other.starts_with('-') => {
@@ -235,7 +251,7 @@ fn main() -> ExitCode {
     match command {
         "init" => cmd_init(json),
         "trunk" => cmd_trunk(json, fail_on_broken),
-        "next" => cmd_next(json, limit),
+        "next" => cmd_next(json, limit, db),
         "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
         "why" => cmd_why(json, &positional),
         "incident" => cmd_incident(json),
@@ -313,8 +329,52 @@ fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
     })
 }
 
-fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
-    let response = views::next(limit);
+fn cmd_next(json: bool, limit: Option<usize>, db: Option<&str>) -> ExitCode {
+    let response = if let Some(path) = db {
+        match SqliteStore::open_readonly(path)
+            .and_then(|store| views::next_from_store(&store, limit))
+        {
+            Ok(response) => response,
+            Err(err) => {
+                let message = redact_secrets(&err.to_string());
+                if json {
+                    emit_json(
+                        "next",
+                        false,
+                        &serde_json::json!({"error": message}).to_string(),
+                    );
+                } else {
+                    eprintln!("Error: {message}");
+                }
+                return ExitCode::from(EXIT_UNREADABLE);
+            }
+        }
+    } else {
+        let default_path = SqliteStore::configured_path()
+            .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_STORE_PATH));
+        if default_path.exists() {
+            match SqliteStore::open_readonly(&default_path)
+                .and_then(|store| views::next_from_store(&store, limit))
+            {
+                Ok(response) => response,
+                Err(err) => {
+                    let message = redact_secrets(&err.to_string());
+                    if json {
+                        emit_json(
+                            "next",
+                            false,
+                            &serde_json::json!({"error": message}).to_string(),
+                        );
+                    } else {
+                        eprintln!("Error: {message}");
+                    }
+                    return ExitCode::from(EXIT_UNREADABLE);
+                }
+            }
+        } else {
+            views::next(limit)
+        }
+    };
     let data = &response["data"];
     if json {
         println!("{response}");

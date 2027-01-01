@@ -6,6 +6,7 @@ members = [
     "crates/forge-connect",
     "crates/forge-server",
     "crates/forge-cli",
+    "crates/sup-bench",
 ]
 resolver = "3"
 

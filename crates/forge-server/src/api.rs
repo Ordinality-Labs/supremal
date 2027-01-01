@@ -312,7 +312,10 @@ fn reply(
     };
     let value = match route {
         Trunk => views::trunk(),
-        Next => views::next(page.map(|page| page.limit)),
+        Next => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            views::next_from_store(&store, page.map(|page| page.limit)).map_err(Fault::store)?
+        }
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
         Incidents => views::incidents(),
         Doctor => views::doctor(

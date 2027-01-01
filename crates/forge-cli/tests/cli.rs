@@ -811,13 +811,95 @@ fn suggest_order_rejects_bad_arguments_and_unreadable_or_invalid_input() {
 
 #[test]
 fn next_json_completes_under_200ms() {
+    use forge_store::{DerivedRecord, ObservationInput, RecordKind, SqliteStore, sha256_hex};
+
+    let dir = std::env::temp_dir().join(format!("sup-cli-next-200-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("supremal.db");
+    {
+        let mut store = SqliteStore::open(&db_path).unwrap();
+        for idx in 1..=200_u32 {
+            let payload = match idx % 4 {
+                0 => serde_json::json!({
+                    "change": format!("pr-{idx:03}"),
+                    "commit": format!("{idx:040x}"),
+                    "own_check_failed_while_trunk_passes": true,
+                    "failing_job": "check (linux)",
+                    "failing_summary": "unit test failed",
+                    "repro_command": "cargo nextest run -p forge-core",
+                    "queued": true,
+                    "evidence_age_ms": 1_500,
+                }),
+                1 => serde_json::json!({
+                    "change": format!("pr-{idx:03}"),
+                    "commit": format!("{idx:040x}"),
+                    "conflicts_with_trunk": true,
+                    "trunk_conflict_paths": ["Cargo.toml"],
+                    "trunk_conflict_landing": "landing-42",
+                    "evidence_age_ms": 2_000,
+                }),
+                2 => serde_json::json!({
+                    "change": format!("pr-{idx:03}"),
+                    "commit": format!("{idx:040x}"),
+                    "needs_decision": true,
+                    "decision_owner": "maintainer",
+                    "evidence_age_ms": 3_000,
+                }),
+                _ => serde_json::json!({
+                    "change": format!("pr-{idx:03}"),
+                    "commit": format!("{idx:040x}"),
+                    "queued": true,
+                    "queue_position": idx,
+                    "normal_duration_ms": 45_000,
+                    "evidence_age_ms": 500,
+                }),
+            }
+            .to_string();
+            let digest = sha256_hex(payload.as_bytes());
+            store
+                .append_observation(&ObservationInput {
+                    provider: "github".to_owned(),
+                    instance: "github.com".to_owned(),
+                    account: "bench".to_owned(),
+                    native_id: format!("pr-{idx:03}"),
+                    observed_at_ms: 1_700_000_000_000 + i64::from(idx),
+                    occurred_at_ms: 1_700_000_000_000 + i64::from(idx),
+                    payload_digest: digest,
+                    payload,
+                })
+                .unwrap();
+        }
+        store
+            .rebuild_views(1, |obs| {
+                vec![DerivedRecord {
+                    kind: RecordKind::Change,
+                    id: obs.native_id.clone(),
+                    source_seq: obs.seq,
+                    payload: obs.payload.clone(),
+                }]
+            })
+            .unwrap();
+    }
+
+    let db_arg = db_path.to_str().unwrap();
     let start = Instant::now();
-    let out = run(&["next", "--json"]);
+    let out = run(&["next", "--json", "--db", db_arg]);
     let elapsed = start.elapsed();
+    let _ = std::fs::remove_dir_all(&dir);
+
     assert_eq!(out.status.code(), Some(0));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse next --json output");
+    assert_eq!(payload["data"]["total"], 200);
+    assert_eq!(payload["data"]["shown"], 200);
+    assert_eq!(payload["data"]["items"].as_array().unwrap().len(), 200);
+    let schema = load_next_schema();
+    validate_against_schema(&schema, &schema, &payload, "$")
+        .expect("200-change next --json output must satisfy next.schema.json");
     assert!(
         elapsed.as_millis() < 200,
-        "next --json took {}ms (budget 200ms)",
+        "next --json for 200 changes took {}ms (budget 200ms)",
         elapsed.as_millis()
     );
 }

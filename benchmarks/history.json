@@ -1,0 +1,14 @@
+{
+  "schema": "ordinality.sup_bench.history.v1",
+  "max_window": 20,
+  "metrics": {
+    "next_json_200_changes": {
+      "baseline_us": 5000,
+      "recent_runs_us": []
+    },
+    "rehearse_one_vs_200": {
+      "baseline_us": 250000,
+      "recent_runs_us": []
+    }
+  }
+}

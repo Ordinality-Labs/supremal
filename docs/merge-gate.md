@@ -2,7 +2,8 @@
 
 The CI workflow runs on pull requests, merge groups, and pushes to `main`. The
 `merge-gate` check succeeds only after the Linux, macOS, Windows, core purity,
-dependency, secret-scanning, and Forgejo/Gitea integration jobs all succeed.
+dependency, secret-scanning, Forgejo/Gitea integration, and performance
+benchmark jobs all succeed.
 Each OS must run at least one test.
 
 In the [repository's branch rulesets](https://github.com/Ordinality-Labs/supremal/settings/rules),

@@ -94,10 +94,48 @@ jobs:
           bash scripts/forgejo_gitea_test_env.sh both -- \
             cargo nextest run --locked -p forge-connect --test forgejo_connector --no-tests fail --run-ignored only
 
+  perf-bench:
+    name: Performance benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore rolling benchmark history
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .sup-bench-cache/history.json
+          key: sup-bench-history-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            sup-bench-history-main-
+      - name: Seed rolling history from repository baseline if cache missed
+        run: |
+          set -euo pipefail
+          mkdir -p .sup-bench-cache
+          if [[ ! -f .sup-bench-cache/history.json ]]; then
+            cp benchmarks/history.json .sup-bench-cache/history.json
+          fi
+      - name: Build sup-bench (release)
+        run: cargo build --release --locked -p sup-bench
+      - name: Run performance benchmarks and regression gate
+        run: |
+          set -euo pipefail
+          args=(--history .sup-bench-cache/history.json --output perf-report.json)
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            args+=(--update-history)
+          fi
+          ./target/release/sup-bench "${args[@]}" > /dev/null
+      - name: Upload benchmark report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-bench-report
+          path: perf-report.json
+          if-no-files-found: ignore
+
   merge-gate:
     name: merge-gate
     if: ${{ always() }}
-    needs: [linux, macos, windows, core-purity, dependencies, secrets, forgejo-gitea]
+    needs: [linux, macos, windows, core-purity, dependencies, secrets, forgejo-gitea, perf-bench]
     runs-on: ubuntu-latest
     steps:
       - name: Require success from every job
@@ -109,10 +147,11 @@ jobs:
           DEPENDENCIES: ${{ needs.dependencies.result }}
           SECRET_SCAN: ${{ needs.secrets.result }}
           FORGEJO_GITEA: ${{ needs.forgejo-gitea.result }}
+          PERF_BENCH: ${{ needs.perf-bench.result }}
         run: |
           set -euo pipefail
           failed=0
-          for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES SECRET_SCAN FORGEJO_GITEA; do
+          for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES SECRET_SCAN FORGEJO_GITEA PERF_BENCH; do
             if [[ "${!job}" != success ]]; then
               printf '%s: expected success, got %s\n' "$job" "${!job}" >&2
               failed=1
