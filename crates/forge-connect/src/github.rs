@@ -319,7 +319,7 @@ impl GhCliTransport {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn for_test(
         profile: Profile,
         account: AccountId,
