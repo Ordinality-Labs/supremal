@@ -1,6 +1,8 @@
 //! Atomic admission and accounting for CI and agent jobs.
 
+use std::cell::Cell;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use forge_core::budget::{
     Comparison, Cost, Credit, DAY_MS, Estimate, Limits, Reason, Scope, Usage, approval_reasons,
@@ -10,6 +12,39 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use crate::{SqliteStore, StoreError};
 
 pub use forge_core::budget::Period;
+
+// SQLite's default busy timeout backs off to 100 ms sleeps. With many
+// independent admission connections, that lets each winning writer leave
+// the other contenders asleep and can exhaust the deadline despite short
+// transactions. Retry promptly under the same five-second wall-clock bound.
+const BUSY_BUDGET: Duration = Duration::from_secs(5);
+thread_local! {
+    static BUSY_STARTED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn retry_budget_contention(attempt: i32) -> bool {
+    retry_contention_until(attempt, BUSY_BUDGET)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "SQLite busy-handler I/O adapter waits on a real writer under a wall-clock deadline"
+)]
+fn retry_contention_until(attempt: i32, budget: Duration) -> bool {
+    BUSY_STARTED.with(|state| {
+        let started = state.get().filter(|_| attempt != 0).unwrap_or_else(|| {
+            let started = Instant::now();
+            state.set(Some(started));
+            started
+        });
+        let remaining = budget.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(1)));
+        started.elapsed() < budget
+    })
+}
 
 pub struct BudgetStore(Connection);
 
@@ -88,7 +123,9 @@ impl JobState {
 
 impl BudgetStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        Ok(Self(SqliteStore::open_transactional(path.as_ref())?))
+        let mut connection = SqliteStore::open_transactional(path.as_ref())?;
+        connection.busy_handler(Some(retry_budget_contention))?;
+        Ok(Self(connection))
     }
 
     fn write(&mut self) -> Result<Transaction<'_>, StoreError> {
@@ -830,6 +867,42 @@ mod tests {
             store.reserve(job("third"), now).unwrap().estimate.net_money,
             Some(8)
         );
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn locked_budget_times_out_without_reading_clock_or_reserving_credit() {
+        fn short_retry(attempt: i32) -> bool {
+            retry_contention_until(attempt, Duration::from_millis(25))
+        }
+        let db = temp_db("budget-busy-deadline");
+        let mut store = BudgetStore::open(&db).unwrap();
+        store.set_budget(DAILY, LIMITS).unwrap();
+        store
+            .set_credit("ci", "account", credit(10, NOW + DAY_MS), &[])
+            .unwrap();
+        let mut competing = BudgetStore::open(&db).unwrap();
+        let held = competing.write().unwrap();
+        store.0.busy_handler(Some(short_retry)).unwrap();
+        let clock_read = Cell::new(false);
+        let started = Instant::now();
+        let result = store.reserve(job("blocked"), || {
+            clock_read.set(true);
+            Ok(NOW)
+        });
+        assert!(
+            matches!(result, Err(StoreError::Backend { backend, message }) if backend == "sqlite" && message.contains("locked"))
+        );
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert!(!clock_read.get());
+        assert!(store.status("blocked").unwrap().is_none());
+        assert_eq!(store.credit("ci", "account").unwrap().unwrap().balance, 10);
+        held.rollback().unwrap();
+        let admitted = store.reserve(job("blocked"), || Ok(NOW)).unwrap();
+        assert_eq!(admitted.state, JobState::Reserved);
+        assert_eq!(admitted.estimate.net_money, Some(0));
+        drop(competing);
         drop(store);
         cleanup(&db);
     }
