@@ -1,0 +1,171 @@
+{
+  "platform": "windows",
+  "reports": [
+    {
+      "backend": {
+        "name": "filesystem",
+        "settings": [
+          "windows; same-directory hard-link publication; sync_all"
+        ],
+        "version": "forge-store-filesystem/0.1.0"
+      },
+      "checks": [
+        {
+          "error": null,
+          "guarantee": null,
+          "name": "backend_metadata",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": "ContentAddressed",
+          "name": "content_addressed_and_readable",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": "WriteOnce",
+          "name": "write_once_with_racing_retries",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": "RangeReads",
+          "name": "bounded_ranges",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": null,
+          "name": "killed_staged_file",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": null,
+          "name": "lost_reply_after_file_publication",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": null,
+          "name": "interrupted_file_handle",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": null,
+          "name": "full_file_storage",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": null,
+          "name": "restore_and_accepted_file_audit",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": "Checksums",
+          "name": "checksums_detect_corruption",
+          "passed": true
+        }
+      ],
+      "passed": true,
+      "role": "files",
+      "schema": "supremal.storage-conformance.v1",
+      "seed": 42,
+      "suite_version": 1,
+      "workload_digest": "92f60455fbf20867749da8b0ca97eeab17b49bf7ecb7581b8d346c3ca4f6166d"
+    },
+    {
+      "backend": {
+        "name": "sqlite",
+        "settings": [
+          "journal_mode=wal; synchronous=2; foreign_keys=1"
+        ],
+        "version": "3.55.0"
+      },
+      "checks": [
+        {
+          "error": null,
+          "guarantee": null,
+          "name": "backend_metadata",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": "OrderedAppend",
+          "name": "ordered_append_with_clock_changes",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": "UniqueKeys",
+          "name": "unique_retry_keys",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": "ReadYourOwnWrites",
+          "name": "read_your_own_writes",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": "AtomicMultiRecordCommit",
+          "name": "multi_record_commit",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": "CompareAndSet",
+          "name": "compare_and_set_and_race",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": "AtomicMultiRecordCommit",
+          "name": "killed_transaction_is_atomic",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": null,
+          "name": "killed_prepared_writer",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": null,
+          "name": "lost_reply_after_durable_commit",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": null,
+          "name": "dropped_connection",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": null,
+          "name": "full_storage",
+          "passed": true
+        },
+        {
+          "error": null,
+          "guarantee": null,
+          "name": "restore_and_accepted_write_audit",
+          "passed": true
+        }
+      ],
+      "passed": true,
+      "role": "records",
+      "schema": "supremal.storage-conformance.v1",
+      "seed": 42,
+      "suite_version": 1,
+      "workload_digest": "b018ce42db9e6f8fa18e8aca893bc4b9a0a89fdf544aaea9bcb58249b6a44a89"
+    }
+  ]
+}

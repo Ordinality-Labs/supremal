@@ -7,6 +7,7 @@ pub mod backup;
 pub mod budget;
 pub mod ci_evidence;
 pub mod claim;
+pub mod conformance;
 mod credentials;
 pub mod dispatch;
 pub mod error;
@@ -84,6 +85,12 @@ fn validate_credential_ref(credential_ref: &str) -> Result<(), StoreError> {
         ));
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteBoundary {
+    Prepared,
+    Durable,
 }
 
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
@@ -285,6 +292,14 @@ impl SqliteStore {
         &mut self,
         obs: &ObservationInput,
     ) -> Result<Option<i64>, StoreError> {
+        self.append_traced(obs, |_| Ok(()))
+    }
+
+    pub(crate) fn append_traced(
+        &mut self,
+        obs: &ObservationInput,
+        mut checkpoint: impl FnMut(WriteBoundary) -> Result<(), StoreError>,
+    ) -> Result<Option<i64>, StoreError> {
         AccountId::try_new(&obs.provider, &obs.instance, &obs.account)
             .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
         if obs.native_id.is_empty() || obs.payload_digest.is_empty() {
@@ -326,7 +341,9 @@ impl SqliteStore {
             ],
         )?;
         let seq = tx.last_insert_rowid();
+        checkpoint(WriteBoundary::Prepared)?;
         tx.commit()?;
+        checkpoint(WriteBoundary::Durable)?;
         Ok(Some(seq))
     }
 

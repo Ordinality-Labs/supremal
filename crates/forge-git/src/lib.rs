@@ -3,6 +3,7 @@
 //! All Git invocations disable hooks, filters, external diff tools, fsmonitor,
 //! and submodule recursion, and strip credentials except when fetching.
 
+pub mod browse;
 pub mod derived;
 pub mod diff;
 pub mod jujutsu;

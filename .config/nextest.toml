@@ -10,6 +10,10 @@ filter = 'package(forge-cli) & binary(sup) & test(reproduce::tests::)'
 slow-timeout = { period = "10s", terminate-after = 3, grace-period = "0s" }
 
 [[profile.default.overrides]]
+filter = 'package(forge-store) & test(conformance::tests::)'
+slow-timeout = { period = "15s", terminate-after = 4, grace-period = "0s" }
+
+[[profile.default.overrides]]
 platform = 'cfg(windows)'
 filter = 'package(forge-store) & (test(=tests::thousand_writes_remain_durable_and_intact) | test(migrations::tests::) | test(=budget::tests::fifty_concurrent_requests_cannot_overbook_the_same_budget) | binary(push_safety))'
 slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
