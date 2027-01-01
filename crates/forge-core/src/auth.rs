@@ -45,6 +45,30 @@ pub struct Scope {
     pub explanation: &'static str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScopeSet {
+    #[default]
+    Identity,
+    ReadOnlyRepository,
+}
+
+impl ScopeSet {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Identity => "identity",
+            Self::ReadOnlyRepository => "read-only",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "identity" => Some(Self::Identity),
+            "read-only" | "read_only_repository" => Some(Self::ReadOnlyRepository),
+            _ => None,
+        }
+    }
+}
+
 pub const fn identity_scopes(provider: Provider) -> &'static [Scope] {
     match provider {
         Provider::GitHub => &[Scope {
@@ -59,6 +83,37 @@ pub const fn identity_scopes(provider: Provider) -> &'static [Scope] {
             name: "read:user",
             explanation: "Read your Forgejo user information to identify your account.",
         }],
+    }
+}
+
+pub const fn read_only_repository_scopes(provider: Provider) -> &'static [Scope] {
+    match provider {
+        Provider::GitHub => identity_scopes(Provider::GitHub),
+        Provider::GitLab => &[Scope {
+            name: "read_api",
+            explanation: "Read your GitLab profile, repositories, merge requests, and pipelines without write access.",
+        }],
+        Provider::Forgejo => &[
+            Scope {
+                name: "read:user",
+                explanation: "Read your Forgejo user information to identify your account.",
+            },
+            Scope {
+                name: "read:repository",
+                explanation: "Read your Forgejo repositories and pull requests without write access.",
+            },
+            Scope {
+                name: "read:issue",
+                explanation: "Read your Forgejo pull request comments and issues without write access.",
+            },
+        ],
+    }
+}
+
+pub const fn scopes_for(provider: Provider, scope_set: ScopeSet) -> &'static [Scope] {
+    match scope_set {
+        ScopeSet::Identity => identity_scopes(provider),
+        ScopeSet::ReadOnlyRepository => read_only_repository_scopes(provider),
     }
 }
 
@@ -160,6 +215,31 @@ mod tests {
             assert_eq!(permission.name, scope);
             assert!(!permission.explanation.is_empty());
         }
+    }
+
+    #[test]
+    fn read_only_repository_scopes_match_expected_provider_permissions() {
+        assert_eq!(ScopeSet::parse("identity"), Some(ScopeSet::Identity));
+        assert_eq!(
+            ScopeSet::parse("read-only"),
+            Some(ScopeSet::ReadOnlyRepository)
+        );
+        assert_eq!(ScopeSet::parse("write"), None);
+
+        let gitlab = scopes_for(Provider::GitLab, ScopeSet::ReadOnlyRepository);
+        assert_eq!(gitlab.len(), 1);
+        assert_eq!(gitlab[0].name, "read_api");
+        assert!(!gitlab[0].explanation.is_empty());
+
+        let forgejo = scopes_for(Provider::Forgejo, ScopeSet::ReadOnlyRepository);
+        let names: alloc::vec::Vec<_> = forgejo.iter().map(|s| s.name).collect();
+        assert_eq!(names, ["read:user", "read:repository", "read:issue"]);
+        assert!(forgejo.iter().all(|s| !s.explanation.is_empty()));
+
+        assert_eq!(
+            scopes_for(Provider::GitHub, ScopeSet::ReadOnlyRepository),
+            identity_scopes(Provider::GitHub)
+        );
     }
 
     #[test]

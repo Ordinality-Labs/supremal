@@ -2,10 +2,19 @@
 
 pub(crate) mod http;
 
+use std::collections::BTreeSet;
 use std::fmt;
 
+use forge_core::account::AccountId;
+use forge_core::action::ActionKind;
 use serde_json::{Value, json};
 
+use crate::contract::{
+    ActionResult, CapabilityEntry as ContractCapabilityEntry, CapabilityKind, CapabilityReport,
+    CapabilitySupport as ContractCapabilitySupport, ChangedPage, Connector, ConnectorAction,
+    ConnectorIdentity, ConnectorRecord, ConnectorScope, ListChangedRequest, RecordRef, denied_read,
+    repository_parts, unsupported_action, valid_identifier,
+};
 use crate::github::outcome_from_transport;
 use crate::model::{
     CheckEntry, FetchOutcome, ProposalRecord, RevisionRecord, TransportError, TrunkTip,
@@ -133,6 +142,7 @@ pub struct ForgejoConnector<T> {
     base_url: String,
     authenticated: bool,
     flavor: ForgeFlavor,
+    account: Option<String>,
 }
 
 impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
@@ -166,7 +176,35 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
             base_url: base_url.to_owned(),
             authenticated,
             flavor,
+            account: None,
         })
+    }
+
+    pub fn with_account(mut self, account: Option<String>) -> Result<Self, TransportError> {
+        if account.as_deref().is_some_and(|id| !valid_identifier(id)) {
+            return Err(TransportError::Failed(
+                "invalid Forgejo/Gitea account binding".to_owned(),
+            ));
+        }
+        self.account = account;
+        Ok(self)
+    }
+
+    fn check_scope(&self, scope: &ConnectorScope) -> Result<(), ReadError> {
+        let host = scope.host.trim_end_matches('/');
+        let host_matches = host == self.base_url
+            || self
+                .base_url
+                .split_once("://")
+                .is_some_and(|(_, instance)| host == instance);
+        let account_matches = self.account.is_none() || scope.account == self.account;
+        if host_matches && account_matches {
+            Ok(())
+        } else {
+            Err(ReadError::Invalid(
+                "scope does not match the configured host and account",
+            ))
+        }
     }
 
     pub fn identify(&mut self, now_ms: i64) -> FetchOutcome<HostIdentity> {
@@ -778,6 +816,306 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
                 TransportError::Failed("invalid Forgejo/Gitea response record".to_owned())
             })
     }
+}
+
+impl<T: ForgejoHttpTransport> Connector for ForgejoConnector<T> {
+    fn id(&self) -> &str {
+        "forgejo"
+    }
+
+    fn identify(&mut self, scope: &ConnectorScope, now_ms: i64) -> FetchOutcome<ConnectorIdentity> {
+        if let Err(err) = self.check_scope(scope) {
+            return err.outcome("/user", now_ms);
+        }
+        if self.authenticated {
+            match self.read("/user") {
+                Ok((raw_provider, _)) => {
+                    let Some(provider_id) = raw_provider["id"]
+                        .as_u64()
+                        .filter(|id| *id != 0)
+                        .map(|id| id.to_string())
+                    else {
+                        return ReadError::Invalid("user response is missing its ID")
+                            .outcome("/user", now_ms);
+                    };
+                    if self
+                        .account
+                        .as_deref()
+                        .and_then(AccountId::parse)
+                        .is_some_and(|account| {
+                            account.provider() != "forgejo" || account.user_id() != provider_id
+                        })
+                    {
+                        return ReadError::Invalid(
+                            "user response does not match the bound account",
+                        )
+                        .outcome("/user", now_ms);
+                    }
+                    complete(
+                        ConnectorIdentity {
+                            provider_id,
+                            name: field(&raw_provider, "login"),
+                            raw_provider,
+                        },
+                        now_ms,
+                    )
+                }
+                Err(err) => err.outcome("/user", now_ms),
+            }
+        } else {
+            match self.read("/version") {
+                Ok((raw_provider, _)) => {
+                    let Some(version) = field(&raw_provider, "version").filter(|s| !s.is_empty())
+                    else {
+                        return ReadError::Invalid("version").outcome("/version", now_ms);
+                    };
+                    if let Some(flavor) = branded_flavor(&version) {
+                        self.flavor = flavor;
+                    }
+                    complete(
+                        ConnectorIdentity {
+                            provider_id: self.base_url.clone(),
+                            name: Some(version),
+                            raw_provider,
+                        },
+                        now_ms,
+                    )
+                }
+                Err(err) => err.outcome("/version", now_ms),
+            }
+        }
+    }
+
+    fn list_changed(
+        &mut self,
+        scope: &ConnectorScope,
+        request: &ListChangedRequest,
+        now_ms: i64,
+    ) -> FetchOutcome<ChangedPage> {
+        if let Err(err) = self.check_scope(scope) {
+            return err.outcome("/pulls", now_ms);
+        }
+        let Some((owner, repo)) = repository_parts(scope) else {
+            return denied_read(
+                "Forgejo/Gitea reads require an owner/repository scope",
+                now_ms,
+            );
+        };
+        let page = match request.cursor.as_deref() {
+            None => 1u32,
+            Some(cursor) => match cursor.parse::<u32>() {
+                Ok(page) if page > 1 && page.to_string() == cursor => page,
+                _ => return denied_read("invalid Forgejo/Gitea page cursor", now_ms),
+            },
+        };
+        let path = format!(
+            "{}/pulls?state=all&page={page}&limit={PAGE_LIMIT}",
+            repository_path(owner, repo)
+        );
+        let (value, total_count) = match self.read(&path) {
+            Ok(result) => result,
+            Err(err) => return err.outcome(&path, now_ms),
+        };
+        let Some(array) = value.as_array() else {
+            return ReadError::Invalid("list").outcome(&path, now_ms);
+        };
+        let mut seen = BTreeSet::new();
+        let mut records = Vec::new();
+        let mut reason = None;
+        for row in array {
+            match forgejo_connector_record(row.clone(), scope) {
+                Some(record) if seen.insert(record.number) => records.push(record),
+                _ => add_reason(
+                    &mut reason,
+                    "response contained invalid or duplicate records",
+                ),
+            }
+        }
+        let read_so_far = u64::from(page - 1) * u64::from(PAGE_LIMIT) + array.len() as u64;
+        let has_next = match total_count {
+            Some(total) => read_so_far < total,
+            None => array.len() >= PAGE_LIMIT as usize,
+        };
+        let next_cursor = has_next
+            .then(|| page.checked_add(1).map(|next| next.to_string()))
+            .flatten();
+        let page = ChangedPage {
+            records,
+            complete: reason.is_none() && next_cursor.is_none(),
+            next_cursor,
+        };
+        finish(page, reason, now_ms)
+    }
+
+    fn read_one(
+        &mut self,
+        scope: &ConnectorScope,
+        target: &RecordRef,
+        now_ms: i64,
+    ) -> FetchOutcome<ConnectorRecord> {
+        if let Err(err) = self.check_scope(scope) {
+            return err.outcome(&target.provider_id, now_ms);
+        }
+        let Some((owner, repo)) = repository_parts(scope) else {
+            return denied_read(
+                "Forgejo/Gitea reads require an owner/repository scope",
+                now_ms,
+            );
+        };
+        let Ok(number) = target.provider_id.parse::<u64>() else {
+            return denied_read("invalid Forgejo/Gitea pull request number", now_ms);
+        };
+        if number == 0 || number.to_string() != target.provider_id {
+            return denied_read("invalid Forgejo/Gitea pull request number", now_ms);
+        }
+        let path = pull_path(owner, repo, number);
+        match self.read(&path) {
+            Ok((value, _)) => match forgejo_connector_record(value, scope) {
+                Some(record) if record.provider_id == target.provider_id => {
+                    complete(record, now_ms)
+                }
+                _ => ReadError::Invalid("pull request").outcome(&path, now_ms),
+            },
+            Err(ReadError::Http(404)) => {
+                let probe = format!(
+                    "{}/pulls?state=all&page=1&limit=1",
+                    repository_path(owner, repo)
+                );
+                if self.read(&probe).is_ok() {
+                    FetchOutcome::Deleted {
+                        target: target.provider_id.clone(),
+                        message: "Forgejo/Gitea API returned HTTP 404".to_owned(),
+                        fetched_at_ms: now_ms,
+                    }
+                } else {
+                    ReadError::Http(404).outcome(&path, now_ms)
+                }
+            }
+            Err(err) => err.outcome(&path, now_ms),
+        }
+    }
+
+    fn capabilities(&mut self, scope: &ConnectorScope) -> CapabilityReport {
+        use CapabilityKind::{
+            Act, Checks, DiffAndEdit, InlineComments, MergeQueue, ReadChanges, Reviews,
+        };
+        use ContractCapabilitySupport::{LinkOnly, Native, Unsupported};
+
+        let mut entries: Vec<ContractCapabilityEntry> = [
+            (ReadChanges, Native, "Forgejo/Gitea pull requests REST API"),
+            (Checks, Native, "Forgejo/Gitea commit statuses REST API"),
+            (
+                Reviews,
+                Native,
+                "Forgejo/Gitea pull request reviews REST API",
+            ),
+            (
+                InlineComments,
+                Native,
+                "Forgejo/Gitea issue and review comments REST API",
+            ),
+            (
+                DiffAndEdit,
+                LinkOnly,
+                "use the Forgejo/Gitea pull request page to view or edit changes",
+            ),
+            (MergeQueue, Unsupported, NO_QUEUE),
+        ]
+        .into_iter()
+        .map(|(capability, support, reason)| ContractCapabilityEntry {
+            capability,
+            support,
+            reason: reason.to_owned(),
+            missing_permissions: Vec::new(),
+        })
+        .collect();
+
+        for kind in [
+            ActionKind::AddLabel,
+            ActionKind::Comment,
+            ActionKind::ReplyReview,
+            ActionKind::ResolveThread,
+            ActionKind::ApproveReview,
+            ActionKind::RequestChanges,
+            ActionKind::PauseQueue,
+            ActionKind::ResumeQueue,
+            ActionKind::ChangePriority,
+            ActionKind::RerunJob,
+            ActionKind::PushBranch,
+            ActionKind::OpenOrEditPr,
+            ActionKind::Merge,
+            ActionKind::Publish,
+            ActionKind::Spend,
+            ActionKind::ChangePolicy,
+            ActionKind::Delete,
+            ActionKind::SwitchAuthority,
+        ] {
+            let reason = match kind {
+                ActionKind::PauseQueue | ActionKind::ResumeQueue | ActionKind::ChangePriority => {
+                    NO_QUEUE
+                }
+                _ => "the Forgejo connector does not dispatch writes",
+            };
+            entries.push(ContractCapabilityEntry {
+                capability: Act(kind),
+                support: Unsupported,
+                reason: reason.to_owned(),
+                missing_permissions: Vec::new(),
+            });
+        }
+
+        CapabilityReport {
+            scope: scope.clone(),
+            entries,
+        }
+    }
+
+    fn act(&mut self, scope: &ConnectorScope, action: &ConnectorAction) -> ActionResult {
+        unsupported_action(&self.capabilities(scope), action)
+    }
+}
+
+fn forgejo_connector_record(
+    raw_provider: Value,
+    scope: &ConnectorScope,
+) -> Option<ConnectorRecord> {
+    if !raw_provider.is_object() {
+        return None;
+    }
+    let number = raw_provider["number"]
+        .as_u64()
+        .filter(|number| *number != 0)?;
+    let requested_repo = scope.repository.as_deref();
+    let canonical_repo = field(&raw_provider["base"]["repo"], "full_name")
+        .or_else(|| requested_repo.map(str::to_owned));
+    let (renamed_from, transferred_from) = match (requested_repo, canonical_repo.as_deref()) {
+        (Some(requested), Some(canonical)) if !requested.eq_ignore_ascii_case(canonical) => {
+            let requested_owner = requested.split_once('/').map(|(owner, _)| owner);
+            let canonical_owner = canonical.split_once('/').map(|(owner, _)| owner);
+            if requested_owner
+                .zip(canonical_owner)
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                (Some(requested.to_owned()), None)
+            } else {
+                (None, Some(requested.to_owned()))
+            }
+        }
+        _ => (None, None),
+    };
+    Some(ConnectorRecord {
+        provider_id: number.to_string(),
+        kind: "pull_request".to_owned(),
+        number: Some(number),
+        title: field(&raw_provider, "title"),
+        state: field(&raw_provider, "state"),
+        url: field(&raw_provider, "html_url"),
+        updated_at: field(&raw_provider, "updated_at"),
+        repository: canonical_repo,
+        renamed_from,
+        transferred_from,
+        raw_provider,
+    })
 }
 
 #[derive(Clone, Copy)]

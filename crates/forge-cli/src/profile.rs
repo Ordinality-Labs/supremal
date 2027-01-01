@@ -1,15 +1,19 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use forge_connect::GhCliTransport;
+use forge_connect::auth::OAuthClock;
+use forge_connect::{
+    CapabilityReport, ConnectorCapabilitySupport, ConnectorRegistry, ConnectorScope, FetchOutcome,
+    GhCliTransport, ListChangedRequest, SystemOAuthClock, build_connector_registry,
+};
 use forge_core::account::AccountId;
+use forge_store::SqliteStore;
 use forge_store::profile::{CachedRepository, Profile};
-use forge_store::{CURRENT_SCHEMA_VERSION, SqliteStore};
 use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
-const USAGE: &str = "Usage: sup profile <name> <gh-config|disconnect> <account> [--json]\n       sup profile <name> connect <account> [--gh-user <login>] [--json]\n       sup profile <name> bind <repository> <account> [--json]\n       sup profile <name> <fetch|open> <host> <repository> [--json]\n       sup profile <name> <search|suggest> <text> [--json]";
+const USAGE: &str = "Usage: sup profile <name> <gh-config|disconnect> <account> [--json]\n       sup profile <name> connect <account> [--gh-user <login>] [--json]\n       sup profile <name> bind <repository> <account> [--json]\n       sup profile <name> <fetch|open> <host|provider:host> <repository> [--json]\n       sup profile <name> <search|suggest> <text> [--json]";
 
 pub fn run(args: &[String]) -> ExitCode {
     let json = args.last().is_some_and(|arg| arg == "--json");
@@ -65,21 +69,74 @@ fn execute(
     match (action, params) {
         ("connect", [value, ..]) => {
             let account = parse_account(value)?;
-            let transport = GhCliTransport::new(profile, account.clone())?;
             let mut store = SqliteStore::open(database)?;
-            transport.connect_account(&mut store, params.get(2).map(String::as_str))?;
-            Ok(json!({ "account": account.to_string(), "active": true }))
-        }
-        ("gh-config" | "disconnect", [value]) => {
-            let account = parse_account(value)?;
-            let transport = GhCliTransport::new(profile.clone(), account.clone())?;
-            if action == "gh-config" {
-                Ok(json!({ "account": account.to_string(), "path": profile.gh_config(&account) }))
+            if account.provider() == "github" {
+                let transport = GhCliTransport::new(profile.clone(), account.clone())?;
+                transport.connect_account(&mut store, params.get(2).map(String::as_str))?;
+                let mut registry = build_connector_registry(&profile, &mut store, &account)?;
+                let scope = ConnectorScope {
+                    host: account.instance().to_owned(),
+                    account: Some(account.to_string()),
+                    repository: None,
+                };
+                let report = registry.capabilities("github", &scope)?;
+                Ok(json!({
+                    "account": account.to_string(),
+                    "active": true,
+                    "capabilities": capabilities_json(&report),
+                }))
             } else {
-                let mut store = SqliteStore::open(database)?;
-                transport.disconnect_account(&mut store)?;
-                Ok(json!({ "account": account.to_string(), "active": false }))
+                if params.len() > 1 {
+                    return Err("--gh-user is only supported for github accounts".into());
+                }
+                let mut registry = build_connector_registry(&profile, &mut store, &account)?;
+                let scope = ConnectorScope {
+                    host: account.instance().to_owned(),
+                    account: Some(account.to_string()),
+                    repository: None,
+                };
+                let now_ms = SystemOAuthClock.now_ms();
+                let identity = match registry.identify(account.provider(), &scope, now_ms)? {
+                    FetchOutcome::Complete { value, .. }
+                    | FetchOutcome::Partial { value, .. }
+                    | FetchOutcome::Stale { value, .. } => value,
+                    FetchOutcome::Denied { message, .. }
+                    | FetchOutcome::RateLimited { message, .. }
+                    | FetchOutcome::Deleted { message, .. } => return Err(message.into()),
+                    FetchOutcome::Empty { .. } => {
+                        return Err("provider did not return an account identity".into());
+                    }
+                };
+                if account.provider() != "azure-devops" && identity.provider_id != account.user_id()
+                {
+                    return Err(
+                        "authenticated account does not match the requested account ID".into(),
+                    );
+                }
+                let report = registry.capabilities(account.provider(), &scope)?;
+                store.activate_account(&account)?;
+                Ok(json!({
+                    "account": account.to_string(),
+                    "active": true,
+                    "capabilities": capabilities_json(&report),
+                }))
             }
+        }
+        ("gh-config", [value]) => {
+            let account = parse_account(value)?;
+            let _transport = GhCliTransport::new(profile.clone(), account.clone())?;
+            Ok(json!({ "account": account.to_string(), "path": profile.gh_config(&account) }))
+        }
+        ("disconnect", [value]) => {
+            let account = parse_account(value)?;
+            let mut store = SqliteStore::open(database)?;
+            if account.provider() == "github" {
+                let transport = GhCliTransport::new(profile, account.clone())?;
+                transport.disconnect_account(&mut store)?;
+            } else {
+                store.disconnect_account(&account)?;
+            }
+            Ok(json!({ "account": account.to_string(), "active": false }))
         }
         ("bind", [repository, account]) => {
             let account = parse_account(account)?;
@@ -87,33 +144,37 @@ fn execute(
             Ok(json!({ "account": account.to_string(), "repository": repository }))
         }
         ("open" | "fetch", [host, repository]) => {
-            let host = AccountId::new("github", host, "0").ok_or("invalid GitHub host")?;
+            let host_filter = parse_host_filter(host)?;
             let store = SqliteStore::open_readonly(&database)?;
             if action == "open" {
-                return repository_json(
-                    store
-                        .cached_repository(&host, repository)?
-                        .ok_or("repository is not cached in this profile")?,
-                );
-            }
-            let account = {
-                let store = if store.schema_version()? < CURRENT_SCHEMA_VERSION {
-                    drop(store);
-                    SqliteStore::open(&database)?
-                } else {
-                    store
+                let cached = match &host_filter {
+                    HostFilter::ProviderHost(host_id) => {
+                        store.cached_repository(host_id, repository)?
+                    }
+                    HostFilter::Instance(instance) => {
+                        store.cached_repository_for_instance(instance, repository)?
+                    }
                 };
-                store.resolve_repository_account(&host, repository)?
+                return repository_json(cached.ok_or("repository is not cached in this profile")?);
+            }
+            drop(store);
+            let mut store = SqliteStore::open(&database)?;
+            let account = match &host_filter {
+                HostFilter::ProviderHost(host_id) => {
+                    store.resolve_repository_account(host_id, repository)?
+                }
+                HostFilter::Instance(instance) => {
+                    store.resolve_repository_account_for_instance(instance, repository)?
+                }
             };
-            let payload = GhCliTransport::new(profile, account.clone())?
-                .read_repository(repository)?
-                .to_string();
+            let mut registry = build_connector_registry(&profile, &mut store, &account)?;
+            let payload = fetch_repository_payload(&profile, &mut registry, &account, repository)?;
             let row = CachedRepository {
                 account,
                 repository: repository.to_ascii_lowercase(),
                 payload,
             };
-            SqliteStore::open(database)?.cache_repository(&row)?;
+            store.cache_repository(&row)?;
             repository_json(row)
         }
         ("search" | "suggest", [text]) => {
@@ -137,6 +198,96 @@ fn execute(
         }
         _ => Err("invalid profile command".into()),
     }
+}
+
+enum HostFilter {
+    ProviderHost(AccountId),
+    Instance(String),
+}
+
+fn parse_host_filter(value: &str) -> Result<HostFilter, &'static str> {
+    if let Some((provider, instance)) = value.split_once(':') {
+        let host = AccountId::new(provider, instance, "0").ok_or("invalid provider:host")?;
+        Ok(HostFilter::ProviderHost(host))
+    } else {
+        let host = AccountId::new("host", value, "0").ok_or("invalid forge host")?;
+        Ok(HostFilter::Instance(host.instance().to_owned()))
+    }
+}
+
+fn fetch_repository_payload(
+    profile: &Profile,
+    registry: &mut ConnectorRegistry,
+    account: &AccountId,
+    repository: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let scope = ConnectorScope {
+        host: account.instance().to_owned(),
+        account: Some(account.to_string()),
+        repository: Some(repository.to_owned()),
+    };
+    let report = registry.capabilities(account.provider(), &scope)?;
+    if account.provider() == "github" {
+        return Ok(GhCliTransport::new(profile.clone(), account.clone())?
+            .read_repository(repository)?
+            .to_string());
+    }
+    let now_ms = SystemOAuthClock.now_ms();
+    let outcome = registry.list_changed(
+        account.provider(),
+        &scope,
+        &ListChangedRequest::default(),
+        now_ms,
+    )?;
+    let (page, partial_reason) = match outcome {
+        FetchOutcome::Complete { value, .. } => (value, None),
+        FetchOutcome::Partial { value, reason, .. } | FetchOutcome::Stale { value, reason, .. } => {
+            (value, Some(reason))
+        }
+        FetchOutcome::Denied { message, .. }
+        | FetchOutcome::RateLimited { message, .. }
+        | FetchOutcome::Deleted { message, .. } => return Err(message.into()),
+        FetchOutcome::Empty { .. } => {
+            return Err("provider returned an empty response".into());
+        }
+    };
+    let changes: Vec<Value> = page
+        .records
+        .iter()
+        .map(|record| record.to_export_json())
+        .collect();
+    Ok(json!({
+        "provider": account.provider(),
+        "host": account.instance(),
+        "repository": repository,
+        "complete": page.complete,
+        "next_cursor": page.next_cursor,
+        "partial_reason": partial_reason,
+        "changes": changes,
+        "capabilities": capabilities_json(&report),
+    })
+    .to_string())
+}
+
+fn capabilities_json(report: &CapabilityReport) -> Vec<Value> {
+    report
+        .entries
+        .iter()
+        .map(|entry| {
+            let support = match entry.support {
+                ConnectorCapabilitySupport::Native => "native",
+                ConnectorCapabilitySupport::Delegated => "delegated",
+                ConnectorCapabilitySupport::LinkOnly => "link_only",
+                ConnectorCapabilitySupport::Unsupported => "unsupported",
+            };
+            json!({
+                "capability": format!("{:?}", entry.capability),
+                "support": support,
+                "reason": redact_secrets(&entry.reason),
+                "missing_permissions": entry.missing_permissions,
+            })
+        })
+        .collect()
 }
 
 fn parse_account(value: &str) -> Result<AccountId, &'static str> {

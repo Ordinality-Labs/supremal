@@ -21,22 +21,51 @@ pub trait ForgejoHttpTransport {
     ) -> Result<ForgejoHttpResponse, TransportError>;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ForgejoAuth {
+    Token(String),
+    Bearer(String),
+}
+
 pub struct CurlForgejoTransport {
-    token: Option<String>,
+    auth: Option<ForgejoAuth>,
 }
 
 impl CurlForgejoTransport {
     pub fn new(token: Option<String>) -> Result<Self, TransportError> {
-        if token.as_ref().is_some_and(|token| {
-            token.is_empty()
-                || !token
-                    .bytes()
-                    .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"'))
-        }) {
-            return Err(failed("invalid Forgejo/Gitea access token"));
-        }
-        Ok(Self { token })
+        let auth = token
+            .map(|token| {
+                validate_token(&token)?;
+                Ok(ForgejoAuth::Token(token))
+            })
+            .transpose()?;
+        Ok(Self { auth })
     }
+
+    pub fn oauth(token: String) -> Result<Self, TransportError> {
+        validate_token(&token)?;
+        Ok(Self {
+            auth: Some(ForgejoAuth::Bearer(token)),
+        })
+    }
+
+    fn authorization_header(&self) -> Option<String> {
+        self.auth.as_ref().map(|auth| match auth {
+            ForgejoAuth::Token(token) => format!("token {token}"),
+            ForgejoAuth::Bearer(token) => format!("Bearer {token}"),
+        })
+    }
+}
+
+fn validate_token(token: &str) -> Result<(), TransportError> {
+    if token.is_empty()
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"'))
+    {
+        return Err(failed("invalid Forgejo/Gitea access token"));
+    }
+    Ok(())
 }
 
 impl ForgejoHttpTransport for CurlForgejoTransport {
@@ -46,7 +75,7 @@ impl ForgejoHttpTransport for CurlForgejoTransport {
         url: &str,
         body: Option<&Value>,
     ) -> Result<ForgejoHttpResponse, TransportError> {
-        let authorization = self.token.as_ref().map(|token| format!("token {token}"));
+        let authorization = self.authorization_header();
         request(method, url, body, authorization.as_deref())
     }
 }
@@ -188,6 +217,19 @@ mod tests {
         assert!(parse_response(b"garbage 200\r\n\r\n[]").is_err());
         for token in ["", "abc\nxyz", "abc\"xyz", "abc\\xyz", "abc xyz"] {
             assert!(CurlForgejoTransport::new(Some(token.to_owned())).is_err());
+            assert!(CurlForgejoTransport::oauth(token.to_owned()).is_err());
         }
+        let pat = CurlForgejoTransport::new(Some("pat-secret".to_owned())).unwrap();
+        assert_eq!(
+            pat.authorization_header().as_deref(),
+            Some("token pat-secret")
+        );
+        let oauth = CurlForgejoTransport::oauth("oauth-secret".to_owned()).unwrap();
+        assert_eq!(
+            oauth.authorization_header().as_deref(),
+            Some("Bearer oauth-secret")
+        );
+        let anon = CurlForgejoTransport::new(None).unwrap();
+        assert_eq!(anon.authorization_header(), None);
     }
 }

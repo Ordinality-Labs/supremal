@@ -776,6 +776,7 @@ pub struct GitHubConnector<T: GraphQlTransport> {
     pub budget: RateBudget,
     expected_account: Option<AccountIdentity>,
     verified_viewer: Option<GitHubViewerIdentity>,
+    action_support: bool,
 }
 
 impl<T: GraphQlTransport> GitHubConnector<T> {
@@ -785,7 +786,13 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             budget,
             expected_account: None,
             verified_viewer: None,
+            action_support: false,
         }
+    }
+
+    pub const fn with_action_support(mut self, enabled: bool) -> Self {
+        self.action_support = enabled;
+        self
     }
 
     /// Construct a connector bound to a specific [`AccountIdentity`].
@@ -799,6 +806,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             budget,
             expected_account: Some(account),
             verified_viewer: None,
+            action_support: false,
         }
     }
 
@@ -1981,9 +1989,21 @@ impl<T: GraphQlTransport> Connector for GitHubConnector<T> {
                 ),
                 (
                     Act(ActionKind::AddLabel),
-                    Unsupported,
-                    "the read connector does not hold the separate action transport",
-                    &["issues: write or pull requests: write"],
+                    if self.action_support {
+                        Native
+                    } else {
+                        Unsupported
+                    },
+                    if self.action_support {
+                        "GitHub CLI action transport is configured for add_label"
+                    } else {
+                        "the read connector does not hold the separate action transport"
+                    },
+                    if self.action_support {
+                        &[][..]
+                    } else {
+                        &["issues: write or pull requests: write"]
+                    },
                 ),
             ]
             .into_iter()

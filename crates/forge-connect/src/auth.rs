@@ -7,8 +7,8 @@ mod tests;
 use std::{fmt, time::Duration};
 
 use forge_core::auth::{
-    CredentialRef, CredentialStatus, Flow, Provider, TokenHealth, evaluate_token_health,
-    identity_scopes,
+    CredentialRef, CredentialStatus, Flow, Provider, ScopeSet, TokenHealth, evaluate_token_health,
+    scopes_for,
 };
 use forge_store::{SqliteStore, StoreError};
 use serde_json::Value;
@@ -102,6 +102,7 @@ pub struct OAuthConfig {
     provider: Provider,
     instance: String,
     client_id: String,
+    scope_set: ScopeSet,
 }
 
 impl OAuthConfig {
@@ -120,7 +121,17 @@ impl OAuthConfig {
             provider,
             instance: instance.to_owned(),
             client_id: client_id.to_owned(),
+            scope_set: ScopeSet::Identity,
         })
+    }
+
+    pub const fn with_scope_set(mut self, scope_set: ScopeSet) -> Self {
+        self.scope_set = scope_set;
+        self
+    }
+
+    pub const fn scope_set(&self) -> ScopeSet {
+        self.scope_set
     }
 
     fn token_url(&self) -> String {
@@ -135,8 +146,8 @@ impl OAuthConfig {
         format!("{}{path}", self.instance)
     }
 
-    fn scopes(&self) -> String {
-        identity_scopes(self.provider)
+    pub fn scopes(&self) -> String {
+        scopes_for(self.provider, self.scope_set)
             .iter()
             .map(|scope| scope.name)
             .collect::<Vec<_>>()
@@ -247,16 +258,31 @@ impl Tokens {
             .as_ref()
             .map(SecretString::expose_secret)
             .unwrap_or_default();
-        SecretString::new(format!(
-            "{}\n{}\n{}\n{}\n{}\n{}",
-            cfg.provider.as_str(),
-            cfg.instance,
-            cfg.client_id,
-            self.access.expose_secret(),
-            refresh,
-            self.expires_at_ms
-                .map_or_else(|| "-".to_owned(), |ms| ms.to_string())
-        ))
+        let expiry = self
+            .expires_at_ms
+            .map_or_else(|| "-".to_owned(), |ms| ms.to_string());
+        let encoded = match cfg.scope_set {
+            ScopeSet::Identity => format!(
+                "{}\n{}\n{}\n{}\n{}\n{}",
+                cfg.provider.as_str(),
+                cfg.instance,
+                cfg.client_id,
+                self.access.expose_secret(),
+                refresh,
+                expiry,
+            ),
+            ScopeSet::ReadOnlyRepository => format!(
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                cfg.provider.as_str(),
+                cfg.instance,
+                cfg.client_id,
+                self.access.expose_secret(),
+                refresh,
+                expiry,
+                cfg.scope_set.as_str(),
+            ),
+        };
+        SecretString::new(encoded)
     }
 
     fn decode(encoded: SecretString) -> Result<(OAuthConfig, Self), AuthError> {
@@ -267,17 +293,22 @@ impl Tokens {
             .ok_or(AuthError::StoreFailure)?;
         let instance = parts.next().ok_or(AuthError::StoreFailure)?;
         let client_id = parts.next().ok_or(AuthError::StoreFailure)?;
-        let config =
-            OAuthConfig::new(provider, instance, client_id).map_err(|_| AuthError::StoreFailure)?;
         let access = parts
             .next()
             .filter(|s| !s.is_empty())
             .ok_or(AuthError::StoreFailure)?;
         let refresh = parts.next().ok_or(AuthError::StoreFailure)?;
         let expiry = parts.next().ok_or(AuthError::StoreFailure)?;
+        let scope_set = match parts.next() {
+            None => ScopeSet::Identity,
+            Some(value) => ScopeSet::parse(value).ok_or(AuthError::StoreFailure)?,
+        };
         if parts.next().is_some() {
             return Err(AuthError::StoreFailure);
         }
+        let config = OAuthConfig::new(provider, instance, client_id)
+            .map_err(|_| AuthError::StoreFailure)?
+            .with_scope_set(scope_set);
         Ok((
             config,
             Self {

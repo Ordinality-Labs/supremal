@@ -60,7 +60,7 @@ impl Server {
         identity: ActionIdentity,
     ) -> io::Result<Self> {
         let db = db.as_ref();
-        Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
+        Self::start(addr, db, Some(actions::Actions::for_profile(identity, db)?))
     }
 
     fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
@@ -315,13 +315,20 @@ fn reply(
         Next => views::next(page.map(|page| page.limit)),
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
         Incidents => views::incidents(),
-        Doctor => views::doctor(
-            SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
-            Ok(&state.storage),
-            forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
-                &state.db,
-            ))),
-        ),
+        Doctor => {
+            let capabilities = state
+                .actions
+                .as_ref()
+                .and_then(|actions| actions.capability_report(&state.db, None).ok().flatten());
+            views::doctor_with_capabilities(
+                SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
+                Ok(&state.storage),
+                forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
+                    &state.db,
+                ))),
+                capabilities.as_ref(),
+            )
+        }
         Landing => views::landing_report(),
         OpenApi => openapi_document(),
         Claims => {
@@ -389,7 +396,19 @@ fn reply(
             let items = items
                 .into_iter()
                 .map(|item| (item.id.clone(), actions::action_json(&item)));
-            views::envelope("actions", true, page.expect("actions page").apply(items))
+            let mut data = page.expect("actions page").apply(items);
+            if let Some(report) = state
+                .actions
+                .as_ref()
+                .and_then(|actions| actions.capability_report(&state.db, None).ok().flatten())
+                && let Some(map) = data.as_object_mut()
+            {
+                map.insert(
+                    "capabilities".to_owned(),
+                    Value::Array(views::capability_entries_json(&report)),
+                );
+            }
+            views::envelope("actions", true, data)
         }
         SubmitAction => return actions::submit(state, request, stream, buffered),
         Events | Repos(_) => unreachable!(),

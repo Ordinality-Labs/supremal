@@ -8,6 +8,7 @@ pub mod ci_evidence;
 pub mod contract;
 mod credentials;
 pub use credentials::SystemSecretStore;
+pub mod factory;
 pub mod fixture;
 pub mod forgejo;
 pub mod github;
@@ -30,6 +31,11 @@ pub use contract::{
     CapabilityReport, CapabilitySupport as ConnectorCapabilitySupport, ChangedPage, Connector,
     ConnectorAction, ConnectorError, ConnectorIdentity, ConnectorRecord, ConnectorRegistry,
     ConnectorScope, ListChangedRequest, RecordRef,
+};
+pub use factory::{
+    ConnectorFactoryOptions, FactoryError, SUPPORTED_PROVIDERS, SystemOAuthClock,
+    build_connector_registry, build_connector_registry_with_deps,
+    build_connector_registry_with_options, is_supported_provider,
 };
 pub use forgejo::{
     CapabilityEntry, CapabilitySupport, CommentRecord, CommentSide, CurlForgejoTransport,

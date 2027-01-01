@@ -18,6 +18,7 @@ pub(crate) struct Fault {
     code: &'static str,
     message: &'static str,
     retryable: bool,
+    details: Option<Value>,
 }
 
 impl Fault {
@@ -27,6 +28,25 @@ impl Fault {
             code,
             message,
             retryable: matches!(status, 408 | 503),
+            details: None,
+        }
+    }
+
+    pub fn capability_denied(denial: &forge_connect::CapabilityDenial) -> Self {
+        Self {
+            status: 403,
+            code: "capability_denied",
+            message: "action is not supported by the configured connector capability report",
+            retryable: false,
+            details: Some(json!({
+                "capability": format!("{:?}", denial.capability),
+                "reason": crate::views::redact_secrets(&denial.reason),
+                "missing_permissions": denial
+                    .missing_permissions
+                    .iter()
+                    .map(|permission| crate::views::redact_secrets(permission))
+                    .collect::<Vec<_>>(),
+            })),
         }
     }
 
@@ -44,10 +64,19 @@ impl Fault {
     }
 
     pub fn json(&self) -> Value {
-        json!({"schema": SCHEMA, "ok": false, "error": {
+        let mut error = json!({
             "code": self.code, "message": self.message, "status": self.status,
             "retryable": self.retryable
-        }})
+        });
+        if let Some(details) = &self.details
+            && let Some(map) = error.as_object_mut()
+            && let Some(detail_map) = details.as_object()
+        {
+            for (key, value) in detail_map {
+                map.insert(key.clone(), value.clone());
+            }
+        }
+        json!({"schema": SCHEMA, "ok": false, "error": error})
     }
 }
 

@@ -1397,3 +1397,122 @@ fn rehearse_rejects_bad_arguments_and_unreadable_input() {
     let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["ok"], false);
 }
+
+#[test]
+fn profile_supports_gitlab_forgejo_and_azure_devops_bind_open_search_and_disconnect() {
+    use forge_core::account::AccountId;
+    use forge_store::SqliteStore;
+    use forge_store::profile::{CachedRepository, Profile};
+
+    let root = std::env::temp_dir().join(format!("sup-multi-forge-profile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let run_profile = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(args)
+            .env("SUP_DATA_DIR", &root)
+            .output()
+            .unwrap()
+    };
+
+    let cases = [
+        (
+            "gitlab:gitlab.example:42",
+            "gitlab:gitlab.example",
+            "gitlab.example",
+            "group/subgroup/repo",
+        ),
+        (
+            "forgejo:codeberg.example:7",
+            "forgejo:codeberg.example",
+            "codeberg.example",
+            "team/service",
+        ),
+        (
+            "azure-devops:dev.azure.com:99",
+            "azure-devops:dev.azure.com",
+            "dev.azure.com",
+            "myorg/myproj/myrepo",
+        ),
+    ];
+
+    let profile = Profile::new(&root, "work").unwrap();
+    let mut store = SqliteStore::open(profile.database()).unwrap();
+    for (account, _, _, _) in cases {
+        store
+            .activate_account(&AccountId::parse(account).unwrap())
+            .unwrap();
+    }
+    drop(store);
+
+    for (account, provider_host, host, repo) in cases {
+        let bind = run_profile(&["profile", "work", "bind", repo, account, "--json"]);
+        assert!(
+            bind.status.success(),
+            "bind failed for {account}: stdout={} stderr={}",
+            String::from_utf8_lossy(&bind.stdout),
+            String::from_utf8_lossy(&bind.stderr)
+        );
+        let bound: serde_json::Value = serde_json::from_slice(&bind.stdout).unwrap();
+        assert_eq!(bound["data"]["account"], account);
+        assert_eq!(bound["data"]["repository"], repo);
+
+        // Seed a cached repository row and verify `open` works with both `<provider>:<host>` and `<host>`.
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        store
+            .cache_repository(&CachedRepository {
+                account: AccountId::parse(account).unwrap(),
+                repository: repo.to_owned(),
+                payload: serde_json::json!({"repository": repo, "changes": []}).to_string(),
+            })
+            .unwrap();
+        drop(store);
+
+        for filter in [provider_host, host] {
+            let open = run_profile(&["profile", "work", "open", filter, repo, "--json"]);
+            assert!(
+                open.status.success(),
+                "open failed for {filter} {repo}: stdout={} stderr={}",
+                String::from_utf8_lossy(&open.stdout),
+                String::from_utf8_lossy(&open.stderr)
+            );
+            let opened: serde_json::Value = serde_json::from_slice(&open.stdout).unwrap();
+            assert_eq!(opened["data"]["account"], account);
+            assert_eq!(opened["data"]["repository"], repo);
+        }
+    }
+
+    let search = run_profile(&["profile", "work", "search", "myproj", "--json"]);
+    assert!(search.status.success());
+    let found: serde_json::Value = serde_json::from_slice(&search.stdout).unwrap();
+    assert_eq!(found["data"]["count"], 1);
+    assert_eq!(
+        found["data"]["rows"][0]["repository"],
+        "myorg/myproj/myrepo"
+    );
+
+    for (account, _, _, _) in cases {
+        let disconnect = run_profile(&["profile", "work", "disconnect", account, "--json"]);
+        assert!(
+            disconnect.status.success(),
+            "disconnect failed for {account}: stdout={} stderr={}",
+            String::from_utf8_lossy(&disconnect.stdout),
+            String::from_utf8_lossy(&disconnect.stderr)
+        );
+        let body: serde_json::Value = serde_json::from_slice(&disconnect.stdout).unwrap();
+        assert_eq!(body["data"]["active"], false);
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn auth_login_rejects_unknown_scopes_profile() {
+    let out = run(&["auth", "login", "gitlab", "--scopes", "write-all"]);
+    assert_eq!(out.status.code(), Some(64));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("identity")
+            || String::from_utf8_lossy(&out.stderr).contains("read-only")
+    );
+}

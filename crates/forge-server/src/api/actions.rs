@@ -3,13 +3,16 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::sync::Mutex;
 
-use forge_connect::GhCliTransport;
 use forge_connect::action::{
-    ActionConditions, ActionPipeline, ActionRequest, ActionTransport, AddLabelAction,
-    GhCliActionTransport, GitHubSubject,
+    ActionConditions, ActionPipeline, ActionRequest, ActionTransport, GhCliActionTransport,
+};
+use forge_connect::{
+    CapabilityDenial, CapabilityKind, CapabilityReport, ConnectorCapabilityEntry,
+    ConnectorCapabilitySupport, ConnectorFactoryOptions, ConnectorScope, FactoryError,
+    GhCliTransport, build_connector_registry_with_options, is_supported_provider,
 };
 use forge_core::account::AccountId;
-use forge_core::action::{ActionActors, ActionState};
+use forge_core::action::{ActionActors, ActionKind, ActionPreview, ActionState, ActionTarget};
 use forge_store::profile::Profile;
 use forge_store::{ActionRecord, SqliteStore};
 use serde_json::{Value, json};
@@ -23,9 +26,22 @@ pub struct ActionIdentity {
     pub account: String,
 }
 
+enum ActionBackend {
+    Profile {
+        profile: Profile,
+        account: AccountId,
+        github_transport: Option<GhCliActionTransport>,
+    },
+    #[cfg(test)]
+    Custom {
+        transport: Box<dyn ActionTransport + Send + Sync>,
+        capabilities: Option<CapabilityReport>,
+    },
+}
+
 pub(super) struct Actions {
     identity: ActionIdentity,
-    transport: Box<dyn ActionTransport + Send + Sync>,
+    backend: ActionBackend,
     serial: Mutex<()>,
 }
 
@@ -34,7 +50,7 @@ impl Actions {
         &self.identity.actor
     }
 
-    pub fn github(mut identity: ActionIdentity, db: &Path) -> io::Result<Self> {
+    pub fn for_profile(mut identity: ActionIdentity, db: &Path) -> io::Result<Self> {
         let profile = Profile::from_database(db).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -44,28 +60,133 @@ impl Actions {
         let account = AccountId::parse(&identity.account).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "actions require a permanent GitHub account ID",
+                "actions require a permanent provider account ID",
             )
         })?;
+        if !is_supported_provider(account.provider()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported connector provider for actions",
+            ));
+        }
         identity.account = account.to_string();
-        let transport = GhCliTransport::new(profile, account)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
-        Ok(Self::new(
+        let github_transport = if account.provider() == "github" {
+            let transport = GhCliTransport::new(profile.clone(), account.clone())
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+            Some(GhCliActionTransport::new(transport))
+        } else {
+            None
+        };
+        Ok(Self {
             identity,
-            Box::new(GhCliActionTransport::new(transport)),
-        ))
+            backend: ActionBackend::Profile {
+                profile,
+                account,
+                github_transport,
+            },
+            serial: Mutex::new(()),
+        })
     }
 
+    #[cfg(test)]
     pub fn new(
         identity: ActionIdentity,
         transport: Box<dyn ActionTransport + Send + Sync>,
     ) -> Self {
         Self {
             identity,
-            transport,
+            backend: ActionBackend::Custom {
+                transport,
+                capabilities: None,
+            },
             serial: Mutex::new(()),
         }
     }
+
+    #[cfg(test)]
+    pub fn with_capabilities(
+        identity: ActionIdentity,
+        transport: Box<dyn ActionTransport + Send + Sync>,
+        capabilities: CapabilityReport,
+    ) -> Self {
+        Self {
+            identity,
+            backend: ActionBackend::Custom {
+                transport,
+                capabilities: Some(capabilities),
+            },
+            serial: Mutex::new(()),
+        }
+    }
+
+    pub fn capability_report(
+        &self,
+        db: &Path,
+        repository: Option<&str>,
+    ) -> Result<Option<CapabilityReport>> {
+        match &self.backend {
+            #[cfg(test)]
+            ActionBackend::Custom { capabilities, .. } => Ok(capabilities.clone()),
+            ActionBackend::Profile { .. } => {
+                let mut store = SqliteStore::open(db).map_err(Fault::store)?;
+                self.capability_report_with_store(&mut store, repository)
+            }
+        }
+    }
+
+    pub fn capability_report_with_store(
+        &self,
+        store: &mut SqliteStore,
+        repository: Option<&str>,
+    ) -> Result<Option<CapabilityReport>> {
+        match &self.backend {
+            #[cfg(test)]
+            ActionBackend::Custom { capabilities, .. } => Ok(capabilities.clone()),
+            ActionBackend::Profile {
+                profile, account, ..
+            } => {
+                let scope = ConnectorScope {
+                    host: account.instance().to_owned(),
+                    account: Some(account.to_string()),
+                    repository: repository.map(str::to_owned),
+                };
+                match build_connector_registry_with_options(
+                    profile,
+                    store,
+                    account,
+                    ConnectorFactoryOptions {
+                        enable_github_actions: true,
+                    },
+                ) {
+                    Ok(mut registry) => registry
+                        .capabilities(account.provider(), &scope)
+                        .map(Some)
+                        .map_err(|_| unavailable()),
+                    Err(FactoryError::CredentialMissing { .. }) => {
+                        Ok(Some(missing_credential_report(account.provider(), scope)))
+                    }
+                    Err(_) => Err(unavailable()),
+                }
+            }
+        }
+    }
+}
+
+fn missing_credential_report(provider: &str, scope: ConnectorScope) -> CapabilityReport {
+    let reason = format!("no stored credential found for {provider} account");
+    let entries = [
+        CapabilityKind::ReadChanges,
+        CapabilityKind::Act(ActionKind::AddLabel),
+    ]
+    .into_iter()
+    .map(|capability| ConnectorCapabilityEntry {
+        capability,
+        support: ConnectorCapabilitySupport::Unsupported,
+        reason: reason.clone(),
+        missing_permissions: vec!["stored_credential".to_owned()],
+    })
+    .collect();
+    CapabilityReport { scope, entries }
 }
 
 struct Input {
@@ -149,7 +270,35 @@ pub(super) fn submit(
             return result(&previous);
         }
     }
-    let record = ActionPipeline::new(&mut store, actions.transport.as_ref())
+    if let Some(report) = actions
+        .capability_report_with_store(&mut store, Some(&request.preview.target.repository))?
+        && let Err(denial) = report.preflight_action(&request.preview)
+    {
+        return Err(Fault::capability_denied(&denial));
+    }
+    let transport: &dyn ActionTransport = match &actions.backend {
+        ActionBackend::Profile {
+            github_transport: Some(transport),
+            ..
+        } => transport,
+        ActionBackend::Profile {
+            account,
+            github_transport: None,
+            ..
+        } => {
+            return Err(Fault::capability_denied(&CapabilityDenial {
+                capability: CapabilityKind::Act(request.preview.action_kind),
+                reason: format!(
+                    "write actions are not implemented for provider {}",
+                    account.provider()
+                ),
+                missing_permissions: Vec::new(),
+            }));
+        }
+        #[cfg(test)]
+        ActionBackend::Custom { transport, .. } => transport.as_ref(),
+    };
+    let record = ActionPipeline::new(&mut store, transport)
         .execute(&request, |_| {
             Ok(ActionConditions {
                 now_ms: claims::now_ms(),
@@ -164,11 +313,11 @@ pub(super) fn submit(
 fn prepare(input: Input, identity: &ActionIdentity, key: &str) -> Result<ActionRequest> {
     let invalid = || Fault::bad_request("invalid action target or preview");
     let (kind, number) = input.subject.split_once('/').ok_or_else(invalid)?;
-    let number = super::http::sequence(number)?
+    let number: u64 = super::http::sequence(number)?
         .try_into()
         .map_err(|_| invalid())?;
     if number == 0
-        || input.repository.split('/').count() != 2
+        || input.repository.split('/').count() < 2
         || !input.repository.split('/').all(|part| {
             !part.is_empty()
                 && part != "."
@@ -186,20 +335,25 @@ fn prepare(input: Input, identity: &ActionIdentity, key: &str) -> Result<ActionR
     {
         return Err(invalid());
     }
-    let subject = match kind {
-        "issue" => GitHubSubject::Issue(number),
-        "pull" => GitHubSubject::PullRequest(number),
-        _ => return Err(invalid()),
-    };
+    if !matches!(kind, "issue" | "pull") {
+        return Err(invalid());
+    }
     if input.subject != format!("{kind}/{number}") {
         return Err(invalid());
     }
-    let preview = AddLabelAction {
-        repository: input.repository,
-        subject,
-        label: input.label,
-    }
-    .preview(&identity.account, &input.expected_revision, key);
+    let preview = ActionPreview {
+        target: ActionTarget {
+            repository: input.repository,
+            subject: input.subject,
+        },
+        account: identity.account.clone(),
+        expected_revision: input.expected_revision,
+        effect: input.label,
+        cost: "no monetary cost".to_owned(),
+        idempotency_key: key.to_owned(),
+        action_class: ActionKind::AddLabel.class(),
+        action_kind: ActionKind::AddLabel,
+    };
     Ok(ActionRequest {
         id: format!("api-{}", forge_store::sha256_hex(key.as_bytes())),
         preview,

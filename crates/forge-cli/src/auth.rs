@@ -8,7 +8,7 @@ use forge_connect::auth::{
     AuthError, CurlOAuthTransport, OAuthClock, OAuthConfig, OsCredentialStore, SignInPrompt,
     ensure_valid_token, logout, sign_in,
 };
-use forge_core::auth::{CredentialRef, CredentialStatus, Provider, identity_scopes};
+use forge_core::auth::{CredentialRef, CredentialStatus, Provider, ScopeSet, scopes_for};
 use forge_store::SqliteStore;
 
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, redact_secrets};
@@ -38,6 +38,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut provider = None;
     let mut instance = None;
     let mut client_id = None;
+    let mut scopes = None;
     let mut reference = None;
     let mut store = None;
     let (pairs, remainder) = rest.as_chunks::<2>();
@@ -46,6 +47,7 @@ pub fn run(args: &[String]) -> ExitCode {
             ("login", "--provider") => &mut provider,
             ("login", "--instance") => &mut instance,
             ("login", "--client-id") => &mut client_id,
+            ("login", "--scopes") => &mut scopes,
             ("status" | "logout", "--id") => &mut reference,
             ("login" | "status" | "logout", "--store") => &mut store,
             _ => return usage(),
@@ -86,31 +88,42 @@ pub fn run(args: &[String]) -> ExitCode {
                 (None, Provider::GitLab) => "https://gitlab.com",
                 (None, Provider::Forgejo) => return usage(),
             };
-            OAuthConfig::new(provider, instance, client_id).and_then(|config| {
-                for permission in identity_scopes(provider) {
-                    println!("{}", permission.explanation);
+            let scope_set = match scopes {
+                None => ScopeSet::Identity,
+                Some(value) => {
+                    let Some(parsed) = ScopeSet::parse(value) else {
+                        return usage();
+                    };
+                    parsed
                 }
-                let row = sign_in(
-                    &config,
-                    &mut http,
-                    &mut secrets,
-                    &Clock,
-                    || SqliteStore::open(&path),
-                    |prompt| match prompt {
-                        SignInPrompt::Device {
-                            verification_url,
-                            user_code,
-                        } => {
-                            println!("Open {verification_url} and enter code {user_code}.");
-                        }
-                        SignInPrompt::Browser { authorization_url } => {
-                            println!("Open {authorization_url} in a browser on this machine.");
-                        }
-                    },
-                )?;
-                println!("{}", status_line(&row));
-                Ok(EXIT_OK)
-            })
+            };
+            OAuthConfig::new(provider, instance, client_id)
+                .map(|config| config.with_scope_set(scope_set))
+                .and_then(|config| {
+                    for permission in scopes_for(provider, scope_set) {
+                        println!("{}", permission.explanation);
+                    }
+                    let row = sign_in(
+                        &config,
+                        &mut http,
+                        &mut secrets,
+                        &Clock,
+                        || SqliteStore::open(&path),
+                        |prompt| match prompt {
+                            SignInPrompt::Device {
+                                verification_url,
+                                user_code,
+                            } => {
+                                println!("Open {verification_url} and enter code {user_code}.");
+                            }
+                            SignInPrompt::Browser { authorization_url } => {
+                                println!("Open {authorization_url} in a browser on this machine.");
+                            }
+                        },
+                    )?;
+                    println!("{}", status_line(&row));
+                    Ok(EXIT_OK)
+                })
         }
         "status" => (|| {
             if !path.try_exists().map_err(forge_store::StoreError::from)? {
@@ -205,7 +218,7 @@ fn no_account(reference: Option<&str>) -> u8 {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: sup auth login --provider github|gitlab|forgejo --client-id ID [--instance HTTPS_URL] [--store PATH]\n       sup auth status [--id ID] [--store PATH]\n       sup auth logout --id ID [--store PATH]"
+        "Usage: sup auth login --provider github|gitlab|forgejo --client-id ID [--instance HTTPS_URL] [--scopes identity|read-only] [--store PATH]\n       sup auth status [--id ID] [--store PATH]\n       sup auth logout --id ID [--store PATH]"
     );
     ExitCode::from(EXIT_USAGE)
 }

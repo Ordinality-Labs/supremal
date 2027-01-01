@@ -8,9 +8,10 @@ use forge_connect::fixture::{FixtureError, record_github_fixture, record_mergify
 use forge_connect::{
     ActionResult, CapabilityKind, CapabilityReport, ChangedPage, Connector, ConnectorAction,
     ConnectorError, ConnectorIdentity, ConnectorRecord, ConnectorRegistry, ConnectorScope,
-    DEFAULT_MERGIFY_API_VERSION, FetchOutcome, GitHubConnector, GitLabConnector,
-    GitLabHttpResponse, GitLabHttpTransport, GraphQlTransport, ListChangedRequest,
-    MergifyConnector, MergifyHttpTransport, RateBudget, RecordRef, TransportError,
+    DEFAULT_MERGIFY_API_VERSION, FetchOutcome, ForgeFlavor, ForgejoConnector, ForgejoHttpResponse,
+    ForgejoHttpTransport, GitHubConnector, GitLabConnector, GitLabHttpResponse,
+    GitLabHttpTransport, GraphQlTransport, ListChangedRequest, MergifyConnector,
+    MergifyHttpTransport, RateBudget, RecordRef, TransportError,
 };
 use forge_core::account::AccountId;
 use forge_core::action::{ActionKind, ActionTarget};
@@ -25,6 +26,7 @@ enum Provider {
     Mergify,
     AzureDevOps,
     GitLab,
+    Forgejo,
 }
 
 struct Script {
@@ -109,6 +111,24 @@ impl GitLabHttpTransport for Script {
     }
 }
 
+impl ForgejoHttpTransport for Script {
+    fn request(
+        &mut self,
+        method: &str,
+        url: &str,
+        _body: Option<&Value>,
+    ) -> Result<ForgejoHttpResponse, TransportError> {
+        assert_eq!(method, "GET");
+        let path = url.strip_prefix("https://forge.example/api/v1").unwrap();
+        let response: Value = serde_json::from_str(&self.reply(path)).unwrap();
+        Ok(ForgejoHttpResponse {
+            status: response["http_status"].as_u64().unwrap_or(200) as u16,
+            body: response.get("json").unwrap_or(&response).to_string(),
+            total_count: response["total_count"].as_u64(),
+        })
+    }
+}
+
 impl Provider {
     fn repo(self) -> &'static str {
         match self {
@@ -124,6 +144,7 @@ impl Provider {
                 Self::Mergify => "api.mergify.com",
                 Self::AzureDevOps => "dev.azure.com",
                 Self::GitLab => "gitlab.example",
+                Self::Forgejo => "forge.example",
             }
             .to_owned(),
             account: Some("ACCOUNT".to_owned()),
@@ -151,6 +172,12 @@ impl Provider {
                 GitLabConnector::new(script, "https://gitlab.example", self.scope().account)
                     .unwrap(),
             ),
+            Self::Forgejo => registry.register(
+                ForgejoConnector::new(script, "https://forge.example", ForgeFlavor::Forgejo, true)
+                    .unwrap()
+                    .with_account(self.scope().account)
+                    .unwrap(),
+            ),
         }
         .unwrap();
         calls
@@ -162,6 +189,7 @@ impl Provider {
             Self::Mergify => "mergify",
             Self::AzureDevOps => "azure-devops",
             Self::GitLab => "gitlab",
+            Self::Forgejo => "forgejo",
         }
     }
 
@@ -186,6 +214,11 @@ impl Provider {
                 "target_project_id":17,
                 "extra":extra, "checks":[{"conclusion":"future_conclusion"}]
             }),
+            Self::Forgejo => json!({
+                "id":987, "number":123, "title":"A change", "state":"future_state",
+                "base":{"repo":{"full_name":REPO}},
+                "extra":extra, "checks":[{"conclusion":"future_conclusion"}]
+            }),
         }
     }
 
@@ -200,6 +233,10 @@ impl Provider {
             Self::Mergify => json!({"paused":false, "batches":nodes}),
             Self::AzureDevOps => json!({"count":nodes.len(), "value":nodes}),
             Self::GitLab => json!({"json":nodes, "next_page":cursor.unwrap_or("")}),
+            Self::Forgejo => json!({
+                "json": nodes,
+                "total_count": if cursor.is_some() { 51 } else { nodes.len() }
+            }),
         }
     }
 
@@ -212,8 +249,8 @@ impl Provider {
             Self::Mergify if node.is_null() => self.list(vec![], None),
             Self::Mergify => self.list(vec![node], None),
             Self::AzureDevOps => node,
-            Self::GitLab if node.is_null() => json!({"http_status":404}),
-            Self::GitLab => node,
+            Self::GitLab | Self::Forgejo if node.is_null() => json!({"http_status":404}),
+            Self::GitLab | Self::Forgejo => node,
         }
     }
 
@@ -226,6 +263,7 @@ impl Provider {
             Self::Mergify => (ActionKind::PauseQueue, "merge_queue_pause: write"),
             Self::AzureDevOps => (ActionKind::PauseQueue, ""),
             Self::GitLab => (ActionKind::AddLabel, ""),
+            Self::Forgejo => (ActionKind::AddLabel, ""),
         }
     }
 
@@ -235,6 +273,7 @@ impl Provider {
             Self::Mergify => "merge-queue/status",
             Self::AzureDevOps => "pullrequests?api-version=7.1&searchCriteria.status=all",
             Self::GitLab => "merge_requests?scope=all&order_by=updated_at",
+            Self::Forgejo => "/repos/example/old/pulls?state=all",
         }
     }
 }
@@ -304,13 +343,20 @@ fn run_contract(provider: Provider) {
             "/merge_requests/123",
             json!({"http_status":403}),
         ),
+        Provider::Forgejo => (
+            "/user",
+            json!({"id":87,"login":"example","extra":42}),
+            "87",
+            "/repos/example/old/pulls/123",
+            json!({"http_status":403}),
+        ),
     };
     let mut steps = vec![(identify_request, identify_response.clone())];
     let expected_cursor = match provider {
         Provider::GitHub => Some("next"),
         Provider::Mergify => None,
         Provider::AzureDevOps => Some("100"),
-        Provider::GitLab => Some("2"),
+        Provider::GitLab | Provider::Forgejo => Some("2"),
     };
     let has_pages = expected_cursor.is_some();
     let mut first_page = vec![record.clone()];
@@ -330,6 +376,11 @@ fn run_contract(provider: Provider) {
                 next_record["iid"] = json!(456);
                 "&page=2"
             }
+            Provider::Forgejo => {
+                next_record["id"] = json!(456);
+                next_record["number"] = json!(456);
+                "&page=2"
+            }
             _ => {
                 next_record["id"] = json!("456");
                 "after:\"next\""
@@ -345,6 +396,12 @@ fn run_contract(provider: Provider) {
     ]);
     if matches!(provider, Provider::GitLab) {
         steps.push(("/merge_requests?per_page=1", provider.list(vec![], None)));
+    }
+    if matches!(provider, Provider::Forgejo) {
+        steps.push((
+            "/pulls?state=all&page=1&limit=1",
+            provider.list(vec![], None),
+        ));
     }
     steps.push((list, denied));
     if matches!(provider, Provider::GitLab) {
@@ -368,7 +425,7 @@ fn run_contract(provider: Provider) {
         match provider {
             Provider::GitHub => identify_response["data"]["viewer"].clone(),
             Provider::AzureDevOps => identify_response["authenticatedUser"].clone(),
-            Provider::Mergify | Provider::GitLab => identify_response,
+            Provider::Mergify | Provider::GitLab | Provider::Forgejo => identify_response,
         }
     );
 
@@ -420,7 +477,7 @@ fn run_contract(provider: Provider) {
     assert_eq!(observed.renamed_from, None);
     assert_eq!(observed.transferred_from, None);
     let missing = registry.read_one(id, &scope, &target, NOW).unwrap();
-    if matches!(provider, Provider::GitLab) {
+    if matches!(provider, Provider::GitLab | Provider::Forgejo) {
         assert!(
             matches!(missing, FetchOutcome::Deleted { target, fetched_at_ms: NOW, .. } if target == "123")
         );
@@ -433,6 +490,7 @@ fn run_contract(provider: Provider) {
     let expected_message = match provider {
         Provider::AzureDevOps => "Azure DevOps API returned HTTP 403",
         Provider::GitLab => "GitLab API returned HTTP 403",
+        Provider::Forgejo => "Forgejo/Gitea API returned HTTP 403",
         _ => "provider denied",
     };
     assert!(
@@ -456,6 +514,16 @@ fn run_contract(provider: Provider) {
             .unwrap();
         assert_eq!(queue.support, CapabilitySupport::Unsupported);
         assert!(queue.reason.contains("disabled"));
+        assert!(denial.missing_permissions.is_empty());
+        assert!(denial.reason.contains("does not dispatch writes"));
+    } else if matches!(provider, Provider::Forgejo) {
+        let queue = report
+            .entries
+            .iter()
+            .find(|entry| entry.capability == CapabilityKind::MergeQueue)
+            .unwrap();
+        assert_eq!(queue.support, CapabilitySupport::Unsupported);
+        assert!(queue.reason.contains("native merge queue"));
         assert!(denial.missing_permissions.is_empty());
         assert!(denial.reason.contains("does not dispatch writes"));
     } else {
@@ -490,6 +558,11 @@ fn gitlab_contract() {
 }
 
 #[test]
+fn forgejo_contract() {
+    run_contract(Provider::Forgejo);
+}
+
+#[test]
 fn recorded_fixtures_are_cleaned_and_replayable_by_both_providers() {
     for provider in [Provider::GitHub, Provider::Mergify] {
         let mut record = provider.record();
@@ -512,6 +585,7 @@ fn recorded_fixtures_are_cleaned_and_replayable_by_both_providers() {
             Provider::Mergify => record_mergify_fixture(&mut script, &scope),
             Provider::AzureDevOps => unreachable!("Azure DevOps uses REST response fixtures"),
             Provider::GitLab => unreachable!("no GitLab fixture recorder"),
+            Provider::Forgejo => unreachable!("no Forgejo fixture recorder"),
         }
         .unwrap();
         let mut registry = ConnectorRegistry::default();
@@ -580,6 +654,7 @@ fn fixture_recording_rejects_invalid_scopes_and_invalid_provider_responses() {
             Provider::Mergify => record_mergify_fixture(script, scope),
             Provider::AzureDevOps => unreachable!("Azure DevOps uses REST response fixtures"),
             Provider::GitLab => unreachable!("no GitLab fixture recorder"),
+            Provider::Forgejo => unreachable!("no Forgejo fixture recorder"),
         };
         assert!(matches!(
             record(&mut script, &scope),
@@ -655,6 +730,37 @@ fn run_repository_lifecycle(provider: Provider) {
         assert_eq!(transferred.transferred_from.as_deref(), Some(REPO));
         assert_eq!(transferred.renamed_from, None);
         assert_eq!(transferred.raw_provider, record);
+        assert!(matches!(
+            registry.read_one(id, &scope, &target, NOW).unwrap(),
+            FetchOutcome::Deleted { target, fetched_at_ms: NOW, .. } if target == "123"
+        ));
+        return;
+    }
+    if matches!(provider, Provider::Forgejo) {
+        let mut renamed = provider.record();
+        renamed["base"]["repo"]["full_name"] = json!("example/new");
+        let mut transferred = provider.record();
+        transferred["base"]["repo"]["full_name"] = json!("destination/new");
+        provider.script(
+            &mut registry,
+            vec![
+                ("/repos/example/old/pulls/123", renamed.clone()),
+                ("/repos/example/old/pulls/123", transferred.clone()),
+                ("/repos/example/old/pulls/123", json!({"http_status": 404})),
+                (
+                    "/pulls?state=all&page=1&limit=1",
+                    provider.list(vec![], None),
+                ),
+            ],
+        );
+        let observed = complete(registry.read_one(id, &scope, &target, NOW).unwrap());
+        assert_eq!(observed.renamed_from.as_deref(), Some(REPO));
+        assert_eq!(observed.transferred_from, None);
+        assert_eq!(observed.raw_provider, renamed);
+        let observed = complete(registry.read_one(id, &scope, &target, NOW).unwrap());
+        assert_eq!(observed.transferred_from.as_deref(), Some(REPO));
+        assert_eq!(observed.renamed_from, None);
+        assert_eq!(observed.raw_provider, transferred);
         assert!(matches!(
             registry.read_one(id, &scope, &target, NOW).unwrap(),
             FetchOutcome::Deleted { target, fetched_at_ms: NOW, .. } if target == "123"

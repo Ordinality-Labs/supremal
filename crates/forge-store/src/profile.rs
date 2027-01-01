@@ -254,6 +254,79 @@ impl SqliteStore {
         }
     }
 
+    pub fn resolve_repository_account_for_instance(
+        &self,
+        instance: &str,
+        repository: &str,
+    ) -> Result<AccountId, StoreError> {
+        let host =
+            AccountId::new("host", instance, "0").ok_or_else(|| invalid("invalid forge host"))?;
+        let repository = repository_key(repository)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT b.account, a.active
+             FROM repository_bindings b JOIN profile_accounts a ON a.id = b.account
+             WHERE b.instance = ?1 AND b.repository = ?2
+             LIMIT 2",
+        )?;
+        let bindings: Vec<(String, bool)> = stmt
+            .query_map(params![host.instance(), repository], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        match bindings.as_slice() {
+            [(account, true)] => return stored_id(account),
+            [(_, false)] => {
+                return Err(invalid(
+                    "the repository's bound account is disconnected; explicitly bind another account",
+                ));
+            }
+            [_, ..] => {
+                return Err(invalid(
+                    "more than one provider binding fits this host; specify provider:host",
+                ));
+            }
+            [] => {}
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM profile_accounts
+             WHERE active = 1 AND instance = ?1 LIMIT 2",
+        )?;
+        let accounts: Vec<String> = stmt
+            .query_map([host.instance()], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        match accounts.as_slice() {
+            [account] => stored_id(account),
+            [] => Err(invalid(
+                "no active account for this repository in the selected profile",
+            )),
+            _ => Err(invalid(
+                "more than one account fits this repository; explicitly bind an account",
+            )),
+        }
+    }
+
+    pub fn cached_repository_for_instance(
+        &self,
+        instance: &str,
+        repository: &str,
+    ) -> Result<Option<CachedRepository>, StoreError> {
+        let repository = repository_key(repository)?;
+        let account = self.resolve_repository_account_for_instance(instance, &repository)?;
+        let payload = self
+            .conn
+            .query_row(
+                "SELECT payload FROM repository_cache WHERE account = ?1 AND repository = ?2",
+                params![account.to_string(), repository],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(payload.map(|payload| CachedRepository {
+            account,
+            repository,
+            payload,
+        }))
+    }
+
     pub fn cache_repository(&mut self, row: &CachedRepository) -> Result<(), StoreError> {
         let repository = repository_key(&row.repository)?;
         if self.resolve_repository_account(&row.account, &repository)? != row.account {
@@ -339,10 +412,10 @@ fn repository_key(name: &str) -> Result<String, StoreError> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
     };
-    if !name
-        .split_once('/')
-        .is_some_and(|(owner, repo)| valid(owner) && valid(repo))
-    {
+    let mut parts = name.split('/');
+    let first = parts.next();
+    let second = parts.next();
+    if !first.is_some_and(valid) || !second.is_some_and(valid) || !parts.all(valid) {
         return Err(invalid("expected an owner/repository name"));
     }
     Ok(name.to_ascii_lowercase())

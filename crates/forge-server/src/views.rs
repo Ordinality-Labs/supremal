@@ -1,5 +1,6 @@
 //! JSON responses shared by the CLI and the local API.
 
+use forge_connect::{CapabilityReport, ConnectorCapabilitySupport};
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
 use forge_store::{StorageConfig, StoreError};
 use serde_json::{Value, json};
@@ -55,10 +56,43 @@ pub fn incidents() -> Value {
     )
 }
 
+pub fn capability_entries_json(report: &CapabilityReport) -> Vec<Value> {
+    report
+        .entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "capability": format!("{:?}", entry.capability),
+                "support": match entry.support {
+                    ConnectorCapabilitySupport::Native => "native",
+                    ConnectorCapabilitySupport::Delegated => "delegated",
+                    ConnectorCapabilitySupport::LinkOnly => "link_only",
+                    ConnectorCapabilitySupport::Unsupported => "unsupported",
+                },
+                "reason": redact_secrets(&entry.reason),
+                "missing_permissions": entry
+                    .missing_permissions
+                    .iter()
+                    .map(|permission| redact_secrets(permission))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
 pub fn doctor(
     warnings: Result<Vec<String>, StoreError>,
     config: Result<&StorageConfig, &StoreError>,
     backup: Result<Option<BackupState>, StoreError>,
+) -> Value {
+    doctor_with_capabilities(warnings, config, backup, None)
+}
+
+pub fn doctor_with_capabilities(
+    warnings: Result<Vec<String>, StoreError>,
+    config: Result<&StorageConfig, &StoreError>,
+    backup: Result<Option<BackupState>, StoreError>,
+    capabilities: Option<&CapabilityReport>,
 ) -> Value {
     let mut findings = vec![
         json!({"check":"stalled_reads","status":"ok","value":"0","next_step":"none"}),
@@ -159,14 +193,19 @@ pub fn doctor(
             Value::Null
         }
     };
-    envelope(
-        "doctor",
-        ok,
-        json!({
-            "telemetry": false, "endpoints_contacted": [], "findings": findings,
-            "storage": storage, "backup": backup_json
-        }),
-    )
+    let mut data = json!({
+        "telemetry": false, "endpoints_contacted": [], "findings": findings,
+        "storage": storage, "backup": backup_json
+    });
+    if let Some(report) = capabilities
+        && let Some(map) = data.as_object_mut()
+    {
+        map.insert(
+            "capabilities".to_owned(),
+            Value::Array(capability_entries_json(report)),
+        );
+    }
+    envelope("doctor", ok, data)
 }
 
 pub const LANDING_REPORT_DATA: &str = concat!(

@@ -514,6 +514,69 @@ fn signing_in_again_reuses_the_reference_even_when_deleting_it_would_fail() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn read_only_repository_scopes_pass_validation_refresh_and_reject_write_scopes() {
+    for (provider, expected_scope, write_scope, user_body) in [
+        (
+            Provider::GitLab,
+            "read_api",
+            "read_api api",
+            json!({"id": 42, "username": "test-user"}),
+        ),
+        (
+            Provider::Forgejo,
+            "read:user read:repository read:issue",
+            "read:user write:repository",
+            json!({"id": 42, "login": "test-user"}),
+        ),
+    ] {
+        let cfg = config(provider).with_scope_set(ScopeSet::ReadOnlyRepository);
+        assert_eq!(cfg.scopes(), expected_scope);
+
+        // Unapproved write scope is strictly rejected.
+        let mut bad_token = token(ACCESS, Some(REFRESH));
+        bad_token["scope"] = json!(write_scope);
+        assert!(matches!(
+            Tokens::from_response(&bad_token, &cfg.scopes(), 0, None),
+            Err(AuthError::UnapprovedScope)
+        ));
+
+        // Approved read-only repository scopes succeed and round-trip through encode/decode + refresh.
+        let mut good_token = token(ACCESS, Some(REFRESH));
+        good_token["scope"] = json!(expected_scope);
+        let tokens = Tokens::from_response(&good_token, &cfg.scopes(), 0, None).unwrap();
+        let mut secrets = InMemoryCredentialStore::default();
+        let mut row = CredentialRef {
+            id: "cred-readonly".to_owned(),
+            provider,
+            instance: cfg.instance.clone(),
+            provider_user_id: "42".to_owned(),
+            login: "test-user".to_owned(),
+            scopes: cfg.scopes(),
+            store_backend: secrets.backend().to_owned(),
+            status: CredentialStatus::Active,
+            expires_at_ms: tokens.expires_at_ms,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        secrets.put(&row.id, &tokens.encode(&cfg)).unwrap();
+
+        let clock = Clock::default();
+        clock.ms.set(120_000); // past 60s expiry -> triggers refresh
+        let mut http = Script::default();
+        let mut refreshed = token(ROTATED, Some(REFRESH));
+        refreshed["scope"] = json!(expected_scope);
+        http.reply(200, refreshed);
+        http.reply(200, user_body);
+
+        let access = ensure_valid_token(&mut row, &mut http, &mut secrets, &clock)
+            .unwrap()
+            .expect("refreshed access token");
+        assert_eq!(access.expose_secret(), ROTATED);
+        assert_eq!(row.status, CredentialStatus::Active);
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_credential_manager_round_trips_a_generic_credential() {

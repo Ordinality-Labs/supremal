@@ -818,3 +818,133 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+fn multi_forge_actions_bind_expose_capabilities_and_deny_unsupported_writes_before_sending() {
+    use forge_connect::{
+        CapabilityKind, CapabilityReport, ConnectorCapabilityEntry, ConnectorCapabilitySupport,
+        ConnectorScope,
+    };
+
+    let db = Database::new();
+    let profile = forge_store::profile::Profile::new(db.0.parent().unwrap(), "work").unwrap();
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let identity = |account: &str| ActionIdentity {
+        actor: "operator".into(),
+        account: account.into(),
+    };
+
+    // Unsupported provider is rejected at bind time.
+    let unsupported = Server::bind_with_actions(
+        addr,
+        profile.database(),
+        identity("bitbucket:bitbucket.org:1"),
+    );
+    assert_eq!(
+        unsupported.err().unwrap().kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // Secondary forges bind cleanly, expose capabilities on /doctor and /actions, and
+    // return deterministic 403 capability_denied on POST /api/v1/actions.
+    for (account, repository) in [
+        ("azure-devops:dev.azure.com:99", "myorg/myproj/myrepo"),
+        ("gitlab:gitlab.com:42", "group/subgroup/repo"),
+        ("forgejo:codeberg.org:7", "org/repo"),
+    ] {
+        let server =
+            Server::bind_with_actions(addr, profile.database(), identity(account)).unwrap();
+        let doctor = get(&server, "/api/v1/doctor");
+        assert!(
+            doctor["data"]["capabilities"].is_array(),
+            "doctor missing capabilities for {account}: {doctor}"
+        );
+        assert!(
+            !doctor["data"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "doctor empty capabilities for {account}: {doctor}"
+        );
+        let actions_view = get(&server, "/api/v1/actions");
+        assert!(
+            actions_view["data"]["capabilities"].is_array(),
+            "actions view missing capabilities for {account}: {actions_view}"
+        );
+
+        let body = json!({
+            "kind": "add_label",
+            "repository": repository,
+            "subject": "pull/12",
+            "expected_revision": "head",
+            "label": "ready"
+        })
+        .to_string();
+        let (status, _, raw) = request(
+            &server,
+            &format!(
+                "{}Idempotency-Key: deny-{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                head(&server, "POST", "/api/v1/actions"),
+                account.split(':').next().unwrap(),
+                body.len()
+            ),
+        );
+        assert_eq!(status, 403, "{account}: {raw}");
+        let fault: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(fault["ok"], false);
+        assert_eq!(fault["error"]["code"], "capability_denied");
+        assert_eq!(fault["error"]["retryable"], false);
+        assert_eq!(fault["error"]["capability"], "Act(AddLabel)");
+        assert!(fault["error"]["reason"].is_string());
+        assert!(fault["error"]["missing_permissions"].is_array());
+        server.shutdown().unwrap();
+    }
+
+    // Verify preflight denial stops before any external transport send is attempted.
+    let sends = Arc::new(AtomicUsize::new(0));
+    let report = CapabilityReport {
+        scope: ConnectorScope {
+            host: "gitlab.example".into(),
+            account: Some("gitlab:gitlab.example:42".into()),
+            repository: Some("group/repo".into()),
+        },
+        entries: vec![ConnectorCapabilityEntry {
+            capability: CapabilityKind::Act(ActionKind::AddLabel),
+            support: ConnectorCapabilitySupport::Unsupported,
+            reason: "read-only OAuth scope".into(),
+            missing_permissions: vec!["api".into()],
+        }],
+    };
+    let server = Server::start(
+        addr,
+        &db.0,
+        Some(actions::Actions::with_capabilities(
+            identity("gitlab:gitlab.example:42"),
+            Box::new(Mock(Arc::clone(&sends))),
+            report,
+        )),
+    )
+    .unwrap();
+    let body = json!({
+        "kind": "add_label",
+        "repository": "group/repo",
+        "subject": "pull/7",
+        "expected_revision": "head",
+        "label": "ready"
+    })
+    .to_string();
+    let (status, _, raw) = request(
+        &server,
+        &format!(
+            "{}Idempotency-Key: preflight-zero-writes\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            head(&server, "POST", "/api/v1/actions"),
+            body.len()
+        ),
+    );
+    assert_eq!(status, 403, "{raw}");
+    let fault: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(fault["error"]["code"], "capability_denied");
+    assert_eq!(fault["error"]["missing_permissions"], json!(["api"]));
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+    server.shutdown().unwrap();
+}
