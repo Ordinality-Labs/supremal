@@ -45,7 +45,8 @@ pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
 pub use records::{
     ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
-    Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,
+    Observation, ObservationInput, RateBudgetRecord, RecordKind, ServiceCheckpointRecord, ViewMeta,
+    sha256_hex,
 };
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
@@ -708,6 +709,110 @@ impl SqliteStore {
         })?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    /// Load the persisted background service checkpoint, if any.
+    pub fn load_service_checkpoint(&self) -> Result<Option<ServiceCheckpointRecord>, StoreError> {
+        if self.schema_version()? < migrations::SYNC_STATE_SCHEMA_VERSION {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT last_poll_ms, last_observation_seq
+                   FROM service_checkpoints
+                  WHERE singleton = 1",
+                [],
+                |row| {
+                    let last_poll_ms: i64 = row.get(0)?;
+                    Ok(ServiceCheckpointRecord {
+                        last_poll_ms: u64::try_from(last_poll_ms).unwrap_or(0),
+                        last_observation_seq: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Persist the background service checkpoint atomically.
+    pub fn save_service_checkpoint(
+        &mut self,
+        record: &ServiceCheckpointRecord,
+    ) -> Result<(), StoreError> {
+        let last_poll_ms = i64::try_from(record.last_poll_ms).unwrap_or(i64::MAX);
+        self.conn.execute(
+            "INSERT INTO service_checkpoints (singleton, last_poll_ms, last_observation_seq)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(singleton) DO UPDATE SET
+                last_poll_ms = excluded.last_poll_ms,
+                last_observation_seq = excluded.last_observation_seq",
+            params![last_poll_ms, record.last_observation_seq],
+        )?;
+        Ok(())
+    }
+
+    /// Load the persisted `updatedAt` sync watermark for a repository, if any.
+    pub fn load_repo_watermark(
+        &self,
+        provider: &str,
+        instance: &str,
+        account: &str,
+        repository: &str,
+    ) -> Result<Option<String>, StoreError> {
+        if self.schema_version()? < migrations::SYNC_STATE_SCHEMA_VERSION {
+            return Ok(None);
+        }
+        let repo_key = repository.to_ascii_lowercase();
+        self.conn
+            .query_row(
+                "SELECT updated_at_watermark
+                   FROM repository_sync_watermarks
+                  WHERE provider = ?1 AND instance = ?2 AND account = ?3 AND repository = ?4",
+                params![provider, instance, account, repo_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Persist the `updatedAt` sync watermark for a repository.
+    pub fn upsert_repo_watermark(
+        &mut self,
+        provider: &str,
+        instance: &str,
+        account: &str,
+        repository: &str,
+        watermark: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        if provider.is_empty()
+            || instance.is_empty()
+            || account.is_empty()
+            || repository.is_empty()
+            || watermark.is_empty()
+        {
+            return Err(StoreError::InvalidInput(
+                "sync watermark identity fields and watermark must not be empty".to_owned(),
+            ));
+        }
+        let repo_key = repository.to_ascii_lowercase();
+        self.conn.execute(
+            "INSERT INTO repository_sync_watermarks
+                (provider, instance, account, repository, updated_at_watermark, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(provider, instance, account, repository) DO UPDATE SET
+                updated_at_watermark = excluded.updated_at_watermark,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                provider,
+                instance,
+                account,
+                repo_key,
+                watermark,
+                updated_at_ms
+            ],
+        )?;
+        Ok(())
     }
 
     /// Run SQLite's `PRAGMA integrity_check` and return `Ok(true)` if `"ok"`.
@@ -1376,6 +1481,69 @@ mod tests {
 
         drop(reader);
         drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn service_checkpoint_watermarks_and_active_bound_repos_persist_across_reopen() {
+        let db = temp_db("sync-state");
+        let account = forge_core::account::AccountId::new("github", "github.com", "42").unwrap();
+        let checkpoint = ServiceCheckpointRecord {
+            last_poll_ms: 120_000,
+            last_observation_seq: 17,
+        };
+        {
+            let mut store = SqliteStore::open(&db).unwrap();
+            assert_eq!(store.load_service_checkpoint().unwrap(), None);
+            assert_eq!(
+                store
+                    .load_repo_watermark("github", "github.com", "42", "Org/Repo")
+                    .unwrap(),
+                None
+            );
+
+            store.save_service_checkpoint(&checkpoint).unwrap();
+            store
+                .upsert_repo_watermark(
+                    "github",
+                    "github.com",
+                    "42",
+                    "Org/Repo",
+                    "2026-12-31T10:00:00Z",
+                    120_000,
+                )
+                .unwrap();
+            store.activate_account(&account).unwrap();
+            store.bind_repository("Org/Repo", &account).unwrap();
+        }
+
+        {
+            let reader = SqliteStore::open_readonly(&db).unwrap();
+            assert_eq!(reader.load_service_checkpoint().unwrap(), Some(checkpoint));
+            assert_eq!(
+                reader
+                    .load_repo_watermark("github", "github.com", "42", "org/repo")
+                    .unwrap()
+                    .as_deref(),
+                Some("2026-12-31T10:00:00Z")
+            );
+            assert_eq!(
+                reader.list_active_bound_repositories("github").unwrap(),
+                vec![(account.clone(), "org/repo".to_owned())]
+            );
+        }
+
+        {
+            let mut store = SqliteStore::open(&db).unwrap();
+            store.disconnect_account(&account).unwrap();
+            assert!(
+                store
+                    .list_active_bound_repositories("github")
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
         cleanup(&db);
     }
 }

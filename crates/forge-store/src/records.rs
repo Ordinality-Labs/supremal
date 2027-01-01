@@ -182,6 +182,13 @@ pub struct RateBudgetRecord {
     pub updated_at_ms: i64,
 }
 
+/// Persisted background sync checkpoint for `sup serve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceCheckpointRecord {
+    pub last_poll_ms: u64,
+    pub last_observation_seq: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantRecord {
     pub id: String,

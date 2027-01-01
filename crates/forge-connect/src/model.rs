@@ -3,6 +3,7 @@
 use std::fmt;
 
 use forge_core::account::AccountId;
+use forge_store::{RateBudgetRecord, SqliteStore, StoreError};
 
 /// Default hourly GraphQL point budget (20% of GitHub's 5,000 pts/hr).
 pub const DEFAULT_HOURLY_BUDGET: u32 = 1_000;
@@ -131,6 +132,10 @@ impl RateBudgetKey {
             account: account.into(),
         }
     }
+
+    pub fn for_account(account: &AccountId) -> Self {
+        Self::new(account.provider(), account.instance(), account.user_id())
+    }
 }
 
 /// Portable snapshot of [`RateBudget`] state for persistence across restarts.
@@ -158,6 +163,45 @@ pub trait RateBudgetStore {
         state: &RateBudgetState,
         updated_at_ms: i64,
     ) -> Result<(), Self::Error>;
+}
+
+impl RateBudgetStore for SqliteStore {
+    type Error = StoreError;
+
+    fn load_budget(&self, key: &RateBudgetKey) -> Result<Option<RateBudgetState>, Self::Error> {
+        Ok(self
+            .load_rate_budget(&key.provider, &key.instance, &key.account)?
+            .map(|record| RateBudgetState {
+                hourly_limit: record.hourly_limit,
+                window_start_ms: record.window_start_ms,
+                spent: record.spent,
+                last_remaining: record.last_remaining,
+                remote_limit: record.remote_limit,
+                reset_at_ms: record.reset_at_ms,
+                reset_at_raw: record.reset_at_raw,
+            }))
+    }
+
+    fn save_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        state: &RateBudgetState,
+        updated_at_ms: i64,
+    ) -> Result<(), Self::Error> {
+        self.upsert_rate_budget(&RateBudgetRecord {
+            provider: key.provider.clone(),
+            instance: key.instance.clone(),
+            account: key.account.clone(),
+            hourly_limit: state.hourly_limit,
+            window_start_ms: state.window_start_ms,
+            spent: state.spent,
+            last_remaining: state.last_remaining,
+            remote_limit: state.remote_limit,
+            reset_at_ms: state.reset_at_ms,
+            reset_at_raw: state.reset_at_raw.clone(),
+            updated_at_ms,
+        })
+    }
 }
 
 /// Parse an RFC 3339 timestamp (e.g. `"2026-12-31T04:00:00Z"` or with fractional
@@ -574,6 +618,32 @@ impl RateBudget {
         self.spent = self.spent.saturating_add(snapshot.cost);
         self.last_remaining = Some(snapshot.remaining);
         self.remote_limit = Some(snapshot.limit);
+    }
+
+    /// Account for a REST API request cost and optional `X-RateLimit-*` response headers.
+    pub fn record_rest_cost(
+        &mut self,
+        cost: u32,
+        remaining: Option<u32>,
+        limit: Option<u32>,
+        reset_at_ms: Option<i64>,
+        now_ms: i64,
+    ) {
+        self.maybe_reset_window(now_ms);
+        if let Some(reset_ms) = reset_at_ms {
+            if self.reset_at_ms.is_some_and(|prev| reset_ms > prev) {
+                self.spent = 0;
+            }
+            self.reset_at_ms = Some(reset_ms);
+            self.window_start_ms = reset_ms.saturating_sub(LOCAL_WINDOW_MS);
+        }
+        self.spent = self.spent.saturating_add(cost);
+        if let Some(remaining) = remaining {
+            self.last_remaining = Some(remaining);
+        }
+        if let Some(limit) = limit {
+            self.remote_limit = Some(limit);
+        }
     }
 
     /// Record a terminal remote rate-limit response (when no full `rateLimit`

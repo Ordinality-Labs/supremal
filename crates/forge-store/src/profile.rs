@@ -211,6 +211,28 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// List all `(account, repository)` pairs for active accounts on `provider`.
+    pub fn list_active_bound_repositories(
+        &self,
+        provider: &str,
+    ) -> Result<Vec<(AccountId, String)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT b.account, b.repository
+               FROM repository_bindings b
+               JOIN profile_accounts a ON a.id = b.account
+              WHERE a.active = 1 AND b.provider = ?1
+              ORDER BY b.account ASC, b.repository ASC",
+        )?;
+        let rows = stmt.query_map([provider], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| {
+            let (id, repository) = row?;
+            Ok((stored_id(&id)?, repository))
+        })
+        .collect()
+    }
+
     pub fn resolve_repository_account(
         &self,
         host: &AccountId,

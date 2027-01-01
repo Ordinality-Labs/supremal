@@ -37,8 +37,9 @@ pub use forgejo::{
     HostIdentity, RepositoryRecord, ReviewRecord, UnsupportedActionError, detect_flavor,
 };
 pub use github::{
-    DEFAULT_GITHUB_HOST, GhCliAccountConfig, GhCliConfigTransport, GhCliTransport, GitHubConnector,
-    GitHubViewerIdentity, SCRUBBED_GH_ENV_VARS, stale_from_cache, with_offline_fallback,
+    ConditionalApiResponse, DEFAULT_GH_READ_TIMEOUT, DEFAULT_GITHUB_HOST, GhCliAccountConfig,
+    GhCliConfigTransport, GhCliTransport, GitHubConnector, GitHubViewerIdentity,
+    SCRUBBED_GH_ENV_VARS, stale_from_cache, with_offline_fallback,
 };
 pub use gitlab::{
     CurlGitLabTransport, GitLabConnector, GitLabHttpResponse, GitLabHttpTransport,

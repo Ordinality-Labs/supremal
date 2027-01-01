@@ -1,15 +1,17 @@
 //! GitHub GraphQL connector using an isolated `gh` CLI environment.
 //!
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use forge_core::account::AccountId;
 use forge_core::action::ActionKind;
 use forge_store::profile::Profile;
-use forge_store::{SqliteStore, StoreError};
+use forge_store::{SqliteStore, StoreError, sha256_hex};
 use serde_json::Value;
 
 use crate::account::{AccountIdentity, ForgeProvider};
@@ -23,8 +25,8 @@ use crate::contract::{
 };
 use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
 use crate::model::{
-    CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
-    RequestPriority, RevisionRecord, TransportError, TrunkTip,
+    CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateBudgetKey,
+    RateLimitSnapshot, RequestPriority, RevisionRecord, TransportError, TrunkTip, parse_rfc3339_ms,
 };
 
 /// Resolve a GitHub `pull_request` test merge from the run's checkout
@@ -290,12 +292,43 @@ impl GraphQlTransport for GhCliConfigTransport {
     }
 }
 
+/// Default wall-clock timeout for a single `gh` CLI read subprocess.
+pub const DEFAULT_GH_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Minimum interval between SQLite active-account rechecks while waiting on a `gh` subprocess.
+const ACTIVE_DB_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Result of a conditional REST read via [`GhCliTransport::api_conditional`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalApiResponse {
+    Modified { value: Value, etag: Option<String> },
+    NotModified { etag: Option<String> },
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Wall clock adapter for live gh CLI rate-budget windows"
+)]
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            duration.as_millis().try_into().unwrap_or(i64::MAX)
+        })
+}
+
 /// Uses the profile's OS keyring credential, not the active `gh` account.
 pub struct GhCliTransport {
     profile: Profile,
     account: AccountId,
     executable: PathBuf,
     credentials: Arc<dyn CredentialStore>,
+    read_timeout: Duration,
+    active_flag: Arc<AtomicBool>,
+    active_db_check_interval: Duration,
+    verified_login: Mutex<Option<String>>,
+    budget: Mutex<RateBudget>,
+    etag_cache: Mutex<BTreeMap<String, (String, Value)>>,
+    db_active_checks: AtomicUsize,
 }
 
 impl GhCliTransport {
@@ -312,12 +345,116 @@ impl GhCliTransport {
                 "expected a permanent numeric GitHub user ID".into(),
             ));
         }
+        let now = now_ms();
+        let key = RateBudgetKey::for_account(&account);
+        let budget = SqliteStore::open_readonly(profile.database())
+            .ok()
+            .and_then(|store| RateBudget::load_or_default(&store, &key, now).ok())
+            .unwrap_or_else(|| RateBudget::default_at(now));
         Ok(Self {
             profile,
             account,
             executable: "gh".into(),
             credentials: Arc::new(SystemSecretStore::new().map_err(transport_error)?),
+            read_timeout: DEFAULT_GH_READ_TIMEOUT,
+            active_flag: Arc::new(AtomicBool::new(true)),
+            active_db_check_interval: ACTIVE_DB_CHECK_INTERVAL,
+            verified_login: Mutex::new(None),
+            budget: Mutex::new(budget),
+            etag_cache: Mutex::new(BTreeMap::new()),
+            db_active_checks: AtomicUsize::new(0),
         })
+    }
+
+    /// Override the wall-clock timeout enforced on each `gh` read subprocess.
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = timeout;
+        self
+    }
+
+    /// Attach a shared in-memory active flag that terminates in-flight `gh` reads when cleared.
+    pub fn with_active_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.active_flag = flag;
+        self
+    }
+
+    /// Access the shared in-memory active flag for this transport.
+    pub fn active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.active_flag)
+    }
+
+    /// Override the in-memory [`RateBudget`] for this transport (useful for deterministic tests).
+    pub fn with_budget(self, budget: RateBudget) -> Self {
+        *self.budget.lock().expect("budget mutex poisoned") = budget;
+        self
+    }
+
+    /// Snapshot the transport's current [`RateBudget`].
+    pub fn rate_budget(&self) -> RateBudget {
+        self.budget.lock().expect("budget mutex poisoned").clone()
+    }
+
+    /// Persist the transport's current [`RateBudget`] into `store`.
+    pub fn persist_budget(&self, store: &mut SqliteStore, at_ms: i64) -> Result<(), StoreError> {
+        let key = RateBudgetKey::for_account(&self.account);
+        let budget = self.budget.lock().expect("budget mutex poisoned").clone();
+        budget.persist(store, &key, at_ms)
+    }
+
+    fn persist_budget_best_effort(&self, at_ms: i64) {
+        if let Ok(mut store) = SqliteStore::open(self.profile.database()) {
+            let _ = self.persist_budget(&mut store, at_ms);
+        }
+    }
+
+    fn check_budget(&self, priority: RequestPriority, at_ms: i64) -> Result<(), TransportError> {
+        let mut budget = self.budget.lock().expect("budget mutex poisoned");
+        if !budget.can_spend_for(1, priority, at_ms) {
+            return Err(TransportError::Failed(
+                "local hourly API budget exhausted".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_rest_usage(&self, cost: u32, headers: &RestRateHeaders, at_ms: i64) {
+        {
+            let mut budget = self.budget.lock().expect("budget mutex poisoned");
+            budget.record_rest_cost(
+                cost,
+                headers.remaining,
+                headers.limit,
+                headers.reset_at_ms,
+                at_ms,
+            );
+        }
+        self.persist_budget_best_effort(at_ms);
+    }
+
+    fn record_graphql_usage(&self, raw_json: &str, at_ms: i64) {
+        let snapshot = serde_json::from_str::<Value>(raw_json)
+            .ok()
+            .and_then(|root| {
+                let rl = root.get("data")?.get("rateLimit")?;
+                Some(RateLimitSnapshot {
+                    cost: u32::try_from(rl.get("cost")?.as_u64()?).ok()?,
+                    remaining: u32::try_from(rl.get("remaining")?.as_u64()?).ok()?,
+                    limit: u32::try_from(rl.get("limit")?.as_u64()?).ok()?,
+                    reset_at: rl
+                        .get("resetAt")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                })
+            });
+        {
+            let mut budget = self.budget.lock().expect("budget mutex poisoned");
+            if let Some(snapshot) = snapshot {
+                budget.record(&snapshot, at_ms);
+            } else {
+                budget.record_rest_cost(1, None, None, None, at_ms);
+            }
+        }
+        self.persist_budget_best_effort(at_ms);
     }
 
     pub(crate) fn account(&self) -> &AccountId {
@@ -413,11 +550,16 @@ impl GhCliTransport {
     }
 
     fn require_active(&self) -> Result<(), TransportError> {
+        if !self.active_flag.load(Ordering::Acquire) {
+            return Err(TransportError::Failed("account is disconnected".into()));
+        }
+        self.db_active_checks.fetch_add(1, Ordering::Relaxed);
         if !self
             .store()?
             .is_account_active(&self.account)
             .map_err(|_| TransportError::Failed("could not read account state".into()))?
         {
+            self.active_flag.store(false, Ordering::Release);
             return Err(TransportError::Failed("account is disconnected".into()));
         }
         Ok(())
@@ -430,18 +572,33 @@ impl GhCliTransport {
     ) -> Result<(), TransportError> {
         self.require_store(store)?;
         let token = self.import_token(login)?;
-        self.verify_token(&token)?;
+        self.verify_token_inner(&token, false)?;
         let key = store
             .prepare_account_credential(&self.account)
             .map_err(account_store_error)?;
         self.credentials.set(&key, &token)?;
         store
             .activate_account(&self.account)
-            .map_err(account_store_error)
+            .map_err(account_store_error)?;
+        self.active_flag.store(true, Ordering::Release);
+        *self
+            .verified_login
+            .lock()
+            .expect("verified_login mutex poisoned") = Some(sha256_hex(token.as_bytes()));
+        Ok(())
     }
 
     pub fn disconnect_account(&self, store: &mut SqliteStore) -> Result<(), TransportError> {
         self.require_store(store)?;
+        self.active_flag.store(false, Ordering::Release);
+        *self
+            .verified_login
+            .lock()
+            .expect("verified_login mutex poisoned") = None;
+        self.etag_cache
+            .lock()
+            .expect("etag_cache mutex poisoned")
+            .clear();
         store
             .disconnect_account(&self.account)
             .map_err(account_store_error)?;
@@ -494,18 +651,40 @@ impl GhCliTransport {
     }
 
     pub(crate) fn verify_login(&self) -> Result<(), TransportError> {
-        self.verify_token(&self.token()?)
+        let token = self.token()?;
+        let digest = sha256_hex(token.as_bytes());
+        if self
+            .verified_login
+            .lock()
+            .expect("verified_login mutex poisoned")
+            .as_deref()
+            == Some(digest.as_str())
+        {
+            return Ok(());
+        }
+        self.verify_token_inner(&token, true)?;
+        *self
+            .verified_login
+            .lock()
+            .expect("verified_login mutex poisoned") = Some(digest);
+        Ok(())
     }
 
-    fn verify_token(&self, token: &str) -> Result<(), TransportError> {
+    fn verify_token_inner(&self, token: &str, require_active: bool) -> Result<(), TransportError> {
+        let at_ms = now_ms();
+        self.check_budget(RequestPriority::Foreground, at_ms)?;
         let mut command = Command::new(&self.executable);
         command.args(["api", "--hostname", self.account.instance(), "user"]);
         self.configure_token(&mut command, token);
-        let output = command
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|_| TransportError::Offline("could not invoke gh".into()))?;
-        let user = parse_api_response(output)?;
+        command.stdin(Stdio::null()).stderr(Stdio::piped());
+        let output = self.run_command_bounded(&mut command, None, require_active)?;
+        let parsed = parse_api_response_with_headers(output)?;
+        self.record_rest_usage(1, &parsed.rate_headers, now_ms());
+        let Some(user) = parsed.value else {
+            return Err(TransportError::Failed(
+                "unexpected empty response from gh api user".into(),
+            ));
+        };
         if user["id"]
             .as_u64()
             .is_none_or(|id| id.to_string() != self.account.user_id())
@@ -517,11 +696,72 @@ impl GhCliTransport {
         Ok(())
     }
 
-    fn api(&self, endpoint: &str) -> Result<Value, TransportError> {
-        let mut command =
-            self.command(&["api", "--hostname", self.account.instance(), endpoint])?;
+    /// Execute a REST `gh api` read with optional `If-None-Match` ETag header.
+    ///
+    /// Returns [`ConditionalApiResponse::NotModified`] without burning `RateBudget`
+    /// quota when GitHub responds with HTTP 304.
+    pub fn api_conditional(
+        &self,
+        endpoint: &str,
+        etag: Option<&str>,
+    ) -> Result<ConditionalApiResponse, TransportError> {
+        let at_ms = now_ms();
+        self.check_budget(RequestPriority::Foreground, at_ms)?;
+        let mut command = self.command(&[
+            "api",
+            "--hostname",
+            self.account.instance(),
+            endpoint,
+            "--include",
+        ])?;
+        if let Some(etag) = etag {
+            command.args(["-H", &format!("If-None-Match: {etag}")]);
+        }
         command.stdin(Stdio::null()).stderr(Stdio::piped());
-        parse_api_response(self.run_read(&mut command, None)?)
+        let output = self.run_read(&mut command, None)?;
+        let parsed = parse_api_response_with_headers(output)?;
+        if parsed.not_modified {
+            // Conditional 304 responses do not count against GitHub's rate limit.
+            return Ok(ConditionalApiResponse::NotModified {
+                etag: parsed.etag.or_else(|| etag.map(ToOwned::to_owned)),
+            });
+        }
+        self.record_rest_usage(1, &parsed.rate_headers, now_ms());
+        let value = parsed
+            .value
+            .ok_or_else(|| TransportError::Failed("invalid JSON from gh api".into()))?;
+        Ok(ConditionalApiResponse::Modified {
+            value,
+            etag: parsed.etag,
+        })
+    }
+
+    fn api(&self, endpoint: &str) -> Result<Value, TransportError> {
+        let cached = self
+            .etag_cache
+            .lock()
+            .expect("etag_cache mutex poisoned")
+            .get(endpoint)
+            .cloned();
+        let cached_etag = cached.as_ref().map(|(etag, _)| etag.as_str());
+        match self.api_conditional(endpoint, cached_etag)? {
+            ConditionalApiResponse::NotModified { .. } => {
+                cached.map(|(_, value)| value).ok_or_else(|| {
+                    TransportError::Failed(
+                        "received 304 Not Modified without cached payload".into(),
+                    )
+                })
+            }
+            ConditionalApiResponse::Modified { value, etag } => {
+                if let Some(etag) = etag {
+                    self.etag_cache
+                        .lock()
+                        .expect("etag_cache mutex poisoned")
+                        .insert(endpoint.to_owned(), (etag, value.clone()));
+                }
+                Ok(value)
+            }
+        }
     }
 
     pub fn read_repository(&self, repository: &str) -> Result<Value, TransportError> {
@@ -537,7 +777,20 @@ impl GhCliTransport {
         command: &mut Command,
         body: Option<&[u8]>,
     ) -> Result<std::process::Output, TransportError> {
-        self.require_active()?;
+        self.run_command_bounded(command, body, true)
+    }
+
+    fn run_command_bounded(
+        &self,
+        command: &mut Command,
+        body: Option<&[u8]>,
+        require_active: bool,
+    ) -> Result<std::process::Output, TransportError> {
+        if require_active {
+            self.require_active()?;
+        }
+        let started = Instant::now();
+        let mut last_db_check = started;
         let mut child = command
             .stdout(Stdio::piped())
             .spawn()
@@ -551,14 +804,33 @@ impl GhCliTransport {
             let stdout = scope.spawn(read_pipe(child.stdout.take()));
             let stderr = scope.spawn(read_pipe(child.stderr.take()));
             let status = loop {
-                if let Err(err) = self.require_active() {
+                if require_active && !self.active_flag.load(Ordering::Acquire) {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(err);
+                    return Err(TransportError::Failed("account is disconnected".into()));
+                }
+                if require_active && last_db_check.elapsed() >= self.active_db_check_interval {
+                    last_db_check = Instant::now();
+                    if let Err(err) = self.require_active() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(err);
+                    }
+                }
+                if started.elapsed() >= self.read_timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(TransportError::Offline(format!(
+                        "gh request timed out after {}ms",
+                        self.read_timeout.as_millis()
+                    )));
                 }
                 match child.try_wait() {
                     Ok(Some(status)) => break status,
-                    Ok(None) => std::thread::park_timeout(Duration::from_millis(50)),
+                    Ok(None) => {
+                        let remaining = self.read_timeout.saturating_sub(started.elapsed());
+                        std::thread::park_timeout(remaining.min(Duration::from_millis(50)));
+                    }
                     Err(_) => {
                         let _ = child.kill();
                         let _ = child.wait();
@@ -577,21 +849,96 @@ impl GhCliTransport {
                 stdout: stdout.join().expect("gh stdout worker panicked")?,
                 stderr: stderr.join().expect("gh stderr worker panicked")?,
             };
-            self.require_active()?;
+            if require_active {
+                self.require_active()?;
+            }
             Ok(output)
         })
     }
 }
 
-fn account_store_error(error: StoreError) -> TransportError {
-    TransportError::Failed(error.to_string())
+#[derive(Debug, Default)]
+struct RestRateHeaders {
+    remaining: Option<u32>,
+    limit: Option<u32>,
+    reset_at_ms: Option<i64>,
 }
 
-fn valid_token(token: &str) -> bool {
-    !token.is_empty() && token.len() < 8192 && token.bytes().all(|byte| byte.is_ascii_graphic())
+struct ParsedApiResponse {
+    not_modified: bool,
+    etag: Option<String>,
+    rate_headers: RestRateHeaders,
+    value: Option<Value>,
 }
 
-fn parse_api_response(output: std::process::Output) -> Result<Value, TransportError> {
+fn parse_api_response_with_headers(
+    output: std::process::Output,
+) -> Result<ParsedApiResponse, TransportError> {
+    let stdout = output.stdout;
+    if stdout.starts_with(b"HTTP/") {
+        let split = stdout
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|pos| (pos, pos + 4))
+            .or_else(|| {
+                stdout
+                    .windows(2)
+                    .position(|w| w == b"\n\n")
+                    .map(|pos| (pos, pos + 2))
+            });
+        if let Some((head_end, body_start)) = split {
+            let head = String::from_utf8_lossy(&stdout[..head_end]);
+            let body = &stdout[body_start..];
+            let mut lines = head.lines();
+            let status_code = lines
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse::<u16>().ok());
+            let mut etag = None;
+            let mut rate_headers = RestRateHeaders::default();
+            for line in lines {
+                let Some((name, raw_val)) = line.split_once(':') else {
+                    continue;
+                };
+                let val = raw_val.trim();
+                if name.eq_ignore_ascii_case("etag") && !val.is_empty() {
+                    etag = Some(val.to_owned());
+                } else if name.eq_ignore_ascii_case("x-ratelimit-remaining") {
+                    rate_headers.remaining = val.parse::<u32>().ok();
+                } else if name.eq_ignore_ascii_case("x-ratelimit-limit") {
+                    rate_headers.limit = val.parse::<u32>().ok();
+                } else if name.eq_ignore_ascii_case("x-ratelimit-reset") {
+                    rate_headers.reset_at_ms =
+                        val.parse::<i64>().ok().map(|s| s.saturating_mul(1_000));
+                }
+            }
+            if status_code == Some(304) {
+                return Ok(ParsedApiResponse {
+                    not_modified: true,
+                    etag,
+                    rate_headers,
+                    value: None,
+                });
+            }
+            if !output.status.success() {
+                if is_offline_message(&String::from_utf8_lossy(&output.stderr)) {
+                    return Err(TransportError::Offline(
+                        "gh could not connect to GitHub".into(),
+                    ));
+                }
+                return Err(TransportError::Failed("gh api request failed".into()));
+            }
+            let value = serde_json::from_slice(body)
+                .map_err(|_| TransportError::Failed("invalid JSON from gh api".into()))?;
+            return Ok(ParsedApiResponse {
+                not_modified: false,
+                etag,
+                rate_headers,
+                value: Some(value),
+            });
+        }
+    }
+
     if !output.status.success() {
         if is_offline_message(&String::from_utf8_lossy(&output.stderr)) {
             return Err(TransportError::Offline(
@@ -600,8 +947,22 @@ fn parse_api_response(output: std::process::Output) -> Result<Value, TransportEr
         }
         return Err(TransportError::Failed("gh api request failed".into()));
     }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|_| TransportError::Failed("invalid JSON from gh api".into()))
+    let value = serde_json::from_slice(&stdout)
+        .map_err(|_| TransportError::Failed("invalid JSON from gh api".into()))?;
+    Ok(ParsedApiResponse {
+        not_modified: false,
+        etag: None,
+        rate_headers: RestRateHeaders::default(),
+        value: Some(value),
+    })
+}
+
+fn account_store_error(error: StoreError) -> TransportError {
+    TransportError::Failed(error.to_string())
+}
+
+fn valid_token(token: &str) -> bool {
+    !token.is_empty() && token.len() < 8192 && token.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 fn read_pipe(pipe: Option<impl Read>) -> impl FnOnce() -> Result<Vec<u8>, TransportError> {
@@ -702,6 +1063,7 @@ impl GraphQlTransport for GhCliTransport {
         let body = serde_json::json!({ "query": query }).to_string();
         self.require_active()?;
         self.verify_login()?;
+        self.check_budget(RequestPriority::Foreground, now_ms())?;
         let mut command = self.command(&[
             "api",
             "graphql",
@@ -724,7 +1086,9 @@ impl GraphQlTransport for GhCliTransport {
         }
 
         // `gh` prints GraphQL JSON (including `errors`) on stdout even when exiting non-zero.
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+        self.record_graphql_usage(&raw, now_ms());
+        Ok(raw)
     }
 
     fn execute_for_host(&mut self, host: &str, query: &str) -> Result<String, TransportError> {
@@ -1250,7 +1614,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         repo: &str,
         now_ms: i64,
     ) -> FetchOutcome<Vec<ProposalRecord>> {
-        self.fetch_open_changes_with_priority(owner, repo, RequestPriority::Background, now_ms)
+        self.fetch_open_changes_since(owner, repo, None, RequestPriority::Background, now_ms)
     }
 
     /// Read open pull requests with all check pages (including >100 checks) using
@@ -1262,7 +1626,22 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         priority: RequestPriority,
         now_ms: i64,
     ) -> FetchOutcome<Vec<ProposalRecord>> {
-        self.fetch_changes_by_state(owner, repo, "OPEN", None, priority, now_ms)
+        self.fetch_open_changes_since(owner, repo, None, priority, now_ms)
+    }
+
+    /// Read open pull requests updated strictly after `updated_since` (RFC 3339 watermark).
+    ///
+    /// Because the GraphQL query orders pull requests by `UPDATED_AT DESC`, pagination
+    /// stops as soon as a pull request with `updatedAt <= updated_since` is encountered.
+    pub fn fetch_open_changes_since(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        updated_since: Option<&str>,
+        priority: RequestPriority,
+        now_ms: i64,
+    ) -> FetchOutcome<Vec<ProposalRecord>> {
+        self.fetch_changes_by_state(owner, repo, "OPEN", None, updated_since, priority, now_ms)
     }
 
     /// Read closed or merged pull requests on demand at `RequestPriority::History`.
@@ -1297,17 +1676,20 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             repo,
             "CLOSED, MERGED",
             Some(max_items),
+            None,
             priority,
             now_ms,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_changes_by_state(
         &mut self,
         owner: &str,
         repo: &str,
         states: &str,
         max_items: Option<usize>,
+        updated_since: Option<&str>,
         priority: RequestPriority,
         now_ms: i64,
     ) -> FetchOutcome<Vec<ProposalRecord>> {
@@ -1317,26 +1699,37 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         if let Err(outcome) = self.ensure_account_verified(priority, now_ms) {
             return outcome;
         }
-        let outcome =
-            self.fetch_changes_by_state_inner(owner, repo, states, max_items, priority, now_ms);
+        let outcome = self.fetch_changes_by_state_inner(
+            owner,
+            repo,
+            states,
+            max_items,
+            updated_since,
+            priority,
+            now_ms,
+        );
         match self.transport.authorize_repository(owner, repo) {
             Ok(()) => outcome,
             Err(err) => outcome_from_transport(err, now_ms),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_changes_by_state_inner(
         &mut self,
         owner: &str,
         repo: &str,
         states: &str,
         max_items: Option<usize>,
+        updated_since: Option<&str>,
         priority: RequestPriority,
         now_ms: i64,
     ) -> FetchOutcome<Vec<ProposalRecord>> {
+        let watermark_ms = updated_since.and_then(parse_rfc3339_ms);
         let mut cursor: Option<String> = None;
         let mut proposals = Vec::new();
         let mut partial_reasons = Vec::new();
+        let mut reached_watermark = false;
 
         loop {
             if !self.budget.can_spend_for(1, priority, now_ms) {
@@ -1398,6 +1791,13 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             if let Some(nodes) = pr_conn["nodes"].as_array() {
                 for node in nodes {
                     if let Some(mut pr) = parse_proposal(node, page_has_errors) {
+                        if let Some(cutoff_ms) = watermark_ms
+                            && parse_rfc3339_ms(&pr.updated_at)
+                                .is_some_and(|updated_ms| updated_ms <= cutoff_ms)
+                        {
+                            reached_watermark = true;
+                            break;
+                        }
                         pr.account = self.transport.account_id().cloned();
                         // Follow remaining check pages when a commit has >100 checks.
                         if !pr.checks_complete
@@ -1441,7 +1841,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 }
             }
 
-            if max_items.is_some_and(|limit| proposals.len() >= limit) {
+            if reached_watermark || max_items.is_some_and(|limit| proposals.len() >= limit) {
                 break;
             }
             let has_next = pr_conn["pageInfo"]["hasNextPage"]
@@ -2563,6 +2963,14 @@ if [ "$1" = auth ]; then
   esac
   exit 0
 fi
+if [ "$1" = api ] && [ "$2" = graphql ]; then
+  test "$3 $4" = '--hostname github.com'
+  if [ -f "${0%/*}/user-error" ]; then
+    cat "${0%/*}/user-error" >&2
+    exit 1
+  fi
+  exit 0
+fi
 test "$1 $2 $3" = 'api --hostname github.com'
 test "${GITHUB_TOKEN-unset}" = unset
 test "${GH_ENTERPRISE_TOKEN-unset}" = unset
@@ -2657,6 +3065,147 @@ esac
             "denied"
         );
         drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_cli_transport_accounts_rest_and_graphql_caches_login_and_supports_etags() {
+        let root = std::env::temp_dir().join(format!("sup-gh-budget-etag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("fake-gh");
+        let user_calls = root.join("user-calls");
+        let etag_seen = root.join("etag-seen");
+        fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+set -eu
+if [ "$1" = api ] && [ "$2" = graphql ]; then
+  printf '{{"data":{{"rateLimit":{{"cost":2,"remaining":4998,"limit":5000,"resetAt":"2027-01-01T19:00:00Z"}},"repository":null}}}}'
+  exit 0
+fi
+case "$4" in
+  user)
+    printf 'x' >> "{}"
+    printf 'HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 4999\r\nX-RateLimit-Limit: 5000\r\n\r\n{{"id":42,"login":"bot"}}'
+    ;;
+  repos/org/app)
+    if printf '%s\n' "$@" | grep -q 'If-None-Match: "etag-v1"'; then
+      printf 'matched' > "{}"
+      printf 'HTTP/2.0 304 Not Modified\r\nETag: "etag-v1"\r\n\r\n'
+    else
+      printf 'HTTP/2.0 200 OK\r\nETag: "etag-v1"\r\nX-RateLimit-Remaining: 4998\r\nX-RateLimit-Limit: 5000\r\n\r\n{{"name":"app"}}'
+    fi
+    ;;
+  *) exit 1;;
+esac
+"#,
+                user_calls.display(),
+                etag_seen.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let profile = Profile::new(&root, "work").unwrap();
+        let account = AccountId::new("github", "github.com", "42").unwrap();
+        let credentials = Arc::new(MemoryCredentials::default());
+        {
+            let mut store = SqliteStore::open(profile.database()).unwrap();
+            let key = store.prepare_account_credential(&account).unwrap();
+            credentials.set(&key, "fixture-token").unwrap();
+            store.activate_account(&account).unwrap();
+            store.bind_repository("org/app", &account).unwrap();
+        }
+
+        let mut transport = GhCliTransport::new(profile.clone(), account.clone())
+            .unwrap()
+            .with_budget(RateBudget::new(10, now_ms()));
+        transport.executable = executable.clone();
+        transport.credentials = credentials.clone();
+
+        // First read_repository verifies login (cost 1) + fetches repo with ETag (cost 1) = 2.
+        let first = transport.read_repository("org/app").unwrap();
+        assert_eq!(first["name"], "app");
+        assert_eq!(transport.rate_budget().spent(), 2);
+        assert_eq!(fs::read_to_string(&user_calls).unwrap().len(), 1);
+
+        // Second read_repository hits cached login + 304 Not Modified -> 0 additional quota burn!
+        let second = transport.read_repository("org/app").unwrap();
+        assert_eq!(second["name"], "app");
+        assert_eq!(transport.rate_budget().spent(), 2);
+        assert_eq!(fs::read_to_string(&etag_seen).unwrap(), "matched");
+        assert_eq!(fs::read_to_string(&user_calls).unwrap().len(), 1);
+
+        // Multiple GraphQL executes reuse cached login (still 1 user call) and account cost (2 each).
+        let _ = transport.execute("query{viewer{id}}").unwrap();
+        let _ = transport.execute("query{viewer{id}}").unwrap();
+        assert_eq!(fs::read_to_string(&user_calls).unwrap().len(), 1);
+        assert_eq!(transport.rate_budget().spent(), 6);
+
+        // Restarting a fresh transport loads persisted spend from SQLite.
+        let mut restarted = GhCliTransport::new(profile.clone(), account.clone()).unwrap();
+        restarted.executable = executable;
+        restarted.credentials = credentials;
+        assert_eq!(restarted.rate_budget().spent(), 6);
+
+        // Exhausting the budget blocks further REST and GraphQL requests.
+        let exhausted = restarted.with_budget({
+            let mut b = RateBudget::new(2, now_ms());
+            b.record_rest_cost(2, None, None, None, now_ms());
+            b
+        });
+        assert!(exhausted.read_repository("org/app").is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_cli_transport_kills_stalled_subprocess_on_timeout_without_polling_sqlite_every_50ms() {
+        let root = std::env::temp_dir().join(format!("sup-gh-timeout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("stalled-gh");
+        fs::write(&executable, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let profile = Profile::new(&root, "work").unwrap();
+        let account = AccountId::new("github", "github.com", "42").unwrap();
+        let credentials = Arc::new(MemoryCredentials::default());
+        {
+            let mut store = SqliteStore::open(profile.database()).unwrap();
+            let key = store.prepare_account_credential(&account).unwrap();
+            credentials.set(&key, "fixture-token").unwrap();
+            store.activate_account(&account).unwrap();
+        }
+
+        let mut transport = GhCliTransport::new(profile, account)
+            .unwrap()
+            .with_read_timeout(Duration::from_millis(250));
+        transport.executable = executable;
+        transport.credentials = credentials;
+
+        let started = Instant::now();
+        let mut cmd = transport.command(&["api", "user"]).unwrap();
+        cmd.stdin(Stdio::null()).stderr(Stdio::piped());
+        let err = transport.run_read(&mut cmd, None).unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(err, TransportError::Offline(ref msg) if msg.contains("timed out")),
+            "expected timeout TransportError::Offline, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timed-out gh subprocess took too long: {elapsed:?}"
+        );
+        // With 250ms timeout and 2s DB recheck interval, SQLite is only opened once before spawn,
+        // NOT every 50ms (~5 times).
+        assert_eq!(transport.db_active_checks.load(Ordering::Relaxed), 1);
+
         fs::remove_dir_all(root).unwrap();
     }
 }

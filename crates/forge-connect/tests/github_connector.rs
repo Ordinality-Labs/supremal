@@ -1173,3 +1173,93 @@ fn steady_state_background_polling_stays_above_reserve_floors() {
     assert!(budget.can_spend_for(1, RequestPriority::Background, 3_540_000));
     assert!(budget.can_spend_for(1, RequestPriority::History, 3_540_000));
 }
+
+#[test]
+fn fetch_open_changes_since_stops_paginating_at_updated_at_watermark() {
+    let page1 = r#"{
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4999, "limit": 5000, "resetAt": "2027-01-01T19:00:00Z"},
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": true, "endCursor": "cursor-1"},
+                    "nodes": [
+                        {"id": "PR_3", "number": 3, "title": "newest", "state": "OPEN", "url": "https://github.com/o/r/pull/3", "baseRefName": "main", "updatedAt": "2027-01-01T12:00:00Z", "commits": {"nodes": []}},
+                        {"id": "PR_2", "number": 2, "title": "at-watermark", "state": "OPEN", "url": "https://github.com/o/r/pull/2", "baseRefName": "main", "updatedAt": "2027-01-01T11:00:00Z", "commits": {"nodes": []}}
+                    ]
+                }
+            }
+        }
+    }"#;
+    let page2_should_not_be_fetched = r#"{
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4998, "limit": 5000, "resetAt": "2027-01-01T19:00:00Z"},
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [
+                        {"id": "PR_1", "number": 1, "title": "older", "state": "OPEN", "url": "https://github.com/o/r/pull/1", "baseRefName": "main", "updatedAt": "2027-01-01T10:00:00Z", "commits": {"nodes": []}}
+                    ]
+                }
+            }
+        }
+    }"#;
+
+    let transport = MockTransport::from_responses(vec![
+        Ok(page1.to_owned()),
+        Ok(page2_should_not_be_fetched.to_owned()),
+    ]);
+    let mut connector = GitHubConnector::new(transport, RateBudget::default_at(0));
+    let outcome = connector.fetch_open_changes_since(
+        "o",
+        "r",
+        Some("2027-01-01T11:00:00Z"),
+        RequestPriority::Background,
+        1_000,
+    );
+    let FetchOutcome::Complete { value: prs, .. } = outcome else {
+        panic!("expected Complete, got {outcome:?}");
+    };
+    assert_eq!(prs.len(), 1);
+    assert_eq!(prs[0].number, 3);
+    // Page 2 must never have been requested because pagination stopped at PR #2's watermark.
+    let inner = connector.into_inner();
+    assert_eq!(inner.queries.len(), 1);
+}
+
+#[test]
+fn sqlite_rate_budget_store_persists_spend_across_restarts_and_blocks_at_hourly_cap() {
+    let db = std::env::temp_dir().join(format!("sup-sqlite-rate-budget-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    let key = RateBudgetKey::new("github", "github.com", "42");
+
+    {
+        let mut store = forge_store::SqliteStore::open(&db).unwrap();
+        let mut budget = RateBudget::load_or_default(&store, &key, 10_000).unwrap();
+        assert_eq!(budget.spent(), 0);
+        budget.record(
+            &RateLimitSnapshot {
+                cost: 1_000,
+                remaining: 4_000,
+                limit: 5_000,
+                reset_at: None,
+            },
+            10_000,
+        );
+        budget.persist(&mut store, &key, 10_000).unwrap();
+    }
+
+    // Reopen SQLite (simulating server restart mid-hour) and verify cap is enforced.
+    {
+        let store = forge_store::SqliteStore::open_readonly(&db).unwrap();
+        let mut restored = RateBudget::load_or_default(&store, &key, 20_000).unwrap();
+        assert_eq!(restored.spent(), 1_000);
+        assert!(!restored.can_spend_for(1, RequestPriority::Foreground, 20_000));
+        assert!(!restored.can_spend(1, 20_000));
+    }
+
+    let _ = std::fs::remove_file(&db);
+    let _ = std::fs::remove_file(db.with_file_name(format!(
+        "{}.writer.lock",
+        db.file_name().unwrap().to_str().unwrap()
+    )));
+}

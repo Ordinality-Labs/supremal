@@ -35,7 +35,10 @@ const MAX_PAGE: usize = 100;
 pub struct Server {
     addr: SocketAddr,
     state: Arc<State>,
+    sync_stop: Arc<AtomicBool>,
+    sync_active: Arc<AtomicBool>,
     thread: Option<JoinHandle<io::Result<()>>>,
+    sync_thread: Option<JoinHandle<()>>,
 }
 
 struct State {
@@ -93,6 +96,13 @@ impl Server {
             stop: AtomicBool::new(false),
             actions,
         });
+        let sync_stop = Arc::new(AtomicBool::new(false));
+        let sync_active = Arc::new(AtomicBool::new(true));
+        let sync_thread = crate::sync::spawn_host_sync_if_configured(
+            db,
+            Arc::clone(&sync_stop),
+            Arc::clone(&sync_active),
+        )?;
         let thread = {
             let state = Arc::clone(&state);
             thread::Builder::new()
@@ -102,7 +112,10 @@ impl Server {
         Ok(Self {
             addr,
             state,
+            sync_stop,
+            sync_active,
             thread: Some(thread),
+            sync_thread,
         })
     }
 
@@ -119,22 +132,39 @@ impl Server {
     }
 
     pub fn shutdown(mut self) -> io::Result<()> {
-        self.state.stop.store(true, Ordering::Relaxed);
+        self.stop_workers();
         self.join()
     }
 
+    fn stop_workers(&self) {
+        self.state.stop.store(true, Ordering::Release);
+        self.sync_stop.store(true, Ordering::Release);
+        self.sync_active.store(false, Ordering::Release);
+        if let Some(sync_thread) = &self.sync_thread {
+            sync_thread.thread().unpark();
+        }
+    }
+
     fn join(&mut self) -> io::Result<()> {
-        self.thread.take().map_or(Ok(()), |thread| {
+        let api_result = self.thread.take().map_or(Ok(()), |thread| {
             thread
                 .join()
                 .map_err(|_| io::Error::other("API server thread panicked"))?
-        })
+        });
+        if let Some(sync_thread) = self.sync_thread.take() {
+            self.stop_workers();
+            sync_thread.thread().unpark();
+            sync_thread
+                .join()
+                .map_err(|_| io::Error::other("host sync worker thread panicked"))?;
+        }
+        api_result
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.state.stop.store(true, Ordering::Relaxed);
+        self.stop_workers();
         let _ = self.join();
     }
 }
