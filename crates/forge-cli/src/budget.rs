@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -213,14 +214,26 @@ fn now_ms() -> Result<i64, StoreError> {
         .ok_or_else(|| StoreError::InvalidInput("system time is out of range".into()))
 }
 
+fn open_readonly(path: &Path) -> Result<Option<BudgetStore>, StoreError> {
+    if path.try_exists()? {
+        BudgetStore::open_readonly(path).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
-    let mut store = BudgetStore::open(path)?;
     Ok(match request {
-        Request::Set(scope, limits) => json!({ "id": store.set_budget(scope, limits)? }),
+        Request::Set(scope, limits) => {
+            json!({ "id": BudgetStore::open(path)?.set_budget(scope, limits)? })
+        }
         Request::List(day) => {
             let day = match day {
                 Some(day) => day,
                 None => now_ms()? / DAY_MS,
+            };
+            let Some(mut store) = open_readonly(Path::new(path))? else {
+                return Ok(json!({ "budgets": [] }));
             };
             let budgets: Vec<_> = store.list(day)?.into_iter().map(|record| {
                 let budget = record.budget;
@@ -240,10 +253,9 @@ fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
             }).collect();
             json!({ "budgets": budgets })
         }
-        Request::Credit(provider, account, credit, billed_jobs) => {
-            if let Some(credit) = credit {
-                store.set_credit(provider, account, credit, &billed_jobs)?;
-            }
+        Request::Credit(provider, account, Some(credit), billed_jobs) => {
+            let mut store = BudgetStore::open(path)?;
+            store.set_credit(provider, account, credit, &billed_jobs)?;
             let now = now_ms()?;
             json!({ "credit": store.credit(provider, account)?.map(|credit| json!({
                 "balance_usd_micros": credit.balance,
@@ -251,16 +263,34 @@ fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
                 "expired": credit.expires_at_ms <= now,
             })) })
         }
-        Request::Reserve(request) => job_json(store.reserve(request, now_ms)?),
-        Request::Status(id) => job_json(
-            store
-                .status(id)?
-                .ok_or_else(|| StoreError::InvalidInput("unknown job ID".into()))?,
-        ),
-        Request::Approve(id, limits) => job_json(store.approve(id, limits, now_ms)?),
-        Request::Deny(id) => job_json(store.deny(id)?),
-        Request::Cancel(id) => job_json(store.cancel(id)?),
-        Request::Settle(id, cost, net) => job_json(store.settle(id, cost, net)?),
+        Request::Credit(provider, account, None, _) => {
+            let Some(store) = open_readonly(Path::new(path))? else {
+                return Ok(json!({ "credit": Value::Null }));
+            };
+            let now = now_ms()?;
+            json!({ "credit": store.credit(provider, account)?.map(|credit| json!({
+                "balance_usd_micros": credit.balance,
+                "expires_at_ms": credit.expires_at_ms,
+                "expired": credit.expires_at_ms <= now,
+            })) })
+        }
+        Request::Reserve(request) => job_json(BudgetStore::open(path)?.reserve(request, now_ms)?),
+        Request::Status(id) => {
+            let Some(store) = open_readonly(Path::new(path))? else {
+                return Err(StoreError::InvalidInput("unknown job ID".into()));
+            };
+            job_json(
+                store
+                    .status(id)?
+                    .ok_or_else(|| StoreError::InvalidInput("unknown job ID".into()))?,
+            )
+        }
+        Request::Approve(id, limits) => {
+            job_json(BudgetStore::open(path)?.approve(id, limits, now_ms)?)
+        }
+        Request::Deny(id) => job_json(BudgetStore::open(path)?.deny(id)?),
+        Request::Cancel(id) => job_json(BudgetStore::open(path)?.cancel(id)?),
+        Request::Settle(id, cost, net) => job_json(BudgetStore::open(path)?.settle(id, cost, net)?),
     })
 }
 

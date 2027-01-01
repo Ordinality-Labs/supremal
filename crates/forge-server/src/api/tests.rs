@@ -1045,3 +1045,76 @@ fn concurrent_api_writes_succeed_without_writer_locked_while_sync_is_active() {
 
     server.shutdown().unwrap();
 }
+
+#[test]
+fn claims_endpoint_reads_readonly_and_writer_locked_databases() {
+    let db = Database::new();
+    let server = db.bind();
+    let mut store = SqliteStore::open_claims(&db.0).unwrap();
+    let human = Actor {
+        name: "alice",
+        role: ActorRole::Human,
+    };
+    let bot = Actor {
+        name: "bot",
+        role: ActorRole::Agent,
+    };
+    let work = Work {
+        repository: "org/repo".into(),
+        scope: Scope::Change,
+        target: "1".into(),
+    };
+    let delegation = Delegation {
+        id: "d1".into(),
+        agent: "bot".into(),
+        work: work.clone(),
+        expires_at_ms: i64::MAX,
+        max_attempts: 1,
+    };
+    store
+        .issue_delegation(human, &delegation, claims::now_ms)
+        .unwrap();
+    let claim = store
+        .claim(bot, &work, &delegation.id, 30000, claims::now_ms)
+        .unwrap();
+    drop(store);
+
+    let writer = SqliteStore::open(&db.0).unwrap();
+    let locked = get(&server, "/api/v1/claims");
+    assert_eq!(locked["data"]["items"][0]["claim_id"], claim.id);
+    drop(writer);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&db.0, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = std::fs::metadata(&db.0).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&db.0, perms).unwrap();
+    }
+    let readonly = get(&server, "/api/v1/claims");
+    assert_eq!(readonly["data"]["items"][0]["claim_id"], claim.id);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut candidate = db.0.as_os_str().to_os_string();
+        candidate.push(suffix);
+        let candidate = PathBuf::from(candidate);
+        if candidate.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+            #[cfg(not(unix))]
+            {
+                let mut perms = std::fs::metadata(&candidate).unwrap().permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                std::fs::set_permissions(&candidate, perms).unwrap();
+            }
+        }
+    }
+}

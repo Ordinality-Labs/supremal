@@ -43,3 +43,8 @@ pub mod trunk;
 pub mod vcs;
 pub mod why;
 pub mod write_policy;
+
+#[cfg(test)]
+#[path = "../../../fixtures/adversarial/corpus.rs"]
+#[allow(dead_code)]
+pub(crate) mod adversarial_corpus;
