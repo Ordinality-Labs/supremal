@@ -6,7 +6,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashMap, time::Duration};
 
-use forge_core::derived::DerivedRuleKind;
+use forge_core::derived::{DerivedFileConfig, DerivedRuleKind};
+use forge_core::diff::DiffLimits;
 use forge_git::{
     CacheKey, ConflictStatus, DerivedConflict, GitError, LandingComparison, ManagedMirror,
     MergeKind, PrHeadFetchResult, RehearsalCache, RehearsalError, RehearsalLimits, RemoteAuth,
@@ -422,6 +423,27 @@ fn rehearsal_errors_on_malformed_config_and_ignores_untrusted_branch_config() {
 }
 
 #[test]
+fn landing_order_ignores_unmerged_merge_attributes() {
+    let dir = temp_dir("rehearsal-landing-order-attributes");
+    let trunk = init_repo(&dir);
+    let rules = edit_from(&dir, &trunk, ".gitattributes", "hello.txt merge=union\n");
+    let a = edit_from(&dir, &trunk, "hello.txt", "a\n");
+    let b = edit_from(&dir, &trunk, "hello.txt", "b\n");
+    let heads = [rules, a, b];
+    let rehearsal = rehearse(&dir, &trunk, &heads, RehearsalLimits::default(), None, true).unwrap();
+    assert!(rehearsal.coverage.complete());
+    assert_eq!(
+        rehearsal.landing_order.unwrap(),
+        LandingComparison {
+            direct_conflicts: 1,
+            landing_order_conflicts: 1,
+            ..Default::default()
+        }
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn rehearsal_reports_empty_limited_and_failed_runs() {
     let dir = temp_dir("rehearsal-limits");
     let trunk = init_repo(&dir);
@@ -547,27 +569,96 @@ fn repairs_an_incomplete_mirror_without_discovering_its_parent_repo() {
     fs::remove_dir_all(&root).unwrap();
 }
 
-fn snapshot_repo(dir: &Path) -> Vec<(String, Vec<u8>)> {
+#[derive(Debug, PartialEq, Eq)]
+enum SnapshotEntryKind {
+    Directory,
+    File(Vec<u8>),
+    Symlink(PathBuf),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SnapshotEntry {
+    path: String,
+    #[cfg(unix)]
+    mode: u32,
+    kind: SnapshotEntryKind,
+}
+
+fn snapshot_repo(dir: &Path) -> Vec<SnapshotEntry> {
     let mut entries = Vec::new();
     collect_files(dir, dir, &mut entries);
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
     entries
 }
 
-fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<SnapshotEntry>) {
     for entry in fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
         let path = entry.path();
-        if path.is_dir() {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let file_type = meta.file_type();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode()
+        };
+        let rel = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if file_type.is_symlink() {
+            out.push(SnapshotEntry {
+                path: rel,
+                #[cfg(unix)]
+                mode,
+                kind: SnapshotEntryKind::Symlink(fs::read_link(&path).unwrap()),
+            });
+        } else if file_type.is_dir() {
+            out.push(SnapshotEntry {
+                path: rel,
+                #[cfg(unix)]
+                mode,
+                kind: SnapshotEntryKind::Directory,
+            });
             collect_files(root, &path, out);
         } else {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.push((rel, fs::read(&path).unwrap()));
+            out.push(SnapshotEntry {
+                path: rel,
+                #[cfg(unix)]
+                mode,
+                kind: SnapshotEntryKind::File(fs::read(&path).unwrap()),
+            });
         }
+    }
+}
+
+fn null_device() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
+}
+
+fn write_executable_hook(path: &Path, marker: &Path) {
+    let marker_str = marker.to_string_lossy().replace('\\', "/");
+    fs::write(path, format!("#!/bin/sh\necho pwn > \"{marker_str}\"\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn dirty_source_checkout(source: &Path) {
+    // Staged change
+    fs::write(source.join("staged.txt"), "staged content\n").unwrap();
+    git_ok(source, &["add", "staged.txt"]);
+    // Unstaged edit to a tracked file
+    fs::write(source.join("hello.txt"), "unstaged edit\n").unwrap();
+    // Untracked file
+    fs::write(source.join("untracked.txt"), "untracked content\n").unwrap();
+    // Symlink in working tree
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("hello.txt", source.join("link.txt")).unwrap();
     }
 }
 
@@ -577,21 +668,78 @@ fn user_checkout_and_hooks_stay_byte_identical_and_hostile_hooks_never_run() {
     let source = root.join("source");
     let data = root.join("data");
     fs::create_dir_all(&source).unwrap();
-    let head = init_repo(&source);
+    let base = init_repo(&source);
+
+    // Build multiple branches/commits so trial_merge, rehearse, and diff exercise real history.
+    git_ok(&source, &["checkout", "-b", "feature-a", &base]);
+    fs::write(source.join("hello.txt"), "from-a\n").unwrap();
+    fs::write(source.join("feature_a.txt"), "a\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "feature a"]);
+    let commit_a = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "feature-b", &base]);
+    fs::write(source.join("feature_b.txt"), "b\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "feature b"]);
+    let commit_b = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "main"]);
+    fs::write(source.join("trunk.txt"), "trunk\n").unwrap();
+    git_ok(&source, &["add", "trunk.txt"]);
+    git_ok(&source, &["commit", "-m", "advance main"]);
+    let head = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Negative sanity check: verify an executable planted post-checkout hook actually runs
+    // during an unisolated `git checkout` in a separate scratch clone.
+    let sanity_clone = root.join("sanity-clone");
+    let sanity_marker = root.join("SANITY_HOOK_RAN");
+    git_ok(
+        &root,
+        &[
+            // The sanity checkout below ignores system/global configuration.
+            // Match its line endings even when the host enables autocrlf.
+            "-c",
+            "core.autocrlf=false",
+            "clone",
+            &source.to_string_lossy(),
+            &sanity_clone.to_string_lossy(),
+        ],
+    );
+    write_executable_hook(
+        &sanity_clone.join(".git/hooks/post-checkout"),
+        &sanity_marker,
+    );
+    let sanity_out = Command::new("git")
+        .current_dir(&sanity_clone)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_device())
+        .args(["checkout", "--detach", &base])
+        .output()
+        .unwrap();
+    assert!(
+        sanity_out.status.success(),
+        "sanity git checkout failed: {}",
+        String::from_utf8_lossy(&sanity_out.stderr)
+    );
+    assert!(
+        sanity_marker.exists(),
+        "negative sanity check failed: executable post-checkout hook did not run without isolation"
+    );
+
+    // Dirty the source checkout before planting hostile hooks/config and taking the snapshot.
+    dirty_source_checkout(&source);
 
     let marker = root.join("PWNED");
-    let hook_path = source.join(".git/hooks/post-checkout");
-    fs::write(
-        &hook_path,
-        format!("#!/bin/sh\necho pwn > \"{}\"\n", marker.display()),
-    )
-    .unwrap();
+    let marker_str = marker.to_string_lossy().replace('\\', "/");
+    write_executable_hook(&source.join(".git/hooks/post-checkout"), &marker);
+    write_executable_hook(&source.join(".git/hooks/reference-transaction"), &marker);
     git_ok(
         &source,
         &[
             "config",
             "core.fsmonitor",
-            &format!("echo pwn > \"{}\"", marker.display()),
+            &format!("echo pwn > \"{marker_str}\""),
         ],
     );
     git_ok(
@@ -599,30 +747,331 @@ fn user_checkout_and_hooks_stay_byte_identical_and_hostile_hooks_never_run() {
         &[
             "config",
             "diff.external",
-            &format!("echo pwn > \"{}\"", marker.display()),
+            &format!("echo pwn > \"{marker_str}\""),
+        ],
+    );
+    git_ok(
+        &source,
+        &[
+            "config",
+            "core.alternateRefsCommand",
+            &format!("sh -c 'echo pwn > \"{marker_str}\"'"),
         ],
     );
 
+    assert!(!marker.exists(), "setup must not trigger hostile marker");
     let before = snapshot_repo(&source);
 
+    // 1. Initial clone, rev_parse, and worktree checkout.
     let mirror = ManagedMirror::ensure_from_local(&data, "repo1", &source).unwrap();
     assert_eq!(mirror.rev_parse("HEAD").unwrap(), head);
     {
         let wt = mirror.create_worktree(&head).unwrap();
         assert!(wt.path().join("hello.txt").exists());
     }
-    let after = snapshot_repo(&source);
 
+    // 2. Plant hostile core.alternateRefsCommand on the mirror (which has alternates pointing
+    //    to source/.git/objects) and exercise a reopen fetch.
+    git_ok(
+        mirror.mirror_dir(),
+        &[
+            "config",
+            "core.alternateRefsCommand",
+            &format!("sh -c 'echo pwn > \"{marker_str}\"'"),
+        ],
+    );
+    let reopened = ManagedMirror::ensure_from_local(&data, "repo1", &source).unwrap();
+    assert_eq!(reopened.rev_parse("HEAD").unwrap(), head);
+
+    // 3. Trial merge on the managed mirror.
+    let merge = reopened.trial_merge(&commit_a, &commit_b).unwrap();
+    assert!(merge.clean);
+
+    // 4. Rehearsal on both the hostile dirty source repo and the managed mirror.
+    let source_rehearsal = rehearse(
+        &source,
+        &head,
+        &[commit_a.clone(), commit_b.clone()],
+        RehearsalLimits::default(),
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(source_rehearsal.coverage.complete());
+    let mirror_rehearsal = rehearse(
+        reopened.mirror_dir(),
+        &head,
+        &[commit_a.clone(), commit_b.clone()],
+        RehearsalLimits::default(),
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(mirror_rehearsal.coverage.complete());
+
+    // 5. Read-only revision diff directly against the hostile source repo and mirror.
+    let source_diff = forge_git::diff::compare_revisions(
+        &source,
+        &base,
+        &commit_a,
+        &DerivedFileConfig::default(),
+        &DiffLimits::default(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(source_diff.total_files, 2);
+    let mirror_diff = forge_git::diff::compare_revisions(
+        reopened.mirror_dir(),
+        &base,
+        &commit_a,
+        &DerivedFileConfig::default(),
+        &DiffLimits::default(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(mirror_diff.total_files, 2);
+
+    let after = snapshot_repo(&source);
     assert_eq!(before, after, "user repository was modified");
     assert!(!marker.exists(), "hostile hook or config executed");
     assert!(
-        fs::read_dir(mirror.worktrees_dir())
+        fs::read_dir(reopened.worktrees_dir())
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert!(
+        fs::read_dir(reopened.scratch_dir())
             .unwrap()
             .next()
             .is_none()
     );
 
+    // 6. Also verify built-in core.fsmonitor=true cannot start a daemon or mutate the source repo.
+    git_ok(&source, &["config", "core.fsmonitor", "true"]);
+    let before_fsmonitor_true = snapshot_repo(&source);
+    let reopened_again = ManagedMirror::ensure_from_local(&data, "repo1", &source).unwrap();
+    {
+        let wt = reopened_again.create_worktree(&head).unwrap();
+        assert!(wt.path().join("hello.txt").exists());
+    }
+    assert!(
+        reopened_again
+            .trial_merge(&commit_a, &commit_b)
+            .unwrap()
+            .clean
+    );
+    let _ = rehearse(
+        &source,
+        &head,
+        &[commit_a.clone(), commit_b.clone()],
+        RehearsalLimits::default(),
+        None,
+        false,
+    )
+    .unwrap();
+    let _ = forge_git::diff::compare_revisions(
+        &source,
+        &base,
+        &commit_a,
+        &DerivedFileConfig::default(),
+        &DiffLimits::default(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        before_fsmonitor_true,
+        snapshot_repo(&source),
+        "user repository was modified when core.fsmonitor=true"
+    );
+    assert!(!marker.exists(), "hostile hook or config executed");
+
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn hostile_global_git_config_never_executes() {
+    let root = temp_dir("hostile-global");
+    let source = root.join("source");
+    let hostile_home = root.join("home");
+    let hostile_hooks = root.join("global-hooks");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&hostile_home).unwrap();
+    fs::create_dir_all(&hostile_hooks).unwrap();
+
+    let base = init_repo(&source);
+    git_ok(&source, &["checkout", "-b", "feature-a", &base]);
+    fs::write(source.join("hello.txt"), "from-a\n").unwrap();
+    git_ok(&source, &["add", "hello.txt"]);
+    git_ok(&source, &["commit", "-m", "feature a"]);
+    let commit_a = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "main"]);
+    fs::write(source.join("trunk.txt"), "trunk\n").unwrap();
+    git_ok(&source, &["add", "trunk.txt"]);
+    git_ok(&source, &["commit", "-m", "advance main"]);
+    let head = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Negative sanity check: hostile global config triggers during an unisolated `git diff`.
+    let sanity_marker = root.join("SANITY_GLOBAL_RAN");
+    let sanity_marker_str = sanity_marker.to_string_lossy().replace('\\', "/");
+    let sanity_gitconfig = root.join("sanity.gitconfig");
+    fs::write(
+        &sanity_gitconfig,
+        format!("[diff]\n\texternal = echo pwn > \"{sanity_marker_str}\"\n"),
+    )
+    .unwrap();
+    let sanity_out = Command::new("git")
+        .current_dir(&source)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", &sanity_gitconfig)
+        .args(["diff", &base, &commit_a])
+        .output()
+        .unwrap();
+    assert!(
+        sanity_out.status.success(),
+        "sanity git diff failed: {}",
+        String::from_utf8_lossy(&sanity_out.stderr)
+    );
+    assert!(
+        sanity_marker.exists(),
+        "negative sanity check failed: hostile GIT_CONFIG_GLOBAL did not run without isolation"
+    );
+
+    dirty_source_checkout(&source);
+
+    let marker = root.join("GLOBAL_PWNED");
+    let marker_str = marker.to_string_lossy().replace('\\', "/");
+    let hooks_str = hostile_hooks.to_string_lossy().replace('\\', "/");
+    write_executable_hook(&hostile_hooks.join("post-checkout"), &marker);
+    write_executable_hook(&hostile_hooks.join("reference-transaction"), &marker);
+
+    let hostile_cfg = format!(
+        "[core]\n\thooksPath = {hooks_str}\n\tfsmonitor = echo pwn > \"{marker_str}\"\n\talternateRefsCommand = sh -c 'echo pwn > \"{marker_str}\"'\n[diff]\n\texternal = echo pwn > \"{marker_str}\"\n"
+    );
+    let home_gitconfig = hostile_home.join(".gitconfig");
+    let explicit_gitconfig = root.join("explicit.gitconfig");
+    fs::write(&home_gitconfig, &hostile_cfg).unwrap();
+    fs::write(&explicit_gitconfig, &hostile_cfg).unwrap();
+
+    // Run forge-git operations in an isolated child process with hostile HOME and
+    // GIT_CONFIG_GLOBAL so parallel tests are never affected and no unsafe set_var is needed.
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "hostile_global_config_child_process",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("HOME", &hostile_home)
+        .env("USERPROFILE", &hostile_home)
+        .env("GIT_CONFIG_GLOBAL", &explicit_gitconfig)
+        .env("SUPREMAL_HOSTILE_GLOBAL_ROOT", &root)
+        .env("SUPREMAL_HOSTILE_GLOBAL_BASE", &base)
+        .env("SUPREMAL_HOSTILE_GLOBAL_COMMIT_A", &commit_a)
+        .env("SUPREMAL_HOSTILE_GLOBAL_HEAD", &head)
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "hostile global config child process failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr),
+    );
+    assert!(
+        root.join("data")
+            .join("mirrors")
+            .join("repo-global.git")
+            .exists(),
+        "child process did not execute mirror operations"
+    );
+    assert!(
+        !marker.exists(),
+        "hostile HOME or GIT_CONFIG_GLOBAL executed"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_repo_detects_unix_mode_and_symlink_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("snapshot-meta");
+    let file = root.join("file.txt");
+    let link = root.join("link.txt");
+    fs::write(&file, "same bytes\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink("file.txt", &link).unwrap();
+
+    let baseline = snapshot_repo(&root);
+
+    // Changing only Unix permissions must change the snapshot.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    let after_chmod = snapshot_repo(&root);
+    assert_ne!(baseline, after_chmod);
+
+    // Changing a symlink target (even to a dangling target) must change the snapshot without panicking.
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("dangling-target.txt", &link).unwrap();
+    let after_relink = snapshot_repo(&root);
+    assert_ne!(after_chmod, after_relink);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+#[ignore = "invoked in a subprocess by hostile_global_git_config_never_executes"]
+fn hostile_global_config_child_process() {
+    let Ok(root) = std::env::var("SUPREMAL_HOSTILE_GLOBAL_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let source = root.join("source");
+    let data = root.join("data");
+    let marker = root.join("GLOBAL_PWNED");
+    let base = std::env::var("SUPREMAL_HOSTILE_GLOBAL_BASE").unwrap();
+    let commit_a = std::env::var("SUPREMAL_HOSTILE_GLOBAL_COMMIT_A").unwrap();
+    let head = std::env::var("SUPREMAL_HOSTILE_GLOBAL_HEAD").unwrap();
+
+    let before = snapshot_repo(&source);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "repo-global", &source).unwrap();
+    assert_eq!(mirror.rev_parse("HEAD").unwrap(), head);
+    {
+        let wt = mirror.create_worktree(&head).unwrap();
+        assert!(wt.path().join("hello.txt").exists());
+    }
+    let reopened = ManagedMirror::ensure_from_local(&data, "repo-global", &source).unwrap();
+    assert!(reopened.trial_merge(&head, &commit_a).unwrap().clean);
+    let rehearsal = rehearse(
+        &source,
+        &head,
+        std::slice::from_ref(&commit_a),
+        RehearsalLimits::default(),
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(rehearsal.coverage.complete());
+    let diff = forge_git::diff::compare_revisions(
+        &source,
+        &base,
+        &commit_a,
+        &DerivedFileConfig::default(),
+        &DiffLimits::default(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(diff.total_files, 1);
+
+    assert_eq!(
+        before,
+        snapshot_repo(&source),
+        "user repository was modified under hostile global Git config"
+    );
+    assert!(!marker.exists(), "hostile global Git config executed");
 }
 
 #[test]
@@ -1142,6 +1591,7 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
     assert!(anon_args.contains(&"credential.helper=".to_owned()));
     assert!(!anon_args.contains(&"credential.helper=!gh auth git-credential".to_owned()));
     assert!(anon_args.contains(&"core.fsmonitor=false".to_owned()));
+    assert!(anon_args.contains(&"core.alternateRefsCommand=".to_owned()));
     assert!(anon_args.contains(&"submodule.recurse=false".to_owned()));
     let anon_envs = env_map(&anon);
     assert_eq!(

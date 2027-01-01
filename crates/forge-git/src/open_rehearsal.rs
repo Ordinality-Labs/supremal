@@ -838,7 +838,7 @@ fn landing_order(
     let mut iter = heads.iter().zip(direct);
     while let Some((&head, direct_conflict)) = iter.next() {
         let (mut results, timed_out) =
-            repo.merge(std::iter::once((base.as_str(), head)), &base, budget)?;
+            repo.merge(std::iter::once((base.as_str(), head)), trunk, budget)?;
         if timed_out {
             return Ok(None);
         }
