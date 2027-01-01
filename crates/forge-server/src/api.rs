@@ -43,7 +43,6 @@ struct State {
     origin: String,
     token: String,
     db: PathBuf,
-    storage: StorageConfig,
     stop: AtomicBool,
     actions: Option<actions::Actions>,
 }
@@ -70,8 +69,7 @@ impl Server {
                 "API bind address must be loopback",
             ));
         }
-        let storage =
-            StorageConfig::load(&StorageConfig::data_root(Some(db))).map_err(io::Error::other)?;
+        StorageConfig::load(&StorageConfig::data_root(Some(db))).map_err(io::Error::other)?;
         let listener = TcpListener::bind(addr)?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -89,7 +87,6 @@ impl Server {
             origin: format!("http://{addr}"),
             token,
             db: db.to_owned(),
-            storage,
             stop: AtomicBool::new(false),
             actions,
         });
@@ -315,13 +312,16 @@ fn reply(
         Next => views::next(page.map(|page| page.limit)),
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
         Incidents => views::incidents(),
-        Doctor => views::doctor(
-            SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
-            Ok(&state.storage),
-            forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
-                &state.db,
-            ))),
-        ),
+        Doctor => {
+            let data_root = StorageConfig::data_root(Some(&state.db));
+            let config = StorageConfig::load(&data_root);
+            views::doctor(
+                SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
+                config.as_ref(),
+                forge_store::backup::BackupState::load_optional(&data_root),
+                claims::now_ms(),
+            )
+        }
         Landing => views::landing_report(),
         OpenApi => openapi_document(),
         Claims => {

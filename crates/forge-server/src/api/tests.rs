@@ -818,3 +818,77 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+fn doctor_endpoint_reloads_storage_and_backup_and_fails_closed() {
+    let db = Database::new();
+    let data_root = db.0.parent().unwrap();
+    let server = db.bind();
+
+    let healthy = get(&server, "/api/v1/doctor");
+    assert_eq!(healthy["ok"], true);
+    let findings = healthy["data"]["findings"].as_array().unwrap();
+    for finding in findings {
+        assert!(finding["cause"].is_string(), "{finding}");
+        assert!(finding["source"].is_string(), "{finding}");
+        assert!(
+            finding["observed_at_ms"].is_i64() || finding["observed_at_ms"].is_null(),
+            "{finding}"
+        );
+        assert!(
+            finding["age_ms"].is_i64() || finding["age_ms"].is_null(),
+            "{finding}"
+        );
+        assert!(
+            !finding["next_step"].as_str().unwrap().contains("sup init"),
+            "{finding}"
+        );
+    }
+
+    // Corrupt backup.json after startup -> GET /api/v1/doctor fails closed.
+    let backup_path = data_root.join("backup.json");
+    std::fs::write(&backup_path, "{not valid json").unwrap();
+    let bad_backup = get(&server, "/api/v1/doctor");
+    assert_eq!(bad_backup["ok"], false);
+    let backup_finding = bad_backup["data"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["check"] == "backups")
+        .unwrap();
+    assert_eq!(backup_finding["status"], "error");
+    assert_eq!(backup_finding["source"], "backup.json");
+    assert!(
+        backup_finding["cause"]
+            .as_str()
+            .unwrap()
+            .contains("backup.json")
+    );
+    std::fs::remove_file(&backup_path).unwrap();
+
+    // Corrupt storage.json after startup -> live reload returns ok: false.
+    let storage_path = data_root.join("storage.json");
+    std::fs::write(&storage_path, r#"{"files":{"backend":"not-local"}}"#).unwrap();
+    let bad_storage = get(&server, "/api/v1/doctor");
+    assert_eq!(bad_storage["ok"], false);
+    let storage_finding = bad_storage["data"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["check"] == "storage_config")
+        .unwrap();
+    assert_eq!(storage_finding["status"], "error");
+    assert_eq!(storage_finding["source"], "storage_config");
+    assert!(
+        storage_finding["value"]
+            .as_str()
+            .unwrap()
+            .contains("not-local")
+    );
+    assert!(
+        storage_finding["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("storage.json")
+    );
+}

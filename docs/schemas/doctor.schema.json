@@ -9,7 +9,7 @@
     "ok": { "type": "boolean" },
     "data": {
       "type": "object",
-      "required": ["telemetry", "endpoints_contacted", "findings", "storage"],
+      "required": ["telemetry", "endpoints_contacted", "findings", "storage", "backup"],
       "properties": {
         "telemetry": { "const": false },
         "endpoints_contacted": { "type": "array" },
@@ -26,11 +26,72 @@
             }
           }
         },
+        "backup": {
+          "type": ["object", "null"],
+          "required": [
+            "schema_version",
+            "schedule",
+            "last_backup_at_ms",
+            "last_backup_at",
+            "last_backup_path",
+            "next_due_at_ms",
+            "next_due_at",
+            "last_tested_restore_at_ms",
+            "last_tested_restore_at",
+            "last_tested_restore_ok",
+            "last_tested_restore_bundle",
+            "last_tested_restore_error"
+          ],
+          "properties": {
+            "schema_version": { "type": "integer" },
+            "schedule": {
+              "type": ["object", "null"],
+              "required": ["interval_secs", "interval", "destination", "retain", "configured_at_ms", "configured_at"],
+              "properties": {
+                "interval_secs": { "type": "integer" },
+                "interval": { "type": "string" },
+                "destination": { "type": "string" },
+                "retain": { "type": ["integer", "null"] },
+                "configured_at_ms": { "type": "integer" },
+                "configured_at": { "type": "string" }
+              }
+            },
+            "last_backup_at_ms": { "type": ["integer", "null"] },
+            "last_backup_at": { "type": ["string", "null"] },
+            "last_backup_path": { "type": ["string", "null"] },
+            "next_due_at_ms": { "type": ["integer", "null"] },
+            "next_due_at": { "type": ["string", "null"] },
+            "last_tested_restore_at_ms": { "type": ["integer", "null"] },
+            "last_tested_restore_at": { "type": ["string", "null"] },
+            "last_tested_restore_ok": { "type": ["boolean", "null"] },
+            "last_tested_restore_bundle": { "type": ["string", "null"] },
+            "last_tested_restore_error": { "type": ["string", "null"] }
+          }
+        },
         "findings": {
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["check", "status", "value", "next_step"]
+            "required": [
+              "check",
+              "status",
+              "value",
+              "cause",
+              "source",
+              "observed_at_ms",
+              "age_ms",
+              "next_step"
+            ],
+            "properties": {
+              "check": { "type": "string" },
+              "status": { "enum": ["ok", "warning", "error", "unknown"] },
+              "value": { "type": "string" },
+              "cause": { "type": "string" },
+              "source": { "type": "string" },
+              "observed_at_ms": { "type": ["integer", "null"] },
+              "age_ms": { "type": ["integer", "null"] },
+              "next_step": { "type": "string" }
+            }
           }
         }
       }

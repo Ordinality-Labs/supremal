@@ -73,10 +73,41 @@ fn serve_and_cli_json_agree_including_store_doctor_warnings() {
         let (head, body) = raw.split_once("\r\n\r\n").unwrap();
         assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
         let http: Value = serde_json::from_str(body).unwrap();
-        assert_eq!(http, cli, "{target}");
+        if target == "doctor" {
+            assert_doctor_parity(&http, &cli);
+        } else {
+            assert_eq!(http, cli, "{target}");
+        }
     }
     drop(child);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+fn assert_doctor_parity(http: &Value, cli: &Value) {
+    let mut http_norm = http.clone();
+    let mut cli_norm = cli.clone();
+    let http_findings = http_norm["data"]["findings"].as_array_mut().unwrap();
+    let cli_findings = cli_norm["data"]["findings"].as_array_mut().unwrap();
+    assert_eq!(http_findings.len(), cli_findings.len());
+    for (hf, cf) in http_findings.iter_mut().zip(cli_findings.iter_mut()) {
+        for key in ["observed_at_ms", "age_ms"] {
+            match (hf[key].as_i64(), cf[key].as_i64()) {
+                (Some(h), Some(c)) => {
+                    assert!(
+                        (h - c).abs() <= 5_000,
+                        "{key} differed by more than 5s: http={h}, cli={c}"
+                    );
+                    hf[key] = Value::from(0);
+                    cf[key] = Value::from(0);
+                }
+                (None, None) => {
+                    assert!(hf[key].is_null() && cf[key].is_null());
+                }
+                _ => panic!("{key} nullability mismatch: http={hf}, cli={cf}"),
+            }
+        }
+    }
+    assert_eq!(http_norm, cli_norm, "doctor");
 }
 
 #[test]

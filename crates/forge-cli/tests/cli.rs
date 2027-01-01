@@ -336,7 +336,18 @@ fn startup_and_doctor_warn_about_an_uncleared_pause() {
         .unwrap();
     assert_eq!(warning["status"], "warning");
     assert!(warning["value"].as_str().unwrap().contains("owner/repo"));
-    assert!(String::from_utf8_lossy(&run(&["doctor"]).stdout).contains("WARNING: owner/repo"));
+    assert_eq!(warning["source"], "sqlite_store");
+    assert!(warning["cause"].as_str().unwrap().contains("owner/repo"));
+    assert!(warning["observed_at_ms"].is_i64());
+    assert_eq!(warning["age_ms"], 0);
+    assert_eq!(warning["next_step"], "run sup incident");
+    let human = String::from_utf8(run(&["doctor"]).stdout).unwrap();
+    assert!(
+        human.contains("WARNING (queue_pause): owner/repo"),
+        "{human}"
+    );
+    assert!(human.contains("source: sqlite_store"), "{human}");
+    assert!(human.contains("age: 0ms"), "{human}");
     store.clear_queue_pause("owner/repo").unwrap();
     assert!(run(&["trunk"]).stderr.is_empty());
     drop(store);
@@ -344,9 +355,24 @@ fn startup_and_doctor_warn_about_an_uncleared_pause() {
     std::fs::remove_file(&path).unwrap();
     std::fs::write(&path, "not a SQLite store").unwrap();
     let corrupt = run(&["doctor", "--json"]);
-    assert!(
-        String::from_utf8_lossy(&corrupt.stdout).contains("could not read local queue pause state")
+    assert_eq!(corrupt.status.code(), Some(1));
+    let corrupt_json: serde_json::Value = serde_json::from_slice(&corrupt.stdout).unwrap();
+    assert_eq!(corrupt_json["ok"], false);
+    let corrupt_finding = corrupt_json["data"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["check"] == "queue_pause")
+        .unwrap();
+    assert_eq!(corrupt_finding["status"], "error");
+    assert_eq!(
+        corrupt_finding["value"],
+        "could not read local queue pause state"
     );
+    assert!(!corrupt_finding["cause"].as_str().unwrap().is_empty());
+    assert_eq!(corrupt_finding["source"], "sqlite_store");
+    assert!(corrupt_finding["observed_at_ms"].is_i64());
+    assert_eq!(corrupt_finding["age_ms"], 0);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -453,6 +479,67 @@ fn doctor_reports_required_checks_and_no_telemetry() {
         assert!(body.contains(key), "missing {key} in {body}");
     }
     assert!(body.contains(r#""telemetry":false"#));
+    let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["ok"], true);
+    let findings = doc["data"]["findings"].as_array().unwrap();
+    assert!(!findings.is_empty());
+    for finding in findings {
+        assert!(
+            finding["cause"].as_str().is_some_and(|s| !s.is_empty()),
+            "{finding}"
+        );
+        assert!(
+            finding["source"].as_str().is_some_and(|s| !s.is_empty()),
+            "{finding}"
+        );
+        assert!(
+            finding["observed_at_ms"].is_i64() || finding["observed_at_ms"].is_null(),
+            "{finding}"
+        );
+        assert!(
+            finding["age_ms"].is_i64() || finding["age_ms"].is_null(),
+            "{finding}"
+        );
+        let next_step = finding["next_step"].as_str().unwrap();
+        assert!(!next_step.contains("sup init"), "{finding}");
+        assert!(!next_step.contains("Mergify"), "{finding}");
+    }
+}
+
+#[test]
+fn doctor_fails_closed_on_corrupt_backup_json() {
+    let root = std::env::temp_dir().join(format!("sup-doctor-backup-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("backup.json"), "{corrupt").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .arg("doctor")
+        .arg("--json")
+        .env("SUP_DATA_DIR", &root)
+        .env_remove("SUP_STORE_PATH")
+        .env_remove("SUPREMAL_STORAGE_CONFIG")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], false);
+    let finding = doc["data"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["check"] == "backups")
+        .unwrap();
+    assert_eq!(finding["status"], "error");
+    assert_eq!(finding["source"], "backup.json");
+    assert!(finding["cause"].as_str().unwrap().contains("backup.json"));
+    assert!(finding["observed_at_ms"].is_i64());
+    assert_eq!(finding["age_ms"], 0);
+    assert!(
+        finding["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("backup.json")
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

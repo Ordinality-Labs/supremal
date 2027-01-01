@@ -374,7 +374,12 @@ fn cmd_doctor(json: bool) -> ExitCode {
     let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
     let config = StorageConfig::load(&data_root);
     let backup = forge_store::backup::BackupState::load_optional(&data_root);
-    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
+    let response = views::doctor(
+        forge_store::queue_pause_warnings(),
+        config.as_ref(),
+        backup,
+        forge_server::claims::now_ms(),
+    );
     if json {
         println!("{response}");
     } else {
@@ -384,18 +389,36 @@ fn cmd_doctor(json: bool) -> ExitCode {
             .expect("doctor findings")
         {
             let field = |key: &str| finding[key].as_str().expect("doctor finding field");
+            let mut meta = Vec::new();
+            if let Some(source) = finding["source"].as_str().filter(|s| !s.is_empty()) {
+                meta.push(format!("source: {source}"));
+            }
+            if let Some(cause) = finding["cause"].as_str().filter(|s| !s.is_empty()) {
+                meta.push(format!("cause: {cause}"));
+            }
+            if let Some(age_ms) = finding["age_ms"].as_i64() {
+                meta.push(format!("age: {age_ms}ms"));
+            }
+            let details = if meta.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", meta.join(", "))
+            };
             if field("status") == "warning" {
                 println!(
-                    "  WARNING: {} -> next: {}",
+                    "  WARNING ({}): {}{} -> next: {}",
+                    field("check"),
                     field("value"),
+                    details,
                     field("next_step")
                 );
             } else {
                 println!(
-                    "  {}: {} ({}) -> next: {}",
+                    "  {}: {} ({}){} -> next: {}",
                     field("check"),
                     field("status"),
                     field("value"),
+                    details,
                     field("next_step")
                 );
             }
