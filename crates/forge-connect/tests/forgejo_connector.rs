@@ -815,9 +815,7 @@ fn live_lifecycle(prefix: &str, flavor: ForgeFlavor) {
         && item.side == Some(CommentSide::New)));
 
     wait_for_fixture_mergeable(&mut raw, url, number, sha);
-    connector
-        .merge_pull_request(OWNER, NAME, number, "merge", Some(sha))
-        .unwrap();
+    merge_fixture_pull_request(&mut connector, &mut raw, url, number, sha);
     assert_eq!(
         complete(connector.get_pull_request(OWNER, NAME, number, NOW)).state,
         "merged"
@@ -826,20 +824,88 @@ fn live_lifecycle(prefix: &str, flavor: ForgeFlavor) {
     assert_ne!(trunk_after.oid, trunk.oid);
 }
 
+const MERGE_405_MAX_ATTEMPTS: usize = 20;
+
+fn is_transient_merge_405(err: &TransportError) -> bool {
+    matches!(
+        err,
+        TransportError::Failed(message) if message == "Forgejo/Gitea API returned HTTP 405"
+    )
+}
+
+fn merge_pull_request_with_retry<T: ForgejoHttpTransport>(
+    connector: &mut ForgejoConnector<T>,
+    number: u64,
+    expected_head_sha: Option<&str>,
+    max_attempts: usize,
+    mut wait_ready: impl FnMut(),
+    mut sleep: impl FnMut(),
+) -> Result<(), (usize, TransportError)> {
+    assert!(max_attempts > 0, "max_attempts must be at least 1");
+    for attempt in 1..=max_attempts {
+        match connector.merge_pull_request(OWNER, NAME, number, "merge", expected_head_sha) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_merge_405(&err) && attempt < max_attempts => {
+                sleep();
+                wait_ready();
+            }
+            Err(err) => return Err((attempt, err)),
+        }
+    }
+    unreachable!("merge retry loop always returns on the final attempt")
+}
+
 #[allow(
     clippy::disallowed_methods,
-    reason = "wait for the disposable forge's background PR check"
+    reason = "wait between retries when the disposable forge returns transient HTTP 405 during merge"
 )]
-fn wait_for_fixture_mergeable(
-    transport: &mut CurlForgejoTransport,
+fn merge_fixture_pull_request<T: ForgejoHttpTransport>(
+    connector: &mut ForgejoConnector<T>,
+    raw: &mut T,
     url: &str,
     number: u64,
     sha: &str,
 ) {
-    let path = format!("{url}/api/v1{REPO}/pulls/{number}");
-    for _ in 0..40 {
+    if let Err((attempts, err)) = merge_pull_request_with_retry(
+        connector,
+        number,
+        Some(sha),
+        MERGE_405_MAX_ATTEMPTS,
+        || wait_for_fixture_mergeable(raw, url, number, sha),
+        || std::thread::sleep(std::time::Duration::from_millis(250)),
+    ) {
+        panic!("PR {number} merge failed after {attempts} attempt(s): {err:?}");
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "wait for the disposable forge's background PR check"
+)]
+fn wait_for_fixture_mergeable<T: ForgejoHttpTransport>(
+    transport: &mut T,
+    url: &str,
+    number: u64,
+    sha: &str,
+) {
+    wait_for_fixture_mergeable_with_sleep(transport, url, number, sha, 40, || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    });
+}
+
+fn wait_for_fixture_mergeable_with_sleep<T: ForgejoHttpTransport>(
+    transport: &mut T,
+    url: &str,
+    number: u64,
+    sha: &str,
+    max_attempts: usize,
+    mut sleep: impl FnMut(),
+) {
+    let pull_path = format!("{url}/api/v1{REPO}/pulls/{number}");
+    let status_path = format!("{url}/api/v1{REPO}/commits/{sha}/status");
+    for attempt in 0..max_attempts {
         let response = transport
-            .request("GET", &path, None)
+            .request("GET", &pull_path, None)
             .expect("fixture merge readiness");
         assert_eq!(response.status, 200, "could not read fixture PR");
         let pull: Value = serde_json::from_str(&response.body).expect("fixture PR JSON");
@@ -848,13 +914,36 @@ fn wait_for_fixture_mergeable(
             Some(sha),
             "fixture head changed"
         );
-        match pull["mergeable"].as_bool() {
-            Some(true) => return,
-            Some(false) => std::thread::sleep(std::time::Duration::from_millis(250)),
+        let mergeable = match pull["mergeable"].as_bool() {
+            Some(flag) => flag,
             None => panic!("fixture PR has no mergeable flag"),
+        };
+        let is_open = pull["state"].as_str() == Some("open");
+        if is_open && mergeable && fixture_status_is_success(transport, &status_path) {
+            return;
+        }
+        if attempt + 1 < max_attempts {
+            sleep();
         }
     }
-    panic!("PR {number} did not become mergeable");
+    panic!("PR {number} did not become open, mergeable, and pass supremal/test");
+}
+
+fn fixture_status_is_success<T: ForgejoHttpTransport>(
+    transport: &mut T,
+    status_path: &str,
+) -> bool {
+    let response = transport
+        .request("GET", status_path, None)
+        .expect("fixture commit status readiness");
+    assert_eq!(response.status, 200, "could not read fixture commit status");
+    let combined: Value = serde_json::from_str(&response.body).expect("fixture commit status JSON");
+    combined["statuses"].as_array().is_some_and(|statuses| {
+        statuses.iter().any(|entry| {
+            entry["context"].as_str() == Some("supremal/test")
+                && entry["status"].as_str() == Some("success")
+        })
+    })
 }
 
 fn fixture_post(
@@ -873,4 +962,128 @@ fn fixture_post(
         response.body
     );
     serde_json::from_str(&response.body).expect("fixture JSON")
+}
+
+#[test]
+fn merge_retry_recovers_from_transient_http_405() {
+    let mut http = MockTransport::default();
+    let payload = json!({"Do": "merge", "head_commit_id": "new"});
+    http.post(format!("{PULL}/merge"), payload.clone(), 405, None);
+    http.post(format!("{PULL}/merge"), payload.clone(), 405, None);
+    http.post(format!("{PULL}/merge"), payload, 204, None);
+    let mut connector = connect(http, true);
+
+    let mut readiness_checks = 0;
+    let mut sleeps = 0;
+    let result = merge_pull_request_with_retry(
+        &mut connector,
+        7,
+        Some("new"),
+        5,
+        || readiness_checks += 1,
+        || sleeps += 1,
+    );
+
+    assert!(
+        result.is_ok(),
+        "expected transient 405 recovery: {result:?}"
+    );
+    assert_eq!(sleeps, 2);
+    assert_eq!(readiness_checks, 2);
+}
+
+#[test]
+fn merge_retry_fails_immediately_on_http_409_and_403() {
+    for status in [409_u16, 403_u16] {
+        let mut http = MockTransport::default();
+        http.post(
+            format!("{PULL}/merge"),
+            json!({"Do": "merge", "head_commit_id": "new"}),
+            status,
+            None,
+        );
+        let mut connector = connect(http, true);
+
+        let mut readiness_checks = 0;
+        let mut sleeps = 0;
+        let err = merge_pull_request_with_retry(
+            &mut connector,
+            7,
+            Some("new"),
+            5,
+            || readiness_checks += 1,
+            || sleeps += 1,
+        )
+        .expect_err("non-405 HTTP error should fail immediately");
+
+        assert_eq!(err.0, 1);
+        assert_eq!(
+            err.1,
+            TransportError::Failed(format!("Forgejo/Gitea API returned HTTP {status}"))
+        );
+        assert_eq!(sleeps, 0);
+        assert_eq!(readiness_checks, 0);
+    }
+}
+
+#[test]
+fn merge_retry_stops_at_retry_limit_on_persistent_http_405() {
+    let mut http = MockTransport::default();
+    let payload = json!({"Do": "merge", "head_commit_id": "new"});
+    for _ in 0..3 {
+        http.post(format!("{PULL}/merge"), payload.clone(), 405, None);
+    }
+    let mut connector = connect(http, true);
+
+    let mut readiness_checks = 0;
+    let mut sleeps = 0;
+    let err = merge_pull_request_with_retry(
+        &mut connector,
+        7,
+        Some("new"),
+        3,
+        || readiness_checks += 1,
+        || sleeps += 1,
+    )
+    .expect_err("persistent 405 should fail after exhausting retry budget");
+
+    assert_eq!(err.0, 3);
+    assert_eq!(
+        err.1,
+        TransportError::Failed("Forgejo/Gitea API returned HTTP 405".to_owned())
+    );
+    assert_eq!(sleeps, 2);
+    assert_eq!(readiness_checks, 2);
+}
+
+#[test]
+fn wait_for_fixture_mergeable_checks_open_state_mergeable_and_commit_status() {
+    let mut http = MockTransport::default();
+    let mut pull_not_mergeable = pull_json("new", "open", false);
+    pull_not_mergeable["mergeable"] = json!(false);
+    http.get(PULL, pull_not_mergeable, None);
+
+    let mut pull_not_open = pull_json("new", "closed", false);
+    pull_not_open["mergeable"] = json!(true);
+    http.get(PULL, pull_not_open, None);
+
+    let mut pull_ready = pull_json("new", "open", false);
+    pull_ready["mergeable"] = json!(true);
+    http.get(PULL, pull_ready.clone(), None);
+    http.get(
+        format!("{REPO}/commits/new/status"),
+        json!({"statuses": [status_json("pending")]}),
+        None,
+    );
+
+    http.get(PULL, pull_ready, None);
+    http.get(
+        format!("{REPO}/commits/new/status"),
+        json!({"statuses": [status_json("success")]}),
+        None,
+    );
+
+    let mut sleeps = 0;
+    wait_for_fixture_mergeable_with_sleep(&mut http, BASE, 7, "new", 5, || sleeps += 1);
+    assert_eq!(sleeps, 3);
 }
