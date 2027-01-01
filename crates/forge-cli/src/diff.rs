@@ -7,6 +7,7 @@ use forge_core::diff::{
     ReviewDiff, to_split_rows,
 };
 use forge_git::diff::{compare_revisions, compare_since_last_review, read_derived_config};
+use forge_store::untrusted::{untrusted_opt, untrusted_value};
 use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
@@ -136,9 +137,9 @@ fn derived_name(rule: DerivedRuleKind) -> &'static str {
 fn review_json(review: &ReviewDiff, mode: DiffMode) -> Value {
     json!({
         "mode": mode_name(mode),
-        "base_rev": review.base_rev,
-        "head_rev": review.head_rev,
-        "compared_against_rev": review.compared_against_rev,
+        "base_rev": untrusted_value("revision_oid", &review.base_rev),
+        "head_rev": untrusted_value("revision_oid", &review.head_rev),
+        "compared_against_rev": untrusted_opt("revision_oid", review.compared_against_rev.as_deref()),
         "trunk_changes_removed": review.trunk_changes_removed,
         "total_files": review.total_files,
         "total_additions": review.total_additions,
@@ -168,7 +169,7 @@ fn file_json(file: &FileDiff, mode: DiffMode) -> Value {
             let mut value = json!({
                 "old_start": hunk.old_start, "old_count": hunk.old_count,
                 "new_start": hunk.new_start, "new_count": hunk.new_count,
-                "header": hunk.header,
+                "header": untrusted_value("diff_hunk_header", &hunk.header),
             });
             match mode {
                 DiffMode::Unified => {
@@ -191,7 +192,9 @@ fn file_json(file: &FileDiff, mode: DiffMode) -> Value {
         })
         .collect();
     json!({
-        "path": file.path, "old_path": file.old_path, "change_kind": change, "similarity": similarity,
+        "path": untrusted_value("file_path", &file.path),
+        "old_path": untrusted_opt("file_path", file.old_path.as_deref()),
+        "change_kind": change, "similarity": similarity,
         "file_kind": kind, "mime": mime,
         "derived_rule": file.derived_rule.map(derived_name),
         "collapsed_by_default": file.collapsed_by_default,
@@ -210,8 +213,11 @@ fn line_json(line: &DiffLine) -> Value {
         DiffLineKind::MovedFrom { group_id } => ("moved_from", Some(group_id)),
         DiffLineKind::MovedTo { group_id } => ("moved_to", Some(group_id)),
     };
-    json!({ "kind": kind, "group_id": group_id, "old_line": line.old_line, "new_line": line.new_line, "text": line.text,
-        "no_newline_at_eof": line.no_newline_at_eof })
+    json!({
+        "kind": kind, "group_id": group_id, "old_line": line.old_line, "new_line": line.new_line,
+        "text": untrusted_value("diff_line", &line.text),
+        "no_newline_at_eof": line.no_newline_at_eof
+    })
 }
 
 fn image_json(blob: &ImageBlob) -> Value {

@@ -6,9 +6,11 @@ use std::process::ExitCode;
 use forge_core::landing_order::{
     ChangeInput, ConflictEdge, ConflictGraph, RehearsalState, suggest_landing_order,
 };
+use forge_core::packet::{MAX_TEXT_BYTES, sanitize_untrusted_text};
+use forge_store::untrusted::untrusted_value;
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 struct Snapshot {
     changes: Vec<ChangeInput>,
@@ -134,14 +136,18 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
             "advisory": advice.advisory,
             "notice": advice.notice,
             "ordered": advice.ordered.iter().map(|row| json!({
-                "id": redact_secrets(&row.id), "reason": redact_secrets(&row.reason),
+                "id": untrusted_value("change_id", &row.id),
+                "reason": untrusted_value("advice_reason", &row.reason),
             })).collect::<Vec<_>>(),
             "combine": advice.combine.iter().map(|row| json!({
-                "change_a": redact_secrets(&row.change_a), "change_b": redact_secrets(&row.change_b),
-                "agent": redact_secrets(&row.agent), "reason": redact_secrets(&row.reason),
+                "change_a": untrusted_value("change_id", &row.change_a),
+                "change_b": untrusted_value("change_id", &row.change_b),
+                "agent": untrusted_value("agent_id", &row.agent),
+                "reason": untrusted_value("advice_reason", &row.reason),
             })).collect::<Vec<_>>(),
             "unrehearsed": advice.unrehearsed.iter().map(|row| json!({
-                "id": redact_secrets(&row.id), "reason": redact_secrets(&row.reason),
+                "id": untrusted_value("change_id", &row.id),
+                "reason": untrusted_value("unrehearsed_reason", &row.reason),
             })).collect::<Vec<_>>(),
         });
         emit_json("suggest order", true, &data.to_string());
@@ -211,10 +217,7 @@ fn validate(snapshot: &Snapshot) -> Result<(), &'static str> {
 }
 
 fn display(text: &str) -> String {
-    redact_secrets(text).replace(
-        |ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'),
-        " ",
-    )
+    sanitize_untrusted_text(text, MAX_TEXT_BYTES, true).text
 }
 
 fn error(json: bool, message: &str, code: u8) -> ExitCode {

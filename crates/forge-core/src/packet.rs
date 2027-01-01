@@ -4,6 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const DEFAULT_MAX_LOG_BYTES: usize = 4096;
+pub const MAX_TEXT_BYTES: usize = DEFAULT_MAX_LOG_BYTES;
 pub const REPAIR_PACKAGE_SCHEMA: &str = "pqvcs/repair-package/v1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +60,59 @@ impl Default for PacketLimits {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanitizedText {
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// Returns true for Unicode bidirectional format characters that can visually
+/// reorder or spoof rendered text (`U+061C`, `U+200E`, `U+200F`,
+/// `U+202A..=U+202E`, `U+2066..=U+2069`).
+pub const fn is_bidi_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Sanitize untrusted external text:
+/// 1. Redact secrets before any truncation so partial secrets cannot leak.
+/// 2. Strip Unicode bidi format characters and control characters.
+/// 3. In `single_line` mode, collapse line breaks (`\n`, `\r`, U+2028, U+2029)
+///    into spaces so untrusted fields cannot forge structured output lines.
+/// 4. Enforce `max_bytes` truncation on a UTF-8 character boundary.
+pub fn sanitize_untrusted_text(raw: &str, max_bytes: usize, single_line: bool) -> SanitizedText {
+    let redacted = redact_secrets(raw);
+    let mut cleaned = String::with_capacity(redacted.len());
+    let mut prev_line_break = false;
+    for ch in redacted.chars() {
+        if is_bidi_format(ch) {
+            continue;
+        }
+        if single_line && matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+            if !prev_line_break {
+                cleaned.push(' ');
+                prev_line_break = true;
+            }
+            continue;
+        }
+        prev_line_break = false;
+        if ch.is_control() && (single_line || ch != '\n') {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    let truncated = cleaned.len() > max_bytes;
+    if truncated {
+        cleaned.truncate(cleaned.floor_char_boundary(max_bytes));
+    }
+    SanitizedText {
+        text: cleaned,
+        truncated,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UntrustedField {
     pub source: &'static str,
     pub text: String,
@@ -66,16 +120,12 @@ pub struct UntrustedField {
 }
 
 impl UntrustedField {
-    fn new(source: &'static str, raw: &str, max_bytes: usize) -> Self {
-        let mut text = redact_secrets(raw);
-        let truncated = text.len() > max_bytes;
-        if truncated {
-            text.truncate(text.floor_char_boundary(max_bytes));
-        }
+    pub fn new(source: &'static str, raw: &str, max_bytes: usize) -> Self {
+        let sanitized = sanitize_untrusted_text(raw, max_bytes, false);
         Self {
             source,
-            text,
-            truncated,
+            text: sanitized.text,
+            truncated: sanitized.truncated,
         }
     }
 }
@@ -530,5 +580,40 @@ mod tests {
                 .unwrap()
                 .is_complete()
         );
+    }
+
+    #[test]
+    fn sanitizer_removes_control_chars_collapses_newlines_and_strips_bidi_overrides() {
+        let bidi = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        let mut raw = String::from("a\x00\x07\x1b[31m\x7fb");
+        for ch in bidi {
+            raw.push(ch);
+        }
+        raw.push_str("c\r\nd\ne\u{2028}f\u{2029}g");
+
+        let multiline = sanitize_untrusted_text(&raw, MAX_TEXT_BYTES, false);
+        assert!(!multiline.truncated);
+        assert_eq!(multiline.text, "a[31mbc\nd\ne\u{2028}f\u{2029}g");
+        for ch in bidi {
+            assert!(!multiline.text.contains(ch), "bidi {ch:?} survived");
+        }
+
+        let single = sanitize_untrusted_text(&raw, MAX_TEXT_BYTES, true);
+        assert!(!single.truncated);
+        assert_eq!(single.text, "a[31mbc d e f g");
+        assert!(!single.text.contains('\n'));
+        assert!(!single.text.contains('\r'));
+        for ch in bidi {
+            assert!(!single.text.contains(ch), "bidi {ch:?} survived");
+        }
+
+        let secret_before_cut =
+            sanitize_untrusted_text("prefix ghp_secretTokenValue1234567890 suffix", 17, true);
+        assert!(secret_before_cut.truncated);
+        assert_eq!(secret_before_cut.text, "prefix [REDACTED]");
+        assert!(!secret_before_cut.text.contains("ghp_"));
     }
 }

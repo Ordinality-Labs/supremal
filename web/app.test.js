@@ -764,3 +764,41 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     assert.ok(p95 < 1000);
   }
 });
+
+test("Landing and Trunk render marked untrusted text objects with data-trust attributes", () => {
+  const markedLanding = {
+    ...landing,
+    groups: [
+      {
+        ...landing.groups[0],
+        changes: [
+          {
+            ...landing.groups[0].changes[0],
+            change: { trust: "untrusted", source: "change_id", truncated: false, text: "PR #99" },
+            repository: { trust: "untrusted", source: "repository", truncated: false, text: "org/<repo>" },
+            reason: { trust: "untrusted", source: "change_reason", truncated: false, text: "Queued behind #98" },
+          },
+        ],
+      },
+    ],
+  };
+  const landingHtml = renderLanding(markedLanding);
+  assert.match(landingHtml, /data-trust="untrusted" data-source="change_id">PR #99<\/bdi>/);
+  assert.match(landingHtml, /data-trust="untrusted" data-source="repository">org\/&lt;repo&gt;<\/bdi>/);
+  assert.match(landingHtml, /data-trust="untrusted" data-source="change_reason">Queued behind #98<\/bdi>/);
+
+  const markedTrunk = {
+    ...trunk,
+    checks: [
+      {
+        ...trunk.checks[0],
+        name: { trust: "untrusted", source: "check_name", truncated: false, text: "Integration <suite>" },
+        reason: { trust: "untrusted", source: "check_reason", truncated: false, text: "Timed out" },
+      },
+    ],
+  };
+  const trunkHtml = renderTrunk(markedTrunk);
+  assert.match(trunkHtml, /data-trust="untrusted" data-source="check_name">Integration &lt;suite&gt;<\/bdi>/);
+  assert.match(trunkHtml, /data-trust="untrusted" data-source="check_reason">Timed out<\/bdi>/);
+});
+

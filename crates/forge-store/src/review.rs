@@ -8,6 +8,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::migrations::REVIEW_SCHEMA_VERSION;
+use crate::untrusted::{extract_untrusted_str, untrusted_opt, untrusted_value};
 use crate::{SqliteStore, StoreError};
 
 fn invalid() -> StoreError {
@@ -113,9 +114,9 @@ impl SqliteStore {
 
 pub fn review_draft_json(draft: &ReviewDraft) -> Value {
     let mut value = target_json(&draft.target);
-    value["id"] = json!(draft.id);
-    value["revision"] = json!(draft.revision);
-    value["body"] = json!(draft.body);
+    value["id"] = untrusted_value("review_draft_id", &draft.id);
+    value["revision"] = untrusted_value("revision_oid", &draft.revision);
+    value["body"] = untrusted_value("review_body", &draft.body);
     value
 }
 
@@ -133,19 +134,19 @@ pub fn review_item_json(item: &ReviewInboxItem) -> Value {
     let mut value = target_json(&item.target);
     let facts = &item.facts;
     let (host, context_only) = evaluate_host_approvals(&item.target, item.approvals.clone());
-    value["id"] = json!(item.id);
-    value["title"] = json!(item.title);
+    value["id"] = untrusted_value("review_item_id", &item.id);
+    value["title"] = untrusted_value("review_title", &item.title);
     value["kind"] = json!(item.kind.as_str());
     value["next_action"] = json!(item.kind.next_action().as_str());
     value["host_says"] = json!({
-        "approval_state": facts.host_says.approval_state,
-        "approval_rules": facts.host_says.approval_rules,
+        "approval_state": untrusted_opt("approval_state", facts.host_says.approval_state.as_deref()),
+        "approval_rules": untrusted_opt("approval_rules", facts.host_says.approval_rules.as_deref()),
         "approvals": host.iter().map(approval_json).collect::<Vec<_>>(),
     });
     value["supremal_saw"] = json!({
-        "revision": facts.supremal_saw.revision,
-        "trunk": facts.supremal_saw.trunk,
-        "rehearsal": facts.supremal_saw.rehearsal,
+        "revision": untrusted_value("revision_oid", &facts.supremal_saw.revision),
+        "trunk": untrusted_opt("trunk_state", facts.supremal_saw.trunk.as_deref()),
+        "rehearsal": untrusted_opt("rehearsal_state", facts.supremal_saw.rehearsal.as_deref()),
         "observed_at_ms": facts.supremal_saw.observed_at_ms,
     });
     value["proof_verifies"] = json!(facts.proof_verifies.as_str());
@@ -203,8 +204,11 @@ fn parse_review_item(value: &Value) -> Result<ReviewInboxItem, StoreError> {
 
 fn target_json(target: &ReviewTarget) -> Value {
     json!({
-        "provider": target.source.provider, "instance": target.source.instance,
-        "account": target.source.account, "repository": target.repository, "change": target.change,
+        "provider": untrusted_value("provider", &target.source.provider),
+        "instance": untrusted_value("instance", &target.source.instance),
+        "account": untrusted_value("account", &target.source.account),
+        "repository": untrusted_value("repository", &target.repository),
+        "change": untrusted_value("change_id", &target.change),
     })
 }
 
@@ -222,9 +226,12 @@ fn parse_target(value: &Value) -> Result<ReviewTarget, StoreError> {
 
 fn approval_json(approval: &HostApproval) -> Value {
     json!({
-        "provider": approval.provider, "instance": approval.instance,
-        "repository": approval.repository, "change": approval.change,
-        "reviewer": approval.reviewer, "decision": approval.decision,
+        "provider": untrusted_value("provider", &approval.provider),
+        "instance": untrusted_value("instance", &approval.instance),
+        "repository": untrusted_value("repository", &approval.repository),
+        "change": untrusted_value("change_id", &approval.change),
+        "reviewer": untrusted_value("reviewer", &approval.reviewer),
+        "decision": untrusted_value("review_decision", &approval.decision),
     })
 }
 
@@ -240,7 +247,9 @@ fn parse_approval(value: &Value) -> Result<HostApproval, StoreError> {
 }
 
 fn string(value: &Value, name: &str) -> Result<String, StoreError> {
-    value[name].as_str().map(str::to_owned).ok_or_else(invalid)
+    extract_untrusted_str(&value[name])
+        .map(str::to_owned)
+        .ok_or_else(invalid)
 }
 
 fn optional_string(value: &Value, name: &str) -> Result<Option<String>, StoreError> {

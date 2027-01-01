@@ -116,11 +116,12 @@ fn review_diff_round_trips_and_uses_the_same_authenticated_views_and_csp() {
     });
     view["diff"] = diff.clone();
     let parsed = Views::from_json(&view).unwrap();
-    assert_eq!(parsed.to_json(), view);
+    let serialized = parsed.to_json();
+    assert_eq!(Views::from_json(&serialized).unwrap().to_json(), serialized);
     let server = WebServer::bind(0, &parsed).unwrap();
     let headers = format!("Authorization: Bearer {}\r\n", server.session_token());
     for (path, expected) in [
-        ("/api/views", &view),
+        ("/api/views", &serialized),
         ("/api/diff", &diff),
         ("/api/v1/views/reviews", &diff),
     ] {
@@ -389,9 +390,15 @@ fn landing_prioritizes_groups_and_retains_required_row_data() {
             assert!(group["changes"][0].get(field).is_some(), "{field}");
         }
     }
-    assert_eq!(groups[0]["changes"][0]["account"], "工程 & QA");
+    assert_eq!(groups[0]["changes"][0]["account"]["trust"], "untrusted");
+    assert_eq!(groups[0]["changes"][0]["account"]["source"], "account");
+    assert_eq!(groups[0]["changes"][0]["account"]["text"], "工程 & QA");
     assert_eq!(view["trunk"]["verdict"], "broken");
-    assert_eq!(view["open_incident"]["id"], "INC-42");
+    assert_eq!(view["trunk"]["branch"]["trust"], "untrusted");
+    assert_eq!(view["trunk"]["branch"]["source"], "branch_name");
+    assert_eq!(view["open_incident"]["id"]["trust"], "untrusted");
+    assert_eq!(view["open_incident"]["id"]["source"], "incident_id");
+    assert_eq!(view["open_incident"]["id"]["text"], "INC-42");
     assert_eq!(view["open_incident"]["batch_ran_check"], false);
 }
 
@@ -399,11 +406,32 @@ fn landing_prioritizes_groups_and_retains_required_row_data() {
 fn trunk_preserves_verdict_history_breakages_and_exposure() {
     let fixture = snapshot();
     let view = Views::from_json(&fixture).unwrap().trunk.to_json();
-    assert_eq!(view, fixture["trunk"]);
+    let round_tripped = Views::from_json(&json!({
+        "landing": Views::from_json(&fixture).unwrap().landing.to_json(),
+        "trunk": view,
+    }))
+    .unwrap()
+    .trunk
+    .to_json();
+    assert_eq!(round_tripped, view);
+    assert_eq!(view["checks"][0]["name"]["trust"], "untrusted");
+    assert_eq!(view["checks"][0]["name"]["source"], "check_name");
     assert_eq!(view["checks"][0]["verdict"], "fail");
     assert_eq!(view["checks"][0]["history"][2]["verdict"], "not_evaluated");
-    assert_eq!(view["breakages"][0]["repairing_change"], "PR #206");
-    assert_eq!(view["exposure"][0]["skipped_paths"][0], "docs/**");
+    assert_eq!(
+        view["breakages"][0]["repairing_change"]["trust"],
+        "untrusted"
+    );
+    assert_eq!(view["breakages"][0]["repairing_change"]["text"], "PR #206");
+    assert_eq!(
+        view["exposure"][0]["skipped_paths"][0]["trust"],
+        "untrusted"
+    );
+    assert_eq!(
+        view["exposure"][0]["skipped_paths"][0]["source"],
+        "file_path"
+    );
+    assert_eq!(view["exposure"][0]["skipped_paths"][0]["text"], "docs/**");
 }
 
 #[test]
@@ -419,7 +447,19 @@ fn distinguishes_empty_partial_offline_and_invalid_data() {
     fixture["landing"]["data_status"] = json!("partial");
     fixture["landing"]["missing_sources"] = json!(["queue"]);
     fixture["trunk"]["data_status"] = json!("offline");
-    assert_eq!(Views::from_json(&fixture).unwrap().to_json(), fixture);
+    let marked = Views::from_json(&fixture).unwrap().to_json();
+    assert_eq!(marked["landing"]["data_status"], "partial");
+    assert_eq!(
+        marked["landing"]["missing_sources"][0]["trust"],
+        "untrusted"
+    );
+    assert_eq!(
+        marked["landing"]["missing_sources"][0]["source"],
+        "missing_source"
+    );
+    assert_eq!(marked["landing"]["missing_sources"][0]["text"], "queue");
+    assert_eq!(marked["trunk"]["data_status"], "offline");
+    assert_eq!(Views::from_json(&marked).unwrap().to_json(), marked);
     fixture["trunk"]["data_status"] = json!("typo");
     assert_eq!(
         Views::from_json(&fixture).unwrap_err(),
@@ -441,7 +481,7 @@ fn builds_and_serializes_200_rows_under_budget() {
         let view = Views::from_json(&fixture).unwrap().landing.to_json();
         let body = view.to_string();
         times.push(start.elapsed());
-        assert_eq!(body.matches("\"account\"").count(), 200);
+        assert_eq!(body.matches("\"account\":{").count(), 200);
     }
     times.sort_unstable();
     let p95 = times[18];

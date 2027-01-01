@@ -34,9 +34,16 @@ const BIDI_NAMES = {
   "2068": "FSI", "2069": "PDI",
 };
 
+function untrustedText(value) {
+  if (value && typeof value === "object" && value.trust === "untrusted" && typeof value.text === "string") {
+    return value.text;
+  }
+  return value;
+}
+
 function escapeHtml(value) {
   const escapes = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-  return String(value ?? t("unknown")).replace(/[&<>"']/g, character => escapes[character]);
+  return String(untrustedText(value) ?? t("unknown")).replace(/[&<>"']/g, character => escapes[character]);
 }
 
 function bidiInfo(character) {
@@ -45,20 +52,25 @@ function bidiInfo(character) {
 }
 
 function plainText(value) {
-  return String(value ?? t("unknown")).replace(BIDI, character => `[${t("bidiControl", bidiInfo(character))}]`);
+  return String(untrustedText(value) ?? t("unknown")).replace(BIDI, character => `[${t("bidiControl", bidiInfo(character))}]`);
 }
 
 function safeText(value) {
+  const isUntrusted = value && typeof value === "object" && value.trust === "untrusted" && typeof value.text === "string";
   const html = escapeHtml(value).replace(BIDI, character => {
     const info = bidiInfo(character);
     const description = escapeHtml(t("bidiControl", info));
     return `<span class="bidi-mark" dir="ltr" title="${description}" aria-label="${description}"><span aria-hidden="true">${info.point}</span><span class="sr-only">${description}</span></span>`;
   });
-  return `<bdi dir="auto">${html}</bdi>`;
+  const trustAttrs = isUntrusted
+    ? ` data-trust="untrusted"${typeof value.source === "string" ? ` data-source="${escapeHtml(value.source)}"` : ""}`
+    : "";
+  return `<bdi dir="auto"${trustAttrs}>${html}</bdi>`;
 }
 
 function code(value) {
-  return value == null ? t("unknown") : `<code>${safeText(value)}</code>`;
+  const unwrapped = untrustedText(value);
+  return unwrapped == null ? t("unknown") : `<code>${safeText(value)}</code>`;
 }
 
 function formatAge(timestamp, now = Date.now(), { showUtc = false } = {}) {
@@ -176,7 +188,8 @@ function renderTrunk(data, now = Date.now(), options) {
     ${check.history.length ? `<ul class="history" role="list" aria-label="${escapeHtml(t("recentHistory"))}">${check.history.map(entry => {
       const [key, glyph, tone] = verdict(entry.verdict);
       const text = t(key);
-      const shortCommit = entry.commit.search(BIDI) < 0 ? Array.from(entry.commit).slice(0, 12).join("") : entry.commit;
+      const commitText = String(untrustedText(entry.commit) ?? "");
+      const shortCommit = commitText.search(BIDI) < 0 ? Array.from(commitText).slice(0, 12).join("") : commitText;
       return `<li class="history-mark state-${tone}" title="${escapeHtml(t("commitTitle", { commit: plainText(entry.commit), verdict: text }))}">
         <span class="history-visible" aria-hidden="true">${code(shortCommit)} ${glyph} ${text}</span>
         <span class="sr-only">${t("commitHistoryItem", { commit: safeText(entry.commit), verdict: text, age: formatAge(entry.age, now) })}</span>

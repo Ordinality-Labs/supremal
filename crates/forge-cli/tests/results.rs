@@ -84,8 +84,16 @@ fn explains_exposes_contradictions_and_only_logs_real_opt_in_reuses() {
     assert_eq!(
         rejected["contradiction"],
         json!({
-            "first": {"id": "run-a", "tree": "a", "verdict": "pass"},
-            "second": {"id": "run-bad", "tree": "bad", "verdict": "fail"},
+            "first": {
+                "id": {"trust": "untrusted", "source": "result_id", "truncated": false, "text": "run-a"},
+                "tree": {"trust": "untrusted", "source": "tree_oid", "truncated": false, "text": "a"},
+                "verdict": "pass",
+            },
+            "second": {
+                "id": {"trust": "untrusted", "source": "result_id", "truncated": false, "text": "run-bad"},
+                "tree": {"trust": "untrusted", "source": "tree_oid", "truncated": false, "text": "bad"},
+                "verdict": "fail",
+            },
         })
     );
     write_json(
@@ -98,7 +106,7 @@ fn explains_exposes_contradictions_and_only_logs_real_opt_in_reuses() {
     );
     assert_eq!(
         run_json(&root, &declare, 0)["lockfiles"],
-        json!(["Cargo.lock"])
+        json!([{"trust": "untrusted", "source": "lockfile", "truncated": false, "text": "Cargo.lock"}])
     );
     write_candidate(result("b", "pass", "original"));
     assert_eq!(
@@ -117,8 +125,15 @@ fn explains_exposes_contradictions_and_only_logs_real_opt_in_reuses() {
     assert_eq!(
         stale["reasons"],
         json!([{
-            "reason": "changed", "field": {"input": {"kind": "lockfile", "name": "Cargo.lock"}},
-            "recorded": "original", "candidate": "changed",
+            "reason": "changed",
+            "field": {
+                "input": {
+                    "kind": "lockfile",
+                    "name": {"trust": "untrusted", "source": "input_name", "truncated": false, "text": "Cargo.lock"},
+                }
+            },
+            "recorded": {"trust": "untrusted", "source": "input_value", "truncated": false, "text": "original"},
+            "candidate": {"trust": "untrusted", "source": "input_value", "truncated": false, "text": "changed"},
         }])
     );
     let text = run(&root, &input);
@@ -133,8 +148,15 @@ fn explains_exposes_contradictions_and_only_logs_real_opt_in_reuses() {
     assert_eq!(
         run_json(&root, &["reuse-log", "--check", "lint"], 0)["entries"],
         json!([{
-            "check_name": "lint", "source_result_id": "run-a", "source_tree": "a", "target_tree": "b",
-            "matched_inputs": [{"kind": "lockfile", "name": "Cargo.lock", "fingerprint": "original"}],
+            "check_name": {"trust": "untrusted", "source": "check_name", "truncated": false, "text": "lint"},
+            "source_result_id": {"trust": "untrusted", "source": "result_id", "truncated": false, "text": "run-a"},
+            "source_tree": {"trust": "untrusted", "source": "tree_oid", "truncated": false, "text": "a"},
+            "target_tree": {"trust": "untrusted", "source": "tree_oid", "truncated": false, "text": "b"},
+            "matched_inputs": [{
+                "kind": "lockfile",
+                "name": {"trust": "untrusted", "source": "input_name", "truncated": false, "text": "Cargo.lock"},
+                "fingerprint": {"trust": "untrusted", "source": "input_fingerprint", "truncated": false, "text": "original"},
+            }],
         }])
     );
     assert_eq!(

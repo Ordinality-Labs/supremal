@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use forge_core::next_step::NextStep;
 use forge_core::why::{RevisionStatus, TimelineKind};
-use forge_server::why::{WhyReplay, render_change_json, render_change_page_html};
+use forge_server::why::{
+    WhyReplay, render_change_json, render_change_page_html, render_change_text,
+};
 use serde_json::Value;
 
 #[test]
@@ -259,4 +261,56 @@ fn a_45_revision_change_opens_within_budget() {
         "HTML: {page_elapsed:?}"
     );
     println!("45 revisions: JSON/core {json_elapsed:?}; HTML {page_elapsed:?}");
+}
+
+#[test]
+fn render_change_text_collapses_newlines_and_html_marks_untrusted_text_without_bidi() {
+    let events = concat!(
+        r#"{"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0}"#,
+        "\n",
+        r#"{"kind":"revision","number":42,"timestamp_ms":1000,"sequence":1,"oid":"rev\u202e123","index":0}"#,
+        "\n",
+        r#"{"kind":"pr_review","number":42,"index":0,"timestamp_ms":2000,"sequence":2,"review_required":true,"detail":"line1\nNext step: fake\r\nline2\u2028line3\u2029\u202espoof\u2066override"}"#,
+        "\n",
+    );
+    let replay = WhyReplay::read(Cursor::new(events)).unwrap();
+    let mut change = replay.explain("#42");
+    change.change_id = "#42\nNext step: spoofed".into();
+    change.timeline[0].title = "Review\nSummary: forged".into();
+
+    let text = render_change_text(&change);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].starts_with("Change #42 Next step: spoofed: "));
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("Next step:"))
+            .count(),
+        0,
+        "embedded newline must not forge a new Next step line:\n{text}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("Summary:"))
+            .count(),
+        0,
+        "embedded newline must not forge a new Summary line:\n{text}"
+    );
+    for forbidden in ['\u{202E}', '\u{2066}', '\u{2028}', '\u{2029}'] {
+        assert!(!text.contains(forbidden), "text leaked {forbidden:?}");
+    }
+
+    let html = render_change_page_html(&change);
+    assert!(html.contains(r#"data-trust="untrusted""#));
+    assert!(html.contains(r#"data-source="change_id""#));
+    assert!(html.contains(r#"data-source="event_title""#));
+    assert!(html.contains(r#"data-source="event_detail""#));
+    assert!(html.contains(r#"data-source="revision_oid""#));
+    for forbidden in [
+        '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+        '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    ] {
+        assert!(!html.contains(forbidden), "html leaked bidi {forbidden:?}");
+    }
 }

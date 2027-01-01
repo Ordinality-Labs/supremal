@@ -32,7 +32,33 @@ fn ui_json_reports_both_snapshot_views() {
     let view: Value = serde_json::from_slice(&output.stdout).unwrap();
     let expected: Value =
         serde_json::from_str(include_str!("../../../fixtures/ui-view.json")).unwrap();
-    assert_eq!(view["data"], expected);
+    assert_eq!(
+        view["data"]["landing"]["data_status"],
+        expected["landing"]["data_status"]
+    );
+    assert_eq!(
+        view["data"]["trunk"]["data_status"],
+        expected["trunk"]["data_status"]
+    );
+    let change = &view["data"]["landing"]["groups"][0]["changes"][0];
+    assert_eq!(change["change"]["trust"], "untrusted");
+    assert_eq!(
+        change["change"]["text"],
+        expected["landing"]["groups"][0]["changes"][0]["change"]
+    );
+    assert_eq!(change["reason"]["trust"], "untrusted");
+    assert_eq!(
+        change["reason"]["text"],
+        expected["landing"]["groups"][0]["changes"][0]["reason"]
+    );
+    assert_eq!(
+        view["data"]["trunk"]["checks"][0]["name"]["trust"],
+        "untrusted"
+    );
+    assert_eq!(
+        view["data"]["trunk"]["checks"][0]["name"]["text"],
+        expected["trunk"]["checks"][0]["name"]
+    );
 }
 
 #[test]
@@ -54,7 +80,11 @@ fn ui_json_redacts_decoded_snapshot_credentials_and_keeps_the_source() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains(secret));
     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
-        value["data"]["landing"]["groups"][0]["changes"][0]["reason"],
+        value["data"]["landing"]["groups"][0]["changes"][0]["reason"]["trust"],
+        "untrusted"
+    );
+    assert_eq!(
+        value["data"]["landing"]["groups"][0]["changes"][0]["reason"]["text"],
         "[REDACTED]"
     );
     assert_eq!(value["data"]["diff"]["comments"][0]["body"], "[REDACTED]");

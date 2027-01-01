@@ -5,13 +5,14 @@ mod replay;
 use std::fmt::Write as _;
 
 use forge_core::next_step::NextStep;
-use forge_core::packet::redact_secrets;
+use forge_core::packet::{redact_secrets, sanitize_untrusted_text};
 use forge_core::why::{
     ChangeEvidence, ChangeExplanation, RevisionStatus, StateDurations, TimelineKind, explain_change,
 };
+use forge_store::untrusted::untrusted_value;
 use serde_json::{Value, json};
 
-use crate::mcp::{MAX_TEXT_BYTES, SCHEMA, bound_text};
+use crate::mcp::{MAX_TEXT_BYTES, SCHEMA};
 
 pub use replay::WhyReplay;
 
@@ -38,16 +39,12 @@ pub(crate) fn unknown(change: &str) -> ChangeExplanation {
     })
 }
 
-fn clean(text: &str) -> String {
-    redact_secrets(text)
-        .chars()
-        .filter(|ch| !ch.is_control() || *ch == '\n')
-        .collect()
+fn clean_single_line(text: &str) -> String {
+    sanitize_untrusted_text(text, MAX_TEXT_BYTES, true).text
 }
 
 fn untrusted(source: &str, text: &str) -> Value {
-    let value = bound_text(&clean(text), MAX_TEXT_BYTES);
-    json!({"trust":"untrusted","source":source,"truncated":value.truncated,"text":value.text})
+    untrusted_value(source, text)
 }
 
 fn step_name(step: NextStep) -> &'static str {
@@ -165,7 +162,7 @@ fn milestones(change: &ChangeExplanation) -> String {
 }
 
 pub fn render_change_text(change: &ChangeExplanation) -> String {
-    let id = clean(&change.change_id);
+    let id = clean_single_line(&change.change_id);
     let mut out = format!(
         "Change {}: {}\n{}\n",
         id.trim(),
@@ -192,8 +189,8 @@ pub fn render_change_text(change: &ChangeExplanation) -> String {
     }
     for entry in &change.timeline {
         if entry.kind != TimelineKind::Check {
-            let title = clean(&entry.title);
-            let detail = clean(&entry.detail);
+            let title = clean_single_line(&entry.title);
+            let detail = clean_single_line(&entry.detail);
             let old = if entry.is_old_revision {
                 " [old revision]"
             } else {
@@ -224,9 +221,9 @@ fn elapsed(change: &ChangeExplanation, at: u64) -> String {
 }
 
 fn escape(text: &str) -> String {
-    let cleaned = clean(text);
+    let sanitized = sanitize_untrusted_text(text, MAX_TEXT_BYTES, false);
     let mut out = String::new();
-    for ch in bound_text(&cleaned, MAX_TEXT_BYTES).text.chars() {
+    for ch in sanitized.text.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -239,6 +236,13 @@ fn escape(text: &str) -> String {
     out
 }
 
+fn html_untrusted(tag: &str, source: &str, text: &str) -> String {
+    format!(
+        "<{tag} data-trust=\"untrusted\" data-source=\"{source}\">{}</{tag}>",
+        escape(text)
+    )
+}
+
 fn html_link(out: &mut String, label: &str, url: Option<&str>) {
     if let Some(url) = url.and_then(safe_link) {
         let _ = write!(out, "<a href=\"{}\">{label}</a>", escape(&url));
@@ -249,12 +253,13 @@ fn html_link(out: &mut String, label: &str, url: Option<&str>) {
 
 pub fn render_change_page_html(change: &ChangeExplanation) -> String {
     let id = escape(&change.change_id);
+    let id_span = html_untrusted("span", "change_id", &change.change_id);
     let mut out = format!(
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <title>Change {id} · Supremal</title><style>body{{font:1rem/1.5 system-ui,sans-serif;max-width:65rem;margin:2rem auto;padding:0 1rem;color:#17243b;background:#fff}}\
          a{{color:#0b51ab}}dl{{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1rem}}dd{{margin:0}}\
          li{{padding:.35rem 0;overflow-wrap:anywhere}}small{{color:#46546b}}.old{{border:1px solid #756449;padding:0 .3em;border-radius:.25em}}</style></head>\
-         <body><main><h1>Change {id}</h1><p><strong>{}</strong></p><p>{}</p>",
+         <body><main><h1>Change {id_span}</h1><p><strong>{}</strong></p><p>{}</p>",
         escape(&change.summary),
         escape(&milestones(change))
     );
@@ -277,18 +282,22 @@ pub fn render_change_page_html(change: &ChangeExplanation) -> String {
             let kind = kind_name(entry.kind).replace('_', " ");
             let _ = write!(
                 out,
-                "<li><small>{} · {kind}</small><br><strong>{}</strong>",
+                "<li><small>{} · {kind}</small><br>{}",
                 elapsed(change, entry.timestamp_ms),
-                escape(&entry.title)
+                html_untrusted("strong", "event_title", &entry.title)
             );
             if entry.is_old_revision {
                 out.push_str(" <span class=\"old\">Old revision</span>");
             }
             if let Some(oid) = &entry.revision_oid {
-                let _ = write!(out, " <code>{}</code>", escape(oid));
+                let _ = write!(out, " {}", html_untrusted("code", "revision_oid", oid));
             }
             if !entry.detail.is_empty() {
-                let _ = write!(out, "<br>{}", escape(&entry.detail));
+                let _ = write!(
+                    out,
+                    "<br>{}",
+                    html_untrusted("span", "event_detail", &entry.detail)
+                );
             }
             if entry.url.is_some() {
                 out.push_str(" · ");

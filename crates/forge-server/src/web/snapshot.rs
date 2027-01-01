@@ -1,3 +1,5 @@
+use forge_store::untrusted::extract_untrusted_str;
+
 use super::{
     BreakageView, ChangeBucket, ChangeRow, CheckHistoryEntry, CheckVerdict, DataStatus,
     ExposureView, LandingView, OpenIncidentView, TrunkCheckView, TrunkHealth, TrunkSummary,
@@ -18,8 +20,8 @@ impl Views {
 }
 
 fn parse_diff(value: &Value) -> Parsed<Value> {
-    if !value["base_rev"].is_string()
-        || !value["head_rev"].is_string()
+    if extract_untrusted_str(&value["base_rev"]).is_none()
+        || extract_untrusted_str(&value["head_rev"]).is_none()
         || !value["files"].is_array()
     {
         return Err("expected a review diff with revisions and files");
@@ -45,7 +47,9 @@ fn optional<T>(value: &Value, parse: impl Fn(&Value) -> Parsed<T>) -> Parsed<Opt
 }
 
 fn string(value: &Value) -> Parsed<String> {
-    value.as_str().map(str::to_owned).ok_or("expected a string")
+    extract_untrusted_str(value)
+        .map(str::to_owned)
+        .ok_or("expected a string")
 }
 
 fn count(value: &Value) -> Parsed<usize> {

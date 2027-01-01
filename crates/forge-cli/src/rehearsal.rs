@@ -16,6 +16,7 @@ use forge_git::{
     CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
     safe_git_command,
 };
+use forge_store::untrusted::{untrusted_opt, untrusted_value};
 use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
 use serde_json::{Value, json};
 
@@ -456,7 +457,7 @@ fn output_rehearsal(
     if json {
         let mut data = json!({
             "status": status,
-            "trunk_commit": trunk,
+            "trunk_commit": untrusted_value("commit_oid", trunk),
             "coverage": {
                 "heads_total": coverage.heads_total, "heads_checked": coverage.heads_checked,
                 "pairs_total": coverage.pairs_total, "pairs_checked": coverage.pairs_checked,
@@ -482,10 +483,10 @@ fn output_rehearsal(
                 ord.pairs
                     .iter()
                     .map(|pair| json!({
-                        "left_commit": pair.left,
-                        "right_commit": pair.right,
-                        "left": labels[&pair.left],
-                        "right": labels[&pair.right],
+                        "left_commit": untrusted_value("commit_oid", &pair.left),
+                        "right_commit": untrusted_value("commit_oid", &pair.right),
+                        "left": untrusted_value("branch_name", &labels[&pair.left]),
+                        "right": untrusted_value("branch_name", &labels[&pair.right]),
                         "outcome": outcome_json(&pair.outcome),
                     }))
                     .collect::<Vec<_>>()
@@ -494,10 +495,10 @@ fn output_rehearsal(
                 ord.disagreements
                     .iter()
                     .map(|row| json!({
-                        "left_commit": row.left,
-                        "right_commit": row.right,
-                        "left": labels[&row.left],
-                        "right": labels[&row.right],
+                        "left_commit": untrusted_value("commit_oid", &row.left),
+                        "right_commit": untrusted_value("commit_oid", &row.right),
+                        "left": untrusted_value("branch_name", &labels[&row.left]),
+                        "right": untrusted_value("branch_name", &labels[&row.right]),
                         "engine": row.vcs_engine,
                         "kind": disagreement_code(row.kind),
                         "git": outcome_json(&row.git),
@@ -588,11 +589,11 @@ fn outcome_json(outcome: &RehearsalOutcome) -> Value {
         RehearsalOutcome::Clean => json!({ "status": "clean" }),
         RehearsalOutcome::Conflict { paths } => json!({
             "status": "conflict",
-            "paths": paths.iter().map(|path| redact_secrets(path)).collect::<Vec<_>>(),
+            "paths": paths.iter().map(|path| untrusted_value("file_path", path)).collect::<Vec<_>>(),
         }),
         RehearsalOutcome::Error { message } => json!({
             "status": "error",
-            "message": redact_secrets(message),
+            "message": untrusted_value("vcs_error", message),
         }),
     }
 }
@@ -619,10 +620,13 @@ fn paths(row: &Comparison) -> String {
 
 fn comparison(row: &Comparison, left: Option<&String>, right: Option<&String>) -> Value {
     json!({
-        "left_commit": row.left_commit, "right_commit": row.right_commit,
-        "left": left, "right": right,
-        "clean": row.result.clean, "tree_oid": row.result.tree_oid,
-        "conflict_paths": row.result.conflict_paths.iter().map(|path| redact_secrets(path)).collect::<Vec<_>>(),
+        "left_commit": untrusted_value("commit_oid", &row.left_commit),
+        "right_commit": untrusted_value("commit_oid", &row.right_commit),
+        "left": untrusted_opt("branch_name", left.map(String::as_str)),
+        "right": untrusted_opt("branch_name", right.map(String::as_str)),
+        "clean": row.result.clean,
+        "tree_oid": untrusted_opt("tree_oid", row.result.tree_oid.as_deref()),
+        "conflict_paths": row.result.conflict_paths.iter().map(|path| untrusted_value("file_path", path)).collect::<Vec<_>>(),
     })
 }
 
@@ -639,26 +643,26 @@ fn evidence_json(evidence: NextStepEvidence<'_>) -> Value {
             repro_command,
         } => json!({
             "kind": "own_check_failed",
-            "job": job,
-            "failure": failure,
-            "repro_command": repro_command,
+            "job": untrusted_opt("check_name", job),
+            "failure": untrusted_opt("failure_detail", failure),
+            "repro_command": untrusted_opt("repro_command", repro_command),
         }),
         NextStepEvidence::ConflictsWithTrunk { paths, landing } => json!({
             "kind": "conflicts_with_trunk",
-            "paths": paths,
-            "landing": landing,
+            "paths": paths.iter().map(|p| untrusted_value("file_path", p)).collect::<Vec<_>>(),
+            "landing": untrusted_opt("change_id", landing),
         }),
         NextStepEvidence::RepairsOpenIncident { incident_id } => json!({
             "kind": "repairs_open_incident",
-            "incident_id": incident_id,
+            "incident_id": untrusted_opt("incident_id", incident_id),
         }),
         NextStepEvidence::OpenIncident { incident_id } => json!({
             "kind": "open_incident",
-            "incident_id": incident_id,
+            "incident_id": untrusted_opt("incident_id", incident_id),
         }),
         NextStepEvidence::NeedsDecision { decision_owner } => json!({
             "kind": "needs_decision",
-            "decision_owner": decision_owner,
+            "decision_owner": untrusted_opt("decision_owner", decision_owner),
         }),
         NextStepEvidence::QueuedSiblingConflict {
             blocking_change,
@@ -666,8 +670,8 @@ fn evidence_json(evidence: NextStepEvidence<'_>) -> Value {
             repair_needed_when,
         } => json!({
             "kind": "queued_sibling_conflict",
-            "blocking_change": blocking_change,
-            "paths": paths,
+            "blocking_change": untrusted_opt("branch_name", blocking_change),
+            "paths": paths.iter().map(|p| untrusted_value("file_path", p)).collect::<Vec<_>>(),
             "repair_needed_when": repair_needed_when,
         }),
         NextStepEvidence::QueuedOrRunning {
@@ -774,8 +778,8 @@ fn output_next(
                 println!("{}: {}", labels[head], decision.message);
             }
             json!({
-                "change": labels[head],
-                "commit": head,
+                "change": untrusted_value("branch_name", &labels[head]),
+                "commit": untrusted_value("commit_oid", head),
                 "rule_order": decision.rule_order,
                 "step": match decision.step {
                     NextStep::Wait => "wait", NextStep::Repair => "repair", NextStep::Decide => "decide",
@@ -785,7 +789,7 @@ fn output_next(
                     Actor::Agent => "agent", Actor::Maintainer => "maintainer", Actor::None => "none",
                 },
                 "reason_code": decision.reason_code,
-                "message": decision.message,
+                "message": untrusted_value("next_step_message", decision.message),
                 "do_not_push": decision.do_not_push,
                 "evidence_age_ms": decision.evidence_age_ms,
                 "evidence": evidence_json(decision.evidence),

@@ -4,9 +4,11 @@ use std::io::{self, BufReader, Read};
 use std::process::ExitCode;
 
 use forge_core::failure_class::{Attempt, ExitReason, Report, Scope, classify};
+use forge_core::packet::{MAX_TEXT_BYTES, sanitize_untrusted_text};
+use forge_store::untrusted::{untrusted_opt, untrusted_value};
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let mut path = None;
@@ -167,17 +169,17 @@ fn output(report: &Report<'_>, machine: bool) {
             .map(|failure| {
                 let signature = failure.signature.as_ref().map(|signature| {
                     json!({
-                        "check": redact_secrets(signature.check),
+                        "check": untrusted_value("check_name", signature.check),
                         "kind": signature.kind,
-                        "subject": redact_secrets(&signature.subject),
+                        "subject": untrusted_value("failure_subject", &signature.subject),
                     })
                 });
                 json!({
-                    "attempt": redact_secrets(failure.attempt),
-                    "check": redact_secrets(failure.check),
+                    "attempt": untrusted_value("attempt_id", failure.attempt),
+                    "check": untrusted_value("check_name", failure.check),
                     "class": failure.class.as_str(),
                     "signature": signature,
-                    "diagnostic": failure.diagnostic.map(redact_secrets),
+                    "diagnostic": untrusted_opt("ci_diagnostic", failure.diagnostic),
                     "matching_passes": failure.matching_passes,
                     "matching_failures": failure.matching_failures,
                     "suggest_rerun": failure.suggest_rerun(),
@@ -189,8 +191,8 @@ fn output(report: &Report<'_>, machine: bool) {
             .iter()
             .map(|test| {
                 json!({
-                    "check": redact_secrets(test.check),
-                    "test": redact_secrets(&test.test),
+                    "check": untrusted_value("check_name", test.check),
+                    "test": untrusted_value("test_name", &test.test),
                     "failed_attempts": test.failed_attempts,
                     "passed_attempts": test.passed_attempts,
                     "delayed_landings": test.delayed_landings,
@@ -203,14 +205,15 @@ fn output(report: &Report<'_>, machine: bool) {
             &json!({ "failures": failures, "flaky_tests": flaky_tests }).to_string(),
         );
     } else {
+        let clean = |text: &str| sanitize_untrusted_text(text, MAX_TEXT_BYTES, true).text;
         if report.failures.is_empty() {
             println!("No failures recorded.");
         }
         for failure in &report.failures {
             println!(
                 "{} / {}: {}{}",
-                redact_secrets(failure.attempt),
-                redact_secrets(failure.check),
+                clean(failure.attempt),
+                clean(failure.check),
                 failure.class.as_str(),
                 if failure.suggest_rerun() {
                     " (suggest rerun)"
@@ -219,14 +222,14 @@ fn output(report: &Report<'_>, machine: bool) {
                 },
             );
             if let Some(diagnostic) = failure.diagnostic {
-                println!("  {}", redact_secrets(diagnostic));
+                println!("  {}", clean(diagnostic));
             }
         }
         for test in &report.flaky_tests {
             println!(
                 "Flaky: {} / {} ({} failed, {} passed, {} landings delayed)",
-                redact_secrets(test.check),
-                redact_secrets(&test.test),
+                clean(test.check),
+                clean(&test.test),
                 test.failed_attempts,
                 test.passed_attempts,
                 test.delayed_landings,

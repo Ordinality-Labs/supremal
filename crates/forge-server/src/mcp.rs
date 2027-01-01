@@ -8,13 +8,14 @@ use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 
 use forge_core::claim::Actor;
-use forge_core::packet::redact_secrets;
+use forge_core::packet::sanitize_untrusted_text;
 use forge_core::rehearsal::{
     ConflictEdge, ConflictGraph, DEFAULT_HEAD_LIMIT, DEFAULT_SMALL_CHANGE_THRESHOLD,
     DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
     UnrehearsedReason, advise_rehearsal,
 };
 use forge_store::claim::ClaimStore;
+use forge_store::untrusted::untrusted_value;
 use serde_json::{Value, json};
 
 use crate::claims;
@@ -23,7 +24,7 @@ use crate::why::{WhyReplay, render_change_json, unknown};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
-pub const MAX_TEXT_BYTES: usize = 4_096;
+pub const MAX_TEXT_BYTES: usize = forge_core::packet::MAX_TEXT_BYTES;
 
 /// Read-only MCP tool names exposed in F1/F2.
 pub const READ_ONLY_TOOLS: [&str; 5] = [
@@ -62,12 +63,12 @@ pub fn bound_text(input: &str, max_bytes: usize) -> BoundedText {
 /// Format untrusted external text as a separate JSON object so callers never
 /// confuse repository, PR, branch, or log content with Supremal instructions.
 pub fn untrusted_json(source: &str, raw_text: &str, max_bytes: usize) -> String {
-    let bounded = bound_text(raw_text, max_bytes);
+    let sanitized = sanitize_untrusted_text(raw_text, max_bytes, false);
     format!(
         r#"{{"trust":"untrusted","source":"{}","truncated":{},"text":"{}"}}"#,
         json_escape(source),
-        bounded.truncated,
-        json_escape(&bounded.text),
+        sanitized.truncated,
+        json_escape(&sanitized.text),
     )
 }
 
@@ -287,12 +288,6 @@ fn serve_lines<R: BufRead, W: Write>(
         }
     }
     Ok(())
-}
-
-fn untrusted_value(source: &str, raw_text: &str) -> Value {
-    let redacted = redact_secrets(raw_text);
-    let wrapped = untrusted_json(source, &redacted, MAX_TEXT_BYTES);
-    serde_json::from_str(&wrapped).expect("untrusted_json always produces valid JSON")
 }
 
 fn dispatch_rehearse(request_json: &str) -> Result<String, String> {

@@ -614,11 +614,9 @@ fn why_replays_to_json_and_html_and_reports_unreadable_events() {
 
     let html = run(&["why", "3879", "--events", fixture, "--html", "-"]);
     assert!(html.status.success());
-    assert!(
-        String::from_utf8(html.stdout)
-            .unwrap()
-            .contains("<h1>Change #3879</h1>")
-    );
+    assert!(String::from_utf8(html.stdout).unwrap().contains(
+        r#"<h1>Change <span data-trust="untrusted" data-source="change_id">#3879</span></h1>"#
+    ));
 
     let missing = run(&["why", "4791", "--events", "not-an-events-file", "--json"]);
     assert_eq!(missing.status.code(), Some(74));
@@ -652,11 +650,9 @@ fn why_html_export_cannot_overwrite_the_replay() {
         html.to_str().unwrap(),
     ]);
     assert!(output.status.success());
-    assert!(
-        std::fs::read_to_string(&html)
-            .unwrap()
-            .contains("<h1>Change #42</h1>")
-    );
+    assert!(std::fs::read_to_string(&html).unwrap().contains(
+        r#"<h1>Change <span data-trust="untrusted" data-source="change_id">#42</span></h1>"#
+    ));
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -755,22 +751,28 @@ fn suggest_order_renders_rehearsal_evidence_in_text_and_json() {
     assert_eq!(json.status.code(), Some(0));
     let body: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     let data = &body["data"];
-    assert_eq!(data["ordered"][0]["id"], "leaf-a");
-    assert_eq!(data["ordered"][1]["id"], "leaf-b");
+    assert_eq!(data["ordered"][0]["id"]["trust"], "untrusted");
+    assert_eq!(data["ordered"][0]["id"]["text"], "leaf-a");
+    assert_eq!(data["ordered"][1]["id"]["text"], "leaf-b");
+    assert_eq!(data["ordered"][1]["reason"]["trust"], "untrusted");
     assert!(
-        data["ordered"][1]["reason"]
+        data["ordered"][1]["reason"]["text"]
             .as_str()
             .unwrap()
             .contains("integration")
     );
-    assert_eq!(data["ordered"][2]["id"], "hub");
+    assert_eq!(data["ordered"][2]["id"]["text"], "hub");
     assert_eq!(
         data["unrehearsed"],
-        serde_json::json!([{"id": "pending", "reason": "timed out"}])
+        serde_json::json!([{
+            "id": {"trust": "untrusted", "source": "change_id", "truncated": false, "text": "pending"},
+            "reason": {"trust": "untrusted", "source": "unrehearsed_reason", "truncated": false, "text": "timed out"},
+        }])
     );
     let combine = &data["combine"][0];
-    assert_eq!(combine["agent"], "worker");
-    let reason = combine["reason"].as_str().unwrap();
+    assert_eq!(combine["agent"]["trust"], "untrusted");
+    assert_eq!(combine["agent"]["text"], "worker");
+    let reason = combine["reason"]["text"].as_str().unwrap();
     assert!(reason.contains("baseline.json") && reason.contains("rebuild baseline"));
 }
 

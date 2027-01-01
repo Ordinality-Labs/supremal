@@ -75,8 +75,16 @@ fn replays_labelled_batch_logs_with_recorded_check_outcomes() {
     let failures = report["data"]["failures"].as_array().unwrap();
     let mut classified = BTreeSet::new();
     for failure in failures {
-        let number = failure["attempt"].as_str().unwrap().parse::<u64>().unwrap();
-        classified.insert((number, failure["check"].as_str().unwrap()));
+        assert_eq!(failure["attempt"]["trust"], "untrusted");
+        assert_eq!(failure["attempt"]["source"], "attempt_id");
+        assert_eq!(failure["check"]["trust"], "untrusted");
+        assert_eq!(failure["check"]["source"], "check_name");
+        let number = failure["attempt"]["text"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        classified.insert((number, failure["check"]["text"].as_str().unwrap()));
         assert_ne!(failure["class"], "flaky");
         if labels[&number] == "infrastructure" {
             assert_eq!(failure["class"], "infrastructure");
@@ -123,16 +131,24 @@ fn classifies_all_three_recorded_windows_shards_from_test_evidence() {
         ),
     ];
     for (failure, (id, test, reason)) in failures.iter().zip(rows) {
-        assert_eq!(failure["attempt"], id);
+        assert_eq!(failure["attempt"]["trust"], "untrusted");
+        assert_eq!(failure["attempt"]["text"], id);
         assert_eq!(failure["class"], "code");
         assert_eq!(failure["signature"]["kind"], "nextest-fail");
+        assert_eq!(failure["signature"]["subject"]["trust"], "untrusted");
         assert!(
-            failure["signature"]["subject"]
+            failure["signature"]["subject"]["text"]
                 .as_str()
                 .unwrap()
                 .ends_with(test)
         );
-        assert!(failure["diagnostic"].as_str().unwrap().contains(reason));
+        assert_eq!(failure["diagnostic"]["trust"], "untrusted");
+        assert!(
+            failure["diagnostic"]["text"]
+                .as_str()
+                .unwrap()
+                .contains(reason)
+        );
         assert_eq!(failure["suggest_rerun"], false);
         assert_eq!(failure["matching_passes"], 0);
     }
@@ -159,7 +175,8 @@ fn lists_flaky_frequency_and_landings_and_never_calls_runner_loss_code() {
     assert_eq!(
         data["flaky_tests"],
         json!([{
-            "check": "test", "test": "test_order (Example.Test)",
+            "check": {"trust": "untrusted", "source": "check_name", "truncated": false, "text": "test"},
+            "test": {"trust": "untrusted", "source": "test_name", "truncated": false, "text": "test_order (Example.Test)"},
             "failed_attempts": 1, "passed_attempts": 1, "delayed_landings": 1,
         }])
     );

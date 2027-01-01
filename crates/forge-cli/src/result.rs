@@ -8,6 +8,7 @@ use forge_store::result_applicability::{
     SaveDeclarationError, declaration_json, parse_candidate, parse_declaration, parse_history,
     parse_result, reuse_entry_json, verdict_name,
 };
+use forge_store::untrusted::{untrusted_opt, untrusted_value};
 use forge_store::{SqliteStore, StoreError};
 use serde_json::{Value, json};
 
@@ -160,7 +161,7 @@ impl Command {
                 };
                 Ok((
                     EXIT_OK,
-                    json!({"check_name": check, "enabled": policy.enabled}),
+                    json!({"check_name": untrusted_value("check_name", check), "enabled": policy.enabled}),
                     format!("Cross-tree reuse for {check}: {status}"),
                 ))
             }
@@ -199,14 +200,18 @@ fn read_input(path: &Path) -> Result<Value, StoreError> {
 }
 
 fn run_json(run: &RunEvidence) -> Value {
-    json!({"id": run.id, "tree": run.tree, "verdict": verdict_name(run.verdict)})
+    json!({
+        "id": untrusted_value("result_id", &run.id),
+        "tree": untrusted_opt("tree_oid", run.tree.as_deref()),
+        "verdict": verdict_name(run.verdict),
+    })
 }
 
 fn field_json(field: &EvidenceField) -> Value {
     match field {
         EvidenceField::Binding(field) => json!({"binding": field.as_str()}),
         EvidenceField::Input(key) => {
-            json!({"input": {"kind": key.kind.as_str(), "name": key.name}})
+            json!({"input": {"kind": key.kind.as_str(), "name": untrusted_value("input_name", &key.name)}})
         }
     }
 }
@@ -219,8 +224,10 @@ fn explain(applicability: Applicability, verdict: &str) -> Outcome {
         Applicability::Stale { reasons } => (
             EXIT_FAILED, "stale", false,
             reasons.iter().map(|reason| json!({
-                "reason": "changed", "field": field_json(&reason.field), "recorded": reason.recorded,
-                "candidate": reason.candidate,
+                "reason": "changed",
+                "field": field_json(&reason.field),
+                "recorded": untrusted_value("input_value", &reason.recorded),
+                "candidate": untrusted_value("input_value", &reason.candidate),
             })).collect(),
         ),
         Applicability::CannotTell { reasons } => (
@@ -241,7 +248,7 @@ fn explain(applicability: Applicability, verdict: &str) -> Outcome {
         exit,
         json!({
             "status": status, "verdict": verdict, "reused_across_trees": reused,
-            "reasons": reasons, "explanation": message,
+            "reasons": reasons, "explanation": untrusted_value("result_explanation", &message),
         }),
         message,
     )

@@ -1,6 +1,7 @@
 use forge_core::action::ActorRole;
 use forge_core::claim::{Actor, Claim, Delegation, Scope, Work};
 use forge_store::claim::{ClaimError, ClaimStore, DelegationRecord};
+use forge_store::untrusted::untrusted_value;
 use serde_json::{Value, json};
 
 pub const TOOLS: &[(&str, &str)] = &[
@@ -171,8 +172,8 @@ pub(crate) fn claim_json(claim: Claim) -> Value {
     json!({
         "claim_id":claim.id,
         "scope":claim.work.scope.as_str(),
-        "repository":claim.work.repository,
-        "target":claim.work.target,
+        "repository":untrusted_value("repository", &claim.work.repository),
+        "target":untrusted_value("claim_target", &claim.work.target),
         "owner":claim.owner,
         "owner_role":if claim.owner_role == ActorRole::Human { "human" } else { "agent" },
         "delegation_id":claim.delegation_id,
@@ -187,8 +188,8 @@ fn delegation_json(record: DelegationRecord) -> Value {
         "delegation_id":delegation.id,
         "agent":delegation.agent,
         "scope":delegation.work.scope.as_str(),
-        "repository":delegation.work.repository,
-        "target":delegation.work.target,
+        "repository":untrusted_value("repository", &delegation.work.repository),
+        "target":untrusted_value("claim_target", &delegation.work.target),
         "issued_by":record.issued_by,
         "issued_at_ms":record.issued_at_ms,
         "expires_at_ms":delegation.expires_at_ms,

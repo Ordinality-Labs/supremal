@@ -10,6 +10,7 @@ use forge_core::trunk::CheckVerdict;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
+use crate::untrusted::{extract_untrusted_str, untrusted_value};
 use crate::{SqliteStore, StoreError, migrations::RESULT_APPLICABILITY_SCHEMA_VERSION};
 
 #[derive(Debug)]
@@ -233,12 +234,18 @@ pub fn parse_declaration(value: &Value) -> Result<CheckInputDeclaration, StoreEr
 }
 
 pub fn declaration_json(declaration: &CheckInputDeclaration) -> Value {
+    let wrap_list = |source: &str, items: &[String]| -> Vec<Value> {
+        items
+            .iter()
+            .map(|item| untrusted_value(source, item))
+            .collect()
+    };
     json!({
-        "check_name": declaration.check_name,
+        "check_name": untrusted_value("check_name", &declaration.check_name),
         "class": declaration.class.as_str(),
-        "paths": declaration.paths,
-        "lockfiles": declaration.lockfiles,
-        "tool_versions": declaration.tool_versions,
+        "paths": wrap_list("input_path", &declaration.paths),
+        "lockfiles": wrap_list("lockfile", &declaration.lockfiles),
+        "tool_versions": wrap_list("tool_version", &declaration.tool_versions),
     })
 }
 
@@ -349,17 +356,26 @@ fn parse_fingerprints(value: &Value) -> Result<InputFingerprints, StoreError> {
 }
 
 pub fn fingerprints_json(inputs: &InputFingerprints) -> Value {
-    Value::Array(inputs.iter().map(|(key, fingerprint)| {
-        json!({"kind": key.kind.as_str(), "name": key.name, "fingerprint": fingerprint})
-    }).collect())
+    Value::Array(
+        inputs
+            .iter()
+            .map(|(key, fingerprint)| {
+                json!({
+                    "kind": key.kind.as_str(),
+                    "name": untrusted_value("input_name", &key.name),
+                    "fingerprint": untrusted_value("input_fingerprint", fingerprint),
+                })
+            })
+            .collect(),
+    )
 }
 
 pub fn reuse_entry_json(entry: &ReuseLogEntry) -> Value {
     json!({
-        "check_name": entry.check_name,
-        "source_result_id": entry.source_result_id,
-        "source_tree": entry.source_tree,
-        "target_tree": entry.target_tree,
+        "check_name": untrusted_value("check_name", &entry.check_name),
+        "source_result_id": untrusted_value("result_id", &entry.source_result_id),
+        "source_tree": untrusted_value("tree_oid", &entry.source_tree),
+        "target_tree": untrusted_value("tree_oid", &entry.target_tree),
         "matched_inputs": fingerprints_json(&entry.matched_inputs),
     })
 }
@@ -369,8 +385,7 @@ fn parse_json(value: &str) -> Result<Value, StoreError> {
 }
 
 fn required_string(value: &Value, name: &str) -> Result<String, StoreError> {
-    value
-        .as_str()
+    extract_untrusted_str(value)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
         .ok_or_else(|| invalid(&format!("{name} must be a non-empty string")))

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
+use forge_store::untrusted::{untrusted_opt, untrusted_value};
 use serde_json::{Value, json};
 
 mod redaction;
@@ -171,25 +172,33 @@ impl LandingView {
         let mut groups = ChangeBucket::ORDER.map(|bucket| (bucket, Vec::new()));
         for change in &self.changes {
             groups[change.bucket as usize].1.push(json!({
-                "change": change.change, "account": change.account, "repository": change.repository,
-                "reason": change.reason, "age": change.age,
+                "change": untrusted_value("change_id", &change.change),
+                "account": untrusted_value("account", &change.account),
+                "repository": untrusted_value("repository", &change.repository),
+                "reason": untrusted_value("change_reason", &change.reason),
+                "age": change.age,
             }));
         }
         redaction::redacted(json!({
             "data_status": self.data_status.as_str(),
-            "missing_sources": self.missing_sources,
+            "missing_sources": self.missing_sources.iter().map(|s| untrusted_value("missing_source", s)).collect::<Vec<_>>(),
             "trunk": self.trunk.as_ref().map(|trunk| json!({
                 "verdict": match trunk.verdict {
                     TrunkHealth::Working => "working",
                     TrunkHealth::Broken => "broken",
                     TrunkHealth::Unknown => "unknown",
                 },
-                "branch": trunk.branch, "commit": trunk.commit, "passed": trunk.passed,
+                "branch": untrusted_opt("branch_name", trunk.branch.as_deref()),
+                "commit": untrusted_opt("commit_oid", trunk.commit.as_deref()),
+                "passed": trunk.passed,
                 "failed": trunk.failed, "not_evaluated": trunk.not_evaluated, "age": trunk.age,
             })),
             "open_incident": self.open_incident.as_ref().map(|incident| json!({
-                "id": incident.id, "check": incident.check, "culprit_landing": incident.culprit_landing,
-                "batch": incident.batch, "batch_ran_check": incident.batch_ran_check,
+                "id": untrusted_value("incident_id", &incident.id),
+                "check": untrusted_value("check_name", &incident.check),
+                "culprit_landing": untrusted_opt("change_id", incident.culprit_landing.as_deref()),
+                "batch": untrusted_opt("batch_id", incident.batch.as_deref()),
+                "batch_ran_check": incident.batch_ran_check,
                 "affected_count": incident.affected_count, "age": incident.age,
             })),
             "groups": groups.map(|(bucket, changes)| json!({
@@ -213,28 +222,52 @@ impl TrunkView {
             .checks
             .iter()
             .map(|check| {
-                let history: Vec<_> = check.history.iter().map(|entry| json!({
-                "commit": entry.commit, "verdict": verdict_name(entry.verdict), "age": entry.age,
-            })).collect();
+                let history: Vec<_> = check
+                    .history
+                    .iter()
+                    .map(|entry| {
+                        json!({
+                            "commit": untrusted_value("commit_oid", &entry.commit),
+                            "verdict": verdict_name(entry.verdict),
+                            "age": entry.age,
+                        })
+                    })
+                    .collect();
                 json!({
-                "name": check.name, "verdict": verdict_name(check.verdict), "age": check.age,
-                "account": check.account, "repository": check.repository, "reason": check.reason,
-                "history": history,
+                    "name": untrusted_value("check_name", &check.name),
+                    "verdict": verdict_name(check.verdict),
+                    "age": check.age,
+                    "account": untrusted_opt("account", check.account.as_deref()),
+                    "repository": untrusted_opt("repository", check.repository.as_deref()),
+                    "reason": untrusted_opt("check_reason", check.reason.as_deref()),
+                    "history": history,
                 })
             })
             .collect();
         let breakages: Vec<_> = self.breakages.iter().map(|breakage| json!({
-                "id": breakage.id, "check": breakage.check, "culprit_landing": breakage.culprit_landing,
-                "account": breakage.account, "repository": breakage.repository, "reason": breakage.reason,
-            "batch": breakage.batch, "batch_ran_check": breakage.batch_ran_check,
-            "repairing_change": breakage.repairing_change, "status": breakage.status, "age": breakage.age,
+            "id": untrusted_value("incident_id", &breakage.id),
+            "check": untrusted_value("check_name", &breakage.check),
+            "culprit_landing": untrusted_opt("change_id", breakage.culprit_landing.as_deref()),
+            "account": untrusted_opt("account", breakage.account.as_deref()),
+            "repository": untrusted_opt("repository", breakage.repository.as_deref()),
+            "reason": untrusted_opt("breakage_reason", breakage.reason.as_deref()),
+            "batch": untrusted_opt("batch_id", breakage.batch.as_deref()),
+            "batch_ran_check": breakage.batch_ran_check,
+            "repairing_change": untrusted_opt("change_id", breakage.repairing_change.as_deref()),
+            "status": untrusted_value("breakage_status", &breakage.status),
+            "age": breakage.age,
         })).collect();
         let exposure: Vec<_> = self.exposure.iter().map(|entry| json!({
-                "check": entry.check, "account": entry.account, "repository": entry.repository,
-                "skipped_paths": entry.skipped_paths, "reason": entry.reason, "age": entry.age,
+            "check": untrusted_value("check_name", &entry.check),
+            "account": untrusted_opt("account", entry.account.as_deref()),
+            "repository": untrusted_opt("repository", entry.repository.as_deref()),
+            "skipped_paths": entry.skipped_paths.iter().map(|p| untrusted_value("file_path", p)).collect::<Vec<_>>(),
+            "reason": untrusted_value("exposure_reason", &entry.reason),
+            "age": entry.age,
         })).collect();
         redaction::redacted(json!({
-            "data_status": self.data_status.as_str(), "missing_sources": self.missing_sources,
+            "data_status": self.data_status.as_str(),
+            "missing_sources": self.missing_sources.iter().map(|s| untrusted_value("missing_source", s)).collect::<Vec<_>>(),
             "checks": checks, "breakages": breakages, "exposure": exposure,
         }))
     }

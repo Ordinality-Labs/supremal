@@ -30,6 +30,7 @@ pub mod runner_report;
 mod sha256;
 mod sqlite_roles;
 mod storage_config;
+pub mod untrusted;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};

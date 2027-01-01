@@ -83,8 +83,21 @@ fn sup_lists_claims_transfers_ownership_and_surfaces_incident_decision() {
         store.run("claim", CLAIM, 1)["reason_code"],
         "delegation_required"
     );
-    assert_eq!(store.run("delegate", ISSUE, 0)["issued_by"], "oncall");
+    let delegation = store.run("delegate", ISSUE, 0);
+    assert_eq!(delegation["issued_by"], "oncall");
+    assert_eq!(delegation["repository"]["trust"], "untrusted");
+    assert_eq!(delegation["repository"]["source"], "repository");
+    assert_eq!(delegation["repository"]["text"], "org/repo");
+    assert_eq!(delegation["target"]["trust"], "untrusted");
+    assert_eq!(delegation["target"]["source"], "claim_target");
+    assert_eq!(delegation["target"]["text"], "1");
     let claim = store.run("claim", CLAIM, 0);
+    assert_eq!(claim["repository"]["trust"], "untrusted");
+    assert_eq!(claim["repository"]["source"], "repository");
+    assert_eq!(claim["repository"]["text"], "org/repo");
+    assert_eq!(claim["target"]["trust"], "untrusted");
+    assert_eq!(claim["target"]["source"], "claim_target");
+    assert_eq!(claim["target"]["text"], "1");
     let id = claim["claim_id"].to_string();
     assert_eq!(store.run("claims", &[], 0)["claims"], json!([claim]));
     assert_eq!(
@@ -210,6 +223,12 @@ fn sup_mcp_uses_session_identity_and_shares_cli_claims() {
     };
     assert_eq!(data(1)["reason_code"], "invalid_arguments");
     assert_eq!(data(2)["owner"], "bot");
+    assert_eq!(data(2)["repository"]["trust"], "untrusted");
+    assert_eq!(data(2)["repository"]["source"], "repository");
+    assert_eq!(data(2)["repository"]["text"], "org/repo");
+    assert_eq!(data(2)["target"]["trust"], "untrusted");
+    assert_eq!(data(2)["target"]["source"], "claim_target");
+    assert_eq!(data(2)["target"]["text"], "1");
     assert_eq!(data(3)["reason_code"], "human_required");
     assert_eq!(data(4)["owner"], "bot");
     assert_eq!(data(5)["claims"], json!([data(4)]));

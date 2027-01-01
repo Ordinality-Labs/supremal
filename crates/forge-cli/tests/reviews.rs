@@ -106,9 +106,11 @@ fn draft_save_preserves_a_body_starting_with_dashes() {
             ],
         );
         assert_eq!(status, 0);
-        assert_eq!(saved["data"]["body"], body);
+        assert_eq!(saved["data"]["body"]["trust"], "untrusted");
+        assert_eq!(saved["data"]["body"]["source"], "review_body");
+        assert_eq!(saved["data"]["body"]["text"], body);
         assert_eq!(
-            run(&path, &["draft", "list"]).1["data"]["items"][0]["body"],
+            run(&path, &["draft", "list"]).1["data"]["items"][0]["body"]["text"],
             body
         );
     }

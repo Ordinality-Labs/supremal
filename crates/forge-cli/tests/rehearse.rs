@@ -95,7 +95,14 @@ fn diff_renders_both_modes_and_since_review_summary() {
     let output = repo.run("diff", &[&normal[..], &["--json"]].concat(), 0);
     let data = json(&output, "diff", true);
     assert_eq!(data["mode"], "unified");
-    assert_eq!(data["files"][0]["hunks"][0]["lines"][1]["text"], "new");
+    assert_eq!(
+        data["files"][0]["hunks"][0]["lines"][1]["text"]["trust"],
+        "untrusted"
+    );
+    assert_eq!(
+        data["files"][0]["hunks"][0]["lines"][1]["text"]["text"],
+        "new"
+    );
     assert_eq!(data["files"][0]["derived_rule"], "add_differences");
     let output = repo.run(
         "diff",
@@ -105,11 +112,11 @@ fn diff_renders_both_modes_and_since_review_summary() {
     let data = json(&output, "diff", true);
     assert_eq!(data["mode"], "split");
     assert_eq!(
-        data["files"][0]["hunks"][0]["rows"][0]["left"]["text"],
+        data["files"][0]["hunks"][0]["rows"][0]["left"]["text"]["text"],
         "old"
     );
     assert_eq!(
-        data["files"][0]["hunks"][0]["rows"][0]["right"]["text"],
+        data["files"][0]["hunks"][0]["rows"][0]["right"]["text"]["text"],
         "new"
     );
     let output = repo.run("diff", &normal, 0);
@@ -194,7 +201,8 @@ fn rehearsal_discovers_heads_caches_pairs_and_surfaces_queue_guidance() {
     assert_eq!(data["status"], "conflicts");
     assert_eq!(data["coverage"]["heads_checked"], 2);
     assert_eq!(data["coverage"]["pairs_checked"], 1);
-    assert_eq!(data["pairs"][0]["conflict_paths"][0], "path.txt");
+    assert_eq!(data["pairs"][0]["conflict_paths"][0]["trust"], "untrusted");
+    assert_eq!(data["pairs"][0]["conflict_paths"][0]["text"], "path.txt");
     assert_eq!(data["landing_order"]["direct_conflicts"], 1);
     assert_eq!(data["landing_order"]["landing_order_conflicts"], 1);
     assert_eq!(
@@ -328,7 +336,11 @@ fn shows_ordinality_alongside_git_only_for_colocated_repositories() {
     assert_eq!(data["pairs"][0]["clean"], true);
     assert_eq!(data["ord_rehearsal"][0]["outcome"]["status"], "conflict");
     assert_eq!(data["disagreements"][0]["kind"], "git_clean_vcs_conflict");
-    assert_eq!(data["disagreements"][0]["ord"]["paths"][0], "a.txt");
+    assert_eq!(
+        data["disagreements"][0]["ord"]["paths"][0]["trust"],
+        "untrusted"
+    );
+    assert_eq!(data["disagreements"][0]["ord"]["paths"][0]["text"], "a.txt");
 }
 
 #[test]
@@ -393,7 +405,8 @@ fn discovery_skips_unrelated_local_branches() {
     repo.git(&["commit", "--allow-empty", "-m", "Unrelated"]);
     let data = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
     assert_eq!(data["coverage"]["heads_total"], 1);
-    assert_eq!(data["trunk"][0]["right"], "open");
+    assert_eq!(data["trunk"][0]["right"]["trust"], "untrusted");
+    assert_eq!(data["trunk"][0]["right"]["text"], "open");
     let data = json(
         &repo.run("rehearse", &["--head", "orphan", "--json"], 1),
         "rehearse",
@@ -419,7 +432,8 @@ fn discovery_does_not_count_already_merged_branches_against_head_limit() {
         true,
     );
     assert_eq!(data["coverage"]["heads_total"], 1);
-    assert_eq!(data["trunk"][0]["right"], "open");
+    assert_eq!(data["trunk"][0]["right"]["trust"], "untrusted");
+    assert_eq!(data["trunk"][0]["right"]["text"], "open");
 }
 
 #[test]

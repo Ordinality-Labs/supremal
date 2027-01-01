@@ -1,6 +1,7 @@
 //! JSON responses shared by the CLI and the local API.
 
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
+use forge_store::untrusted::untrusted_value;
 use forge_store::{StorageConfig, StoreError};
 use serde_json::{Value, json};
 
@@ -39,7 +40,7 @@ pub fn why(change: &str) -> Value {
         "why",
         true,
         json!({
-            "change": redact_secrets(change), "step": "unknown",
+            "change": untrusted_value("change_id", change), "step": "unknown",
             "reason_code": "data_missing_or_stale", "do_not_push": false
         }),
     )

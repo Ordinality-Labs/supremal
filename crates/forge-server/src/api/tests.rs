@@ -501,12 +501,33 @@ fn reviews_keep_four_facts_and_foreign_approval_context_separate() {
     let inbox = get(&server, "/api/v1/reviews");
     let item = &inbox["data"]["items"][0];
     assert_eq!(item["next_action"], "review");
-    assert_eq!(item["host_says"]["approval_state"], "review_required");
+    assert_eq!(item["title"]["trust"], "untrusted");
+    assert_eq!(item["title"]["source"], "review_title");
+    assert_eq!(item["host_says"]["approval_state"]["trust"], "untrusted");
+    assert_eq!(
+        item["host_says"]["approval_state"]["source"],
+        "approval_state"
+    );
+    assert_eq!(
+        item["host_says"]["approval_state"]["text"],
+        "review_required"
+    );
     assert_eq!(item["host_says"]["approvals"], json!([]));
-    assert_eq!(item["supremal_saw"]["revision"], "abc");
+    assert_eq!(item["supremal_saw"]["revision"]["trust"], "untrusted");
+    assert_eq!(item["supremal_saw"]["revision"]["source"], "revision_oid");
+    assert_eq!(item["supremal_saw"]["revision"]["text"], "abc");
     assert_eq!(item["proof_verifies"], "not_required");
     assert_eq!(item["allowed_now"], json!(["comment"]));
-    assert_eq!(item["context_only"][0]["instance"], "forge-a.example");
+    assert_eq!(item["context_only"][0]["instance"]["trust"], "untrusted");
+    assert_eq!(item["context_only"][0]["instance"]["source"], "instance");
+    assert_eq!(
+        item["context_only"][0]["instance"]["text"],
+        "forge-a.example"
+    );
+    let why = get(&server, "/api/v1/why/owner%2Frepo%2342");
+    assert_eq!(why["data"]["change"]["trust"], "untrusted");
+    assert_eq!(why["data"]["change"]["source"], "change_id");
+    assert_eq!(why["data"]["change"]["text"], "owner/repo#42");
 }
 
 #[test]
@@ -532,8 +553,19 @@ fn review_drafts_are_saved_listed_and_deleted_locally() {
         "id": "draft", "provider": "github", "instance": "github.com", "account": "alice",
         "repository": "owner/repo", "change": "42", "revision": "abc", "body": "local note"
     });
-    assert_eq!(post(draft.clone()), 200);
-    assert_eq!(get(&server, path)["data"]["items"], json!([draft]));
+    assert_eq!(post(draft), 200);
+    let listed = get(&server, path)["data"]["items"].clone();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let saved = &listed[0];
+    assert_eq!(saved["id"]["trust"], "untrusted");
+    assert_eq!(saved["id"]["source"], "review_draft_id");
+    assert_eq!(saved["id"]["text"], "draft");
+    assert_eq!(saved["repository"]["trust"], "untrusted");
+    assert_eq!(saved["repository"]["source"], "repository");
+    assert_eq!(saved["repository"]["text"], "owner/repo");
+    assert_eq!(saved["body"]["trust"], "untrusted");
+    assert_eq!(saved["body"]["source"], "review_body");
+    assert_eq!(saved["body"]["text"], "local note");
     let delete = || {
         request(
             &server,
