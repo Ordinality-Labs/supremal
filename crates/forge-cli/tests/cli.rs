@@ -1397,3 +1397,140 @@ fn rehearse_rejects_bad_arguments_and_unreadable_input() {
     let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["ok"], false);
 }
+
+#[test]
+fn doctor_reports_missing_stale_and_corrupt_disposable_indexes() {
+    use forge_core::account::AccountId;
+    use forge_store::profile::{CachedRepository, Profile};
+    use forge_store::roles::{SearchDocument, SearchStore};
+    use forge_store::{
+        DerivedRecord, ObservationInput, RecordKind, SqliteSearchStore, SqliteStore, sha256_hex,
+    };
+
+    let root = std::env::temp_dir().join(format!("sup-doctor-indexes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let profile = Profile::new(&root, "work").unwrap();
+    let mut store = SqliteStore::open(profile.database()).unwrap();
+    let account = AccountId::new("github", "github.com", "123").unwrap();
+    store.activate_account(&account).unwrap();
+    store
+        .cache_repository(&CachedRepository {
+            account,
+            repository: "org/private".to_owned(),
+            payload: r#"{"private":true}"#.to_owned(),
+        })
+        .unwrap();
+    let payload = r#"{"repository":"org/private"}"#;
+    store
+        .append_observation(&ObservationInput {
+            provider: "github".to_owned(),
+            instance: "github.com".to_owned(),
+            account: "123".to_owned(),
+            native_id: "pr/1".to_owned(),
+            observed_at_ms: 10,
+            occurred_at_ms: 10,
+            payload_digest: sha256_hex(payload.as_bytes()),
+            payload: payload.to_owned(),
+        })
+        .unwrap();
+    store
+        .rebuild_views(1, |o| {
+            vec![DerivedRecord {
+                kind: RecordKind::Change,
+                id: o.native_id.clone(),
+                source_seq: o.seq,
+                payload: o.payload.clone(),
+            }]
+        })
+        .unwrap();
+    drop(store);
+
+    let doctor_json = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .env("SUP_DATA_DIR", &root)
+            .env_remove("SUP_STORE_PATH")
+            .args(["doctor", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+
+    let find = |doc: &serde_json::Value, check: &str| {
+        doc["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["check"] == check)
+            .unwrap()
+            .clone()
+    };
+
+    // Fresh indexes report ok.
+    let fresh = doctor_json();
+    assert_eq!(find(&fresh, "index_relationships")["status"], "ok");
+    assert_eq!(find(&fresh, "index_search")["status"], "ok");
+
+    // Missing search.db + corrupt relationships.db report warnings.
+    std::fs::remove_file(profile.search_database()).unwrap();
+    std::fs::write(profile.relationships_database(), b"corrupt bytes").unwrap();
+    let broken = doctor_json();
+    let search_finding = find(&broken, "index_search");
+    assert_eq!(search_finding["status"], "warning");
+    assert!(
+        search_finding["value"]
+            .as_str()
+            .unwrap()
+            .contains("missing")
+    );
+    let rel_finding = find(&broken, "index_relationships");
+    assert_eq!(rel_finding["status"], "warning");
+    assert!(rel_finding["value"].as_str().unwrap().contains("corrupt"));
+
+    // Human output surfaces WARNING lines.
+    let human = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_DATA_DIR", &root)
+        .env_remove("SUP_STORE_PATH")
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    let human_stdout = String::from_utf8(human.stdout).unwrap();
+    assert!(human_stdout.contains("WARNING:"));
+    assert!(human_stdout.contains("search index missing"));
+    assert!(human_stdout.contains("relationships index corrupt"));
+
+    // Stale search.db reports warning.
+    let mut stale_search = SqliteSearchStore::open(profile.search_database()).unwrap();
+    stale_search
+        .upsert_document(&SearchDocument {
+            id: "old".into(),
+            text: "old".into(),
+            source_revision: 0,
+        })
+        .unwrap();
+    drop(stale_search);
+    let stale = doctor_json();
+    let stale_finding = find(&stale, "index_search");
+    assert_eq!(stale_finding["status"], "warning");
+    assert!(stale_finding["value"].as_str().unwrap().contains("stale"));
+
+    // Querying search and relationships triggers quarantine + rebuild, returning doctor to ok.
+    let search_out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_DATA_DIR", &root)
+        .args(["profile", "work", "search", "private", "--json"])
+        .output()
+        .unwrap();
+    assert!(search_out.status.success());
+    let search_body: serde_json::Value = serde_json::from_slice(&search_out.stdout).unwrap();
+    assert_eq!(search_body["data"]["count"], 1);
+    let store = SqliteStore::open_readonly(profile.database()).unwrap();
+    assert!(!store.relationships_from("change:pr/1").unwrap().is_empty());
+    drop(store);
+
+    let recovered = doctor_json();
+    assert_eq!(find(&recovered, "index_relationships")["status"], "ok");
+    assert_eq!(find(&recovered, "index_search")["status"], "ok");
+
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -204,29 +204,32 @@ pub struct RelationshipEdge {
     pub from: String,
     pub to: String,
     pub kind: String,
-    pub source_revision: u64,
+    pub source_revision: i64,
 }
 
 pub trait RelationshipStore {
     fn upsert_edge(&mut self, edge: &RelationshipEdge) -> Result<(), StoreError>;
     fn edges_from(&self, id: &str) -> Result<Vec<RelationshipEdge>, StoreError>;
     fn edges_to(&self, id: &str) -> Result<Vec<RelationshipEdge>, StoreError>;
-    fn delete_for_source_revision(&mut self, revision: u64) -> Result<(), StoreError>;
-    fn latest_source_revision(&self) -> Result<Option<u64>, StoreError>;
+    fn delete_stale_revisions(&mut self, max_revision: i64) -> Result<(), StoreError>;
+    fn clear(&mut self) -> Result<(), StoreError>;
+    fn latest_source_revision(&self) -> Result<Option<i64>, StoreError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchDocument {
     pub id: String,
     pub text: String,
-    pub source_revision: u64,
+    pub source_revision: i64,
 }
 
 pub trait SearchStore {
     fn upsert_document(&mut self, doc: &SearchDocument) -> Result<(), StoreError>;
     fn search_terms(&self, terms: &[&str], limit: u32) -> Result<Vec<SearchDocument>, StoreError>;
     fn delete_document(&mut self, id: &str) -> Result<(), StoreError>;
-    fn latest_source_revision(&self) -> Result<Option<u64>, StoreError>;
+    fn delete_stale_revisions(&mut self, max_revision: i64) -> Result<(), StoreError>;
+    fn clear(&mut self) -> Result<(), StoreError>;
+    fn latest_source_revision(&self) -> Result<Option<i64>, StoreError>;
 }
 
 pub const SYSTEM_SECRET_BACKEND: BackendDescriptor = BackendDescriptor {

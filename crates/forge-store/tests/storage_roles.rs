@@ -279,28 +279,41 @@ fn relationships_upsert_and_remove_edges_by_revision() {
     let mut sqlite = SqliteRelationshipStore::open(&path).unwrap();
     let relationships: &mut dyn RelationshipStore = &mut sqlite;
     assert_eq!(relationships.latest_source_revision().unwrap(), None);
+    let old_edge = RelationshipEdge {
+        from: "old-change".into(),
+        to: "project".into(),
+        kind: "targets".into(),
+        source_revision: 10,
+    };
     let mut edge = RelationshipEdge {
         from: "change".into(),
         to: "project".into(),
         kind: "targets".into(),
         source_revision: 17,
     };
+    relationships.upsert_edge(&old_edge).unwrap();
     relationships.upsert_edge(&edge).unwrap();
     relationships.upsert_edge(&edge).unwrap();
     assert_eq!(relationships.edges_from("change").unwrap(), [edge.clone()]);
-    edge.source_revision = u64::MAX;
+    edge.source_revision = i64::MAX;
     relationships.upsert_edge(&edge).unwrap();
-    relationships.delete_for_source_revision(17).unwrap();
+    relationships.delete_stale_revisions(17).unwrap();
     drop(sqlite);
     let mut sqlite = SqliteRelationshipStore::open(&path).unwrap();
     let relationships: &mut dyn RelationshipStore = &mut sqlite;
-    assert_eq!(relationships.edges_to("project").unwrap(), [edge]);
+    assert!(relationships.edges_from("old-change").unwrap().is_empty());
+    assert_eq!(relationships.edges_to("project").unwrap(), [edge.clone()]);
     assert_eq!(
         relationships.latest_source_revision().unwrap(),
-        Some(u64::MAX)
+        Some(i64::MAX)
     );
-    relationships.delete_for_source_revision(u64::MAX).unwrap();
+    relationships.delete_stale_revisions(i64::MAX).unwrap();
     assert!(relationships.edges_to("project").unwrap().is_empty());
+    assert_eq!(relationships.latest_source_revision().unwrap(), None);
+    relationships.upsert_edge(&edge).unwrap();
+    relationships.clear().unwrap();
+    assert!(relationships.edges_to("project").unwrap().is_empty());
+    assert_eq!(relationships.latest_source_revision().unwrap(), None);
     assert!(SqliteRelationshipStore::open(&root.0).is_err());
 }
 
@@ -311,11 +324,17 @@ fn search_indexes_literal_terms_and_updates_source_revision() {
     let mut sqlite = SqliteSearchStore::open(&path).unwrap();
     let search: &mut dyn SearchStore = &mut sqlite;
     assert_eq!(search.latest_source_revision().unwrap(), None);
+    let stale_doc = SearchDocument {
+        id: "stale".into(),
+        text: "stale trunk".into(),
+        source_revision: 5,
+    };
     let mut doc = SearchDocument {
         id: "doc".into(),
         text: "Working trunk".into(),
         source_revision: 7,
     };
+    search.upsert_document(&stale_doc).unwrap();
     search.upsert_document(&doc).unwrap();
     search.upsert_document(&doc).unwrap();
     assert_eq!(
@@ -331,16 +350,25 @@ fn search_indexes_literal_terms_and_updates_source_revision() {
     assert!(search.search_terms(&["\" OR *"], 10).unwrap().is_empty());
     assert!(search.search_terms(&[], 10).unwrap().is_empty());
     doc.text = "Healthy trunk".into();
-    doc.source_revision = u64::MAX;
+    doc.source_revision = i64::MAX;
     search.upsert_document(&doc).unwrap();
+    search.delete_stale_revisions(7).unwrap();
     drop(sqlite);
     let mut sqlite = SqliteSearchStore::open(&path).unwrap();
     let search: &mut dyn SearchStore = &mut sqlite;
+    assert!(search.search_terms(&["stale"], 10).unwrap().is_empty());
     assert!(search.search_terms(&["working"], 10).unwrap().is_empty());
-    assert_eq!(search.search_terms(&["healthy"], 10).unwrap(), [doc]);
-    assert_eq!(search.latest_source_revision().unwrap(), Some(u64::MAX));
+    assert_eq!(
+        search.search_terms(&["healthy"], 10).unwrap(),
+        [doc.clone()]
+    );
+    assert_eq!(search.latest_source_revision().unwrap(), Some(i64::MAX));
     search.delete_document("doc").unwrap();
     search.delete_document("doc").unwrap();
+    assert!(search.search_terms(&["healthy"], 10).unwrap().is_empty());
+    assert_eq!(search.latest_source_revision().unwrap(), None);
+    search.upsert_document(&doc).unwrap();
+    search.clear().unwrap();
     assert!(search.search_terms(&["healthy"], 10).unwrap().is_empty());
     assert_eq!(search.latest_source_revision().unwrap(), None);
     assert!(SqliteSearchStore::open(&root.0).is_err());

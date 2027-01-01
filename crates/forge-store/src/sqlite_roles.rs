@@ -184,12 +184,47 @@ impl SqliteRelationshipStore {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS relationship_edges (
                 source TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL,
-                revision BLOB NOT NULL, PRIMARY KEY (source, target, kind)
+                revision INTEGER NOT NULL, PRIMARY KEY (source, target, kind)
              );
              CREATE INDEX IF NOT EXISTS relationship_edges_target ON relationship_edges (target);
-             CREATE INDEX IF NOT EXISTS relationship_edges_revision ON relationship_edges (revision);",
-        ).map_err(|err| index_error(Self::descriptor(), err))?;
+             CREATE INDEX IF NOT EXISTS relationship_edges_revision ON relationship_edges (revision);
+             CREATE TABLE IF NOT EXISTS index_meta (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                source_revision INTEGER NOT NULL
+             );",
+        )
+        .map_err(|err| index_error(Self::descriptor(), err))?;
         Ok(Self(conn))
+    }
+
+    pub(crate) fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::descriptor().validate()?;
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        Ok(Self(conn))
+    }
+
+    pub(crate) fn integrity_check(&self) -> Result<bool, StoreError> {
+        let result: String = self
+            .0
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        Ok(result == "ok")
+    }
+
+    pub(crate) fn synced_revision(&self) -> Result<Option<i64>, StoreError> {
+        read_synced_revision(&self.0, Self::descriptor())
+    }
+
+    pub(crate) fn set_synced_revision(&mut self, revision: i64) -> Result<(), StoreError> {
+        write_synced_revision(&self.0, Self::descriptor(), revision)
+    }
+
+    pub(crate) fn delete_edges_from(&mut self, source: &str) -> Result<(), StoreError> {
+        self.0
+            .execute("DELETE FROM relationship_edges WHERE source = ?1", [source])
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        Ok(())
     }
 
     fn edges(&self, column: &str, id: &str) -> Result<Vec<RelationshipEdge>, StoreError> {
@@ -197,27 +232,33 @@ impl SqliteRelationshipStore {
             "SELECT source, target, kind, revision FROM relationship_edges
             WHERE {column} = ?1 ORDER BY source, target, kind"
         );
-        let mut stmt = self.0.prepare(&sql)?;
-        Ok(stmt
-            .query_map([id], |row| {
-                Ok(RelationshipEdge {
-                    from: row.get(0)?,
-                    to: row.get(1)?,
-                    kind: row.get(2)?,
-                    source_revision: u64::from_be_bytes(row.get(3)?),
-                })
-            })?
-            .collect::<Result<_, _>>()?)
+        let mut stmt = self
+            .0
+            .prepare(&sql)
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        stmt.query_map([id], |row| {
+            Ok(RelationshipEdge {
+                from: row.get(0)?,
+                to: row.get(1)?,
+                kind: row.get(2)?,
+                source_revision: row.get(3)?,
+            })
+        })
+        .map_err(|err| index_error(Self::descriptor(), err))?
+        .collect::<Result<_, _>>()
+        .map_err(|err| index_error(Self::descriptor(), err))
     }
 }
 
 impl RelationshipStore for SqliteRelationshipStore {
     fn upsert_edge(&mut self, edge: &RelationshipEdge) -> Result<(), StoreError> {
-        self.0.execute(
-            "INSERT INTO relationship_edges (source, target, kind, revision) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(source, target, kind) DO UPDATE SET revision = excluded.revision",
-            params![edge.from, edge.to, edge.kind, edge.source_revision.to_be_bytes()],
-        )?;
+        self.0
+            .execute(
+                "INSERT INTO relationship_edges (source, target, kind, revision) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(source, target, kind) DO UPDATE SET revision = excluded.revision",
+                params![edge.from, edge.to, edge.kind, edge.source_revision],
+            )
+            .map_err(|err| index_error(Self::descriptor(), err))?;
         Ok(())
     }
 
@@ -229,16 +270,36 @@ impl RelationshipStore for SqliteRelationshipStore {
         self.edges("target", id)
     }
 
-    fn delete_for_source_revision(&mut self, revision: u64) -> Result<(), StoreError> {
-        self.0.execute(
-            "DELETE FROM relationship_edges WHERE revision = ?1",
-            [revision.to_be_bytes()],
-        )?;
+    fn delete_stale_revisions(&mut self, max_revision: i64) -> Result<(), StoreError> {
+        self.0
+            .execute(
+                "DELETE FROM relationship_edges WHERE revision <= ?1",
+                [max_revision],
+            )
+            .map_err(|err| index_error(Self::descriptor(), err))?;
         Ok(())
     }
 
-    fn latest_source_revision(&self) -> Result<Option<u64>, StoreError> {
-        latest_revision(&self.0, "SELECT MAX(revision) FROM relationship_edges")
+    fn clear(&mut self) -> Result<(), StoreError> {
+        let tx = self
+            .0
+            .transaction()
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        tx.execute("DELETE FROM relationship_edges", [])
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        tx.execute("DELETE FROM index_meta", [])
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        tx.commit()
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        Ok(())
+    }
+
+    fn latest_source_revision(&self) -> Result<Option<i64>, StoreError> {
+        latest_revision(
+            &self.0,
+            Self::descriptor(),
+            "SELECT MAX(revision) FROM relationship_edges",
+        )
     }
 }
 
@@ -265,29 +326,82 @@ impl SqliteSearchStore {
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS search_documents (
-                rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, revision BLOB NOT NULL
+                rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL
              );
-             CREATE VIRTUAL TABLE IF NOT EXISTS search_terms USING fts5(body);",
+             CREATE INDEX IF NOT EXISTS search_documents_revision ON search_documents (revision);
+             CREATE VIRTUAL TABLE IF NOT EXISTS search_terms USING fts5(body);
+             CREATE TABLE IF NOT EXISTS index_meta (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                source_revision INTEGER NOT NULL
+             );",
         )
         .map_err(|err| index_error(Self::descriptor(), err))?;
         Ok(Self(conn))
+    }
+
+    pub(crate) fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::descriptor().validate()?;
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        Ok(Self(conn))
+    }
+
+    pub(crate) fn integrity_check(&self) -> Result<bool, StoreError> {
+        let result: String = self
+            .0
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        Ok(result == "ok")
+    }
+
+    pub(crate) fn synced_revision(&self) -> Result<Option<i64>, StoreError> {
+        read_synced_revision(&self.0, Self::descriptor())
+    }
+
+    pub(crate) fn set_synced_revision(&mut self, revision: i64) -> Result<(), StoreError> {
+        write_synced_revision(&self.0, Self::descriptor(), revision)
+    }
+
+    pub(crate) fn delete_documents_with_prefix(&mut self, prefix: &str) -> Result<(), StoreError> {
+        let pattern = format!("{prefix}%");
+        let tx = self
+            .0
+            .transaction()
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        tx.execute(
+            "DELETE FROM search_terms WHERE rowid IN (SELECT rowid FROM search_documents WHERE id LIKE ?1)",
+            [&pattern],
+        )
+        .map_err(|err| index_error(Self::descriptor(), err))?;
+        tx.execute("DELETE FROM search_documents WHERE id LIKE ?1", [&pattern])
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        tx.commit()
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        Ok(())
     }
 }
 
 impl SearchStore for SqliteSearchStore {
     fn upsert_document(&mut self, doc: &SearchDocument) -> Result<(), StoreError> {
-        let tx = self.0.transaction()?;
-        let rowid: i64 = tx.query_row(
-            "INSERT INTO search_documents (id, revision) VALUES (?1, ?2)
-             ON CONFLICT(id) DO UPDATE SET revision = excluded.revision RETURNING rowid",
-            params![doc.id, doc.source_revision.to_be_bytes()],
-            |row| row.get(0),
-        )?;
+        let tx = self
+            .0
+            .transaction()
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        let rowid: i64 = tx
+            .query_row(
+                "INSERT INTO search_documents (id, revision) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET revision = excluded.revision RETURNING rowid",
+                params![doc.id, doc.source_revision],
+                |row| row.get(0),
+            )
+            .map_err(|err| index_error(Self::descriptor(), err))?;
         tx.execute(
             "INSERT OR REPLACE INTO search_terms (rowid, body) VALUES (?1, ?2)",
             params![rowid, doc.text],
-        )?;
-        tx.commit()?;
+        )
+        .map_err(|err| index_error(Self::descriptor(), err))?;
+        tx.commit()
+            .map_err(|err| index_error(Self::descriptor(), err))?;
         Ok(())
     }
 
@@ -301,46 +415,127 @@ impl SearchStore for SqliteSearchStore {
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let mut stmt = self.0.prepare(
-            "SELECT d.id, s.body, d.revision FROM search_terms s
-             JOIN search_documents d ON d.rowid = s.rowid
-             WHERE search_terms MATCH ?1 ORDER BY s.rank, d.id LIMIT ?2",
-        )?;
-        Ok(stmt
-            .query_map(params![query, limit], |row| {
-                Ok(SearchDocument {
-                    id: row.get(0)?,
-                    text: row.get(1)?,
-                    source_revision: u64::from_be_bytes(row.get(2)?),
-                })
-            })?
-            .collect::<Result<_, _>>()?)
+        let mut stmt = self
+            .0
+            .prepare(
+                "SELECT d.id, s.body, d.revision FROM search_terms s
+                 JOIN search_documents d ON d.rowid = s.rowid
+                 WHERE search_terms MATCH ?1 ORDER BY s.rank, d.id LIMIT ?2",
+            )
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        stmt.query_map(params![query, limit], |row| {
+            Ok(SearchDocument {
+                id: row.get(0)?,
+                text: row.get(1)?,
+                source_revision: row.get(2)?,
+            })
+        })
+        .map_err(|err| index_error(Self::descriptor(), err))?
+        .collect::<Result<_, _>>()
+        .map_err(|err| index_error(Self::descriptor(), err))
     }
 
     fn delete_document(&mut self, id: &str) -> Result<(), StoreError> {
-        let tx = self.0.transaction()?;
+        let tx = self
+            .0
+            .transaction()
+            .map_err(|err| index_error(Self::descriptor(), err))?;
         let rowid: Option<i64> = tx
             .query_row(
                 "DELETE FROM search_documents WHERE id = ?1 RETURNING rowid",
                 [id],
                 |row| row.get(0),
             )
-            .optional()?;
+            .optional()
+            .map_err(|err| index_error(Self::descriptor(), err))?;
         if let Some(rowid) = rowid {
-            tx.execute("DELETE FROM search_terms WHERE rowid = ?1", [rowid])?;
+            tx.execute("DELETE FROM search_terms WHERE rowid = ?1", [rowid])
+                .map_err(|err| index_error(Self::descriptor(), err))?;
         }
-        tx.commit()?;
+        tx.commit()
+            .map_err(|err| index_error(Self::descriptor(), err))?;
         Ok(())
     }
 
-    fn latest_source_revision(&self) -> Result<Option<u64>, StoreError> {
-        latest_revision(&self.0, "SELECT MAX(revision) FROM search_documents")
+    fn delete_stale_revisions(&mut self, max_revision: i64) -> Result<(), StoreError> {
+        let tx = self
+            .0
+            .transaction()
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        tx.execute(
+            "DELETE FROM search_terms WHERE rowid IN (SELECT rowid FROM search_documents WHERE revision <= ?1)",
+            [max_revision],
+        )
+        .map_err(|err| index_error(Self::descriptor(), err))?;
+        tx.execute(
+            "DELETE FROM search_documents WHERE revision <= ?1",
+            [max_revision],
+        )
+        .map_err(|err| index_error(Self::descriptor(), err))?;
+        tx.commit()
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        Ok(())
+    }
+
+    fn clear(&mut self) -> Result<(), StoreError> {
+        let tx = self
+            .0
+            .transaction()
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        tx.execute("DELETE FROM search_terms", [])
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        tx.execute("DELETE FROM search_documents", [])
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        tx.execute("DELETE FROM index_meta", [])
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        tx.commit()
+            .map_err(|err| index_error(Self::descriptor(), err))?;
+        Ok(())
+    }
+
+    fn latest_source_revision(&self) -> Result<Option<i64>, StoreError> {
+        latest_revision(
+            &self.0,
+            Self::descriptor(),
+            "SELECT MAX(revision) FROM search_documents",
+        )
     }
 }
 
-fn latest_revision(conn: &Connection, sql: &str) -> Result<Option<u64>, StoreError> {
-    let revision: Option<[u8; 8]> = conn.query_row(sql, [], |row| row.get(0))?;
-    Ok(revision.map(u64::from_be_bytes))
+fn latest_revision(
+    conn: &Connection,
+    descriptor: BackendDescriptor,
+    sql: &str,
+) -> Result<Option<i64>, StoreError> {
+    conn.query_row(sql, [], |row| row.get(0))
+        .map_err(|err| index_error(descriptor, err))
+}
+
+fn read_synced_revision(
+    conn: &Connection,
+    descriptor: BackendDescriptor,
+) -> Result<Option<i64>, StoreError> {
+    conn.query_row(
+        "SELECT source_revision FROM index_meta WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|err| index_error(descriptor, err))
+}
+
+fn write_synced_revision(
+    conn: &Connection,
+    descriptor: BackendDescriptor,
+    revision: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO index_meta (singleton, source_revision) VALUES (1, ?1)
+         ON CONFLICT(singleton) DO UPDATE SET source_revision = excluded.source_revision",
+        [revision],
+    )
+    .map_err(|err| index_error(descriptor, err))?;
+    Ok(())
 }
 
 fn index_error(descriptor: BackendDescriptor, error: rusqlite::Error) -> StoreError {

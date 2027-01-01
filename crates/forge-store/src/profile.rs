@@ -35,6 +35,14 @@ impl Profile {
         self.directory.join("supremal.db")
     }
 
+    pub fn relationships_database(&self) -> PathBuf {
+        self.directory.join("relationships.db")
+    }
+
+    pub fn search_database(&self) -> PathBuf {
+        self.directory.join("search.db")
+    }
+
     pub fn from_database(path: &Path) -> Option<Self> {
         let path = std::path::absolute(path).ok()?;
         let directory = path.parent()?;
@@ -94,7 +102,17 @@ impl Profile {
                     | "supremal.db-shm"
                     | "supremal.db-journal"
                     | "supremal.db.writer.lock"
+                    | "relationships.db"
+                    | "relationships.db-wal"
+                    | "relationships.db-shm"
+                    | "relationships.db-journal"
+                    | "search.db"
+                    | "search.db-wal"
+                    | "search.db-shm"
+                    | "search.db-journal"
             ) || name.starts_with("supremal.db.bak-v")
+                || name.starts_with("relationships.db.corrupt-")
+                || name.starts_with("search.db.corrupt-")
             {
                 if !entry.file_type()?.is_file() {
                     return Err(invalid("profile database files must be regular files"));
@@ -185,6 +203,7 @@ impl SqliteStore {
         }
         tx.execute("DELETE FROM repository_cache WHERE account = ?1", [&id])?;
         tx.commit()?;
+        self.sync_disconnected_account(account);
         Ok(())
     }
 
@@ -264,6 +283,7 @@ impl SqliteStore {
              ON CONFLICT (account, repository) DO UPDATE SET payload = excluded.payload",
             params![row.account.to_string(), repository, row.payload],
         )?;
+        self.sync_cached_repository(&row.account, &repository);
         Ok(())
     }
 
@@ -290,6 +310,13 @@ impl SqliteStore {
     }
 
     pub fn search_cached_repositories(
+        &self,
+        text: &str,
+    ) -> Result<Vec<CachedRepository>, StoreError> {
+        self.search_cached_repositories_via_index(text)
+    }
+
+    pub(crate) fn search_cached_repositories_authoritative(
         &self,
         text: &str,
     ) -> Result<Vec<CachedRepository>, StoreError> {
@@ -323,6 +350,47 @@ impl SqliteStore {
             })
         })
         .collect()
+    }
+
+    pub(crate) fn hydrate_visible_cached_repositories(
+        &self,
+        pairs: &[(String, String)],
+    ) -> Result<Vec<CachedRepository>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.account, c.repository, c.payload
+             FROM repository_cache c JOIN profile_accounts a ON a.id = c.account
+             LEFT JOIN repository_bindings b
+                ON b.provider = a.provider AND b.instance = a.instance AND b.repository = c.repository
+             WHERE c.account = ?1 AND c.repository = ?2 AND a.active = 1
+               AND (b.account = c.account OR (b.account IS NULL AND NOT EXISTS (
+                   SELECT 1 FROM profile_accounts other
+                   WHERE other.provider = a.provider AND other.instance = a.instance
+                     AND other.active = 1 AND other.id <> a.id
+               )))",
+        )?;
+        let mut results = Vec::new();
+        for (account_id, repository) in pairs {
+            if let Some((id, repo, payload)) = stmt
+                .query_row(params![account_id, repository], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .optional()?
+            {
+                results.push(CachedRepository {
+                    account: stored_id(&id)?,
+                    repository: repo,
+                    payload,
+                });
+            }
+        }
+        results.sort_by(|a, b| {
+            (&a.repository, a.account.to_string()).cmp(&(&b.repository, b.account.to_string()))
+        });
+        Ok(results)
     }
 }
 
@@ -376,20 +444,38 @@ mod tests {
             .unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&profile.directory), 0o700);
+        assert_eq!(
+            profile.relationships_database(),
+            profile.directory.join("relationships.db")
+        );
+        assert_eq!(
+            profile.search_database(),
+            profile.directory.join("search.db")
+        );
         for name in [
             "supremal.db",
             "supremal.db-wal",
             "supremal.db-shm",
             "supremal.db.writer.lock",
+            "relationships.db",
+            "search.db",
         ] {
             assert_eq!(mode(&profile.directory.join(name)), 0o600, "{name}");
         }
         drop(store);
         fs::set_permissions(&profile.directory, Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(profile.database(), Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(
+            profile.relationships_database(),
+            Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        fs::set_permissions(profile.search_database(), Permissions::from_mode(0o644)).unwrap();
         drop(SqliteStore::open(profile.database()).unwrap());
         assert_eq!(mode(&profile.directory), 0o700);
         assert_eq!(mode(&profile.database()), 0o600);
+        assert_eq!(mode(&profile.relationships_database()), 0o600);
+        assert_eq!(mode(&profile.search_database()), 0o600);
     }
 
     #[test]

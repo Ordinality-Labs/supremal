@@ -33,21 +33,27 @@ pub fn relationships_suite(
         "edge_source_revision",
         Some(Guarantee::TaggedWithSourceRevision),
         (|| {
-            edge.source_revision = u64::MAX;
+            edge.source_revision = i64::MAX;
             store.upsert_edge(&edge).map_err(error)?;
-            store.delete_for_source_revision(1).map_err(error)?;
+            store.delete_stale_revisions(1).map_err(error)?;
             ensure(
                 store.edges_to(&edge.to).map_err(error)? == [edge.clone()],
                 "edge lost its source revision",
             )?;
             ensure(
-                store.latest_source_revision().map_err(error)? == Some(u64::MAX),
+                store.latest_source_revision().map_err(error)? == Some(i64::MAX),
                 "source revision was truncated",
             )?;
-            store.delete_for_source_revision(u64::MAX).map_err(error)?;
+            store.delete_stale_revisions(i64::MAX).map_err(error)?;
             ensure(
                 store.edges_from(&edge.from).map_err(error)?.is_empty(),
                 "revision deletion left stale index data",
+            )?;
+            store.upsert_edge(&edge).map_err(error)?;
+            store.clear().map_err(error)?;
+            ensure(
+                store.edges_from(&edge.from).map_err(error)?.is_empty(),
+                "clear left stale relationship data",
             )
         })(),
     );
@@ -77,9 +83,10 @@ pub fn search_suite(store: &mut dyn SearchStore, info: BackendInfo, seed: u64) -
         "document_source_revision",
         Some(Guarantee::TaggedWithSourceRevision),
         (|| {
-            doc.source_revision = u64::MAX;
+            doc.source_revision = i64::MAX;
             doc.text = "healthy trunk".into();
             store.upsert_document(&doc).map_err(error)?;
+            store.delete_stale_revisions(1).map_err(error)?;
             ensure(
                 store
                     .search_terms(&["working"], 10)
@@ -92,7 +99,7 @@ pub fn search_suite(store: &mut dyn SearchStore, info: BackendInfo, seed: u64) -
                 "search result lost source revision",
             )?;
             ensure(
-                store.latest_source_revision().map_err(error)? == Some(u64::MAX),
+                store.latest_source_revision().map_err(error)? == Some(i64::MAX),
                 "source revision was truncated",
             )?;
             store.delete_document(&doc.id).map_err(error)?;
@@ -103,6 +110,15 @@ pub fn search_suite(store: &mut dyn SearchStore, info: BackendInfo, seed: u64) -
                     .map_err(error)?
                     .is_empty(),
                 "deleted index data remains visible",
+            )?;
+            store.upsert_document(&doc).map_err(error)?;
+            store.clear().map_err(error)?;
+            ensure(
+                store
+                    .search_terms(&["healthy"], 10)
+                    .map_err(error)?
+                    .is_empty(),
+                "clear left stale search data",
             )
         })(),
     );

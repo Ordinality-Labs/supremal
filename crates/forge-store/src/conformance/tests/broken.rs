@@ -291,10 +291,13 @@ impl RelationshipStore for BrokenRelationships {
         }
         Ok(rows)
     }
-    fn delete_for_source_revision(&mut self, revision: u64) -> Result<(), StoreError> {
-        self.inner.delete_for_source_revision(revision)
+    fn delete_stale_revisions(&mut self, max_revision: i64) -> Result<(), StoreError> {
+        self.inner.delete_stale_revisions(max_revision)
     }
-    fn latest_source_revision(&self) -> Result<Option<u64>, StoreError> {
+    fn clear(&mut self) -> Result<(), StoreError> {
+        self.inner.clear()
+    }
+    fn latest_source_revision(&self) -> Result<Option<i64>, StoreError> {
         self.inner.latest_source_revision()
     }
 }
@@ -320,7 +323,13 @@ impl SearchStore for BrokenSearch {
     fn delete_document(&mut self, id: &str) -> Result<(), StoreError> {
         self.inner.delete_document(id)
     }
-    fn latest_source_revision(&self) -> Result<Option<u64>, StoreError> {
+    fn delete_stale_revisions(&mut self, max_revision: i64) -> Result<(), StoreError> {
+        self.inner.delete_stale_revisions(max_revision)
+    }
+    fn clear(&mut self) -> Result<(), StoreError> {
+        self.inner.clear()
+    }
+    fn latest_source_revision(&self) -> Result<Option<i64>, StoreError> {
         self.inner.latest_source_revision()
     }
 }

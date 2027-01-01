@@ -371,10 +371,17 @@ fn cmd_incident(json: bool) -> ExitCode {
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {
-    let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
+    let configured = SqliteStore::configured_path();
+    let data_root = StorageConfig::data_root(configured.as_deref());
     let config = StorageConfig::load(&data_root);
     let backup = forge_store::backup::BackupState::load_optional(&data_root);
-    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
+    let index_health = forge_store::check_index_health_for_root(configured.as_deref(), &data_root);
+    let response = views::doctor(
+        forge_store::queue_pause_warnings(),
+        config.as_ref(),
+        backup,
+        &index_health,
+    );
     if json {
         println!("{response}");
     } else {

@@ -1,7 +1,7 @@
 //! JSON responses shared by the CLI and the local API.
 
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
-use forge_store::{StorageConfig, StoreError};
+use forge_store::{IndexHealthReport, IndexHealthStatus, StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
@@ -59,6 +59,7 @@ pub fn doctor(
     warnings: Result<Vec<String>, StoreError>,
     config: Result<&StorageConfig, &StoreError>,
     backup: Result<Option<BackupState>, StoreError>,
+    index_health: &[IndexHealthReport],
 ) -> Value {
     let mut findings = vec![
         json!({"check":"stalled_reads","status":"ok","value":"0","next_step":"none"}),
@@ -102,6 +103,55 @@ pub fn doctor(
             Vec::new()
         }
     };
+    for report in index_health {
+        let prefix = report
+            .profile
+            .as_deref()
+            .map_or_else(String::new, |p| format!("profile {p}: "));
+        let (status, value, next_step) = match &report.status {
+            IndexHealthStatus::Fresh { revision } => {
+                ("ok", format!("{prefix}fresh (revision {revision})"), "none")
+            }
+            IndexHealthStatus::Missing { expected_revision } => (
+                "warning",
+                format!(
+                    "{prefix}{} index missing (expected revision {expected_revision})",
+                    report.role
+                ),
+                "run a query or rebuild views to recreate the disposable index",
+            ),
+            IndexHealthStatus::Stale {
+                index_revision,
+                expected_revision,
+            } => {
+                let current = index_revision
+                    .map_or_else(|| "none".to_owned(), |rev| format!("revision {rev}"));
+                (
+                    "warning",
+                    format!(
+                        "{prefix}{} index stale (at {current}, expected revision {expected_revision})",
+                        report.role
+                    ),
+                    "run a query or rebuild views to refresh the disposable index",
+                )
+            }
+            IndexHealthStatus::Corrupt { detail } => (
+                "warning",
+                format!(
+                    "{prefix}{} index corrupt ({})",
+                    report.role,
+                    redact_secrets(detail)
+                ),
+                "run a query or rebuild views to quarantine and rebuild the disposable index",
+            ),
+        };
+        findings.push(json!({
+            "check": format!("index_{}", report.role),
+            "status": status,
+            "value": value,
+            "next_step": next_step,
+        }));
+    }
     let backup_json = match backup {
         Ok(Some(state)) => {
             let tested = match (
