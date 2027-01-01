@@ -10,15 +10,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::{Map, Value, json};
 
-use crate::migrations::{CURRENT_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION, read_user_version};
+use crate::migrations::{
+    CURRENT_SCHEMA_VERSION, HOSTED_REPOS_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION,
+    PUSH_SCHEMA_VERSION, RATE_BUDGET_SCHEMA_VERSION, RUNNER_REPORT_SCHEMA_VERSION,
+    RUNNER_SCHEMA_VERSION, read_user_version,
+};
 use crate::mirror::mirror_repository_name;
 use crate::roles::{FileDigest, FileStore};
 use crate::{
@@ -419,6 +424,92 @@ const EXPORT_TABLES: &[TableSpec] = &[
         autoincrement_col: None,
     },
     TableSpec {
+        name: "runners",
+        columns: &["id", "status", "trust_class", "capabilities"],
+        order_by: "id",
+        autoincrement_col: None,
+    },
+    TableSpec {
+        name: "runner_jobs",
+        columns: &[
+            "seq",
+            "id",
+            "repository",
+            "policy",
+            "publishes",
+            "protected_approved",
+            "status",
+            "current_fence",
+            "runner_id",
+            "leased_at_ms",
+            "expires_at_ms",
+            "result",
+        ],
+        order_by: "seq",
+        autoincrement_col: None,
+    },
+    TableSpec {
+        name: "runner_job_logs",
+        columns: &["seq", "job_id", "fence", "stream", "text"],
+        order_by: "seq",
+        autoincrement_col: None,
+    },
+    TableSpec {
+        name: "runner_report_deliveries",
+        columns: &[
+            "stream_id",
+            "attempt",
+            "payload_id",
+            "tries",
+            "delivered",
+            "last_error",
+        ],
+        order_by: "stream_id, attempt",
+        autoincrement_col: None,
+    },
+    TableSpec {
+        name: "rate_budgets",
+        columns: &[
+            "provider",
+            "instance",
+            "account",
+            "hourly_limit",
+            "window_start_ms",
+            "spent",
+            "last_remaining",
+            "remote_limit",
+            "reset_at_ms",
+            "reset_at_raw",
+            "updated_at_ms",
+        ],
+        order_by: "provider, instance, account",
+        autoincrement_col: None,
+    },
+    TableSpec {
+        name: "repo_refs",
+        columns: &["repository", "name", "oid"],
+        order_by: "repository, name",
+        autoincrement_col: None,
+    },
+    TableSpec {
+        name: "push_records",
+        columns: &["id", "repository", "actor", "accepted", "git_pid"],
+        order_by: "id",
+        autoincrement_col: Some("id"),
+    },
+    TableSpec {
+        name: "push_record_refs",
+        columns: &["push_id", "name", "old_oid", "new_oid"],
+        order_by: "push_id, name",
+        autoincrement_col: None,
+    },
+    TableSpec {
+        name: "push_outbox",
+        columns: &["push_id", "kind"],
+        order_by: "push_id, kind",
+        autoincrement_col: None,
+    },
+    TableSpec {
         name: "repository_mirrors",
         columns: &[
             "repo_id",
@@ -461,13 +552,61 @@ const EXPORT_TABLES: &[TableSpec] = &[
         order_by: "repo_id, ref_name",
         autoincrement_col: None,
     },
+    TableSpec {
+        name: "hosted_repos",
+        columns: &[
+            "id",
+            "owner",
+            "owner_canonical",
+            "name",
+            "canonical_name",
+            "visibility",
+            "state",
+            "description",
+            "size_bytes",
+            "created_at_ms",
+            "updated_at_ms",
+            "deleted_at_ms",
+            "purge_after_ms",
+            "restore_state",
+        ],
+        order_by: "id",
+        autoincrement_col: None,
+    },
+    TableSpec {
+        name: "hosted_repo_redirects",
+        columns: &[
+            "owner_canonical",
+            "canonical_name",
+            "display_name",
+            "repo_id",
+            "created_at_ms",
+        ],
+        order_by: "owner_canonical, canonical_name",
+        autoincrement_col: None,
+    },
 ];
 
-fn mirror_table(name: &str) -> bool {
-    matches!(
-        name,
-        "repository_mirrors" | "mirror_retained_commits" | "mirror_remote_refs"
-    )
+/// Return the authoritative table names and column lists included in export bundles.
+pub fn exported_table_columns() -> Vec<(&'static str, &'static [&'static str])> {
+    EXPORT_TABLES
+        .iter()
+        .map(|spec| (spec.name, spec.columns))
+        .collect()
+}
+
+fn table_min_schema_version(name: &str) -> u32 {
+    match name {
+        "runners" | "runner_jobs" | "runner_job_logs" => RUNNER_SCHEMA_VERSION,
+        "runner_report_deliveries" => RUNNER_REPORT_SCHEMA_VERSION,
+        "rate_budgets" => RATE_BUDGET_SCHEMA_VERSION,
+        "repo_refs" | "push_records" | "push_record_refs" | "push_outbox" => PUSH_SCHEMA_VERSION,
+        "repository_mirrors" | "mirror_retained_commits" | "mirror_remote_refs" => {
+            MIRROR_SCHEMA_VERSION
+        }
+        "hosted_repos" | "hosted_repo_redirects" => HOSTED_REPOS_SCHEMA_VERSION,
+        _ => 0,
+    }
 }
 
 /// Source paths to include in an export bundle.
@@ -1269,8 +1408,7 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<ExportManifest, Sto
     // Verify all required record tables are present and counts match manifest.counts.
     for spec in EXPORT_TABLES {
         let rel = format!("records/{}.jsonl", spec.name);
-        if manifest.schema_version < MIRROR_SCHEMA_VERSION
-            && mirror_table(spec.name)
+        if manifest.schema_version < table_min_schema_version(spec.name)
             && !record_parts.contains_key(spec.name)
             && !manifest.counts.tables.contains_key(spec.name)
         {
@@ -1390,21 +1528,46 @@ pub fn restore_bundle(
     // 1. Refuse damaged or incomplete bundles BEFORE touching target_dir.
     let manifest = verify_bundle(bundle_dir)?;
 
-    if target_dir.try_exists()? && fs::read_dir(target_dir)?.next().transpose()?.is_some() {
-        return Err(StoreError::InvalidInput(format!(
-            "restore target directory is not empty: {}",
-            target_dir.display()
-        )));
+    if target_dir.try_exists()? {
+        if !target_dir.is_dir() {
+            return Err(StoreError::InvalidInput(format!(
+                "restore target path is not a directory: {}",
+                target_dir.display()
+            )));
+        }
+        if fs::read_dir(target_dir)?.next().transpose()?.is_some() {
+            return Err(StoreError::InvalidInput(format!(
+                "restore target directory is not empty: {}",
+                target_dir.display()
+            )));
+        }
     }
-    fs::create_dir_all(target_dir)?;
+
+    let abs_target = std::path::absolute(target_dir)?;
+    let parent = abs_target.parent().ok_or_else(|| {
+        StoreError::InvalidInput(format!(
+            "restore target directory has no parent: {}",
+            target_dir.display()
+        ))
+    })?;
+    let target_name = abs_target.file_name().ok_or_else(|| {
+        StoreError::InvalidInput(format!(
+            "restore target directory has no name: {}",
+            target_dir.display()
+        ))
+    })?;
+    fs::create_dir_all(parent)?;
+    let canonical_final_target = parent.canonicalize()?.join(target_name);
+    let mut staging = StagedDir::create(parent)?;
+    let staging_dir = staging.path().to_path_buf();
 
     // 2. Restore SQLite records into a fresh store in one atomic transaction.
-    let db_path = target_dir.join("supremal.db");
-    let store = SqliteStore::open(&db_path)?;
+    let staging_db_path = staging_dir.join("supremal.db");
+    let store = SqliteStore::open(&staging_db_path)?;
     drop(store);
 
-    let mut conn = Connection::open(&db_path)?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    let mut conn = Connection::open(&staging_db_path)?;
+    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     // Clear the default seeded automation_state row if the bundle has one.
@@ -1417,8 +1580,7 @@ pub fn restore_bundle(
         if spec.name == "api_events" {
             continue;
         }
-        if manifest.schema_version < MIRROR_SCHEMA_VERSION
-            && mirror_table(spec.name)
+        if manifest.schema_version < table_min_schema_version(spec.name)
             && !manifest.counts.tables.contains_key(spec.name)
         {
             continue;
@@ -1472,7 +1634,7 @@ pub fn restore_bundle(
         .filter(|part| part.kind == "file")
         .collect();
     if !file_parts.is_empty() {
-        let file_store = FilesystemFileStore::open(target_dir.join("files"))?;
+        let file_store = FilesystemFileStore::open(staging_dir.join("files"))?;
         for part in file_parts {
             let bytes = fs::read(bundle_dir.join(&part.path))?;
             let digest = file_store.put_once(&bytes)?;
@@ -1487,9 +1649,9 @@ pub fn restore_bundle(
     let mut restored_git_refs = 0usize;
     for repo in &manifest.git_repositories {
         let repo_target = if repo.name == "default" {
-            target_dir.join("git")
+            staging_dir.join("git")
         } else {
-            target_dir.join("git").join(&repo.name)
+            staging_dir.join("git").join(&repo.name)
         };
         if let Some(parent) = repo_target.parent() {
             fs::create_dir_all(parent)?;
@@ -1541,7 +1703,12 @@ pub fn restore_bundle(
         }
     }
 
-    restore_mirror_paths(&db_path, target_dir, &manifest.git_repositories)?;
+    restore_mirror_paths(
+        &staging_db_path,
+        &staging_dir,
+        &canonical_final_target,
+        &manifest.git_repositories,
+    )?;
 
     // 5. Restore optional storage.json configuration.
     if manifest
@@ -1550,26 +1717,27 @@ pub fn restore_bundle(
         .any(|p| p.kind == "config" && p.path == "config/storage.json")
     {
         let raw = fs::read(bundle_dir.join("config/storage.json"))?;
-        write_synced(&target_dir.join("storage.json"), &raw)?;
+        write_synced(&staging_dir.join("storage.json"), &raw)?;
     }
 
     // 6. Compute and verify the post-restore inventory against the manifest.
     let inventory = compute_restored_inventory(
-        &db_path,
+        &staging_db_path,
         restored_files,
         manifest.git_repositories.len(),
         restored_git_refs,
     )?;
     let mut expected_counts = manifest.counts.clone();
-    if manifest.schema_version < MIRROR_SCHEMA_VERSION {
-        for spec in EXPORT_TABLES.iter().filter(|spec| mirror_table(spec.name)) {
-            expected_counts
-                .tables
-                .entry(spec.name.to_owned())
-                .or_insert(0);
-        }
+    for spec in EXPORT_TABLES
+        .iter()
+        .filter(|spec| manifest.schema_version < table_min_schema_version(spec.name))
+    {
+        expected_counts
+            .tables
+            .entry(spec.name.to_owned())
+            .or_insert(0);
     }
-    // Pre-v7 databases did not have `automation_state`, whereas the restored v15 schema
+    // Pre-v7 databases did not have `automation_state`, whereas the restored schema
     // seeds the default singleton row (`stopped = 0`).
     if manifest.schema_version < 7
         && expected_counts.tables.get("automation_state").copied() == Some(0)
@@ -1586,11 +1754,19 @@ pub fn restore_bundle(
         });
     }
 
+    // 7. Atomically move the verified staging directory into target_dir.
+    if abs_target.try_exists()? {
+        fs::remove_dir(&abs_target)?;
+    }
+    fs::rename(&staging_dir, &abs_target)?;
+    staging.disarm();
+    sync_parent_dir(parent)?;
+
     Ok(RestoreReport {
         format_version: manifest.format_version,
         schema_version: manifest.schema_version,
         target_dir: target_dir.to_path_buf(),
-        database_path: db_path,
+        database_path: target_dir.join("supremal.db"),
         inventory,
         inventory_matched,
         reconnect: manifest.reconnect,
@@ -1806,7 +1982,7 @@ fn export_table_jsonl(
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query([])?;
 
-    let mut file = create_private_file(dest)?;
+    let (mut file, staged) = StagedFile::create_sibling(dest)?;
     let mut count = 0usize;
     while let Some(row) = rows.next()? {
         let mut obj = Map::with_capacity(spec.columns.len());
@@ -1824,6 +2000,8 @@ fn export_table_jsonl(
         count += 1;
     }
     file.sync_all()?;
+    drop(file);
+    staged.persist(dest)?;
     Ok(count)
 }
 
@@ -1976,9 +2154,121 @@ fn part_for_file(root: &Path, rel_path: &str, kind: &str) -> Result<BundlePart, 
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-    let mut file = create_private_file(path)?;
+    let (mut file, staged) = StagedFile::create_sibling(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
+    drop(file);
+    staged.persist(path)?;
+    Ok(())
+}
+
+struct StagedFile {
+    path: PathBuf,
+    parent: PathBuf,
+    armed: bool,
+}
+
+impl StagedFile {
+    fn create_sibling(dest: &Path) -> Result<(File, Self), StoreError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        loop {
+            let temp = parent.join(format!(
+                ".export-tmp-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&temp) {
+                Ok(file) => {
+                    let guard = Self {
+                        path: temp,
+                        parent,
+                        armed: true,
+                    };
+                    restrict_file_permissions(&guard.path)?;
+                    return Ok((file, guard));
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    fn persist(mut self, dest: &Path) -> Result<(), StoreError> {
+        fs::rename(&self.path, dest)?;
+        self.armed = false;
+        sync_parent_dir(&self.parent)?;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct StagedDir {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagedDir {
+    fn create(parent: &Path) -> Result<Self, StoreError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = parent.join(format!(
+                ".restore-staging-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path, armed: true }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagedDir {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn sync_parent_dir(parent: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+    }
     Ok(())
 }
 
@@ -1990,25 +2280,6 @@ fn create_private_dir_all(path: &Path) -> Result<(), StoreError> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
-}
-
-fn create_private_file(path: &Path) -> Result<File, StoreError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        Ok(file)
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(File::create(path)?)
-    }
 }
 
 fn restrict_file_permissions(path: &Path) -> Result<(), StoreError> {
@@ -2120,7 +2391,8 @@ fn export_git_repos(
 
 fn restore_mirror_paths(
     db: &Path,
-    target: &Path,
+    staging_target: &Path,
+    final_target: &Path,
     repositories: &[GitRepositoryEntry],
 ) -> Result<(), StoreError> {
     let mut store = SqliteStore::open(db)?;
@@ -2134,12 +2406,13 @@ fn restore_mirror_paths(
                 "missing or invalid mirror repository",
             ));
         }
-        let path = target.join("git").join(name).canonicalize()?;
-        let local_path = path
+        let staging_path = staging_target.join("git").join(&name).canonicalize()?;
+        let final_path = final_target.join("git").join(&name);
+        let local_path = final_path
             .to_str()
             .ok_or_else(|| StoreError::InvalidInput("mirror path must be UTF-8".into()))?;
         if let forge_core::mirror::MirrorConfig::Incoming { source } = &mirror.config {
-            forge_git::mirror::protect_incoming(&path, source).map_err(|error| {
+            forge_git::mirror::protect_incoming(&staging_path, source).map_err(|error| {
                 StoreError::Backend {
                     backend: "bare-git".into(),
                     message: error.to_string(),

@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,7 +12,7 @@ use forge_store::backup::{
 };
 use forge_store::export::{
     EXPORT_FORMAT_VERSION, ExportOptions, ExportSource, compute_inventory, export_bundle,
-    restore_bundle, verify_bundle,
+    exported_table_columns, restore_bundle, verify_bundle,
 };
 use forge_store::roles::{FileStore, GitDataStore, GitObjectKind, RecordsStore};
 use forge_store::{
@@ -561,4 +562,483 @@ fn scheduled_backups_retention_and_tested_restore_tracking() {
 
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&backups);
+}
+
+#[test]
+fn export_tables_cover_every_authoritative_table_and_column() {
+    let dir = temp_dir("schema-guard");
+    let db_path = dir.join("supremal.db");
+    let store = SqliteStore::open(&db_path).unwrap();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let excluded_tables: BTreeSet<&str> =
+        ["schema_migrations", "rehearsal_cache", "repository_cache"]
+            .into_iter()
+            .collect();
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT name FROM sqlite_schema
+              WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+              ORDER BY name",
+        )
+        .unwrap();
+    let live_tables: BTreeSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|name| !excluded_tables.contains(name.as_str()))
+        .collect();
+
+    let exported: BTreeMap<&str, &[&str]> = exported_table_columns().into_iter().collect();
+    let exported_names: BTreeSet<String> = exported.keys().map(|s| (*s).to_owned()).collect();
+
+    assert_eq!(
+        exported_names, live_tables,
+        "EXPORT_TABLES must cover every authoritative table in sqlite_schema"
+    );
+
+    for (table, expected_cols) in &exported {
+        let mut pragma = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        let live_cols: Vec<String> = pragma
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|col| !(*table == "profile_accounts" && col == "credential_key"))
+            .collect();
+        let exported_cols: Vec<String> = expected_cols.iter().map(|c| (*c).to_owned()).collect();
+        assert_eq!(
+            exported_cols, live_cols,
+            "EXPORT_TABLES column list mismatch for table '{table}'"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn runner_tables_round_trip_through_export_and_restore() {
+    let src = temp_dir("runner-src");
+    let bundle = temp_dir("runner-bundle");
+    let dst_parent = temp_dir("runner-dst-parent");
+    let dst = dst_parent.join("restored");
+
+    let db_path = src.join("supremal.db");
+    let store = SqliteStore::open(&db_path).unwrap();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    conn.execute(
+        "INSERT INTO runners (id, status, trust_class, capabilities) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params!["runner-1", "approved", "trusted", r#"["linux","x86_64"]"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO runners (id, status, trust_class, capabilities) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params!["runner-2", "draining", "untrusted", r#"["macos"]"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO runner_jobs (
+            seq, id, repository, policy, publishes, protected_approved,
+            status, current_fence, runner_id, leased_at_ms, expires_at_ms, result
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        rusqlite::params![
+            1_i64,
+            "job-1",
+            "ordinality/supremal",
+            "default",
+            1_i64,
+            1_i64,
+            "completed",
+            3_i64,
+            "runner-1",
+            1_700_000_010_000_i64,
+            1_700_000_070_000_i64,
+            r#"{"exit_code":0}"#,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO runner_jobs (
+            seq, id, repository, policy, publishes, protected_approved,
+            status, current_fence, runner_id, leased_at_ms, expires_at_ms, result
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        rusqlite::params![
+            2_i64,
+            "job-2",
+            "ordinality/supremal",
+            "strict",
+            0_i64,
+            0_i64,
+            "queued",
+            0_i64,
+            Option::<String>::None,
+            Option::<i64>::None,
+            Option::<i64>::None,
+            Option::<String>::None,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO runner_job_logs (seq, job_id, fence, stream, text) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![10_i64, "job-1", 3_i64, "stdout", "build ok\n"],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO runner_job_logs (seq, job_id, fence, stream, text) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![11_i64, "job-1", 3_i64, "stderr", "warning: unused\n"],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO runner_report_deliveries (stream_id, attempt, payload_id, tries, delivered, last_error)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params!["stream-a", 1_i64, "payload-1", 1_i64, 1_i64, Option::<String>::None],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO runner_report_deliveries (stream_id, attempt, payload_id, tries, delivered, last_error)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params!["stream-a", 2_i64, "payload-2", 3_i64, 0_i64, Some("timeout")],
+    )
+    .unwrap();
+    drop(conn);
+
+    let source = ExportSource::from_data_root(&src);
+    let manifest = export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_050_000,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(manifest.counts.tables["runners"], 2);
+    assert_eq!(manifest.counts.tables["runner_jobs"], 2);
+    assert_eq!(manifest.counts.tables["runner_job_logs"], 2);
+    assert_eq!(manifest.counts.tables["runner_report_deliveries"], 2);
+
+    let report = restore_bundle(&bundle, &dst).unwrap();
+    assert!(report.inventory_matched);
+    assert_eq!(report.database_path, dst.join("supremal.db"));
+
+    let restored = rusqlite::Connection::open(dst.join("supremal.db")).unwrap();
+    let runners: Vec<(String, String, String, String)> = restored
+        .prepare("SELECT id, status, trust_class, capabilities FROM runners ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        runners,
+        vec![
+            (
+                "runner-1".into(),
+                "approved".into(),
+                "trusted".into(),
+                r#"["linux","x86_64"]"#.into()
+            ),
+            (
+                "runner-2".into(),
+                "draining".into(),
+                "untrusted".into(),
+                r#"["macos"]"#.into()
+            ),
+        ]
+    );
+
+    type JobRow = (i64, String, String, Option<String>, Option<String>);
+    let jobs: Vec<JobRow> = restored
+        .prepare("SELECT seq, id, status, runner_id, result FROM runner_jobs ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        jobs,
+        vec![
+            (
+                1,
+                "job-1".into(),
+                "completed".into(),
+                Some("runner-1".into()),
+                Some(r#"{"exit_code":0}"#.into())
+            ),
+            (2, "job-2".into(), "queued".into(), None, None),
+        ]
+    );
+
+    let logs: Vec<(i64, String, i64, String, String)> = restored
+        .prepare("SELECT seq, job_id, fence, stream, text FROM runner_job_logs ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        logs,
+        vec![
+            (10, "job-1".into(), 3, "stdout".into(), "build ok\n".into()),
+            (
+                11,
+                "job-1".into(),
+                3,
+                "stderr".into(),
+                "warning: unused\n".into()
+            ),
+        ]
+    );
+
+    let deliveries: Vec<(String, i64, String, i64, i64, Option<String>)> = restored
+        .prepare(
+            "SELECT stream_id, attempt, payload_id, tries, delivered, last_error
+               FROM runner_report_deliveries
+              ORDER BY stream_id, attempt",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        deliveries,
+        vec![
+            ("stream-a".into(), 1, "payload-1".into(), 1, 1, None),
+            (
+                "stream-a".into(),
+                2,
+                "payload-2".into(),
+                3,
+                0,
+                Some("timeout".into())
+            ),
+        ]
+    );
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&dst_parent);
+}
+
+#[test]
+fn prune_old_backups_ignores_truncated_manifest() {
+    let src = temp_dir("prune-trunc-src");
+    let backups = temp_dir("prune-trunc-dest");
+    let _ = seed_reference_workload(&src);
+    let source = ExportSource::from_data_root(&src);
+
+    configure_backup_schedule(&src, 3600, &backups, Some(2), 1_700_000_000_000).unwrap();
+
+    // Run first valid backup.
+    let run1 = run_scheduled_backup(&source, 1_700_000_000_000, false, None).unwrap();
+    assert!(run1.ran);
+    assert_eq!(run1.pruned, 0);
+    let backup1_path = run1.bundle_path.unwrap();
+    let backup1_name = backup1_path.file_name().unwrap().to_str().unwrap();
+    let prefix = backup1_name
+        .rsplit_once('-')
+        .expect("backup dir name has timestamp suffix")
+        .0;
+
+    // Simulate an interrupted backup directory with a truncated manifest.json.
+    let truncated_dir = backups.join(format!("{prefix}-1700003600000"));
+    fs::create_dir_all(&truncated_dir).unwrap();
+    fs::write(
+        truncated_dir.join("manifest.json"),
+        br#"{"format_version":"supremal.export.v1","counts":{"#,
+    )
+    .unwrap();
+
+    // Second valid backup: only 2 valid backups exist (the truncated one must not count),
+    // so backup 1 must NOT be pruned.
+    let run2 = run_scheduled_backup(&source, 1_700_007_200_000, false, None).unwrap();
+    assert!(run2.ran);
+    assert_eq!(run2.pruned, 0);
+    assert!(backup1_path.exists(), "valid backup1 must not be pruned");
+    assert!(truncated_dir.exists());
+
+    // Third valid backup: now 3 valid backups exist, so backup 1 is pruned.
+    let run3 = run_scheduled_backup(&source, 1_700_014_400_000, false, None).unwrap();
+    assert!(run3.ran);
+    assert_eq!(run3.pruned, 1);
+    assert!(!backup1_path.exists());
+    assert!(run2.bundle_path.unwrap().exists());
+    assert!(run3.bundle_path.unwrap().exists());
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&backups);
+}
+
+#[test]
+fn failed_restore_cleans_up_staging_and_leaves_target_untouched() {
+    let src = temp_dir("fail-restore-src");
+    let bundle = temp_dir("fail-restore-bundle");
+    let parent = temp_dir("fail-restore-parent");
+
+    let _ = seed_reference_workload(&src);
+    let source = ExportSource::from_data_root(&src);
+    export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+
+    // Inject a syntactically valid runner_job_logs row that violates the FK to runner_jobs,
+    // and update manifest.json so verify_bundle passes and the failure occurs mid-restore.
+    let bad_row =
+        br#"{"fence":1,"job_id":"missing-job","seq":1,"stream":"stdout","text":"orphan"}"#;
+    let mut bad_bytes = bad_row.to_vec();
+    bad_bytes.push(b'\n');
+    let log_rel = "records/runner_job_logs.jsonl";
+    fs::write(bundle.join(log_rel), &bad_bytes).unwrap();
+
+    let manifest_path = bundle.join("manifest.json");
+    let mut manifest_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest_val["counts"]["tables"]["runner_job_logs"] = serde_json::json!(1);
+    for part in manifest_val["parts"].as_array_mut().unwrap() {
+        if part["path"].as_str() == Some(log_rel) {
+            part["size_bytes"] = serde_json::json!(bad_bytes.len());
+            part["sha256"] = serde_json::json!(sha256_hex(&bad_bytes));
+        }
+    }
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest_val).unwrap(),
+    )
+    .unwrap();
+
+    // Sanity check: verify_bundle succeeds, so restore_bundle reaches the SQLite import phase.
+    verify_bundle(&bundle).unwrap();
+
+    // Case 1: target_dir does not exist yet.
+    let missing_target = parent.join("nonexistent-target");
+    assert!(restore_bundle(&bundle, &missing_target).is_err());
+    assert!(
+        !missing_target.exists(),
+        "failed restore must not create target_dir"
+    );
+    assert!(
+        fs::read_dir(&parent).unwrap().next().is_none(),
+        "failed restore must not leave staging directories behind"
+    );
+
+    // Case 2: target_dir exists as an empty directory.
+    let empty_target = parent.join("empty-target");
+    fs::create_dir(&empty_target).unwrap();
+    assert!(restore_bundle(&bundle, &empty_target).is_err());
+    assert!(empty_target.is_dir());
+    assert!(
+        fs::read_dir(&empty_target).unwrap().next().is_none(),
+        "failed restore must leave existing empty target_dir empty"
+    );
+    let siblings: Vec<String> = fs::read_dir(&parent)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(siblings, vec!["empty-target".to_owned()]);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn older_schema_bundle_without_newer_tables_verifies_and_restores() {
+    let src = temp_dir("legacy-src");
+    let bundle = temp_dir("legacy-bundle");
+    let dst = temp_dir("legacy-dst");
+
+    let _ = seed_reference_workload(&src);
+    let source = ExportSource::from_data_root(&src);
+    export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+
+    // Simulate a schema_version 17 bundle that predates v18-v23 tables.
+    let post_v17: BTreeSet<&str> = [
+        "runners",
+        "runner_jobs",
+        "runner_job_logs",
+        "runner_report_deliveries",
+        "rate_budgets",
+        "repo_refs",
+        "push_records",
+        "push_record_refs",
+        "push_outbox",
+        "repository_mirrors",
+        "mirror_retained_commits",
+        "mirror_remote_refs",
+        "hosted_repos",
+        "hosted_repo_redirects",
+    ]
+    .into_iter()
+    .collect();
+
+    for table in &post_v17 {
+        let _ = fs::remove_file(bundle.join(format!("records/{table}.jsonl")));
+    }
+
+    let manifest_path = bundle.join("manifest.json");
+    let mut manifest_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest_val["schema_version"] = serde_json::json!(17);
+    let tables_obj = manifest_val["counts"]["tables"].as_object_mut().unwrap();
+    for table in &post_v17 {
+        tables_obj.remove(*table);
+    }
+    let parts_arr = manifest_val["parts"].as_array_mut().unwrap();
+    parts_arr.retain(|part| {
+        let Some(path) = part["path"].as_str() else {
+            return true;
+        };
+        let Some(table) = path
+            .strip_prefix("records/")
+            .and_then(|s| s.strip_suffix(".jsonl"))
+        else {
+            return true;
+        };
+        !post_v17.contains(table)
+    });
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest_val).unwrap(),
+    )
+    .unwrap();
+
+    verify_bundle(&bundle).unwrap();
+    let report = restore_bundle(&bundle, &dst).unwrap();
+    assert!(report.inventory_matched);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&dst);
 }

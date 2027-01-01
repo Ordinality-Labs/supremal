@@ -20,7 +20,7 @@ An export bundle is a directory containing:
 │   ├── automation_state.jsonl
 │   ├── profile_accounts.jsonl
 │   ├── credential_refs.jsonl
-│   └── ...                  # All 32 authoritative/state tables
+│   └── ...                  # All 50 authoritative/state tables
 ├── files/
 │   └── <sha256>             # Raw file bytes; filename equals lowercase hex SHA-256 of content
 ├── git/
@@ -50,7 +50,7 @@ Part `kind` values are `"records"`, `"file"`, `"git_bundle"`, and `"config"`. Al
 
 ## Consistency
 
-Records are read from SQLite inside a single read-only WAL snapshot transaction (`OpenFlags::SQLITE_OPEN_READ_ONLY`), so concurrent writers continue without blocking and all 32 record tables reflect one consistent point in time. Content-addressed files under `files/` are immutable write-once objects verified against their SHA-256 filenames. Git repositories are exported with `git bundle create <out> --all` and their manifest `refs` list is read back directly from the created bundle (`git bundle list-heads`).
+Records are read from SQLite inside a single read-only WAL snapshot transaction (`OpenFlags::SQLITE_OPEN_READ_ONLY`), so concurrent writers continue without blocking and all 50 record tables reflect one consistent point in time. Content-addressed files under `files/` are immutable write-once objects verified against their SHA-256 filenames. Git repositories are exported with `git bundle create <out> --all` and their manifest `refs` list is read back directly from the created bundle (`git bundle list-heads`).
 
 ## Record JSON Lines (`records/<table>.jsonl`)
 

@@ -573,9 +573,13 @@ fn prune_old_backups(
         if !entry.file_type()?.is_dir() {
             continue;
         }
-        // Only count completed backups (those with manifest.json) belonging to this store.
+        // Only count completed backups (those with a valid manifest.json) belonging to this store.
         let path = entry.path();
-        if !path.join("manifest.json").is_file() {
+        let manifest_path = path.join("manifest.json");
+        let Ok(raw) = fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        if ExportManifest::from_json_str(&raw).is_err() {
             continue;
         }
         let name = entry.file_name();
