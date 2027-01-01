@@ -81,28 +81,29 @@ fn notification_gate_fires_once_for_200_failed_batches_and_notifies_again_after_
     assert_eq!(gate.sent_count(), 1);
 
     // 2. 200 repeated failing queue batches against the same broken trunk.
+    let mut pending_batches = Vec::new();
     for batch_num in 1..=200_u64 {
-        store
-            .append_observation(&obs(
-                &format!("batch/{batch_num}"),
-                1_000 + (batch_num as i64) * 100,
-                json!({
-                    "kind": "queue_batch",
-                    "number": batch_num,
-                    "members": [batch_num + 5000],
-                    "outcome": "failed",
-                    "jobs_failed": ["check (linux static)"],
-                    "failure_diagnostics": {
-                        "check (linux static)": format!(
-                            "ERROR: scripts/experiment-2/selftest-perf.sh: {} lines exceeds allowlist cap 800",
-                            836 + (batch_num % 5)
-                        )
-                    }
-                }),
-            ))
-            .unwrap();
+        pending_batches.push(obs(
+            &format!("batch/{batch_num}"),
+            1_000 + (batch_num as i64) * 100,
+            json!({
+                "kind": "queue_batch",
+                "number": batch_num,
+                "members": [batch_num + 5000],
+                "outcome": "failed",
+                "jobs_failed": ["check (linux static)"],
+                "failure_diagnostics": {
+                    "check (linux static)": format!(
+                        "ERROR: scripts/experiment-2/selftest-perf.sh: {} lines exceeds allowlist cap 800",
+                        836 + (batch_num % 5)
+                    )
+                }
+            }),
+        ));
         // Rebuild periodically and at the end to verify zero duplicate notifications.
         if batch_num <= 5 || batch_num % 50 == 0 {
+            store.append_observations(&pending_batches).unwrap();
+            pending_batches.clear();
             let emitted = gate
                 .rebuild_incidents_and_notify(&mut store, 1, &mut IncidentProjector::new())
                 .unwrap();
@@ -340,27 +341,26 @@ fn recorded_42_hour_window_attributes_broken_trunk_batches_and_meets_detection_b
 
     let mut batch_members: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut batch_failed_checks: BTreeMap<u64, PendingBatchFailure> = BTreeMap::new();
+    let mut pending_observations: Vec<ObservationInput> = Vec::new();
 
-    let flush_batches = |store: &mut SqliteStore,
+    let flush_batches = |pending_observations: &mut Vec<ObservationInput>,
                          batch_members: &BTreeMap<u64, Vec<u64>>,
                          pending: &mut BTreeMap<u64, PendingBatchFailure>| {
         let drained: Vec<_> = std::mem::take(pending).into_iter().collect();
         for (number, failure) in drained {
             let members = batch_members.get(&number).cloned().unwrap_or_default();
-            store
-                .append_observation(&obs(
-                    &format!("batch/{number}/{}", failure.ts),
-                    failure.ts,
-                    json!({
-                        "kind": "queue_batch",
-                        "number": number,
-                        "members": members,
-                        "outcome": "failed",
-                        "jobs_failed": failure.jobs_failed,
-                        "failure_diagnostics": failure.diagnostics
-                    }),
-                ))
-                .unwrap();
+            pending_observations.push(obs(
+                &format!("batch/{number}/{}", failure.ts),
+                failure.ts,
+                json!({
+                    "kind": "queue_batch",
+                    "number": number,
+                    "members": members,
+                    "outcome": "failed",
+                    "jobs_failed": failure.jobs_failed,
+                    "failure_diagnostics": failure.diagnostics
+                }),
+            ));
         }
     };
 
@@ -368,10 +368,12 @@ fn recorded_42_hour_window_attributes_broken_trunk_batches_and_meets_detection_b
         let ts = event["timestamp_ms"].as_i64().unwrap_or(0);
         match event["kind"].as_str().unwrap_or_default() {
             "main" => {
-                flush_batches(&mut store, &batch_members, &mut batch_failed_checks);
-                store
-                    .append_observation(&obs(&format!("main/{idx}"), ts, event.clone()))
-                    .unwrap();
+                flush_batches(
+                    &mut pending_observations,
+                    &batch_members,
+                    &mut batch_failed_checks,
+                );
+                pending_observations.push(obs(&format!("main/{idx}"), ts, event.clone()));
             }
             "batch_opened" => {
                 if let Some(number) = event["number"].as_u64() {
@@ -416,7 +418,12 @@ fn recorded_42_hour_window_attributes_broken_trunk_batches_and_meets_detection_b
             _ => {}
         }
     }
-    flush_batches(&mut store, &batch_members, &mut batch_failed_checks);
+    flush_batches(
+        &mut pending_observations,
+        &batch_members,
+        &mut batch_failed_checks,
+    );
+    store.append_observations(&pending_observations).unwrap();
 
     // Measure rebuild latency against the 2-minute detection budget (docs/baseline.md).
     let start = Instant::now();

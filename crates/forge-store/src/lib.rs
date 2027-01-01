@@ -241,6 +241,72 @@ impl SqliteStore {
         self.append_traced(obs, |_| Ok(()))
     }
 
+    /// Append a batch of observations in a single atomic transaction,
+    /// preserving identical validation and latest-digest deduplication semantics
+    /// to calling [`Self::append_observation`] for each item in order.
+    pub fn append_observations(
+        &mut self,
+        observations: &[ObservationInput],
+    ) -> Result<Vec<Option<i64>>, StoreError> {
+        for obs in observations {
+            if obs.provider.is_empty()
+                || obs.instance.is_empty()
+                || obs.account.is_empty()
+                || obs.native_id.is_empty()
+                || obs.payload_digest.is_empty()
+            {
+                return Err(StoreError::InvalidInput(
+                    "observation identity fields and payload_digest must not be empty".to_owned(),
+                ));
+            }
+        }
+        if observations.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let tx = self.conn.transaction()?;
+        let mut results = Vec::with_capacity(observations.len());
+        {
+            let mut latest_stmt = tx.prepare(
+                "SELECT payload_digest
+                   FROM observations
+                  WHERE provider = ?1 AND instance = ?2 AND account = ?3 AND native_id = ?4
+                  ORDER BY seq DESC
+                  LIMIT 1",
+            )?;
+            let mut insert_stmt = tx.prepare(
+                "INSERT INTO observations
+                    (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for obs in observations {
+                let latest_digest: Option<String> = latest_stmt
+                    .query_row(
+                        params![obs.provider, obs.instance, obs.account, obs.native_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if latest_digest.as_deref() == Some(obs.payload_digest.as_str()) {
+                    results.push(None);
+                    continue;
+                }
+                insert_stmt.execute(params![
+                    obs.provider,
+                    obs.instance,
+                    obs.account,
+                    obs.native_id,
+                    obs.observed_at_ms,
+                    obs.occurred_at_ms,
+                    obs.payload_digest,
+                    obs.payload,
+                ])?;
+                results.push(Some(tx.last_insert_rowid()));
+            }
+        }
+        tx.commit()?;
+        Ok(results)
+    }
+
     pub(crate) fn append_traced(
         &mut self,
         obs: &ObservationInput,
@@ -1379,6 +1445,37 @@ mod tests {
         assert!(reader.integrity_check().unwrap());
 
         drop(reader);
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn append_observations_batches_atomically_and_deduplicates_consecutive_digests() {
+        let db = temp_db("append-batch");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        assert_eq!(store.append_observations(&[]).unwrap(), Vec::new());
+
+        let invalid = ObservationInput {
+            native_id: String::new(),
+            ..obs("pr/1", "a", 100)
+        };
+        assert!(matches!(
+            store.append_observations(&[obs("pr/1", "a", 100), invalid]),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert_eq!(store.observation_count().unwrap(), 0);
+
+        let batch = vec![
+            obs("pr/1", "v1", 100),
+            obs("pr/1", "v1", 200),
+            obs("pr/2", "v1", 300),
+            obs("pr/1", "v2", 400),
+        ];
+        let seqs = store.append_observations(&batch).unwrap();
+        assert_eq!(seqs, vec![Some(1), None, Some(2), Some(3)]);
+        assert_eq!(store.observation_count().unwrap(), 3);
+
         drop(store);
         cleanup(&db);
     }
