@@ -140,7 +140,7 @@ pub struct DiffLimits {
 impl Default for DiffLimits {
     fn default() -> Self {
         Self {
-            max_file_bytes: 512 * 1024,
+            max_file_bytes: 2 * 1024 * 1024,
             max_lines_per_file: 20_000,
             max_line_bytes: 4096,
             max_image_bytes: 2 * 1024 * 1024,
@@ -969,13 +969,9 @@ pub enum AnchorFileStatus {
     TooLarge,
 }
 
-pub fn relocate_comments(
-    anchors: &[CommentAnchor],
-    new_files: &[FileDiff],
-    new_file_contents: &BTreeMap<String, Vec<String>>,
-) -> Vec<RelocatedComment> {
+fn path_changes_from_files(files: &[FileDiff]) -> BTreeMap<String, AnchorPathChange> {
     let mut path_changes = BTreeMap::new();
-    for file in new_files {
+    for file in files {
         match &file.change_kind {
             FileChangeKind::Renamed { from, .. } => {
                 path_changes.insert(from.clone(), AnchorPathChange::Renamed(file.path.clone()));
@@ -988,7 +984,7 @@ pub fn relocate_comments(
             _ => {}
         }
     }
-    for file in new_files {
+    for file in files {
         if let FileChangeKind::Renamed { from, .. } = &file.change_kind
             && from != &file.path
         {
@@ -997,11 +993,39 @@ pub fn relocate_comments(
                 .or_insert(AnchorPathChange::Replaced);
         }
     }
-    let file_statuses: BTreeMap<_, _> = new_file_contents
+    path_changes
+}
+
+fn file_statuses_from_contents(
+    contents: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, AnchorFileStatus> {
+    contents
         .iter()
         .map(|(path, lines)| (path.clone(), AnchorFileStatus::Lines(lines.clone())))
-        .collect();
-    relocate_comments_with_status(anchors, &path_changes, &file_statuses)
+        .collect()
+}
+
+pub fn relocate_comments(
+    anchors: &[CommentAnchor],
+    base_files: &[FileDiff],
+    base_file_contents: &BTreeMap<String, Vec<String>>,
+    head_files: &[FileDiff],
+    head_file_contents: &BTreeMap<String, Vec<String>>,
+) -> Vec<RelocatedComment> {
+    let base_changes = path_changes_from_files(base_files);
+    let base_statuses = file_statuses_from_contents(base_file_contents);
+    let head_changes = path_changes_from_files(head_files);
+    let head_statuses = file_statuses_from_contents(head_file_contents);
+    anchors
+        .iter()
+        .map(|anchor| {
+            let (path_changes, file_statuses) = match anchor.side {
+                CommentSide::Old => (&base_changes, &base_statuses),
+                CommentSide::New => (&head_changes, &head_statuses),
+            };
+            relocate_anchor(anchor, path_changes, file_statuses)
+        })
+        .collect()
 }
 
 pub fn relocate_comments_with_status(
@@ -1011,36 +1035,42 @@ pub fn relocate_comments_with_status(
 ) -> Vec<RelocatedComment> {
     anchors
         .iter()
-        .map(|anchor| {
-            let placement = match path_changes.get(&anchor.path) {
-                Some(AnchorPathChange::Deleted) => Err("file deleted or unavailable"),
-                Some(AnchorPathChange::Replaced) => Err("file replaced by an unrelated file"),
-                Some(AnchorPathChange::Renamed(new_path)) => {
-                    relocate_at_path(anchor, new_path.as_str(), file_statuses)
-                }
-                None => relocate_at_path(anchor, anchor.path.as_str(), file_statuses),
-            }
-            .map_or_else(
-                |reason| CommentPlacement::Outdated {
-                    original_path: anchor.path.clone(),
-                    original_revision: anchor.revision.clone(),
-                    original_line: anchor.line,
-                    reason: reason.into(),
-                },
-                |(path, line)| CommentPlacement::Current {
-                    path: path.into(),
-                    line,
-                    side: anchor.side,
-                },
-            );
-            RelocatedComment {
-                id: anchor.id.clone(),
-                author: anchor.author.clone(),
-                body: anchor.body.clone(),
-                placement,
-            }
-        })
+        .map(|anchor| relocate_anchor(anchor, path_changes, file_statuses))
         .collect()
+}
+
+fn relocate_anchor(
+    anchor: &CommentAnchor,
+    path_changes: &BTreeMap<String, AnchorPathChange>,
+    file_statuses: &BTreeMap<String, AnchorFileStatus>,
+) -> RelocatedComment {
+    let placement = match path_changes.get(&anchor.path) {
+        Some(AnchorPathChange::Deleted) => Err("file deleted or unavailable"),
+        Some(AnchorPathChange::Replaced) => Err("file replaced by an unrelated file"),
+        Some(AnchorPathChange::Renamed(new_path)) => {
+            relocate_at_path(anchor, new_path.as_str(), file_statuses)
+        }
+        None => relocate_at_path(anchor, anchor.path.as_str(), file_statuses),
+    }
+    .map_or_else(
+        |reason| CommentPlacement::Outdated {
+            original_path: anchor.path.clone(),
+            original_revision: anchor.revision.clone(),
+            original_line: anchor.line,
+            reason: reason.into(),
+        },
+        |(path, line)| CommentPlacement::Current {
+            path: path.into(),
+            line,
+            side: anchor.side,
+        },
+    );
+    RelocatedComment {
+        id: anchor.id.clone(),
+        author: anchor.author.clone(),
+        body: anchor.body.clone(),
+        placement,
+    }
 }
 
 fn relocate_at_path<'a>(
@@ -1554,7 +1584,13 @@ mod tests {
         for &(files, path, lines, expected) in cases {
             let contents =
                 BTreeMap::from([(path.into(), lines.iter().map(|&line| line.into()).collect())]);
-            let comment = &relocate_comments(core::slice::from_ref(&anchor), files, &contents)[0];
+            let comment = &relocate_comments(
+                core::slice::from_ref(&anchor),
+                &[],
+                &BTreeMap::new(),
+                files,
+                &contents,
+            )[0];
             assert_eq!(
                 (&comment.id, &comment.author, &comment.body),
                 (&anchor.id, &anchor.author, &anchor.body)
@@ -1576,7 +1612,142 @@ mod tests {
                 }
             );
         }
-        assert!(relocate_comments(&[], &[], &BTreeMap::new()).is_empty());
+        assert!(relocate_comments(&[], &[], &BTreeMap::new(), &[], &BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn relocates_old_and_new_side_anchors_independently() {
+        let old_anchor = CommentAnchor {
+            id: "old".into(),
+            author: "Reviewer".into(),
+            body: "Deleted line".into(),
+            path: "original".into(),
+            revision: "old-base".into(),
+            line: 2,
+            side: CommentSide::Old,
+            context_before: vec!["before".into()],
+            target_line: "target".into(),
+            context_after: vec!["after".into()],
+        };
+        let new_anchor = CommentAnchor {
+            id: "new".into(),
+            author: "Reviewer".into(),
+            body: "Added line".into(),
+            path: "original".into(),
+            revision: "old-head".into(),
+            line: 2,
+            side: CommentSide::New,
+            context_before: vec!["before".into()],
+            target_line: "target".into(),
+            context_after: vec!["after".into()],
+        };
+        let base_renamed = parse(
+            "diff --git a/original b/base-renamed\nsimilarity index 95%\nrename from original\nrename to base-renamed\n",
+        );
+        let head_renamed = parse(
+            "diff --git a/original b/head-renamed\nsimilarity index 95%\nrename from original\nrename to head-renamed\n",
+        );
+        let deleted = parse("diff --git a/original b/original\ndeleted file mode 100644\n");
+
+        // Old and New anchors resolve against their own side's renames and contents.
+        let base_contents = BTreeMap::from([(
+            "base-renamed".into(),
+            vec![
+                "base-1".into(),
+                "before".into(),
+                "target".into(),
+                "after".into(),
+            ],
+        )]);
+        let head_contents = BTreeMap::from([(
+            "head-renamed".into(),
+            vec![
+                "head-1".into(),
+                "head-2".into(),
+                "head-3".into(),
+                "before".into(),
+                "target".into(),
+                "after".into(),
+            ],
+        )]);
+        let relocated = relocate_comments(
+            &[old_anchor.clone(), new_anchor.clone()],
+            &base_renamed,
+            &base_contents,
+            &head_renamed,
+            &head_contents,
+        );
+        assert_eq!(
+            relocated[0].placement,
+            CommentPlacement::Current {
+                path: "base-renamed".into(),
+                line: 3,
+                side: CommentSide::Old,
+            }
+        );
+        assert_eq!(
+            relocated[1].placement,
+            CommentPlacement::Current {
+                path: "head-renamed".into(),
+                line: 5,
+                side: CommentSide::New,
+            }
+        );
+
+        // Head-side deletion does not invalidate Old-side anchors; base-side deletion does.
+        let single_contents = BTreeMap::from([(
+            "original".into(),
+            vec!["before".into(), "target".into(), "after".into()],
+        )]);
+        let head_deleted_result = relocate_comments(
+            &[old_anchor.clone(), new_anchor.clone()],
+            &[],
+            &single_contents,
+            &deleted,
+            &single_contents,
+        );
+        assert_eq!(
+            head_deleted_result[0].placement,
+            CommentPlacement::Current {
+                path: "original".into(),
+                line: 2,
+                side: CommentSide::Old,
+            }
+        );
+        assert_eq!(
+            head_deleted_result[1].placement,
+            CommentPlacement::Outdated {
+                original_path: "original".into(),
+                original_revision: "old-head".into(),
+                original_line: 2,
+                reason: "file deleted or unavailable".into(),
+            }
+        );
+
+        let base_deleted_result = relocate_comments(
+            &[old_anchor, new_anchor],
+            &deleted,
+            &single_contents,
+            &[],
+            &single_contents,
+        );
+        assert_eq!(
+            base_deleted_result[0].placement,
+            CommentPlacement::Outdated {
+                original_path: "original".into(),
+                original_revision: "old-base".into(),
+                original_line: 2,
+                reason: "file deleted or unavailable".into(),
+            }
+        );
+        assert_eq!(
+            base_deleted_result[1].placement,
+            CommentPlacement::Current {
+                path: "original".into(),
+                line: 2,
+                side: CommentSide::New,
+            }
+        );
     }
 
     #[test]
@@ -1596,7 +1767,13 @@ mod tests {
 
         // Single-line unchanged file at line 1 is allowed.
         let single_line = BTreeMap::from([("file.txt".into(), vec!["only line".into()])]);
-        let relocated = relocate_comments(core::slice::from_ref(&anchor), &[], &single_line);
+        let relocated = relocate_comments(
+            core::slice::from_ref(&anchor),
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &single_line,
+        );
         assert_eq!(
             relocated[0].placement,
             CommentPlacement::Current {
@@ -1608,7 +1785,13 @@ mod tests {
 
         // Single-line file where the line changed is outdated.
         let single_changed = BTreeMap::from([("file.txt".into(), vec!["different line".into()])]);
-        let relocated = relocate_comments(core::slice::from_ref(&anchor), &[], &single_changed);
+        let relocated = relocate_comments(
+            core::slice::from_ref(&anchor),
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &single_changed,
+        );
         assert_eq!(
             relocated[0].placement,
             CommentPlacement::Outdated {
@@ -1624,7 +1807,13 @@ mod tests {
             "file.txt".into(),
             vec!["prefix".into(), "only line".into(), "suffix".into()],
         )]);
-        let relocated = relocate_comments(core::slice::from_ref(&anchor), &[], &multi_line);
+        let relocated = relocate_comments(
+            core::slice::from_ref(&anchor),
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &multi_line,
+        );
         assert_eq!(
             relocated[0].placement,
             CommentPlacement::Outdated {
@@ -1637,7 +1826,13 @@ mod tests {
 
         // Single-line file with anchor.line != 1 and empty context is rejected.
         anchor.line = 2;
-        let relocated = relocate_comments(core::slice::from_ref(&anchor), &[], &single_line);
+        let relocated = relocate_comments(
+            core::slice::from_ref(&anchor),
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &single_line,
+        );
         assert_eq!(
             relocated[0].placement,
             CommentPlacement::Outdated {
@@ -1674,7 +1869,13 @@ mod tests {
                 "after\r".into(),
             ],
         )]);
-        let relocated = relocate_comments(core::slice::from_ref(&anchor), &[], &crlf_contents);
+        let relocated = relocate_comments(
+            core::slice::from_ref(&anchor),
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &crlf_contents,
+        );
         assert_eq!(
             relocated[0].placement,
             CommentPlacement::Current {
@@ -1742,5 +1943,60 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn renders_ten_thousand_realistic_lines_without_truncation() {
+        let mut patch = String::from("diff --git a/src/lib.rs b/src/lib.rs\n@@ -0,0 +1,10000 @@\n");
+        for index in 0..10_000 {
+            let line = format!(
+                "+pub fn generated_handler_{index:05}(input: &str) -> usize {{ input.len().saturating_add({index:05}) }}"
+            );
+            debug_assert!((80..=120).contains(&line.len()));
+            patch.push_str(&line);
+            patch.push('\n');
+        }
+        assert!(patch.len() > 512 * 1024);
+        assert!(patch.len() < DiffLimits::default().max_file_bytes);
+
+        let start = Instant::now();
+        let files = parse(&patch);
+        let elapsed = start.elapsed();
+
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert!(!file.truncated);
+        assert_eq!(file.truncation_reason, None);
+        assert_eq!(file.additions, 10_000);
+        assert_eq!(file.hunks.len(), 1);
+        assert_eq!(file.hunks[0].lines.len(), 10_000);
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    #[test]
+    fn truncates_files_exceeding_default_max_file_bytes() {
+        let line_count = 18_000;
+        let mut patch = format!("diff --git a/gen.rs b/gen.rs\n@@ -0,0 +1,{line_count} @@\n");
+        for index in 0..line_count {
+            let line = format!(
+                "+pub const GENERATED_RECORD_{index:05}: &str = \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\";"
+            );
+            debug_assert!((80..=120).contains(&line.len()));
+            patch.push_str(&line);
+            patch.push('\n');
+        }
+        assert!(patch.len() > DiffLimits::default().max_file_bytes);
+
+        let files = parse(&patch);
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert_eq!(file.byte_size, patch.len());
+        assert_eq!(file.additions, line_count);
+        assert!(file.truncated);
+        assert_eq!(
+            file.truncation_reason.as_deref(),
+            Some("file byte limit exceeded")
+        );
+        assert!(file.hunks[0].lines.len() < line_count);
     }
 }
