@@ -562,3 +562,382 @@ fn scheduled_backups_retention_and_tested_restore_tracking() {
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&backups);
 }
+
+fn create_commit_in_bare_repo(repo_dir: &Path, message: &str, readme: &[u8]) -> String {
+    let git_store = BareGitDataStore::open(repo_dir).unwrap();
+    let blob_oid = git_store.write_object(GitObjectKind::Blob, readme).unwrap();
+    let mut tree_bytes = b"100644 README.md\0".to_vec();
+    for chunk in blob_oid.as_bytes().as_chunks::<2>().0 {
+        let hex = std::str::from_utf8(chunk).unwrap();
+        tree_bytes.push(u8::from_str_radix(hex, 16).unwrap());
+    }
+    let tree_oid = git_store
+        .write_object(GitObjectKind::Tree, &tree_bytes)
+        .unwrap();
+    let commit_body = format!(
+        "tree {tree_oid}\nauthor Test <test@example.com> 1700000000 +0000\ncommitter Test <test@example.com> 1700000000 +0000\n\n{message}\n"
+    );
+    let commit_oid = git_store
+        .write_object(GitObjectKind::Commit, commit_body.as_bytes())
+        .unwrap();
+    git_store
+        .update_ref_if_expected("refs/heads/main", None, &commit_oid)
+        .unwrap();
+    commit_oid
+}
+
+fn rewrite_manifest_part_checksum(bundle_dir: &Path, rel_path: &str) {
+    let bytes = fs::read(bundle_dir.join(rel_path)).unwrap();
+    let sha = sha256_hex(&bytes);
+    let manifest_path = bundle_dir.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let parts = manifest["parts"].as_array_mut().unwrap();
+    let part = parts
+        .iter_mut()
+        .find(|p| p["path"].as_str() == Some(rel_path))
+        .expect("manifest part present");
+    part["size_bytes"] = serde_json::json!(bytes.len() as u64);
+    part["sha256"] = serde_json::json!(sha);
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn older_v15_and_pre_v7_bundles_verify_and_restore_without_newer_tables() {
+    let src = temp_dir("older-schema-src");
+    let bundle_v15 = temp_dir("older-schema-v15-bundle");
+    let dst_v15 = temp_dir("older-schema-v15-dst");
+
+    let _ = seed_reference_workload(&src);
+    let source = ExportSource::from_data_root(&src);
+    export_bundle(
+        &source,
+        &bundle_v15,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+
+    // Simulate a v15 bundle by setting schema_version = 15 and removing all post-v15 tables.
+    let post_v15_tables = [
+        "dispatched_runs",
+        "spending_budgets",
+        "spending_credits",
+        "spending_jobs",
+        "repository_mirrors",
+        "mirror_retained_commits",
+        "mirror_remote_refs",
+    ];
+    let manifest_path = bundle_v15.join("manifest.json");
+    let mut manifest_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest_json["schema_version"] = serde_json::json!(15);
+    for table in post_v15_tables {
+        manifest_json["counts"]["tables"]
+            .as_object_mut()
+            .unwrap()
+            .remove(table);
+        let rel = format!("records/{table}.jsonl");
+        manifest_json["parts"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|p| p["path"].as_str() != Some(rel.as_str()));
+        let _ = fs::remove_file(bundle_v15.join(&rel));
+    }
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest_json).unwrap(),
+    )
+    .unwrap();
+
+    let verified = verify_bundle(&bundle_v15).unwrap();
+    assert_eq!(verified.schema_version, 15);
+
+    let report = restore_bundle(&bundle_v15, &dst_v15).unwrap();
+    assert!(report.inventory_matched);
+    assert_eq!(report.schema_version, 15);
+    for table in post_v15_tables {
+        assert_eq!(report.inventory.tables.get(table).copied(), Some(0));
+    }
+    let has_bak = fs::read_dir(&dst_v15)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().contains(".bak-v"));
+    assert!(!has_bak, "restore should not create .bak-v* files");
+
+    // Also test a pre-v7 bundle (v6) where automation_state and api_events are absent.
+    let bundle_v6 = temp_dir("older-schema-v6-bundle");
+    let dst_v6 = temp_dir("older-schema-v6-dst");
+    export_bundle(
+        &source,
+        &bundle_v6,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+    let post_v6_tables = [
+        "automation_state",
+        "api_events",
+        "profile_accounts",
+        "repository_bindings",
+        "credential_refs",
+        "review_items",
+        "review_drafts",
+        "ci_results",
+        "check_input_declarations",
+        "result_reuse_log",
+        "dispatched_runs",
+        "spending_budgets",
+        "spending_credits",
+        "spending_jobs",
+        "repository_mirrors",
+        "mirror_retained_commits",
+        "mirror_remote_refs",
+    ];
+    let manifest_v6_path = bundle_v6.join("manifest.json");
+    let mut manifest_v6: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_v6_path).unwrap()).unwrap();
+    manifest_v6["schema_version"] = serde_json::json!(6);
+    for table in post_v6_tables {
+        manifest_v6["counts"]["tables"]
+            .as_object_mut()
+            .unwrap()
+            .remove(table);
+        let rel = format!("records/{table}.jsonl");
+        manifest_v6["parts"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|p| p["path"].as_str() != Some(rel.as_str()));
+        let _ = fs::remove_file(bundle_v6.join(&rel));
+    }
+    fs::write(
+        &manifest_v6_path,
+        serde_json::to_vec_pretty(&manifest_v6).unwrap(),
+    )
+    .unwrap();
+
+    let verified_v6 = verify_bundle(&bundle_v6).unwrap();
+    assert_eq!(verified_v6.schema_version, 6);
+    let report_v6 = restore_bundle(&bundle_v6, &dst_v6).unwrap();
+    assert!(report_v6.inventory_matched);
+    assert_eq!(
+        report_v6.inventory.tables.get("automation_state").copied(),
+        Some(1)
+    );
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle_v15);
+    let _ = fs::remove_dir_all(&dst_v15);
+    let _ = fs::remove_dir_all(&bundle_v6);
+    let _ = fs::remove_dir_all(&dst_v6);
+}
+
+#[test]
+fn verify_bundle_rejects_corrupt_git_packfile_even_with_matching_manifest_sha() {
+    let src = temp_dir("corrupt-pack-src");
+    let bundle = temp_dir("corrupt-pack-bundle");
+    let dst = temp_dir("corrupt-pack-dst");
+
+    let _ = seed_reference_workload(&src);
+    let source = ExportSource::from_data_root(&src);
+    export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+
+    // Corrupt bytes inside the PACK section while keeping the bundle header intact
+    // and updating manifest.json size_bytes/sha256 so only `git bundle verify` catches it.
+    let git_bundle_path = bundle.join("git/default.bundle");
+    let mut bytes = fs::read(&git_bundle_path).unwrap();
+    let header_end = bytes
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .expect("git bundle header terminator")
+        + 2;
+    assert!(bytes.len() > header_end + 16);
+    for byte in &mut bytes[header_end + 12..] {
+        *byte ^= 0xFF;
+    }
+    fs::write(&git_bundle_path, &bytes).unwrap();
+    rewrite_manifest_part_checksum(&bundle, "git/default.bundle");
+
+    let verify_err = verify_bundle(&bundle).unwrap_err().to_string();
+    assert!(
+        verify_err.contains("git/default.bundle"),
+        "expected verify_bundle error to name git/default.bundle, got: {verify_err}"
+    );
+
+    let restore_err = restore_bundle(&bundle, &dst).unwrap_err().to_string();
+    assert!(
+        restore_err.contains("git/default.bundle"),
+        "expected restore_bundle error to name git/default.bundle, got: {restore_err}"
+    );
+    assert!(
+        fs::read_dir(&dst).unwrap().next().is_none(),
+        "target_dir must remain untouched after failed verify"
+    );
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&dst);
+}
+
+#[test]
+fn failed_restore_leaves_target_dir_clean_with_no_backup_files() {
+    let src = temp_dir("atomic-fail-src");
+    let bundle = temp_dir("atomic-fail-bundle");
+    let parent = temp_dir("atomic-fail-parent");
+
+    let _ = seed_reference_workload(&src);
+    let source = ExportSource::from_data_root(&src);
+    export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+
+    // Insert a repository_bindings row referencing a missing profile_account so
+    // verify_bundle passes but SQLite foreign-key enforcement fails during restore.
+    let bindings_rel = "records/repository_bindings.jsonl";
+    let bindings_path = bundle.join(bindings_rel);
+    let bad_row = serde_json::json!({
+        "provider": "github",
+        "instance": "github.com",
+        "repository": "owner/repo",
+        "account": "missing-account-id",
+    });
+    fs::write(&bindings_path, format!("{bad_row}\n")).unwrap();
+    let manifest_path = bundle.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["counts"]["tables"]["repository_bindings"] = serde_json::json!(1);
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    rewrite_manifest_part_checksum(&bundle, bindings_rel);
+
+    // Precondition: verify_bundle succeeds before restore hits the FK failure.
+    verify_bundle(&bundle).unwrap();
+
+    // Case A: Non-existent target directory must not be created and no staging/bak files remain.
+    let nonexistent_dst = parent.join("new-target");
+    let err = restore_bundle(&bundle, &nonexistent_dst)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(bindings_rel),
+        "expected FK failure on {bindings_rel}, got: {err}"
+    );
+    assert!(!nonexistent_dst.exists());
+    assert!(
+        fs::read_dir(&parent).unwrap().next().is_none(),
+        "parent dir must contain no leftover staging or .bak-v* files"
+    );
+
+    // Case B: Pre-existing empty target directory must remain empty and no staging/bak files remain.
+    let empty_dst = parent.join("existing-empty");
+    fs::create_dir_all(&empty_dst).unwrap();
+    let err = restore_bundle(&bundle, &empty_dst).unwrap_err().to_string();
+    assert!(
+        err.contains(bindings_rel),
+        "expected FK failure on {bindings_rel}, got: {err}"
+    );
+    assert!(empty_dst.is_dir());
+    assert!(
+        fs::read_dir(&empty_dst).unwrap().next().is_none(),
+        "pre-existing empty target_dir must remain empty on failed restore"
+    );
+    let parent_entries: Vec<String> = fs::read_dir(&parent)
+        .unwrap()
+        .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
+        .collect();
+    assert_eq!(parent_entries, vec!["existing-empty".to_owned()]);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn multi_repo_bundle_with_default_preserves_all_repositories_across_roundtrip() {
+    let src = temp_dir("multi-repo-src");
+    let bundle1 = temp_dir("multi-repo-bundle1");
+    let dst = temp_dir("multi-repo-dst");
+    let bundle2 = temp_dir("multi-repo-bundle2");
+
+    let db_path = src.join("supremal.db");
+    let store = SqliteStore::open(&db_path).unwrap();
+    drop(store);
+
+    let default_oid =
+        create_commit_in_bare_repo(&src.join("git/default"), "default repo", b"default\n");
+    let sibling_oid =
+        create_commit_in_bare_repo(&src.join("git/sibling"), "sibling repo", b"sibling\n");
+
+    let manifest1 = export_bundle(
+        &ExportSource::from_data_root(&src),
+        &bundle1,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(manifest1.counts.git_repositories, 2);
+    assert_eq!(manifest1.counts.git_refs, 2);
+
+    let report = restore_bundle(&bundle1, &dst).unwrap();
+    assert!(report.inventory_matched);
+    assert_eq!(report.inventory.git_repositories, 2);
+    assert_eq!(report.inventory.git_refs, 2);
+
+    // `default` must NOT be flattened into `dst/git` when sibling repos exist.
+    assert!(!dst.join("git/HEAD").exists());
+    let restored_default = BareGitDataStore::open(dst.join("git/default")).unwrap();
+    let restored_sibling = BareGitDataStore::open(dst.join("git/sibling")).unwrap();
+    assert_eq!(
+        restored_default.read_ref("refs/heads/main").unwrap(),
+        Some(default_oid)
+    );
+    assert_eq!(
+        restored_sibling.read_ref("refs/heads/main").unwrap(),
+        Some(sibling_oid)
+    );
+
+    // Re-exporting the restored directory must preserve both repositories and refs.
+    let manifest2 = export_bundle(
+        &ExportSource::from_data_root(&dst),
+        &bundle2,
+        ExportOptions {
+            exported_at_ms: 1_700_000_020_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(manifest2.counts.git_repositories, 2);
+    assert_eq!(manifest2.counts.git_refs, 2);
+    let repo_names: Vec<&str> = manifest2
+        .git_repositories
+        .iter()
+        .map(|r| r.name.as_str())
+        .collect();
+    assert_eq!(repo_names, vec!["default", "sibling"]);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle1);
+    let _ = fs::remove_dir_all(&dst);
+    let _ = fs::remove_dir_all(&bundle2);
+}

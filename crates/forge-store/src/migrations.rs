@@ -16,7 +16,7 @@ const PUSH_SCHEMA_VERSION: u32 = 21;
 pub(crate) const RATE_BUDGET_SCHEMA_VERSION: u32 = 20;
 pub(crate) const RUNNER_REPORT_SCHEMA_VERSION: u32 = 19;
 pub(crate) const RUNNER_SCHEMA_VERSION: u32 = 18;
-const BUDGET_SCHEMA_VERSION: u32 = 17;
+pub(crate) const BUDGET_SCHEMA_VERSION: u32 = 17;
 pub(crate) const DISPATCH_RUNS_SCHEMA_VERSION: u32 = 16;
 pub(crate) const RESULT_APPLICABILITY_SCHEMA_VERSION: u32 = 15;
 pub(crate) const CI_EVIDENCE_SCHEMA_VERSION: u32 = 14;
@@ -1212,5 +1212,34 @@ mod tests {
         }
         drop((store, backup));
         crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn fresh_database_creates_no_migration_backups() {
+        let dir = std::env::temp_dir().join(format!(
+            "sup-fresh-migration-no-backups-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("supremal.db");
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        drop(store);
+
+        let backups: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name().to_string_lossy().into_owned();
+                name.contains(".bak-v").then_some(name)
+            })
+            .collect();
+        assert!(
+            backups.is_empty(),
+            "fresh database should not create migration backup files, found: {backups:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
