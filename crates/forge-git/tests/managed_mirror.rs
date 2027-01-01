@@ -482,6 +482,10 @@ fn user_checkout_and_hooks_stay_byte_identical_and_hostile_hooks_never_run() {
     git_ok(
         &root,
         &[
+            // The sanity checkout below ignores system/global configuration.
+            // Match its line endings even when the host enables autocrlf.
+            "-c",
+            "core.autocrlf=false",
             "clone",
             &source.to_string_lossy(),
             &sanity_clone.to_string_lossy(),
