@@ -1,8 +1,9 @@
 //! Numbered SQLite migrations with pre-migration backups.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 
 use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
@@ -10,7 +11,8 @@ use crate::records::{RecordKind, sha256_hex};
 /// Current schema version understood by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = SCOPED_RESULT_APPLICABILITY_SCHEMA_VERSION;
 
-pub(crate) const SCOPED_RESULT_APPLICABILITY_SCHEMA_VERSION: u32 = 24;
+pub(crate) const SCOPED_RESULT_APPLICABILITY_SCHEMA_VERSION: u32 = 25;
+pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -503,7 +505,7 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
         SCOPED_RESULT_APPLICABILITY_SCHEMA_VERSION => {
             let tx = conn.transaction()?;
             tx.execute_batch(
-                "CREATE TABLE check_input_declarations_v24 (
+                "CREATE TABLE check_input_declarations_v25 (
                     provider TEXT NOT NULL DEFAULT '',
                     instance TEXT NOT NULL DEFAULT '',
                     repository TEXT NOT NULL DEFAULT '',
@@ -513,14 +515,14 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                     reuse_enabled INTEGER NOT NULL DEFAULT 0 CHECK (reuse_enabled IN (0, 1)),
                     PRIMARY KEY (provider, instance, repository, check_name)
                 );
-                INSERT OR REPLACE INTO check_input_declarations_v24
+                INSERT OR REPLACE INTO check_input_declarations_v25
                     (provider, instance, repository, check_name, declaration, history, reuse_enabled)
                     SELECT '', '', '', check_name, declaration, history, 0
                     FROM check_input_declarations;
                 DROP TABLE check_input_declarations;
-                ALTER TABLE check_input_declarations_v24 RENAME TO check_input_declarations;
+                ALTER TABLE check_input_declarations_v25 RENAME TO check_input_declarations;
 
-                CREATE TABLE result_reuse_log_v24 (
+                CREATE TABLE result_reuse_log_v25 (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     provider TEXT NOT NULL DEFAULT '',
                     instance TEXT NOT NULL DEFAULT '',
@@ -537,7 +539,7 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                     matched_inputs TEXT NOT NULL,
                     recorded_at_ms INTEGER NOT NULL DEFAULT 0
                 );
-                INSERT INTO result_reuse_log_v24
+                INSERT INTO result_reuse_log_v25
                     (seq, provider, instance, repository, check_name, source_result_id, verdict,
                      source_tree, target_tree, base_commit, workflow_digest, environment, reporter,
                      matched_inputs, recorded_at_ms)
@@ -545,11 +547,11 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                            source_tree, target_tree, '', '', '', '', matched_inputs, 0
                     FROM result_reuse_log;
                 DROP TABLE result_reuse_log;
-                ALTER TABLE result_reuse_log_v24 RENAME TO result_reuse_log;
+                ALTER TABLE result_reuse_log_v25 RENAME TO result_reuse_log;
                 CREATE INDEX idx_result_reuse_log_scope_check
                     ON result_reuse_log (provider, instance, repository, check_name, seq);
-                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
-                PRAGMA user_version = 24;",
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+                PRAGMA user_version = 25;",
             )?;
             tx.commit()
         }
@@ -765,10 +767,91 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
     }
+}
+
+fn migrate_claim_targets(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+
+    let delegations = {
+        let mut stmt = tx.prepare("SELECT id, target FROM delegations")?;
+        stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, target) in delegations {
+        let normalized = target.trim().to_ascii_lowercase();
+        if normalized != target {
+            tx.execute(
+                "UPDATE delegations SET target = ?1 WHERE id = ?2",
+                params![normalized, id],
+            )?;
+        }
+    }
+
+    let claims = {
+        let mut stmt = tx.prepare("SELECT id, target FROM claims")?;
+        stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, target) in claims {
+        let normalized = target.trim().to_ascii_lowercase();
+        if normalized != target {
+            tx.execute(
+                "UPDATE claims SET target = ?1 WHERE id = ?2",
+                params![normalized, id],
+            )?;
+        }
+    }
+
+    let attempts = {
+        let mut stmt = tx.prepare("SELECT repository, target, attempts FROM incident_attempts")?;
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut merged: BTreeMap<(String, String), i64> = BTreeMap::new();
+    let mut attempts_changed = false;
+    for (repository, target, count) in attempts {
+        let normalized = target.trim().to_ascii_lowercase();
+        if normalized != target {
+            attempts_changed = true;
+        }
+        let key = (repository, normalized);
+        if let Some(existing) = merged.get_mut(&key) {
+            *existing = existing.saturating_add(count);
+            attempts_changed = true;
+        } else {
+            merged.insert(key, count);
+        }
+    }
+    if attempts_changed {
+        tx.execute("DELETE FROM incident_attempts", [])?;
+        for ((repository, target), count) in merged {
+            tx.execute(
+                "INSERT INTO incident_attempts (repository, target, attempts) VALUES (?1, ?2, ?3)",
+                params![repository, target, count],
+            )?;
+        }
+    }
+
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+         PRAGMA user_version = 24;",
+    )?;
+    tx.commit()
 }
 
 fn create_api_events(conn: &Connection) -> rusqlite::Result<()> {
@@ -1279,14 +1362,79 @@ mod tests {
     }
 
     #[test]
-    fn migration_twenty_four_scopes_reuse_tables_backs_up_and_disables_legacy_reuse() {
-        let db = crate::tests::temp_db("migration-scoped-reuse");
+    fn migration_twenty_four_normalizes_claim_targets_and_merges_incident_attempts() {
+        let db = crate::tests::temp_db("migration-claim-targets");
         let mut conn = Connection::open(&db).unwrap();
         for version in 1..=9 {
             apply_migration(&mut conn, version).unwrap();
         }
         migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
         for version in 11..=HOSTED_REPOS_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO delegations
+                (id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms, max_attempts, attempts_used)
+             VALUES
+                ('d-legacy', 'agent-a', 'incident', 'org/repo', ' INC-42 ', 'oncall', 0, 100, 3, 1);
+             INSERT INTO claims
+                (scope, repository, target, owner, owner_role, delegation_id, expires_at_ms, heartbeat_at_ms)
+             VALUES
+                ('incident', 'org/repo', ' INC-42 ', 'agent-a', 'agent', 'd-legacy', 50, 1);
+             INSERT INTO incident_attempts (repository, target, attempts)
+             VALUES
+                ('org/repo', 'INC-42', 1),
+                ('org/repo', ' inc-42 ', 1),
+                ('org/repo', '\tInc-99\n', 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, HOSTED_REPOS_SCHEMA_VERSION).exists());
+        let delegation_target: String = store
+            .conn
+            .query_row(
+                "SELECT target FROM delegations WHERE id = 'd-legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(delegation_target, "inc-42");
+        let claim_target: String = store
+            .conn
+            .query_row(
+                "SELECT target FROM claims WHERE delegation_id = 'd-legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(claim_target, "inc-42");
+        let mut stmt = store
+            .conn
+            .prepare("SELECT target, attempts FROM incident_attempts ORDER BY target")
+            .unwrap();
+        let rows: Vec<(String, i64)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![("inc-42".into(), 2), ("inc-99".into(), 1)]);
+        drop(stmt);
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_five_scopes_reuse_tables_backs_up_and_disables_legacy_reuse() {
+        let db = crate::tests::temp_db("migration-scoped-reuse");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION {
             apply_migration(&mut conn, version).unwrap();
         }
         conn.execute_batch(
@@ -1306,7 +1454,7 @@ mod tests {
         let reader = crate::SqliteStore::open_readonly(&db).unwrap();
         assert_eq!(
             reader.schema_version().unwrap(),
-            HOSTED_REPOS_SCHEMA_VERSION
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION
         );
         assert!(
             reader
@@ -1320,10 +1468,14 @@ mod tests {
 
         let store = crate::SqliteStore::open(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-        let backup = Connection::open(backup_path_for(&db, HOSTED_REPOS_SCHEMA_VERSION)).unwrap();
+        let backup = Connection::open(backup_path_for(
+            &db,
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION,
+        ))
+        .unwrap();
         assert_eq!(
             read_user_version(&backup).unwrap(),
-            HOSTED_REPOS_SCHEMA_VERSION
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION
         );
         let (provider, instance, repository, enabled): (String, String, String, bool) = store
             .conn
