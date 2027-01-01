@@ -140,7 +140,7 @@ pub struct DiffLimits {
 impl Default for DiffLimits {
     fn default() -> Self {
         Self {
-            max_file_bytes: 512 * 1024,
+            max_file_bytes: 2 * 1024 * 1024,
             max_lines_per_file: 20_000,
             max_line_bytes: 4096,
             max_image_bytes: 2 * 1024 * 1024,
@@ -1700,5 +1700,60 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn renders_ten_thousand_realistic_lines_without_truncation() {
+        let mut patch = String::from("diff --git a/src/lib.rs b/src/lib.rs\n@@ -0,0 +1,10000 @@\n");
+        for index in 0..10_000 {
+            let line = format!(
+                "+pub fn generated_handler_{index:05}(input: &str) -> usize {{ input.len().saturating_add({index:05}) }}"
+            );
+            debug_assert!((80..=120).contains(&line.len()));
+            patch.push_str(&line);
+            patch.push('\n');
+        }
+        assert!(patch.len() > 512 * 1024);
+        assert!(patch.len() < DiffLimits::default().max_file_bytes);
+
+        let start = Instant::now();
+        let files = parse(&patch);
+        let elapsed = start.elapsed();
+
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert!(!file.truncated);
+        assert_eq!(file.truncation_reason, None);
+        assert_eq!(file.additions, 10_000);
+        assert_eq!(file.hunks.len(), 1);
+        assert_eq!(file.hunks[0].lines.len(), 10_000);
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    #[test]
+    fn truncates_files_exceeding_default_max_file_bytes() {
+        let line_count = 18_000;
+        let mut patch = format!("diff --git a/gen.rs b/gen.rs\n@@ -0,0 +1,{line_count} @@\n");
+        for index in 0..line_count {
+            let line = format!(
+                "+pub const GENERATED_RECORD_{index:05}: &str = \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\";"
+            );
+            debug_assert!((80..=120).contains(&line.len()));
+            patch.push_str(&line);
+            patch.push('\n');
+        }
+        assert!(patch.len() > DiffLimits::default().max_file_bytes);
+
+        let files = parse(&patch);
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert_eq!(file.byte_size, patch.len());
+        assert_eq!(file.additions, line_count);
+        assert!(file.truncated);
+        assert_eq!(
+            file.truncation_reason.as_deref(),
+            Some("file byte limit exceeded")
+        );
+        assert!(file.hunks[0].lines.len() < line_count);
     }
 }
