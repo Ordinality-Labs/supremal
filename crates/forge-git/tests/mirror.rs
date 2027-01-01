@@ -665,3 +665,214 @@ fn outgoing_syncs_nested_branch_renames_in_both_directions() {
         assert_eq!(refs(&source), refs(&mirror));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn sync_incoming_uses_single_remote_round_trip_and_reports_advertised_behind_on_fetch_failure() {
+    let mut env = EnvGuard::lock();
+    let sandbox = Sandbox::new_without_env_lock();
+    let (work, source, mirror) = sandbox.repos();
+    let source_str = source.to_str().unwrap();
+
+    git(&work, &["commit", "--allow-empty", "-m", "initial"]);
+    git(
+        &work,
+        &[
+            "push",
+            source_str,
+            "HEAD:refs/heads/project-default",
+            "HEAD:refs/heads/extra",
+        ],
+    );
+    git(
+        &source,
+        &["symbolic-ref", "HEAD", "refs/heads/project-default"],
+    );
+
+    let count_file = sandbox.join("remote-calls.log");
+    let fail_once_flag = sandbox.join("fail-once");
+    let ssh_wrapper = sandbox.join("counting-ssh.sh");
+    write_executable_hook(
+        &ssh_wrapper,
+        &format!(
+            "#!/bin/sh\n\
+             echo call >> \"{count}\"\n\
+             if [ -f \"{fail_once}\" ]; then\n\
+               rm -f \"{fail_once}\"\n\
+               echo 'simulated fetch transport failure' >&2\n\
+               exit 1\n\
+             fi\n\
+             exec git-upload-pack \"{source}\"\n",
+            count = count_file.to_string_lossy(),
+            fail_once = fail_once_flag.to_string_lossy(),
+            source = source.to_string_lossy(),
+        ),
+    );
+    env.set("GIT_SSH_COMMAND", &ssh_wrapper);
+    env.set("GIT_SSH_VARIANT", "simple");
+
+    // 1. Normal sync path: exactly one remote round-trip and HEAD symref is updated.
+    let summary =
+        sync_incoming(&mirror, "ssh://fake-host/repo", DEFAULT_RETENTION_SECS, 10).unwrap();
+    assert_eq!(summary.updated_refs, 2);
+    assert_eq!(refs(&mirror), refs(&source));
+    assert_eq!(
+        git(&mirror, &["symbolic-ref", "HEAD"]),
+        "refs/heads/project-default"
+    );
+    let calls = fs::read_to_string(&count_file).unwrap().lines().count();
+    assert_eq!(
+        calls, 1,
+        "normal sync_incoming must perform exactly one remote round-trip, got {calls}"
+    );
+    // No leftover internal staging refs after sync.
+    assert_eq!(git(&mirror, &["show-ref"]), git(&source, &["show-ref"]));
+
+    // 2. Fetch failure on a reachable remote falls back to remote_refs to report advertised_behind.
+    git(&work, &["commit", "--allow-empty", "-m", "ahead"]);
+    git(
+        &work,
+        &[
+            "push",
+            source_str,
+            "HEAD:refs/heads/project-default",
+            "HEAD:refs/heads/new-branch",
+        ],
+    );
+    fs::write(&fail_once_flag, "1").unwrap();
+    let _ = fs::remove_file(&count_file);
+    let err =
+        sync_incoming(&mirror, "ssh://fake-host/repo", DEFAULT_RETENTION_SECS, 20).unwrap_err();
+    assert!(
+        err.reason.contains("source fetch failed"),
+        "expected source fetch failed error, got: {err}"
+    );
+    assert_eq!(err.refs_behind, Some(2));
+    let fail_calls = fs::read_to_string(&count_file).unwrap().lines().count();
+    assert_eq!(
+        fail_calls, 2,
+        "fetch failure should invoke fetch + ls-remote fallback (2 calls), got {fail_calls}"
+    );
+}
+
+#[test]
+fn sync_incoming_batches_ancestry_checks_and_300_branch_transactions() {
+    use std::io::Write as _;
+
+    let sandbox = Sandbox::new();
+    let (work, source, mirror) = sandbox.repos();
+    let address = source.to_str().unwrap();
+
+    // Build commits for fast-forward, diverged force-push, and rewound force-push scenarios.
+    git(&work, &["commit", "--allow-empty", "-m", "base"]);
+    let base = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["commit", "--allow-empty", "-m", "old-tip"]);
+    let old_tip = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["commit", "--allow-empty", "-m", "ff-tip"]);
+    let ff_tip = git(&work, &["rev-parse", "HEAD"]);
+
+    git(&work, &["checkout", "-b", "diverged", &base]);
+    git(&work, &["commit", "--allow-empty", "-m", "diverged-tip"]);
+    let diverged_tip = git(&work, &["rev-parse", "HEAD"]);
+
+    // Push base objects into source.
+    git(
+        &work,
+        &[
+            "push",
+            address,
+            &format!("{ff_tip}:refs/heads/main"),
+            &format!("{diverged_tip}:refs/heads/diverged"),
+        ],
+    );
+
+    // Seed 300 branches on source at `old_tip`.
+    let mut initial_updates = String::new();
+    for i in 0..300 {
+        initial_updates.push_str(&format!("create refs/heads/batch/b-{i:03} {old_tip}\n"));
+    }
+    let mut child = Command::new("git")
+        .current_dir(&source)
+        .args(["update-ref", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(initial_updates.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+
+    let baseline = sync_incoming(&mirror, address, DEFAULT_RETENTION_SECS, 100).unwrap();
+    assert_eq!(baseline.updated_refs, 302);
+    assert!(baseline.retained.is_empty());
+    assert_eq!(refs(&mirror), refs(&source));
+
+    // Mutate 220 branches on source:
+    // - 0..80: fast-forward (old_tip -> ff_tip) -> NOT retained
+    // - 80..140: diverged force-push (old_tip -> diverged_tip) -> retained as force_push
+    // - 140..180: rewound force-push (old_tip -> base) -> retained as force_push
+    // - 180..200: deleted -> retained as deleted_branch
+    // - 300..320: newly created -> NOT retained
+    let mut batch_updates = String::new();
+    for i in 0..80 {
+        batch_updates.push_str(&format!(
+            "update refs/heads/batch/b-{i:03} {ff_tip} {old_tip}\n"
+        ));
+    }
+    for i in 80..140 {
+        batch_updates.push_str(&format!(
+            "update refs/heads/batch/b-{i:03} {diverged_tip} {old_tip}\n"
+        ));
+    }
+    for i in 140..180 {
+        batch_updates.push_str(&format!(
+            "update refs/heads/batch/b-{i:03} {base} {old_tip}\n"
+        ));
+    }
+    for i in 180..200 {
+        batch_updates.push_str(&format!("delete refs/heads/batch/b-{i:03} {old_tip}\n"));
+    }
+    for i in 300..320 {
+        batch_updates.push_str(&format!("create refs/heads/batch/b-{i:03} {ff_tip}\n"));
+    }
+    let mut child = Command::new("git")
+        .current_dir(&source)
+        .args(["update-ref", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(batch_updates.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+
+    let summary = sync_incoming(&mirror, address, DEFAULT_RETENTION_SECS, 200).unwrap();
+    assert_eq!(summary.updated_refs, 220);
+    assert_eq!(summary.retained.len(), 120);
+    let force_pushed = summary
+        .retained
+        .iter()
+        .filter(|r| r.change_kind == "force_push")
+        .count();
+    let deleted = summary
+        .retained
+        .iter()
+        .filter(|r| r.change_kind == "deleted_branch")
+        .count();
+    assert_eq!(force_pushed, 100);
+    assert_eq!(deleted, 20);
+    for retained in &summary.retained {
+        assert_eq!(retained.old_oid, old_tip);
+        assert_eq!(
+            git(&mirror, &["rev-parse", &retained.retention_ref]),
+            old_tip
+        );
+    }
+    assert_eq!(refs(&mirror), refs(&source));
+}

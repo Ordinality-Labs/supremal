@@ -18,8 +18,9 @@ pub use open_rehearsal::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -427,76 +428,96 @@ impl ManagedMirror {
         }
 
         let unique_prs: BTreeSet<u64> = pr_numbers.iter().copied().collect();
-        let setup_lock = open_lock_file(&self.mirror_dir.with_extension("setup.lock"))?;
-        setup_lock.lock()?;
+        let mut present = self.preflight_pr_heads(remote, &unique_prs, auth)?;
 
-        let refspecs: Vec<String> = unique_prs
-            .iter()
-            .map(|pr| format!("+refs/pull/{pr}/head:{}", pr_head_ref(*pr)))
-            .collect();
-        let out = self.run_pr_fetch(remote, &refspecs, auth)?;
+        // Hold a dedicated PR-fetch lock only while mutating `refs/supremal/pull/*`
+        // so `ensure_from_local` (`setup.lock`, which excludes `refs/supremal/*`)
+        // never blocks on remote PR fetches and cannot deadlock with this lock.
+        let mut pr_lock = open_lock_file(&self.mirror_dir.with_extension("pr-fetch.lock"))?;
+        pr_lock.lock()?;
 
-        if out.status.success() {
-            let mut result = PrHeadFetchResult::default();
-            for &pr in &unique_prs {
-                let ref_name = pr_head_ref(pr);
-                match self.rev_parse(&ref_name) {
-                    Ok(oid) => {
-                        result.fetched.insert(pr, oid);
-                    }
-                    Err(_) => {
-                        result.missing.push(pr);
-                    }
-                }
+        for attempt in 0..2 {
+            if present.is_empty() {
+                break;
             }
-            return Ok(result);
-        }
+            let refspecs: Vec<String> = present
+                .iter()
+                .map(|pr| format!("+refs/pull/{pr}/head:{}", pr_head_ref(*pr)))
+                .collect();
+            let out = self.run_pr_fetch(remote, &refspecs, auth)?;
+            if out.status.success() {
+                break;
+            }
 
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        if !is_missing_remote_ref_error(&stderr) {
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            if attempt == 0 && is_missing_remote_ref_error(&stderr) {
+                // A PR ref disappeared between `ls-remote` and `fetch`; release
+                // the local ref lock, re-preflight once, and retry the batch.
+                drop(pr_lock);
+                present = self.preflight_pr_heads(remote, &unique_prs, auth)?;
+                pr_lock = open_lock_file(&self.mirror_dir.with_extension("pr-fetch.lock"))?;
+                pr_lock.lock()?;
+                continue;
+            }
+
             return Err(GitError::CommandFailed {
                 args: vec!["fetch".to_owned()],
                 stderr,
             });
         }
 
-        if unique_prs.len() == 1 {
-            let pr = *unique_prs.iter().next().expect("checked non-empty");
-            self.delete_pr_head_ref(pr);
-            return Ok(PrHeadFetchResult {
-                fetched: BTreeMap::new(),
-                missing: vec![pr],
-            });
-        }
-
+        let local_refs = self.list_local_pr_heads()?;
         let mut result = PrHeadFetchResult::default();
+        let mut stale_deletes: Vec<(String, String)> = Vec::new();
         for &pr in &unique_prs {
-            let ref_name = pr_head_ref(pr);
-            let refspec = format!("+refs/pull/{pr}/head:{ref_name}");
-            let single = self.run_pr_fetch(remote, std::slice::from_ref(&refspec), auth)?;
-            if single.status.success() {
-                match self.rev_parse(&ref_name) {
-                    Ok(oid) => {
-                        result.fetched.insert(pr, oid);
-                    }
-                    Err(_) => {
-                        result.missing.push(pr);
-                    }
-                }
+            if present.contains(&pr)
+                && let Some(oid) = local_refs.get(&pr)
+            {
+                result.fetched.insert(pr, oid.clone());
             } else {
-                let single_stderr = String::from_utf8_lossy(&single.stderr).into_owned();
-                if is_missing_remote_ref_error(&single_stderr) {
-                    self.delete_pr_head_ref(pr);
-                    result.missing.push(pr);
-                } else {
-                    return Err(GitError::CommandFailed {
-                        args: vec!["fetch".to_owned()],
-                        stderr: single_stderr,
-                    });
+                result.missing.push(pr);
+                if let Some(old_oid) = local_refs.get(&pr) {
+                    stale_deletes.push((pr_head_ref(pr), old_oid.clone()));
                 }
             }
         }
+        self.delete_pr_head_refs(&stale_deletes)?;
+        drop(pr_lock);
         Ok(result)
+    }
+
+    fn preflight_pr_heads(
+        &self,
+        remote: &str,
+        unique_prs: &BTreeSet<u64>,
+        auth: &RemoteAuth,
+    ) -> Result<BTreeSet<u64>, GitError> {
+        let patterns: Vec<String> = unique_prs
+            .iter()
+            .map(|pr| format!("refs/pull/{pr}/head"))
+            .collect();
+        let mut args = Vec::with_capacity(4 + patterns.len());
+        args.extend(["ls-remote", "--refs", "--", remote]);
+        args.extend(patterns.iter().map(String::as_str));
+        let mut cmd = safe_git_command_with_auth(Some(&self.mirror_dir), &args, None, auth);
+        cmd.env("LC_ALL", "C");
+        let out = cmd.output().map_err(GitError::from)?;
+        if !out.status.success() {
+            return Err(GitError::CommandFailed {
+                args: vec!["ls-remote".to_owned()],
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+        let mut present = BTreeSet::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((_, ref_name)) = line.split_once('\t')
+                && let Some(pr) = parse_remote_pr_head_ref(ref_name)
+                && unique_prs.contains(&pr)
+            {
+                present.insert(pr);
+            }
+        }
+        Ok(present)
     }
 
     fn run_pr_fetch(
@@ -505,22 +526,75 @@ impl ManagedMirror {
         refspecs: &[String],
         auth: &RemoteAuth,
     ) -> Result<Output, GitError> {
-        let mut args = Vec::with_capacity(5 + refspecs.len());
-        args.extend(["fetch", "--no-tags", "--no-auto-maintenance", "--", remote]);
+        let mut args = Vec::with_capacity(6 + refspecs.len());
+        args.extend([
+            "fetch",
+            "--no-tags",
+            "--no-auto-maintenance",
+            "--no-recurse-submodules",
+            "--",
+            remote,
+        ]);
         args.extend(refspecs.iter().map(String::as_str));
         let mut cmd = safe_git_command_with_auth(Some(&self.mirror_dir), &args, None, auth);
         cmd.env("LC_ALL", "C");
         cmd.output().map_err(GitError::from)
     }
 
-    fn delete_pr_head_ref(&self, pr_number: u64) {
-        let ref_name = pr_head_ref(pr_number);
-        let _ = run_git(
+    fn list_local_pr_heads(&self) -> Result<BTreeMap<u64, String>, GitError> {
+        let out = run_git(
             Some(&self.mirror_dir),
-            &["update-ref", "-d", &ref_name],
+            &[
+                "for-each-ref",
+                "--format=%(objectname)%09%(refname)",
+                "--",
+                "refs/supremal/pull/",
+            ],
             None,
             false,
-        );
+        )?;
+        if !out.status.success() {
+            return Err(GitError::CommandFailed {
+                args: vec!["for-each-ref".to_owned()],
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+        let mut refs = BTreeMap::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((oid, ref_name)) = line.split_once('\t')
+                && let Some(pr) = parse_local_pr_head_ref(ref_name)
+            {
+                refs.insert(pr, oid.to_owned());
+            }
+        }
+        Ok(refs)
+    }
+
+    fn delete_pr_head_refs(&self, stale: &[(String, String)]) -> Result<(), GitError> {
+        use std::fmt::Write as _;
+
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let mut edits = String::new();
+        for (ref_name, old_oid) in stale {
+            edits.push_str("option no-deref\n");
+            let _ = writeln!(edits, "delete {ref_name} {old_oid}");
+        }
+        let (out, written) = run_git_with_stdin(
+            Some(&self.mirror_dir),
+            &["update-ref", "--stdin"],
+            edits.as_bytes(),
+            false,
+        )?;
+        if !out.status.success() {
+            return Err(GitError::CommandFailed {
+                args: vec!["update-ref".to_owned(), "--stdin".to_owned()],
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+        written?;
+        Ok(())
     }
 }
 
@@ -760,6 +834,50 @@ pub(crate) fn run_git(
     safe_git_command(cwd, args, scratch_objects, allow_credentials)
         .output()
         .map_err(GitError::from)
+}
+
+pub(crate) fn run_git_with_stdin(
+    cwd: Option<&Path>,
+    args: &[&str],
+    input: &[u8],
+    allow_credentials: bool,
+) -> Result<(Output, std::io::Result<()>), GitError> {
+    let mut child = safe_git_command(cwd, args, None, allow_credentials)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("stdin was piped");
+    let (written, output) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let result = stdin.write_all(input);
+            drop(stdin);
+            result
+        });
+        let output = child.wait_with_output();
+        let written = match writer.join() {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        (written, output)
+    });
+    Ok((output?, written))
+}
+
+fn parse_remote_pr_head_ref(ref_name: &str) -> Option<u64> {
+    ref_name
+        .strip_prefix("refs/pull/")?
+        .strip_suffix("/head")?
+        .parse::<u64>()
+        .ok()
+}
+
+fn parse_local_pr_head_ref(ref_name: &str) -> Option<u64> {
+    ref_name
+        .strip_prefix("refs/supremal/pull/")?
+        .strip_suffix("/head")?
+        .parse::<u64>()
+        .ok()
 }
 
 fn validate_safe_name(field: &str, value: &str) -> Result<(), GitError> {

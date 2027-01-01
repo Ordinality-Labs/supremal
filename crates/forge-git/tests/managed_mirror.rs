@@ -1474,3 +1474,293 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
     assert_eq!(gh_scoped_envs.get("GIT_ASKPASS"), Some(&None));
     assert_eq!(gh_scoped_envs.get("SSH_ASKPASS"), Some(&None));
 }
+
+#[cfg(unix)]
+#[test]
+fn fetch_remote_pr_heads_batches_200_prs_with_constant_subprocesses_and_single_race_retry() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("pr-batch-200");
+    let source = root.join("source");
+    let remote = root.join("remote.git");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    let base = init_repo(&source);
+
+    git_ok(
+        &root,
+        &[
+            "clone",
+            "--bare",
+            &source.to_string_lossy(),
+            &remote.to_string_lossy(),
+        ],
+    );
+
+    // Seed 200 PR head refs on the bare remote in one update-ref call.
+    let mut seed = String::new();
+    for pr in 1u64..=200 {
+        seed.push_str(&format!("create refs/pull/{pr}/head {base}\n"));
+    }
+    let mut child = Command::new("git")
+        .current_dir(&remote)
+        .args(["update-ref", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(seed.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+
+    // Locate the real git binary so our PATH wrapper can delegate to it.
+    let real_git = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    let wrapper_dir = root.join("bin");
+    fs::create_dir_all(&wrapper_dir).unwrap();
+    let log_file = root.join("git-calls.log");
+    let race_flag = root.join("trigger-race");
+    let wrapper = wrapper_dir.join("git");
+    let script = format!(
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$*\" >> \"{log}\"\n\
+         \"{real_git}\" \"$@\"\n\
+         status=$?\n\
+         if [ \"$status\" -eq 0 ] && [ -f \"{race_flag}\" ]; then\n\
+           case \" $* \" in\n\
+             *\" ls-remote \"*)\n\
+               rm -f \"{race_flag}\"\n\
+               \"{real_git}\" -C \"{remote}\" update-ref -d refs/pull/42/head\n\
+               ;;\n\
+           esac\n\
+         fi\n\
+         exit \"$status\"\n",
+        log = log_file.to_string_lossy(),
+        real_git = real_git,
+        race_flag = race_flag.to_string_lossy(),
+        remote = remote.to_string_lossy(),
+    );
+    fs::write(&wrapper, script).unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Create the mirror before enabling the wrapper so we only count PR fetch calls.
+    ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let new_path = format!(
+        "{}:{}",
+        wrapper_dir.to_string_lossy(),
+        old_path.to_string_lossy()
+    );
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "fetch_200_pr_heads_child_process",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("PATH", new_path)
+        .env("SUPREMAL_PR_BATCH_ROOT", &root)
+        .env("SUPREMAL_PR_BATCH_BASE", &base)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "child process failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "invoked in a subprocess by fetch_remote_pr_heads_batches_200_prs_with_constant_subprocesses_and_single_race_retry"]
+fn fetch_200_pr_heads_child_process() {
+    let Ok(root) = std::env::var("SUPREMAL_PR_BATCH_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let data = root.join("data");
+    let remote = root.join("remote.git");
+    let log_file = root.join("git-calls.log");
+    let race_flag = root.join("trigger-race");
+    let base = std::env::var("SUPREMAL_PR_BATCH_BASE").unwrap();
+    let remote_str = remote.to_string_lossy().into_owned();
+    let prs: Vec<u64> = (1..=200).collect();
+
+    let mirror = ManagedMirror::open_existing(&data, "repo").unwrap();
+
+    // 1. Happy path: 200 PRs, 0 missing -> O(1) Git subprocesses (ls-remote, fetch, for-each-ref).
+    let _ = fs::remove_file(&log_file);
+    let happy = mirror
+        .fetch_remote_pr_heads(&remote_str, &prs, &RemoteAuth::Anonymous)
+        .unwrap();
+    assert_eq!(happy.fetched.len(), 200);
+    assert!(happy.missing.is_empty());
+    assert_eq!(happy.fetched.get(&1), Some(&base));
+    let happy_calls = fs::read_to_string(&log_file).unwrap().lines().count();
+    assert_eq!(
+        happy_calls, 3,
+        "expected 3 Git subprocesses for 200 present PRs, got {happy_calls}"
+    );
+
+    // 2. One missing PR with a stale local ref -> 4 Git subprocesses (ls-remote, fetch, for-each-ref, update-ref).
+    git_ok(&remote, &["update-ref", "-d", "refs/pull/137/head"]);
+    let _ = fs::remove_file(&log_file);
+    let one_missing = mirror
+        .fetch_remote_pr_heads(&remote_str, &prs, &RemoteAuth::Anonymous)
+        .unwrap();
+    let missing_calls = fs::read_to_string(&log_file).unwrap().lines().count();
+    assert_eq!(
+        missing_calls, 4,
+        "expected 4 Git subprocesses for 199 present + 1 stale missing PR, got {missing_calls}"
+    );
+    assert_eq!(one_missing.fetched.len(), 199);
+    assert_eq!(one_missing.missing, vec![137]);
+    assert!(mirror.rev_parse(&pr_head_ref(137)).is_err());
+
+    // 3. Race: PR 42 disappears between ls-remote and fetch -> single re-preflight retry (6 subprocesses).
+    fs::write(&race_flag, "1").unwrap();
+    let _ = fs::remove_file(&log_file);
+    let raced = mirror
+        .fetch_remote_pr_heads(&remote_str, &prs, &RemoteAuth::Anonymous)
+        .unwrap();
+    let race_calls = fs::read_to_string(&log_file).unwrap().lines().count();
+    assert_eq!(
+        race_calls, 6,
+        "expected 6 Git subprocesses on single race retry, got {race_calls}"
+    );
+    assert_eq!(raced.fetched.len(), 198);
+    assert_eq!(raced.missing, vec![42, 137]);
+    assert!(mirror.rev_parse(&pr_head_ref(42)).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_from_local_does_not_block_on_slow_remote_pr_head_fetch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("pr-lock-narrow");
+    let source = root.join("source");
+    let remote = root.join("remote.git");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    let base = init_repo(&source);
+
+    git_ok(
+        &root,
+        &[
+            "clone",
+            "--bare",
+            &source.to_string_lossy(),
+            &remote.to_string_lossy(),
+        ],
+    );
+    git_ok(&remote, &["update-ref", "refs/pull/7/head", &base]);
+    ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+
+    // Advance source so ensure_from_local has real fetch work to perform while PR fetch is blocked.
+    git_ok(&source, &["commit", "--allow-empty", "-m", "local advance"]);
+    let advanced = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    let started = root.join("ssh-started");
+    let release = root.join("ssh-release");
+    let ssh_script = root.join("slow-ssh.sh");
+    fs::write(
+        &ssh_script,
+        format!(
+            "#!/bin/sh\n\
+             : > \"{started}\"\n\
+             while [ ! -f \"{release}\" ]; do\n\
+               sleep 0.01\n\
+             done\n\
+             exec git-upload-pack \"{remote}\"\n",
+            started = started.to_string_lossy(),
+            release = release.to_string_lossy(),
+            remote = remote.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ssh_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "ensure_from_local_concurrent_pr_fetch_child_process",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("GIT_SSH_COMMAND", &ssh_script)
+        .env("GIT_SSH_VARIANT", "simple")
+        .env("SUPREMAL_LOCK_TEST_ROOT", &root)
+        .env("SUPREMAL_LOCK_TEST_BASE", &base)
+        .env("SUPREMAL_LOCK_TEST_ADVANCED", &advanced)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "concurrent lock test child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "invoked in a subprocess by ensure_from_local_does_not_block_on_slow_remote_pr_head_fetch"]
+fn ensure_from_local_concurrent_pr_fetch_child_process() {
+    let Ok(root) = std::env::var("SUPREMAL_LOCK_TEST_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let data = root.join("data");
+    let source = root.join("source");
+    let started = root.join("ssh-started");
+    let release = root.join("ssh-release");
+    let base = std::env::var("SUPREMAL_LOCK_TEST_BASE").unwrap();
+    let advanced = std::env::var("SUPREMAL_LOCK_TEST_ADVANCED").unwrap();
+
+    let mirror = ManagedMirror::open_existing(&data, "repo").unwrap();
+    let pr_thread = std::thread::spawn(move || {
+        mirror.fetch_remote_pr_heads("ssh://fake-host/repo", &[7], &RemoteAuth::InheritEnv)
+    });
+
+    // Wait until fetch_remote_pr_heads is actively inside its remote network call.
+    for _ in 0..400 {
+        if started.exists() {
+            break;
+        }
+        std::thread::park_timeout(Duration::from_millis(5));
+    }
+    assert!(
+        started.exists(),
+        "remote PR fetch did not reach SSH transport"
+    );
+
+    // Must complete without waiting on the blocked remote PR fetch.
+    let refreshed = ManagedMirror::ensure_from_local(&data, "repo", &source).unwrap();
+    assert_eq!(refreshed.rev_parse("refs/heads/main").unwrap(), advanced);
+
+    // Release the slow remote PR fetch and confirm it completes cleanly.
+    fs::write(&release, "go").unwrap();
+    let fetched = pr_thread.join().unwrap().unwrap();
+    assert_eq!(fetched.fetched.get(&7), Some(&base));
+    assert!(fetched.missing.is_empty());
+}
