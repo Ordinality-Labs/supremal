@@ -10,7 +10,8 @@ use crate::records::{RecordKind, sha256_hex};
 /// Current schema version understood by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = ACCOUNTS_SCHEMA_VERSION;
 
-pub(crate) const ACCOUNTS_SCHEMA_VERSION: u32 = 22;
+pub(crate) const ACCOUNTS_SCHEMA_VERSION: u32 = 23;
+pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
 pub(crate) const RATE_BUDGET_SCHEMA_VERSION: u32 = 20;
 pub(crate) const RUNNER_REPORT_SCHEMA_VERSION: u32 = 19;
@@ -652,6 +653,52 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        MIRROR_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE repository_mirrors (
+                    repo_id TEXT PRIMARY KEY NOT NULL,
+                    direction TEXT NOT NULL,
+                    authority_kind TEXT NOT NULL,
+                    remote_address TEXT NOT NULL CHECK (length(remote_address) > 0),
+                    local_path TEXT NOT NULL UNIQUE,
+                    retention_secs INTEGER NOT NULL CHECK (retention_secs >= 0),
+                    state TEXT NOT NULL CHECK (state IN ('never_synced', 'active', 'stopped')),
+                    stopped_reason TEXT,
+                    last_attempt_at_ms INTEGER,
+                    last_success_at_ms INTEGER,
+                    last_source_commit_at_ms INTEGER,
+                    refs_behind INTEGER CHECK (refs_behind >= 0),
+                    lag_reason TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    CHECK ((direction = 'incoming' AND authority_kind = 'remote')
+                        OR (direction = 'outgoing' AND authority_kind = 'local')),
+                    CHECK ((state = 'stopped') = (stopped_reason IS NOT NULL))
+                );
+                CREATE TABLE mirror_retained_commits (
+                    id INTEGER PRIMARY KEY,
+                    repo_id TEXT NOT NULL REFERENCES repository_mirrors(repo_id),
+                    ref_name TEXT NOT NULL,
+                    old_oid TEXT NOT NULL,
+                    change_kind TEXT NOT NULL,
+                    retention_ref TEXT NOT NULL,
+                    retained_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    UNIQUE (repo_id, retention_ref)
+                );
+                CREATE INDEX mirror_retained_expiry ON mirror_retained_commits (repo_id, expires_at_ms);
+                CREATE TABLE mirror_remote_refs (
+                    repo_id TEXT NOT NULL REFERENCES repository_mirrors(repo_id),
+                    ref_name TEXT NOT NULL,
+                    last_known_oid TEXT NOT NULL,
+                    PRIMARY KEY (repo_id, ref_name)
+                );
+                INSERT INTO schema_migrations (version) VALUES (22);
+                PRAGMA user_version = 22;",
+            )?;
+            tx.commit()
+        }
         ACCOUNTS_SCHEMA_VERSION => {
             let tx = conn.transaction()?;
             tx.execute_batch(
@@ -1076,7 +1123,10 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "DROP TABLE IF EXISTS push_outbox;
+                "DROP TABLE IF EXISTS mirror_remote_refs;
+             DROP TABLE IF EXISTS mirror_retained_commits;
+             DROP TABLE IF EXISTS repository_mirrors;
+             DROP TABLE IF EXISTS push_outbox;
              DROP TABLE IF EXISTS push_record_refs;
              DROP TABLE IF EXISTS push_records;
              DROP TABLE IF EXISTS repo_refs;

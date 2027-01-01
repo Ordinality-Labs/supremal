@@ -219,6 +219,7 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
         conflicts_with_change_ahead: false,
         queued,
         evidence_age_ms,
+        ..ChangeState::EMPTY
     });
     let landed_ms = evidence.landed_ms.filter(|&at| at <= evidence.as_of_ms);
     let (step, reason_code, reason_text, summary, do_not_push) = if landed_ms.is_some() {
