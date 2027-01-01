@@ -3,13 +3,14 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use forge_core::account::AccountId;
 use forge_core::action::ActionKind;
 use forge_store::profile::Profile;
-use forge_store::{SqliteStore, StoreError};
+use forge_store::{SqliteStore, StoreError, sha256_hex};
 use serde_json::Value;
 
 use crate::account::{AccountIdentity, ForgeProvider};
@@ -290,12 +291,25 @@ impl GraphQlTransport for GhCliConfigTransport {
     }
 }
 
+/// Default TTL for cached [`GhCliTransport`] login verifications.
+pub const DEFAULT_LOGIN_VERIFICATION_TTL: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifiedLogin {
+    credential_key: String,
+    token_digest: String,
+    expires_at: Instant,
+}
+
 /// Uses the profile's OS keyring credential, not the active `gh` account.
 pub struct GhCliTransport {
     profile: Profile,
     account: AccountId,
     executable: PathBuf,
     credentials: Arc<dyn CredentialStore>,
+    verified_login: Mutex<Option<VerifiedLogin>>,
+    verification_ttl: Duration,
+    pending_verification_cost: AtomicU32,
 }
 
 impl GhCliTransport {
@@ -317,6 +331,9 @@ impl GhCliTransport {
             account,
             executable: "gh".into(),
             credentials: Arc::new(SystemSecretStore::new().map_err(transport_error)?),
+            verified_login: Mutex::new(None),
+            verification_ttl: DEFAULT_LOGIN_VERIFICATION_TTL,
+            pending_verification_cost: AtomicU32::new(0),
         })
     }
 
@@ -373,13 +390,45 @@ impl GhCliTransport {
             })
     }
 
-    fn token(&self) -> Result<String, TransportError> {
-        let token = self.credentials.get(&self.credential_key()?)?;
+    fn credential_and_token(&self) -> Result<(String, String), TransportError> {
+        let key = self.credential_key()?;
+        let token = self.credentials.get(&key)?;
         if valid_token(&token) {
-            Ok(token)
+            Ok((key, token))
         } else {
             Err(TransportError::Failed("invalid Supremal credential".into()))
         }
+    }
+
+    fn token(&self) -> Result<String, TransportError> {
+        self.credential_and_token().map(|(_, token)| token)
+    }
+
+    fn lock_verified_login(&self) -> MutexGuard<'_, Option<VerifiedLogin>> {
+        self.verified_login
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn cache_verified_login(&self, credential_key: String, token_digest: String) {
+        if self.verification_ttl.is_zero() {
+            return;
+        }
+        if let Some(expires_at) = Instant::now().checked_add(self.verification_ttl) {
+            *self.lock_verified_login() = Some(VerifiedLogin {
+                credential_key,
+                token_digest,
+                expires_at,
+            });
+        }
+    }
+
+    pub(crate) fn clear_verified_login(&self) {
+        *self.lock_verified_login() = None;
+    }
+
+    pub(crate) fn take_verification_cost(&self) -> u32 {
+        self.pending_verification_cost.swap(0, Ordering::Relaxed)
     }
 
     fn store(&self) -> Result<SqliteStore, TransportError> {
@@ -437,11 +486,14 @@ impl GhCliTransport {
         self.credentials.set(&key, &token)?;
         store
             .activate_account(&self.account)
-            .map_err(account_store_error)
+            .map_err(account_store_error)?;
+        self.cache_verified_login(key, token_digest(&token));
+        Ok(())
     }
 
     pub fn disconnect_account(&self, store: &mut SqliteStore) -> Result<(), TransportError> {
         self.require_store(store)?;
+        self.clear_verified_login();
         store
             .disconnect_account(&self.account)
             .map_err(account_store_error)?;
@@ -494,7 +546,44 @@ impl GhCliTransport {
     }
 
     pub(crate) fn verify_login(&self) -> Result<(), TransportError> {
-        self.verify_token(&self.token()?)
+        let (credential_key, token) = match self.credential_and_token() {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.clear_verified_login();
+                return Err(err);
+            }
+        };
+        let digest = token_digest(&token);
+        let now = Instant::now();
+        {
+            let mut cache = self.lock_verified_login();
+            if let Some(entry) = cache.as_ref() {
+                if entry.credential_key == credential_key
+                    && entry.token_digest == digest
+                    && now < entry.expires_at
+                {
+                    return Ok(());
+                }
+                *cache = None;
+            }
+        }
+
+        match self.verify_token(&token) {
+            Ok(()) => {
+                self.pending_verification_cost
+                    .fetch_add(1, Ordering::Relaxed);
+                self.cache_verified_login(credential_key, digest);
+                Ok(())
+            }
+            Err(err) => {
+                if !matches!(err, TransportError::Offline(_)) {
+                    self.pending_verification_cost
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                self.clear_verified_login();
+                Err(err)
+            }
+        }
     }
 
     fn verify_token(&self, token: &str) -> Result<(), TransportError> {
@@ -521,7 +610,14 @@ impl GhCliTransport {
         let mut command =
             self.command(&["api", "--hostname", self.account.instance(), endpoint])?;
         command.stdin(Stdio::null()).stderr(Stdio::piped());
-        parse_api_response(self.run_read(&mut command, None)?)
+        let output = self.run_read(&mut command, None)?;
+        if !output.status.success()
+            && (is_auth_error_message(&String::from_utf8_lossy(&output.stderr))
+                || is_auth_error_message(&String::from_utf8_lossy(&output.stdout)))
+        {
+            self.clear_verified_login();
+        }
+        parse_api_response(output)
     }
 
     pub fn read_repository(&self, repository: &str) -> Result<Value, TransportError> {
@@ -589,6 +685,19 @@ fn account_store_error(error: StoreError) -> TransportError {
 
 fn valid_token(token: &str) -> bool {
     !token.is_empty() && token.len() < 8192 && token.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn token_digest(token: &str) -> String {
+    sha256_hex(token.as_bytes())
+}
+
+fn is_auth_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("http 401")
+        || lower.contains("401 unauthorized")
+        || lower.contains("bad credentials")
+        || lower.contains("requires authentication")
+        || lower.contains("not logged into")
 }
 
 fn parse_api_response(output: std::process::Output) -> Result<Value, TransportError> {
@@ -681,6 +790,7 @@ impl GitHubPrLabelTransport for GhCliTransport {
         })?;
         let (status, _) = dispatch.wait_for_child(child)?;
         if !status.success() {
+            self.clear_verified_login();
             return Err(TransportError::Failed(
                 "GitHub did not confirm the repair label".to_owned(),
             ));
@@ -698,6 +808,10 @@ impl GraphQlTransport for GhCliTransport {
         self.require_repository(&format!("{owner}/{repo}"))
     }
 
+    fn take_verification_cost(&mut self) -> u32 {
+        GhCliTransport::take_verification_cost(self)
+    }
+
     fn execute(&mut self, query: &str) -> Result<String, TransportError> {
         let body = serde_json::json!({ "query": query }).to_string();
         self.require_active()?;
@@ -712,10 +826,16 @@ impl GraphQlTransport for GhCliTransport {
         ])?;
         command.stdin(Stdio::piped()).stderr(Stdio::piped());
         let output = self.run_read(&mut command, Some(body.as_bytes()))?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if (!output.status.success() && is_auth_error_message(&stderr))
+            || is_auth_error_message(&stdout)
+        {
+            self.clear_verified_login();
+        }
 
         if output.stdout.is_empty() && !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            if is_offline_message(&stderr) {
+            if is_offline_message(stderr.trim()) {
                 return Err(TransportError::Offline(
                     "gh could not connect to GitHub".into(),
                 ));
@@ -724,7 +844,7 @@ impl GraphQlTransport for GhCliTransport {
         }
 
         // `gh` prints GraphQL JSON (including `errors`) on stdout even when exiting non-zero.
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(stdout.into_owned())
     }
 
     fn execute_for_host(&mut self, host: &str, query: &str) -> Result<String, TransportError> {
@@ -858,7 +978,9 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         }
 
         let query = viewer_query();
-        let envelope = match self.transport.execute(&query) {
+        let raw = self.transport.execute(&query);
+        let verification_cost = self.transport.take_verification_cost();
+        let envelope = match raw {
             Ok(raw) => parse_envelope(&raw, "viewer", now_ms),
             Err(err) => ParsedEnvelope::Terminal(outcome_from_transport(err, now_ms)),
         };
@@ -869,12 +991,14 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 if let Some(ref snapshot) = rate {
                     self.budget.record(snapshot, now_ms);
                 }
+                self.budget.record_cost(verification_cost, now_ms);
                 return FetchOutcome::Denied {
                     message: format!("failed to verify GitHub viewer identity: {reason}"),
                     fetched_at_ms: now_ms,
                 };
             }
             ParsedEnvelope::Terminal(outcome) => {
+                self.budget.record_cost(verification_cost, now_ms);
                 return self.handle_terminal_outcome(outcome, now_ms);
             }
         };
@@ -882,6 +1006,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         if let Some(ref snapshot) = rate {
             self.budget.record(snapshot, now_ms);
         }
+        self.budget.record_cost(verification_cost, now_ms);
 
         let Some(viewer) = parse_viewer(&data) else {
             return FetchOutcome::Denied {
@@ -1135,7 +1260,9 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 (Some(oid), Some(cursor)) => checks_page_query(owner, repo, oid, cursor),
                 _ => trunk_query(owner, repo, branch),
             };
-            let envelope = match self.transport.execute(&query) {
+            let raw = self.transport.execute(&query);
+            let verification_cost = self.transport.take_verification_cost();
+            let envelope = match raw {
                 Ok(raw) => parse_envelope(&raw, &format!("{owner}/{repo}"), now_ms),
                 Err(err) => ParsedEnvelope::Terminal(outcome_from_transport(err, now_ms)),
             };
@@ -1148,12 +1275,14 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     (data, rate)
                 }
                 ParsedEnvelope::Terminal(outcome) if oid.is_some() => {
+                    self.budget.record_cost(verification_cost, now_ms);
                     let outcome = self.handle_terminal_outcome(outcome, now_ms);
                     complete = false;
                     partial_reason = Some(terminal_reason(outcome));
                     break;
                 }
                 ParsedEnvelope::Terminal(outcome) => {
+                    self.budget.record_cost(verification_cost, now_ms);
                     return self.handle_terminal_outcome(outcome, now_ms);
                 }
             };
@@ -1161,6 +1290,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             if let Some(ref snapshot) = rate {
                 self.budget.record(snapshot, now_ms);
             }
+            self.budget.record_cost(verification_cost, now_ms);
 
             let repo_val = &data["repository"];
             if cursor.is_some()
@@ -1355,7 +1485,9 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 .map(|limit| limit.saturating_sub(proposals.len()).clamp(1, 50))
                 .unwrap_or(50);
             let query = prs_query(owner, repo, states, page_size, cursor.as_deref());
-            let envelope = match self.transport.execute(&query) {
+            let raw = self.transport.execute(&query);
+            let verification_cost = self.transport.take_verification_cost();
+            let envelope = match raw {
                 Ok(raw) => parse_envelope(&raw, &format!("{owner}/{repo}"), now_ms),
                 Err(err) => ParsedEnvelope::Terminal(outcome_from_transport(err, now_ms)),
             };
@@ -1368,11 +1500,13 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     (data, rate)
                 }
                 ParsedEnvelope::Terminal(outcome) if !proposals.is_empty() => {
+                    self.budget.record_cost(verification_cost, now_ms);
                     let outcome = self.handle_terminal_outcome(outcome, now_ms);
                     partial_reasons.push(terminal_reason(outcome));
                     break;
                 }
                 ParsedEnvelope::Terminal(outcome) => {
+                    self.budget.record_cost(verification_cost, now_ms);
                     return self.handle_terminal_outcome(outcome, now_ms);
                 }
             };
@@ -1380,6 +1514,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             if let Some(ref snapshot) = rate {
                 self.budget.record(snapshot, now_ms);
             }
+            self.budget.record_cost(verification_cost, now_ms);
 
             let repo_val = &data["repository"];
             let pr_conn = &repo_val["pullRequests"];
@@ -1497,9 +1632,14 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 );
             }
             let query = checks_page_query(owner, repo, oid, &cur);
-            let raw = match self.transport.execute(&query) {
+            let raw = self.transport.execute(&query);
+            let verification_cost = self.transport.take_verification_cost();
+            let raw = match raw {
                 Ok(raw) => raw,
-                Err(err) => return (collected, Some(err.to_string())),
+                Err(err) => {
+                    self.budget.record_cost(verification_cost, now_ms);
+                    return (collected, Some(err.to_string()));
+                }
             };
             let (data, rate) = match parse_envelope::<()>(&raw, &format!("{owner}/{repo}"), now_ms)
             {
@@ -1508,17 +1648,20 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                     if let Some(ref snap) = rate {
                         self.budget.record(snap, now_ms);
                     }
+                    self.budget.record_cost(verification_cost, now_ms);
                     let contexts = &data["repository"]["object"]["statusCheckRollup"]["contexts"];
                     extend_checks(contexts, &mut collected);
                     return (collected, Some(reason));
                 }
                 ParsedEnvelope::Terminal(outcome) => {
+                    self.budget.record_cost(verification_cost, now_ms);
                     return (collected, Some(terminal_reason(outcome)));
                 }
             };
             if let Some(ref snap) = rate {
                 self.budget.record(snap, now_ms);
             }
+            self.budget.record_cost(verification_cost, now_ms);
             let contexts = &data["repository"]["object"]["statusCheckRollup"]["contexts"];
             if contexts["nodes"].is_null() {
                 return (
@@ -2038,19 +2181,38 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 fetched_at_ms: now_ms,
             });
         }
-        let raw = execute_scoped_graphql(&mut self.transport, scope, query)
-            .map_err(|error| outcome_from_transport(error, now_ms))?;
-        let root = serde_json::from_str::<Value>(&raw)
-            .map_err(|_| denied_read("invalid JSON response from GitHub GraphQL", now_ms))?;
+        let raw = execute_scoped_graphql(&mut self.transport, scope, query);
+        let verification_cost = self.transport.take_verification_cost();
+        let raw = match raw {
+            Ok(raw) => raw,
+            Err(error) => {
+                self.budget.record_cost(verification_cost, now_ms);
+                return Err(outcome_from_transport(error, now_ms));
+            }
+        };
+        let root = match serde_json::from_str::<Value>(&raw) {
+            Ok(root) => root,
+            Err(_) => {
+                self.budget.record_cost(verification_cost, now_ms);
+                return Err(denied_read(
+                    "invalid JSON response from GitHub GraphQL",
+                    now_ms,
+                ));
+            }
+        };
         let target = scope.repository.as_deref().unwrap_or(&scope.host);
         let (payload, rate, reason) = match parse_envelope_root(&root, target, now_ms, true) {
             ParsedEnvelope::Ok { data, rate } => (data, rate, None),
             ParsedEnvelope::PartialWithError { data, rate, reason } => (data, rate, Some(reason)),
-            ParsedEnvelope::Terminal(outcome) => return Err(outcome),
+            ParsedEnvelope::Terminal(outcome) => {
+                self.budget.record_cost(verification_cost, now_ms);
+                return Err(outcome);
+            }
         };
         if let Some(rate) = rate {
             self.budget.record(&rate, now_ms);
         }
+        self.budget.record_cost(verification_cost, now_ms);
         if self.transport.account_id().is_none()
             && let Some(account) = &scope.account
             && !viewer_matches_account(&payload["viewer"], account)
@@ -2563,7 +2725,6 @@ if [ "$1" = auth ]; then
   esac
   exit 0
 fi
-test "$1 $2 $3" = 'api --hostname github.com'
 test "${GITHUB_TOKEN-unset}" = unset
 test "${GH_ENTERPRISE_TOKEN-unset}" = unset
 test "${GITHUB_ENTERPRISE_TOKEN-unset}" = unset
@@ -2573,6 +2734,16 @@ case "${GH_TOKEN-unset}" in
   *) exit 1;;
 esac
 test "$(cat "$GH_CONFIG_DIR/id")" = "$id"
+if [ "$1 ${2-}" = 'api graphql' ]; then
+  test "${3-} ${4-} ${5-} ${6-}" = '--hostname github.com --input -'
+  cat >/dev/null
+  if [ -f "${0%/*}/user-error" ]; then
+    cat "${0%/*}/user-error" >&2
+    exit 1
+  fi
+  exit 1
+fi
+test "$1 $2 $3" = 'api --hostname github.com'
 case "$4" in
   user)
     if [ -f "${0%/*}/user-error" ]; then
@@ -2656,6 +2827,222 @@ esac
             with_offline_fallback(outcome, Some((Vec::new(), 400)), 1_000).kind(),
             "denied"
         );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gh_cli_transport_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<GhCliTransport>();
+    }
+
+    #[cfg(unix)]
+    fn write_counting_fake_gh(executable: &Path) {
+        fs::write(
+            executable,
+            r#"#!/bin/sh
+set -eu
+dir="${0%/*}"
+case "${GH_TOKEN-unset}" in
+  fixture-1|fixture-1-rotated) id=1;;
+  *) exit 1;;
+esac
+if [ "$1 ${2-}" = 'api graphql' ]; then
+  test "${3-} ${4-} ${5-} ${6-}" = '--hostname github.com --input -'
+  cat >/dev/null
+  if [ -f "$dir/graphql-401" ]; then
+    printf 'gh: Bad credentials (HTTP 401)\n' >&2
+    exit 1
+  fi
+  printf '{"data":{"rateLimit":{"cost":1,"remaining":4999,"limit":5000,"resetAt":"2027-01-01T12:00:00Z"},"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}'
+  exit 0
+fi
+test "$1 $2 $3" = 'api --hostname github.com'
+case "$4" in
+  user)
+    printf 'user\n' >> "$dir/user-calls.log"
+    printf '{"id":%s,"login":"octocat"}' "$id";;
+  repos/org/*)
+    printf '{"from_account":%s}' "$id";;
+  *) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn count_lines(path: &Path) -> usize {
+        fs::read_to_string(path)
+            .map(|contents| contents.lines().count())
+            .unwrap_or(0)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_login_cache_reuses_entry_and_invalidates_on_expiry_rotation_disconnect_and_401() {
+        let root = std::env::temp_dir().join(format!("sup-gh-login-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("fake-gh");
+        write_counting_fake_gh(&executable);
+        let user_log = root.join("user-calls.log");
+
+        let profile = Profile::new(&root, "work").unwrap();
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let account = AccountId::new("github", "github.com", "1").unwrap();
+        let credentials = Arc::new(MemoryCredentials::default());
+        let key = store.prepare_account_credential(&account).unwrap();
+        credentials.set(&key, "fixture-1").unwrap();
+        store.activate_account(&account).unwrap();
+        store.bind_repository("org/one", &account).unwrap();
+
+        let mut transport = GhCliTransport::new(profile, account.clone()).unwrap();
+        transport.executable = executable;
+        transport.credentials = credentials.clone();
+
+        // First call populates the cache with one live `user` check.
+        assert_eq!(
+            transport.read_repository("org/one").unwrap()["from_account"],
+            1
+        );
+        assert_eq!(count_lines(&user_log), 1);
+
+        // Subsequent calls reuse the cached entry without spawning `gh api user`.
+        assert_eq!(
+            transport.read_repository("org/one").unwrap()["from_account"],
+            1
+        );
+        transport.verify_login().unwrap();
+        assert_eq!(count_lines(&user_log), 1);
+
+        // Expiring the TTL forces a live verification check.
+        {
+            let mut cache = transport.lock_verified_login();
+            let entry = cache.as_mut().expect("cache entry should exist");
+            entry.expires_at = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+        }
+        assert_eq!(
+            transport.read_repository("org/one").unwrap()["from_account"],
+            1
+        );
+        assert_eq!(count_lines(&user_log), 2);
+        assert_eq!(
+            transport.read_repository("org/one").unwrap()["from_account"],
+            1
+        );
+        assert_eq!(count_lines(&user_log), 2);
+
+        // Rotating the token secret under the same credential key forces a live check.
+        credentials.set(&key, "fixture-1-rotated").unwrap();
+        assert_eq!(
+            transport.read_repository("org/one").unwrap()["from_account"],
+            1
+        );
+        assert_eq!(count_lines(&user_log), 3);
+        assert_eq!(
+            transport.read_repository("org/one").unwrap()["from_account"],
+            1
+        );
+        assert_eq!(count_lines(&user_log), 3);
+
+        // Rotating the credential key with the same secret also forces a live check.
+        {
+            let mut cache = transport.lock_verified_login();
+            let entry = cache.as_mut().expect("cache entry should exist");
+            entry.credential_key = "previous-credential-key".to_owned();
+        }
+        assert_eq!(
+            transport.read_repository("org/one").unwrap()["from_account"],
+            1
+        );
+        assert_eq!(count_lines(&user_log), 4);
+
+        // Disconnecting invalidates the cache.
+        transport.disconnect_account(&mut store).unwrap();
+        assert!(transport.lock_verified_login().is_none());
+        let reconnected_key = store.prepare_account_credential(&account).unwrap();
+        credentials.set(&reconnected_key, "fixture-1").unwrap();
+        store.activate_account(&account).unwrap();
+        assert_eq!(
+            transport.read_repository("org/one").unwrap()["from_account"],
+            1
+        );
+        assert_eq!(count_lines(&user_log), 5);
+
+        // A downstream HTTP 401 clears the cache so the next call re-verifies.
+        let graphql_401 = root.join("graphql-401");
+        fs::write(&graphql_401, "1").unwrap();
+        assert!(transport.execute("query { viewer { login } }").is_err());
+        assert!(transport.lock_verified_login().is_none());
+        fs::remove_file(&graphql_401).unwrap();
+        assert!(transport.execute("query { viewer { login } }").is_ok());
+        assert_eq!(count_lines(&user_log), 6);
+
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_login_verification_is_charged_to_rate_budget_only_on_cache_miss() {
+        let root = std::env::temp_dir().join(format!("sup-gh-login-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("fake-gh");
+        write_counting_fake_gh(&executable);
+        let user_log = root.join("user-calls.log");
+
+        let profile = Profile::new(&root, "work").unwrap();
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let account = AccountId::new("github", "github.com", "1").unwrap();
+        let credentials = Arc::new(MemoryCredentials::default());
+        let key = store.prepare_account_credential(&account).unwrap();
+        credentials.set(&key, "fixture-1").unwrap();
+        store.activate_account(&account).unwrap();
+        store.bind_repository("org/one", &account).unwrap();
+
+        let mut transport = GhCliTransport::new(profile, account).unwrap();
+        transport.executable = executable;
+        transport.credentials = credentials;
+
+        let mut connector = GitHubConnector::new(transport, RateBudget::default_at(0));
+
+        // Cache miss: 1 point for live `user` verification + 1 point for GraphQL query = 2.
+        assert_eq!(
+            connector.fetch_open_changes("org", "one", 1_000).kind(),
+            "empty"
+        );
+        assert_eq!(count_lines(&user_log), 1);
+        assert_eq!(connector.budget.spent(), 2);
+
+        // Cache hit: 0 verification cost + 1 point for GraphQL query = 3 total.
+        assert_eq!(
+            connector.fetch_open_changes("org", "one", 2_000).kind(),
+            "empty"
+        );
+        assert_eq!(count_lines(&user_log), 1);
+        assert_eq!(connector.budget.spent(), 3);
+
+        // After TTL expiry: 1 point for live `user` verification + 1 point for GraphQL query = 5 total.
+        {
+            let mut cache = connector.transport.lock_verified_login();
+            let entry = cache.as_mut().expect("cache entry should exist");
+            entry.expires_at = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+        }
+        assert_eq!(
+            connector.fetch_open_changes("org", "one", 3_000).kind(),
+            "empty"
+        );
+        assert_eq!(count_lines(&user_log), 2);
+        assert_eq!(connector.budget.spent(), 5);
+
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

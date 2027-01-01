@@ -177,6 +177,7 @@ impl GhCliActionsTransport {
             .output()
             .map_err(|err| TransportError::Failed(format!("gh api GET failed: {err}")))?;
         if !output.status.success() {
+            self.transport.clear_verified_login();
             return Err(TransportError::Failed(format!(
                 "gh api GET {endpoint} exited with {}",
                 output.status
@@ -224,6 +225,7 @@ impl GhCliActionsTransport {
         }
         let (status, stdout) = dispatch.wait_for_child(child)?;
         if !status.success() {
+            self.transport.clear_verified_login();
             return Err(TransportError::Failed(format!(
                 "gh api POST {endpoint} exited with {status}"
             )));

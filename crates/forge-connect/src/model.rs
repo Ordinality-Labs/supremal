@@ -576,6 +576,16 @@ impl RateBudget {
         self.remote_limit = Some(snapshot.limit);
     }
 
+    /// Record local API cost spent outside a GraphQL `rateLimit` payload
+    /// (such as a live `GET /user` login verification call).
+    pub fn record_cost(&mut self, cost: u32, now_ms: i64) {
+        if cost == 0 {
+            return;
+        }
+        self.maybe_reset_window(now_ms);
+        self.spent = self.spent.saturating_add(cost);
+    }
+
     /// Record a terminal remote rate-limit response (when no full `rateLimit`
     /// cost payload was returned) so subsequent requests stay gated until
     /// `reset_at` passes.
@@ -714,6 +724,12 @@ pub trait GraphQlTransport {
 
     fn authorize_repository(&self, _owner: &str, _repo: &str) -> Result<(), TransportError> {
         Ok(())
+    }
+
+    /// Return and clear any live login-verification API cost incurred by the
+    /// transport since the previous drain.
+    fn take_verification_cost(&mut self) -> u32 {
+        0
     }
 
     fn execute(&mut self, query: &str) -> Result<String, TransportError>;

@@ -284,7 +284,11 @@ impl GhCliActionTransport {
         if paginate {
             command.args(["--paginate", "--slurp"]);
         }
-        gh_response(spawn(&mut command)?)
+        let result = gh_response(spawn(&mut command)?);
+        if result.is_err() {
+            self.transport.clear_verified_login();
+        }
+        result
     }
 
     fn command(&self, method: &str, endpoint: &str) -> Result<Command, TransportError> {
@@ -359,7 +363,11 @@ impl ActionTransport for GhCliActionTransport {
         command.args(["--raw-field", &format!("labels[]={}", preview.effect)]);
         let child = dispatch.start(|| spawn(&mut command))?;
         let (status, stdout) = dispatch.wait_for_child(child)?;
-        let result = parse_response(status, &stdout)?;
+        let result = parse_response(status, &stdout).inspect_err(|_| {
+            if !status.success() {
+                self.transport.clear_verified_login();
+            }
+        })?;
         let labels = result
             .as_array()
             .ok_or_else(|| failed("invalid GitHub labels response"))?;
