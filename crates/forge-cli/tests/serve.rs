@@ -54,6 +54,7 @@ fn serve_and_cli_json_agree_including_store_doctor_warnings() {
         ("report/landing", &["report", "landing"][..]),
     ] {
         let cli = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .current_dir(&root)
             .env("SUP_STORE_PATH", &path)
             .args(args)
             .arg("--json")

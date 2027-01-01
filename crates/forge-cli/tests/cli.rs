@@ -13,6 +13,23 @@ fn run(args: &[&str]) -> Output {
         .expect("run sup")
 }
 
+fn with_non_repo_dir<T>(name: &str, f: impl FnOnce(&std::path::Path) -> T) -> T {
+    let dir = std::env::temp_dir().join(format!("sup-cli-nonrepo-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp non-repo dir");
+    let result = f(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn run_in(dir: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run sup")
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn profile_fetch_upgrades_schema_nine_before_reading_the_credential() {
@@ -662,26 +679,31 @@ fn why_html_export_cannot_overwrite_the_replay() {
 
 #[test]
 fn flags_are_only_accepted_by_their_commands() {
-    for (args, message) in [
-        (
-            ["trunk", "--limit", "1"],
-            "--limit is only supported by next",
-        ),
-        (
-            ["next", "--fail-on", "broken"],
-            "--fail-on is only supported by trunk",
-        ),
-    ] {
-        let out = run(&args);
-        assert_eq!(out.status.code(), Some(64));
-        assert!(out.stdout.is_empty());
-        assert_eq!(String::from_utf8(out.stderr).unwrap().trim(), message);
-    }
-    assert_eq!(run(&["next", "--limit", "1"]).status.code(), Some(0));
-    assert_eq!(
-        run(&["trunk", "--fail-on", "broken"]).status.code(),
-        Some(0)
-    );
+    with_non_repo_dir("flags", |dir| {
+        for (args, message) in [
+            (
+                ["trunk", "--limit", "1"],
+                "--limit is only supported by next",
+            ),
+            (
+                ["next", "--fail-on", "broken"],
+                "--fail-on is only supported by trunk",
+            ),
+        ] {
+            let out = run_in(dir, &args);
+            assert_eq!(out.status.code(), Some(64));
+            assert!(out.stdout.is_empty());
+            assert_eq!(String::from_utf8(out.stderr).unwrap().trim(), message);
+        }
+        assert_eq!(
+            run_in(dir, &["next", "--limit", "1"]).status.code(),
+            Some(0)
+        );
+        assert_eq!(
+            run_in(dir, &["trunk", "--fail-on", "broken"]).status.code(),
+            Some(0)
+        );
+    });
 }
 
 #[test]
@@ -811,15 +833,17 @@ fn suggest_order_rejects_bad_arguments_and_unreadable_or_invalid_input() {
 
 #[test]
 fn next_json_completes_under_200ms() {
-    let start = Instant::now();
-    let out = run(&["next", "--json"]);
-    let elapsed = start.elapsed();
-    assert_eq!(out.status.code(), Some(0));
-    assert!(
-        elapsed.as_millis() < 200,
-        "next --json took {}ms (budget 200ms)",
-        elapsed.as_millis()
-    );
+    with_non_repo_dir("next-latency", |dir| {
+        let start = Instant::now();
+        let out = run_in(dir, &["next", "--json"]);
+        let elapsed = start.elapsed();
+        assert_eq!(out.status.code(), Some(0));
+        assert!(
+            elapsed.as_millis() < 200,
+            "next --json took {}ms (budget 200ms)",
+            elapsed.as_millis()
+        );
+    });
 }
 
 const NEXT_SCHEMA_JSON: &str = include_str!("../../../docs/schemas/next.schema.json");
@@ -1052,13 +1076,15 @@ fn decision_to_json(
 
 #[test]
 fn next_json_empty_output_validates_against_next_schema() {
-    let schema = load_next_schema();
-    let out = run(&["next", "--json"]);
-    assert_eq!(out.status.code(), Some(0));
-    let payload: serde_json::Value =
-        serde_json::from_slice(&out.stdout).expect("parse next --json output");
-    validate_against_schema(&schema, &schema, &payload, "$")
-        .expect("empty next --json output must satisfy next.schema.json");
+    with_non_repo_dir("next-schema", |dir| {
+        let schema = load_next_schema();
+        let out = run_in(dir, &["next", "--json"]);
+        assert_eq!(out.status.code(), Some(0));
+        let payload: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse next --json output");
+        validate_against_schema(&schema, &schema, &payload, "$")
+            .expect("empty next --json output must satisfy next.schema.json");
+    });
 }
 
 #[test]
@@ -1294,23 +1320,25 @@ fn next_schema_rejects_malformed_or_incomplete_decision_items() {
 
 #[test]
 fn rehearse_without_observations_emits_v1_envelope_and_exits_0() {
-    let text = run(&["rehearse"]);
-    assert_eq!(text.status.code(), Some(0));
-    let stdout = String::from_utf8(text.stdout).unwrap();
-    assert!(stdout.contains("Advisory only."));
-    assert!(stdout.contains("No rehearsal observations available."));
+    with_non_repo_dir("rehearse-empty", |dir| {
+        let text = run_in(dir, &["rehearse"]);
+        assert_eq!(text.status.code(), Some(0));
+        let stdout = String::from_utf8(text.stdout).unwrap();
+        assert!(stdout.contains("Advisory only."));
+        assert!(stdout.contains("No rehearsal observations available."));
 
-    let json = run(&["rehearse", "--json"]);
-    assert_eq!(json.status.code(), Some(0));
-    let body: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
-    assert_eq!(body["schema"], "ordinality.forge.v1");
-    assert_eq!(body["command"], "rehearse");
-    assert_eq!(body["ok"], true);
-    assert_eq!(body["data"]["advisory"], true);
-    assert_eq!(body["data"]["incomplete"], false);
-    assert_eq!(body["data"]["independent"], serde_json::json!([]));
-    assert_eq!(body["data"]["ordered"], serde_json::json!([]));
-    assert_eq!(body["data"]["unrehearsed"], serde_json::json!([]));
+        let json = run_in(dir, &["rehearse", "--json"]);
+        assert_eq!(json.status.code(), Some(0));
+        let body: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert_eq!(body["schema"], "ordinality.forge.v1");
+        assert_eq!(body["command"], "rehearse");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["data"]["advisory"], true);
+        assert_eq!(body["data"]["incomplete"], false);
+        assert_eq!(body["data"]["independent"], serde_json::json!([]));
+        assert_eq!(body["data"]["ordered"], serde_json::json!([]));
+        assert_eq!(body["data"]["unrehearsed"], serde_json::json!([]));
+    });
 }
 
 #[test]

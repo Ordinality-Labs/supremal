@@ -474,3 +474,132 @@ fn rehearsal_distinguishes_clean_incomplete_and_errors() {
     }
     run(&repo.0.join("absent"), "rehearse", &[], 74);
 }
+
+fn run_in_dir(dir: &Path, args: &[&str], exit_code: i32) -> Output {
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(exit_code),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+#[test]
+fn bare_rehearse_and_next_auto_detect_local_git_repository() {
+    let repo = Repo::new();
+    repo.branch("branch-a", "a\n");
+    repo.branch("branch-b", "b\n");
+
+    let rehearse_json = json(
+        &run_in_dir(&repo.0, &["rehearse", "--json"], 0),
+        "rehearse",
+        true,
+    );
+    assert_eq!(rehearse_json["status"], "conflicts");
+    assert_eq!(rehearse_json["coverage"]["heads_checked"], 2);
+    assert_eq!(rehearse_json["pairs"][0]["conflict_paths"][0], "path.txt");
+
+    let rehearse_text = String::from_utf8(run_in_dir(&repo.0, &["rehearse"], 0).stdout).unwrap();
+    assert!(rehearse_text.contains("Rehearsal: conflicts"));
+    assert!(rehearse_text.contains("path.txt"));
+
+    let next_json = json(&run_in_dir(&repo.0, &["next", "--json"], 0), "next", true);
+    assert_eq!(next_json["total"], 2);
+    assert_eq!(next_json["shown"], 2);
+    assert_eq!(next_json["items"][0]["reason_code"], "queued_or_running");
+    assert_eq!(
+        next_json["items"][1]["reason_code"],
+        "queued_sibling_conflict"
+    );
+
+    let next_text = String::from_utf8(run_in_dir(&repo.0, &["next"], 0).stdout).unwrap();
+    assert!(next_text.contains("Will conflict with a change ahead of it."));
+
+    // Subdirectory inside a Git repository is also auto-detected.
+    let subdir = repo.0.join("sub/nested");
+    fs::create_dir_all(&subdir).unwrap();
+    let subdir_rehearse = json(
+        &run_in_dir(&subdir, &["rehearse", "--json"], 0),
+        "rehearse",
+        true,
+    );
+    assert_eq!(subdir_rehearse["status"], "conflicts");
+    let subdir_next = json(&run_in_dir(&subdir, &["next", "--json"], 0), "next", true);
+    assert_eq!(subdir_next["total"], 2);
+
+    // Explicit live rehearsal flags on `next` dispatch without requiring `--head`.
+    let trunk_next = json(
+        &run_in_dir(&repo.0, &["next", "--trunk", "main", "--json"], 0),
+        "next",
+        true,
+    );
+    assert_eq!(trunk_next["total"], 2);
+    let repo_next = json(&repo.run("next", &["--json"], 0), "next", true);
+    assert_eq!(repo_next["total"], 2);
+
+    // Mixing `--input` with live rehearsal flags is rejected with usage error.
+    let mixed = run_in_dir(
+        &repo.0,
+        &["rehearse", "--input", "file.json", "--repo", "."],
+        64,
+    );
+    assert!(
+        String::from_utf8(mixed.stderr)
+            .unwrap()
+            .contains("Usage: sup rehearse")
+    );
+}
+
+#[test]
+fn bare_rehearse_and_next_report_clean_on_non_conflicting_branches() {
+    let repo = repo_with_clean_git_pair();
+
+    let rehearse_json = json(
+        &run_in_dir(&repo.0, &["rehearse", "--json"], 0),
+        "rehearse",
+        true,
+    );
+    assert_eq!(rehearse_json["status"], "clean_text_merge");
+    assert_eq!(rehearse_json["coverage"]["heads_checked"], 2);
+
+    let rehearse_text = String::from_utf8(run_in_dir(&repo.0, &["rehearse"], 0).stdout).unwrap();
+    assert!(rehearse_text.contains("Rehearsal: clean text merge"));
+
+    let next_json = json(&run_in_dir(&repo.0, &["next", "--json"], 0), "next", true);
+    assert_eq!(next_json["total"], 2);
+    assert_eq!(next_json["items"][0]["reason_code"], "queued_or_running");
+    assert_eq!(next_json["items"][1]["reason_code"], "queued_or_running");
+}
+
+#[test]
+fn bare_next_inside_repo_emits_startup_pause_warning_only_once() {
+    let repo = Repo::new();
+    repo.branch("first", "first\n");
+    let db = repo.0.join("pause.db");
+    let mut store = forge_store::SqliteStore::open(&db).unwrap();
+    store
+        .record_queue_pause("owner/repo", "incident", 100)
+        .unwrap();
+    drop(store);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_STORE_PATH", &db)
+        .current_dir(&repo.0)
+        .args(["next", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.matches("WARNING: owner/repo").count(),
+        1,
+        "expected exactly one startup pause warning, got: {stderr}"
+    );
+}

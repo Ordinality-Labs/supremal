@@ -1,4 +1,5 @@
 use std::env;
+use std::path::Path;
 use std::process::ExitCode;
 
 use forge_server::views::{self, redact_secrets};
@@ -130,9 +131,13 @@ fn main() -> ExitCode {
     if command == "ui" {
         return web::run(rest);
     }
-    if (command == "rehearse" && rest.iter().any(|arg| is_git_rehearsal_arg(arg)))
-        || (command == "next" && rest.iter().any(|arg| arg == "--head"))
-    {
+    if command == "rehearse" && rest.iter().any(|arg| is_git_rehearsal_arg(arg)) {
+        if rest.iter().any(|arg| arg == "--input") {
+            return rehearse::usage();
+        }
+        return rehearsal::run(command, rest);
+    }
+    if command == "next" && rest.iter().any(|arg| is_next_rehearsal_arg(arg)) {
         return rehearsal::run(command, rest);
     }
 
@@ -224,7 +229,7 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    if matches!(command, "init" | "trunk" | "next" | "incident")
+    if matches!(command, "init" | "trunk" | "incident")
         || (command == "why" && !positional.is_empty())
         || (command == "suggest" && positional == ["order"])
         || (command == "report" && positional == ["landing"])
@@ -235,12 +240,25 @@ fn main() -> ExitCode {
     match command {
         "init" => cmd_init(json),
         "trunk" => cmd_trunk(json, fail_on_broken),
-        "next" => cmd_next(json, limit),
+        "next" => {
+            if positional.is_empty() && rehearsal::is_local_repo(Path::new(".")) {
+                rehearsal::run("next", rest)
+            } else {
+                warn_on_startup_pause();
+                cmd_next(json, limit)
+            }
+        }
         "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
         "why" => cmd_why(json, &positional),
         "incident" => cmd_incident(json),
         "doctor" => cmd_doctor(json),
-        "rehearse" if positional.is_empty() => rehearse::run(json, input),
+        "rehearse" if positional.is_empty() => {
+            if input.is_none() && rehearsal::is_local_repo(Path::new(".")) {
+                rehearsal::run("rehearse", rest)
+            } else {
+                rehearse::run(json, input)
+            }
+        }
         "rehearse" => rehearse::usage(),
         "suggest" if positional == ["order"] => suggest::run(json, input),
         "suggest" => suggest::usage(),
@@ -266,6 +284,13 @@ fn is_git_rehearsal_arg(arg: &str) -> bool {
             | "--max-heads"
             | "--timeout-secs"
             | "--landing-order"
+    )
+}
+
+fn is_next_rehearsal_arg(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--repo" | "--trunk" | "--head" | "--db" | "--max-heads" | "--timeout-secs"
     )
 }
 

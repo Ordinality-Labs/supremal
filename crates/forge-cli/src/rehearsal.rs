@@ -90,6 +90,20 @@ impl<'a> Options<'a> {
     }
 }
 
+pub(crate) fn is_local_repo(path: &Path) -> bool {
+    is_local_repo_with_jj(path, &JujutsuAdapter::new())
+}
+
+fn is_local_repo_with_jj(path: &Path, jj: &JujutsuAdapter) -> bool {
+    if safe_git_command(Some(path), &["rev-parse", "--git-dir"], None, false)
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return true;
+    }
+    jj.workspace_root(path).is_ok_and(|root| root.is_some())
+}
+
 pub fn run(command: &str, args: &[String]) -> ExitCode {
     let options = match Options::parse(command, args) {
         Ok(options) => options,
@@ -1116,5 +1130,40 @@ mod tests {
             ExitCode::from(EXIT_INCOMPLETE)
         );
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn detects_git_worktree_subdir_bare_repo_and_standalone_jujutsu() {
+        let repo = Repo::new();
+        let nested = repo.0.join("nested/dir");
+        fs::create_dir_all(&nested).unwrap();
+        assert!(is_local_repo(&repo.0));
+        assert!(is_local_repo(&nested));
+
+        let bare = std::env::temp_dir().join(format!(
+            "sup-rehearse-bare-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&bare).unwrap();
+        Repo::git(&bare, &["init", "--bare"]);
+        assert!(is_local_repo(&bare));
+        let _ = fs::remove_dir_all(&bare);
+
+        let non_repo = std::env::temp_dir().join(format!(
+            "sup-rehearse-nonrepo-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&non_repo).unwrap();
+        assert!(!is_local_repo_with_jj(&non_repo, &jj("plain")));
+        let _ = fs::remove_dir_all(&non_repo);
+
+        let standalone = Repo::new();
+        standalone.pair();
+        let git = ".jj/repo/store/git";
+        Repo::git(&standalone.0, &["init", "--bare", git]);
+        fs::remove_dir_all(standalone.0.join(".git")).unwrap();
+        assert!(is_local_repo_with_jj(&standalone.0, &jj("standalone")));
     }
 }
