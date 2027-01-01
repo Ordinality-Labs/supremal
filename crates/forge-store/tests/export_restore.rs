@@ -562,3 +562,395 @@ fn scheduled_backups_retention_and_tested_restore_tracking() {
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&backups);
 }
+
+fn seed_runner_workload(root: &Path) {
+    use forge_core::routing::TrustClass;
+    use forge_core::runner::{
+        ChangeRequest, JobBudget, JobOutcome, JobResultSubmission, JobSpec, LogChunk, LogStream,
+        RunnerConstraints, RunnerRecord, RunnerStatus, TrunkPolicy, resolve_job_policy,
+    };
+
+    let db_path = root.join("supremal.db");
+    let mut store = SqliteStore::open(&db_path).unwrap();
+
+    let constraints = RunnerConstraints {
+        platform: "linux".into(),
+        arch: "x86_64".into(),
+        tools: vec!["cargo".into()],
+    };
+    let policy = TrunkPolicy {
+        checks: vec!["test".into()],
+        trust_class: TrustClass::Untrusted,
+        runner: constraints.clone(),
+        budget: JobBudget {
+            max_duration_secs: 60,
+            max_cost_micro_usd: 100,
+        },
+        secrets: Vec::new(),
+    };
+
+    // Register two runners: one approved, one pending.
+    store
+        .register_runner(RunnerRecord {
+            id: "runner-alpha".into(),
+            status: RunnerStatus::Pending,
+            trust_class: TrustClass::Untrusted,
+            capabilities: constraints.clone(),
+        })
+        .unwrap();
+    store.approve_runner("runner-alpha").unwrap();
+    store
+        .register_runner(RunnerRecord {
+            id: "runner-beta".into(),
+            status: RunnerStatus::Pending,
+            trust_class: TrustClass::Protected,
+            capabilities: constraints,
+        })
+        .unwrap();
+
+    // Enqueue two jobs, lease and complete the first with stdout + stderr logs.
+    let job_spec = |id: &str| JobSpec {
+        id: id.into(),
+        repository: "ordinality/supremal".into(),
+        publishes: false,
+        protected_approved: false,
+        policy: resolve_job_policy(&policy, &ChangeRequest::default(), false),
+    };
+    store.enqueue_runner_job(job_spec("job-1")).unwrap();
+    store.enqueue_runner_job(job_spec("job-2")).unwrap();
+
+    let lease = store
+        .lease_runner_job("runner-alpha", 1_000, 30_000)
+        .unwrap()
+        .unwrap()
+        .lease
+        .unwrap();
+    store
+        .append_runner_log(
+            (&lease).into(),
+            1_100,
+            &LogChunk {
+                stream: LogStream::Stdout,
+                text: "running cargo test\n".into(),
+            },
+        )
+        .unwrap();
+    store
+        .append_runner_log(
+            (&lease).into(),
+            1_200,
+            &LogChunk {
+                stream: LogStream::Stderr,
+                text: "warning: minor lint\n".into(),
+            },
+        )
+        .unwrap();
+    store
+        .submit_runner_result(
+            (&lease).into(),
+            1_300,
+            JobResultSubmission {
+                outcome: JobOutcome::Passed,
+                artifacts: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    // Record runner report deliveries (one delivered, one failed with last_error).
+    store
+        .start_runner_delivery("stream-1", 1, "payload-1")
+        .unwrap();
+    store.finish_runner_delivery("stream-1", 1, None).unwrap();
+    store
+        .start_runner_delivery("stream-2", 1, "payload-2")
+        .unwrap();
+    store
+        .finish_runner_delivery("stream-2", 1, Some("timeout"))
+        .unwrap();
+}
+
+#[test]
+fn runner_tables_round_trip_through_export_restore_and_scheduled_backup() {
+    use forge_core::runner::{JobOutcome, JobStatus, RunnerStatus};
+
+    let src = temp_dir("runner-roundtrip-src");
+    let bundle = temp_dir("runner-roundtrip-bundle");
+    let dst = temp_dir("runner-roundtrip-dst");
+    let backups = temp_dir("runner-roundtrip-backups");
+
+    seed_runner_workload(&src);
+    let source = ExportSource::from_data_root(&src);
+
+    let live_inventory = compute_inventory(&source).unwrap();
+    assert_eq!(live_inventory.tables["runners"], 2);
+    assert_eq!(live_inventory.tables["runner_jobs"], 2);
+    assert_eq!(live_inventory.tables["runner_job_logs"], 2);
+    assert_eq!(live_inventory.tables["runner_report_deliveries"], 2);
+
+    let manifest = export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_050_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(manifest.counts, live_inventory);
+    for table in [
+        "runners",
+        "runner_jobs",
+        "runner_job_logs",
+        "runner_report_deliveries",
+    ] {
+        let rel = format!("records/{table}.jsonl");
+        assert!(
+            manifest.parts.iter().any(|p| p.path == rel),
+            "expected manifest to include {rel}"
+        );
+    }
+
+    let verified = verify_bundle(&bundle).unwrap();
+    assert_eq!(verified.counts, live_inventory);
+
+    let report = restore_bundle(&bundle, &dst).unwrap();
+    assert!(report.inventory_matched);
+    assert_eq!(report.inventory, live_inventory);
+
+    // Verify every restored runner row, foreign key, primary key, and log chunk.
+    let restored = SqliteStore::open_readonly(dst.join("supremal.db")).unwrap();
+    let runners = restored.list_runners().unwrap();
+    assert_eq!(runners.len(), 2);
+    assert_eq!(runners[0].id, "runner-alpha");
+    assert_eq!(runners[0].status, RunnerStatus::Approved);
+    assert_eq!(runners[1].id, "runner-beta");
+    assert_eq!(runners[1].status, RunnerStatus::Pending);
+
+    let jobs = restored.list_runner_jobs().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].spec.id, "job-1");
+    assert_eq!(jobs[0].status, JobStatus::Completed);
+    assert_eq!(jobs[0].current_fence, 1);
+    assert_eq!(
+        jobs[0].result.as_ref().map(|r| r.outcome),
+        Some(JobOutcome::Passed)
+    );
+    assert_eq!(jobs[1].spec.id, "job-2");
+    assert_eq!(jobs[1].status, JobStatus::Queued);
+
+    let src_conn = rusqlite::Connection::open(src.join("supremal.db")).unwrap();
+    let dst_conn = rusqlite::Connection::open(dst.join("supremal.db")).unwrap();
+
+    let logs: Vec<(i64, String, i64, String, String)> = dst_conn
+        .prepare("SELECT seq, job_id, fence, stream, text FROM runner_job_logs ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(logs.len(), 2);
+    assert_eq!(logs[0].1, "job-1");
+    assert_eq!(logs[0].2, 1);
+    assert_eq!(logs[0].3, "stdout");
+    assert_eq!(logs[0].4, "running cargo test\n");
+    assert_eq!(logs[1].1, "job-1");
+    assert_eq!(logs[1].2, 1);
+    assert_eq!(logs[1].3, "stderr");
+    assert_eq!(logs[1].4, "warning: minor lint\n");
+
+    let d1 = restored
+        .latest_runner_delivery("stream-1")
+        .unwrap()
+        .expect("stream-1 delivery present");
+    assert!(d1.delivered);
+    assert_eq!(d1.payload_id, "payload-1");
+    assert_eq!(d1.last_error, None);
+
+    let d2 = restored
+        .latest_runner_delivery("stream-2")
+        .unwrap()
+        .expect("stream-2 delivery present");
+    assert!(!d2.delivered);
+    assert_eq!(d2.payload_id, "payload-2");
+    assert_eq!(d2.last_error.as_deref(), Some("timeout"));
+
+    // Verify exact primary key / seq preservation on runner_jobs and runner_job_logs.
+    let src_job_seqs: Vec<(i64, String)> = src_conn
+        .prepare("SELECT seq, id FROM runner_jobs ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let dst_job_seqs: Vec<(i64, String)> = dst_conn
+        .prepare("SELECT seq, id FROM runner_jobs ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(src_job_seqs, dst_job_seqs);
+    drop((restored, src_conn, dst_conn));
+
+    // Scheduled backup and test_restore_backup must report exact counts for all 4 runner tables.
+    configure_backup_schedule(&src, 3600, &backups, Some(2), 1_700_000_000_000).unwrap();
+    let run = run_scheduled_backup(&source, 1_700_000_000_000, false, None).unwrap();
+    assert!(run.ran);
+    let backup_manifest = run.manifest.expect("backup manifest");
+    assert_eq!(backup_manifest.counts.tables["runners"], 2);
+    assert_eq!(backup_manifest.counts.tables["runner_jobs"], 2);
+    assert_eq!(backup_manifest.counts.tables["runner_job_logs"], 2);
+    assert_eq!(backup_manifest.counts.tables["runner_report_deliveries"], 2);
+
+    let tested = test_restore_backup(&src, None, 1_700_000_100_000).unwrap();
+    assert!(tested.ok, "test_restore_backup failed: {:?}", tested.error);
+    let tested_inv = tested.inventory.expect("tested restore inventory");
+    assert_eq!(tested_inv.tables["runners"], 2);
+    assert_eq!(tested_inv.tables["runner_jobs"], 2);
+    assert_eq!(tested_inv.tables["runner_job_logs"], 2);
+    assert_eq!(tested_inv.tables["runner_report_deliveries"], 2);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&dst);
+    let _ = fs::remove_dir_all(&backups);
+}
+
+#[test]
+fn export_rejects_unmapped_synthetic_sqlite_table() {
+    let src = temp_dir("unmapped-table-src");
+    let bundle = temp_dir("unmapped-table-bundle");
+
+    let db_path = src.join("supremal.db");
+    let store = SqliteStore::open(&db_path).unwrap();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch("CREATE TABLE future_unmapped_table (id TEXT PRIMARY KEY);")
+        .unwrap();
+    drop(conn);
+
+    let source = ExportSource::from_data_root(&src);
+    let err = export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_000_000,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("future_unmapped_table"),
+        "expected error to name future_unmapped_table, got: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+}
+
+#[test]
+fn pre_v18_and_pre_v19_bundles_verify_and_restore_cleanly() {
+    let src = temp_dir("legacy-compat-src");
+    let bundle_v17 = temp_dir("legacy-compat-v17");
+    let dst_v17 = temp_dir("legacy-compat-dst-v17");
+    let bundle_v18 = temp_dir("legacy-compat-v18");
+    let dst_v18 = temp_dir("legacy-compat-dst-v18");
+
+    let _ = seed_reference_workload(&src);
+    let source = ExportSource::from_data_root(&src);
+
+    // 1. Fixture bundle with schema_version = 17 (omitting v18..v23 tables).
+    let mut manifest_v17 = export_bundle(
+        &source,
+        &bundle_v17,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+    manifest_v17.schema_version = 17;
+    for table in [
+        "runners",
+        "runner_jobs",
+        "runner_job_logs",
+        "runner_report_deliveries",
+        "rate_budgets",
+        "repo_refs",
+        "push_records",
+        "push_record_refs",
+        "push_outbox",
+        "repository_mirrors",
+        "mirror_retained_commits",
+        "mirror_remote_refs",
+        "hosted_repos",
+        "hosted_repo_redirects",
+    ] {
+        let rel = format!("records/{table}.jsonl");
+        manifest_v17.parts.retain(|p| p.path != rel);
+        manifest_v17.counts.tables.remove(table);
+        fs::remove_file(bundle_v17.join(&rel)).unwrap();
+    }
+    fs::write(
+        bundle_v17.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest_v17.to_json_value()).unwrap(),
+    )
+    .unwrap();
+
+    let verified_v17 = verify_bundle(&bundle_v17).unwrap();
+    assert_eq!(verified_v17.schema_version, 17);
+    let report_v17 = restore_bundle(&bundle_v17, &dst_v17).unwrap();
+    assert!(report_v17.inventory_matched);
+    assert_eq!(report_v17.inventory.tables["runners"], 0);
+    assert_eq!(report_v17.inventory.tables["runner_jobs"], 0);
+    assert_eq!(report_v17.inventory.tables["runner_job_logs"], 0);
+    assert_eq!(report_v17.inventory.tables["runner_report_deliveries"], 0);
+    assert_eq!(report_v17.inventory.tables["observations"], 1);
+
+    // 2. Fixture bundle with schema_version = 18 (has v18 runner tables, omits v19..v23 tables).
+    let mut manifest_v18 = export_bundle(
+        &source,
+        &bundle_v18,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+    manifest_v18.schema_version = 18;
+    for table in [
+        "runner_report_deliveries",
+        "rate_budgets",
+        "repo_refs",
+        "push_records",
+        "push_record_refs",
+        "push_outbox",
+        "repository_mirrors",
+        "mirror_retained_commits",
+        "mirror_remote_refs",
+        "hosted_repos",
+        "hosted_repo_redirects",
+    ] {
+        let rel = format!("records/{table}.jsonl");
+        manifest_v18.parts.retain(|p| p.path != rel);
+        manifest_v18.counts.tables.remove(table);
+        fs::remove_file(bundle_v18.join(&rel)).unwrap();
+    }
+    fs::write(
+        bundle_v18.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest_v18.to_json_value()).unwrap(),
+    )
+    .unwrap();
+
+    let verified_v18 = verify_bundle(&bundle_v18).unwrap();
+    assert_eq!(verified_v18.schema_version, 18);
+    let report_v18 = restore_bundle(&bundle_v18, &dst_v18).unwrap();
+    assert!(report_v18.inventory_matched);
+    assert_eq!(report_v18.inventory.tables["runner_report_deliveries"], 0);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle_v17);
+    let _ = fs::remove_dir_all(&dst_v17);
+    let _ = fs::remove_dir_all(&bundle_v18);
+    let _ = fs::remove_dir_all(&dst_v18);
+}
