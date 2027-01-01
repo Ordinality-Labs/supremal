@@ -71,6 +71,7 @@ fn loopback_serves_assets_and_views() {
     let server = WebServer::bind(0, &views).unwrap();
     let address = server.listener.local_addr().unwrap();
     assert_eq!(address.ip(), Ipv4Addr::LOCALHOST);
+    let views_body = server.assemble_views();
     let paths = [
         ("/", "text/html; charset=utf-8", INDEX),
         ("/index.html", "text/html; charset=utf-8", INDEX),
@@ -82,7 +83,7 @@ fn loopback_serves_assets_and_views() {
         ("/api/v1/views/trunk", "application/json", &server.trunk),
         ("/api/v1/views/reviews", "application/json", "null"),
         ("/api/diff", "application/json", "null"),
-        ("/api/views", "application/json", &server.views),
+        ("/api/views", "application/json", &views_body),
         ("/nonexistent", TEXT, "Not found."),
     ];
     for (path, content_type, body) in paths {
@@ -119,10 +120,22 @@ fn review_diff_round_trips_and_uses_the_same_authenticated_views_and_csp() {
     assert_eq!(parsed.to_json(), view);
     let server = WebServer::bind(0, &parsed).unwrap();
     let headers = format!("Authorization: Bearer {}\r\n", server.session_token());
+    let expected_index = json!({
+        "base_rev": "trunk",
+        "head_rev": "head",
+        "compared_against_rev": "reviewed",
+        "trunk_changes_removed": true,
+        "files": [{"path": "<svg onload=alert(1)>"}],
+        "comments": [],
+        "next_cursor": null,
+        "has_more": false,
+    });
+    let expected_file = json!({ "hunks": [] });
     for (path, expected) in [
         ("/api/views", &view),
         ("/api/diff", &diff),
-        ("/api/v1/views/reviews", &diff),
+        ("/api/v1/views/reviews", &expected_index),
+        ("/api/v1/views/reviews/files/0", &expected_file),
     ] {
         assert!(request(&server, path, "").starts_with("HTTP/1.1 401 Unauthorized\r\n"));
         let response = request(&server, path, &headers);
@@ -307,7 +320,7 @@ fn rejects_other_hosts_and_origins_and_non_read_requests() {
             .route(&format!(
                 "GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n{auth}"
             ))
-            .0,
+            .status,
         "200 OK"
     );
     for headers in [
@@ -326,7 +339,7 @@ fn rejects_other_hosts_and_origins_and_non_read_requests() {
     assert_eq!(
         server
             .route(&format!("POST / HTTP/1.1\r\nHost: {host}\r\n{auth}"))
-            .0,
+            .status,
         "405 Method Not Allowed"
     );
     assert_eq!(server.route("MALFORMED"), BAD_REQUEST);
@@ -342,7 +355,7 @@ fn port_80_accepts_default_port_forms_only_for_matching_loopback_hosts() {
             .route(&format!(
                 "GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n{auth}"
             ))
-            .0
+            .status
     };
     for (bare, explicit) in [
         ("127.0.0.1", "127.0.0.1:80"),
@@ -449,4 +462,238 @@ fn builds_and_serializes_200_rows_under_budget() {
         p95 < Duration::from_secs(1),
         "200-row build and serialization p95: {p95:?}"
     );
+}
+
+fn extract_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+#[test]
+fn review_index_omits_details_and_file_endpoint_serves_them_with_security_checks() {
+    let secret = concat!("ghp_", "seededPerFileDetailCred0123456789");
+    let mut view = snapshot();
+    view["diff"] = json!({
+        "base_rev": "base",
+        "head_rev": "head",
+        "total_files": 2,
+        "total_additions": 3,
+        "total_deletions": 1,
+        "files": [
+            {
+                "path": "src/lib.rs",
+                "old_path": null,
+                "change_kind": "modified",
+                "file_kind": "text",
+                "derived_rule": null,
+                "collapsed_by_default": false,
+                "additions": 3,
+                "deletions": 1,
+                "byte_size": 120,
+                "truncated": false,
+                "truncation_reason": null,
+                "hunks": [{"header": "@@ -1 +1 @@", "lines": [{"kind": "added", "text": secret}]}],
+                "image_old": null,
+                "image_new": null
+            },
+            {
+                "path": "logo.png",
+                "old_path": null,
+                "change_kind": "added",
+                "file_kind": "image",
+                "derived_rule": "regenerate",
+                "collapsed_by_default": true,
+                "additions": 0,
+                "deletions": 0,
+                "byte_size": 68,
+                "truncated": false,
+                "truncation_reason": null,
+                "hunks": [],
+                "image_old": null,
+                "image_new": {"mime": "image/png", "byte_size": 68, "data_base64": "AAAA", "truncated": false}
+            }
+        ],
+        "comments": [{"author": "a", "body": "check"}]
+    });
+    let parsed = Views::from_json(&view).unwrap();
+    let server = WebServer::bind(0, &parsed).unwrap();
+    let auth = format!("Authorization: Bearer {}\r\n", server.session_token());
+
+    let index_resp = request(&server, "/api/v1/views/reviews", &auth);
+    let (head, body) = index_resp.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(head.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+    assert!(!body.contains(secret));
+    let index: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(index["total_files"], 2);
+    assert_eq!(index["files"].as_array().unwrap().len(), 2);
+    for file in index["files"].as_array().unwrap() {
+        assert!(file.get("hunks").is_none());
+        assert!(file.get("image_old").is_none());
+        assert!(file.get("image_new").is_none());
+    }
+    assert_eq!(index["files"][0]["path"], "src/lib.rs");
+    assert_eq!(index["files"][1]["collapsed_by_default"], true);
+    assert_eq!(index["files"][1]["derived_rule"], "regenerate");
+
+    // Per-file detail endpoint returns redacted hunks and image payloads.
+    let file0 = request(&server, "/api/v1/views/reviews/files/0", &auth);
+    let (head0, body0) = file0.split_once("\r\n\r\n").unwrap();
+    assert!(head0.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(head0.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+    assert!(!body0.contains(secret));
+    let detail0: Value = serde_json::from_str(body0).unwrap();
+    assert_eq!(detail0["hunks"][0]["lines"][0]["text"], "[REDACTED]");
+    assert!(detail0.get("path").is_none());
+
+    let file1 = request(&server, "/api/v1/views/reviews/files/1", &auth);
+    let (_, body1) = file1.split_once("\r\n\r\n").unwrap();
+    let detail1: Value = serde_json::from_str(body1).unwrap();
+    assert_eq!(detail1["image_new"]["data_base64"], "AAAA");
+
+    // Out-of-range and malformed indices return 404.
+    for bad in [
+        "/api/v1/views/reviews/files/2",
+        "/api/v1/views/reviews/files/999",
+        "/api/v1/views/reviews/files/abc",
+        "/api/v1/views/reviews/files/-1",
+        "/api/v1/views/reviews/files/",
+    ] {
+        assert!(
+            request(&server, bad, &auth).starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{bad}"
+        );
+    }
+
+    // Security checks: 401 without auth, 403 for cross-origin / bad Origin.
+    assert!(
+        request(&server, "/api/v1/views/reviews/files/0", "")
+            .starts_with("HTTP/1.1 401 Unauthorized\r\n")
+    );
+    let cross_origin = format!("{auth}Origin: http://evil.invalid\r\n");
+    assert!(
+        request(&server, "/api/v1/views/reviews/files/0", &cross_origin)
+            .starts_with("HTTP/1.1 403 Forbidden\r\n")
+    );
+    let cross_site = format!("{auth}Sec-Fetch-Site: cross-site\r\n");
+    assert!(
+        request(&server, "/api/v1/views/reviews/files/0", &cross_site)
+            .starts_with("HTTP/1.1 403 Forbidden\r\n")
+    );
+}
+
+#[test]
+fn review_index_supports_cursor_pagination() {
+    let mut view = snapshot();
+    let files: Vec<Value> = (0..5)
+        .map(|i| json!({"path": format!("file-{i}.rs"), "hunks": []}))
+        .collect();
+    view["diff"] = json!({
+        "base_rev": "base",
+        "head_rev": "head",
+        "files": files,
+        "comments": [],
+    });
+    let server = WebServer::bind(0, &Views::from_json(&view).unwrap()).unwrap();
+    let auth = format!("Authorization: Bearer {}\r\n", server.session_token());
+
+    let page1_resp = request(&server, "/api/v1/views/reviews?limit=2", &auth);
+    let (_, body1) = page1_resp.split_once("\r\n\r\n").unwrap();
+    let page1: Value = serde_json::from_str(body1).unwrap();
+    assert_eq!(page1["files"].as_array().unwrap().len(), 2);
+    assert_eq!(page1["files"][0]["path"], "file-0.rs");
+    assert_eq!(page1["files"][1]["path"], "file-1.rs");
+    assert_eq!(page1["has_more"], true);
+    let cursor1 = page1["next_cursor"].as_str().unwrap();
+
+    let page2_resp = request(
+        &server,
+        &format!("/api/v1/views/reviews?limit=2&cursor={cursor1}"),
+        &auth,
+    );
+    let (_, body2) = page2_resp.split_once("\r\n\r\n").unwrap();
+    let page2: Value = serde_json::from_str(body2).unwrap();
+    assert_eq!(page2["files"].as_array().unwrap().len(), 2);
+    assert_eq!(page2["files"][0]["path"], "file-2.rs");
+    assert_eq!(page2["files"][1]["path"], "file-3.rs");
+    assert_eq!(page2["has_more"], true);
+    let cursor2 = page2["next_cursor"].as_str().unwrap();
+
+    let page3_resp = request(
+        &server,
+        &format!("/api/v1/views/reviews?limit=2&cursor={cursor2}"),
+        &auth,
+    );
+    let (_, body3) = page3_resp.split_once("\r\n\r\n").unwrap();
+    let page3: Value = serde_json::from_str(body3).unwrap();
+    assert_eq!(page3["files"].as_array().unwrap().len(), 1);
+    assert_eq!(page3["files"][0]["path"], "file-4.rs");
+    assert_eq!(page3["has_more"], false);
+    assert!(page3["next_cursor"].is_null());
+
+    for invalid in [
+        "/api/v1/views/reviews?limit=0",
+        "/api/v1/views/reviews?limit=501",
+        "/api/v1/views/reviews?cursor=xyz",
+        "/api/v1/views/reviews?unknown=1",
+    ] {
+        assert!(
+            request(&server, invalid, &auth).starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn view_endpoints_emit_deterministic_etags_and_return_304_on_if_none_match() {
+    let mut view = snapshot();
+    view["diff"] = json!({
+        "base_rev": "base",
+        "head_rev": "head",
+        "files": [{"path": "a.rs", "hunks": [{"header": "@@ -1 +1 @@", "lines": []}]}],
+        "comments": [],
+    });
+    let parsed = Views::from_json(&view).unwrap();
+    let server_a = WebServer::bind(0, &parsed).unwrap();
+    let server_b = WebServer::bind(0, &parsed).unwrap();
+    let auth_a = format!("Authorization: Bearer {}\r\n", server_a.session_token());
+    let auth_b = format!("Authorization: Bearer {}\r\n", server_b.session_token());
+
+    for path in [
+        "/api/v1/views/landing",
+        "/api/v1/views/trunk",
+        "/api/v1/views/reviews",
+        "/api/v1/views/reviews/files/0",
+        "/api/diff",
+        "/api/views",
+    ] {
+        let resp_a = request(&server_a, path, &auth_a);
+        let (head_a, _) = resp_a.split_once("\r\n\r\n").unwrap();
+        let etag_a = extract_header(head_a, "etag").expect("ETag header present");
+        assert!(etag_a.starts_with('"') && etag_a.ends_with('"'));
+        assert!(head_a.contains("\r\nCache-Control: no-store\r\n"));
+
+        let resp_b = request(&server_b, path, &auth_b);
+        let (head_b, _) = resp_b.split_once("\r\n\r\n").unwrap();
+        let etag_b = extract_header(head_b, "etag").expect("ETag header present");
+        assert_eq!(etag_a, etag_b, "ETag should be deterministic for {path}");
+
+        let cond_headers = format!("{auth_a}If-None-Match: {etag_a}\r\n");
+        let not_modified = request(&server_a, path, &cond_headers);
+        let (head_304, body_304) = not_modified.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head_304.starts_with("HTTP/1.1 304 Not Modified\r\n"),
+            "{path}"
+        );
+        assert!(body_304.is_empty(), "{path}");
+        assert_eq!(extract_header(head_304, "etag"), Some(etag_a));
+        assert!(head_304.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+        assert!(head_304.contains("\r\nCache-Control: no-store\r\n"));
+
+        let mismatch_headers = format!("{auth_a}If-None-Match: \"different\"\r\n");
+        let full = request(&server_a, path, &mismatch_headers);
+        assert!(full.starts_with("HTTP/1.1 200 OK\r\n"), "{path}");
+    }
 }

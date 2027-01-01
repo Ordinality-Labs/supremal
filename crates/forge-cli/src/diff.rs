@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
-const USAGE: &str = "Usage: sup diff --repo <PATH> --base <REV> --head <REV> [--since-base <REV> --since-head <REV>] [--mode unified|split] [--json]";
+const USAGE: &str = "Usage: sup diff --repo <PATH> --base <REV> --head <REV> [--since-base <REV> --since-head <REV>] [--mode unified|split] [--summary] [--json]";
 
 struct Options<'a> {
     repo: &'a Path,
@@ -19,18 +19,23 @@ struct Options<'a> {
     head: &'a str,
     since: Option<(&'a str, &'a str)>,
     mode: DiffMode,
+    summary: bool,
 }
 
 impl<'a> Options<'a> {
     fn parse(args: &'a [String]) -> Option<Self> {
         let (mut repo, mut base, mut head, mut since_base, mut since_head, mut mode) =
             (None, None, None, None, None, None);
-        let mut json = false;
+        let (mut json, mut summary) = (false, false);
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
             let slot = match arg {
                 "--json" if !json => {
                     json = true;
+                    continue;
+                }
+                "--summary" if !summary => {
+                    summary = true;
                     continue;
                 }
                 "--repo" => &mut repo,
@@ -62,6 +67,7 @@ impl<'a> Options<'a> {
                 Some("split") => DiffMode::Split,
                 _ => return None,
             },
+            summary,
         })
     }
 }
@@ -101,7 +107,7 @@ pub fn run(args: &[String]) -> ExitCode {
         emit_json(
             "diff",
             true,
-            &review_json(&review, options.mode).to_string(),
+            &review_json(&review, options.mode, options.summary).to_string(),
         );
     } else {
         print_summary(&review);
@@ -133,7 +139,7 @@ fn derived_name(rule: DerivedRuleKind) -> &'static str {
     }
 }
 
-fn review_json(review: &ReviewDiff, mode: DiffMode) -> Value {
+fn review_json(review: &ReviewDiff, mode: DiffMode, omit_collapsed_hunks: bool) -> Value {
     json!({
         "mode": mode_name(mode),
         "base_rev": review.base_rev,
@@ -143,12 +149,12 @@ fn review_json(review: &ReviewDiff, mode: DiffMode) -> Value {
         "total_files": review.total_files,
         "total_additions": review.total_additions,
         "total_deletions": review.total_deletions,
-        "files": review.files.iter().map(|file| file_json(file, mode)).collect::<Vec<_>>(),
+        "files": review.files.iter().map(|file| file_json(file, mode, omit_collapsed_hunks)).collect::<Vec<_>>(),
         "comments": [],
     })
 }
 
-fn file_json(file: &FileDiff, mode: DiffMode) -> Value {
+fn file_json(file: &FileDiff, mode: DiffMode, omit_collapsed_hunks: bool) -> Value {
     let (change, similarity) = match file.change_kind {
         FileChangeKind::Added => ("added", None),
         FileChangeKind::Deleted => ("deleted", None),
@@ -161,45 +167,51 @@ fn file_json(file: &FileDiff, mode: DiffMode) -> Value {
         FileKind::Binary => ("binary", None),
         FileKind::Image { mime } => ("image", Some(mime)),
     };
-    let hunks: Vec<_> = file
-        .hunks
-        .iter()
-        .map(|hunk| {
-            let mut value = json!({
-                "old_start": hunk.old_start, "old_count": hunk.old_count,
-                "new_start": hunk.new_start, "new_count": hunk.new_count,
-                "header": hunk.header,
-            });
-            match mode {
-                DiffMode::Unified => {
-                    value["lines"] = json!(hunk.lines.iter().map(line_json).collect::<Vec<_>>());
-                }
-                DiffMode::Split => {
-                    let rows = to_split_rows(hunk)
-                        .into_iter()
-                        .map(|row| {
-                            json!({
-                                "left": row.left.as_ref().map(line_json),
-                                "right": row.right.as_ref().map(line_json),
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    value["rows"] = json!(rows);
-                }
-            }
-            value
-        })
-        .collect();
-    json!({
+    let mut value = json!({
         "path": file.path, "old_path": file.old_path, "change_kind": change, "similarity": similarity,
         "file_kind": kind, "mime": mime,
         "derived_rule": file.derived_rule.map(derived_name),
         "collapsed_by_default": file.collapsed_by_default,
         "additions": file.additions, "deletions": file.deletions,
-        "hunks": hunks, "truncated": file.truncated, "truncation_reason": file.truncation_reason,
-        "image_old": file.image_old.as_ref().map(image_json), "image_new": file.image_new.as_ref().map(image_json),
+        "truncated": file.truncated, "truncation_reason": file.truncation_reason,
         "byte_size": file.byte_size,
-    })
+    });
+    if !(omit_collapsed_hunks && file.collapsed_by_default) {
+        let hunks: Vec<_> = file
+            .hunks
+            .iter()
+            .map(|hunk| {
+                let mut hunk_value = json!({
+                    "old_start": hunk.old_start, "old_count": hunk.old_count,
+                    "new_start": hunk.new_start, "new_count": hunk.new_count,
+                    "header": hunk.header,
+                });
+                match mode {
+                    DiffMode::Unified => {
+                        hunk_value["lines"] =
+                            json!(hunk.lines.iter().map(line_json).collect::<Vec<_>>());
+                    }
+                    DiffMode::Split => {
+                        let rows = to_split_rows(hunk)
+                            .into_iter()
+                            .map(|row| {
+                                json!({
+                                    "left": row.left.as_ref().map(line_json),
+                                    "right": row.right.as_ref().map(line_json),
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        hunk_value["rows"] = json!(rows);
+                    }
+                }
+                hunk_value
+            })
+            .collect();
+        value["hunks"] = json!(hunks);
+        value["image_old"] = json!(file.image_old.as_ref().map(image_json));
+        value["image_new"] = json!(file.image_new.as_ref().map(image_json));
+    }
+    value
 }
 
 fn line_json(line: &DiffLine) -> Value {

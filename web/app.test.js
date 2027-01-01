@@ -345,10 +345,39 @@ function keyboardFixture(t, views = { landing, trunk }) {
   document.querySelectorAll = selector => selector === '[role="tab"]' ? tabs : [];
   document.getElementById = id => elements.get(id) ?? null;
   document.createElement = () => new Element();
-  const fetch = async url => {
+  const etagByValue = new WeakMap();
+  let nextEtagId = 1;
+  const etagFor = value => {
+    if (value == null || typeof value !== "object") return `"v-null"`;
+    let tag = etagByValue.get(value);
+    if (!tag) {
+      tag = `"v-${nextEtagId++}"`;
+      etagByValue.set(value, tag);
+    }
+    return tag;
+  };
+  const fetch = async (url, options = {}) => {
     calls.push(url);
+    if (fail) return { status: 500, ok: false, headers: new Map(), json: async () => null };
+    const fileMatch = /^\/api\/v1\/views\/reviews\/files\/(\d+)$/.exec(url);
+    if (fileMatch) {
+      const index = Number(fileMatch[1]);
+      const detail = views.reviewFiles?.[index] ?? views.reviews?.files?.[index];
+      if (!detail) return { status: 404, ok: false, headers: new Map(), json: async () => null };
+      const payload = {};
+      for (const field of ["hunks", "image_old", "image_new"]) {
+        if (Object.hasOwn(detail, field)) payload[field] = structuredClone(detail[field]);
+      }
+      return { status: 200, ok: true, headers: new Map(), json: async () => payload };
+    }
     const key = url.startsWith("/api/repos?") ? "repositories" : url.split("/").at(-1);
-    return { ok: !fail, json: async () => structuredClone(views[key] ?? null) };
+    const value = views[key] ?? null;
+    const etag = key === "repositories" ? null : etagFor(value);
+    const headers = new Map(etag ? [["etag", etag]] : []);
+    if (etag && options?.headers?.["If-None-Match"] === etag) {
+      return { status: 304, ok: false, headers, json: async () => assert.fail("304 must not read JSON") };
+    }
+    return { status: 200, ok: true, headers, json: async () => structuredClone(value) };
   };
   for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine: true }, fetch })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -763,4 +792,88 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     t.diagnostic(`${name} DOM projection p95: ${p95.toFixed(1)} ms`);
     assert.ok(p95 < 1000);
   }
+});
+
+test("Reviews lazy-loads per-file details, defers collapsed derived files, caches by ETag, and avoids JSON.stringify on refresh", async t => {
+  const summaryFile = (path, extra = {}) => ({ path, file_kind: "text", additions: 1, deletions: 1, ...extra });
+  const views = {
+    landing,
+    trunk,
+    reviews: comparison([
+      summaryFile("first.rs"),
+      summaryFile("second.rs"),
+      summaryFile("generated.lock", { collapsed_by_default: true, derived_rule: "regenerate" }),
+    ]),
+    reviewFiles: [
+      { hunks: [{ header: "@@ -1 +1 @@", lines: [{ kind: "added", new_line: 1, text: "first line" }] }] },
+      { hunks: [{ header: "@@ -1 +1 @@", lines: [{ kind: "added", new_line: 1, text: "second line" }] }] },
+      { hunks: [{ header: "@@ -1 +1 @@", lines: [{ kind: "added", new_line: 1, text: "derived line" }] }] },
+    ],
+  };
+  const { get, key, settle, calls } = keyboardFixture(t, views);
+  const content = get("reviews-panel").querySelector(".content");
+  const root = { get children() { return content.children; }, className: "" };
+
+  // Spy on JSON.stringify to verify zero calls during Reviews load and refresh.
+  const originalStringify = JSON.stringify;
+  let stringifyCalls = 0;
+  JSON.stringify = (...args) => { stringifyCalls++; return originalStringify(...args); };
+  t.after(() => { JSON.stringify = originalStringify; });
+
+  key(get("landing-tab"), "3");
+  await settle();
+  await settle();
+  assert.deepEqual(calls.slice(1), ["/api/v1/views/reviews", "/api/v1/views/reviews/files/0"]);
+  assert.match(withClass(root, "diff-lines")[0].textContent, /first line/);
+
+  // Switch to file 1: fetches file 1 once.
+  const select = nodes(root, el => el.tagName === "select")[0];
+  select.value = "1";
+  select.onchange();
+  await settle();
+  assert.equal(calls.at(-1), "/api/v1/views/reviews/files/1");
+  assert.match(withClass(root, "diff-lines")[0].textContent, /second line/);
+
+  // Switch back to file 0: served from in-memory ETag cache without a new fetch.
+  const countBeforeCachedSwitch = calls.length;
+  select.value = "0";
+  select.onchange();
+  assert.equal(calls.length, countBeforeCachedSwitch);
+  assert.match(withClass(root, "diff-lines")[0].textContent, /first line/);
+
+  // Select collapsed derived file 2: must NOT fetch until Expand is clicked.
+  select.value = "2";
+  select.onchange();
+  await settle();
+  assert.equal(calls.length, countBeforeCachedSwitch);
+  assert.equal(withClass(root, "diff-lines").length, 0);
+
+  // Click Expand: fetches file 2, renders hunks, and preserves focus on Collapse button.
+  button(root, "Expand").onclick();
+  assert.equal(dom.activeElement, button(root, "Collapse"));
+  await settle();
+  assert.equal(calls.at(-1), "/api/v1/views/reviews/files/2");
+  assert.match(withClass(root, "diff-lines")[0].textContent, /derived line/);
+  assert.equal(dom.activeElement, button(root, "Collapse"));
+
+  // Refresh with unchanged ETag: gets 304, preserves view, and calls JSON.stringify 0 times.
+  const countBeforeRefresh = calls.length;
+  key(get("reviews-tab"), "r");
+  await settle();
+  assert.equal(calls.length, countBeforeRefresh + 1);
+  assert.equal(calls.at(-1), "/api/v1/views/reviews");
+  assert.equal(stringifyCalls, 0);
+  assert.match(withClass(root, "diff-lines")[0].textContent, /derived line/);
+
+  // Refresh with new ETag: invalidates detail cache and loads new file 0.
+  views.reviews = comparison([summaryFile("updated.rs")]);
+  views.reviewFiles = [
+    { hunks: [{ header: "@@ -1 +1 @@", lines: [{ kind: "added", new_line: 1, text: "updated line" }] }] },
+  ];
+  key(get("reviews-tab"), "r");
+  await settle();
+  await settle();
+  assert.equal(calls.at(-1), "/api/v1/views/reviews/files/0");
+  assert.match(withClass(root, "diff-lines")[0].textContent, /updated line/);
+  assert.equal(stringifyCalls, 0);
 });

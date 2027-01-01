@@ -290,7 +290,13 @@ function diffPath(file, format) {
   return { old: format(file.old_path), path: format(file.path), similarity: file.similarity ?? 0 };
 }
 
-function renderReviews(root, diff) {
+function hasInlineDetail(file) {
+  if (file.file_kind === "binary") return true;
+  if (file.file_kind === "image") return Object.hasOwn(file, "image_old") || Object.hasOwn(file, "image_new");
+  return Array.isArray(file.hunks);
+}
+
+function renderReviews(root, diff, options = {}) {
   root.replaceChildren();
   if (!diff) {
     node(root, "p", "muted", t("noReviewDiff"));
@@ -302,7 +308,9 @@ function renderReviews(root, diff) {
     node(root, "p", "review-badge", t(diff.trunk_changes_removed ? "sinceReviewWithoutTrunk" : "sinceReview"));
   }
 
-  const files = list(diff.files).filter(file => typeof file?.path === "string");
+  const entries = list(diff.files)
+    .map((file, index) => ({ file, index }))
+    .filter(({ file }) => typeof file?.path === "string");
   const comments = new Map();
   let outdated;
   for (const comment of list(diff.comments)) {
@@ -327,7 +335,7 @@ function renderReviews(root, diff) {
       comments.set(placement.path, byLine);
     }
   }
-  if (!files.length) {
+  if (!entries.length) {
     node(root, "p", "muted", t(sinceReview ? "noChangesSinceReview" : "noChangedFiles"));
     if (outdated) root.append(outdated);
     return;
@@ -342,7 +350,7 @@ function renderReviews(root, diff) {
   const fileLabel = node(controls, "label", "", t("fileLabel"));
   const fileSelect = node(fileLabel, "select", "");
   fileSelect.setAttribute("aria-label", t("fileLabel").trim());
-  for (const [index, file] of files.entries()) {
+  for (const [index, { file }] of entries.entries()) {
     const option = node(fileSelect, "option", "", file.old_path ? t("renamedPath", diffPath(file, plainText)) : plainText(file.path));
     option.setAttribute("dir", "auto");
     option.value = String(index);
@@ -350,7 +358,9 @@ function renderReviews(root, diff) {
   const body = node(root, "section", "card review-file");
   body.setAttribute("aria-labelledby", "reviewFile-heading");
   if (outdated) root.append(outdated);
+  const { getFileDetail, loadFileDetail } = options;
   let mode = "unified";
+  let activeToken = 0;
   const expanded = new Set();
   for (const button of [unified, split]) button.type = "button";
   unified.onclick = () => { mode = "unified"; paintFile(); };
@@ -358,25 +368,50 @@ function renderReviews(root, diff) {
   fileSelect.onchange = paintFile;
 
   function paintFile() {
+    const token = ++activeToken;
     unified.setAttribute("aria-pressed", String(mode === "unified"));
     split.setAttribute("aria-pressed", String(mode === "split"));
-    const file = files[Number(fileSelect.value)] ?? files[0];
+    const entry = entries[Number(fileSelect.value)] ?? entries[0];
+    const baseFile = entry.file;
     body.replaceChildren();
     const heading = reviewHeading(body, "reviewFile", undefined, "review-path");
-    if (file.old_path) appendMessage(heading, "renamedPath", diffPath(file, value => value));
-    else isolated(file.path)(heading);
-    if (file.collapsed_by_default) {
-      appendMessage(node(body, "p", "review-badge"), "derived", { rule: file.derived_rule ?? t("configuredRule") });
-      const toggle = node(body, "button", "", t(expanded.has(file) ? "collapse" : "expand"));
+    if (baseFile.old_path) appendMessage(heading, "renamedPath", diffPath(baseFile, value => value));
+    else isolated(baseFile.path)(heading);
+    let toggle = null;
+    if (baseFile.collapsed_by_default) {
+      appendMessage(node(body, "p", "review-badge"), "derived", { rule: baseFile.derived_rule ?? t("configuredRule") });
+      toggle = node(body, "button", "", t(expanded.has(baseFile) ? "collapse" : "expand"));
       toggle.type = "button";
-      toggle.setAttribute("aria-expanded", String(expanded.has(file)));
+      toggle.setAttribute("aria-expanded", String(expanded.has(baseFile)));
       toggle.onclick = () => {
-        if (expanded.has(file)) expanded.delete(file);
-        else expanded.add(file);
+        if (expanded.has(baseFile)) expanded.delete(baseFile);
+        else expanded.add(baseFile);
         paintFile();
         body.querySelector("button").focus();
       };
-      if (!expanded.has(file)) return;
+      if (!expanded.has(baseFile)) return;
+    }
+    let file = baseFile;
+    if (!hasInlineDetail(baseFile) && (getFileDetail || loadFileDetail)) {
+      const cached = getFileDetail?.(entry.index);
+      if (cached !== undefined) {
+        file = { ...baseFile, ...cached };
+      } else if (loadFileDetail) {
+        const loadingNote = node(body, "p", "muted", t("loadingDiff"));
+        Promise.resolve(loadFileDetail(entry.index)).then(() => {
+          if (token !== activeToken) return;
+          const refocusToggle = toggle && root.ownerDocument.activeElement === toggle;
+          paintFile();
+          if (refocusToggle) body.querySelector("button")?.focus();
+        }, () => {
+          if (token !== activeToken) return;
+          loadingNote.textContent = t("diffLoadFailed");
+          const retry = node(body, "button", "retry", t("retry"));
+          retry.type = "button";
+          retry.onclick = () => paintFile();
+        });
+        return;
+      }
     }
     if (file.truncated && file.truncation_reason) {
       isolated(file.truncation_reason)(node(body, "p", "muted"));
@@ -602,13 +637,15 @@ function start() {
   const characterShortcuts = document.getElementById("character-shortcuts");
   const paletteFocus = [search, characterShortcuts, closeButton];
   const cache = new Map();
+  const etags = new Map();
   const pending = new Map();
   const failures = new Set();
+  const reviewDetails = new Map();
+  const reviewDetailPending = new Map();
   const renderers = [renderLanding, renderTrunk];
   const repoIndex = tabs.findIndex(tab => tab.dataset.view === "repositories");
   let repositoryRequestPending = false;
   let renderedReview = Symbol();
-  let cachedReviewSnapshot;
   let active = 0;
   let showUtc = false;
   let returnFocus;
@@ -618,6 +655,36 @@ function start() {
 
   function announce(key, params) {
     announcer.textContent = t(key, params);
+  }
+
+  function reviewOptions(etag) {
+    const cacheKey = etag ?? "__default__";
+    return {
+      getFileDetail: fileIndex => reviewDetails.get(cacheKey)?.get(fileIndex),
+      loadFileDetail: fileIndex => {
+        const existing = reviewDetails.get(cacheKey)?.get(fileIndex);
+        if (existing !== undefined) return Promise.resolve(existing);
+        const inflightKey = `${cacheKey}:${fileIndex}`;
+        if (reviewDetailPending.has(inflightKey)) return reviewDetailPending.get(inflightKey);
+        const promise = (async () => {
+          const response = await fetch(`/api/v1/views/reviews/files/${fileIndex}`, { cache: "no-store" });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const detail = (await response.json()) ?? {};
+          let bucket = reviewDetails.get(cacheKey);
+          if (!bucket) {
+            reviewDetails.clear();
+            bucket = new Map();
+            reviewDetails.set(cacheKey, bucket);
+          }
+          bucket.set(fileIndex, detail);
+          return detail;
+        })().finally(() => {
+          reviewDetailPending.delete(inflightKey);
+        });
+        reviewDetailPending.set(inflightKey, promise);
+        return promise;
+      },
+    };
   }
 
   function paint() {
@@ -640,7 +707,7 @@ function start() {
     if (reviews) {
       if (renderedReview !== data) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
-        renderReviews(content, data);
+        renderReviews(content, data, reviewOptions(etags.get(active)));
         renderedReview = data;
         if (focused) (document.getElementById(focused.id) ?? panel).focus();
       }
@@ -661,19 +728,39 @@ function start() {
     paint();
     try {
       const url = index === repoIndex ? "/api/repos?include_deleted=true" : `/api/v1/views/${tabs[index].dataset.view}`;
-      const response = await fetch(url, { cache: "no-store" });
+      const fetchOptions = { cache: "no-store" };
+      const currentEtag = etags.get(index);
+      if (index !== repoIndex && currentEtag) {
+        fetchOptions.headers = { "If-None-Match": currentEtag };
+      }
+      const response = await fetch(url, fetchOptions);
+      if (response.status === 304) {
+        failures.delete(index);
+        return;
+      }
       if (!response.ok) {
         failures.add(index);
         return;
       }
+      const nextEtag = response.headers?.get?.("etag") ?? response.headers?.get?.("ETag") ?? null;
       const data = await response.json();
       if (tabs[index].dataset.view === "reviews") {
-        const snapshot = JSON.stringify(data);
-        if (snapshot !== cachedReviewSnapshot) {
-          cache.set(index, data);
-          cachedReviewSnapshot = snapshot;
+        if (nextEtag && nextEtag === currentEtag && cache.has(index)) {
+          failures.delete(index);
+          return;
         }
-      } else cache.set(index, index === repoIndex ? { ...data.data, data_status: "ready" } : data);
+        if (nextEtag) {
+          if (nextEtag !== currentEtag) reviewDetails.clear();
+          etags.set(index, nextEtag);
+        } else {
+          etags.delete(index);
+          reviewDetails.clear();
+        }
+        cache.set(index, data);
+      } else {
+        if (index !== repoIndex && nextEtag) etags.set(index, nextEtag);
+        cache.set(index, index === repoIndex ? { ...data.data, data_status: "ready" } : data);
+      }
       failures.delete(index);
     } catch {
       failures.add(index);

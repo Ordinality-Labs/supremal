@@ -64,6 +64,8 @@ const messages = Object.freeze({
   beforeImage: "Before",
   afterImage: "After",
   noTextChanges: "No text changes.",
+  loadingDiff: "Loading diff…",
+  diffLoadFailed: "Could not load file diff.",
   binaryPreview: "Binary file ({bytes} bytes) — preview unavailable",
   reviewer: "Reviewer",
   reviewComment: "{author}: {body}",

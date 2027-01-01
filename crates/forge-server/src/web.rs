@@ -1,12 +1,15 @@
 //! Embedded forge views and local repository management.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
-use serde_json::{Value, json};
+use forge_store::sha256_hex;
+use serde_json::{Map, Value, json};
 
 mod redaction;
 use crate::api::http::{self, Query, Request};
@@ -23,6 +26,8 @@ const MESSAGES: &str = include_str!("../../../web/messages.js");
 const SCRIPT: &str = include_str!("../../../web/app.js");
 const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_REVIEW_PAGE: usize = 500;
+const DETAIL_FIELDS: [&str; 3] = ["hunks", "image_old", "image_new"];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum DataStatus {
@@ -250,6 +255,219 @@ impl Views {
     }
 }
 
+struct ReviewFileEntry {
+    header: String,
+    detail: String,
+}
+
+struct ReviewStore {
+    meta_fields: Vec<String>,
+    files: Vec<ReviewFileEntry>,
+    index_json: String,
+    etag: String,
+}
+
+impl ReviewStore {
+    fn from_value(diff: &Value) -> Self {
+        let mut meta_fields = Vec::new();
+        let mut files = Vec::new();
+
+        if let Some(obj) = diff.as_object() {
+            let mut non_files = Map::with_capacity(obj.len());
+            for (key, value) in obj {
+                if key != "files" {
+                    non_files.insert(key.clone(), value.clone());
+                }
+            }
+            let redacted_meta = redaction::redacted_object_ref(&non_files);
+            meta_fields.reserve(redacted_meta.len());
+            for (key, value) in redacted_meta {
+                let encoded_key = serde_json::to_string(&key).expect("serialize JSON key");
+                meta_fields.push(format!("{encoded_key}:{value}"));
+            }
+            if let Some(raw_files) = obj.get("files").and_then(Value::as_array) {
+                files.reserve(raw_files.len());
+                for file in raw_files {
+                    if let Some(file_obj) = file.as_object() {
+                        let mut redacted_file = redaction::redacted_object_ref(file_obj);
+                        let mut detail_map = Map::with_capacity(DETAIL_FIELDS.len());
+                        for field in DETAIL_FIELDS {
+                            if let Some(value) = redacted_file.remove(field) {
+                                detail_map.insert(field.to_owned(), value);
+                            }
+                        }
+                        let header = Value::Object(redacted_file).to_string();
+                        let detail = Value::Object(detail_map).to_string();
+                        files.push(ReviewFileEntry { header, detail });
+                    } else {
+                        files.push(ReviewFileEntry {
+                            header: redaction::redacted_ref(file).to_string(),
+                            detail: "{}".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let index_json = Self::format_index(&meta_fields, &files, 0, files.len(), false, None);
+        let mut digest_input = String::with_capacity(64 * (files.len() + 1));
+        digest_input.push_str(&sha256_hex(index_json.as_bytes()));
+        for file in &files {
+            digest_input.push_str(&sha256_hex(file.detail.as_bytes()));
+        }
+        let etag = format_etag(&sha256_hex(digest_input.as_bytes()));
+
+        Self {
+            meta_fields,
+            files,
+            index_json,
+            etag,
+        }
+    }
+
+    fn etag_stem(&self) -> &str {
+        self.etag
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(&self.etag)
+    }
+
+    fn format_index(
+        meta_fields: &[String],
+        files: &[ReviewFileEntry],
+        start: usize,
+        end: usize,
+        has_more: bool,
+        next_cursor: Option<&str>,
+    ) -> String {
+        let slice = &files[start..end];
+        let capacity = 64
+            + meta_fields.iter().map(|f| f.len() + 1).sum::<usize>()
+            + slice.iter().map(|f| f.header.len() + 1).sum::<usize>();
+        let mut out = String::with_capacity(capacity);
+        out.push('{');
+        let mut first = true;
+        for field in meta_fields {
+            if field.starts_with("\"next_cursor\":") || field.starts_with("\"has_more\":") {
+                continue;
+            }
+            if !first {
+                out.push(',');
+            }
+            out.push_str(field);
+            first = false;
+        }
+        if !first {
+            out.push(',');
+        }
+        out.push_str("\"files\":[");
+        for (index, file) in slice.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&file.header);
+        }
+        out.push_str("],\"next_cursor\":");
+        match next_cursor {
+            Some(cursor) => {
+                out.push('"');
+                out.push_str(cursor);
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"has_more\":");
+        out.push_str(if has_more { "true" } else { "false" });
+        out.push('}');
+        out
+    }
+
+    fn assemble_full_diff(&self) -> String {
+        let capacity = 16
+            + self.meta_fields.iter().map(|f| f.len() + 1).sum::<usize>()
+            + self
+                .files
+                .iter()
+                .map(|f| f.header.len() + f.detail.len() + 2)
+                .sum::<usize>();
+        let mut out = String::with_capacity(capacity);
+        out.push('{');
+        for (index, field) in self.meta_fields.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(field);
+        }
+        if !self.meta_fields.is_empty() {
+            out.push(',');
+        }
+        out.push_str("\"files\":[");
+        for (index, file) in self.files.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            write_merged_file(&mut out, file);
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+fn write_merged_file(out: &mut String, entry: &ReviewFileEntry) {
+    if entry.detail == "{}" {
+        out.push_str(&entry.header);
+    } else if entry.header == "{}" {
+        out.push_str(&entry.detail);
+    } else {
+        out.push_str(&entry.header[..entry.header.len() - 1]);
+        out.push(',');
+        out.push_str(&entry.detail[1..]);
+    }
+}
+
+fn format_etag(hex: &str) -> String {
+    format!("\"{}\"", &hex[..32])
+}
+
+fn encode_review_cursor(offset: usize) -> String {
+    let decimal = offset.to_string();
+    decimal.bytes().fold(String::new(), |mut encoded, byte| {
+        write!(encoded, "{byte:02x}").expect("write to String");
+        encoded
+    })
+}
+
+fn decode_review_cursor(value: &str) -> Option<usize> {
+    if value.is_empty()
+        || !value.len().is_multiple_of(2)
+        || !value.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let bytes = (0..value.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&value[i..i + 2], 16))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn etag_matches(header: &str, etag: &str) -> bool {
+    let trimmed = header.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    trimmed.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        let candidate = candidate.strip_prefix("W/").unwrap_or(candidate);
+        candidate == etag
+    })
+}
+
 pub struct WebServer {
     listener: TcpListener,
     port: u16,
@@ -259,9 +477,12 @@ pub struct WebServer {
     session_cookie_name: String,
     database: Option<PathBuf>,
     landing: String,
+    landing_etag: String,
     trunk: String,
-    diff: String,
-    views: String,
+    trunk_etag: String,
+    review: Option<ReviewStore>,
+    empty_review_etag: String,
+    views_etag: String,
 }
 
 impl WebServer {
@@ -280,7 +501,18 @@ impl WebServer {
         let origin = format!("http://{host}");
         let session_token = token::generate()?;
         let session_cookie_name = format!("sup_session_{}", address.port());
-        let payload = views.to_json();
+        let landing = views.landing.to_json().to_string();
+        let landing_etag = format_etag(&sha256_hex(landing.as_bytes()));
+        let trunk = views.trunk.to_json().to_string();
+        let trunk_etag = format_etag(&sha256_hex(trunk.as_bytes()));
+        let review = views.diff.as_ref().map(ReviewStore::from_value);
+        let empty_review_etag = format_etag(&sha256_hex(b"null"));
+        let review_tag = review
+            .as_ref()
+            .map_or(empty_review_etag.as_str(), |store| store.etag.as_str());
+        let views_etag = format_etag(&sha256_hex(
+            format!("{landing_etag}:{trunk_etag}:{review_tag}").as_bytes(),
+        ));
         Ok(Self {
             listener,
             port: address.port(),
@@ -289,10 +521,13 @@ impl WebServer {
             session_token,
             session_cookie_name,
             database,
-            landing: payload["landing"].to_string(),
-            trunk: payload["trunk"].to_string(),
-            diff: payload["diff"].to_string(),
-            views: payload.to_string(),
+            landing,
+            landing_etag,
+            trunk,
+            trunk_etag,
+            review,
+            empty_review_etag,
+            views_etag,
         })
     }
 
@@ -347,13 +582,22 @@ impl WebServer {
             },
             Err(error) => Self::head_error(error),
         };
-        let (status, content_type, body, start_session) = response;
+        write!(stream, "HTTP/1.1 {}\r\n", response.status)?;
+        if let Some(content_type) = response.content_type {
+            write!(
+                stream,
+                "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
+                response.body.len()
+            )?;
+        }
+        if let Some(etag) = response.etag {
+            write!(stream, "ETag: {etag}\r\n")?;
+        }
         write!(
             stream,
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Security-Policy: {CSP}\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n",
-            body.len()
+            "Content-Security-Policy: {CSP}\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n"
         )?;
-        if start_session {
+        if response.start_session {
             write!(
                 stream,
                 "Location: /\r\nSet-Cookie: {}={}; HttpOnly; SameSite=Strict; Path=/\r\n",
@@ -362,11 +606,14 @@ impl WebServer {
             )?;
         }
         stream.write_all(b"\r\n")?;
-        stream.write_all(body.as_bytes())
+        if !response.body.is_empty() {
+            stream.write_all(response.body.as_bytes())?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
-    fn route(&self, request: &str) -> Response<'_> {
+    fn route(&self, request: &str) -> HttpResponse<'_> {
         match Request::parse_head(format!("{request}\r\n\r\n").as_bytes()) {
             Ok(Some((request, _))) => self
                 .authorize(&request)
@@ -376,7 +623,7 @@ impl WebServer {
         }
     }
 
-    fn head_error(error: http::Fault) -> Response<'static> {
+    fn head_error(error: http::Fault) -> HttpResponse<'static> {
         if error.status == 403 {
             FORBIDDEN
         } else {
@@ -384,7 +631,7 @@ impl WebServer {
         }
     }
 
-    fn authorize(&self, request: &Request) -> Result<(), Response<'static>> {
+    fn authorize(&self, request: &Request) -> Result<(), HttpResponse<'static>> {
         let Some(host) = request
             .header("host")
             .and_then(|host| self.loopback_authority(host))
@@ -406,7 +653,13 @@ impl WebServer {
         if let Some(token) = request.target.strip_prefix("/?token=") {
             return Err(
                 if request.method == "GET" && token == self.session_token() {
-                    ("303 See Other", TEXT, "", true)
+                    HttpResponse {
+                        status: "303 See Other",
+                        content_type: Some(TEXT),
+                        body: Cow::Borrowed(""),
+                        etag: None,
+                        start_session: true,
+                    }
                 } else {
                     UNAUTHORIZED
                 },
@@ -429,28 +682,165 @@ impl WebServer {
         }
     }
 
-    fn view(&self, request: &Request) -> Response<'_> {
+    fn view(&self, request: &Request) -> HttpResponse<'_> {
         if request.method != "GET" {
-            return (
-                "405 Method Not Allowed",
-                TEXT,
-                "Only GET is supported.",
-                false,
-            );
+            return HttpResponse::plain("405 Method Not Allowed", "Only GET is supported.");
         }
-        let (content_type, body) = match request.target.as_str() {
-            "/" | "/index.html" => ("text/html; charset=utf-8", INDEX),
-            "/tokens.css" => ("text/css; charset=utf-8", TOKENS),
-            "/app.css" => ("text/css; charset=utf-8", CSS),
-            "/messages.js" => ("text/javascript; charset=utf-8", MESSAGES),
-            "/app.js" => ("text/javascript; charset=utf-8", SCRIPT),
-            "/api/v1/views/landing" => ("application/json", self.landing.as_str()),
-            "/api/v1/views/trunk" => ("application/json", self.trunk.as_str()),
-            "/api/v1/views/reviews" | "/api/diff" => ("application/json", self.diff.as_str()),
-            "/api/views" => ("application/json", self.views.as_str()),
-            _ => return ("404 Not Found", TEXT, "Not found.", false),
+        let (path, query) = request
+            .target
+            .split_once('?')
+            .unwrap_or((&request.target, ""));
+        if path == "/api/v1/views/reviews" {
+            return self.review_index(request, query);
+        }
+        if !query.is_empty() {
+            return NOT_FOUND;
+        }
+        if let Some(raw_index) = path.strip_prefix("/api/v1/views/reviews/files/") {
+            return self.review_file(request, raw_index);
+        }
+        match path {
+            "/" | "/index.html" => HttpResponse::static_asset("text/html; charset=utf-8", INDEX),
+            "/tokens.css" => HttpResponse::static_asset("text/css; charset=utf-8", TOKENS),
+            "/app.css" => HttpResponse::static_asset("text/css; charset=utf-8", CSS),
+            "/messages.js" => {
+                HttpResponse::static_asset("text/javascript; charset=utf-8", MESSAGES)
+            }
+            "/app.js" => HttpResponse::static_asset("text/javascript; charset=utf-8", SCRIPT),
+            "/api/v1/views/landing" => {
+                Self::cached_json(request, Cow::Borrowed(&self.landing_etag), || {
+                    Cow::Borrowed(&self.landing)
+                })
+            }
+            "/api/v1/views/trunk" => {
+                Self::cached_json(request, Cow::Borrowed(&self.trunk_etag), || {
+                    Cow::Borrowed(&self.trunk)
+                })
+            }
+            "/api/diff" => {
+                let etag = self.review.as_ref().map_or_else(
+                    || Cow::Borrowed(self.empty_review_etag.as_str()),
+                    |store| Cow::Owned(format!("\"{}-full\"", store.etag_stem())),
+                );
+                Self::cached_json(request, etag, || match &self.review {
+                    Some(store) => Cow::Owned(store.assemble_full_diff()),
+                    None => Cow::Borrowed("null"),
+                })
+            }
+            "/api/views" => Self::cached_json(request, Cow::Borrowed(&self.views_etag), || {
+                Cow::Owned(self.assemble_views())
+            }),
+            _ => NOT_FOUND,
+        }
+    }
+
+    fn review_index(&self, request: &Request, query: &str) -> HttpResponse<'_> {
+        if query.is_empty() {
+            let etag = self
+                .review
+                .as_ref()
+                .map_or(Cow::Borrowed(self.empty_review_etag.as_str()), |store| {
+                    Cow::Borrowed(store.etag.as_str())
+                });
+            return Self::cached_json(request, etag, || match &self.review {
+                Some(store) => Cow::Borrowed(store.index_json.as_str()),
+                None => Cow::Borrowed("null"),
+            });
+        }
+        let Ok(parsed) = Query::parse(query) else {
+            return BAD_REQUEST;
         };
-        ("200 OK", content_type, body, false)
+        if parsed.only(&["limit", "cursor"]).is_err() {
+            return BAD_REQUEST;
+        }
+        let limit = match parsed.sequence("limit") {
+            Ok(Some(value)) if (1..=MAX_REVIEW_PAGE as i64).contains(&value) => value as usize,
+            Ok(None) => MAX_REVIEW_PAGE,
+            _ => return BAD_REQUEST,
+        };
+        let cursor = match parsed.get("cursor") {
+            Some(raw) => match decode_review_cursor(raw) {
+                Some(offset) => Some(offset),
+                None => return BAD_REQUEST,
+            },
+            None => None,
+        };
+        let Some(store) = &self.review else {
+            return Self::cached_json(request, Cow::Borrowed(&self.empty_review_etag), || {
+                Cow::Borrowed("null")
+            });
+        };
+        let start = cursor.unwrap_or(0).min(store.files.len());
+        let end = start.saturating_add(limit).min(store.files.len());
+        let has_more = end < store.files.len();
+        let next_cursor = has_more.then(|| encode_review_cursor(end));
+        let etag = Cow::Owned(format!("\"{}-p{start}-{limit}\"", store.etag_stem()));
+        Self::cached_json(request, etag, || {
+            Cow::Owned(ReviewStore::format_index(
+                &store.meta_fields,
+                &store.files,
+                start,
+                end,
+                has_more,
+                next_cursor.as_deref(),
+            ))
+        })
+    }
+
+    fn review_file(&self, request: &Request, raw_index: &str) -> HttpResponse<'_> {
+        if raw_index.is_empty() || !raw_index.bytes().all(|b| b.is_ascii_digit()) {
+            return NOT_FOUND;
+        }
+        let Ok(index) = raw_index.parse::<usize>() else {
+            return NOT_FOUND;
+        };
+        let Some(store) = &self.review else {
+            return NOT_FOUND;
+        };
+        let Some(entry) = store.files.get(index) else {
+            return NOT_FOUND;
+        };
+        let etag = Cow::Owned(format!("\"{}-f{index}\"", store.etag_stem()));
+        Self::cached_json(request, etag, || Cow::Borrowed(entry.detail.as_str()))
+    }
+
+    fn assemble_views(&self) -> String {
+        match &self.review {
+            Some(store) => {
+                let diff = store.assemble_full_diff();
+                format!(
+                    "{{\"landing\":{},\"trunk\":{},\"diff\":{diff}}}",
+                    self.landing, self.trunk
+                )
+            }
+            None => format!("{{\"landing\":{},\"trunk\":{}}}", self.landing, self.trunk),
+        }
+    }
+
+    fn cached_json<'a>(
+        request: &Request,
+        etag: Cow<'a, str>,
+        body: impl FnOnce() -> Cow<'a, str>,
+    ) -> HttpResponse<'a> {
+        if request
+            .header("if-none-match")
+            .is_some_and(|header| etag_matches(header, &etag))
+        {
+            return HttpResponse {
+                status: "304 Not Modified",
+                content_type: None,
+                body: Cow::Borrowed(""),
+                etag: Some(etag),
+                start_session: false,
+            };
+        }
+        HttpResponse {
+            status: "200 OK",
+            content_type: Some("application/json"),
+            body: body(),
+            etag: Some(etag),
+            start_session: false,
+        }
     }
 
     fn loopback_authority<'a>(&self, value: &'a str) -> Option<&'a str> {
@@ -467,13 +857,44 @@ impl WebServer {
     }
 }
 
-type Response<'a> = (&'static str, &'static str, &'a str, bool);
+#[derive(Debug, PartialEq, Eq)]
+struct HttpResponse<'a> {
+    status: &'static str,
+    content_type: Option<&'static str>,
+    body: Cow<'a, str>,
+    etag: Option<Cow<'a, str>>,
+    start_session: bool,
+}
+
+impl<'a> HttpResponse<'a> {
+    const fn plain(status: &'static str, body: &'static str) -> HttpResponse<'static> {
+        HttpResponse {
+            status,
+            content_type: Some(TEXT),
+            body: Cow::Borrowed(body),
+            etag: None,
+            start_session: false,
+        }
+    }
+
+    const fn static_asset(content_type: &'static str, body: &'static str) -> HttpResponse<'static> {
+        HttpResponse {
+            status: "200 OK",
+            content_type: Some(content_type),
+            body: Cow::Borrowed(body),
+            etag: None,
+            start_session: false,
+        }
+    }
+}
+
 const TEXT: &str = "text/plain; charset=utf-8";
-const BAD_REQUEST: Response<'static> = ("400 Bad Request", TEXT, "Invalid request.", false);
-const FORBIDDEN: Response<'static> = ("403 Forbidden", TEXT, "Request origin not allowed.", false);
-const UNAUTHORIZED: Response<'static> = (
+const BAD_REQUEST: HttpResponse<'static> =
+    HttpResponse::plain("400 Bad Request", "Invalid request.");
+const FORBIDDEN: HttpResponse<'static> =
+    HttpResponse::plain("403 Forbidden", "Request origin not allowed.");
+const NOT_FOUND: HttpResponse<'static> = HttpResponse::plain("404 Not Found", "Not found.");
+const UNAUTHORIZED: HttpResponse<'static> = HttpResponse::plain(
     "401 Unauthorized",
-    TEXT,
     "Open the Supremal URL printed at startup.",
-    false,
 );

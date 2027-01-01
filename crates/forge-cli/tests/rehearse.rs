@@ -145,6 +145,28 @@ fn diff_renders_both_modes_and_since_review_summary() {
         1,
     );
     assert!(json(&output, "diff", false)["error"].is_string());
+
+    // Summary mode omits hunks for collapsed derived files while preserving handwritten files.
+    fs::write(repo.0.join("src.rs"), "fn main() {}\n").unwrap();
+    fs::write(repo.0.join("counts"), "newer\n").unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "Update source and derived"]);
+    let summary_out = repo.run(
+        "diff",
+        &["--base", "HEAD~", "--head", "HEAD", "--summary", "--json"],
+        0,
+    );
+    let summary = json(&summary_out, "diff", true);
+    let files = summary["files"].as_array().unwrap();
+    let derived = files.iter().find(|f| f["path"] == "counts").unwrap();
+    assert_eq!(derived["collapsed_by_default"], true);
+    assert_eq!(derived["derived_rule"], "add_differences");
+    assert!(derived.get("hunks").is_none());
+    assert!(derived.get("image_old").is_none());
+    assert!(derived.get("image_new").is_none());
+    let handwritten = files.iter().find(|f| f["path"] == "src.rs").unwrap();
+    assert_eq!(handwritten["collapsed_by_default"], false);
+    assert!(handwritten["hunks"].is_array());
 }
 
 #[test]
