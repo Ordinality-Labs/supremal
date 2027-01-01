@@ -6,18 +6,19 @@ pub(crate) mod http;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::{Borrow, BorrowMut};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ctutils::CtEq;
 use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
-use forge_store::{SqliteStore, StorageConfig};
+use forge_store::{SqliteStore, StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::{claims, views};
@@ -29,6 +30,8 @@ pub use contract::openapi_document;
 const POLL: Duration = Duration::from_millis(50);
 const BACKUP_POLL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const WRITER_RETRY_BUDGET: Duration = Duration::from_millis(500);
+const WRITER_RETRY_POLL: Duration = Duration::from_millis(5);
 const MAX_CONNECTIONS: usize = 32;
 const MAX_PAGE: usize = 100;
 
@@ -46,6 +49,62 @@ struct State {
     storage: StorageConfig,
     stop: AtomicBool,
     actions: Option<actions::Actions>,
+    writer: Mutex<()>,
+}
+
+/// Short-lived writer lease; `store` is declared before `_guard` so the OS
+/// `.writer.lock` file lock is released before the in-process mutex wakes the
+/// next local writer.
+pub(super) struct WriterLease<'a> {
+    store: SqliteStore,
+    _guard: MutexGuard<'a, ()>,
+}
+
+impl Borrow<SqliteStore> for WriterLease<'_> {
+    fn borrow(&self) -> &SqliteStore {
+        &self.store
+    }
+}
+
+impl BorrowMut<SqliteStore> for WriterLease<'_> {
+    fn borrow_mut(&mut self) -> &mut SqliteStore {
+        &mut self.store
+    }
+}
+
+impl State {
+    pub(super) fn open_writer(&self) -> std::result::Result<WriterLease<'_>, StoreError> {
+        let guard = self
+            .writer
+            .lock()
+            .map_err(|_| StoreError::InvalidInput("local store writer lock poisoned".to_owned()))?;
+        let store = open_writer_with_retry(&self.db)?;
+        Ok(WriterLease {
+            store,
+            _guard: guard,
+        })
+    }
+
+    pub(super) fn with_writer<T>(
+        &self,
+        op: impl FnOnce(&mut SqliteStore) -> Result<T>,
+    ) -> Result<T> {
+        let mut lease = self.open_writer().map_err(Fault::store)?;
+        op(lease.borrow_mut())
+    }
+}
+
+fn open_writer_with_retry(path: &Path) -> std::result::Result<SqliteStore, StoreError> {
+    let started = Instant::now();
+    loop {
+        match SqliteStore::open(path) {
+            Ok(store) => return Ok(store),
+            Err(StoreError::WriterLocked { .. }) if started.elapsed() < WRITER_RETRY_BUDGET => {
+                thread::park_timeout(WRITER_RETRY_POLL);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 impl Server {
@@ -92,6 +151,7 @@ impl Server {
             storage,
             stop: AtomicBool::new(false),
             actions,
+            writer: Mutex::new(()),
         });
         let thread = {
             let state = Arc::clone(&state);
@@ -364,8 +424,7 @@ fn reply(
         SaveReviewDraft => {
             let draft = parse_review_draft(&request.body(stream, buffered)?)
                 .map_err(|_| Fault::bad_request("invalid review draft"))?;
-            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
-            store.save_review_draft(&draft).map_err(Fault::store)?;
+            state.with_writer(|store| store.save_review_draft(&draft).map_err(Fault::store))?;
             views::envelope("reviews draft save", true, review_draft_json(&draft))
         }
         DeleteReviewDraft => {
@@ -373,8 +432,9 @@ fn reply(
                 .get("id")
                 .filter(|id| !id.trim().is_empty())
                 .ok_or_else(|| Fault::bad_request("review draft id is required"))?;
-            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
-            if !store.delete_review_draft(id).map_err(Fault::store)? {
+            let deleted =
+                state.with_writer(|store| store.delete_review_draft(id).map_err(Fault::store))?;
+            if !deleted {
                 return Err(Fault::new(404, "not_found", "unknown review draft"));
             }
             views::envelope(

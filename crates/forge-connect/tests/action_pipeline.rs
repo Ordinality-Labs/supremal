@@ -686,3 +686,86 @@ fn branch_push_requires_a_grant_and_supersedes_when_the_head_moves() {
     assert_eq!(execute(&mut store, &host, &req), ActionState::Confirmed);
     assert_eq!(host.sends.get(), 1);
 }
+
+#[test]
+fn execute_at_releases_writer_lock_across_every_transport_call() {
+    struct LockProbingHost {
+        db_path: PathBuf,
+        permission_checked: Cell<bool>,
+        revision_checked: Cell<bool>,
+        send_checked: Cell<bool>,
+        read_back_checked: Cell<bool>,
+    }
+
+    impl LockProbingHost {
+        fn assert_writer_lock_free(&self, phase: &str) {
+            let store = SqliteStore::open(&self.db_path)
+                .unwrap_or_else(|err| panic!("writer lock was held during {phase}: {err}"));
+            drop(store);
+        }
+    }
+
+    impl ActionTransport for LockProbingHost {
+        fn permission_allowed(&self, _: &ActionPreview) -> Result<bool, TransportError> {
+            self.assert_writer_lock_free("permission_allowed");
+            self.permission_checked.set(true);
+            Ok(true)
+        }
+
+        fn read_revision(&self, _: &str, _: &str) -> Result<String, TransportError> {
+            self.assert_writer_lock_free("read_revision");
+            self.revision_checked.set(true);
+            Ok("head".to_owned())
+        }
+
+        fn send(
+            &self,
+            preview: &ActionPreview,
+            dispatch: Dispatch<'_>,
+        ) -> Result<String, TransportError> {
+            self.assert_writer_lock_free("send");
+            let ro = SqliteStore::open_readonly(&self.db_path).unwrap();
+            let persisted = ro
+                .get_action_by_idempotency_key(&preview.idempotency_key)
+                .unwrap()
+                .expect("action row must exist before send");
+            assert_eq!(persisted.state, "sending");
+            drop(ro);
+            dispatch.start(|| {
+                self.assert_writer_lock_free("dispatch.start");
+                self.send_checked.set(true);
+                Ok(())
+            })?;
+            Err(TransportError::Failed(
+                "simulated unconfirmed send to exercise read_effect_applied".to_owned(),
+            ))
+        }
+
+        fn read_effect_applied(&self, _: &ActionPreview) -> Result<bool, TransportError> {
+            self.assert_writer_lock_free("read_effect_applied");
+            self.read_back_checked.set(true);
+            Ok(true)
+        }
+    }
+
+    let db = Database::new();
+    let mut store = db.open();
+    let db_path = store.path().to_owned();
+    install(&mut store, &Host::default());
+    drop(store);
+
+    let host = LockProbingHost {
+        db_path: db_path.clone(),
+        permission_checked: Cell::new(false),
+        revision_checked: Cell::new(false),
+        send_checked: Cell::new(false),
+        read_back_checked: Cell::new(false),
+    };
+    let req = request("short-tx-probe", ActionKind::AddLabel);
+    let record = ActionPipeline::execute_at(&db_path, &host, &req, conditions).unwrap();
+    assert_eq!(record.state, "confirmed");
+    assert!(host.permission_checked.get());
+    assert!(host.revision_checked.get());
+    assert!(host.send_checked.get());
+    assert!(host.read_back_checked.get());
+}

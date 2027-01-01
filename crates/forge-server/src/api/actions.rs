@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::io;
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use forge_connect::GhCliTransport;
 use forge_connect::action::{
@@ -23,15 +24,109 @@ pub struct ActionIdentity {
     pub account: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum LockKey {
+    Idempotency(String),
+    Target { repository: String, subject: String },
+}
+
+struct LockEntry {
+    locked: bool,
+    waiters: usize,
+}
+
+#[derive(Default)]
+pub(super) struct KeyedLocks {
+    state: Mutex<HashMap<LockKey, LockEntry>>,
+    notify: Condvar,
+}
+
+impl KeyedLocks {
+    fn acquire_one(&self, key: LockKey) -> std::result::Result<KeyedLockGuard<'_>, ()> {
+        let mut map = self.state.lock().map_err(|_| ())?;
+        {
+            let entry = map.entry(key.clone()).or_insert(LockEntry {
+                locked: false,
+                waiters: 0,
+            });
+            entry.waiters += 1;
+        }
+        loop {
+            if let Some(entry) = map.get_mut(&key)
+                && !entry.locked
+            {
+                entry.locked = true;
+                return Ok(KeyedLockGuard { locks: self, key });
+            }
+            map = self.notify.wait(map).map_err(|_| ())?;
+        }
+    }
+
+    /// Always acquire the idempotency lock before the target lock so concurrent
+    /// requests share a strict global lock order and cannot deadlock.
+    fn acquire(
+        &self,
+        idempotency_key: &str,
+        repository: &str,
+        subject: &str,
+    ) -> std::result::Result<ActionLockGuard<'_>, ()> {
+        let idempotency = self.acquire_one(LockKey::Idempotency(idempotency_key.to_owned()))?;
+        let target = self.acquire_one(LockKey::Target {
+            repository: repository.to_owned(),
+            subject: subject.to_owned(),
+        })?;
+        Ok(ActionLockGuard {
+            _target: target,
+            _idempotency: idempotency,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_entries(&self) -> usize {
+        self.state.lock().map_or(0, |map| map.len())
+    }
+}
+
+struct KeyedLockGuard<'a> {
+    locks: &'a KeyedLocks,
+    key: LockKey,
+}
+
+impl Drop for KeyedLockGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.locks.state.lock()
+            && let Some(entry) = map.get_mut(&self.key)
+        {
+            entry.locked = false;
+            entry.waiters -= 1;
+            if entry.waiters == 0 {
+                map.remove(&self.key);
+            }
+        }
+        self.locks.notify.notify_all();
+    }
+}
+
+/// Drops `_target` before `_idempotency` (reverse of acquisition order).
+struct ActionLockGuard<'a> {
+    _target: KeyedLockGuard<'a>,
+    _idempotency: KeyedLockGuard<'a>,
+}
+
 pub(super) struct Actions {
     identity: ActionIdentity,
     transport: Box<dyn ActionTransport + Send + Sync>,
-    serial: Mutex<()>,
+    locks: KeyedLocks,
 }
 
 impl Actions {
     pub fn actor(&self) -> &str {
         &self.identity.actor
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_lock_entries(&self) -> usize {
+        self.locks.active_entries()
     }
 
     pub fn github(mut identity: ActionIdentity, db: &Path) -> io::Result<Self> {
@@ -63,7 +158,7 @@ impl Actions {
         Self {
             identity,
             transport,
-            serial: Mutex::new(()),
+            locks: KeyedLocks::default(),
         }
     }
 }
@@ -129,12 +224,18 @@ pub(super) fn submit(
         )
     })?;
     let request = prepare(input, &actions.identity, key)?;
-    let _lock = actions.serial.lock().map_err(|_| unavailable())?;
-    let mut store = SqliteStore::open(&state.db).map_err(Fault::store)?;
-    if let Some(previous) = store
-        .get_action_by_idempotency_key(key)
-        .map_err(Fault::store)?
-    {
+    let _lock = actions
+        .locks
+        .acquire(
+            key,
+            &request.preview.target.repository,
+            &request.preview.target.subject,
+        )
+        .map_err(|_| unavailable())?;
+    let previous = SqliteStore::open_readonly(&state.db)
+        .and_then(|store| store.get_action_by_idempotency_key(key))
+        .map_err(Fault::store)?;
+    if let Some(previous) = previous {
         if !request.matches_record(&previous) {
             return Err(Fault::new(
                 409,
@@ -149,15 +250,20 @@ pub(super) fn submit(
             return result(&previous);
         }
     }
-    let record = ActionPipeline::new(&mut store, actions.transport.as_ref())
-        .execute(&request, |_| {
+    let record = ActionPipeline::execute_with_writer(
+        &state.db,
+        |_| state.open_writer(),
+        actions.transport.as_ref(),
+        &request,
+        |_| {
             Ok(ActionConditions {
                 now_ms: claims::now_ms(),
                 permission_allowed: true,
                 policy_allowed: true,
             })
-        })
-        .map_err(|_| unavailable())?;
+        },
+    )
+    .map_err(|_| unavailable())?;
     result(&record)
 }
 

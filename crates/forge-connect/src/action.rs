@@ -2,8 +2,10 @@
 
 mod github;
 
+use std::borrow::BorrowMut;
 use std::fmt;
 use std::io::Read;
+use std::path::Path;
 use std::process::{Child, ExitStatus};
 use std::time::Duration;
 
@@ -26,21 +28,29 @@ mod stop_tests;
 /// A transport must use this at the actual local handoff, not during preparation
 /// or while waiting for the response.
 pub struct Dispatch<'a> {
-    store: &'a SqliteStore,
+    db_path: &'a Path,
     generation: i64,
 }
 
 impl<'a> Dispatch<'a> {
     pub(crate) fn new(store: &'a SqliteStore, generation: i64) -> Self {
-        Self { store, generation }
+        Self::for_path(store.path(), generation)
+    }
+
+    pub(crate) fn for_path(db_path: &'a Path, generation: i64) -> Self {
+        Self {
+            db_path,
+            generation,
+        }
     }
 
     pub fn start<T>(
         &self,
         initiate: impl FnOnce() -> Result<T, TransportError>,
     ) -> Result<T, TransportError> {
-        let _fence = self
-            .store
+        let store = SqliteStore::open_readonly(self.db_path)
+            .map_err(|error| TransportError::Failed(error.to_string()))?;
+        let _fence = store
             .automation_fence(self.generation)
             .map_err(|error| TransportError::Failed(error.to_string()))?;
         initiate()
@@ -52,6 +62,14 @@ impl<'a> Dispatch<'a> {
         mut child: Child,
     ) -> Result<(ExitStatus, Vec<u8>), TransportError> {
         let error = || TransportError::Failed("dispatched request outcome unconfirmed".to_owned());
+        let store = match SqliteStore::open_readonly(self.db_path) {
+            Ok(store) => store,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error());
+            }
+        };
         let stdout = child.stdout.take();
         std::thread::scope(|scope| {
             let read = scope.spawn(move || {
@@ -65,8 +83,8 @@ impl<'a> Dispatch<'a> {
                 match child.try_wait() {
                     Ok(Some(status)) => break Ok(status),
                     Ok(None)
-                        if matches!(self.store.is_automation_stopped(), Ok(false))
-                            && matches!(self.store.automation_generation(), Ok(generation) if generation == self.generation) =>
+                        if matches!(store.is_automation_stopped(), Ok(false))
+                            && matches!(store.automation_generation(), Ok(generation) if generation == self.generation) =>
                         {}
                     _ => {
                         let _ = child.kill();
@@ -227,17 +245,134 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
     pub fn execute(
         &mut self,
         request: &ActionRequest,
-        mut conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
+        conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
     ) -> Result<ActionRecord, ActionError> {
-        let generation = self.store.automation_generation()?;
-        if self.store.is_automation_stopped()? {
+        execute_with_session(&mut *self.store, self.transport, request, conditions)
+    }
+
+    /// Execute an action using short-lived `SqliteStore::open` transactions so
+    /// the database writer lock is released before every remote transport call.
+    pub fn execute_at(
+        db_path: &Path,
+        transport: &T,
+        request: &ActionRequest,
+        conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
+    ) -> Result<ActionRecord, ActionError> {
+        Self::execute_with_writer(
+            db_path,
+            |path| SqliteStore::open(path),
+            transport,
+            request,
+            conditions,
+        )
+    }
+
+    /// Execute an action using short-lived writer handles returned by
+    /// `open_writer`, dropping each writer lock before invoking any
+    /// [`ActionTransport`] method.
+    pub fn execute_with_writer<S, F>(
+        db_path: &Path,
+        open_writer: F,
+        transport: &T,
+        request: &ActionRequest,
+        conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
+    ) -> Result<ActionRecord, ActionError>
+    where
+        S: BorrowMut<SqliteStore>,
+        F: FnMut(&Path) -> Result<S, StoreError>,
+    {
+        let mut session = PathStoreSession {
+            db_path,
+            open_writer,
+        };
+        execute_with_session(&mut session, transport, request, conditions)
+    }
+}
+
+trait StoreSession {
+    fn db_path(&self) -> &Path;
+
+    fn with_store<R>(
+        &mut self,
+        op: impl FnOnce(&mut SqliteStore) -> Result<R, ActionError>,
+    ) -> Result<R, ActionError>;
+
+    fn with_readonly<R>(
+        &mut self,
+        op: impl FnOnce(&SqliteStore) -> Result<R, ActionError>,
+    ) -> Result<R, ActionError>;
+}
+
+impl StoreSession for SqliteStore {
+    fn db_path(&self) -> &Path {
+        self.path()
+    }
+
+    fn with_store<R>(
+        &mut self,
+        op: impl FnOnce(&mut SqliteStore) -> Result<R, ActionError>,
+    ) -> Result<R, ActionError> {
+        op(self)
+    }
+
+    fn with_readonly<R>(
+        &mut self,
+        op: impl FnOnce(&SqliteStore) -> Result<R, ActionError>,
+    ) -> Result<R, ActionError> {
+        op(self)
+    }
+}
+
+struct PathStoreSession<'a, F> {
+    db_path: &'a Path,
+    open_writer: F,
+}
+
+impl<S, F> StoreSession for PathStoreSession<'_, F>
+where
+    S: BorrowMut<SqliteStore>,
+    F: FnMut(&Path) -> Result<S, StoreError>,
+{
+    fn db_path(&self) -> &Path {
+        self.db_path
+    }
+
+    fn with_store<R>(
+        &mut self,
+        op: impl FnOnce(&mut SqliteStore) -> Result<R, ActionError>,
+    ) -> Result<R, ActionError> {
+        let mut store = (self.open_writer)(self.db_path)?;
+        op(store.borrow_mut())
+    }
+
+    fn with_readonly<R>(
+        &mut self,
+        op: impl FnOnce(&SqliteStore) -> Result<R, ActionError>,
+    ) -> Result<R, ActionError> {
+        let store = SqliteStore::open_readonly(self.db_path)?;
+        op(&store)
+    }
+}
+
+fn execute_with_session<S, T>(
+    session: &mut S,
+    transport: &T,
+    request: &ActionRequest,
+    mut conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
+) -> Result<ActionRecord, ActionError>
+where
+    S: StoreSession,
+    T: ActionTransport + ?Sized,
+{
+    let preview = &request.preview;
+    let payload = intent_payload(request);
+    let (generation, mut state) = session.with_store(|store| {
+        let generation = store.automation_generation()?;
+        if store.is_automation_stopped()? {
             return Err(StoreError::AutomationStopped.into());
         }
-        let preview = &request.preview;
-        let payload = intent_payload(request);
-        let mut state = if let Some(existing) = self
-            .store
-            .get_action_by_idempotency_key(&preview.idempotency_key)?
+        let state = if let Some(existing) =
+            store.get_action_by_idempotency_key(&preview.idempotency_key)?
         {
             if !request.matches_record(&existing) {
                 return Err(ActionError::Invalid(
@@ -248,13 +383,11 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
                 .ok_or(ActionError::Invalid("unknown stored action state"))?
         } else {
             let now = conditions(preview)?.now_ms;
-            if self.store.is_automation_stopped()?
-                || self.store.automation_generation()? != generation
-            {
+            if store.is_automation_stopped()? || store.automation_generation()? != generation {
                 return Err(StoreError::AutomationStopped.into());
             }
             let log = event(request, ActionState::Drafted, "intent", &payload, now);
-            self.store.record_action_with_log(
+            store.record_action_with_log(
                 &NewAction {
                     id: request.id.clone(),
                     idempotency_key: preview.idempotency_key.clone(),
@@ -272,209 +405,290 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
             )?;
             ActionState::Drafted
         };
+        Ok((generation, state))
+    })?;
 
-        loop {
-            if self.store.is_automation_stopped()?
-                || self.store.automation_generation()? != generation
-            {
-                break;
-            }
-            let (next, detail, now) = match state {
-                ActionState::Drafted => (
-                    ActionState::Previewed,
-                    "preview recorded".to_owned(),
-                    conditions(preview)?.now_ms,
-                ),
-                ActionState::Previewed => {
-                    let live = conditions(preview)?;
-                    match self.authorize(request, &live, None)? {
-                        Authorization::Allowed => (
-                            ActionState::Approved,
-                            "authorization recorded".to_owned(),
-                            live.now_ms,
-                        ),
-                        Authorization::Refused(reason) => (
-                            ActionState::Refused,
-                            reason.reason().to_owned(),
-                            live.now_ms,
-                        ),
-                        Authorization::Superseded(_) => unreachable!(),
+    loop {
+        match state {
+            ActionState::Confirmed | ActionState::Superseded | ActionState::Refused => break,
+            ActionState::Drafted | ActionState::Previewed | ActionState::Sending => {
+                let next = session.with_store(|store| {
+                    if store.is_automation_stopped()?
+                        || store.automation_generation()? != generation
+                    {
+                        return Ok(None);
                     }
+                    let (next, detail, now) = match state {
+                        ActionState::Drafted => (
+                            ActionState::Previewed,
+                            "preview recorded".to_owned(),
+                            conditions(preview)?.now_ms,
+                        ),
+                        ActionState::Previewed => {
+                            let live = conditions(preview)?;
+                            match authorize(store, request, &live, None)? {
+                                Authorization::Allowed => (
+                                    ActionState::Approved,
+                                    "authorization recorded".to_owned(),
+                                    live.now_ms,
+                                ),
+                                Authorization::Refused(reason) => (
+                                    ActionState::Refused,
+                                    reason.reason().to_owned(),
+                                    live.now_ms,
+                                ),
+                                Authorization::Superseded(_) => unreachable!(),
+                            }
+                        }
+                        ActionState::Sending => (
+                            ActionState::Unconfirmed,
+                            "send interrupted".to_owned(),
+                            conditions(preview)?.now_ms,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    transition(store, request, state, next, &detail, now)?;
+                    Ok(Some(next))
+                })?;
+                match next {
+                    Some(next) => state = next,
+                    None => break,
                 }
-                ActionState::Approved | ActionState::NotSent => {
-                    if state == ActionState::NotSent && !self.can_retry(request)? {
-                        break;
+            }
+            ActionState::Approved | ActionState::NotSent => {
+                let proceed = session.with_readonly(|store| {
+                    if store.is_automation_stopped()?
+                        || store.automation_generation()? != generation
+                    {
+                        return Ok(false);
                     }
-                    if !self.transport.permission_allowed(preview)? {
-                        self.transition(
+                    if state == ActionState::NotSent && !can_retry(store, request)? {
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })?;
+                if !proceed {
+                    break;
+                }
+                if !transport.permission_allowed(preview)? {
+                    session.with_store(|store| {
+                        if store.is_automation_stopped()?
+                            || store.automation_generation()? != generation
+                        {
+                            return Ok(());
+                        }
+                        let now = conditions(preview)?.now_ms;
+                        transition(
+                            store,
                             request,
                             state,
                             ActionState::Superseded,
                             ActionDenial::Permission.reason(),
-                            conditions(preview)?.now_ms,
-                        )?;
-                        break;
+                            now,
+                        )
+                    })?;
+                    break;
+                }
+                let revision =
+                    transport.read_revision(&preview.target.repository, &preview.target.subject)?;
+                let send_now = session.with_store(|store| {
+                    if store.is_automation_stopped()?
+                        || store.automation_generation()? != generation
+                    {
+                        return Ok(None);
                     }
-                    let revision = self
-                        .transport
-                        .read_revision(&preview.target.repository, &preview.target.subject)?;
                     let live = conditions(preview)?;
-                    match self.authorize(request, &live, Some(&revision))? {
+                    match authorize(store, request, &live, Some(&revision))? {
                         Authorization::Allowed => {
-                            self.transition(
+                            transition(
+                                store,
                                 request,
                                 state,
                                 ActionState::Sending,
                                 "send started",
                                 live.now_ms,
                             )?;
-                            // Once Sending is durable, a crash or error must go through read-back.
-                            let (next, detail) = match self
-                                .transport
-                                .send(preview, Dispatch::new(self.store, generation))
-                            {
-                                Ok(outcome) => (ActionState::Confirmed, outcome),
-                                Err(error) => (ActionState::Unconfirmed, error.to_string()),
-                            };
-                            self.transition(
+                            Ok(Some(live.now_ms))
+                        }
+                        Authorization::Superseded(reason) => {
+                            transition(
+                                store,
                                 request,
-                                ActionState::Sending,
-                                next,
-                                &detail,
+                                state,
+                                ActionState::Superseded,
+                                reason.reason(),
                                 live.now_ms,
                             )?;
-                            state = next;
-                            continue;
+                            Ok(None)
                         }
-                        Authorization::Superseded(reason) => (
-                            ActionState::Superseded,
-                            reason.reason().to_owned(),
-                            live.now_ms,
-                        ),
                         Authorization::Refused(_) => unreachable!(),
                     }
-                }
-                ActionState::Sending => (
-                    ActionState::Unconfirmed,
-                    "send interrupted".to_owned(),
-                    conditions(preview)?.now_ms,
-                ),
-                ActionState::Unconfirmed => {
-                    let now = conditions(preview)?.now_ms;
-                    match self.recover(request, now)? {
-                        Some((next, detail)) => (next, detail.to_owned(), now),
-                        None => break,
+                })?;
+                let Some(live_now_ms) = send_now else {
+                    break;
+                };
+                // Once Sending is durable, a crash or error must go through read-back.
+                let (next, detail) = match transport
+                    .send(preview, Dispatch::for_path(session.db_path(), generation))
+                {
+                    Ok(outcome) => (ActionState::Confirmed, outcome),
+                    Err(error) => (ActionState::Unconfirmed, error.to_string()),
+                };
+                state = session.with_store(|store| {
+                    if let Some(current) = store.get_action(&request.id)?
+                        && ActionState::parse(&current.state) != Some(ActionState::Sending)
+                    {
+                        return ActionState::parse(&current.state)
+                            .ok_or(ActionError::Invalid("unknown stored action state"));
                     }
+                    transition(
+                        store,
+                        request,
+                        ActionState::Sending,
+                        next,
+                        &detail,
+                        live_now_ms,
+                    )?;
+                    Ok(next)
+                })?;
+            }
+            ActionState::Unconfirmed => {
+                let proceed = session.with_readonly(|store| {
+                    Ok(!store.is_automation_stopped()?
+                        && store.automation_generation()? == generation)
+                })?;
+                if !proceed {
+                    break;
                 }
-                ActionState::Confirmed | ActionState::Superseded | ActionState::Refused => break,
-            };
-            self.transition(request, state, next, &detail, now)?;
-            state = next;
-        }
-
-        self.store
-            .get_action(&request.id)?
-            .ok_or(ActionError::Invalid("missing action"))
-    }
-
-    fn authorize(
-        &self,
-        request: &ActionRequest,
-        conditions: &ActionConditions,
-        revision: Option<&str>,
-    ) -> Result<Authorization, ActionError> {
-        let grant = request
-            .grant_id
-            .as_deref()
-            .map(|id| self.store.get_grant(id))
-            .transpose()?
-            .flatten()
-            .map(parse_grant)
-            .transpose()?;
-        let recent_grant_actions = match &grant {
-            Some(grant) => self.store.count_grant_actions_since(
-                &grant.id,
-                conditions.now_ms.saturating_sub(grant.rate_limit_window_ms),
-            )?,
-            None => 0,
-        };
-        Ok(authorize_and_recheck(
-            &AuthorizationCheck {
-                automation_stopped: self.store.is_automation_stopped()?,
-                preview: &request.preview,
-                actors: &request.actors,
-                grant: grant.as_ref(),
-                approval: request.approval.as_ref(),
-                now_ms: conditions.now_ms,
-                recent_grant_actions,
-                permission_allowed: conditions.permission_allowed,
-                policy_allowed: conditions.policy_allowed,
-            },
-            revision,
-        ))
-    }
-
-    fn can_retry(&self, request: &ActionRequest) -> Result<bool, ActionError> {
-        let log = self.store.list_action_log(&request.id)?;
-        Ok(!log
-            .iter()
-            .any(|log| log.entry.event_kind == "automation_stopped")
-            && log
-                .iter()
-                .filter(|log| log.entry.state == ActionState::Sending.as_str())
-                .count()
-                < 2)
-    }
-
-    fn recover(
-        &mut self,
-        request: &ActionRequest,
-        now: i64,
-    ) -> Result<Option<(ActionState, &'static str)>, ActionError> {
-        match self.transport.read_effect_applied(&request.preview) {
-            Ok(true) => Ok(Some((
-                ActionState::Confirmed,
-                "effect confirmed by read-back",
-            ))),
-            Ok(false) => Ok(Some((ActionState::NotSent, "effect absent on read-back"))),
-            Err(error) => {
-                self.store.append_action_log(&event(
-                    request,
-                    ActionState::Unconfirmed,
-                    "read_back_failed",
-                    &error.to_string(),
-                    now,
-                ))?;
-                Ok(None)
+                let now = conditions(preview)?.now_ms;
+                let read_back = transport.read_effect_applied(preview);
+                let next = session.with_store(|store| {
+                    if let Some(current) = store.get_action(&request.id)?
+                        && ActionState::parse(&current.state) != Some(ActionState::Unconfirmed)
+                    {
+                        return Ok(None);
+                    }
+                    match read_back {
+                        Ok(true) => {
+                            transition(
+                                store,
+                                request,
+                                ActionState::Unconfirmed,
+                                ActionState::Confirmed,
+                                "effect confirmed by read-back",
+                                now,
+                            )?;
+                            Ok(Some(ActionState::Confirmed))
+                        }
+                        Ok(false) => {
+                            transition(
+                                store,
+                                request,
+                                ActionState::Unconfirmed,
+                                ActionState::NotSent,
+                                "effect absent on read-back",
+                                now,
+                            )?;
+                            Ok(Some(ActionState::NotSent))
+                        }
+                        Err(error) => {
+                            store.append_action_log(&event(
+                                request,
+                                ActionState::Unconfirmed,
+                                "read_back_failed",
+                                &error.to_string(),
+                                now,
+                            ))?;
+                            Ok(None)
+                        }
+                    }
+                })?;
+                match next {
+                    Some(next) => state = next,
+                    None => break,
+                }
             }
         }
     }
 
-    fn transition(
-        &mut self,
-        request: &ActionRequest,
-        previous: ActionState,
-        next: ActionState,
-        detail: &str,
-        now: i64,
-    ) -> Result<(), ActionError> {
-        if !previous.can_transition_to(next) {
-            return Err(ActionError::Invalid("invalid action state transition"));
-        }
-        let outcome = match next {
-            ActionState::Drafted
-            | ActionState::Previewed
-            | ActionState::Approved
-            | ActionState::Sending => None,
-            _ => Some(detail),
-        };
-        self.store.update_action_state(
-            previous.as_str(),
-            outcome,
-            &event(request, next, next.as_str(), detail, now),
-        )?;
-        Ok(())
+    session
+        .with_readonly(|store| Ok(store.get_action(&request.id)?))?
+        .ok_or(ActionError::Invalid("missing action"))
+}
+
+fn authorize(
+    store: &SqliteStore,
+    request: &ActionRequest,
+    conditions: &ActionConditions,
+    revision: Option<&str>,
+) -> Result<Authorization, ActionError> {
+    let grant = request
+        .grant_id
+        .as_deref()
+        .map(|id| store.get_grant(id))
+        .transpose()?
+        .flatten()
+        .map(parse_grant)
+        .transpose()?;
+    let recent_grant_actions = match &grant {
+        Some(grant) => store.count_grant_actions_since(
+            &grant.id,
+            conditions.now_ms.saturating_sub(grant.rate_limit_window_ms),
+        )?,
+        None => 0,
+    };
+    Ok(authorize_and_recheck(
+        &AuthorizationCheck {
+            automation_stopped: store.is_automation_stopped()?,
+            preview: &request.preview,
+            actors: &request.actors,
+            grant: grant.as_ref(),
+            approval: request.approval.as_ref(),
+            now_ms: conditions.now_ms,
+            recent_grant_actions,
+            permission_allowed: conditions.permission_allowed,
+            policy_allowed: conditions.policy_allowed,
+        },
+        revision,
+    ))
+}
+
+fn can_retry(store: &SqliteStore, request: &ActionRequest) -> Result<bool, ActionError> {
+    let log = store.list_action_log(&request.id)?;
+    Ok(!log
+        .iter()
+        .any(|log| log.entry.event_kind == "automation_stopped")
+        && log
+            .iter()
+            .filter(|log| log.entry.state == ActionState::Sending.as_str())
+            .count()
+            < 2)
+}
+
+fn transition(
+    store: &mut SqliteStore,
+    request: &ActionRequest,
+    previous: ActionState,
+    next: ActionState,
+    detail: &str,
+    now: i64,
+) -> Result<(), ActionError> {
+    if !previous.can_transition_to(next) {
+        return Err(ActionError::Invalid("invalid action state transition"));
     }
+    let outcome = match next {
+        ActionState::Drafted
+        | ActionState::Previewed
+        | ActionState::Approved
+        | ActionState::Sending => None,
+        _ => Some(detail),
+    };
+    store.update_action_state(
+        previous.as_str(),
+        outcome,
+        &event(request, next, next.as_str(), detail, now),
+    )?;
+    Ok(())
 }
 
 fn intent_payload(request: &ActionRequest) -> String {

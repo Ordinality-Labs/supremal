@@ -818,3 +818,415 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
 }
+
+fn install_test_grant(db_path: &Path) {
+    let mut store = SqliteStore::open(db_path).unwrap();
+    forge_connect::action::ActionPipeline::new(&mut store, &Mock(Arc::new(AtomicUsize::new(0))))
+        .create_grant(
+            &Grant {
+                id: "grant".into(),
+                actor: "bot".into(),
+                repository: "org/repo".into(),
+                max_class: ActionClass::A1,
+                kinds: vec![ActionKind::AddLabel],
+                expires_at_ms: i64::MAX,
+                rate_limit_count: 10,
+                rate_limit_window_ms: 60000,
+                issued_by: "alice".into(),
+                issued_by_role: ActorRole::Human,
+            },
+            claims::now_ms(),
+        )
+        .unwrap();
+}
+
+fn post_action(server: &Server, key: &str, body: &Value) -> (u16, String, String) {
+    let body = body.to_string();
+    request(
+        server,
+        &format!(
+            "{}Idempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            head(server, "POST", "/api/v1/actions"),
+            body.len()
+        ),
+    )
+}
+
+#[test]
+fn review_draft_writes_succeed_while_slow_action_is_in_flight() {
+    use std::sync::mpsc;
+
+    struct BlockingTransport {
+        db_path: PathBuf,
+        entered_send: Mutex<Option<mpsc::Sender<()>>>,
+        release_send: Mutex<Option<mpsc::Receiver<()>>>,
+        fail_first_send: AtomicBool,
+    }
+
+    impl ActionTransport for BlockingTransport {
+        fn permission_allowed(
+            &self,
+            _: &ActionPreview,
+        ) -> std::result::Result<bool, TransportError> {
+            drop(SqliteStore::open(&self.db_path).expect("writer lock free in permission_allowed"));
+            Ok(true)
+        }
+
+        fn read_revision(&self, _: &str, _: &str) -> std::result::Result<String, TransportError> {
+            drop(SqliteStore::open(&self.db_path).expect("writer lock free in read_revision"));
+            Ok("head".into())
+        }
+
+        fn read_effect_applied(
+            &self,
+            _: &ActionPreview,
+        ) -> std::result::Result<bool, TransportError> {
+            drop(
+                SqliteStore::open(&self.db_path).expect("writer lock free in read_effect_applied"),
+            );
+            Ok(true)
+        }
+
+        fn send(
+            &self,
+            _: &ActionPreview,
+            dispatch: Dispatch<'_>,
+        ) -> std::result::Result<String, TransportError> {
+            drop(SqliteStore::open(&self.db_path).expect("writer lock free in send"));
+            dispatch.start(|| Ok(()))?;
+            if let Some(tx) = self.entered_send.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_send.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            if self.fail_first_send.swap(false, Ordering::SeqCst) {
+                Err(TransportError::Failed("trigger read_effect_applied".into()))
+            } else {
+                Ok("confirmed".into())
+            }
+        }
+    }
+
+    let db = Database::new();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = Arc::new(
+        Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            &db.0,
+            Some(actions::Actions::new(
+                ActionIdentity {
+                    actor: "bot".into(),
+                    account: "login".into(),
+                },
+                Box::new(BlockingTransport {
+                    db_path: db.0.clone(),
+                    entered_send: Mutex::new(Some(entered_tx)),
+                    release_send: Mutex::new(Some(release_rx)),
+                    fail_first_send: AtomicBool::new(true),
+                }),
+            )),
+        )
+        .unwrap(),
+    );
+    install_test_grant(&db.0);
+
+    let action_server = Arc::clone(&server);
+    let action_thread = thread::spawn(move || {
+        post_action(
+            &action_server,
+            "slow-action-key",
+            &json!({
+                "kind": "add_label",
+                "repository": "org/repo",
+                "subject": "pull/10",
+                "expected_revision": "head",
+                "label": "ready",
+                "grant_id": "grant"
+            }),
+        )
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("action should enter transport.send");
+
+    // While the action is blocked inside remote transport.send, both review
+    // draft POST and DELETE must succeed immediately with HTTP 200.
+    let draft = json!({
+        "id": "concurrent-draft",
+        "provider": "github",
+        "instance": "github.com",
+        "account": "alice",
+        "repository": "org/repo",
+        "change": "10",
+        "revision": "head",
+        "body": "saved while action in flight"
+    });
+    let draft_body = draft.to_string();
+    let (save_status, _, save_resp) = request(
+        &server,
+        &format!(
+            "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{draft_body}",
+            head(&server, "POST", "/api/v1/reviews/drafts"),
+            draft_body.len()
+        ),
+    );
+    assert_eq!(save_status, 200, "{save_resp}");
+
+    let (del_status, _, del_resp) = request(
+        &server,
+        &format!(
+            "{}\r\n",
+            head(
+                &server,
+                "DELETE",
+                "/api/v1/reviews/drafts?id=concurrent-draft"
+            )
+        ),
+    );
+    assert_eq!(del_status, 200, "{del_resp}");
+
+    release_tx.send(()).unwrap();
+    let (action_status, _, action_body) = action_thread.join().unwrap();
+    assert_eq!(action_status, 200, "{action_body}");
+    assert_eq!(
+        server.state.actions.as_ref().unwrap().active_lock_entries(),
+        0
+    );
+}
+
+#[test]
+fn concurrent_actions_for_distinct_targets_overlap_in_parallel() {
+    use std::sync::Barrier;
+
+    struct ParallelBarrierTransport {
+        barrier: Arc<Barrier>,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+    }
+
+    impl ActionTransport for ParallelBarrierTransport {
+        fn read_revision(&self, _: &str, _: &str) -> std::result::Result<String, TransportError> {
+            Ok("head".into())
+        }
+
+        fn read_effect_applied(
+            &self,
+            _: &ActionPreview,
+        ) -> std::result::Result<bool, TransportError> {
+            Ok(false)
+        }
+
+        fn send(
+            &self,
+            _: &ActionPreview,
+            dispatch: Dispatch<'_>,
+        ) -> std::result::Result<String, TransportError> {
+            dispatch.start(|| Ok(()))?;
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+            // Both distinct-target requests must reach this barrier simultaneously;
+            // a global mutex would deadlock here.
+            self.barrier.wait();
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok("confirmed".into())
+        }
+    }
+
+    let db = Database::new();
+    let barrier = Arc::new(Barrier::new(2));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let server = Arc::new(
+        Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            &db.0,
+            Some(actions::Actions::new(
+                ActionIdentity {
+                    actor: "bot".into(),
+                    account: "login".into(),
+                },
+                Box::new(ParallelBarrierTransport {
+                    barrier,
+                    in_flight,
+                    max_in_flight: Arc::clone(&max_in_flight),
+                }),
+            )),
+        )
+        .unwrap(),
+    );
+    install_test_grant(&db.0);
+
+    let s1 = Arc::clone(&server);
+    let s2 = Arc::clone(&server);
+    let t1 = thread::spawn(move || {
+        post_action(
+            &s1,
+            "parallel-key-1",
+            &json!({
+                "kind": "add_label",
+                "repository": "org/repo",
+                "subject": "pull/1",
+                "expected_revision": "head",
+                "label": "ready",
+                "grant_id": "grant"
+            }),
+        )
+    });
+    let t2 = thread::spawn(move || {
+        post_action(
+            &s2,
+            "parallel-key-2",
+            &json!({
+                "kind": "add_label",
+                "repository": "org/repo",
+                "subject": "pull/2",
+                "expected_revision": "head",
+                "label": "ready",
+                "grant_id": "grant"
+            }),
+        )
+    });
+
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    assert_eq!(r1.0, 200, "{}", r1.2);
+    assert_eq!(r2.0, 200, "{}", r2.2);
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        server.state.actions.as_ref().unwrap().active_lock_entries(),
+        0
+    );
+}
+
+#[test]
+fn concurrent_actions_serialize_same_idempotency_key_and_same_target_then_evict_locks() {
+    use std::sync::mpsc;
+
+    struct SerializingProbeTransport {
+        sends: Arc<AtomicUsize>,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        entered_first: Mutex<Option<mpsc::Sender<()>>>,
+        release_first: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl ActionTransport for SerializingProbeTransport {
+        fn read_revision(&self, _: &str, _: &str) -> std::result::Result<String, TransportError> {
+            Ok("head".into())
+        }
+
+        fn read_effect_applied(
+            &self,
+            _: &ActionPreview,
+        ) -> std::result::Result<bool, TransportError> {
+            Ok(false)
+        }
+
+        fn send(
+            &self,
+            _: &ActionPreview,
+            dispatch: Dispatch<'_>,
+        ) -> std::result::Result<String, TransportError> {
+            dispatch.start(|| {
+                self.sends.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })?;
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+            if let Some(tx) = self.entered_first.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_first.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok("confirmed".into())
+        }
+    }
+
+    let db = Database::new();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = Arc::new(
+        Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            &db.0,
+            Some(actions::Actions::new(
+                ActionIdentity {
+                    actor: "bot".into(),
+                    account: "login".into(),
+                },
+                Box::new(SerializingProbeTransport {
+                    sends: Arc::clone(&sends),
+                    in_flight,
+                    max_in_flight: Arc::clone(&max_in_flight),
+                    entered_first: Mutex::new(Some(entered_tx)),
+                    release_first: Mutex::new(Some(release_rx)),
+                }),
+            )),
+        )
+        .unwrap(),
+    );
+    install_test_grant(&db.0);
+
+    let body = json!({
+        "kind": "add_label",
+        "repository": "org/repo",
+        "subject": "pull/99",
+        "expected_revision": "head",
+        "label": "ready",
+        "grant_id": "grant"
+    });
+
+    // 1. Two concurrent requests with the SAME Idempotency-Key execute send once
+    //    and return identical 200 outcomes.
+    let s1 = Arc::clone(&server);
+    let b1 = body.clone();
+    let t1 = thread::spawn(move || post_action(&s1, "dup-key", &b1));
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first duplicate-key request should enter send");
+
+    let s2 = Arc::clone(&server);
+    let b2 = body.clone();
+    let t2 = thread::spawn(move || post_action(&s2, "dup-key", &b2));
+    // Give t2 a brief moment to queue on the keyed lock before releasing t1.
+    thread::park_timeout(Duration::from_millis(50));
+    release_tx.send(()).unwrap();
+
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    assert_eq!(r1.0, 200, "{}", r1.2);
+    assert_eq!(r2, r1);
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        server.state.actions.as_ref().unwrap().active_lock_entries(),
+        0
+    );
+
+    // 2. Two concurrent requests with DIFFERENT keys for the SAME target
+    //    serialize on the target lock without overlapping in send.
+    let s3 = Arc::clone(&server);
+    let s4 = Arc::clone(&server);
+    let b3 = body.clone();
+    let b4 = body;
+    let t3 = thread::spawn(move || post_action(&s3, "same-target-1", &b3));
+    let t4 = thread::spawn(move || post_action(&s4, "same-target-2", &b4));
+    let r3 = t3.join().unwrap();
+    let r4 = t4.join().unwrap();
+    assert_eq!(r3.0, 200, "{}", r3.2);
+    assert_eq!(r4.0, 200, "{}", r4.2);
+    assert_eq!(sends.load(Ordering::SeqCst), 3);
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        server.state.actions.as_ref().unwrap().active_lock_entries(),
+        0
+    );
+}
