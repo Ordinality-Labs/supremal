@@ -604,6 +604,8 @@ function start() {
   const cache = new Map();
   const pending = new Map();
   const failures = new Set();
+  const stale = new Set();
+  const refreshQueued = new Set();
   const renderers = [renderLanding, renderTrunk];
   const repoIndex = tabs.findIndex(tab => tab.dataset.view === "repositories");
   let repositoryRequestPending = false;
@@ -611,6 +613,8 @@ function start() {
   let cachedReviewSnapshot;
   let active = 0;
   let showUtc = false;
+  let eventSource = null;
+  let lastEventId = null;
   let returnFocus;
   let returnFocusId;
   let results = [];
@@ -618,6 +622,35 @@ function start() {
 
   function announce(key, params) {
     announcer.textContent = t(key, params);
+  }
+
+  function handleStreamEvent(event) {
+    if (event?.lastEventId) lastEventId = event.lastEventId;
+    else if (event?.data) {
+      try {
+        const parsed = JSON.parse(event.data);
+        if (parsed?.seq != null) lastEventId = String(parsed.seq);
+      } catch {
+        // Ignore malformed event payloads.
+      }
+    }
+    for (let i = 0; i < tabs.length; i++) {
+      if (i !== active && cache.has(i)) stale.add(i);
+    }
+    if (pending.has(active)) refreshQueued.add(active);
+    else void load(active, true);
+  }
+
+  function connectEvents() {
+    if (typeof EventSource !== "function") return;
+    if (eventSource && eventSource.readyState !== 2) return;
+    const url = lastEventId
+      ? `/api/v1/events?after=${encodeURIComponent(lastEventId)}`
+      : "/api/v1/events";
+    const source = new EventSource(url);
+    source.addEventListener("observation", handleStreamEvent);
+    source.addEventListener("action", handleStreamEvent);
+    eventSource = source;
   }
 
   function paint() {
@@ -634,7 +667,7 @@ function start() {
     });
     if (status.innerHTML !== markup) status.innerHTML = markup;
     const retry = status.querySelector(".retry");
-    if (retry) retry.onclick = () => load(active, true);
+    if (retry) retry.onclick = () => { connectEvents(); void load(active, true); };
     if (retryWasFocused && oldRetry !== retry) (retry ?? panel).focus();
     const content = panel.querySelector(".content");
     if (reviews) {
@@ -655,9 +688,11 @@ function start() {
   }
 
   async function load(index, refresh = false) {
+    if (refresh) connectEvents();
     if (pending.has(index)) return pending.get(index);
     const done = Promise.withResolvers();
     pending.set(index, done.promise);
+    stale.delete(index);
     paint();
     try {
       const url = index === repoIndex ? "/api/repos?include_deleted=true" : `/api/v1/views/${tabs[index].dataset.view}`;
@@ -697,6 +732,7 @@ function start() {
         } else announcer.textContent = complete;
         if (dialog.open) updateCommands();
       }
+      if (refreshQueued.delete(index) && index === active) void load(index, true);
     }
   }
 
@@ -760,7 +796,7 @@ function start() {
     if (changed) announce("viewChanged", { view });
     if (focus || restoreFocus) tabs[active].focus();
     paint();
-    if (!cache.has(active) || failures.has(active)) void load(active);
+    if (!cache.has(active) || failures.has(active) || stale.has(active)) void load(active);
     if (dialog.open) updateCommands();
   }
 
@@ -919,8 +955,10 @@ function start() {
   });
   window.addEventListener("hashchange", fromHash);
   window.addEventListener("offline", paint);
-  window.addEventListener("online", () => load(active));
+  window.addEventListener("online", () => { connectEvents(); void load(active, true); });
+  window.addEventListener("beforeunload", () => { eventSource?.close?.(); });
   fromHash();
+  connectEvents();
 }
 
 if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };

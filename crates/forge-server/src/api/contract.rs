@@ -10,6 +10,14 @@ pub fn openapi_document() -> Value {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Route<'a> {
+    WebIndex,
+    WebTokens,
+    WebCss,
+    WebMessages,
+    WebScript,
+    ViewLanding,
+    ViewTrunk,
+    ViewReviews,
     Trunk,
     Next,
     Why,
@@ -34,6 +42,14 @@ pub(super) fn route<'a>(method: &str, path: &'a str) -> Result<Route<'a>> {
         return route.map(Repos);
     }
     let route = match path {
+        "/" | "/index.html" => WebIndex,
+        "/tokens.css" => WebTokens,
+        "/app.css" => WebCss,
+        "/messages.js" => WebMessages,
+        "/app.js" => WebScript,
+        "/api/v1/views/landing" => ViewLanding,
+        "/api/v1/views/trunk" => ViewTrunk,
+        "/api/v1/views/reviews" => ViewReviews,
         "/api/v1/trunk" => Trunk,
         "/api/v1/next" => Next,
         "/api/v1/incidents" => Incidents,

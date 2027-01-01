@@ -764,3 +764,76 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     assert.ok(p95 < 1000);
   }
 });
+
+test("EventSource subscribes to /api/v1/events, refreshes active view with focus preserved, invalidates inactive tabs, and reconnects on retry", async t => {
+  const sources = [];
+  class MockEventSource {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.listeners = new Map();
+      this.closed = false;
+      sources.push(this);
+    }
+    addEventListener(type, cb) { this.listeners.set(type, cb); }
+    emit(type, event) { this.listeners.get(type)?.(event); }
+    close() { this.closed = true; this.readyState = 2; }
+  }
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "EventSource");
+  Object.defineProperty(globalThis, "EventSource", { value: MockEventSource, configurable: true });
+  t.after(() => previous ? Object.defineProperty(globalThis, "EventSource", previous) : delete globalThis.EventSource);
+
+  const views = {
+    landing: structuredClone(landing),
+    trunk: structuredClone(trunk),
+  };
+  const { get, document, calls, key, settle } = keyboardFixture(t, views);
+  await settle();
+
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].url, "/api/v1/events");
+  assert.equal(calls.length, 1);
+
+  // Focus a heading inside Landing content and emit an observation SSE event.
+  const heading = get("trunkState-heading");
+  heading.focus();
+  assert.equal(document.activeElement, heading);
+
+  views.landing.trunk.verdict = "working";
+  views.landing.trunk.passed = 1;
+  views.landing.trunk.failed = 0;
+  sources[0].emit("observation", { lastEventId: "7", data: JSON.stringify({ seq: 7, id: "obs-7" }) });
+  await settle();
+
+  assert.equal(calls.at(-1), "/api/v1/views/landing");
+  assert.match(get("landing-panel").querySelector(".content").innerHTML, /Working/);
+  assert.equal(get("live-announcer").textContent, "Landing observations refreshed.");
+  assert.equal(document.activeElement, get("trunkState-heading"));
+
+  // Switch to Trunk tab so it gets cached, then switch back to Landing and emit an action event.
+  key(get("landing-tab"), "2");
+  await settle();
+  assert.equal(calls.at(-1), "/api/v1/views/trunk");
+  key(get("trunk-tab"), "1");
+  await settle();
+  const callsBeforeAction = calls.length;
+
+  views.trunk.checks[0].verdict = "pass";
+  sources[0].emit("action", { lastEventId: "8", data: JSON.stringify({ seq: 8, id: "act-8" }) });
+  await settle();
+  assert.equal(calls.length, callsBeforeAction + 1);
+  assert.equal(calls.at(-1), "/api/v1/views/landing");
+
+  // Switching back to Trunk tab re-fetches because the SSE event marked it stale.
+  key(get("landing-tab"), "2");
+  await settle();
+  assert.equal(calls.at(-1), "/api/v1/views/trunk");
+  assert.match(get("trunk-panel").querySelector(".content").innerHTML, /Pass/);
+
+  // When EventSource is closed, pressing refresh reconnects with ?after=<lastEventId>.
+  sources[0].close();
+  key(get("trunk-tab"), "r");
+  await settle();
+  assert.equal(sources.length, 2);
+  assert.equal(sources[1].url, "/api/v1/events?after=8");
+});

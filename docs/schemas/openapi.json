@@ -141,6 +141,36 @@
         }
       }
     },
+    "/api/v1/views/landing": {
+      "get": {
+        "operationId": "viewLanding",
+        "description": "Live Landing view projected from local SqliteStore derived records and view_meta.",
+        "responses": {
+          "200": { "description": "Landing view JSON", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/views/trunk": {
+      "get": {
+        "operationId": "viewTrunk",
+        "description": "Live Trunk view projected from local SqliteStore derived records and view_meta.",
+        "responses": {
+          "200": { "description": "Trunk view JSON", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/views/reviews": {
+      "get": {
+        "operationId": "viewReviews",
+        "description": "Active review diff view JSON, or null when no review diff is loaded.",
+        "responses": {
+          "200": { "description": "Review diff view JSON or null", "content": { "application/json": { "schema": { "type": ["object", "null"] } } } },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/api/v1/openapi.json": {
       "get": {
         "operationId": "openapi",

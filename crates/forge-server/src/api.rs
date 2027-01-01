@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use forge_store::review::{parse_review_draft, review_draft_json, review_item_jso
 use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
-use crate::{claims, views};
+use crate::{claims, views, web};
 use http::{Fault, Request, Result, decode};
 
 pub use actions::ActionIdentity;
@@ -30,6 +30,7 @@ const POLL: Duration = Duration::from_millis(50);
 const BACKUP_POLL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 32;
+const MAX_SSE_CONNECTIONS: usize = 16;
 const MAX_PAGE: usize = 100;
 
 pub struct Server {
@@ -42,10 +43,46 @@ struct State {
     host: String,
     origin: String,
     token: String,
+    session_cookie_name: String,
     db: PathBuf,
     storage: StorageConfig,
     stop: AtomicBool,
+    active_requests: AtomicUsize,
+    active_sse: AtomicUsize,
     actions: Option<actions::Actions>,
+}
+
+struct SlotGuard<'a>(&'a AtomicUsize);
+
+impl<'a> SlotGuard<'a> {
+    fn try_acquire(counter: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum Access {
+    Authorized,
+    SessionBootstrap,
 }
 
 impl Server {
@@ -83,14 +120,18 @@ impl Server {
                 write!(token, "{byte:02x}").expect("write to String");
                 token
             });
+        let session_cookie_name = format!("sup_session_{}", addr.port());
         drop(SqliteStore::open(db).map_err(io::Error::other)?);
         let state = Arc::new(State {
             host: addr.to_string(),
             origin: format!("http://{addr}"),
             token,
+            session_cookie_name,
             db: db.to_owned(),
             storage,
             stop: AtomicBool::new(false),
+            active_requests: AtomicUsize::new(0),
+            active_sse: AtomicUsize::new(0),
             actions,
         });
         let thread = {
@@ -112,6 +153,10 @@ impl Server {
 
     pub fn session_token(&self) -> &str {
         &self.state.token
+    }
+
+    pub fn url(&self) -> String {
+        format!("{}/?token={}", self.state.origin, self.state.token)
     }
 
     pub fn wait(mut self) -> io::Result<()> {
@@ -178,19 +223,28 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
                 }
             }
         }
-        if workers.len() >= MAX_CONNECTIONS {
+        if state.active_requests.load(Ordering::Acquire) >= MAX_CONNECTIONS {
             thread::park_timeout(POLL);
             continue;
         }
         match listener.accept() {
             Ok((stream, peer)) if peer.ip().is_loopback() => {
-                let state = Arc::clone(state);
+                if state.active_requests.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+                    state.active_requests.fetch_sub(1, Ordering::AcqRel);
+                    thread::park_timeout(POLL);
+                    continue;
+                }
+                let worker_state = Arc::clone(state);
                 let worker = thread::Builder::new().spawn(move || {
-                    let _ = serve(stream, &state);
+                    let slot = SlotGuard(&worker_state.active_requests);
+                    let _ = serve_with_slot(stream, &worker_state, Some(slot));
                 });
                 match worker {
                     Ok(worker) => workers.push(worker),
-                    Err(error) => break Err(error),
+                    Err(error) => {
+                        state.active_requests.fetch_sub(1, Ordering::AcqRel);
+                        break Err(error);
+                    }
                 }
             }
             Ok(_) => {}
@@ -206,41 +260,114 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
     result
 }
 
-fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
+#[cfg(test)]
+fn serve(stream: TcpStream, state: &State) -> io::Result<()> {
+    serve_with_slot(stream, state, None)
+}
+
+fn serve_with_slot(
+    mut stream: TcpStream,
+    state: &State,
+    request_slot: Option<SlotGuard<'_>>,
+) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let handled: Result<io::Result<()>> = (|| {
         let (request, buffered) = Request::head(&mut stream)?;
-        check_access(&request, state)?;
+        if matches!(check_access(&request, state)?, Access::SessionBootstrap) {
+            return Ok(http::session_redirect(
+                &mut stream,
+                &state.session_cookie_name,
+                &state.token,
+            ));
+        }
         let (path, query) = request
             .target
             .split_once('?')
             .unwrap_or((&request.target, ""));
         let route = contract::route(&request.method, path)?;
         let params = http::Query::parse(query)?;
-        if route == contract::Route::Events {
-            let after = params.sequence("after")?;
-            let last_id = request
-                .header("last-event-id")
-                .map(http::sequence)
-                .transpose()?;
-            let once = params.flag("once")?;
-            params.only(&["after", "once"])?;
-            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
-            let end = if once {
-                store.latest_api_event().map_err(Fault::store)?
-            } else {
-                i64::MAX
-            };
-            return Ok(events(
-                &mut stream,
-                state,
-                &store,
-                last_id.or(after).unwrap_or(0),
-                end,
-                once,
-            ));
+        match route {
+            contract::Route::WebIndex => {
+                params.only(&[])?;
+                return Ok(http::asset_reply(
+                    &mut stream,
+                    "text/html; charset=utf-8",
+                    web::INDEX,
+                ));
+            }
+            contract::Route::WebTokens => {
+                params.only(&[])?;
+                return Ok(http::asset_reply(
+                    &mut stream,
+                    "text/css; charset=utf-8",
+                    web::TOKENS,
+                ));
+            }
+            contract::Route::WebCss => {
+                params.only(&[])?;
+                return Ok(http::asset_reply(
+                    &mut stream,
+                    "text/css; charset=utf-8",
+                    web::CSS,
+                ));
+            }
+            contract::Route::WebMessages => {
+                params.only(&[])?;
+                return Ok(http::asset_reply(
+                    &mut stream,
+                    "text/javascript; charset=utf-8",
+                    web::MESSAGES,
+                ));
+            }
+            contract::Route::WebScript => {
+                params.only(&[])?;
+                return Ok(http::asset_reply(
+                    &mut stream,
+                    "text/javascript; charset=utf-8",
+                    web::SCRIPT,
+                ));
+            }
+            contract::Route::Events => {
+                let after = params.sequence("after")?;
+                let last_id = request
+                    .header("last-event-id")
+                    .map(http::sequence)
+                    .transpose()?;
+                let once = params.flag("once")?;
+                params.only(&["after", "once"])?;
+                let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+                let end = if once {
+                    store.latest_api_event().map_err(Fault::store)?
+                } else {
+                    i64::MAX
+                };
+                let _sse_slot = if !once {
+                    let sse_slot = SlotGuard::try_acquire(&state.active_sse, MAX_SSE_CONNECTIONS)
+                        .ok_or_else(|| {
+                        Fault::new(
+                            503,
+                            "sse_limit_reached",
+                            "too many concurrent event streams",
+                        )
+                    })?;
+                    // Release the short-lived request slot so SSE streams never starve /api/v1.
+                    drop(request_slot);
+                    Some(sse_slot)
+                } else {
+                    None
+                };
+                return Ok(events(
+                    &mut stream,
+                    state,
+                    &store,
+                    last_id.or(after).unwrap_or(0),
+                    end,
+                    once,
+                ));
+            }
+            _ => {}
         }
         let response = reply(route, &request, path, params, buffered, &mut stream, state)?;
         Ok(http::json_reply(&mut stream, response.0, &response.1))
@@ -251,7 +378,7 @@ fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
     }
 }
 
-fn check_access(request: &Request, state: &State) -> Result<()> {
+fn check_access(request: &Request, state: &State) -> Result<Access> {
     if request.header("host") != Some(&state.host)
         || request
             .header("origin")
@@ -267,17 +394,36 @@ fn check_access(request: &Request, state: &State) -> Result<()> {
             "request is not from the loopback origin",
         ));
     }
-    let token = request
-        .header("authorization")
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if !token.is_some_and(|token| bool::from(token.as_bytes().ct_eq(state.token.as_bytes()))) {
+    if let Some(token) = request.target.strip_prefix("/?token=") {
+        if request.method == "GET" && bool::from(token.as_bytes().ct_eq(state.token.as_bytes())) {
+            return Ok(Access::SessionBootstrap);
+        }
         return Err(Fault::new(
             401,
             "invalid_token",
             "valid session bearer token required",
         ));
     }
-    Ok(())
+    let bearer_ok = request
+        .header("authorization")
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|token| bool::from(token.as_bytes().ct_eq(state.token.as_bytes())));
+    let cookie_ok = request.header("cookie").is_some_and(|value| {
+        value.split(';').any(|cookie| {
+            cookie.trim().split_once('=').is_some_and(|(name, val)| {
+                name == state.session_cookie_name
+                    && bool::from(val.as_bytes().ct_eq(state.token.as_bytes()))
+            })
+        })
+    });
+    if !bearer_ok && !cookie_ok {
+        return Err(Fault::new(
+            401,
+            "invalid_token",
+            "valid session bearer token required",
+        ));
+    }
+    Ok(Access::Authorized)
 }
 
 fn reply(
@@ -311,10 +457,40 @@ fn reply(
         }
     };
     let value = match route {
-        Trunk => views::trunk(),
-        Next => views::next(page.map(|page| page.limit)),
-        Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
-        Incidents => views::incidents(),
+        ViewLanding => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            web::LandingView::from_store(&store)
+                .map_err(Fault::store)?
+                .to_json()
+        }
+        ViewTrunk => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            web::TrunkView::from_store(&store)
+                .map_err(Fault::store)?
+                .to_json()
+        }
+        ViewReviews => Value::Null,
+        Trunk => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            views::trunk_from_store(&store).map_err(Fault::store)?
+        }
+        Next => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let page = page.expect("next page");
+            views::next_from_store(&store, Some(page.limit), page.cursor.as_deref())
+                .map_err(Fault::store)?
+        }
+        Why => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            views::why_from_store(&store, &decode(path.trim_start_matches("/api/v1/why/"))?)
+                .map_err(Fault::store)?
+        }
+        Incidents => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let page = page.expect("incidents page");
+            views::incidents_from_store(&store, Some(page.limit), page.cursor.as_deref())
+                .map_err(Fault::store)?
+        }
         Doctor => views::doctor(
             SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
             Ok(&state.storage),
@@ -392,7 +568,9 @@ fn reply(
             views::envelope("actions", true, page.expect("actions page").apply(items))
         }
         SubmitAction => return actions::submit(state, request, stream, buffered),
-        Events | Repos(_) => unreachable!(),
+        WebIndex | WebTokens | WebCss | WebMessages | WebScript | Events | Repos(_) => {
+            unreachable!()
+        }
     };
     Ok((200, value))
 }

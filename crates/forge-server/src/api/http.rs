@@ -261,6 +261,23 @@ pub(crate) fn json_reply(stream: &mut TcpStream, status: u16, value: &Value) -> 
     stream.write_all(body.as_bytes())
 }
 
+pub(super) fn asset_reply(stream: &mut TcpStream, media: &str, body: &str) -> io::Result<()> {
+    headers(stream, 200, media, Some(body.len()))?;
+    stream.write_all(body.as_bytes())
+}
+
+pub(super) fn session_redirect(
+    stream: &mut TcpStream,
+    cookie_name: &str,
+    token: &str,
+) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 303 See Other\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\nContent-Security-Policy: {}\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\nLocation: /\r\nSet-Cookie: {cookie_name}={token}; HttpOnly; SameSite=Strict; Path=/\r\n\r\n",
+        crate::web::CSP
+    )
+}
+
 pub(super) fn headers(
     stream: &mut TcpStream,
     status: u16,
@@ -270,6 +287,7 @@ pub(super) fn headers(
     let reason = match status {
         200 => "OK",
         201 => "Created",
+        303 => "See Other",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -293,6 +311,7 @@ pub(super) fn headers(
     };
     write!(
         stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {media}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nConnection: close\r\n{authenticate}{length}\r\n"
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {media}\r\nContent-Security-Policy: {}\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nConnection: close\r\n{authenticate}{length}\r\n",
+        crate::web::CSP
     )
 }

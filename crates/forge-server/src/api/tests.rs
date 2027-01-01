@@ -818,3 +818,376 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+fn store_backed_views_and_api_endpoints_reflect_live_derived_records_and_status() {
+    use forge_store::{DerivedRecord, RecordKind};
+
+    let db = Database::new();
+    let server = db.bind();
+
+    // Empty store -> DataStatus::Empty and empty stubs.
+    assert_eq!(
+        get(&server, "/api/v1/views/landing")["data_status"],
+        "empty"
+    );
+    assert_eq!(get(&server, "/api/v1/views/trunk")["data_status"], "empty");
+    assert_eq!(get(&server, "/api/v1/views/reviews"), Value::Null);
+    assert_eq!(get(&server, "/api/v1/trunk")["data"]["health"], "unknown");
+    assert_eq!(get(&server, "/api/v1/next")["data"]["items"], json!([]));
+    assert_eq!(
+        get(&server, "/api/v1/incidents")["data"]["open_incidents"],
+        json!([])
+    );
+
+    // Append observation without rebuilding views -> DataStatus::Partial ("derived_views").
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    append(&mut store, "obs-1");
+    // Read endpoints must succeed while writer lock is held (open_readonly).
+    let partial_landing = get(&server, "/api/v1/views/landing");
+    assert_eq!(partial_landing["data_status"], "partial");
+    assert_eq!(partial_landing["missing_sources"], json!(["derived_views"]));
+
+    // Rebuild views with Check, Verdict, Incident, Change, and Landing records.
+    let secret = concat!("ghp_", "seededLiveViewCredential0123456789");
+    store
+        .rebuild_views(1, |obs| {
+            if obs.native_id != "obs-1" {
+                return Vec::new();
+            }
+            vec![
+                DerivedRecord {
+                    kind: RecordKind::Check,
+                    id: "integration".into(),
+                    source_seq: obs.seq,
+                    payload: json!({
+                        "name": "Integration tests",
+                        "account": "maintainer",
+                        "repository": "example/forge",
+                        "branch": "main",
+                        "commit": "6d3be48",
+                        "verdict": "fail",
+                        "host_gate": "fail",
+                        "reason": format!("Test failed with {secret}"),
+                        "age": 1798646400000_i64,
+                        "history": [
+                            {"commit": "6d3be48", "verdict": "fail", "age": 1798646400000_i64},
+                            {"commit": "2871ffd", "verdict": "pass", "age": 1798642700000_i64}
+                        ]
+                    })
+                    .to_string(),
+                },
+                DerivedRecord {
+                    kind: RecordKind::Incident,
+                    id: "INC-42".into(),
+                    source_seq: obs.seq,
+                    payload: json!({
+                        "id": "INC-42",
+                        "check": "Integration tests",
+                        "status": "open",
+                        "account": "maintainer",
+                        "repository": "example/forge",
+                        "culprit_landing": "PR #218",
+                        "batch": "batch-77",
+                        "batch_ran_check": false,
+                        "affected_count": 3,
+                        "age": 1798646400000_i64
+                    })
+                    .to_string(),
+                },
+                DerivedRecord {
+                    kind: RecordKind::Change,
+                    id: "pr-223".into(),
+                    source_seq: obs.seq,
+                    payload: json!({
+                        "change": "PR #223",
+                        "bucket": "decide",
+                        "step": "decide",
+                        "reason_code": "approval_needed",
+                        "do_not_push": true,
+                        "account": "maintainer",
+                        "repository": "example/forge",
+                        "reason": "Approve integration repair",
+                        "age": 1798647300000_i64
+                    })
+                    .to_string(),
+                },
+                DerivedRecord {
+                    kind: RecordKind::Change,
+                    id: "pr-219".into(),
+                    source_seq: obs.seq,
+                    payload: json!({
+                        "change": "PR #219",
+                        "bucket": "repair",
+                        "account": "maintainer",
+                        "repository": "example/forge",
+                        "reason": "Fix integration test",
+                        "age": 1798646100000_i64
+                    })
+                    .to_string(),
+                },
+                DerivedRecord {
+                    kind: RecordKind::Landing,
+                    id: "pr-218".into(),
+                    source_seq: obs.seq,
+                    payload: json!({
+                        "change": "PR #218",
+                        "branch": "main",
+                        "commit": "6d3be48",
+                        "check": "Integration tests",
+                        "account": "maintainer",
+                        "repository": "example/forge",
+                        "skipped_paths": ["docs/**"],
+                        "reason": "Docs-only landing skipped integration tests",
+                        "age": 1798646400000_i64
+                    })
+                    .to_string(),
+                },
+            ]
+        })
+        .unwrap();
+
+    // Still holding writer lock — all read endpoints must return live Ready data!
+    let landing = get(&server, "/api/v1/views/landing");
+    assert_eq!(landing["data_status"], "ready");
+    assert_eq!(landing["trunk"]["verdict"], "broken");
+    assert_eq!(landing["trunk"]["branch"], "main");
+    assert_eq!(landing["trunk"]["commit"], "6d3be48");
+    assert_eq!(landing["trunk"]["failed"], 1);
+    assert_eq!(landing["open_incident"]["id"], "INC-42");
+    assert_eq!(landing["groups"][0]["bucket"], "decide");
+    assert_eq!(landing["groups"][0]["count"], 1);
+    assert_eq!(landing["groups"][1]["bucket"], "repair");
+    assert_eq!(landing["groups"][1]["count"], 1);
+
+    let trunk_view = get(&server, "/api/v1/views/trunk");
+    assert_eq!(trunk_view["data_status"], "ready");
+    assert_eq!(trunk_view["checks"][0]["name"], "Integration tests");
+    assert_eq!(trunk_view["checks"][0]["verdict"], "fail");
+    assert!(!trunk_view.to_string().contains(secret));
+    assert!(trunk_view.to_string().contains("[REDACTED]"));
+    assert_eq!(trunk_view["breakages"][0]["id"], "INC-42");
+    assert_eq!(
+        trunk_view["exposure"][0]["skipped_paths"],
+        json!(["docs/**"])
+    );
+
+    // /api/v1/trunk, /api/v1/next, /api/v1/why/{change}, /api/v1/incidents
+    let trunk_api = get(&server, "/api/v1/trunk");
+    assert_eq!(trunk_api["data"]["health"], "broken");
+    assert_eq!(trunk_api["data"]["host_gate"], "fail");
+    assert_eq!(trunk_api["data"]["checks"][0]["verdict"], "fail");
+    assert!(!trunk_api.to_string().contains(secret));
+
+    let next_page1 = get(&server, "/api/v1/next?limit=1");
+    assert_eq!(next_page1["data"]["total"], 2);
+    assert_eq!(next_page1["data"]["shown"], 1);
+    assert_eq!(next_page1["data"]["partial"], true);
+    assert_eq!(next_page1["data"]["has_more"], true);
+    assert_eq!(next_page1["data"]["items"][0]["bucket"], "decide");
+    let cursor = next_page1["data"]["next_cursor"].as_str().unwrap();
+    let next_page2 = get(&server, &format!("/api/v1/next?limit=1&cursor={cursor}"));
+    assert_eq!(next_page2["data"]["items"][0]["bucket"], "repair");
+    assert_eq!(next_page2["data"]["has_more"], false);
+
+    let why_open = get(&server, "/api/v1/why/pr-223");
+    assert_eq!(why_open["data"]["step"], "decide");
+    assert_eq!(why_open["data"]["reason_code"], "approval_needed");
+    assert_eq!(why_open["data"]["do_not_push"], true);
+
+    let why_landed = get(&server, "/api/v1/why/pr-218");
+    assert_eq!(why_landed["data"]["step"], "landed");
+    assert_eq!(why_landed["data"]["reason_code"], "landed");
+
+    let why_missing = get(&server, "/api/v1/why/pr-999");
+    assert_eq!(why_missing["data"]["step"], "unknown");
+    assert_eq!(why_missing["data"]["reason_code"], "data_missing_or_stale");
+
+    let incidents = get(&server, "/api/v1/incidents");
+    assert_eq!(incidents["data"]["open_incidents"][0]["id"], "INC-42");
+    assert_eq!(incidents["data"]["items"].as_array().unwrap().len(), 1);
+
+    // Append another observation without rebuilding -> DataStatus::Partial ("stale_views").
+    append(&mut store, "obs-2");
+    let stale_landing = get(&server, "/api/v1/views/landing");
+    assert_eq!(stale_landing["data_status"], "partial");
+    assert_eq!(stale_landing["missing_sources"], json!(["stale_views"]));
+
+    // Rebuild with passing check -> updates live without server restart!
+    store
+        .rebuild_views(2, |obs| {
+            if obs.native_id != "obs-2" {
+                return Vec::new();
+            }
+            vec![DerivedRecord {
+                kind: RecordKind::Check,
+                id: "integration".into(),
+                source_seq: obs.seq,
+                payload: json!({
+                    "name": "Integration tests",
+                    "branch": "main",
+                    "commit": "abcdef1",
+                    "verdict": "pass",
+                    "age": 1798649000000_i64
+                })
+                .to_string(),
+            }]
+        })
+        .unwrap();
+    drop(store);
+
+    let recovered = get(&server, "/api/v1/views/landing");
+    assert_eq!(recovered["data_status"], "ready");
+    assert_eq!(recovered["trunk"]["verdict"], "working");
+    assert_eq!(recovered["trunk"]["passed"], 1);
+    assert_eq!(recovered["trunk"]["failed"], 0);
+}
+
+#[test]
+fn embedded_web_assets_and_session_cookie_bootstrap_enforce_security_headers() {
+    let db = Database::new();
+    let server = db.bind();
+    let addr = server.local_addr();
+    let token = server.session_token();
+    let url = server.url();
+    let bootstrap_target = url
+        .strip_prefix(&format!("http://{addr}"))
+        .expect("bootstrap url matches origin");
+
+    // Bootstrap /?token= returns 303 + HttpOnly SameSite=Strict cookie + CSP.
+    let (status, headers, _) = request(
+        &server,
+        &format!("GET {bootstrap_target} HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+    );
+    assert_eq!(status, 303);
+    assert!(headers.contains("Location: /\r\n"));
+    assert!(headers.lines().any(|line| {
+        line == format!(
+            "Set-Cookie: sup_session_{}={token}; HttpOnly; SameSite=Strict; Path=/",
+            addr.port()
+        )
+    }));
+    assert!(headers.contains(&format!("Content-Security-Policy: {}\r\n", web::CSP)));
+    assert!(headers.contains("Referrer-Policy: no-referrer\r\n"));
+
+    // Wrong token or non-GET on /?token= returns 401 with no Set-Cookie.
+    for req in [
+        format!("GET /?token=wrong HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+        format!("POST {bootstrap_target} HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+    ] {
+        let (status, headers, _) = request(&server, &req);
+        assert_eq!(status, 401);
+        assert!(!headers.contains("Set-Cookie:"));
+    }
+
+    let cookie = format!("Cookie: other=1; sup_session_{}={token}\r\n", addr.port());
+    for (path, media, expected_body) in [
+        ("/", "text/html; charset=utf-8", web::INDEX),
+        ("/index.html", "text/html; charset=utf-8", web::INDEX),
+        ("/tokens.css", "text/css; charset=utf-8", web::TOKENS),
+        ("/app.css", "text/css; charset=utf-8", web::CSS),
+        (
+            "/messages.js",
+            "text/javascript; charset=utf-8",
+            web::MESSAGES,
+        ),
+        ("/app.js", "text/javascript; charset=utf-8", web::SCRIPT),
+    ] {
+        let (status, headers, body) = request(
+            &server,
+            &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{cookie}\r\n"),
+        );
+        assert_eq!(status, 200, "{path}");
+        assert!(headers.contains(&format!("Content-Type: {media}\r\n")));
+        assert!(headers.contains(&format!("Content-Security-Policy: {}\r\n", web::CSP)));
+        assert_eq!(body, expected_body);
+
+        // Missing auth fails with 401.
+        let (unauth, _, _) = request(
+            &server,
+            &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+        );
+        assert_eq!(unauth, 401, "{path}");
+    }
+
+    // Cookie authenticates /api/v1/views/* and /api/v1/events.
+    for path in [
+        "/api/v1/views/landing",
+        "/api/v1/views/trunk",
+        "/api/v1/views/reviews",
+        "/api/v1/events?once=1",
+    ] {
+        let (status, _, _) = request(
+            &server,
+            &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{cookie}\r\n"),
+        );
+        assert_eq!(status, 200, "{path}");
+    }
+
+    // Cross-origin / wrong host / wrong cookie name fail with 403 or 401.
+    let (status, _, _) = request(
+        &server,
+        &format!(
+            "GET /api/v1/views/landing HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://evil.invalid\r\n{cookie}\r\n"
+        ),
+    );
+    assert_eq!(status, 403);
+    let (status, _, _) = request(
+        &server,
+        &format!(
+            "GET /api/v1/views/landing HTTP/1.1\r\nHost: {addr}\r\nCookie: sup_session_0={token}\r\n\r\n"
+        ),
+    );
+    assert_eq!(status, 401);
+}
+
+#[test]
+fn sse_connections_do_not_starve_short_lived_api_requests() {
+    let db = Database::new();
+    let server = db.bind();
+
+    // Open MAX_SSE_CONNECTIONS concurrent live SSE streams.
+    let mut streams = Vec::with_capacity(MAX_SSE_CONNECTIONS);
+    for _ in 0..MAX_SSE_CONNECTIONS {
+        let mut reader = BufReader::new(connect(
+            &server,
+            &format!("{}\r\n", head(&server, "GET", "/api/v1/events")),
+        ));
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("HTTP/1.1 200 "), "{line}");
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        streams.push(reader);
+    }
+
+    // Exceeding MAX_SSE_CONNECTIONS returns 503 retryable instead of hanging.
+    let (status, _, body) = request(
+        &server,
+        &format!("{}\r\n", head(&server, "GET", "/api/v1/events")),
+    );
+    assert_eq!(status, 503, "{body}");
+    let fault: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(fault["error"]["code"], "sse_limit_reached");
+    assert_eq!(fault["error"]["retryable"], true);
+
+    // Short-lived /api/v1 requests continue to succeed immediately!
+    for path in [
+        "/api/v1/trunk",
+        "/api/v1/views/landing",
+        "/api/v1/views/trunk",
+    ] {
+        let response = get(&server, path);
+        assert!(response.is_object(), "{path}");
+    }
+
+    for stream in streams {
+        let _ = stream.get_ref().shutdown(Shutdown::Both);
+    }
+    server.shutdown().unwrap();
+}

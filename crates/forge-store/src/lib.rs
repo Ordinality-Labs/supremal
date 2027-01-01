@@ -300,6 +300,16 @@ impl SqliteStore {
         Ok(count)
     }
 
+    /// Highest sequence number in the append-only observation log, or `0` if empty.
+    pub fn latest_observation_seq(&self) -> Result<i64, StoreError> {
+        let seq: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM observations",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(seq)
+    }
+
     /// Read observations strictly in append order (`seq ASC`).
     pub fn list_observations(&self) -> Result<Vec<Observation>, StoreError> {
         self.read_observations(None)

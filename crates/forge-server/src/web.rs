@@ -8,20 +8,21 @@ use std::time::Duration;
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
 use serde_json::{Value, json};
 
-mod redaction;
+pub(crate) mod redaction;
 use crate::api::http::{self, Query, Request};
 use crate::hosted_repo;
 mod snapshot;
+mod store_view;
 #[cfg(test)]
 mod tests;
 mod token;
 
-const INDEX: &str = include_str!("../../../web/index.html");
-const TOKENS: &str = include_str!("../../../docs/prototypes/tokens.css");
-const CSS: &str = include_str!("../../../web/app.css");
-const MESSAGES: &str = include_str!("../../../web/messages.js");
-const SCRIPT: &str = include_str!("../../../web/app.js");
-const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+pub(crate) const INDEX: &str = include_str!("../../../web/index.html");
+pub(crate) const TOKENS: &str = include_str!("../../../docs/prototypes/tokens.css");
+pub(crate) const CSS: &str = include_str!("../../../web/app.css");
+pub(crate) const MESSAGES: &str = include_str!("../../../web/messages.js");
+pub(crate) const SCRIPT: &str = include_str!("../../../web/app.js");
+pub(crate) const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

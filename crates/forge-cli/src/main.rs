@@ -297,14 +297,29 @@ fn cmd_init(json: bool) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
+fn open_readonly_store() -> Option<SqliteStore> {
+    let path = SqliteStore::configured_path()
+        .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_STORE_PATH));
+    path.exists()
+        .then(|| SqliteStore::open_readonly(&path).ok())
+        .flatten()
+}
+
 fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
-    let response = views::trunk();
+    let response = open_readonly_store()
+        .and_then(|store| views::trunk_from_store(&store).ok())
+        .unwrap_or_else(views::trunk);
     let health = response["data"]["health"].as_str().expect("trunk health");
     let host_gate = response["data"]["host_gate"].as_str().expect("host gate");
     if json {
         println!("{response}");
     } else {
-        println!("Trunk: {health} (host gate: {host_gate}, reason: no observations yet)");
+        println!(
+            "Trunk: {health} (host gate: {host_gate}, reason: {})",
+            response["data"]["reason"]
+                .as_str()
+                .unwrap_or("no observations yet")
+        );
     }
     ExitCode::from(if fail_on_broken && health == "broken" {
         EXIT_FAILED
@@ -314,7 +329,9 @@ fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
 }
 
 fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
-    let response = views::next(limit);
+    let response = open_readonly_store()
+        .and_then(|store| views::next_from_store(&store, limit, None).ok())
+        .unwrap_or_else(|| views::next(limit));
     let data = &response["data"];
     if json {
         println!("{response}");
@@ -350,11 +367,18 @@ fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
         return ExitCode::from(EXIT_UNREADABLE);
     }
 
+    let response = open_readonly_store()
+        .and_then(|store| views::why_from_store(&store, raw_change).ok())
+        .unwrap_or_else(|| views::why(raw_change));
     if json {
-        println!("{}", views::why(raw_change));
+        println!("{response}");
     } else {
+        let step = response["data"]["step"].as_str().unwrap_or("unknown");
+        let reason_code = response["data"]["reason_code"]
+            .as_str()
+            .unwrap_or("data_missing_or_stale");
         println!(
-            "Change {}: unknown (data_missing_or_stale — no observations recorded yet).",
+            "Change {}: {step} ({reason_code}).",
             redact_secrets(raw_change)
         );
     }
@@ -362,10 +386,20 @@ fn cmd_why(json: bool, changes: &[&str]) -> ExitCode {
 }
 
 fn cmd_incident(json: bool) -> ExitCode {
+    let response = open_readonly_store()
+        .and_then(|store| views::incidents_from_store(&store, None, None).ok())
+        .unwrap_or_else(views::incidents);
     if json {
-        println!("{}", views::incidents());
+        println!("{response}");
     } else {
-        println!("Open incidents: none.");
+        let count = response["data"]["open_incidents"]
+            .as_array()
+            .map_or(0, Vec::len);
+        if count == 0 {
+            println!("Open incidents: none.");
+        } else {
+            println!("Open incidents: {count}.");
+        }
     }
     ExitCode::from(EXIT_OK)
 }
