@@ -812,6 +812,8 @@ fn batch_reason_str(reason: NotEvaluatedReason) -> &'static str {
         NotEvaluatedReason::CheckerModifiedByChange => "checker_modified_by_change",
         NotEvaluatedReason::InputsChanged => "inputs_changed",
         NotEvaluatedReason::UntrustedReporter => "untrusted_reporter",
+        NotEvaluatedReason::UntrustedTool => "untrusted_tool",
+        NotEvaluatedReason::UnknownConclusion => "unknown_conclusion",
     }
 }
 

@@ -573,6 +573,8 @@ fn reason_to_str(reason: NotEvaluatedReason) -> &'static str {
         NotEvaluatedReason::CheckerModifiedByChange => "checker_modified_by_change",
         NotEvaluatedReason::InputsChanged => "inputs_changed",
         NotEvaluatedReason::UntrustedReporter => "untrusted_reporter",
+        NotEvaluatedReason::UntrustedTool => "untrusted_tool",
+        NotEvaluatedReason::UnknownConclusion => "unknown_conclusion",
     }
 }
 
@@ -591,6 +593,8 @@ fn reason_from_str(raw: &str) -> Result<NotEvaluatedReason, StoreError> {
         "checker_modified_by_change" => Ok(NotEvaluatedReason::CheckerModifiedByChange),
         "inputs_changed" => Ok(NotEvaluatedReason::InputsChanged),
         "untrusted_reporter" => Ok(NotEvaluatedReason::UntrustedReporter),
+        "untrusted_tool" => Ok(NotEvaluatedReason::UntrustedTool),
+        "unknown_conclusion" => Ok(NotEvaluatedReason::UnknownConclusion),
         other => Err(StoreError::InvalidInput(format!(
             "unknown not_evaluated reason '{other}'"
         ))),
