@@ -14,8 +14,12 @@ use forge_core::batch_rehearsal::{
     BatchRehearsalReport, CandidateCheckOutcome, CandidateCheckSpec, CandidateMergeOutcome,
     QueueMember, rehearse_next_batch as rehearse_batch_pure,
 };
+use forge_core::config::RepositoryConfig;
 use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 
+use crate::config::{
+    TrunkConfigError, parse_config, read_repo_config_at_commit, trunk_check_commands,
+};
 use crate::sandbox::{SandboxConfig, run_check_in_sandbox};
 use crate::{
     GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, remove_dir_force, run_git,
@@ -49,6 +53,44 @@ pub struct TrunkCheckCommand {
 }
 
 impl ManagedMirror {
+    /// Load and strictly validate `.supremal.json` exclusively from the pinned
+    /// trusted `trunk_commit` inside this mirror (never from any candidate tree).
+    ///
+    /// Returns [`RepositoryConfig::default()`] when `.supremal.json` is absent
+    /// at `trunk_commit`.
+    pub fn load_trunk_config(
+        &self,
+        trunk_commit: &str,
+    ) -> Result<RepositoryConfig, TrunkConfigError> {
+        let Some(bytes) = read_repo_config_at_commit(&self.mirror_dir, trunk_commit)? else {
+            return Ok(RepositoryConfig::default());
+        };
+        parse_config(&bytes).map_err(TrunkConfigError::InvalidConfig)
+    }
+
+    /// Load configured `trunk_checks` from the pinned trusted `trunk_commit`'s
+    /// `.supremal.json` into [`TrunkCheckCommand`] values without reading any
+    /// candidate tree configuration.
+    pub fn load_trunk_checks(
+        &self,
+        trunk_commit: &str,
+    ) -> Result<Vec<TrunkCheckCommand>, TrunkConfigError> {
+        let config = self.load_trunk_config(trunk_commit)?;
+        Ok(trunk_check_commands(&config))
+    }
+
+    /// Rehearse the next batch using `trunk_checks` loaded strictly from the
+    /// pinned trusted `trunk_commit`'s `.supremal.json`. Candidate changes to
+    /// `.supremal.json` are never read and cannot alter the checks or policy.
+    pub fn rehearse_next_batch_from_trunk_config(
+        &self,
+        trunk_commit: &str,
+        queue: &[QueuedHead],
+    ) -> Result<BatchRehearsalReport, TrunkConfigError> {
+        let checks = self.load_trunk_checks(trunk_commit)?;
+        Ok(self.rehearse_next_batch(trunk_commit, queue, &checks)?)
+    }
+
     /// Build cumulative candidates in queue order (`[c0]`, `[c0, c1]`, ...) in a
     /// disposable scratch object directory and run every fast whole-tree check
     /// using the checker checked out from `trunk_commit` (`{tool}`) against
