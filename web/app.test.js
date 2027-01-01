@@ -764,3 +764,108 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     assert.ok(p95 < 1000);
   }
 });
+
+test("Reviews diff CSS wraps code, headings, and comments without nested horizontal scrollbars or fixed 28px rows", () => {
+  assert.match(css, /\.diff-row\s*\{[^}]*height:\s*auto;[^}]*min-height:\s*[\d.]+rem;[^}]*line-height:\s*(?:var\(--leading(?:,\s*[\d.]+)?\)|[\d.]+);/s);
+  assert.doesNotMatch(css, /\.diff-row\s*\{[^}]*(?:height:\s*28px|line-height:\s*28px|white-space:\s*pre;)/s);
+  assert.match(css, /\.diff-heading,\s*\.review-comment\s*\{[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;/s);
+  assert.doesNotMatch(css, /\.diff-heading[^{]*\{[^}]*overflow:\s*auto\s+hidden/s);
+  assert.match(css, /\.diff-cell code\s*\{[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;/s);
+  assert.doesNotMatch(css, /\.diff-cell code\s*\{[^}]*overflow-x:\s*auto/s);
+  assert.doesNotMatch(css, /\.diff-cell\s*\{[^}]*overflow:\s*hidden/s);
+});
+
+test("Reviews variable-height virtualization measures rows, anchors scrollTop, and re-measures on resize", t => {
+  const previousResizeObserver = Object.getOwnPropertyDescriptor(globalThis, "ResizeObserver");
+  const observers = [];
+  class MockResizeObserver {
+    constructor(callback) {
+      this.callback = callback;
+      this.observed = [];
+      this.disconnected = false;
+      observers.push(this);
+    }
+    observe(target) { this.observed.push(target); }
+    disconnect() { this.disconnected = true; }
+    trigger() { if (!this.disconnected) this.callback(); }
+  }
+  Object.defineProperty(globalThis, "ResizeObserver", { value: MockResizeObserver, configurable: true });
+  t.after(() => previousResizeObserver
+    ? Object.defineProperty(globalThis, "ResizeObserver", previousResizeObserver)
+    : delete globalThis.ResizeObserver);
+
+  const lines = Array.from({ length: 200 }, (_, i) => ({
+    kind: "added",
+    new_line: i + 1,
+    text: i % 10 === 0 ? `wrapped line ${i + 1} ${"x".repeat(120)}` : `line ${i + 1}`,
+  }));
+  const comments = [{
+    author: "Reviewer",
+    body: "First paragraph.\n\nSecond paragraph with detail.\nThird line.",
+    placement: { kind: "current", path: "wrap.rs", line: 2, side: "new" },
+  }];
+  let wrapHeight = 84;
+  let commentHeight = 96;
+  const measuredDom = {
+    createElement(tag) {
+      const el = new Element(tag);
+      el.ownerDocument = measuredDom;
+      el.isConnected = true;
+      el.clientWidth = 800;
+      el.getBoundingClientRect = () => {
+        if (!el.className.split(" ").includes("diff-row")) return { height: 0 };
+        if (el.className.includes("review-comment")) return { height: commentHeight };
+        if (el.textContent.includes("wrapped line")) return { height: wrapHeight };
+        return { height: 28 };
+      };
+      return el;
+    },
+    createDocumentFragment() {
+      const frag = new Element("#fragment");
+      frag.ownerDocument = measuredDom;
+      return frag;
+    },
+  };
+
+  const root = measuredDom.createElement("main");
+  renderReviews(root, comparison([textFile("wrap.rs", lines)], { comments }));
+  const scroller = withClass(root, "diff-scroll")[0];
+  const [before, mounted, after] = scroller.children;
+
+  // Multi-line comment preserves all paragraphs in unified and split modes.
+  assert.equal(
+    withClass(mounted, "review-comment")[0].textContent,
+    "new line 2 · Reviewer: First paragraph.\n\nSecond paragraph with detail.\nThird line.",
+  );
+  assert.equal(before.style.height, "0px");
+  // Initial window is 120 rows (0..119), leaving 82 unmounted rows (202 total: 1 header + 200 lines + 1 comment).
+  assert.equal(after.style.height, `${82 * 28}px`);
+
+  // Scroll to row 150 (estimated offset includes measured rows in 0..119: 1 comment +68, 12 wrapped lines 12*56 = +672).
+  // Total measured delta in rows 0..119 is 68 + 672 = 740.
+  // Row 150 offset before measuring rows 120..149 is 150 * 28 + 740 = 4940.
+  scroller.scrollTop = 4940;
+  scroller.listeners.get("scroll")();
+  // Window mounts rows 138..201. Rows 138..149 are above firstVisible=150;
+  // row index 142 corresponds to line 141 (i=140, i%10===0 -> wrapped, +56px).
+  // ScrollTop should be anchored by +56px to 4996.
+  assert.equal(scroller.scrollTop, 4996);
+  assert.match(mounted.textContent, /line 150/);
+
+  // Simulate container narrowing via ResizeObserver: wrapped rows grow from 84px to 112px.
+  const scrollBeforeResize = scroller.scrollTop;
+  wrapHeight = 112;
+  scroller.clientWidth = 400;
+  observers.at(-1).trigger();
+  assert.notEqual(scroller.scrollTop, scrollBeforeResize);
+  assert.match(mounted.textContent, /line 150/);
+
+  // Switching to split mode disconnects the previous ResizeObserver and preserves multi-line comment text.
+  const firstObserver = observers.at(-1);
+  button(root, "Split").onclick();
+  assert.equal(firstObserver.disconnected, true);
+  assert.equal(
+    withClass(root, "review-comment")[0].textContent,
+    "new line 2 · Reviewer: First paragraph.\n\nSecond paragraph with detail.\nThird line.",
+  );
+});

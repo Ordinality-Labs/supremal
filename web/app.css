@@ -143,16 +143,14 @@ dd { margin: 0; }
 .review-image { margin: 0; }
 .review-image img { display: block; max-inline-size: 100%; max-block-size: 24rem; }
 .diff-scroll { min-inline-size: 0; inline-size: 100%; block-size: min(55vh, 32rem); overflow: auto; overflow-anchor: none; border: 1px solid var(--border); }
-.diff-row { height: 28px; line-height: 28px; white-space: pre; }
-.diff-heading, .diff-row.review-comment { overflow: auto hidden; scrollbar-width: thin; white-space: pre; }
-.diff-heading, .review-comment { background: var(--inset); padding-inline: var(--space-2); unicode-bidi: plaintext; }
-.review-comment:not(.diff-row) { white-space: pre-wrap; }
+.diff-row { height: auto; min-height: 1.75rem; line-height: var(--leading, 1.55); }
+.diff-heading, .review-comment { background: var(--inset); padding: 0.125rem var(--space-2); unicode-bidi: plaintext; white-space: pre-wrap; overflow-wrap: anywhere; }
 .diff-lines { display: grid; grid-template-columns: minmax(0, 1fr); }
 .diff-split .diff-lines { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.diff-cell { display: flex; gap: var(--space-1); overflow: hidden; }
-.diff-cell code { min-inline-size: 0; overflow-x: auto; scrollbar-width: thin; unicode-bidi: plaintext; }
-.diff-number { color: var(--muted); min-inline-size: 4rem; text-align: end; font-family: var(--font-mono); }
-.diff-mark { font-weight: 700; }
+.diff-cell { display: flex; align-items: baseline; gap: var(--space-1); min-inline-size: 0; padding-block: 0.125rem; }
+.diff-cell code { flex: 1 1 0; min-inline-size: 0; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.diff-number { flex: 0 0 auto; color: var(--muted); min-inline-size: 4rem; text-align: end; font-family: var(--font-mono); }
+.diff-mark { flex: 0 0 auto; font-weight: 700; }
 .diff-added, .diff-moved_to { border-inline-start: 3px solid var(--positive); padding-inline-start: 2px; }
 .diff-removed, .diff-moved_from { border-inline-start: 3px solid var(--negative); padding-inline-start: 2px; }
 .diff-moved_from .diff-mark, .diff-moved_to .diff-mark { color: var(--accent); }
