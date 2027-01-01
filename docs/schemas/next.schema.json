@@ -57,7 +57,22 @@
         "actor": { "enum": ["agent", "maintainer", "none"] },
         "do_not_push": { "type": "boolean" },
         "evidence_age_ms": { "type": "integer", "minimum": 0 },
-        "evidence": { "$ref": "#/$defs/evidence" }
+        "evidence": { "$ref": "#/$defs/evidence" },
+        "queue_placement": { "$ref": "#/$defs/queue_placement" }
+      }
+    },
+    "queue_placement": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "partition": { "type": ["string", "null"] },
+        "position": { "type": ["integer", "null"], "minimum": 1 },
+        "queue_depth": { "type": ["integer", "null"], "minimum": 0 },
+        "priority_tier": { "type": ["string", "null"] },
+        "freeze_active": { "type": "boolean" },
+        "freeze_window": { "type": ["string", "null"] },
+        "estimated_wait_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "data_source": { "type": ["string", "null"] }
       }
     },
     "evidence": {

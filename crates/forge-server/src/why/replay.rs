@@ -5,8 +5,8 @@ use std::path::Path;
 
 use flate2::read::MultiGzDecoder;
 use forge_core::why::{
-    ChangeEvidence, ChangeExplanation, RevisionFact, RevisionObservation, StateSpan, TimedState,
-    TimelineEntry, TimelineKind, explain_change,
+    ChangeEvidence, ChangeExplanation, QueuePlacementSummary, RevisionFact, RevisionObservation,
+    StateSpan, TimedState, TimelineEntry, TimelineKind, explain_change,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -46,6 +46,14 @@ struct Event {
     trunk_passes: Option<bool>,
     review_required: Option<bool>,
     url: Option<String>,
+    partition: Option<String>,
+    queue_position: Option<u32>,
+    queue_depth: Option<u32>,
+    priority_tier: Option<String>,
+    freeze_active: Option<bool>,
+    freeze_window: Option<String>,
+    estimated_wait_ms: Option<u64>,
+    data_source: Option<String>,
 }
 
 impl Event {
@@ -79,6 +87,14 @@ impl Event {
             trunk_passes: field(&mut record, "trunk_passes")?,
             review_required: field(&mut record, "review_required")?,
             url: serde_json::from_value(url)?,
+            partition: field(&mut record, "partition")?,
+            queue_position: field(&mut record, "queue_position")?,
+            queue_depth: field(&mut record, "queue_depth")?,
+            priority_tier: field(&mut record, "priority_tier")?,
+            freeze_active: field(&mut record, "freeze_active")?,
+            freeze_window: field(&mut record, "freeze_window")?,
+            estimated_wait_ms: field(&mut record, "estimated_wait_ms")?,
+            data_source: field(&mut record, "data_source")?,
         })
     }
 
@@ -364,6 +380,23 @@ impl WhyReplay {
                     "Action recorded".into(),
                     event.detail.clone().unwrap_or_else(|| "unknown".into()),
                 ),
+                "queue_status" => {
+                    evidence.queue_placement = Some(QueuePlacementSummary {
+                        partition: event.partition.clone(),
+                        position: event.queue_position,
+                        queue_depth: event.queue_depth,
+                        priority_tier: event.priority_tier.clone(),
+                        freeze_active: event.freeze_active.unwrap_or(false),
+                        freeze_window: event.freeze_window.clone(),
+                        estimated_wait_ms: event.estimated_wait_ms,
+                        data_source: event.data_source.clone(),
+                    });
+                    event.entry(
+                        TimelineKind::QueueAttempt,
+                        "Queue status observed".into(),
+                        event.detail.clone().unwrap_or_default(),
+                    )
+                }
                 _ => continue,
             };
             entry.revision_oid = revision.map(str::to_owned);

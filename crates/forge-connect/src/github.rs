@@ -634,6 +634,14 @@ pub trait GitHubPrLabelTransport {
         label: &str,
         dispatch: Dispatch<'_>,
     ) -> Result<(), TransportError>;
+
+    fn remove_label(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        label: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError>;
 }
 
 impl GitHubPrLabelTransport for GhCliTransport {
@@ -676,17 +684,67 @@ impl GitHubPrLabelTransport for GhCliTransport {
             .stderr(Stdio::null());
         let child = dispatch.start(|| {
             command.spawn().map_err(|_| {
-                TransportError::Offline("could not invoke gh for the repair label".to_owned())
+                TransportError::Offline("could not invoke gh for the priority label".to_owned())
             })
         })?;
         let (status, _) = dispatch.wait_for_child(child)?;
         if !status.success() {
             return Err(TransportError::Failed(
-                "GitHub did not confirm the repair label".to_owned(),
+                "GitHub did not confirm the priority label".to_owned(),
             ));
         }
         Ok(())
     }
+
+    fn remove_label(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        label: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError> {
+        self.require_repository(repository)?;
+        self.verify_login()?;
+        let encoded = encode_label_segment(label);
+        let mut command = self.command(&[])?;
+        command
+            .args([
+                "api",
+                "--hostname",
+                self.account.instance(),
+                "--method",
+                "DELETE",
+                &format!("repos/{repository}/issues/{pull_request}/labels/{encoded}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = dispatch.start(|| {
+            command.spawn().map_err(|_| {
+                TransportError::Offline("could not invoke gh to remove a priority label".to_owned())
+            })
+        })?;
+        let (status, _) = dispatch.wait_for_child(child)?;
+        if !status.success() {
+            return Err(TransportError::Failed(
+                "GitHub did not confirm priority label removal".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn encode_label_segment(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for byte in label.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 impl GraphQlTransport for GhCliTransport {

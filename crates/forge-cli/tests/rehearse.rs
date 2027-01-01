@@ -474,3 +474,185 @@ fn rehearsal_distinguishes_clean_incomplete_and_errors() {
     }
     run(&repo.0.join("absent"), "rehearse", &[], 74);
 }
+
+#[test]
+fn next_surfaces_trusted_partitions_live_queue_placement_and_eta_with_schema_validation() {
+    let repo = Repo::new();
+    // Commit trusted-trunk queue configuration with backend/frontend partitions and priority tiers.
+    fs::write(
+        repo.0.join(".supremal.json"),
+        r#"{
+  "queue": {
+    "default_partition": "default",
+    "partitions": [
+      { "name": "backend", "paths": ["crates/api/**"] },
+      { "name": "frontend", "paths": ["web/**"] }
+    ],
+    "priority_tiers": [
+      { "name": "high", "label": "priority:high", "rank": 3000 },
+      { "name": "normal", "label": "priority:normal", "rank": 2000 }
+    ]
+  }
+}"#,
+    )
+    .unwrap();
+    repo.git(&["add", ".supremal.json"]);
+    repo.git(&["commit", "-m", "add trusted queue config"]);
+
+    // Create two non-conflicting branches in separate partitions.
+    repo.git(&["switch", "-c", "pr-11", "main"]);
+    fs::create_dir_all(repo.0.join("crates/api")).unwrap();
+    fs::write(repo.0.join("crates/api/lib.rs"), "pub fn api() {}\n").unwrap();
+    repo.git(&["add", "crates/api/lib.rs"]);
+    repo.git(&["commit", "-m", "backend change"]);
+
+    repo.git(&["switch", "-c", "pr-12", "main"]);
+    fs::create_dir_all(repo.0.join("web")).unwrap();
+    fs::write(repo.0.join("web/app.ts"), "export const x = 1;\n").unwrap();
+    repo.git(&["add", "web/app.ts"]);
+    repo.git(&["commit", "-m", "frontend change"]);
+
+    // A branch attempting to tamper with .supremal.json cannot override trusted trunk's default partition.
+    repo.git(&["switch", "-c", "tamper-pr", "main"]);
+    fs::write(
+        repo.0.join(".supremal.json"),
+        r#"{"queue":{"default_partition":"evil"}}"#,
+    )
+    .unwrap();
+    repo.git(&["add", ".supremal.json"]);
+    repo.git(&["commit", "-m", "attempt config tamper"]);
+    repo.git(&["switch", "main"]);
+
+    // Real Mergify live-status payload with PR #10 ahead of PR #11 in the backend partition.
+    let status_file = repo.0.join("queue-status.json");
+    fs::write(
+        &status_file,
+        r#"{
+  "paused": false,
+  "batches": [
+    {
+      "id": "b-live",
+      "partition": "backend",
+      "status": "running",
+      "pull_requests": [
+        { "number": 10, "priority": "high", "priority_score": 3000 },
+        { "number": 11, "priority": "normal", "priority_score": 2000 }
+      ]
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    // Recent completed batch history for backend partition (durations: 120s, 180s, 240s -> median 180s).
+    let history_file = repo.0.join("queue-history.json");
+    fs::write(
+        &history_file,
+        r#"{
+  "batches": [
+    { "id": "b1", "partition": "backend", "status": "passed", "started_at": "2027-01-01T09:00:00Z", "ended_at": "2027-01-01T09:02:00Z", "pull_requests": [{ "number": 1 }] },
+    { "id": "b2", "partition": "backend", "status": "passed", "started_at": "2027-01-01T09:10:00Z", "ended_at": "2027-01-01T09:13:00Z", "pull_requests": [{ "number": 2 }] },
+    { "id": "b3", "partition": "backend", "status": "passed", "started_at": "2027-01-01T09:20:00Z", "ended_at": "2027-01-01T09:24:00Z", "pull_requests": [{ "number": 3 }] }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    // With both live status and fresh batch history: pr-11 has position 2/2 and ETA 360_000ms (2 * median 180s).
+    let with_history = json(
+        &repo.run(
+            "next",
+            &[
+                "--head",
+                "pr-11",
+                "--head",
+                "pr-12",
+                "--head",
+                "tamper-pr",
+                "--queue-status",
+                status_file.to_str().unwrap(),
+                "--queue-history",
+                history_file.to_str().unwrap(),
+                "--json",
+            ],
+            0,
+        ),
+        "next",
+        true,
+    );
+    let backend_item = with_history["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["change"] == "pr-11")
+        .unwrap();
+    assert_eq!(backend_item["queue_placement"]["partition"], "backend");
+    assert_eq!(backend_item["queue_placement"]["priority_tier"], "normal");
+    assert_eq!(backend_item["queue_placement"]["position"], 2);
+    assert_eq!(backend_item["queue_placement"]["queue_depth"], 2);
+    assert_eq!(
+        backend_item["queue_placement"]["estimated_wait_ms"],
+        360_000
+    );
+
+    // pr-12 is in the frontend partition (isolated from backend) and has no batch history -> null ETA (never 0).
+    let frontend_item = with_history["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["change"] == "pr-12")
+        .unwrap();
+    assert_eq!(frontend_item["queue_placement"]["partition"], "frontend");
+    assert!(frontend_item["queue_placement"]["estimated_wait_ms"].is_null());
+
+    // tamper-pr falls back to trusted trunk's "default" partition, NOT "evil".
+    let tamper_item = with_history["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["change"] == "tamper-pr")
+        .unwrap();
+    assert_eq!(tamper_item["queue_placement"]["partition"], "default");
+
+    // Without --queue-history: ETA must be null (never 0s).
+    let without_history = json(
+        &repo.run(
+            "next",
+            &[
+                "--head",
+                "pr-11",
+                "--queue-status",
+                status_file.to_str().unwrap(),
+                "--json",
+            ],
+            0,
+        ),
+        "next",
+        true,
+    );
+    let placement = &without_history["items"][0]["queue_placement"];
+    assert_eq!(placement["partition"], "backend");
+    assert_eq!(placement["position"], 2);
+    assert!(placement["estimated_wait_ms"].is_null());
+
+    // Human-readable output includes partition, position, and ETA.
+    let text = String::from_utf8(
+        repo.run(
+            "next",
+            &[
+                "--head",
+                "pr-11",
+                "--queue-status",
+                status_file.to_str().unwrap(),
+                "--queue-history",
+                history_file.to_str().unwrap(),
+            ],
+            0,
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert!(text.contains("partition=backend"), "{text}");
+    assert!(text.contains("position=2/2"), "{text}");
+    assert!(text.contains("eta=360s"), "{text}");
+}

@@ -1,16 +1,27 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use forge_core::next_step::{Actor, ChangeState, NextStep, NextStepEvidence, decide_next_step};
+use forge_connect::{
+    DEFAULT_MERGIFY_API_VERSION, LiveQueueStatus, QueueBatchRecord, estimate_live_placement,
+    parse_live_status_json, parse_rfc3339_ms,
+};
+use forge_core::next_step::{
+    Actor, ChangeState, NextStep, NextStepEvidence, QueuePlacement, decide_next_step,
+};
+use forge_core::queue_config::{
+    BatchDurationSample, DEFAULT_MAX_ETA_SAMPLE_AGE_MS, estimate_partition_eta,
+};
 use forge_core::vcs::{
     DisagreementKind, GitBackendLoss, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
     UnsupportedOperation, compare_rehearsal_outcomes, describe_git_backend_losses, track_changes,
 };
 use forge_git::jujutsu::JujutsuAdapter;
 use forge_git::ordinality::OrdinalityAdapter;
+use forge_git::queue_config::load_trusted_queue_config;
 use forge_git::vcs::{VcsAdapter, VcsError, detect_adapter, pair_verdict};
 use forge_git::{
     CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
@@ -33,6 +44,8 @@ struct Options<'a> {
     db: Option<PathBuf>,
     landing_order: bool,
     output_limit: Option<usize>,
+    queue_status: Option<PathBuf>,
+    queue_history: Option<PathBuf>,
 }
 
 impl<'a> Options<'a> {
@@ -46,6 +59,8 @@ impl<'a> Options<'a> {
             db: None,
             landing_order: false,
             output_limit: None,
+            queue_status: None,
+            queue_history: None,
         };
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
@@ -53,7 +68,7 @@ impl<'a> Options<'a> {
                 "--json" => options.json = true,
                 "--landing-order" if command == "rehearse" => options.landing_order = true,
                 "--repo" | "--trunk" | "--head" | "--db" | "--max-heads" | "--timeout-secs"
-                | "--limit" => {
+                | "--limit" | "--queue-status" | "--queue-history" => {
                     let value = args
                         .next()
                         .filter(|value| !value.starts_with('-') && !value.is_empty())
@@ -79,6 +94,12 @@ impl<'a> Options<'a> {
                                     .filter(|n| *n > 0)
                                     .ok_or_else(invalid)?,
                             );
+                        }
+                        "--queue-status" if command == "next" => {
+                            options.queue_status = Some(PathBuf::from(value));
+                        }
+                        "--queue-history" if command == "next" => {
+                            options.queue_history = Some(PathBuf::from(value));
                         }
                         _ => return Err(format!("Unsupported option {arg}")),
                     }
@@ -173,7 +194,15 @@ fn run_local(
         return failure(command, options.json, EXIT_FAILED, &error.to_string());
     }
     if command == "next" {
-        return output_next(&options, &heads, &labels, &report, backend.as_ref());
+        return output_next(
+            git_repo,
+            &trunk,
+            &options,
+            &heads,
+            &labels,
+            &report,
+            backend.as_ref(),
+        );
     }
     let ord = match ord_rehearsal(options.repo, &trunk, &heads, &report, ord, remaining()) {
         Ok(ord) => ord,
@@ -681,7 +710,121 @@ fn evidence_json(evidence: NextStepEvidence<'_>) -> Value {
     }
 }
 
+struct OwnedQueuePlacement {
+    partition: Option<String>,
+    position: Option<u32>,
+    queue_depth: Option<u32>,
+    priority_tier: Option<String>,
+    freeze_active: bool,
+    freeze_window: Option<String>,
+    estimated_wait_ms: Option<u64>,
+    data_source: Option<String>,
+    evidence_age_ms: u64,
+}
+
+impl OwnedQueuePlacement {
+    fn as_borrowed(&self) -> QueuePlacement<'_> {
+        QueuePlacement {
+            partition: self.partition.as_deref(),
+            position: self.position,
+            queue_depth: self.queue_depth,
+            priority_tier: self.priority_tier.as_deref(),
+            freeze_active: self.freeze_active,
+            freeze_window: self.freeze_window.as_deref(),
+            estimated_wait_ms: self.estimated_wait_ms,
+            data_source: self.data_source.as_deref(),
+        }
+    }
+}
+
+fn placement_json(placement: QueuePlacement<'_>) -> Value {
+    json!({
+        "partition": placement.partition.map(redact_secrets),
+        "position": placement.position,
+        "queue_depth": placement.queue_depth,
+        "priority_tier": placement.priority_tier.map(redact_secrets),
+        "freeze_active": placement.freeze_active,
+        "freeze_window": placement.freeze_window.map(redact_secrets),
+        "estimated_wait_ms": placement.estimated_wait_ms,
+        "data_source": placement.data_source,
+    })
+}
+
+fn format_placement_line(placement: QueuePlacement<'_>, evidence_age_ms: u64) -> String {
+    let part = placement.partition.unwrap_or("default");
+    let pos = match (placement.position, placement.queue_depth) {
+        (Some(pos), Some(depth)) => format!("{pos}/{depth}"),
+        (Some(pos), None) => pos.to_string(),
+        _ => "unknown".into(),
+    };
+    let mut details = vec![format!("partition={part}"), format!("position={pos}")];
+    if let Some(tier) = placement.priority_tier {
+        details.push(format!("priority={tier}"));
+    }
+    if placement.freeze_active {
+        match placement.freeze_window {
+            Some(window) => details.push(format!("freeze=active({window})")),
+            None => details.push("freeze=active".into()),
+        }
+    } else {
+        details.push("freeze=none".into());
+    }
+    match placement.estimated_wait_ms {
+        Some(ms) => details.push(format!("eta={}s", ms / 1_000)),
+        None => details.push("eta=unknown".into()),
+    }
+    if let Some(source) = placement.data_source {
+        details.push(format!("source={source}"));
+    }
+    details.push(format!("age={evidence_age_ms}ms"));
+    details.join(" ")
+}
+
+fn parse_pr_number_from_label(label: &str) -> Option<u64> {
+    let trimmed = label.trim();
+    let candidate = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("pr-"))
+        .or_else(|| trimmed.strip_prefix("pull/"))
+        .unwrap_or(trimmed);
+    candidate.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+fn changed_paths_for_head(repo: &Path, trunk: &str, head: &str) -> Vec<String> {
+    let range = format!("{trunk}...{head}");
+    let Ok(output) =
+        safe_git_command(Some(repo), &["diff", "--name-only", &range], None, false).output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn load_live_status(path: &Path) -> Option<LiveQueueStatus> {
+    let raw = fs::read_to_string(path).ok()?;
+    parse_live_status_json(&raw, DEFAULT_MERGIFY_API_VERSION).ok()
+}
+
+fn load_history_batches(path: &Path) -> Vec<QueueBatchRecord> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_live_status_json(&raw, DEFAULT_MERGIFY_API_VERSION)
+        .map(|status| status.batches)
+        .unwrap_or_default()
+}
+
 fn output_next(
+    git_repo: &Path,
+    trunk_oid: &str,
     options: &Options<'_>,
     heads: &[String],
     labels: &Labels,
@@ -693,6 +836,59 @@ fn output_next(
     {
         jj.print();
     }
+    let queue_config = load_trusted_queue_config(git_repo, trunk_oid).unwrap_or_default();
+    let now_ms = cache_timestamp_ms().unwrap_or(0);
+    let active_freeze = queue_config.active_freeze(now_ms);
+    let live_status = options.queue_status.as_deref().and_then(load_live_status);
+    let history_batches = options
+        .queue_history
+        .as_deref()
+        .map_or_else(Vec::new, load_history_batches);
+
+    // Precompute local per-partition membership for fallback placement when live status is absent.
+    let mut head_partitions: Vec<String> = Vec::with_capacity(heads.len());
+    let mut partition_members: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, head) in heads.iter().enumerate() {
+        let part = if queue_config.partitions.is_empty() {
+            queue_config.default_partition.clone()
+        } else {
+            let changed = changed_paths_for_head(git_repo, trunk_oid, head);
+            let refs: Vec<&str> = changed.iter().map(String::as_str).collect();
+            queue_config.partition_for_paths(&refs).to_owned()
+        };
+        partition_members.entry(part.clone()).or_default().push(idx);
+        head_partitions.push(part);
+    }
+
+    let history_samples: Vec<(String, i64, i64)> = history_batches
+        .iter()
+        .filter(|batch| {
+            matches!(
+                batch.outcome,
+                forge_connect::BatchOutcome::Passed | forge_connect::BatchOutcome::Failed
+            )
+        })
+        .filter_map(|batch| {
+            let started = batch.started_at.as_deref().and_then(parse_rfc3339_ms)?;
+            let ended = batch.ended_at.as_deref().and_then(parse_rfc3339_ms)?;
+            let part = batch
+                .partition
+                .as_deref()
+                .or(batch.queue_rule.as_deref())
+                .unwrap_or("default")
+                .to_owned();
+            Some((part, started, ended))
+        })
+        .collect();
+    let sample_refs: Vec<BatchDurationSample<'_>> = history_samples
+        .iter()
+        .map(|(part, started, ended)| BatchDurationSample {
+            partition: part.as_str(),
+            started_at_ms: *started,
+            ended_at_ms: *ended,
+        })
+        .collect();
+
     let mut earlier_conflict: HashMap<usize, (usize, Vec<String>)> = HashMap::new();
     let indices: HashMap<_, _> = heads
         .iter()
@@ -757,6 +953,65 @@ fn output_next(
             let data_missing_or_stale = !report.coverage.complete()
                 && !conflicts_with_trunk
                 && !conflicts_with_change_ahead;
+
+            let live_match = live_status.as_ref().and_then(|live| {
+                let pr_num = parse_pr_number_from_label(&labels[head])?;
+                estimate_live_placement(
+                    live,
+                    &history_batches,
+                    pr_num,
+                    now_ms,
+                    now_ms,
+                    DEFAULT_MAX_ETA_SAMPLE_AGE_MS,
+                    active_freeze.map(|w| w.id.as_str()),
+                )
+            });
+
+            let owned_placement = if let Some(live) = live_match {
+                OwnedQueuePlacement {
+                    partition: Some(live.partition),
+                    position: Some(live.position),
+                    queue_depth: Some(live.queue_depth),
+                    priority_tier: live.priority_tier,
+                    freeze_active: live.freeze_active,
+                    freeze_window: live.freeze_window,
+                    estimated_wait_ms: live.eta.estimated_wait_ms(),
+                    data_source: Some(live.data_source),
+                    evidence_age_ms: live.evidence_age_ms,
+                }
+            } else {
+                let part = &head_partitions[i];
+                let members = &partition_members[part];
+                let pos = u32::try_from(members.iter().position(|&m| m == i).unwrap_or(0) + 1).ok();
+                let depth = u32::try_from(members.len()).ok();
+                let eta = pos.map(|p| {
+                    estimate_partition_eta(
+                        &sample_refs,
+                        part,
+                        p,
+                        now_ms,
+                        DEFAULT_MAX_ETA_SAMPLE_AGE_MS,
+                    )
+                });
+                let estimated_wait_ms = eta.and_then(|e| e.estimated_wait_ms());
+                let data_source = if estimated_wait_ms.is_some() {
+                    "local_rehearsal+local_history"
+                } else {
+                    "local_rehearsal"
+                };
+                OwnedQueuePlacement {
+                    partition: Some(part.clone()),
+                    position: pos,
+                    queue_depth: depth,
+                    priority_tier: None,
+                    freeze_active: active_freeze.is_some(),
+                    freeze_window: active_freeze.map(|w| w.id.clone()),
+                    estimated_wait_ms,
+                    data_source: Some(data_source.to_owned()),
+                    evidence_age_ms: 0,
+                }
+            };
+            let borrowed_placement = owned_placement.as_borrowed();
             let decision = decide_next_step(&ChangeState {
                 data_missing_or_stale,
                 missing_source: data_missing_or_stale.then_some("rehearsal"),
@@ -766,12 +1021,19 @@ fn output_next(
                 blocking_change,
                 sibling_conflict_paths: &sibling_paths,
                 queued: true,
-                queue_position: u32::try_from(i + 1).ok(),
-                evidence_age_ms: 0,
+                queue_position: borrowed_placement.position,
+                normal_duration_ms: borrowed_placement.estimated_wait_ms,
+                queue_placement: Some(borrowed_placement),
+                evidence_age_ms: owned_placement.evidence_age_ms,
                 ..ChangeState::EMPTY
             });
             if !options.json {
-                println!("{}: {}", labels[head], decision.message);
+                println!(
+                    "{}: {} [{}]",
+                    labels[head],
+                    decision.message,
+                    format_placement_line(borrowed_placement, decision.evidence_age_ms)
+                );
             }
             json!({
                 "change": labels[head],
@@ -789,6 +1051,7 @@ fn output_next(
                 "do_not_push": decision.do_not_push,
                 "evidence_age_ms": decision.evidence_age_ms,
                 "evidence": evidence_json(decision.evidence),
+                "queue_placement": placement_json(borrowed_placement),
             })
         })
         .collect();
@@ -1018,6 +1281,8 @@ mod tests {
             db: None,
             landing_order: false,
             output_limit: None,
+            queue_status: None,
+            queue_history: None,
         }
     }
 

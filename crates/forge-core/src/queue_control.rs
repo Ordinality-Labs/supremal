@@ -32,6 +32,7 @@ pub struct RecognizedRepair {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseOwner {
     Supremal { deadline_ms: i64 },
+    SupremalFreeze { deadline_ms: i64 },
     Human,
 }
 
@@ -40,6 +41,7 @@ pub enum QueueActionKind {
     Pause,
     Resume,
     LabelTrunkFix,
+    ChangePriority,
 }
 
 /// Issued by the operator; one actor can only use it on one repository.
@@ -52,19 +54,54 @@ pub struct QueueActionGrant<'a> {
     pub expires_at_ms: i64,
 }
 
+/// Active recurring UTC freeze window evaluated from trusted-trunk configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveFreeze<'a> {
+    pub window_id: &'a str,
+    pub reason: &'a str,
+    pub ends_at_ms: i64,
+}
+
+/// Operator-requested priority tier swap for a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PriorityChangeRequest<'a> {
+    pub pull_request: u64,
+    pub target_tier: &'a str,
+    pub target_label: &'a str,
+    pub remove_labels: &'a [&'a str],
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueAction<'a> {
-    Pause { reason: &'a str, deadline_ms: i64 },
+    Pause {
+        reason: &'a str,
+        deadline_ms: i64,
+    },
     Resume,
-    LabelTrunkFix { pull_request: u64 },
+    LabelTrunkFix {
+        pull_request: u64,
+    },
+    FreezePause {
+        window_id: &'a str,
+        reason: &'a str,
+        deadline_ms: i64,
+    },
+    FreezeResume,
+    ChangePriority {
+        pull_request: u64,
+        target_tier: &'a str,
+        target_label: &'a str,
+        remove_labels: &'a [&'a str],
+    },
 }
 
 impl QueueAction<'_> {
     pub const fn kind(self) -> QueueActionKind {
         match self {
-            Self::Pause { .. } => QueueActionKind::Pause,
-            Self::Resume => QueueActionKind::Resume,
+            Self::Pause { .. } | Self::FreezePause { .. } => QueueActionKind::Pause,
+            Self::Resume | Self::FreezeResume { .. } => QueueActionKind::Resume,
             Self::LabelTrunkFix { .. } => QueueActionKind::LabelTrunkFix,
+            Self::ChangePriority { .. } => QueueActionKind::ChangePriority,
         }
     }
 }
@@ -105,6 +142,8 @@ pub struct QueueInput<'a> {
     pub incident: TrunkIncident<'a>,
     pub repair: Option<RecognizedRepair>,
     pub pause: Option<PauseOwner>,
+    pub active_freeze: Option<ActiveFreeze<'a>>,
+    pub priority_change: Option<PriorityChangeRequest<'a>>,
 }
 
 impl QueuePolicy {
@@ -116,15 +155,24 @@ impl QueuePolicy {
         grant: Option<QueueActionGrant<'_>>,
     ) -> Vec<QueueDecision<'a>> {
         let mut decisions = Vec::new();
-        let owned_pause = if let Some(PauseOwner::Supremal { deadline_ms }) = input.pause {
-            if input.now_ms >= deadline_ms {
-                decisions.push(QueueDecision::AskOperator(
-                    OperatorAttention::PauseTimeLimitExceeded,
-                ));
+        let (owned_incident_pause, owned_freeze_pause) = match input.pause {
+            Some(PauseOwner::Supremal { deadline_ms }) => {
+                if input.now_ms >= deadline_ms {
+                    decisions.push(QueueDecision::AskOperator(
+                        OperatorAttention::PauseTimeLimitExceeded,
+                    ));
+                }
+                (true, false)
             }
-            true
-        } else {
-            false
+            Some(PauseOwner::SupremalFreeze { deadline_ms }) => {
+                if input.now_ms >= deadline_ms {
+                    decisions.push(QueueDecision::AskOperator(
+                        OperatorAttention::PauseTimeLimitExceeded,
+                    ));
+                }
+                (false, true)
+            }
+            Some(PauseOwner::Human) | None => (false, false),
         };
         let allowed = |action: QueueAction<'_>| {
             grant.is_some_and(|g| {
@@ -148,8 +196,26 @@ impl QueuePolicy {
             });
             granted
         };
+
+        if let Some(change) = input.priority_change
+            && change.pull_request > 0
+            && !change.target_tier.trim().is_empty()
+            && !change.target_label.trim().is_empty()
+        {
+            add(
+                QueueAction::ChangePriority {
+                    pull_request: change.pull_request,
+                    target_tier: change.target_tier,
+                    target_label: change.target_label,
+                    remove_labels: change.remove_labels,
+                },
+                true,
+            );
+        }
+
+        let mut took_pause = false;
         match input.incident {
-            TrunkIncident::Passing if owned_pause => {
+            TrunkIncident::Passing if owned_incident_pause => {
                 add(QueueAction::Resume, true);
             }
             TrunkIncident::Confirmed { reason } => {
@@ -161,7 +227,7 @@ impl QueuePolicy {
                             },
                             true,
                         );
-                    if owned_pause {
+                    if owned_incident_pause {
                         add(QueueAction::Resume, prioritized);
                     }
                 } else if self.strategy == QueueRepairStrategy::PauseThenPriority
@@ -176,10 +242,34 @@ impl QueuePolicy {
                         },
                         true,
                     );
+                    took_pause = true;
                 }
             }
             _ => {}
         }
+
+        // Scheduled freeze windows apply when no human or incident pause holds the queue,
+        // and only lift a Supremal-owned freeze pause once the window ends and trunk passes.
+        if let Some(freeze) = input.active_freeze {
+            if !took_pause
+                && input.pause.is_none()
+                && !freeze.window_id.trim().is_empty()
+                && !freeze.reason.trim().is_empty()
+                && freeze.ends_at_ms > input.now_ms
+            {
+                add(
+                    QueueAction::FreezePause {
+                        window_id: freeze.window_id,
+                        reason: freeze.reason,
+                        deadline_ms: freeze.ends_at_ms,
+                    },
+                    true,
+                );
+            }
+        } else if owned_freeze_pause && matches!(input.incident, TrunkIncident::Passing) {
+            add(QueueAction::FreezeResume, true);
+        }
+
         decisions
     }
 }
@@ -200,6 +290,8 @@ mod tests {
         incident: TrunkIncident::Confirmed { reason: "incident" },
         repair: None,
         pause: None,
+        active_freeze: None,
+        priority_change: None,
     };
     const GRANT: QueueActionGrant<'static> = QueueActionGrant {
         automation_generation: 0,
@@ -357,6 +449,96 @@ mod tests {
                 QueueDecision::AskOperator(OperatorAttention::PauseTimeLimitExceeded),
                 QueueDecision::Granted(QueueAction::Resume)
             ]
+        );
+    }
+
+    #[test]
+    fn change_priority_requires_matching_unexpired_grant() {
+        let remove = ["priority:normal"];
+        let request = PriorityChangeRequest {
+            pull_request: 42,
+            target_tier: "high",
+            target_label: "priority:high",
+            remove_labels: &remove,
+        };
+        let input = QueueInput {
+            incident: TrunkIncident::Passing,
+            priority_change: Some(request),
+            ..INPUT
+        };
+        let expected = QueueAction::ChangePriority {
+            pull_request: 42,
+            target_tier: "high",
+            target_label: "priority:high",
+            remove_labels: &remove,
+        };
+        // Grant without ChangePriority only recommends.
+        assert_eq!(
+            POLICY.decide(input, Some(GRANT)),
+            vec![QueueDecision::Recommended(expected)]
+        );
+        // Matching unexpired grant allows ChangePriority.
+        let priority_grant = QueueActionGrant {
+            kinds: &[QueueActionKind::ChangePriority],
+            ..GRANT
+        };
+        assert_eq!(
+            POLICY.decide(input, Some(priority_grant)),
+            vec![QueueDecision::Granted(expected)]
+        );
+        // Expired grant only recommends.
+        let expired = QueueActionGrant {
+            expires_at_ms: 10,
+            ..priority_grant
+        };
+        assert_eq!(
+            POLICY.decide(input, Some(expired)),
+            vec![QueueDecision::Recommended(expected)]
+        );
+    }
+
+    #[test]
+    fn scheduled_freeze_pauses_and_resumes_without_overriding_human_pause() {
+        let freeze = ActiveFreeze {
+            window_id: "weekend-freeze",
+            reason: "Weekend merge freeze",
+            ends_at_ms: 100,
+        };
+        let opening = QueueInput {
+            incident: TrunkIncident::Passing,
+            active_freeze: Some(freeze),
+            ..INPUT
+        };
+        assert_eq!(
+            POLICY.decide(opening, Some(GRANT)),
+            vec![QueueDecision::Granted(QueueAction::FreezePause {
+                window_id: "weekend-freeze",
+                reason: "Weekend merge freeze",
+                deadline_ms: 100,
+            })]
+        );
+        // Human pause is never overridden when freeze opens or ends.
+        let human_during_freeze = QueueInput {
+            pause: Some(PauseOwner::Human),
+            ..opening
+        };
+        assert!(POLICY.decide(human_during_freeze, Some(GRANT)).is_empty());
+        let human_after_freeze = QueueInput {
+            active_freeze: None,
+            ..human_during_freeze
+        };
+        assert!(POLICY.decide(human_after_freeze, Some(GRANT)).is_empty());
+
+        // Supremal freeze pause is lifted when the window ends and trunk passes.
+        let ending = QueueInput {
+            incident: TrunkIncident::Passing,
+            pause: Some(PauseOwner::SupremalFreeze { deadline_ms: 100 }),
+            active_freeze: None,
+            ..INPUT
+        };
+        assert_eq!(
+            POLICY.decide(ending, Some(GRANT)),
+            vec![QueueDecision::Granted(QueueAction::FreezeResume)]
         );
     }
 }

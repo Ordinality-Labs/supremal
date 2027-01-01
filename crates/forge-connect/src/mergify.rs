@@ -8,6 +8,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use forge_core::action::ActionKind;
+use forge_core::queue_config::{BatchDurationSample, QueueEta, estimate_partition_eta};
 use serde_json::Value;
 
 use crate::action::Dispatch;
@@ -18,7 +19,7 @@ use crate::contract::{
     ListChangedRequest, RecordRef, denied_read, repository_parts, unsupported_action,
     valid_identifier,
 };
-use crate::model::{CheckEntry, FetchOutcome, TransportError};
+use crate::model::{CheckEntry, FetchOutcome, TransportError, parse_rfc3339_ms};
 
 /// Pinned `Mergify-Version` header value sent on every live API request.
 pub const DEFAULT_MERGIFY_API_VERSION: &str = "2026-11-16";
@@ -78,16 +79,32 @@ impl BatchOutcome {
 pub struct QueueBatchRecord {
     pub number: Option<u64>,
     pub id: Option<String>,
+    pub partition: Option<String>,
+    pub queue_rule: Option<String>,
+    pub priority: Option<String>,
+    pub priority_score: Option<i64>,
     pub members: Vec<u64>,
     pub base_commit: Option<String>,
     pub stacked_on: Vec<u64>,
     pub parent_ids: Vec<String>,
+    pub queued_at: Option<String>,
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
     pub outcome: BatchOutcome,
     pub jobs_ran: Vec<String>,
     pub jobs_failed: Vec<String>,
     pub jobs_skipped: Vec<String>,
+}
+
+/// Per-PR queue metadata extracted from Mergify live status payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedPullRequest {
+    pub number: u64,
+    pub partition: Option<String>,
+    pub queue_rule: Option<String>,
+    pub priority: Option<String>,
+    pub priority_score: Option<i64>,
+    pub queued_at: Option<String>,
 }
 
 /// One change's attempt through the merge queue.
@@ -105,8 +122,25 @@ pub struct QueueAttemptRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveQueueStatus {
     pub paused: bool,
+    pub pause_reason: Option<String>,
     pub api_version: String,
     pub batches: Vec<QueueBatchRecord>,
+    pub queued_pull_requests: Vec<QueuedPullRequest>,
+}
+
+/// Computed live queue placement and locally estimated ETA for one pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveQueuePlacement {
+    pub pr_number: u64,
+    pub partition: String,
+    pub position: u32,
+    pub queue_depth: u32,
+    pub priority_tier: Option<String>,
+    pub freeze_active: bool,
+    pub freeze_window: Option<String>,
+    pub eta: QueueEta,
+    pub data_source: String,
+    pub evidence_age_ms: u64,
 }
 
 /// Combined live + history queue snapshot.
@@ -823,8 +857,16 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
         .and_then(Value::as_bool)
         .or_else(|| root.get("paused").and_then(Value::as_bool))
         .unwrap_or(false);
+    let pause_reason = root
+        .get("pause")
+        .and_then(|p| p.get("reason"))
+        .and_then(Value::as_str)
+        .or_else(|| root.get("pause_reason").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     let mut batches = Vec::new();
+    let mut queued_pull_requests = Vec::new();
     if let Some(items) = root.get("batches").and_then(Value::as_array) {
         for item in items {
             let number = item
@@ -835,21 +877,42 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
                 .get("id")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
+            let partition = extract_named_field(item, &["partition", "scope", "queue_name"]);
+            let queue_rule = extract_named_field(item, &["queue_rule", "rule", "rule_name"]);
+            let (batch_priority, batch_priority_score) = extract_priority_fields(item);
             let parents = item["parent_ids"].as_array().into_iter().flatten();
             let stacked_on = parents.clone().filter_map(Value::as_u64).collect();
             let parent_ids = parents
                 .filter_map(Value::as_str)
                 .map(ToOwned::to_owned)
                 .collect();
-            let members = item
-                .get("pull_requests")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| p.get("number").and_then(Value::as_u64))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut members = Vec::new();
+            if let Some(arr) = item.get("pull_requests").and_then(Value::as_array) {
+                for pr in arr {
+                    if let Some(pr_num) = pr.get("number").and_then(Value::as_u64) {
+                        members.push(pr_num);
+                        let (pr_priority, pr_priority_score) = extract_priority_fields(pr);
+                        let pr_partition =
+                            extract_named_field(pr, &["partition", "scope", "queue_name"])
+                                .or_else(|| partition.clone());
+                        let pr_rule = extract_named_field(pr, &["queue_rule", "rule", "rule_name"])
+                            .or_else(|| queue_rule.clone());
+                        let pr_queued_at = pr
+                            .get("queued_at")
+                            .or_else(|| pr.get("entered_at"))
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        queued_pull_requests.push(QueuedPullRequest {
+                            number: pr_num,
+                            partition: pr_partition,
+                            queue_rule: pr_rule,
+                            priority: pr_priority.or_else(|| batch_priority.clone()),
+                            priority_score: pr_priority_score.or(batch_priority_score),
+                            queued_at: pr_queued_at,
+                        });
+                    }
+                }
+            }
             let base_commit = item
                 .get("base_sha")
                 .and_then(Value::as_str)
@@ -868,10 +931,19 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
             batches.push(QueueBatchRecord {
                 number,
                 id,
+                partition,
+                queue_rule,
+                priority: batch_priority,
+                priority_score: batch_priority_score,
                 members,
                 base_commit,
                 stacked_on,
                 parent_ids,
+                queued_at: item
+                    .get("queued_at")
+                    .or_else(|| item.get("created_at"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
                 started_at: item
                     .get("started_at")
                     .and_then(Value::as_str)
@@ -890,7 +962,163 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
 
     Ok(LiveQueueStatus {
         paused,
+        pause_reason,
         api_version: api_version.to_owned(),
         batches,
+        queued_pull_requests,
+    })
+}
+
+fn extract_named_field(obj: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        let Some(value) = obj.get(*key) else {
+            continue;
+        };
+        if let Some(text) = value.as_str().filter(|s| !s.is_empty()) {
+            return Some(text.to_owned());
+        }
+        if let Some(text) = value
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(text.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_priority_fields(obj: &Value) -> (Option<String>, Option<i64>) {
+    let mut name = extract_named_field(
+        obj,
+        &[
+            "priority_tier",
+            "priority_rule",
+            "priority_alias",
+            "priority",
+        ],
+    );
+    let mut score = obj
+        .get("priority_score")
+        .and_then(Value::as_i64)
+        .or_else(|| obj.get("priority").and_then(Value::as_i64))
+        .or_else(|| {
+            obj.get("priority")
+                .and_then(|p| p.get("score").or_else(|| p.get("value")))
+                .and_then(Value::as_i64)
+        });
+    if name.is_none()
+        && let Some(p) = obj.get("priority")
+    {
+        if let Some(alias) = p
+            .get("alias")
+            .or_else(|| p.get("tier"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            name = Some(alias.to_owned());
+        } else if let Some(val) = p.as_i64() {
+            score = Some(val);
+            name = Some(val.to_string());
+        }
+    }
+    (name, score)
+}
+
+/// Compute live queue placement (partition, 1-based position, queue depth, priority tier,
+/// freeze state) and locally estimated per-partition ETA for `pr_number`.
+///
+/// Missing or stale batch history produces an explicit `QueueEta::Unknown` (never 0ms).
+pub fn estimate_live_placement(
+    live: &LiveQueueStatus,
+    history_batches: &[QueueBatchRecord],
+    pr_number: u64,
+    now_ms: i64,
+    fetched_at_ms: i64,
+    max_history_age_ms: i64,
+    active_freeze_window: Option<&str>,
+) -> Option<LiveQueuePlacement> {
+    let mut partition_prs: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut target_partition: Option<String> = None;
+
+    for batch in &live.batches {
+        if matches!(batch.outcome, BatchOutcome::Passed | BatchOutcome::Failed) {
+            continue;
+        }
+        let partition = batch
+            .partition
+            .as_deref()
+            .or(batch.queue_rule.as_deref())
+            .unwrap_or("default")
+            .to_owned();
+        let entry = partition_prs.entry(partition.clone()).or_default();
+        for &member in &batch.members {
+            if !entry.contains(&member) {
+                entry.push(member);
+            }
+            if member == pr_number && target_partition.is_none() {
+                target_partition = Some(partition.clone());
+            }
+        }
+    }
+
+    let partition = target_partition?;
+    let members = partition_prs.get(&partition)?;
+    let position = u32::try_from(members.iter().position(|&n| n == pr_number)? + 1).ok()?;
+    let queue_depth = u32::try_from(members.len()).ok()?;
+    let priority_tier = live
+        .queued_pull_requests
+        .iter()
+        .find(|pr| pr.number == pr_number)
+        .and_then(|pr| pr.priority.clone());
+
+    let owned_samples: Vec<(String, i64, i64)> = history_batches
+        .iter()
+        .filter(|batch| matches!(batch.outcome, BatchOutcome::Passed | BatchOutcome::Failed))
+        .filter_map(|batch| {
+            let started = batch.started_at.as_deref().and_then(parse_rfc3339_ms)?;
+            let ended = batch.ended_at.as_deref().and_then(parse_rfc3339_ms)?;
+            let part = batch
+                .partition
+                .as_deref()
+                .or(batch.queue_rule.as_deref())
+                .unwrap_or("default")
+                .to_owned();
+            Some((part, started, ended))
+        })
+        .collect();
+    let samples: Vec<BatchDurationSample<'_>> = owned_samples
+        .iter()
+        .map(|(part, started, ended)| BatchDurationSample {
+            partition: part.as_str(),
+            started_at_ms: *started,
+            ended_at_ms: *ended,
+        })
+        .collect();
+    let eta = estimate_partition_eta(&samples, &partition, position, now_ms, max_history_age_ms);
+    let data_source = match eta {
+        QueueEta::Estimated { .. } => "mergify_live+local_history".to_owned(),
+        QueueEta::Unknown { .. } => "mergify_live".to_owned(),
+    };
+    let evidence_age_ms = u64::try_from(now_ms.saturating_sub(fetched_at_ms).max(0)).unwrap_or(0);
+    let freeze_window = active_freeze_window.map(str::to_owned).or_else(|| {
+        live.pause_reason
+            .as_deref()
+            .and_then(forge_store::parse_freeze_window_id)
+            .map(str::to_owned)
+    });
+    let freeze_active = active_freeze_window.is_some() || (live.paused && freeze_window.is_some());
+
+    Some(LiveQueuePlacement {
+        pr_number,
+        partition,
+        position,
+        queue_depth,
+        priority_tier,
+        freeze_active,
+        freeze_window,
+        eta,
+        data_source,
+        evidence_age_ms,
     })
 }

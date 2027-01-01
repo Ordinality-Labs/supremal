@@ -1,9 +1,10 @@
 //! Drive a repository's queue from fresh host state and a trusted incident observation.
 
-use forge_core::action::{ActionKind, ActionState};
+use forge_core::action::{ActionClass, ActionKind, ActionPreview, ActionState, ActionTarget};
 use forge_core::queue_control::{
-    OperatorAttention, PauseOwner, QueueAction, QueueActionGrant, QueueDecision, QueueInput,
-    QueuePolicy, RecognizedRepair, TRUNK_FIX_LABEL, TrunkIncident,
+    ActiveFreeze, OperatorAttention, PauseOwner, PriorityChangeRequest, QueueAction,
+    QueueActionGrant, QueueDecision, QueueInput, QueuePolicy, RecognizedRepair, TRUNK_FIX_LABEL,
+    TrunkIncident,
 };
 use forge_store::{
     NewAction, NewActionLogEntry, PersistedQueuePause, QueuePauseUpdate, SqliteStore, StoreError,
@@ -31,6 +32,47 @@ pub struct QueueObservation<'a> {
     pub now_ms: i64,
     pub incident: TrunkIncident<'a>,
     pub repair: Option<RecognizedRepair>,
+    pub active_freeze: Option<ActiveFreeze<'a>>,
+    pub priority_change: Option<PriorityChangeRequest<'a>>,
+}
+
+/// Build an auditable A1 [`ActionPreview`] for a mutually exclusive priority tier label swap.
+pub fn preview_priority_change(
+    account: &str,
+    repository: &str,
+    request: PriorityChangeRequest<'_>,
+    expected_revision: &str,
+    idempotency_key: &str,
+) -> ActionPreview {
+    let effect = if request.remove_labels.is_empty() {
+        format!(
+            "set priority tier '{}' (+{})",
+            request.target_tier, request.target_label
+        )
+    } else {
+        format!(
+            "set priority tier '{}' (+{}, -{})",
+            request.target_tier,
+            request.target_label,
+            request.remove_labels.join(", -")
+        )
+    };
+    ActionPreview {
+        account: account.to_owned(),
+        target: ActionTarget {
+            repository: repository.to_owned(),
+            subject: format!("pull/{}", request.pull_request),
+        },
+        expected_revision: expected_revision.to_owned(),
+        effect,
+        cost: format!(
+            "{} host label write(s)",
+            request.remove_labels.len().saturating_add(1)
+        ),
+        action_class: ActionClass::A1,
+        action_kind: ActionKind::ChangePriority,
+        idempotency_key: idempotency_key.to_owned(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,8 +116,13 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
             now_ms,
             incident,
             repair,
+            active_freeze,
+            priority_change,
         } = observation;
-        if !valid_repository(repository) || repair.is_some_and(|repair| repair.pull_request == 0) {
+        if !valid_repository(repository)
+            || repair.is_some_and(|repair| repair.pull_request == 0)
+            || priority_change.is_some_and(|change| change.pull_request == 0)
+        {
             return Err(QueueControlError::InvalidObservation);
         }
         let generation = store.automation_generation()?;
@@ -106,6 +153,8 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                 incident,
                 repair,
                 pause,
+                active_freeze,
+                priority_change,
             },
             grant,
         );
@@ -131,52 +180,46 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                         } => {
                             let reason =
                                 store.record_queue_pause(repository, reason, deadline_ms)?;
-                            let attempt = QueueAttempt::begin(
+                            if !self.apply_host_pause(
                                 store,
                                 observation,
-                                ActionKind::PauseQueue,
-                                "queue",
+                                &url,
                                 &reason,
-                                "Mergify queue application",
                                 generation,
-                            )?;
-                            let result = self
-                                .write
-                                .put_pause(
-                                    &url,
-                                    QUEUE_PAUSE_API_VERSION,
-                                    &serde_json::json!({ "reason": reason }),
-                                    Dispatch::new(store, generation),
-                                )
-                                .and_then(|reply| parse_queue_pause(&reply));
-                            let pause = match result {
-                                Ok(HostPause::Paused {
-                                    reason: Some(actual),
-                                    paused_at: Some(at),
-                                }) if actual == reason => Ok(Some(at)),
-                                Ok(_) => Ok(None),
-                                Err(error) => Err(error),
-                            };
-                            let confirmed = pause.as_ref().ok().and_then(|at| at.as_deref());
-                            attempt.finish(
-                                store,
-                                confirmed.is_some(),
-                                confirmed.map(|at| QueuePauseUpdate::Confirm {
-                                    repository,
-                                    reason: &reason,
-                                    at,
-                                }),
-                            )?;
-                            if pause?.is_none() {
+                            )? {
                                 outcomes.push(QueueOutcome::AskOperator(
                                     OperatorAttention::PauseStateUnconfirmed,
                                 ));
                                 break;
                             }
                         }
-                        QueueAction::Resume => {
-                            // Recheck after the label write: the operator may have
-                            // replaced the pause while the repair was prioritized.
+                        QueueAction::FreezePause {
+                            window_id,
+                            reason,
+                            deadline_ms,
+                        } => {
+                            let reason = store.record_freeze_pause(
+                                repository,
+                                window_id,
+                                reason,
+                                deadline_ms,
+                            )?;
+                            if !self.apply_host_pause(
+                                store,
+                                observation,
+                                &url,
+                                &reason,
+                                generation,
+                            )? {
+                                outcomes.push(QueueOutcome::AskOperator(
+                                    OperatorAttention::PauseStateUnconfirmed,
+                                ));
+                                break;
+                            }
+                        }
+                        QueueAction::Resume | QueueAction::FreezeResume => {
+                            // Recheck after any label write: the operator may have
+                            // replaced the pause with a human pause.
                             let current = self.read_pause(&url)?;
                             if current != remote {
                                 outcomes.push(QueueOutcome::AskOperator(
@@ -236,12 +279,109 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                             attempt.finish(store, result.is_ok(), None)?;
                             result?;
                         }
+                        QueueAction::ChangePriority {
+                            pull_request,
+                            target_tier,
+                            target_label,
+                            remove_labels,
+                        } => {
+                            self.github.authorize_for_store(store, repository)?;
+                            let effect = if remove_labels.is_empty() {
+                                format!("priority:{target_tier} (+{target_label})")
+                            } else {
+                                format!(
+                                    "priority:{target_tier} (+{target_label}, -{})",
+                                    remove_labels.join(", -")
+                                )
+                            };
+                            let attempt = QueueAttempt::begin(
+                                store,
+                                observation,
+                                ActionKind::ChangePriority,
+                                &format!("pull/{pull_request}"),
+                                &effect,
+                                &self.github.account(),
+                                generation,
+                            )?;
+                            let mut swap_result = Ok(());
+                            for &stale in remove_labels {
+                                if stale.eq_ignore_ascii_case(target_label) {
+                                    continue;
+                                }
+                                if let Err(err) = self.github.remove_label(
+                                    repository,
+                                    pull_request,
+                                    stale,
+                                    Dispatch::new(store, generation),
+                                ) {
+                                    swap_result = Err(err);
+                                    break;
+                                }
+                            }
+                            if swap_result.is_ok() {
+                                swap_result = self.github.add_label(
+                                    repository,
+                                    pull_request,
+                                    target_label,
+                                    Dispatch::new(store, generation),
+                                );
+                            }
+                            attempt.finish(store, swap_result.is_ok(), None)?;
+                            swap_result?;
+                        }
                     }
                     outcomes.push(QueueOutcome::Applied(action));
                 }
             }
         }
         Ok(outcomes)
+    }
+
+    fn apply_host_pause(
+        &mut self,
+        store: &mut SqliteStore,
+        observation: QueueObservation<'_>,
+        url: &str,
+        reason: &str,
+        generation: i64,
+    ) -> Result<bool, QueueControlError> {
+        let attempt = QueueAttempt::begin(
+            store,
+            observation,
+            ActionKind::PauseQueue,
+            "queue",
+            reason,
+            "Mergify queue application",
+            generation,
+        )?;
+        let result = self
+            .write
+            .put_pause(
+                url,
+                QUEUE_PAUSE_API_VERSION,
+                &serde_json::json!({ "reason": reason }),
+                Dispatch::new(store, generation),
+            )
+            .and_then(|reply| parse_queue_pause(&reply));
+        let pause = match result {
+            Ok(HostPause::Paused {
+                reason: Some(actual),
+                paused_at: Some(at),
+            }) if actual == reason => Ok(Some(at)),
+            Ok(_) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let confirmed = pause.as_ref().ok().and_then(|at| at.as_deref());
+        attempt.finish(
+            store,
+            confirmed.is_some(),
+            confirmed.map(|at| QueuePauseUpdate::Confirm {
+                repository: observation.repository,
+                reason,
+                at,
+            }),
+        )?;
+        Ok(pause?.is_some())
     }
 
     fn read_pause(&mut self, url: &str) -> Result<HostPause, TransportError> {
@@ -337,13 +477,22 @@ fn matching_pause(host: &HostPause, local: &PersistedQueuePause) -> Option<Pause
     else {
         return None;
     };
-    (reason == &local.reason
-        && local
+    if reason != &local.reason
+        || !local
             .host_paused_at
             .as_ref()
-            .is_none_or(|expected| expected == at))
-    .then_some(PauseOwner::Supremal {
-        deadline_ms: local.deadline_ms,
+            .is_none_or(|expected| expected == at)
+    {
+        return None;
+    }
+    Some(if local.freeze_window_id.is_some() {
+        PauseOwner::SupremalFreeze {
+            deadline_ms: local.deadline_ms,
+        }
+    } else {
+        PauseOwner::Supremal {
+            deadline_ms: local.deadline_ms,
+        }
     })
 }
 

@@ -2,7 +2,7 @@
 
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
-use crate::next_step::{ChangeState, NextStep, decide_next_step};
+use crate::next_step::{ChangeState, NextStep, QueuePlacement, decide_next_step};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineKind {
@@ -57,6 +57,33 @@ pub struct ChangeLinks {
     pub latest_batch_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueuePlacementSummary {
+    pub partition: Option<String>,
+    pub position: Option<u32>,
+    pub queue_depth: Option<u32>,
+    pub priority_tier: Option<String>,
+    pub freeze_active: bool,
+    pub freeze_window: Option<String>,
+    pub estimated_wait_ms: Option<u64>,
+    pub data_source: Option<String>,
+}
+
+impl QueuePlacementSummary {
+    pub fn as_borrowed(&self) -> QueuePlacement<'_> {
+        QueuePlacement {
+            partition: self.partition.as_deref(),
+            position: self.position,
+            queue_depth: self.queue_depth,
+            priority_tier: self.priority_tier.as_deref(),
+            freeze_active: self.freeze_active,
+            freeze_window: self.freeze_window.as_deref(),
+            estimated_wait_ms: self.estimated_wait_ms,
+            data_source: self.data_source.as_deref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeExplanation {
     pub change_id: String,
@@ -74,6 +101,7 @@ pub struct ChangeExplanation {
     pub first_green_ms: Option<u64>,
     pub opened_ms: Option<u64>,
     pub landed_ms: Option<u64>,
+    pub queue_placement: Option<QueuePlacementSummary>,
 }
 
 /// The first active state wins when measurements overlap.
@@ -130,6 +158,7 @@ pub struct ChangeEvidence<'a> {
     pub spans: Vec<StateSpan>,
     pub host_url: Option<String>,
     pub timeline: Vec<TimelineEntry>,
+    pub queue_placement: Option<QueuePlacementSummary>,
 }
 
 pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
@@ -202,10 +231,14 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
     let own_check_failed = checks
         .values()
         .any(|&(failed, trunk)| failed && trunk == Some(true));
-    let queued = attempts.values().any(|&active| active);
+    let queued = attempts.values().any(|&active| active) || evidence.queue_placement.is_some();
     let missing_check_comparison = checks
         .values()
         .any(|&(failed, trunk)| failed && trunk.is_none());
+    let borrowed_placement = evidence
+        .queue_placement
+        .as_ref()
+        .map(QueuePlacementSummary::as_borrowed);
     let decision = decide_next_step(&ChangeState {
         data_missing_or_stale: evidence.stale
             || current_revision.is_none()
@@ -218,6 +251,7 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
         needs_decision: needs_review,
         conflicts_with_change_ahead: false,
         queued,
+        queue_placement: borrowed_placement,
         evidence_age_ms,
         ..ChangeState::EMPTY
     });
@@ -245,11 +279,25 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
             NextStep::Decide => "ask a maintainer to decide",
             NextStep::Unknown => unreachable!(),
         };
+        let detail = if decision.reason_code == "queued_or_running" {
+            evidence
+                .queue_placement
+                .as_ref()
+                .map(format_queue_summary)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let summary = if detail.is_empty() {
+            format!("{} Next step: {next}.", decision.message)
+        } else {
+            format!("{} {detail} Next step: {next}.", decision.message)
+        };
         (
             decision.step,
             decision.reason_code,
             decision.message,
-            format!("{} Next step: {next}.", decision.message),
+            summary,
             decision.do_not_push,
         )
     };
@@ -290,6 +338,37 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
         first_green_ms: evidence.first_green_ms,
         opened_ms: evidence.opened_ms,
         landed_ms,
+        queue_placement: evidence.queue_placement,
+    }
+}
+
+fn format_queue_summary(placement: &QueuePlacementSummary) -> String {
+    let mut parts = Vec::new();
+    if let Some(partition) = &placement.partition {
+        parts.push(format!("partition {partition}"));
+    }
+    match (placement.position, placement.queue_depth) {
+        (Some(pos), Some(depth)) => parts.push(format!("position {pos}/{depth}")),
+        (Some(pos), None) => parts.push(format!("position {pos}")),
+        _ => {}
+    }
+    if let Some(tier) = &placement.priority_tier {
+        parts.push(format!("priority {tier}"));
+    }
+    if placement.freeze_active {
+        match &placement.freeze_window {
+            Some(window) => parts.push(format!("freeze active ({window})")),
+            None => parts.push("freeze active".into()),
+        }
+    }
+    match placement.estimated_wait_ms {
+        Some(ms) => parts.push(format!("normal wait {}s", ms / 1_000)),
+        None => parts.push("ETA unknown".into()),
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("Queue: {}.", parts.join(", "))
     }
 }
 
@@ -411,5 +490,36 @@ mod tests {
         assert_eq!(result.queue_secs, 4);
         assert_eq!(result.total_secs, 11);
         assert_eq!(result.unknown_secs, 0);
+    }
+
+    #[test]
+    fn queued_explanation_surfaces_partition_position_freeze_and_eta() {
+        let evidence = ChangeEvidence {
+            change_id: "#4918".into(),
+            as_of_ms: 10_000,
+            timeline: vec![entry("abc1234", 5_000, 1, TimelineKind::Revision)],
+            queue_placement: Some(QueuePlacementSummary {
+                partition: Some("core-solo".into()),
+                position: Some(2),
+                queue_depth: Some(4),
+                priority_tier: Some("high".into()),
+                freeze_active: true,
+                freeze_window: Some("weekend-freeze".into()),
+                estimated_wait_ms: Some(180_000),
+                data_source: Some("mergify_live+local_history".into()),
+            }),
+            ..ChangeEvidence::default()
+        };
+        let explained = explain_change(evidence);
+        assert_eq!(explained.step, NextStep::Wait);
+        assert_eq!(explained.reason_code, "queued_or_running");
+        assert!(explained.do_not_push);
+        assert!(explained.summary.contains("partition core-solo"));
+        assert!(explained.summary.contains("position 2/4"));
+        assert!(explained.summary.contains("priority high"));
+        assert!(explained.summary.contains("freeze active (weekend-freeze)"));
+        assert!(explained.summary.contains("normal wait 180s"));
+        assert_eq!(explained.evidence_age_ms, 5_000);
+        assert!(explained.queue_placement.is_some());
     }
 }

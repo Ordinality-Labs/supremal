@@ -222,3 +222,135 @@ fn recorded_window_reference_has_941_batches_and_659_failed() {
     assert_eq!(expected["queue"]["batches"].as_u64(), Some(941));
     assert_eq!(expected["queue"]["failed"].as_u64(), Some(659));
 }
+
+#[test]
+fn live_status_parses_partitions_queue_rules_priorities_and_computes_eta() {
+    use forge_connect::estimate_live_placement;
+    use forge_core::queue_config::{EtaUnknownReason, QueueEta};
+
+    let raw = serde_json::json!({
+        "pause": {
+            "paused": true,
+            "reason": "Supremal act-1 [freeze:weekend-freeze]: Weekend merge freeze"
+        },
+        "batches": [
+            {
+                "id": 6001,
+                "partition": "core-solo",
+                "queue_rule": {"name": "core-solo"},
+                "priority_rule": "urgent",
+                "priority_score": 3000,
+                "queued_at": "2027-01-01T10:00:00Z",
+                "started_at": "2027-01-01T10:01:00Z",
+                "status": "running",
+                "pull_requests": [
+                    { "number": 701, "priority": { "alias": "urgent", "score": 3000 } }
+                ]
+            },
+            {
+                "id": 6002,
+                "partition": "core-solo",
+                "queue_rule": "core-solo",
+                "status": "queued",
+                "pull_requests": [
+                    { "number": 702, "priority_tier": "custom_future_tier" }
+                ]
+            },
+            {
+                "id": 6003,
+                "queue_rule": "default",
+                "status": "queued",
+                "pull_requests": [
+                    { "number": 703, "priority": 1000 }
+                ]
+            }
+        ]
+    });
+
+    let status = parse_live_status_json(&raw.to_string(), DEFAULT_MERGIFY_API_VERSION).unwrap();
+    assert!(status.paused);
+    assert_eq!(status.batches[0].partition.as_deref(), Some("core-solo"));
+    assert_eq!(status.batches[0].queue_rule.as_deref(), Some("core-solo"));
+    assert_eq!(status.batches[0].priority.as_deref(), Some("urgent"));
+    assert_eq!(status.batches[0].priority_score, Some(3000));
+    assert_eq!(
+        status.batches[0].queued_at.as_deref(),
+        Some("2027-01-01T10:00:00Z")
+    );
+    // Unknown priority strings are preserved safely.
+    assert_eq!(
+        status.queued_pull_requests[1].priority.as_deref(),
+        Some("custom_future_tier")
+    );
+    assert_eq!(status.queued_pull_requests[2].priority_score, Some(1000));
+
+    let history_raw = serde_json::json!({
+        "batches": [
+            {
+                "id": 5990,
+                "partition": "core-solo",
+                "status": "merged",
+                "started_at": "2027-01-01T09:00:00Z",
+                "ended_at": "2027-01-01T09:04:00Z",
+                "pull_requests": [{ "number": 690 }]
+            },
+            {
+                "id": 5991,
+                "partition": "core-solo",
+                "status": "merged",
+                "started_at": "2027-01-01T09:10:00Z",
+                "ended_at": "2027-01-01T09:16:00Z",
+                "pull_requests": [{ "number": 691 }]
+            }
+        ]
+    });
+    let history =
+        parse_live_status_json(&history_raw.to_string(), DEFAULT_MERGIFY_API_VERSION).unwrap();
+    let now_ms = forge_connect::parse_rfc3339_ms("2027-01-01T10:05:00Z").unwrap();
+    let fetched_at_ms = forge_connect::parse_rfc3339_ms("2027-01-01T10:04:55Z").unwrap();
+
+    // PR 702 is 2nd of 2 in core-solo; median of [4m, 6m] = 5m -> 2 * 5m = 10m (600_000ms).
+    let placed = estimate_live_placement(
+        &status,
+        &history.batches,
+        702,
+        now_ms,
+        fetched_at_ms,
+        3_600_000 * 24,
+        None,
+    )
+    .unwrap();
+    assert_eq!(placed.partition, "core-solo");
+    assert_eq!(placed.position, 2);
+    assert_eq!(placed.queue_depth, 2);
+    assert_eq!(placed.priority_tier.as_deref(), Some("custom_future_tier"));
+    assert!(placed.freeze_active);
+    assert_eq!(placed.freeze_window.as_deref(), Some("weekend-freeze"));
+    assert_eq!(placed.eta.estimated_wait_ms(), Some(600_000));
+    assert_eq!(placed.data_source, "mergify_live+local_history");
+    assert_eq!(placed.evidence_age_ms, 5_000);
+
+    // PR 703 is in default partition with no history -> explicit Unknown ETA (never 0ms).
+    let no_history = estimate_live_placement(
+        &status,
+        &history.batches,
+        703,
+        now_ms,
+        fetched_at_ms,
+        3_600_000 * 24,
+        None,
+    )
+    .unwrap();
+    assert_eq!(no_history.partition, "default");
+    assert_eq!(no_history.position, 1);
+    assert_eq!(no_history.queue_depth, 1);
+    assert_eq!(
+        no_history.eta,
+        QueueEta::Unknown {
+            reason: EtaUnknownReason::MissingHistory,
+            sample_count: 0,
+            newest_sample_age_ms: None,
+        }
+    );
+    assert_eq!(no_history.data_source, "mergify_live");
+}

@@ -10,6 +10,7 @@ pub mod jujutsu;
 pub mod mirror;
 mod open_rehearsal;
 pub mod ordinality;
+pub mod queue_config;
 pub use open_rehearsal::{
     CacheKey, Comparison, Coverage, LandingComparison, MergeKind, Rehearsal, RehearsalCache,
     RehearsalError, RehearsalLimits, local_heads, rehearse, resolve_commits, share_history,

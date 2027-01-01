@@ -26,17 +26,29 @@ pub struct PersistedQueuePause {
     pub deadline_ms: i64,
     pub reason: String,
     pub host_paused_at: Option<String>,
+    pub freeze_window_id: Option<String>,
 }
 
 impl PersistedQueuePause {
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let reason: String = row.get(2)?;
+        let freeze_window_id = parse_freeze_window_id(&reason).map(str::to_owned);
         Ok(Self {
             repository: row.get(0)?,
             deadline_ms: row.get(1)?,
-            reason: row.get(2)?,
+            reason,
             host_paused_at: row.get(3)?,
+            freeze_window_id,
         })
     }
+}
+
+/// Extract the scheduled freeze window ID from a Supremal-formatted pause reason, if present.
+pub fn parse_freeze_window_id(reason: &str) -> Option<&str> {
+    let rest = reason.strip_prefix("Supremal ")?;
+    let (_, after_id) = rest.split_once(" [freeze:")?;
+    let (window_id, _) = after_id.split_once("]: ")?;
+    (!window_id.is_empty()).then_some(window_id)
 }
 
 impl SqliteStore {
@@ -108,6 +120,38 @@ impl SqliteStore {
         let id = self.new_action_id()?;
         let prefix = format!("Supremal {id}: ");
         let reason: String = incident_reason.chars().take(255 - prefix.len()).collect();
+        let reason = prefix + &reason;
+        self.conn.execute(
+            "INSERT INTO queue_pauses (repository, deadline_ms, reason) VALUES (?1, ?2, ?3)",
+            params![repository, deadline_ms, reason],
+        )?;
+        Ok(reason)
+    }
+
+    /// Save the intent before attempting a scheduled freeze pause. The request reason
+    /// carries both an operation ID and the freeze window ID so automation only lifts
+    /// its own freeze pause and never overrides a human pause.
+    pub fn record_freeze_pause(
+        &mut self,
+        repository: &str,
+        window_id: &str,
+        freeze_reason: &str,
+        deadline_ms: i64,
+    ) -> Result<String, StoreError> {
+        if window_id.is_empty()
+            || window_id.len() > 64
+            || !window_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(StoreError::InvalidInput(format!(
+                "invalid freeze window id: {window_id}"
+            )));
+        }
+        let id = self.new_action_id()?;
+        let prefix = format!("Supremal {id} [freeze:{window_id}]: ");
+        let max_reason = 255_usize.saturating_sub(prefix.len());
+        let reason: String = freeze_reason.chars().take(max_reason).collect();
         let reason = prefix + &reason;
         self.conn.execute(
             "INSERT INTO queue_pauses (repository, deadline_ms, reason) VALUES (?1, ?2, ?3)",
@@ -300,6 +344,26 @@ mod tests {
                 .host_paused_at
                 .as_deref(),
             Some("host time")
+        );
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn freeze_pause_records_and_parses_window_id() {
+        let db = crate::tests::temp_db("freeze-pause");
+        let mut store = SqliteStore::open(&db).unwrap();
+        let reason = store
+            .record_freeze_pause("owner/repo", "weekend-freeze", "Weekend merge freeze", 999)
+            .unwrap();
+        assert!(reason.contains("[freeze:weekend-freeze]: Weekend merge freeze"));
+        let pause = store.queue_pause("owner/repo").unwrap().unwrap();
+        assert_eq!(pause.freeze_window_id.as_deref(), Some("weekend-freeze"));
+        assert_eq!(pause.deadline_ms, 999);
+        assert!(
+            store
+                .record_freeze_pause("owner/other", "bad id!", "reason", 999)
+                .is_err()
         );
         drop(store);
         crate::tests::cleanup(&db);

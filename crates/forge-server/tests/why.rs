@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use forge_core::next_step::NextStep;
 use forge_core::why::{RevisionStatus, TimelineKind};
-use forge_server::why::{WhyReplay, render_change_json, render_change_page_html};
+use forge_server::why::{
+    WhyReplay, render_change_json, render_change_page_html, render_change_text,
+};
 use serde_json::Value;
 
 #[test]
@@ -259,4 +261,52 @@ fn a_45_revision_change_opens_within_budget() {
         "HTML: {page_elapsed:?}"
     );
     println!("45 revisions: JSON/core {json_elapsed:?}; HTML {page_elapsed:?}");
+}
+
+#[test]
+fn queue_status_event_surfaces_partition_priority_position_and_eta() {
+    let events = r#"
+{"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0}
+{"kind":"revision","number":42,"timestamp_ms":1000,"sequence":1,"oid":"head","index":0}
+{"kind":"batch_opened","number":51,"members":[42],"timestamp_ms":2000,"sequence":2}
+{"kind":"queue_status","number":42,"timestamp_ms":5000,"sequence":3,"partition":"backend","priority_tier":"high","queue_position":2,"queue_depth":5,"estimated_wait_ms":180000,"data_source":"mergify_live_status"}
+"#;
+    let change = WhyReplay::read(Cursor::new(events)).unwrap().explain("42");
+    assert_eq!(change.step, NextStep::Wait);
+    assert!(change.do_not_push);
+    let placement = change.queue_placement.as_ref().expect("queue placement");
+    assert_eq!(placement.partition.as_deref(), Some("backend"));
+    assert_eq!(placement.priority_tier.as_deref(), Some("high"));
+    assert_eq!(placement.position, Some(2));
+    assert_eq!(placement.queue_depth, Some(5));
+    assert_eq!(placement.estimated_wait_ms, Some(180_000));
+    assert_eq!(
+        placement.data_source.as_deref(),
+        Some("mergify_live_status")
+    );
+
+    let json: Value = serde_json::from_str(&render_change_json(&change)).unwrap();
+    assert_eq!(json["data"]["queue_placement"]["partition"], "backend");
+    assert_eq!(json["data"]["queue_placement"]["priority_tier"], "high");
+    assert_eq!(json["data"]["queue_placement"]["position"], 2);
+    assert_eq!(json["data"]["queue_placement"]["queue_depth"], 5);
+    assert_eq!(
+        json["data"]["queue_placement"]["estimated_wait_ms"],
+        180_000
+    );
+    assert_eq!(
+        json["data"]["queue_placement"]["data_source"],
+        "mergify_live_status"
+    );
+
+    let text = render_change_text(&change);
+    assert!(
+        text.contains("Queue: partition=backend position=2/5 priority=high"),
+        "{text}"
+    );
+    assert!(text.contains("eta=0h 03m 00s"), "{text}");
+
+    let html = render_change_page_html(&change);
+    assert!(html.contains("backend"), "{html}");
+    assert!(html.contains("high"), "{html}");
 }

@@ -98,26 +98,44 @@ pub fn render_change_json(change: &ChangeExplanation) -> String {
         .current_revision
         .as_deref()
         .map(|oid| text_ref("revision_oid", oid));
-    json!({
-        "schema":SCHEMA, "command":"why", "ok":true, "data":{
-            "untrusted_context":context,
-            "step":step_name(change.step), "reason_code":change.reason_code, "reason_text":change.reason_text,
-            "summary":change.summary, "do_not_push":change.do_not_push, "evidence_age_ms":change.evidence_age_ms,
-            "current_revision":current_revision,
-            "opened_ms":change.opened_ms, "first_green_ms":change.first_green_ms, "landed_ms":change.landed_ms,
-            "revisions":revisions, "timeline":timeline,
-            "state_durations":{
-                "waiting_on_broken_trunk_secs":durations.waiting_on_broken_trunk_secs, "queue_secs":durations.queue_secs,
-                "ci_secs":durations.ci_secs, "repair_secs":durations.repair_secs, "review_secs":durations.review_secs,
-                "unknown_secs":durations.unknown_secs, "total_secs":durations.total_secs,
-            },
-            "links":{
-                "host_url":change.links.host_url.as_deref().and_then(safe_link),
-                "latest_job_url":change.links.latest_job_url.as_deref().and_then(safe_link),
-                "latest_batch_url":change.links.latest_batch_url.as_deref().and_then(safe_link),
-            }
+    let queue_placement = change.queue_placement.as_ref().map(|p| {
+        json!({
+            "partition": p.partition.as_deref().map(clean),
+            "position": p.position,
+            "queue_depth": p.queue_depth,
+            "priority_tier": p.priority_tier.as_deref().map(clean),
+            "freeze_active": p.freeze_active,
+            "freeze_window": p.freeze_window.as_deref().map(clean),
+            "estimated_wait_ms": p.estimated_wait_ms,
+            "data_source": p.data_source.as_deref().map(clean),
+            "evidence_age_ms": change.evidence_age_ms,
+        })
+    });
+    let mut data = json!({
+        "untrusted_context":context,
+        "step":step_name(change.step), "reason_code":change.reason_code, "reason_text":change.reason_text,
+        "summary":change.summary, "do_not_push":change.do_not_push, "evidence_age_ms":change.evidence_age_ms,
+        "current_revision":current_revision,
+        "opened_ms":change.opened_ms, "first_green_ms":change.first_green_ms, "landed_ms":change.landed_ms,
+        "revisions":revisions, "timeline":timeline,
+        "state_durations":{
+            "waiting_on_broken_trunk_secs":durations.waiting_on_broken_trunk_secs, "queue_secs":durations.queue_secs,
+            "ci_secs":durations.ci_secs, "repair_secs":durations.repair_secs, "review_secs":durations.review_secs,
+            "unknown_secs":durations.unknown_secs, "total_secs":durations.total_secs,
+        },
+        "links":{
+            "host_url":change.links.host_url.as_deref().and_then(safe_link),
+            "latest_job_url":change.links.latest_job_url.as_deref().and_then(safe_link),
+            "latest_batch_url":change.links.latest_batch_url.as_deref().and_then(safe_link),
         }
-    }).to_string()
+    });
+    if let Some(placement) = queue_placement {
+        data["queue_placement"] = placement;
+    }
+    json!({
+        "schema":SCHEMA, "command":"why", "ok":true, "data":data
+    })
+    .to_string()
 }
 
 fn duration_rows(d: StateDurations) -> [(&'static str, u64); 7] {
@@ -172,6 +190,41 @@ pub fn render_change_text(change: &ChangeExplanation) -> String {
         change.summary,
         milestones(change)
     );
+    if let Some(p) = &change.queue_placement {
+        let part = p
+            .partition
+            .as_deref()
+            .map_or_else(|| "default".into(), clean);
+        let pos = match (p.position, p.queue_depth) {
+            (Some(pos), Some(depth)) => format!("{pos}/{depth}"),
+            (Some(pos), None) => pos.to_string(),
+            _ => "unknown".into(),
+        };
+        let tier = p
+            .priority_tier
+            .as_deref()
+            .map_or_else(|| "default".into(), clean);
+        let freeze = if p.freeze_active {
+            match p.freeze_window.as_deref() {
+                Some(window) => format!("active ({})", clean(window)),
+                None => "active".into(),
+            }
+        } else {
+            "none".into()
+        };
+        let eta = p
+            .estimated_wait_ms
+            .map_or_else(|| "unknown".into(), |ms| duration(ms / 1_000));
+        let source = p
+            .data_source
+            .as_deref()
+            .map_or_else(|| "unknown".into(), clean);
+        let _ = writeln!(
+            out,
+            "Queue: partition={part} position={pos} priority={tier} freeze={freeze} eta={eta} source={source} age={}ms",
+            change.evidence_age_ms
+        );
+    }
     for (label, seconds) in duration_rows(change.state_durations) {
         let _ = writeln!(out, "{label}: {}", duration(seconds));
     }
@@ -263,6 +316,40 @@ pub fn render_change_page_html(change: &ChangeExplanation) -> String {
         let _ = write!(out, "<dt>{label}</dt><dd>");
         html_link(&mut out, label, url);
         out.push_str("</dd>");
+    }
+    if let Some(p) = &change.queue_placement {
+        let part = p.partition.as_deref().unwrap_or("default");
+        let pos = match (p.position, p.queue_depth) {
+            (Some(pos), Some(depth)) => format!("{pos}/{depth}"),
+            (Some(pos), None) => pos.to_string(),
+            _ => "unknown".into(),
+        };
+        let freeze = if p.freeze_active {
+            p.freeze_window.as_deref().unwrap_or("active")
+        } else {
+            "none"
+        };
+        let eta = p
+            .estimated_wait_ms
+            .map_or_else(|| "unknown".into(), |ms| duration(ms / 1_000));
+        let source = p.data_source.as_deref().unwrap_or("unknown");
+        let _ = write!(
+            out,
+            "</dl><h2>Queue placement</h2><dl>\
+             <dt>Partition</dt><dd>{}</dd>\
+             <dt>Position</dt><dd>{}</dd>\
+             <dt>Priority tier</dt><dd>{}</dd>\
+             <dt>Freeze</dt><dd>{}</dd>\
+             <dt>Estimated wait</dt><dd>{}</dd>\
+             <dt>Source &amp; age</dt><dd>{} ({}ms)</dd>",
+            escape(part),
+            escape(&pos),
+            escape(p.priority_tier.as_deref().unwrap_or("default")),
+            escape(freeze),
+            escape(&eta),
+            escape(source),
+            change.evidence_age_ms,
+        );
     }
     out.push_str("</dl><h2>Time in each state</h2><dl>");
     for (label, seconds) in duration_rows(change.state_durations) {

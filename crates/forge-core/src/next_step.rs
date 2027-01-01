@@ -134,6 +134,19 @@ pub enum NextStepEvidence<'a> {
     },
 }
 
+/// Optional live queue placement and ETA metadata attached to a change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueuePlacement<'a> {
+    pub partition: Option<&'a str>,
+    pub position: Option<u32>,
+    pub queue_depth: Option<u32>,
+    pub priority_tier: Option<&'a str>,
+    pub freeze_active: bool,
+    pub freeze_window: Option<&'a str>,
+    pub estimated_wait_ms: Option<u64>,
+    pub data_source: Option<&'a str>,
+}
+
 /// Current state of an open change evaluated against [`NEXT_STEP_TABLE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChangeState<'a> {
@@ -159,6 +172,7 @@ pub struct ChangeState<'a> {
     pub queued: bool,
     pub queue_position: Option<u32>,
     pub normal_duration_ms: Option<u64>,
+    pub queue_placement: Option<QueuePlacement<'a>>,
     pub evidence_age_ms: u64,
 }
 
@@ -187,6 +201,7 @@ impl ChangeState<'_> {
         queued: false,
         queue_position: None,
         normal_duration_ms: None,
+        queue_placement: None,
         evidence_age_ms: 0,
     };
 }
@@ -206,6 +221,7 @@ pub struct NextStepDecision<'a> {
     pub message: &'static str,
     pub actor: Actor,
     pub evidence: NextStepEvidence<'a>,
+    pub queue_placement: Option<QueuePlacement<'a>>,
     pub evidence_age_ms: u64,
     pub do_not_push: bool,
 }
@@ -215,6 +231,7 @@ const fn from_rule<'a>(
     evidence_age_ms: u64,
     queued: bool,
     evidence: NextStepEvidence<'a>,
+    queue_placement: Option<QueuePlacement<'a>>,
 ) -> NextStepDecision<'a> {
     NextStepDecision {
         rule_order: rule.order,
@@ -223,6 +240,7 @@ const fn from_rule<'a>(
         message: rule.message,
         actor: rule.actor,
         evidence,
+        queue_placement,
         evidence_age_ms,
         do_not_push: rule.do_not_push || (queued && !matches!(rule.step, NextStep::Repair)),
     }
@@ -286,19 +304,34 @@ pub const fn decide_next_step<'a>(state: &ChangeState<'a>) -> NextStepDecision<'
             },
         )
     } else {
+        let queue_position = match state.queue_position {
+            Some(pos) => Some(pos),
+            None => match state.queue_placement {
+                Some(placement) => placement.position,
+                None => None,
+            },
+        };
+        let normal_duration_ms = match state.normal_duration_ms {
+            Some(dur) => Some(dur),
+            None => match state.queue_placement {
+                Some(placement) => placement.estimated_wait_ms,
+                None => None,
+            },
+        };
         (
             7,
             NextStepEvidence::QueuedOrRunning {
-                queue_position: state.queue_position,
-                normal_duration_ms: state.normal_duration_ms,
+                queue_position,
+                normal_duration_ms,
             },
         )
     };
     from_rule(
         NEXT_STEP_TABLE[idx],
         state.evidence_age_ms,
-        state.queued,
+        state.queued || state.queue_placement.is_some(),
         evidence,
+        state.queue_placement,
     )
 }
 
@@ -522,5 +555,37 @@ mod tests {
         );
         assert_eq!(DECISION.evidence_age_ms, 500);
         const { assert!(DECISION.do_not_push) };
+    }
+
+    #[test]
+    fn queued_or_running_populates_placement_and_preserves_do_not_push() {
+        let placement = QueuePlacement {
+            partition: Some("core-solo"),
+            position: Some(2),
+            queue_depth: Some(5),
+            priority_tier: Some("high"),
+            freeze_active: true,
+            freeze_window: Some("release-cut"),
+            estimated_wait_ms: Some(240_000),
+            data_source: Some("mergify_live+local_history"),
+        };
+        let decision = decide_next_step(&ChangeState {
+            queued: true,
+            queue_placement: Some(placement),
+            evidence_age_ms: 1_200,
+            ..ChangeState::EMPTY
+        });
+        assert_eq!(decision.rule_order, 8);
+        assert_eq!(decision.step, NextStep::Wait);
+        assert_eq!(decision.reason_code, "queued_or_running");
+        assert!(decision.do_not_push);
+        assert_eq!(decision.queue_placement, Some(placement));
+        assert_eq!(
+            decision.evidence,
+            NextStepEvidence::QueuedOrRunning {
+                queue_position: Some(2),
+                normal_duration_ms: Some(240_000),
+            }
+        );
     }
 }
