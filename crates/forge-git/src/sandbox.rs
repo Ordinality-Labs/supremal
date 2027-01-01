@@ -11,12 +11,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use forge_core::batch_rehearsal::CandidateCheckOutcome;
+use forge_core::packet::redact_secrets;
 use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 
 use crate::{NEXT_TEMP_ID, TrunkCheckCommand};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_DIAGNOSTIC_CAPTURE_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxRuntime {
@@ -385,7 +387,6 @@ fn run_created_container(
     check: &TrunkCheckCommand,
     status: &mut Option<u8>,
 ) -> CandidateCheckOutcome {
-    let started = Instant::now();
     let not_evaluated = |reason, ran_in_sandbox| {
         outcome(
             check,
@@ -395,49 +396,138 @@ fn run_created_container(
             None,
         )
     };
-    match run_cli(engine.command().args(["start", id]), check.timeout) {
-        Err(CliError::Timeout) => return not_evaluated(NotEvaluatedReason::TimedOut, false),
-        Err(CliError::Failed | CliError::Exit(_)) => {
+    if check.timeout.is_zero() {
+        return not_evaluated(NotEvaluatedReason::TimedOut, false);
+    }
+    let output = match run_attached(
+        engine.command().args(["start", "--attach", id]),
+        check.timeout,
+    ) {
+        Ok(output) => output,
+        Err(AttachError::Timeout) => return not_evaluated(NotEvaluatedReason::TimedOut, true),
+        Err(AttachError::Failed) => {
             return not_evaluated(NotEvaluatedReason::SandboxUnavailable, false);
         }
-        Ok(_) => {}
-    }
-    match run_cli(
-        engine.command().args(["wait", id]),
-        check.timeout.saturating_sub(started.elapsed()),
-    ) {
-        Err(CliError::Timeout) => return not_evaluated(NotEvaluatedReason::TimedOut, true),
-        Err(CliError::Failed | CliError::Exit(_)) => {
-            return not_evaluated(NotEvaluatedReason::SandboxUnavailable, true);
-        }
-        Ok(_) => {}
-    }
+    };
     let Some(state) = engine.control(&[
         "inspect",
         "--format",
-        "{{.State.ExitCode}} {{.State.OOMKilled}}",
+        "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
         id,
     ]) else {
         return not_evaluated(NotEvaluatedReason::SandboxUnavailable, true);
     };
-    match state.split_once(' ') {
-        Some((_, "true")) => not_evaluated(NotEvaluatedReason::MemoryLimit, true),
-        Some(("0", "false")) => {
+    let mut fields = state.split_whitespace();
+    match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some(_), Some(_), Some("true"), None) => {
+            not_evaluated(NotEvaluatedReason::MemoryLimit, true)
+        }
+        (Some("exited" | "stopped"), Some("0"), Some("false"), None) => {
             *status = Some(0);
             outcome(check, CheckVerdict::Pass, None, true, None)
         }
-        Some((code, "false")) if code.parse::<u8>().is_ok() => {
+        (Some("exited" | "stopped"), Some(code), Some("false"), None)
+            if code.parse::<u8>().is_ok() =>
+        {
             *status = code.parse().ok();
-            outcome(
-                check,
-                CheckVerdict::Fail,
-                None,
-                true,
-                Some(format!("sandbox check exited with status {code}")),
-            )
+            let diagnostic = extract_failure_diagnostic(&output.stderr, &output.stdout, code);
+            outcome(check, CheckVerdict::Fail, None, true, Some(diagnostic))
+        }
+        (Some("created" | "configured"), _, _, None) => {
+            not_evaluated(NotEvaluatedReason::SandboxUnavailable, false)
         }
         _ => not_evaluated(NotEvaluatedReason::SandboxUnavailable, true),
     }
+}
+
+struct AttachedOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+#[derive(Debug)]
+enum AttachError {
+    Timeout,
+    Failed,
+}
+
+fn read_bounded(mut reader: impl Read, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.by_ref().take(limit).read_to_end(&mut bytes)?;
+    let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    Ok(bytes)
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    pipe: R,
+    limit: u64,
+) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(read_bounded(pipe, limit));
+    });
+    rx
+}
+
+fn run_attached(cmd: &mut Command, timeout: Duration) -> Result<AttachedOutput, AttachError> {
+    let started = Instant::now();
+    if timeout.is_zero() {
+        return Err(AttachError::Timeout);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| AttachError::Failed)?;
+    let stdout_rx = spawn_bounded_reader(
+        child.stdout.take().expect("stdout configured as a pipe"),
+        MAX_DIAGNOSTIC_CAPTURE_BYTES,
+    );
+    let stderr_rx = spawn_bounded_reader(
+        child.stderr.take().expect("stderr configured as a pipe"),
+        MAX_DIAGNOSTIC_CAPTURE_BYTES,
+    );
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AttachError::Timeout);
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => thread::park_timeout(remaining.min(Duration::from_millis(10))),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AttachError::Failed);
+            }
+        }
+    }
+    let stdout = match stdout_rx.recv_timeout(timeout.saturating_sub(started.elapsed())) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        Err(mpsc::RecvTimeoutError::Timeout) => return Err(AttachError::Timeout),
+    };
+    let stderr = match stderr_rx.recv_timeout(timeout.saturating_sub(started.elapsed())) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        Err(mpsc::RecvTimeoutError::Timeout) => return Err(AttachError::Timeout),
+    };
+    Ok(AttachedOutput { stdout, stderr })
+}
+
+fn extract_failure_diagnostic(stderr: &[u8], stdout: &[u8], exit_code: &str) -> String {
+    let stderr_text = String::from_utf8_lossy(stderr);
+    let stdout_text = String::from_utf8_lossy(stdout);
+    stderr_text
+        .lines()
+        .chain(stdout_text.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(redact_secrets)
+        .unwrap_or_else(|| format!("sandbox check exited with status {exit_code}"))
 }
 
 fn outcome(
@@ -666,5 +756,49 @@ mod tests {
             }
         }
         assert_eq!(probe_sandbox_runtime(SandboxRuntime::Disabled), None);
+    }
+
+    #[test]
+    fn bounded_reader_caps_capture_and_drains_remaining_bytes() {
+        let mut source = std::io::Cursor::new(vec![b'x'; 200]);
+        let captured = read_bounded(&mut source, 64).unwrap();
+        assert_eq!(captured.len(), 64);
+        assert_eq!(source.position(), 200);
+    }
+
+    #[test]
+    fn failure_diagnostic_prefers_stderr_redacts_secrets_and_falls_back() {
+        assert_eq!(
+            extract_failure_diagnostic(
+                b"\n  \t  \n  error[E0425]: cannot find value `x`  \nsecond line\n",
+                b"stdout line\n",
+                "101",
+            ),
+            "error[E0425]: cannot find value `x`"
+        );
+        assert_eq!(
+            extract_failure_diagnostic(
+                b"   \n\t\n",
+                b"\nERROR: src/lib.rs: 520 lines exceeds baseline cap of 500\n",
+                "1",
+            ),
+            "ERROR: src/lib.rs: 520 lines exceeds baseline cap of 500"
+        );
+        assert_eq!(
+            extract_failure_diagnostic(
+                b"fatal: auth failed ghp_mock Bearer synthetic-token\n",
+                b"",
+                "2",
+            ),
+            "fatal: auth failed [REDACTED] [REDACTED]"
+        );
+        assert_eq!(
+            extract_failure_diagnostic(b"\xff\xfe invalid utf8\n", b"", "3"),
+            "\u{FFFD}\u{FFFD} invalid utf8"
+        );
+        assert_eq!(
+            extract_failure_diagnostic(b"  \n\t\r\n", b"   ", "7"),
+            "sandbox check exited with status 7"
+        );
     }
 }

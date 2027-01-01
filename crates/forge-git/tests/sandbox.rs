@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use forge_core::batch_rehearsal::CandidateCheckSpec;
 use forge_core::check_class::CheckClass;
+use forge_core::incident::parse_failure_signature;
 use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 use forge_git::sandbox::{
     SandboxConfig, SandboxLimits, SandboxRuntime, probe_sandbox_runtime, run_check_in_sandbox,
@@ -258,6 +259,10 @@ fn local_container_reports_failure_and_removes_timed_out_checks() {
     let failure = run(&check("/bin/sh", &["-c", "exit 7"], true));
     assert_eq!(failure.verdict, CheckVerdict::Fail, "{failure:?}");
     assert!(failure.ran_in_sandbox);
+    assert_eq!(
+        failure.diagnostic.as_deref(),
+        Some("sandbox check exited with status 7")
+    );
     let mut slow = check("/bin/sleep", &["60"], true);
     slow.timeout = Duration::from_secs(2);
     let timeout = run(&slow);
@@ -268,4 +273,84 @@ fn local_container_reports_failure_and_removes_timed_out_checks() {
     );
     assert!(timeout.ran_in_sandbox);
     assert!(timeout.diagnostic.is_none(), "{timeout:?}");
+}
+
+#[test]
+fn local_container_captures_redacted_diagnostics_for_failure_signatures() {
+    let Some(cfg) = live_config() else { return };
+    let scratch = Scratch::new("diagnostics");
+    let run = |cmd: &TrunkCheckCommand| run_check_in_sandbox(&cfg, cmd, &scratch.0, &scratch.0);
+
+    let ratchet = run(&check(
+        "/bin/sh",
+        &[
+            "-c",
+            "printf '\\n  ERROR: src/lib.rs: 520 lines exceeds baseline cap of 500\\n' >&2; exit 1",
+        ],
+        true,
+    ));
+    assert_eq!(ratchet.verdict, CheckVerdict::Fail, "{ratchet:?}");
+    assert!(ratchet.ran_in_sandbox);
+    let ratchet_diag = ratchet.diagnostic.as_deref().expect("ratchet diagnostic");
+    let ratchet_sig = parse_failure_signature(&ratchet.check, ratchet_diag);
+    assert_eq!(ratchet_sig.check, "file-size-ratchet");
+    assert_eq!(ratchet_sig.kind, "over-baseline");
+    assert_eq!(ratchet_sig.subject, "src/lib.rs");
+
+    let rustc = run(&check(
+        "/bin/sh",
+        &[
+            "-c",
+            "printf 'error[E0425]: cannot find value `x` in this scope\\n'; exit 101",
+        ],
+        true,
+    ));
+    assert_eq!(rustc.verdict, CheckVerdict::Fail, "{rustc:?}");
+    assert!(rustc.ran_in_sandbox);
+    let rustc_diag = rustc.diagnostic.as_deref().expect("rustc diagnostic");
+    let rustc_sig = parse_failure_signature(&rustc.check, rustc_diag);
+    assert_eq!(rustc_sig.check, "candidate-check");
+    assert_eq!(rustc_sig.kind, "compile-error");
+    assert_eq!(rustc_sig.subject, "E0425");
+
+    let secret = run(&check(
+        "/bin/sh",
+        &[
+            "-c",
+            "printf 'stdout ignored\\n'; printf 'auth failed ghp_mock Bearer synthetic-token\\n' >&2; exit 1",
+        ],
+        true,
+    ));
+    assert_eq!(secret.verdict, CheckVerdict::Fail, "{secret:?}");
+    assert_eq!(
+        secret.diagnostic.as_deref(),
+        Some("auth failed [REDACTED] [REDACTED]")
+    );
+
+    let noisy = run(&check(
+        "/bin/sh",
+        &[
+            "-c",
+            "printf 'error[E0308]: mismatched types\\n' >&2; dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'a' >&2; exit 1",
+        ],
+        true,
+    ));
+    assert_eq!(noisy.verdict, CheckVerdict::Fail, "{noisy:?}");
+    let noisy_diag = noisy.diagnostic.as_deref().expect("noisy diagnostic");
+    let noisy_sig = parse_failure_signature(&noisy.check, noisy_diag);
+    assert_eq!(noisy_sig.kind, "compile-error");
+    assert_eq!(noisy_sig.subject, "E0308");
+
+    let unstartable = run(&check("/nonexistent-sandbox-binary", &[], true));
+    assert_eq!(
+        unstartable.verdict,
+        CheckVerdict::NotEvaluated,
+        "{unstartable:?}"
+    );
+    assert_eq!(
+        unstartable.reason,
+        Some(NotEvaluatedReason::SandboxUnavailable),
+        "{unstartable:?}"
+    );
+    assert!(!unstartable.ran_in_sandbox, "{unstartable:?}");
 }

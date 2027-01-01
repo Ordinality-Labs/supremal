@@ -20,7 +20,9 @@ and the root filesystem are read-only. Writable scratch is a size-limited
 `/tmp` tmpfs; memory, swap, and process limits are configured by the runtime.
 Images declaring volumes are rejected so they cannot silently allocate
 writable storage. The runtime does not pull images or retain check output in
-container logs. It force-removes the container when the check ends or times out.
+container logs; instead, bounded stdout and stderr are captured directly from
+the attached container process and redacted for failure diagnostics. It
+force-removes the container when the check ends or times out.
 
 Results expose `ran_in_sandbox`. Timeouts and runtime-reported OOM kills are
 `NotEvaluated`. Disk or process growth beyond the configured limits fails in
