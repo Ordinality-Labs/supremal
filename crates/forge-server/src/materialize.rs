@@ -1091,8 +1091,10 @@ const fn not_evaluated_reason_str(reason: NotEvaluatedReason) -> &'static str {
         NotEvaluatedReason::NetworkBlocked => "network_blocked",
         NotEvaluatedReason::SandboxUnavailable => "sandbox_unavailable",
         NotEvaluatedReason::CheckerModifiedByChange => "checker_modified_by_change",
+        NotEvaluatedReason::UntrustedTool => "untrusted_tool",
         NotEvaluatedReason::InputsChanged => "inputs_changed",
         NotEvaluatedReason::UntrustedReporter => "untrusted_reporter",
+        NotEvaluatedReason::UnknownConclusion => "unknown_conclusion",
     }
 }
 
