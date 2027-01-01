@@ -8,17 +8,20 @@ use forge_server::views::{self, redact_secrets};
 use forge_store::{SqliteStore, StorageConfig};
 
 mod auth;
+mod browse;
 mod budget;
 mod claim;
 mod classify;
 mod diff;
 mod export;
 mod fixture;
+mod mirror;
 mod packet;
 mod profile;
 mod refresh;
 mod rehearsal;
 mod rehearse;
+mod reproduce;
 mod result;
 mod review;
 mod routing;
@@ -56,13 +59,16 @@ fn main() -> ExitCode {
 
     match args[0].as_str() {
         "auth" => return auth::run(&args[1..]),
+        "browse" => return browse::run(&args[1..]),
         "budget" => return budget::run(&args[1..]),
         "classify" => return classify::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
+        "mirror" => return mirror::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
         "result" => return result::run(&args[1..]),
+        "reproduce" => return reproduce::run(&args[1..]),
         "reviews" => return review::run(&args[1..]),
         "route-sim" => return routing::run(&args[1..]),
         "runner" => return runner::run(&args[1..]),
@@ -282,22 +288,16 @@ fn default_freshness() -> Freshness {
     Freshness::no_observations(true)
 }
 
-fn default_missing_decision(freshness: Freshness) -> NextStepDecision {
+fn default_missing_decision(freshness: Freshness) -> NextStepDecision<'static> {
     decide_next_step(&ChangeState {
         data_missing_or_stale: true,
-        own_check_failed_while_trunk_passes: false,
-        conflicts_with_trunk: false,
-        incident_open: false,
-        repairs_open_incident: false,
-        needs_decision: false,
-        conflicts_with_change_ahead: false,
-        queued: false,
         evidence_age_ms: freshness.age_ms.unwrap_or(0),
+        ..ChangeState::EMPTY
     })
 }
 
 #[cfg(test)]
-fn format_next_item_json(change: &str, decision: &NextStepDecision) -> String {
+fn format_next_item_json(change: &str, decision: &NextStepDecision<'_>) -> String {
     format!(
         r#"{{"change":"{}","step":"{}","reason_code":"{}","do_not_push":{},"evidence_age_ms":{}}}"#,
         json_escape(&redact_secrets(change)),
@@ -551,15 +551,9 @@ mod tests {
             SyncOutcome::Complete,
         );
         let decision = decide_next_step(&ChangeState {
-            data_missing_or_stale: false,
             own_check_failed_while_trunk_passes: true,
-            conflicts_with_trunk: false,
-            incident_open: false,
-            repairs_open_incident: false,
-            needs_decision: false,
-            conflicts_with_change_ahead: false,
-            queued: false,
             evidence_age_ms: 30_000,
+            ..ChangeState::EMPTY
         });
 
         let (next_raw, exit) = format_next_envelope(&[("pr-99", decision)], None, freshness);

@@ -38,19 +38,19 @@ pub const READ_ONLY_TOOLS: [&str; 5] = [
 
 /// One open change decision surfaced by `forge_next`, `forge_why`, and `forge_packet`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangeDecisionItem {
+pub struct ChangeDecisionItem<'a> {
     pub change: String,
-    pub decision: NextStepDecision,
+    pub decision: NextStepDecision<'a>,
 }
 
 /// Snapshot context supplied to read-only MCP handlers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McpContext {
+pub struct McpContext<'a> {
     pub freshness: Freshness,
-    pub next_items: Vec<ChangeDecisionItem>,
+    pub next_items: Vec<ChangeDecisionItem<'a>>,
 }
 
-impl Default for McpContext {
+impl Default for McpContext<'_> {
     fn default() -> Self {
         Self {
             freshness: Freshness::no_observations(true),
@@ -103,7 +103,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
 
 /// Handle a single JSON-RPC 2.0 request line with an explicit [`McpContext`] and
 /// return the response line, or `None` for notifications that require no response.
-pub fn handle_jsonrpc_line_with_context(line: &str, ctx: &McpContext) -> Option<String> {
+pub fn handle_jsonrpc_line_with_context(line: &str, ctx: &McpContext<'_>) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -152,7 +152,7 @@ pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
 pub fn dispatch_tool_with_context(
     name: &str,
     request_json: &str,
-    ctx: &McpContext,
+    ctx: &McpContext<'_>,
 ) -> Result<String, String> {
     dispatch_with_context_and_replay(name, request_json, ctx, None)
 }
@@ -168,7 +168,7 @@ fn dispatch_with_replay(
 fn dispatch_with_context_and_replay(
     name: &str,
     request_json: &str,
-    ctx: &McpContext,
+    ctx: &McpContext<'_>,
     replay: Option<&WhyReplay>,
 ) -> Result<String, String> {
     match name {
@@ -240,20 +240,14 @@ fn dispatch_with_context_and_replay(
     }
 }
 
-fn resolve_decision(change: &str, ctx: &McpContext) -> NextStepDecision {
+fn resolve_decision<'a>(change: &str, ctx: &McpContext<'a>) -> NextStepDecision<'a> {
     if let Some(found) = ctx.next_items.iter().find(|item| item.change == change) {
         return found.decision;
     }
     decide_next_step(&ChangeState {
         data_missing_or_stale: true,
-        own_check_failed_while_trunk_passes: false,
-        conflicts_with_trunk: false,
-        incident_open: false,
-        repairs_open_incident: false,
-        needs_decision: false,
-        conflicts_with_change_ahead: false,
-        queued: false,
         evidence_age_ms: ctx.freshness.age_ms.unwrap_or(0),
+        ..ChangeState::EMPTY
     })
 }
 
@@ -408,7 +402,7 @@ fn untrusted_value(source: &str, raw_text: &str) -> Value {
     serde_json::from_str(&wrapped).expect("untrusted_json always produces valid JSON")
 }
 
-fn dispatch_rehearse(request_json: &str, ctx: &McpContext) -> Result<String, String> {
+fn dispatch_rehearse(request_json: &str, ctx: &McpContext<'_>) -> Result<String, String> {
     let parsed: Value =
         serde_json::from_str(request_json).map_err(|_| "invalid JSON arguments".to_owned())?;
     let args = parsed
@@ -866,15 +860,10 @@ mod tests {
             SyncOutcome::RateLimited,
         );
         let decision = decide_next_step(&ChangeState {
-            data_missing_or_stale: false,
-            own_check_failed_while_trunk_passes: false,
-            conflicts_with_trunk: false,
             incident_open: true,
-            repairs_open_incident: false,
-            needs_decision: false,
-            conflicts_with_change_ahead: false,
             queued: true,
             evidence_age_ms: 45_000,
+            ..ChangeState::EMPTY
         });
         let ctx = McpContext {
             freshness,
