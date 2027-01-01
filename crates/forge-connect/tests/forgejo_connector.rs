@@ -1,11 +1,27 @@
 use std::collections::VecDeque;
 use std::fmt::Debug;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
 
+use forge_connect::action::{
+    ActionConditions, ActionPipeline, ActionRequest, ForgejoAction, ForgejoActionTransport,
+    ForgejoSubject,
+};
+use forge_connect::stop::stop_with_read_back;
 use forge_connect::{
     CapabilitySupport, CommentSide, CurlForgejoTransport, FetchOutcome, ForgeFlavor,
-    ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, RevisionRecord, TransportError,
-    detect_flavor, with_offline_fallback,
+    ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, HostIdentity, RevisionRecord,
+    TransportError, detect_flavor, with_offline_fallback,
 };
+use forge_core::action::{
+    ActionActors, ActionClass, ActionKind, ActionPreview, ActionState, ActorRole, Grant,
+    HumanApproval,
+};
+use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
 const BASE: &str = "https://forge.example/forge";
@@ -134,8 +150,137 @@ fn repo_json() -> Value {
     json!({
         "id": 141, "full_name": format!("{OWNER}/{NAME}"), "owner": {"login": OWNER}, "name": NAME,
         "default_branch": "main", "html_url": BASE, "clone_url": format!("{BASE}.git"),
-        "private": true, "archived": false
+        "private": true, "archived": false,
+        "permissions": {"admin": true, "push": true, "pull": true}
     })
+}
+
+fn user_json() -> Value {
+    json!({"id": 3, "login": OWNER})
+}
+
+fn test_identity() -> HostIdentity {
+    HostIdentity {
+        flavor: ForgeFlavor::Forgejo,
+        version: "10.0.3+forgejo".to_owned(),
+        base_url: BASE.to_owned(),
+        user_id: Some(3),
+        login: Some(OWNER.to_owned()),
+    }
+}
+
+fn test_actors(account: &str) -> ActionActors {
+    ActionActors {
+        initiator: "maintainer".to_owned(),
+        agent: Some("forgejo-agent".to_owned()),
+        executor: "supremal".to_owned(),
+        account: account.to_owned(),
+    }
+}
+
+fn test_grant(id: &str, max_class: ActionClass, kinds: Vec<ActionKind>, rate_limit: u32) -> Grant {
+    Grant {
+        id: id.to_owned(),
+        actor: "forgejo-agent".to_owned(),
+        repository: format!("{OWNER}/{NAME}"),
+        max_class,
+        kinds,
+        expires_at_ms: NOW + 60_000,
+        rate_limit_count: rate_limit,
+        rate_limit_window_ms: 60_000,
+        issued_by: "maintainer".to_owned(),
+        issued_by_role: ActorRole::Human,
+    }
+}
+
+fn allow_conditions(_: &ActionPreview) -> Result<ActionConditions, TransportError> {
+    Ok(ActionConditions {
+        now_ms: NOW,
+        permission_allowed: true,
+        policy_allowed: true,
+    })
+}
+
+fn action_request(
+    id: &str,
+    preview: ActionPreview,
+    grant_id: Option<&str>,
+    approval: Option<HumanApproval>,
+) -> ActionRequest {
+    let actors = test_actors(&preview.account);
+    ActionRequest {
+        id: id.to_owned(),
+        preview,
+        actors,
+        grant_id: grant_id.map(str::to_owned),
+        approval,
+    }
+}
+
+fn human_approval(preview: &ActionPreview) -> HumanApproval {
+    HumanApproval {
+        approver: "maintainer".to_owned(),
+        approver_role: ActorRole::Human,
+        approved_at_ms: NOW,
+        preview: preview.clone(),
+    }
+}
+
+struct TempStore {
+    root: PathBuf,
+    path: PathBuf,
+    store: Option<SqliteStore>,
+}
+
+impl TempStore {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("sup-forgejo-{label}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("store.db");
+        let store = SqliteStore::open(&path).expect("open temp store");
+        Self {
+            root,
+            path,
+            store: Some(store),
+        }
+    }
+
+    fn store(&mut self) -> &mut SqliteStore {
+        self.store.as_mut().expect("store still open")
+    }
+}
+
+impl std::ops::Deref for TempStore {
+    type Target = SqliteStore;
+
+    fn deref(&self) -> &Self::Target {
+        self.store.as_ref().expect("store still open")
+    }
+}
+
+impl std::ops::DerefMut for TempStore {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.store.as_mut().expect("store still open")
+    }
+}
+
+impl Drop for TempStore {
+    fn drop(&mut self) {
+        self.store.take();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn queue_preflight(http: &mut MockTransport, pull_sha: &str) {
+    // permission_allowed: GET /user + GET /repos/{owner}/{repo}
+    http.get("/user", user_json(), None);
+    http.get(REPO, repo_json(), None);
+    // read_revision: GET /user + GET /pulls/7
+    http.get("/user", user_json(), None);
+    http.get(PULL, pull_json(pull_sha, "open", false), None);
 }
 
 fn pull_json(sha: &str, state: &str, merged: bool) -> Value {
@@ -155,7 +300,7 @@ fn reviews_path() -> String {
 
 fn review_json() -> Value {
     json!({
-        "id": 5, "user": {"login": "reviewer"}, "state": "COMMENT", "body": "review comment", "commit_id": "new",
+        "id": 5, "user": {"login": OWNER}, "state": "COMMENT", "body": "review comment", "commit_id": "new",
         "submitted_at": "2026-01-02T03:04:05Z", "dismissed": false, "stale": true
     })
 }
@@ -560,6 +705,8 @@ fn reviews_complete_after_hidden_pages_without_hiding_real_failures() {
 #[test]
 fn mock_open_to_merged_lifecycle() {
     let mut http = MockTransport::default();
+    http.get("/version", json!({"version": "10.0.3+forgejo"}), None);
+    http.get("/user", user_json(), None);
     http.get(REPO, repo_json(), None);
     http.get(
         format!("{REPO}/branches/main"),
@@ -577,24 +724,34 @@ fn mock_open_to_merged_lifecycle() {
         json!([pull_json("new", "open", false)]),
         Some(1),
     );
+    // 1. CreateCommitStatus through ActionPipeline
+    queue_preflight(&mut http, "new");
+    http.get("/user", user_json(), None);
     http.post(
         format!("{REPO}/statuses/new"),
         json!({"context": "supremal/test", "state": "success", "description": "Test status"}),
         201,
         Some(status_json("success")),
     );
+    // 2. Comment through ActionPipeline
+    queue_preflight(&mut http, "new");
+    http.get("/user", user_json(), None);
     http.post(
         ISSUES,
         json!({"body": "issue comment"}),
         201,
-        Some(json!({"id": 14, "body": "issue comment"})),
+        Some(json!({"id": 14, "body": "issue comment", "user": {"login": OWNER}})),
     );
+    // 3. ReviewComment through ActionPipeline (always sends commit_id)
+    queue_preflight(&mut http, "new");
+    http.get("/user", user_json(), None);
     http.post(
         reviews_path(),
-        json!({"event": "COMMENT", "body": "review comment"}),
+        json!({"event": "COMMENT", "body": "review comment", "commit_id": "new"}),
         201,
         Some(review_json()),
     );
+    // Read PR and reviews
     http.get(PULL, pull_json("new", "open", false), None);
     http.page(
         &format!("{REPO}/commits/new/status"),
@@ -603,18 +760,18 @@ fn mock_open_to_merged_lifecycle() {
         1,
     );
     http.page(&reviews_path(), 1, json!([review_json()]), 1);
-    http.post(
-        format!("{PULL}/merge"),
-        json!({"Do": "merge", "head_commit_id": "stale"}),
-        409,
-        None,
-    );
+    // 4a. Stale merge is superseded before any POST is sent
+    queue_preflight(&mut http, "new");
+    // 4b. Approved merge with matching head SHA sends POST with head_commit_id
+    queue_preflight(&mut http, "new");
+    http.get("/user", user_json(), None);
     http.post(
         format!("{PULL}/merge"),
         json!({"Do": "merge", "head_commit_id": "new"}),
         204,
         None,
     );
+    // Read merged PR
     http.get(PULL, pull_json("new", "closed", true), None);
     http.page(
         &format!("{REPO}/commits/new/status"),
@@ -622,62 +779,605 @@ fn mock_open_to_merged_lifecycle() {
         json!({"statuses": [status_json("success")]}),
         1,
     );
-    let mut connector = connect(http, true);
 
-    let repo = complete(connector.get_repository(OWNER, NAME, NOW));
+    let mut connector = connect(http, true);
+    let identity = complete(connector.identify(NOW));
+    let transport = ForgejoActionTransport::new(connector, identity).expect("verified transport");
+    let account = transport.account().to_owned();
+    let repo_full = format!("{OWNER}/{NAME}");
+    let pr_subject = ForgejoSubject::PullRequest(7);
+
+    let repo = complete(
+        transport
+            .with_connector(|c| c.get_repository(OWNER, NAME, NOW))
+            .unwrap(),
+    );
     assert_eq!(repo.owner, OWNER);
     assert_eq!(repo.provider_id, "141");
     assert!(repo.private);
-    let trunk = complete(connector.get_trunk_tip(OWNER, NAME, &repo.default_branch, NOW));
+    let trunk = complete(
+        transport
+            .with_connector(|c| c.get_trunk_tip(OWNER, NAME, &repo.default_branch, NOW))
+            .unwrap(),
+    );
     assert_eq!(trunk.oid, "old");
     assert!(trunk.checks_complete);
     assert_eq!(
-        complete(connector.list_pull_requests(OWNER, NAME, "open", 1, 20, NOW))[0].number,
+        complete(
+            transport
+                .with_connector(|c| c.list_pull_requests(OWNER, NAME, "open", 1, 20, NOW))
+                .unwrap()
+        )[0]
+        .number,
         7
     );
-    let status = connector
-        .create_commit_status(
-            OWNER,
-            NAME,
-            "new",
-            "supremal/test",
-            "success",
-            "Test status",
+
+    let mut store = TempStore::new("lifecycle");
+    let grant = test_grant(
+        "grant-lifecycle",
+        ActionClass::A3,
+        vec![
+            ActionKind::CreateCommitStatus,
+            ActionKind::Comment,
+            ActionKind::Merge,
+        ],
+        10,
+    );
+    ActionPipeline::new(&mut store, &transport)
+        .create_grant(&grant, NOW)
+        .unwrap();
+
+    // 1. CreateCommitStatus
+    let status_preview = ForgejoAction::CreateCommitStatus {
+        context: "supremal/test".to_owned(),
+        state: "success".to_owned(),
+        description: "Test status".to_owned(),
+    }
+    .preview(&account, &repo_full, &pr_subject, "new", "k-status")
+    .unwrap();
+    let status_record = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request("act-status", status_preview, Some(&grant.id), None),
+            allow_conditions,
         )
         .unwrap();
-    assert_eq!(
-        connector
-            .create_comment(OWNER, NAME, 7, "issue comment")
-            .unwrap()
-            .id,
-        14
+    assert_eq!(status_record.state, ActionState::Confirmed.as_str());
+
+    // 2. Comment
+    let comment_preview = ForgejoAction::Comment {
+        body: "issue comment".to_owned(),
+    }
+    .preview(&account, &repo_full, &pr_subject, "new", "k-comment")
+    .unwrap();
+    let comment_record = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request("act-comment", comment_preview, Some(&grant.id), None),
+            allow_conditions,
+        )
+        .unwrap();
+    assert_eq!(comment_record.state, ActionState::Confirmed.as_str());
+
+    // 3. ReviewComment
+    let review_preview = ForgejoAction::ReviewComment {
+        body: "review comment".to_owned(),
+    }
+    .preview(&account, &repo_full, &pr_subject, "new", "k-review")
+    .unwrap();
+    let review_record = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request("act-review", review_preview, Some(&grant.id), None),
+            allow_conditions,
+        )
+        .unwrap();
+    assert_eq!(review_record.state, ActionState::Confirmed.as_str());
+
+    let open = complete(
+        transport
+            .with_connector(|c| c.get_pull_request(OWNER, NAME, 7, NOW))
+            .unwrap(),
     );
-    assert_eq!(
-        connector
-            .submit_review(OWNER, NAME, 7, "COMMENT", "review comment", None)
-            .unwrap()
-            .id,
-        5
-    );
-    let open = complete(connector.get_pull_request(OWNER, NAME, 7, NOW));
     assert_eq!(open.state, "open");
-    assert_eq!(open.checks, [status]);
+    assert_eq!(open.checks[0].name, "supremal/test");
+    assert_eq!(open.checks[0].status.as_deref(), Some("success"));
     assert_eq!(open.revisions[0].oid, "new");
     assert_eq!(open.revisions[0].checks, open.checks);
-    let reviews = complete(connector.list_reviews(OWNER, NAME, 7, NOW));
+    let reviews = complete(
+        transport
+            .with_connector(|c| c.list_reviews(OWNER, NAME, 7, NOW))
+            .unwrap(),
+    );
     assert_eq!(reviews[0].state, "COMMENT");
     assert_eq!(reviews[0].stale, Some(true));
     assert_eq!(reviews[0].dismissed, Some(false));
-    assert!(
-        matches!(connector.merge_pull_request(OWNER, NAME, 7, "merge", Some("stale")), Err(TransportError::Failed(message)) if message.contains("409"))
-    );
-    connector
-        .merge_pull_request(OWNER, NAME, 7, "merge", Some("new"))
+
+    // 4a. Merge without A3 HumanApproval is refused before hitting the host
+    let unapproved_merge = ForgejoAction::Merge {
+        method: "merge".to_owned(),
+    }
+    .preview(
+        &account,
+        &repo_full,
+        &pr_subject,
+        "new",
+        "k-merge-no-approval",
+    )
+    .unwrap();
+    let refused = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request(
+                "act-merge-unapproved",
+                unapproved_merge,
+                Some(&grant.id),
+                None,
+            ),
+            allow_conditions,
+        )
         .unwrap();
+    assert_eq!(refused.state, ActionState::Refused.as_str());
+    assert!(
+        refused
+            .outcome
+            .as_deref()
+            .is_some_and(|msg| msg.contains("approval"))
+    );
+
+    // 4b. Merge with stale expected_revision is superseded when live PR head is "new"
+    let stale_merge = ForgejoAction::Merge {
+        method: "merge".to_owned(),
+    }
+    .preview(&account, &repo_full, &pr_subject, "stale", "k-merge-stale")
+    .unwrap();
+    let stale_approval = human_approval(&stale_merge);
+    let superseded = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request(
+                "act-merge-stale",
+                stale_merge,
+                Some(&grant.id),
+                Some(stale_approval),
+            ),
+            allow_conditions,
+        )
+        .unwrap();
+    assert_eq!(superseded.state, ActionState::Superseded.as_str());
+    assert!(
+        superseded
+            .outcome
+            .as_deref()
+            .is_some_and(|msg| msg.contains("revision"))
+    );
+
+    // 4c. Approved merge with matching head SHA succeeds
+    let merge_preview = ForgejoAction::Merge {
+        method: "merge".to_owned(),
+    }
+    .preview(&account, &repo_full, &pr_subject, "new", "k-merge-ok")
+    .unwrap();
+    let approval = human_approval(&merge_preview);
+    let merged = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request(
+                "act-merge-ok",
+                merge_preview,
+                Some(&grant.id),
+                Some(approval),
+            ),
+            allow_conditions,
+        )
+        .unwrap();
+    assert_eq!(merged.state, ActionState::Confirmed.as_str());
+    assert!(
+        store
+            .list_action_log("act-merge-ok")
+            .unwrap()
+            .iter()
+            .any(|entry| entry.entry.state == ActionState::Confirmed.as_str())
+    );
+
     assert_eq!(
-        complete(connector.get_pull_request(OWNER, NAME, 7, NOW)).state,
+        complete(
+            transport
+                .with_connector(|c| c.get_pull_request(OWNER, NAME, 7, NOW))
+                .unwrap()
+        )
+        .state,
         "merged"
     );
+}
+
+#[test]
+fn forgejo_action_pipeline_enforces_grants_reviews_rate_limits_and_permissions() {
+    let mut http = MockTransport::default();
+    // ApproveReview
+    queue_preflight(&mut http, "new");
+    http.get("/user", user_json(), None);
+    http.post(
+        reviews_path(),
+        json!({"event": "APPROVED", "body": "LGTM", "commit_id": "new"}),
+        201,
+        Some(json!({
+            "id": 9, "user": {"login": OWNER}, "state": "APPROVED", "body": "LGTM", "commit_id": "new"
+        })),
+    );
+    // RequestChanges
+    queue_preflight(&mut http, "new");
+    http.get("/user", user_json(), None);
+    http.post(
+        reviews_path(),
+        json!({"event": "REQUEST_CHANGES", "body": "Please fix", "commit_id": "new"}),
+        201,
+        Some(json!({
+            "id": 10, "user": {"login": OWNER}, "state": "REQUEST_CHANGES", "body": "Please fix", "commit_id": "new"
+        })),
+    );
+    // Archived repo permission check -> Superseded
+    http.get("/user", user_json(), None);
+    let mut archived = repo_json();
+    archived["archived"] = json!(true);
+    http.get(REPO, archived, None);
+
+    let connector =
+        ForgejoConnector::new(http, &format!("{BASE}/"), ForgeFlavor::Forgejo, true).unwrap();
+    let transport = ForgejoActionTransport::new(connector, test_identity()).unwrap();
+    let account = transport.account().to_owned();
+    let repo_full = format!("{OWNER}/{NAME}");
+    let pr_subject = ForgejoSubject::PullRequest(7);
+
+    let mut store = TempStore::new("grants");
+    // Grant with rate limit of 2 covering ApproveReview and RequestChanges (NOT CreateCommitStatus)
+    let grant = test_grant(
+        "grant-reviews",
+        ActionClass::A1,
+        vec![ActionKind::ApproveReview, ActionKind::RequestChanges],
+        2,
+    );
+    ActionPipeline::new(&mut store, &transport)
+        .create_grant(&grant, NOW)
+        .unwrap();
+
+    // Commit status refused because grant does not include CreateCommitStatus
+    let status_preview = ForgejoAction::CreateCommitStatus {
+        context: "ci/check".to_owned(),
+        state: "success".to_owned(),
+        description: "ok".to_owned(),
+    }
+    .preview(&account, &repo_full, &pr_subject, "new", "k-no-grant")
+    .unwrap();
+    let refused_status = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request("act-no-grant", status_preview, Some(&grant.id), None),
+            allow_conditions,
+        )
+        .unwrap();
+    assert_eq!(refused_status.state, ActionState::Refused.as_str());
+
+    // ApproveReview succeeds (1/2 of rate limit)
+    let approve_preview = ForgejoAction::ApproveReview {
+        body: "LGTM".to_owned(),
+    }
+    .preview(&account, &repo_full, &pr_subject, "new", "k-approve")
+    .unwrap();
+    let approved = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request("act-approve", approve_preview, Some(&grant.id), None),
+            allow_conditions,
+        )
+        .unwrap();
+    assert_eq!(approved.state, ActionState::Confirmed.as_str());
+
+    // RequestChanges succeeds (2/2 of rate limit)
+    let changes_preview = ForgejoAction::RequestChanges {
+        body: "Please fix".to_owned(),
+    }
+    .preview(&account, &repo_full, &pr_subject, "new", "k-changes")
+    .unwrap();
+    let requested = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request("act-changes", changes_preview, Some(&grant.id), None),
+            allow_conditions,
+        )
+        .unwrap();
+    assert_eq!(requested.state, ActionState::Confirmed.as_str());
+
+    // Third review refused by rate limit
+    let rate_limited_preview = ForgejoAction::ApproveReview {
+        body: "again".to_owned(),
+    }
+    .preview(&account, &repo_full, &pr_subject, "new", "k-rate-limit")
+    .unwrap();
+    let limited = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request("act-limit", rate_limited_preview, Some(&grant.id), None),
+            allow_conditions,
+        )
+        .unwrap();
+    assert_eq!(limited.state, ActionState::Refused.as_str());
+    assert!(
+        limited
+            .outcome
+            .as_deref()
+            .is_some_and(|msg| msg.contains("rate limit"))
+    );
+
+    // Separate grant for archived permission check
+    let perm_grant = test_grant("grant-perm", ActionClass::A1, vec![ActionKind::Comment], 5);
+    ActionPipeline::new(&mut store, &transport)
+        .create_grant(&perm_grant, NOW)
+        .unwrap();
+    let comment_preview = ForgejoAction::Comment {
+        body: "archived check".to_owned(),
+    }
+    .preview(&account, &repo_full, &pr_subject, "new", "k-archived")
+    .unwrap();
+    let superseded = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request("act-archived", comment_preview, Some(&perm_grant.id), None),
+            allow_conditions,
+        )
+        .unwrap();
+    assert_eq!(superseded.state, ActionState::Superseded.as_str());
+    assert!(
+        superseded
+            .outcome
+            .as_deref()
+            .is_some_and(|msg| msg.contains("permission"))
+    );
+}
+
+#[test]
+fn forgejo_action_pipeline_recovers_interrupted_sends_via_read_back() {
+    let mut http = MockTransport::default();
+
+    // Case 1: Comment POST drops connection, but effect landed on host -> Confirmed without duplicate POST
+    queue_preflight(&mut http, "new");
+    http.get("/user", user_json(), None);
+    http.0.push_back(Request {
+        method: "POST",
+        path: ISSUES.to_owned(),
+        body: Some(json!({"body": "dropped reply"})),
+        response: Err(TransportError::Offline("connection reset".to_owned())),
+    });
+    // read_effect_applied: GET /user + GET /issues/7/comments?page=1&limit=50 (contains comment!)
+    http.get("/user", user_json(), None);
+    http.page(
+        ISSUES,
+        1,
+        json!([{"id": 44, "body": "dropped reply", "user": {"login": OWNER}}]),
+        1,
+    );
+
+    // Case 2: Commit status POST drops connection, read-back proves absence -> NotSent -> single retry -> Confirmed
+    queue_preflight(&mut http, "new");
+    http.get("/user", user_json(), None);
+    http.0.push_back(Request {
+        method: "POST",
+        path: format!("{REPO}/statuses/new"),
+        body: Some(json!({
+            "context": "supremal/retry", "state": "success", "description": "Retryable"
+        })),
+        response: Err(TransportError::Offline("timeout".to_owned())),
+    });
+    // read_effect_applied: GET /user + empty status list -> NotSent
+    http.get("/user", user_json(), None);
+    http.page(
+        &format!("{REPO}/commits/new/status"),
+        1,
+        json!({"statuses": []}),
+        0,
+    );
+    // Automatic single retry from NotSent: preflight + POST succeeds
+    queue_preflight(&mut http, "new");
+    http.get("/user", user_json(), None);
+    http.post(
+        format!("{REPO}/statuses/new"),
+        json!({"context": "supremal/retry", "state": "success", "description": "Retryable"}),
+        201,
+        Some(json!({
+            "context": "supremal/retry", "status": "success", "description": "Retryable"
+        })),
+    );
+
+    // Case 3: Merge POST drops connection, read-back returns ambiguous state (closed without merged flag) -> stays Unconfirmed
+    queue_preflight(&mut http, "new");
+    http.get("/user", user_json(), None);
+    http.0.push_back(Request {
+        method: "POST",
+        path: format!("{PULL}/merge"),
+        body: Some(json!({"Do": "merge", "head_commit_id": "new"})),
+        response: Err(TransportError::Offline("connection lost".to_owned())),
+    });
+    // read_effect_applied: GET /user + PR missing merged flag -> fails closed -> stays Unconfirmed
+    http.get("/user", user_json(), None);
+    http.get(
+        PULL,
+        json!({"id": 173, "number": 7, "state": "closed", "head": {"sha": "new"}}),
+        None,
+    );
+
+    let connector =
+        ForgejoConnector::new(http, &format!("{BASE}/"), ForgeFlavor::Forgejo, true).unwrap();
+    let transport = ForgejoActionTransport::new(connector, test_identity()).unwrap();
+    let account = transport.account().to_owned();
+    let repo_full = format!("{OWNER}/{NAME}");
+    let pr_subject = ForgejoSubject::PullRequest(7);
+
+    let mut store = TempStore::new("recovery");
+    let grant = test_grant(
+        "grant-recovery",
+        ActionClass::A3,
+        vec![
+            ActionKind::Comment,
+            ActionKind::CreateCommitStatus,
+            ActionKind::Merge,
+        ],
+        10,
+    );
+    ActionPipeline::new(&mut store, &transport)
+        .create_grant(&grant, NOW)
+        .unwrap();
+
+    // Case 1
+    let c_preview = ForgejoAction::Comment {
+        body: "dropped reply".to_owned(),
+    }
+    .preview(
+        &account,
+        &repo_full,
+        &pr_subject,
+        "new",
+        "k-recover-confirmed",
+    )
+    .unwrap();
+    let c_rec = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request("act-recover-confirmed", c_preview, Some(&grant.id), None),
+            allow_conditions,
+        )
+        .unwrap();
+    assert_eq!(c_rec.state, ActionState::Confirmed.as_str());
+    assert_eq!(
+        c_rec.outcome.as_deref(),
+        Some("effect confirmed by read-back")
+    );
+
+    // Case 2
+    let s_preview = ForgejoAction::CreateCommitStatus {
+        context: "supremal/retry".to_owned(),
+        state: "success".to_owned(),
+        description: "Retryable".to_owned(),
+    }
+    .preview(&account, &repo_full, &pr_subject, "new", "k-recover-retry")
+    .unwrap();
+    let s_rec = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request("act-recover-retry", s_preview, Some(&grant.id), None),
+            allow_conditions,
+        )
+        .unwrap();
+    assert_eq!(s_rec.state, ActionState::Confirmed.as_str());
+    let log = store.list_action_log("act-recover-retry").unwrap();
+    assert!(
+        log.iter()
+            .any(|entry| entry.entry.state == ActionState::NotSent.as_str())
+    );
+
+    // Case 3
+    let m_preview = ForgejoAction::Merge {
+        method: "merge".to_owned(),
+    }
+    .preview(
+        &account,
+        &repo_full,
+        &pr_subject,
+        "new",
+        "k-recover-ambiguous",
+    )
+    .unwrap();
+    let m_approval = human_approval(&m_preview);
+    let m_rec = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request(
+                "act-recover-ambiguous",
+                m_preview,
+                Some(&grant.id),
+                Some(m_approval),
+            ),
+            allow_conditions,
+        )
+        .unwrap();
+    assert_eq!(m_rec.state, ActionState::Unconfirmed.as_str());
+}
+
+#[test]
+fn forgejo_curl_transport_aborts_in_flight_write_when_automation_stops() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let (post_started_tx, post_started_rx) = mpsc::channel();
+    let (release_server_tx, release_server_rx) = mpsc::channel::<()>();
+
+    let server = thread::spawn(move || {
+        // Respond to: 1) /user (perm), 2) /repos/... (perm), 3) /user (rev), 4) /pulls/7 (rev), 5) /user (send), 6) POST /issues/7/comments (hangs until stop!)
+        for step in 0..6 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            if step == 5 {
+                let _ = post_started_tx.send(());
+                let _ = release_server_rx.recv();
+                return;
+            }
+            let body = match step {
+                0 | 2 | 4 => user_json().to_string(),
+                1 => repo_json().to_string(),
+                3 => pull_json("new", "open", false).to_string(),
+                _ => unreachable!(),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let mut temp = TempStore::new("stop-fence");
+    let db_path = temp.path.clone();
+    let store = temp.store();
+
+    let curl = CurlForgejoTransport::new(Some(format!("token-{}", std::process::id()))).unwrap();
+    let connector = ForgejoConnector::new(curl, &base_url, ForgeFlavor::Forgejo, true).unwrap();
+    let identity = HostIdentity {
+        flavor: ForgeFlavor::Forgejo,
+        version: "10.0.3+forgejo".to_owned(),
+        base_url: base_url.clone(),
+        user_id: Some(3),
+        login: Some(OWNER.to_owned()),
+    };
+    let transport = ForgejoActionTransport::new(connector, identity).unwrap();
+    let account = transport.account().to_owned();
+    let grant = test_grant("grant-stop", ActionClass::A1, vec![ActionKind::Comment], 5);
+    ActionPipeline::new(store, &transport)
+        .create_grant(&grant, NOW)
+        .unwrap();
+
+    let db_path_stopper = db_path.clone();
+    let stopper = thread::spawn(move || {
+        post_started_rx.recv().unwrap();
+        let _ =
+            stop_with_read_back(&db_path_stopper, NOW + 1, "operator stop", |_| Ok(false)).unwrap();
+    });
+
+    let preview = ForgejoAction::Comment {
+        body: "in-flight write".to_owned(),
+    }
+    .preview(
+        &account,
+        &format!("{OWNER}/{NAME}"),
+        &ForgejoSubject::PullRequest(7),
+        "new",
+        "k-stop-fence",
+    )
+    .unwrap();
+    let record = ActionPipeline::new(store, &transport)
+        .execute(
+            &action_request("act-stop-fence", preview, Some(&grant.id), None),
+            allow_conditions,
+        )
+        .unwrap();
+    assert_eq!(record.state, ActionState::Unconfirmed.as_str());
+    assert!(
+        record
+            .outcome
+            .as_deref()
+            .is_some_and(|msg| msg.contains("unconfirmed"))
+    );
+
+    stopper.join().unwrap();
+    let _ = release_server_tx.send(());
+    server.join().unwrap();
 }
 
 #[test]
@@ -734,28 +1434,87 @@ fn live_lifecycle(prefix: &str, flavor: ForgeFlavor) {
     let number = opened["number"].as_u64().expect("created pull number");
     let sha = opened["head"]["sha"].as_str().expect("created head SHA");
 
-    connector
-        .create_commit_status(
-            OWNER,
-            NAME,
-            sha,
-            "supremal/test",
-            "success",
-            "Integration test",
+    let transport = ForgejoActionTransport::new(connector, identity).expect("verified transport");
+    let account = transport.account().to_owned();
+    let repo_full = format!("{OWNER}/{NAME}");
+    let pr_subject = ForgejoSubject::PullRequest(number);
+
+    let mut store = TempStore::new(&format!("live-{prefix}"));
+    let grant = test_grant(
+        &format!("grant-live-{prefix}"),
+        ActionClass::A3,
+        vec![
+            ActionKind::CreateCommitStatus,
+            ActionKind::Comment,
+            ActionKind::Merge,
+        ],
+        10,
+    );
+    ActionPipeline::new(&mut store, &transport)
+        .create_grant(&grant, NOW)
+        .expect("persist grant");
+
+    let status_preview = ForgejoAction::CreateCommitStatus {
+        context: "supremal/test".to_owned(),
+        state: "success".to_owned(),
+        description: "Integration test".to_owned(),
+    }
+    .preview(
+        &account,
+        &repo_full,
+        &pr_subject,
+        sha,
+        &format!("live-status-{number}"),
+    )
+    .expect("status preview");
+    let status_rec = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request("live-status", status_preview, Some(&grant.id), None),
+            allow_conditions,
         )
-        .unwrap();
+        .expect("status action");
+    assert_eq!(status_rec.state, ActionState::Confirmed.as_str());
+
     let text = "A comment with \"quotes\", a \\ and\nanother line.";
-    connector.create_comment(OWNER, NAME, number, text).unwrap();
-    let review = connector
-        .submit_review(
-            OWNER,
-            NAME,
-            number,
-            "COMMENT",
-            "Review from integration test",
-            Some(sha),
+    let comment_preview = ForgejoAction::Comment {
+        body: text.to_owned(),
+    }
+    .preview(
+        &account,
+        &repo_full,
+        &pr_subject,
+        sha,
+        &format!("live-comment-{number}"),
+    )
+    .expect("comment preview");
+    let comment_rec = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request("live-comment", comment_preview, Some(&grant.id), None),
+            allow_conditions,
         )
-        .unwrap();
+        .expect("comment action");
+    assert_eq!(comment_rec.state, ActionState::Confirmed.as_str());
+
+    let review_body = "Review from integration test";
+    let review_preview = ForgejoAction::ReviewComment {
+        body: review_body.to_owned(),
+    }
+    .preview(
+        &account,
+        &repo_full,
+        &pr_subject,
+        sha,
+        &format!("live-review-{number}"),
+    )
+    .expect("review preview");
+    let review_rec = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request("live-review", review_preview, Some(&grant.id), None),
+            allow_conditions,
+        )
+        .expect("review action");
+    assert_eq!(review_rec.state, ActionState::Confirmed.as_str());
+
     let inline = fixture_post(
         &mut raw,
         url,
@@ -764,15 +1523,28 @@ fn live_lifecycle(prefix: &str, flavor: ForgeFlavor) {
     );
     let inline_id = inline["id"].as_u64().expect("created inline review ID");
 
-    let open = complete(connector.get_pull_request(OWNER, NAME, number, NOW));
+    let open = complete(
+        transport
+            .with_connector(|c| c.get_pull_request(OWNER, NAME, number, NOW))
+            .unwrap(),
+    );
     assert_eq!(open.state, "open");
     assert_eq!(open.head_oid.as_deref(), Some(sha));
     assert_eq!(open.checks[0].status.as_deref(), Some("success"));
     assert!(open.checks_complete);
-    let pulls = complete(connector.list_pull_requests(OWNER, NAME, "open", 1, 50, NOW));
+    let pulls = complete(
+        transport
+            .with_connector(|c| c.list_pull_requests(OWNER, NAME, "open", 1, 50, NOW))
+            .unwrap(),
+    );
     assert!(pulls.iter().any(|pr| pr.number == number));
-    let revisions =
-        complete(connector.list_pull_request_revisions(OWNER, NAME, number, &open.revisions, NOW));
+    let revisions = complete(
+        transport
+            .with_connector(|c| {
+                c.list_pull_request_revisions(OWNER, NAME, number, &open.revisions, NOW)
+            })
+            .unwrap(),
+    );
     assert_eq!(revisions.last().unwrap().oid, sha);
     assert_eq!(revisions.last().unwrap().checks, open.checks);
     let old_head = RevisionRecord {
@@ -782,26 +1554,44 @@ fn live_lifecycle(prefix: &str, flavor: ForgeFlavor) {
         checks: trunk.checks,
         checks_complete: trunk.checks_complete,
     };
-    let with_ancestor = complete(connector.list_pull_request_revisions(
-        OWNER,
-        NAME,
-        number,
-        std::slice::from_ref(&old_head),
-        NOW,
-    ));
+    let with_ancestor = complete(
+        transport
+            .with_connector(|c| {
+                c.list_pull_request_revisions(
+                    OWNER,
+                    NAME,
+                    number,
+                    std::slice::from_ref(&old_head),
+                    NOW,
+                )
+            })
+            .unwrap(),
+    );
     assert!(with_ancestor.contains(&old_head));
     assert_eq!(
-        complete(connector.get_commit_statuses(OWNER, NAME, sha, NOW)),
+        complete(
+            transport
+                .with_connector(|c| c.get_commit_statuses(OWNER, NAME, sha, NOW))
+                .unwrap()
+        ),
         open.checks
     );
-    let reviews = complete(connector.list_reviews(OWNER, NAME, number, NOW));
+    let reviews = complete(
+        transport
+            .with_connector(|c| c.list_reviews(OWNER, NAME, number, NOW))
+            .unwrap(),
+    );
     assert!(
         reviews
             .iter()
-            .any(|item| item.id == review.id && item.body == review.body)
+            .any(|item| item.body == review_body && item.commit_id.as_deref() == Some(sha))
     );
     assert!(reviews.iter().any(|item| item.id == inline_id));
-    let comments = complete(connector.list_comments(OWNER, NAME, number, NOW));
+    let comments = complete(
+        transport
+            .with_connector(|c| c.list_comments(OWNER, NAME, number, NOW))
+            .unwrap(),
+    );
     assert!(
         comments
             .iter()
@@ -813,14 +1603,61 @@ fn live_lifecycle(prefix: &str, flavor: ForgeFlavor) {
         && item.side == Some(CommentSide::New)));
 
     wait_for_fixture_mergeable(&mut raw, url, number, sha);
-    connector
-        .merge_pull_request(OWNER, NAME, number, "merge", Some(sha))
-        .unwrap();
+
+    // Merge without HumanApproval must be refused
+    let unapproved = ForgejoAction::Merge {
+        method: "merge".to_owned(),
+    }
+    .preview(
+        &account,
+        &repo_full,
+        &pr_subject,
+        sha,
+        &format!("live-merge-unapproved-{number}"),
+    )
+    .expect("merge preview");
+    let refused = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request("live-merge-unapproved", unapproved, Some(&grant.id), None),
+            allow_conditions,
+        )
+        .expect("unapproved merge");
+    assert_eq!(refused.state, ActionState::Refused.as_str());
+
+    // Merge with HumanApproval succeeds
+    let merge_preview = ForgejoAction::Merge {
+        method: "merge".to_owned(),
+    }
+    .preview(
+        &account,
+        &repo_full,
+        &pr_subject,
+        sha,
+        &format!("live-merge-{number}"),
+    )
+    .expect("merge preview");
+    let approval = human_approval(&merge_preview);
+    let merged = ActionPipeline::new(&mut store, &transport)
+        .execute(
+            &action_request("live-merge", merge_preview, Some(&grant.id), Some(approval)),
+            allow_conditions,
+        )
+        .expect("approved merge");
+    assert_eq!(merged.state, ActionState::Confirmed.as_str());
     assert_eq!(
-        complete(connector.get_pull_request(OWNER, NAME, number, NOW)).state,
+        complete(
+            transport
+                .with_connector(|c| c.get_pull_request(OWNER, NAME, number, NOW))
+                .unwrap()
+        )
+        .state,
         "merged"
     );
-    let trunk_after = complete(connector.get_trunk_tip(OWNER, NAME, &repo.default_branch, NOW));
+    let trunk_after = complete(
+        transport
+            .with_connector(|c| c.get_trunk_tip(OWNER, NAME, &repo.default_branch, NOW))
+            .unwrap(),
+    );
     assert_ne!(trunk_after.oid, trunk.oid);
 }
 

@@ -744,6 +744,7 @@ fn action_entries() -> Vec<CapabilityEntry> {
     [
         ActionKind::AddLabel,
         ActionKind::Comment,
+        ActionKind::CreateCommitStatus,
         ActionKind::ReplyReview,
         ActionKind::ResolveThread,
         ActionKind::ApproveReview,

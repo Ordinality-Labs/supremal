@@ -6,6 +6,7 @@ use std::fmt;
 
 use serde_json::{Value, json};
 
+use crate::action::Dispatch;
 use crate::github::outcome_from_transport;
 use crate::model::{
     CheckEntry, FetchOutcome, ProposalRecord, RevisionRecord, TransportError, TrunkTip,
@@ -546,7 +547,37 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         finish_list(comments, reason, now_ms)
     }
 
-    pub fn create_commit_status(
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub(crate) fn flavor(&self) -> ForgeFlavor {
+        self.flavor
+    }
+
+    pub(crate) fn is_authenticated(&self) -> bool {
+        self.authenticated
+    }
+
+    pub(crate) fn read_json(&mut self, path: &str) -> Result<Value, TransportError> {
+        self.read(path)
+            .map(|(value, _)| value)
+            .map_err(ReadError::into_transport_error)
+    }
+
+    pub(crate) fn read_issue_comments_complete(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+    ) -> Result<(Vec<CommentRecord>, Option<String>), TransportError> {
+        let path = issue_comments_path(owner, repo, number);
+        self.read_pages(&path, |v| comment(v, false), PageCount::Exact)
+            .map_err(ReadError::into_transport_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_commit_status(
         &mut self,
         owner: &str,
         repo: &str,
@@ -554,66 +585,76 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         context: &str,
         state: &str,
         description: &str,
+        dispatch: Dispatch<'_>,
     ) -> Result<CheckEntry, TransportError> {
         let path = format!("{}/statuses/{}", repository_path(owner, repo), segment(sha));
-        self.write_record(
+        self.write_record_fenced(
             &path,
             &json!({"context": context, "state": state, "description": description}),
+            dispatch,
             check,
         )
     }
 
-    pub fn create_comment(
+    pub(crate) fn create_comment(
         &mut self,
         owner: &str,
         repo: &str,
         number: u64,
         body: &str,
+        dispatch: Dispatch<'_>,
     ) -> Result<CommentRecord, TransportError> {
-        self.write_record(
+        self.write_record_fenced(
             &issue_comments_path(owner, repo, number),
             &json!({"body": body}),
+            dispatch,
             |v| comment(v, false),
         )
     }
 
-    pub fn submit_review(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_review(
         &mut self,
         owner: &str,
         repo: &str,
         number: u64,
         event: &str,
         body: &str,
-        expected_head_sha: Option<&str>,
+        expected_head_sha: &str,
+        dispatch: Dispatch<'_>,
     ) -> Result<ReviewRecord, TransportError> {
-        let mut payload = json!({"event": event, "body": body});
-        if let Some(sha) = expected_head_sha {
-            payload["commit_id"] = json!(sha);
-        }
-        self.write_record(
+        let payload = json!({
+            "event": event,
+            "body": body,
+            "commit_id": expected_head_sha,
+        });
+        self.write_record_fenced(
             &format!("{}/reviews", pull_path(owner, repo, number)),
             &payload,
+            dispatch,
             review,
         )
     }
 
-    pub fn merge_pull_request(
+    pub(crate) fn merge_pull_request(
         &mut self,
         owner: &str,
         repo: &str,
         number: u64,
         method: &str,
-        expected_head_sha: Option<&str>,
+        expected_head_sha: &str,
+        dispatch: Dispatch<'_>,
     ) -> Result<(), TransportError> {
         self.check_action_supported("merge_pull_request")
             .map_err(|err| TransportError::Failed(err.to_string()))?;
-        let mut payload = json!({"Do": method});
-        if let Some(sha) = expected_head_sha {
-            payload["head_commit_id"] = json!(sha);
-        }
-        self.post(
+        let payload = json!({
+            "Do": method,
+            "head_commit_id": expected_head_sha,
+        });
+        self.post_fenced(
             &format!("{}/merge", pull_path(owner, repo, number)),
             &payload,
+            dispatch,
         )
         .map(|_| ())
     }
@@ -752,10 +793,15 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         }
     }
 
-    fn post(&mut self, path: &str, body: &Value) -> Result<String, TransportError> {
-        let response = self
-            .transport
-            .request("POST", &self.url(path), Some(body))?;
+    fn post_fenced(
+        &mut self,
+        path: &str,
+        body: &Value,
+        dispatch: Dispatch<'_>,
+    ) -> Result<String, TransportError> {
+        let response =
+            self.transport
+                .request_fenced("POST", &self.url(path), Some(body), dispatch)?;
         if !(200..300).contains(&response.status) {
             return Err(TransportError::Failed(
                 ReadError::Http(response.status).message(),
@@ -764,13 +810,14 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         Ok(response.body)
     }
 
-    fn write_record<V>(
+    fn write_record_fenced<V>(
         &mut self,
         path: &str,
         body: &Value,
+        dispatch: Dispatch<'_>,
         parse: impl FnOnce(&Value) -> Option<V>,
     ) -> Result<V, TransportError> {
-        let response = self.post(path, body)?;
+        let response = self.post_fenced(path, body, dispatch)?;
         serde_json::from_str(&response)
             .ok()
             .and_then(|v| parse(&v))
@@ -805,6 +852,13 @@ impl ReadError {
             Self::Transport(err) => err.to_string(),
             Self::Http(status) => format!("Forgejo/Gitea API returned HTTP {status}"),
             Self::Invalid(kind) => format!("invalid Forgejo/Gitea response: {kind}"),
+        }
+    }
+
+    fn into_transport_error(self) -> TransportError {
+        match self {
+            Self::Transport(err) => err,
+            other => TransportError::Failed(other.message()),
         }
     }
 
@@ -885,7 +939,7 @@ fn add_reason(reason: &mut Option<String>, detail: &str) {
     }
 }
 
-fn segment(value: &str) -> String {
+pub(crate) fn segment(value: &str) -> String {
     use std::fmt::Write as _;
     let mut encoded = String::new();
     for byte in value.bytes() {
@@ -901,11 +955,11 @@ fn segment(value: &str) -> String {
     encoded
 }
 
-fn repository_path(owner: &str, repo: &str) -> String {
+pub(crate) fn repository_path(owner: &str, repo: &str) -> String {
     format!("/repos/{}/{}", segment(owner), segment(repo))
 }
 
-fn pull_path(owner: &str, repo: &str, number: u64) -> String {
+pub(crate) fn pull_path(owner: &str, repo: &str, number: u64) -> String {
     format!("{}/pulls/{number}", repository_path(owner, repo))
 }
 

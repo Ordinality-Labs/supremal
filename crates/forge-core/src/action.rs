@@ -31,7 +31,8 @@ named_enum! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ActionKind {
         Read => "read", Compute => "compute", Rehearse => "rehearse",
-        AddLabel => "add_label", Comment => "comment", PauseQueue => "pause_queue",
+        AddLabel => "add_label", Comment => "comment", CreateCommitStatus => "create_commit_status",
+        PauseQueue => "pause_queue",
         ReplyReview => "reply_review", ResolveThread => "resolve_thread",
         ApproveReview => "approve_review", RequestChanges => "request_changes",
         ResumeQueue => "resume_queue", ChangePriority => "change_priority", RerunJob => "rerun_job",
@@ -48,6 +49,7 @@ impl ActionKind {
             Self::Read | Self::Compute | Self::Rehearse => ActionClass::A0,
             Self::AddLabel
             | Self::Comment
+            | Self::CreateCommitStatus
             | Self::ReplyReview
             | Self::ResolveThread
             | Self::ApproveReview
@@ -320,5 +322,23 @@ pub fn authorize_and_recheck(
         Some(reason) if current_revision.is_some() => Authorization::Superseded(reason),
         Some(reason) => Authorization::Refused(reason),
         None => Authorization::Allowed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_status_action_kind_is_classified_as_a1() {
+        assert_eq!(
+            ActionKind::CreateCommitStatus.as_str(),
+            "create_commit_status"
+        );
+        assert_eq!(
+            ActionKind::parse("create_commit_status"),
+            Some(ActionKind::CreateCommitStatus)
+        );
+        assert_eq!(ActionKind::CreateCommitStatus.class(), ActionClass::A1);
     }
 }

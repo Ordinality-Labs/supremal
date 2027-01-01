@@ -24,6 +24,7 @@ pub use account::{
     AccountIdentity, CredentialRef, CredentialStore, CredentialStoreError, CredentialToken,
     ForgeProvider, InMemoryCredentialStore,
 };
+pub use action::{ForgejoAction, ForgejoActionTransport, ForgejoSubject};
 pub use azure_devops::AzureDevOpsConnector;
 pub use contract::{
     ActionResult, CapabilityDenial, CapabilityEntry as ConnectorCapabilityEntry, CapabilityKind,

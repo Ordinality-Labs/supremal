@@ -1,5 +1,6 @@
 //! Durable authorization, execution, and read-back of host actions.
 
+mod forgejo;
 mod github;
 
 use std::fmt;
@@ -18,6 +19,7 @@ use forge_store::{
 
 use crate::TransportError;
 
+pub use forgejo::{ForgejoAction, ForgejoActionTransport, ForgejoSubject};
 pub use github::{AddLabelAction, GhCliActionTransport, GitHubRefresh, GitHubSubject};
 
 #[cfg(test)]
