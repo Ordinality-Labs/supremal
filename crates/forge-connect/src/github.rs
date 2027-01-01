@@ -22,6 +22,7 @@ use crate::contract::{
     valid_identifier,
 };
 use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
+use crate::endpoints::EndpointRecorder;
 use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
     RequestPriority, RevisionRecord, TransportError, TrunkTip,
@@ -191,6 +192,7 @@ impl GhCliAccountConfig {
 pub struct GhCliConfigTransport {
     config: GhCliAccountConfig,
     gh_bin: PathBuf,
+    endpoints: EndpointRecorder,
 }
 
 impl GhCliConfigTransport {
@@ -199,12 +201,19 @@ impl GhCliConfigTransport {
         Self {
             config,
             gh_bin: PathBuf::from("gh"),
+            endpoints: EndpointRecorder::from_env(),
         }
     }
 
     /// Override the `gh` executable path (useful for custom installations or tests).
     pub fn with_gh_bin(mut self, gh_bin: impl Into<PathBuf>) -> Self {
         self.gh_bin = gh_bin.into();
+        self
+    }
+
+    /// Override the endpoint recorder used to audit outbound requests.
+    pub fn with_endpoint_recorder(mut self, endpoints: EndpointRecorder) -> Self {
+        self.endpoints = endpoints;
         self
     }
 
@@ -257,6 +266,8 @@ impl GraphQlTransport for GhCliConfigTransport {
         self.validate_config()?;
 
         let body = serde_json::json!({ "query": query }).to_string();
+        self.endpoints
+            .record_github_api(&self.config.hostname, "graphql", "github_graphql");
         let mut child = self
             .build_command()
             .stdin(Stdio::piped())
@@ -296,6 +307,7 @@ pub struct GhCliTransport {
     account: AccountId,
     executable: PathBuf,
     credentials: Arc<dyn CredentialStore>,
+    endpoints: EndpointRecorder,
 }
 
 impl GhCliTransport {
@@ -312,12 +324,28 @@ impl GhCliTransport {
                 "expected a permanent numeric GitHub user ID".into(),
             ));
         }
+        let endpoints = EndpointRecorder::for_path(profile.database());
         Ok(Self {
             profile,
             account,
             executable: "gh".into(),
             credentials: Arc::new(SystemSecretStore::new().map_err(transport_error)?),
+            endpoints,
         })
+    }
+
+    pub fn with_endpoint_recorder(mut self, endpoints: EndpointRecorder) -> Self {
+        self.endpoints = endpoints;
+        self
+    }
+
+    pub(crate) fn record_github_api(&self, endpoint: &str, purpose: &str) {
+        self.endpoints
+            .record_github_api(self.account.instance(), endpoint, purpose);
+    }
+
+    pub(crate) fn record_url(&self, url: &str, purpose: &str) {
+        self.endpoints.record_url(url, purpose);
     }
 
     pub(crate) fn account(&self) -> &AccountId {
@@ -501,6 +529,7 @@ impl GhCliTransport {
         let mut command = Command::new(&self.executable);
         command.args(["api", "--hostname", self.account.instance(), "user"]);
         self.configure_token(&mut command, token);
+        self.record_github_api("user", "github_auth_verify");
         let output = command
             .stdin(Stdio::null())
             .output()
@@ -521,6 +550,7 @@ impl GhCliTransport {
         let mut command =
             self.command(&["api", "--hostname", self.account.instance(), endpoint])?;
         command.stdin(Stdio::null()).stderr(Stdio::piped());
+        self.record_github_api(endpoint, "github_api");
         parse_api_response(self.run_read(&mut command, None)?)
     }
 
@@ -659,6 +689,7 @@ impl GitHubPrLabelTransport for GhCliTransport {
     ) -> Result<(), TransportError> {
         self.require_repository(repository)?;
         self.verify_login()?;
+        let endpoint = format!("repos/{repository}/issues/{pull_request}/labels");
         let mut command = self.command(&[])?;
         command
             .args([
@@ -667,13 +698,14 @@ impl GitHubPrLabelTransport for GhCliTransport {
                 self.account.instance(),
                 "--method",
                 "POST",
-                &format!("repos/{repository}/issues/{pull_request}/labels"),
+                &endpoint,
                 "--raw-field",
                 &format!("labels[]={label}"),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        self.record_github_api(&endpoint, "github_add_label");
         let child = dispatch.start(|| {
             command.spawn().map_err(|_| {
                 TransportError::Offline("could not invoke gh for the repair label".to_owned())
@@ -711,6 +743,7 @@ impl GraphQlTransport for GhCliTransport {
             "-",
         ])?;
         command.stdin(Stdio::piped()).stderr(Stdio::piped());
+        self.record_github_api("graphql", "github_graphql");
         let output = self.run_read(&mut command, Some(body.as_bytes()))?;
 
         if output.stdout.is_empty() && !output.status.success() {
@@ -2658,5 +2691,110 @@ esac
         );
         drop(store);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn github_transports_record_endpoints_before_launching_gh() {
+        use crate::action::{ActionTransport, GhCliActionTransport};
+        use crate::github_actions::{GhCliActionsTransport, GitHubActionsTransport};
+
+        let root =
+            std::env::temp_dir().join(format!("sup-gh-endpoint-audit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let profile = Profile::new(&root, "audit").unwrap();
+        let account = AccountId::new("github", "github.com", "42").unwrap();
+        let credentials = Arc::new(MemoryCredentials::default());
+
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let key = store.prepare_account_credential(&account).unwrap();
+        store.activate_account(&account).unwrap();
+        store.bind_repository("org/repo", &account).unwrap();
+        credentials.set(&key, "fixture-token").unwrap();
+
+        let missing_gh = root.join("missing-gh-binary");
+        let make_transport = || {
+            let mut t = GhCliTransport::new(profile.clone(), account.clone()).unwrap();
+            t.executable = missing_gh.clone();
+            t.credentials = credentials.clone();
+            t
+        };
+
+        // 1. github.rs: GhCliConfigTransport (GraphQL)
+        let mut cfg_transport =
+            GhCliConfigTransport::new(GhCliAccountConfig::new("github.com", root.join("gh-cfg")))
+                .with_gh_bin(&missing_gh)
+                .with_endpoint_recorder(EndpointRecorder::for_path(profile.database()));
+        assert!(cfg_transport.execute("query { viewer { login } }").is_err());
+
+        // 2. github.rs: GhCliTransport (verify_login + REST api + GraphQL)
+        let mut gh = make_transport();
+        assert!(gh.verify_login().is_err());
+        assert!(gh.api("repos/org/repo").is_err());
+        assert!(gh.execute("query { viewer { login } }").is_err());
+
+        // 3. github_actions.rs: GhCliActionsTransport (api_get)
+        let actions = GhCliActionsTransport::new(make_transport());
+        assert!(actions.read_ref_sha("org/repo", "pull/7").is_err());
+        assert!(
+            actions
+                .api_get("repos/org/repo/actions/runs?per_page=10")
+                .is_err()
+        );
+
+        // 4. action/github.rs: GhCliActionTransport (api)
+        let action_transport = GhCliActionTransport::new(make_transport());
+        assert!(
+            action_transport
+                .read_revision("org/repo", "pull/7")
+                .is_err()
+        );
+        assert!(
+            action_transport
+                .api("repos/org/repo/issues/7/labels", false)
+                .is_err()
+        );
+
+        let recorded = store.list_contacted_endpoints().unwrap();
+        let pairs: Vec<(&str, &str, &str)> = recorded
+            .iter()
+            .map(|e| (e.host.as_str(), e.path_prefix.as_str(), e.purpose.as_str()))
+            .collect();
+        assert!(
+            pairs.contains(&("api.github.com", "/graphql", "github_graphql")),
+            "missing github_graphql in {pairs:?}"
+        );
+        assert!(
+            pairs.contains(&("api.github.com", "/user", "github_auth_verify")),
+            "missing github_auth_verify in {pairs:?}"
+        );
+        assert!(
+            pairs.contains(&("api.github.com", "/repos/org/repo", "github_api")),
+            "missing github_api in {pairs:?}"
+        );
+        assert!(
+            pairs.contains(&(
+                "api.github.com",
+                "/repos/org/repo/actions/runs",
+                "github_actions"
+            )),
+            "missing github_actions in {pairs:?}"
+        );
+        assert!(
+            pairs.contains(&(
+                "api.github.com",
+                "/repos/org/repo/issues/7/labels",
+                "github_action"
+            )),
+            "missing github_action in {pairs:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .all(|e| !e.path_prefix.contains("fixture-token")),
+            "credentials leaked into {recorded:?}"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
     }
 }

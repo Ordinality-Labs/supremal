@@ -1,7 +1,7 @@
 //! JSON responses shared by the CLI and the local API.
 
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
-use forge_store::{StorageConfig, StoreError};
+use forge_store::{ContactedEndpoint, StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
@@ -59,13 +59,67 @@ pub fn doctor(
     warnings: Result<Vec<String>, StoreError>,
     config: Result<&StorageConfig, &StoreError>,
     backup: Result<Option<BackupState>, StoreError>,
+    endpoints: Result<Vec<ContactedEndpoint>, StoreError>,
 ) -> Value {
+    let (endpoints_json, endpoints_finding) = match endpoints {
+        Ok(rows) if rows.is_empty() => (
+            Vec::new(),
+            json!({"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}),
+        ),
+        Ok(rows) => {
+            let count = rows.len();
+            let total_requests: i64 = rows.iter().map(|row| row.request_count).sum();
+            let endpoint_word = if count == 1 { "endpoint" } else { "endpoints" };
+            let request_word = if total_requests == 1 {
+                "request"
+            } else {
+                "requests"
+            };
+            let serialized = rows
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "scheme": row.scheme,
+                        "host": row.host,
+                        "path_prefix": row.path_prefix,
+                        "purpose": row.purpose,
+                        "request_count": row.request_count,
+                        "first_contacted_at_ms": row.first_contacted_at_ms,
+                        "first_contacted_at": format_utc_timestamp(row.first_contacted_at_ms),
+                        "last_contacted_at_ms": row.last_contacted_at_ms,
+                        "last_contacted_at": format_utc_timestamp(row.last_contacted_at_ms),
+                    })
+                })
+                .collect();
+            (
+                serialized,
+                json!({
+                    "check": "endpoints_contacted",
+                    "status": "ok",
+                    "value": format!("{count} {endpoint_word}, {total_requests} {request_word}"),
+                    "next_step": "none",
+                }),
+            )
+        }
+        Err(err) => (
+            Vec::new(),
+            json!({
+                "check": "endpoints_contacted",
+                "status": "warning",
+                "value": format!(
+                    "could not read contacted endpoints: {}",
+                    redact_secrets(&err.to_string())
+                ),
+                "next_step": "check access to the Supremal store",
+            }),
+        ),
+    };
     let mut findings = vec![
         json!({"check":"stalled_reads","status":"ok","value":"0","next_step":"none"}),
         json!({"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"}),
         json!({"check":"disk_use","status":"ok","value":"0B","next_step":"none"}),
         json!({"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run sup init to configure a repository"}),
-        json!({"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}),
+        endpoints_finding,
     ];
     let (warnings, next_step) = match warnings {
         Ok(warnings) => (warnings, "check the Mergify queue with the operator"),
@@ -163,7 +217,7 @@ pub fn doctor(
         "doctor",
         ok,
         json!({
-            "telemetry": false, "endpoints_contacted": [], "findings": findings,
+            "telemetry": false, "endpoints_contacted": endpoints_json, "findings": findings,
             "storage": storage, "backup": backup_json
         }),
     )

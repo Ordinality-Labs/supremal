@@ -160,7 +160,7 @@ impl GhCliActionsTransport {
         self.transport.verify_login()
     }
 
-    fn api_get(&self, endpoint: &str) -> Result<Value, TransportError> {
+    pub(crate) fn api_get(&self, endpoint: &str) -> Result<Value, TransportError> {
         let mut command = self.transport.command(&[
             "api",
             "--hostname",
@@ -173,6 +173,7 @@ impl GhCliActionsTransport {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        self.transport.record_github_api(endpoint, "github_actions");
         let output = command
             .output()
             .map_err(|err| TransportError::Failed(format!("gh api GET failed: {err}")))?;
@@ -208,6 +209,7 @@ impl GhCliActionsTransport {
         }
         command.stdout(Stdio::piped()).stderr(Stdio::null());
 
+        self.transport.record_github_api(endpoint, "github_actions");
         let mut child = dispatch.start(|| {
             command
                 .spawn()

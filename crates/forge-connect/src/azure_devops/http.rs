@@ -3,6 +3,7 @@ use std::process::{Command, Stdio};
 
 use crate::TransportError;
 use crate::auth::SecretString;
+use crate::endpoints::EndpointRecorder;
 
 const AZURE_DEVOPS_RESOURCE: &str = "499b84ac-1321-427f-aa17-267ca6975798";
 
@@ -29,6 +30,10 @@ pub struct AzCliTokenProvider;
 impl AzureTokenProvider for AzCliTokenProvider {
     fn token(&mut self) -> Result<AzureCredential, TransportError> {
         let executable = if cfg!(windows) { "az.cmd" } else { "az" };
+        EndpointRecorder::from_env().record_url(
+            "https://login.microsoftonline.com/oauth2/v2.0/token",
+            "azure_cli_auth",
+        );
         az_token(|args| {
             Command::new(executable)
                 .args(args)
@@ -80,6 +85,7 @@ pub trait AzureHttpTransport {
 
 pub struct CurlAzureTransport<P = AzCliTokenProvider> {
     credentials: P,
+    endpoints: EndpointRecorder,
 }
 
 impl Default for CurlAzureTransport {
@@ -90,7 +96,15 @@ impl Default for CurlAzureTransport {
 
 impl<P: AzureTokenProvider> CurlAzureTransport<P> {
     pub fn new(credentials: P) -> Self {
-        Self { credentials }
+        Self {
+            credentials,
+            endpoints: EndpointRecorder::from_env(),
+        }
+    }
+
+    pub fn with_endpoint_recorder(mut self, endpoints: EndpointRecorder) -> Self {
+        self.endpoints = endpoints;
+        self
     }
 }
 
@@ -110,6 +124,7 @@ impl<P: AzureTokenProvider> AzureHttpTransport for CurlAzureTransport<P> {
         if !valid_token(secret) {
             return Err(failed("invalid Azure DevOps token"));
         }
+        self.endpoints.record_url(url, "azure_devops_api");
         let mut child = Command::new("curl")
             .args([
                 "--disable",

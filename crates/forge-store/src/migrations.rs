@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = ENDPOINTS_CONTACTED_SCHEMA_VERSION;
 
+pub const ENDPOINTS_CONTACTED_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -711,6 +712,25 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        ENDPOINTS_CONTACTED_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS endpoints_contacted (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scheme TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    path_prefix TEXT NOT NULL,
+                    purpose TEXT NOT NULL,
+                    first_contacted_at_ms INTEGER NOT NULL,
+                    last_contacted_at_ms INTEGER NOT NULL,
+                    request_count INTEGER NOT NULL CHECK (request_count > 0),
+                    UNIQUE (scheme, host, path_prefix, purpose)
+                );
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -1090,7 +1110,8 @@ mod tests {
         store
             .conn
             .execute_batch(
-                "DROP TABLE IF EXISTS mirror_remote_refs;
+                "DROP TABLE IF EXISTS endpoints_contacted;
+             DROP TABLE IF EXISTS mirror_remote_refs;
              DROP TABLE IF EXISTS mirror_retained_commits;
              DROP TABLE IF EXISTS repository_mirrors;
              DROP TABLE IF EXISTS push_outbox;
@@ -1210,6 +1231,62 @@ mod tests {
                 7
             );
         }
+        drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_creates_endpoints_contacted_and_backs_up_v23() {
+        let db = crate::tests::temp_db("migration-endpoints");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=HOSTED_REPOS_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO observations VALUES (1, 'github', 'github.com', 'bot', 'pull/99', 1, 1, 'digest', '{}');",
+        )
+        .unwrap();
+        drop(conn);
+
+        // Reading pre-v24 read-only degrades gracefully to an empty endpoint list.
+        let reader = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(
+            reader.schema_version().unwrap(),
+            HOSTED_REPOS_SCHEMA_VERSION
+        );
+        assert!(reader.list_contacted_endpoints().unwrap().is_empty());
+        drop(reader);
+
+        let mut store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup = Connection::open(backup_path_for(&db, HOSTED_REPOS_SCHEMA_VERSION)).unwrap();
+        assert_eq!(
+            read_user_version(&backup).unwrap(),
+            HOSTED_REPOS_SCHEMA_VERSION
+        );
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT native_id FROM observations", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap(),
+            "pull/99"
+        );
+        store
+            .record_contacted_endpoint(
+                "https",
+                "api.github.com",
+                "/graphql",
+                "github_graphql",
+                1234,
+            )
+            .unwrap();
+        assert_eq!(store.list_contacted_endpoints().unwrap().len(), 1);
         drop((store, backup));
         crate::tests::cleanup(&db);
     }

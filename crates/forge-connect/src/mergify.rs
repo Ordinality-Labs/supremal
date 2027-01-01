@@ -148,6 +148,7 @@ pub trait MergifyQueuePauseTransport {
 
 pub struct CurlMergifyQueuePauseTransport {
     application_key: String,
+    endpoints: crate::endpoints::EndpointRecorder,
 }
 
 impl CurlMergifyQueuePauseTransport {
@@ -157,7 +158,15 @@ impl CurlMergifyQueuePauseTransport {
                 "invalid Mergify application key".to_owned(),
             ));
         }
-        Ok(Self { application_key })
+        Ok(Self {
+            application_key,
+            endpoints: crate::endpoints::EndpointRecorder::from_env(),
+        })
+    }
+
+    pub fn with_endpoint_recorder(mut self, endpoints: crate::endpoints::EndpointRecorder) -> Self {
+        self.endpoints = endpoints;
+        self
     }
 
     fn send(
@@ -169,7 +178,16 @@ impl CurlMergifyQueuePauseTransport {
         dispatch: Dispatch<'_>,
     ) -> Result<String, TransportError> {
         let child = dispatch.start(|| {
-            start_queue_request(method, url, version, body, &self.application_key, "30")
+            start_queue_request(
+                method,
+                url,
+                version,
+                body,
+                &self.application_key,
+                "30",
+                &self.endpoints,
+                "mergify_queue_pause",
+            )
         })?;
         let (status, stdout) = dispatch.wait_for_child(child)?;
         queue_response(method, status, stdout)
@@ -200,6 +218,8 @@ pub(crate) fn record_live_status(
         None,
         key,
         "30",
+        &crate::endpoints::EndpointRecorder::from_env(),
+        "mergify_live_status",
     )?
     .wait_with_output()
     .map_err(|_| TransportError::Offline("Mergify status read unavailable".to_owned()))?;
@@ -224,12 +244,15 @@ pub(crate) fn read_configured_queue_pause(repository: &str) -> Result<HostPause,
         None,
         &credential.application_key,
         "2",
+        &credential.endpoints,
+        "mergify_queue_pause",
     )?
     .wait_with_output()
     .map_err(|_| TransportError::Offline("Mergify pause read unavailable".to_owned()))?;
     parse_queue_pause(&queue_response("GET", response.status, response.stdout)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_queue_request(
     method: &str,
     url: &str,
@@ -237,7 +260,10 @@ fn start_queue_request(
     body: Option<&Value>,
     key: &str,
     timeout: &str,
+    endpoints: &crate::endpoints::EndpointRecorder,
+    purpose: &str,
 ) -> Result<std::process::Child, TransportError> {
+    endpoints.record_url(url, purpose);
     let mut command = Command::new("curl");
     command
         .args([

@@ -75,6 +75,46 @@ fn serve_and_cli_json_agree_including_store_doctor_warnings() {
         let http: Value = serde_json::from_str(body).unwrap();
         assert_eq!(http, cli, "{target}");
     }
+
+    // Record an endpoint concurrently while `sup serve` holds WriterLock and verify
+    // CLI `--json` and `GET /api/v1/doctor` still agree with populated endpoints_contacted.
+    SqliteStore::record_contacted_endpoint_at(
+        &path,
+        "https",
+        "api.github.com",
+        "/graphql",
+        "github_graphql",
+        1_700_000_000_000,
+    )
+    .unwrap();
+    let cli = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_STORE_PATH", &path)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(cli.status.success());
+    let cli: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    let mut conn = TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(
+        conn,
+        "GET /api/v1/doctor HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    conn.read_to_string(&mut raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    let http: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(http, cli, "doctor with populated endpoints");
+    assert_eq!(
+        http["data"]["endpoints_contacted"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
     drop(child);
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -321,6 +321,7 @@ fn reply(
             forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
                 &state.db,
             ))),
+            SqliteStore::open_readonly(&state.db).and_then(|s| s.list_contacted_endpoints()),
         ),
         Landing => views::landing_report(),
         OpenApi => openapi_document(),

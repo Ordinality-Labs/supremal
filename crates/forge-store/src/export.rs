@@ -18,7 +18,10 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::{Map, Value, json};
 
-use crate::migrations::{CURRENT_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION, read_user_version};
+use crate::migrations::{
+    CURRENT_SCHEMA_VERSION, ENDPOINTS_CONTACTED_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION,
+    read_user_version,
+};
 use crate::mirror::mirror_repository_name;
 use crate::roles::{FileDigest, FileStore};
 use crate::{
@@ -461,13 +464,30 @@ const EXPORT_TABLES: &[TableSpec] = &[
         order_by: "repo_id, ref_name",
         autoincrement_col: None,
     },
+    TableSpec {
+        name: "endpoints_contacted",
+        columns: &[
+            "id",
+            "scheme",
+            "host",
+            "path_prefix",
+            "purpose",
+            "first_contacted_at_ms",
+            "last_contacted_at_ms",
+            "request_count",
+        ],
+        order_by: "id",
+        autoincrement_col: Some("id"),
+    },
 ];
 
-fn mirror_table(name: &str) -> bool {
-    matches!(
-        name,
-        "repository_mirrors" | "mirror_retained_commits" | "mirror_remote_refs"
-    )
+fn optional_table_for_schema(name: &str, schema_version: u32) -> bool {
+    (schema_version < MIRROR_SCHEMA_VERSION
+        && matches!(
+            name,
+            "repository_mirrors" | "mirror_retained_commits" | "mirror_remote_refs"
+        ))
+        || (schema_version < ENDPOINTS_CONTACTED_SCHEMA_VERSION && name == "endpoints_contacted")
 }
 
 /// Source paths to include in an export bundle.
@@ -1269,8 +1289,7 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<ExportManifest, Sto
     // Verify all required record tables are present and counts match manifest.counts.
     for spec in EXPORT_TABLES {
         let rel = format!("records/{}.jsonl", spec.name);
-        if manifest.schema_version < MIRROR_SCHEMA_VERSION
-            && mirror_table(spec.name)
+        if optional_table_for_schema(spec.name, manifest.schema_version)
             && !record_parts.contains_key(spec.name)
             && !manifest.counts.tables.contains_key(spec.name)
         {
@@ -1417,8 +1436,7 @@ pub fn restore_bundle(
         if spec.name == "api_events" {
             continue;
         }
-        if manifest.schema_version < MIRROR_SCHEMA_VERSION
-            && mirror_table(spec.name)
+        if optional_table_for_schema(spec.name, manifest.schema_version)
             && !manifest.counts.tables.contains_key(spec.name)
         {
             continue;
@@ -1561,13 +1579,14 @@ pub fn restore_bundle(
         restored_git_refs,
     )?;
     let mut expected_counts = manifest.counts.clone();
-    if manifest.schema_version < MIRROR_SCHEMA_VERSION {
-        for spec in EXPORT_TABLES.iter().filter(|spec| mirror_table(spec.name)) {
-            expected_counts
-                .tables
-                .entry(spec.name.to_owned())
-                .or_insert(0);
-        }
+    for spec in EXPORT_TABLES
+        .iter()
+        .filter(|spec| optional_table_for_schema(spec.name, manifest.schema_version))
+    {
+        expected_counts
+            .tables
+            .entry(spec.name.to_owned())
+            .or_insert(0);
     }
     // Pre-v7 databases did not have `automation_state`, whereas the restored v15 schema
     // seeds the default singleton row (`stopped = 0`).

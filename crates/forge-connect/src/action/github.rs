@@ -196,6 +196,7 @@ impl ActionTransport for RefreshTransport<'_> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        self.github.transport.record_url(&url, "github_git_push");
         let child = dispatch.start(|| {
             command
                 .spawn()
@@ -279,11 +280,12 @@ impl GhCliActionTransport {
         Ok(format!("repos/{repo}/issues/{number}/labels"))
     }
 
-    fn api(&self, endpoint: &str, paginate: bool) -> Result<Value, TransportError> {
+    pub(crate) fn api(&self, endpoint: &str, paginate: bool) -> Result<Value, TransportError> {
         let mut command = self.command("GET", endpoint)?;
         if paginate {
             command.args(["--paginate", "--slurp"]);
         }
+        self.transport.record_github_api(endpoint, "github_action");
         gh_response(spawn(&mut command)?)
     }
 
@@ -357,6 +359,7 @@ impl ActionTransport for GhCliActionTransport {
         self.require_account(&preview.target.repository)?;
         let mut command = self.command("POST", &endpoint)?;
         command.args(["--raw-field", &format!("labels[]={}", preview.effect)]);
+        self.transport.record_github_api(&endpoint, "github_action");
         let child = dispatch.start(|| spawn(&mut command))?;
         let (status, stdout) = dispatch.wait_for_child(child)?;
         let result = parse_response(status, &stdout)?;

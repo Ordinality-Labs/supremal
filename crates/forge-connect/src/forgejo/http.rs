@@ -3,6 +3,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
+use crate::endpoints::EndpointRecorder;
 use crate::model::TransportError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub trait ForgejoHttpTransport {
 
 pub struct CurlForgejoTransport {
     token: Option<String>,
+    endpoints: EndpointRecorder,
 }
 
 impl CurlForgejoTransport {
@@ -35,7 +37,15 @@ impl CurlForgejoTransport {
         }) {
             return Err(failed("invalid Forgejo/Gitea access token"));
         }
-        Ok(Self { token })
+        Ok(Self {
+            token,
+            endpoints: EndpointRecorder::from_env(),
+        })
+    }
+
+    pub fn with_endpoint_recorder(mut self, endpoints: EndpointRecorder) -> Self {
+        self.endpoints = endpoints;
+        self
     }
 }
 
@@ -47,6 +57,7 @@ impl ForgejoHttpTransport for CurlForgejoTransport {
         body: Option<&Value>,
     ) -> Result<ForgejoHttpResponse, TransportError> {
         let authorization = self.token.as_ref().map(|token| format!("token {token}"));
+        self.endpoints.record_url(url, "forgejo_api");
         request(method, url, body, authorization.as_deref())
     }
 }

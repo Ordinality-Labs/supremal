@@ -2,6 +2,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use crate::TransportError;
+use crate::endpoints::EndpointRecorder;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitLabHttpResponse {
@@ -18,6 +19,7 @@ pub trait GitLabHttpTransport {
 
 pub struct CurlGitLabTransport {
     token: Option<String>,
+    endpoints: EndpointRecorder,
 }
 
 impl CurlGitLabTransport {
@@ -30,12 +32,21 @@ impl CurlGitLabTransport {
         }) {
             return Err(failed("invalid GitLab access token"));
         }
-        Ok(Self { token })
+        Ok(Self {
+            token,
+            endpoints: EndpointRecorder::from_env(),
+        })
+    }
+
+    pub fn with_endpoint_recorder(mut self, endpoints: EndpointRecorder) -> Self {
+        self.endpoints = endpoints;
+        self
     }
 }
 
 impl GitLabHttpTransport for CurlGitLabTransport {
     fn get(&mut self, url: &str) -> Result<GitLabHttpResponse, TransportError> {
+        self.endpoints.record_url(url, "gitlab_api");
         let mut child = Command::new("curl")
             .args([
                 "--disable",

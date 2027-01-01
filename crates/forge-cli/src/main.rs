@@ -374,15 +374,35 @@ fn cmd_doctor(json: bool) -> ExitCode {
     let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
     let config = StorageConfig::load(&data_root);
     let backup = forge_store::backup::BackupState::load_optional(&data_root);
-    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
+    let response = views::doctor(
+        forge_store::queue_pause_warnings(),
+        config.as_ref(),
+        backup,
+        forge_store::contacted_endpoints(),
+    );
     if json {
         println!("{response}");
     } else {
-        println!("Doctor (telemetry: off, endpoints contacted: none)");
-        for finding in response["data"]["findings"]
+        let findings = response["data"]["findings"]
             .as_array()
-            .expect("doctor findings")
-        {
+            .expect("doctor findings");
+        let endpoints = response["data"]["endpoints_contacted"]
+            .as_array()
+            .expect("doctor endpoints_contacted");
+        let endpoints_status = findings
+            .iter()
+            .find(|finding| finding["check"].as_str() == Some("endpoints_contacted"))
+            .and_then(|finding| finding["status"].as_str())
+            .unwrap_or("ok");
+        let header_endpoints = if !endpoints.is_empty() {
+            endpoints.len().to_string()
+        } else if endpoints_status == "ok" {
+            "none".to_owned()
+        } else {
+            "unavailable".to_owned()
+        };
+        println!("Doctor (telemetry: off, endpoints contacted: {header_endpoints})");
+        for finding in findings {
             let field = |key: &str| finding[key].as_str().expect("doctor finding field");
             if field("status") == "warning" {
                 println!(
@@ -397,6 +417,22 @@ fn cmd_doctor(json: bool) -> ExitCode {
                     field("status"),
                     field("value"),
                     field("next_step")
+                );
+            }
+        }
+        if !endpoints.is_empty() {
+            println!("Contacted endpoints:");
+            for endpoint in endpoints {
+                let count = endpoint["request_count"].as_i64().unwrap_or(0);
+                let request_word = if count == 1 { "request" } else { "requests" };
+                println!(
+                    "  {}://{}{} ({}) — {count} {request_word}, first: {}, last: {}",
+                    endpoint["scheme"].as_str().unwrap_or(""),
+                    endpoint["host"].as_str().unwrap_or(""),
+                    endpoint["path_prefix"].as_str().unwrap_or(""),
+                    endpoint["purpose"].as_str().unwrap_or(""),
+                    endpoint["first_contacted_at"].as_str().unwrap_or(""),
+                    endpoint["last_contacted_at"].as_str().unwrap_or(""),
                 );
             }
         }

@@ -6,6 +6,7 @@ use forge_core::runner_report::{Conclusion, RunnerReport};
 use forge_store::{SqliteStore, StoreError, runner_report::StartDelivery, sha256_hex};
 use serde_json::{Value, json};
 
+use crate::endpoints::{current_utc_ms, sanitize_url};
 use crate::{ForgejoHttpResponse, TransportError, forgejo::http};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,7 +183,14 @@ pub fn publish(
         StartDelivery::Superseded => return Ok(Outcome::Superseded),
         StartDelivery::Send => {}
     }
-    let delivery = send(transport, destination, authorization, report, &stream);
+    let delivery = send(
+        store,
+        transport,
+        destination,
+        authorization,
+        report,
+        &stream,
+    );
     let recorded = store.finish_runner_delivery(
         &stream,
         result.attempt,
@@ -197,6 +205,7 @@ pub fn publish(
 }
 
 fn send(
+    store: &mut SqliteStore,
     transport: &mut impl Transport,
     dest: &Destination,
     auth: Authorization<'_>,
@@ -220,6 +229,7 @@ fn send(
         ) if installation_id > 0 && valid_token(jwt) => {
             let bearer = format!("Bearer {jwt}");
             let app = request(
+                store,
                 transport,
                 "GET",
                 &format!("{}/app", dest.origin),
@@ -236,6 +246,7 @@ fn send(
                 .expect("validated repository")
                 .1;
             let minted = request(
+                store,
                 transport,
                 "POST",
                 &format!(
@@ -253,6 +264,7 @@ fn send(
             let base = format!("{}/repos/{}", dest.origin, dest.repository);
             for page in 1.. {
                 let response = request(
+                    store,
                     transport,
                     "GET",
                     &format!(
@@ -284,6 +296,7 @@ fn send(
                         return Ok(());
                     }
                     request(
+                        store,
                         transport,
                         "PATCH",
                         &format!("{base}/check-runs/{id}"),
@@ -302,6 +315,7 @@ fn send(
                 "details_url": result.log_url, "output": {"title": "Supremal runner result", "summary": summary},
             });
             request(
+                store,
                 transport,
                 "POST",
                 &format!("{base}/check-runs"),
@@ -333,7 +347,7 @@ fn send(
                 list.push_str("&ref=");
                 list.push_str(&crate::gitlab::segment(source_ref));
             }
-            let statuses = request(transport, "GET", &list, &auth, None)?;
+            let statuses = request(store, transport, "GET", &list, &auth, None)?;
             if let Some(status) = array(&statuses)?.iter().find(|status| {
                 status["name"] == wanted["name"]
                     && (dest.source_ref.is_none() || status["ref"] == wanted["ref"])
@@ -343,6 +357,7 @@ fn send(
                 return Ok(());
             }
             request(
+                store,
                 transport,
                 "POST",
                 &format!("{base}/statuses/{sha}"),
@@ -366,6 +381,7 @@ fn send(
             });
             for page in 1.. {
                 let statuses = request(
+                    store,
                     transport,
                     "GET",
                     &format!(
@@ -389,6 +405,7 @@ fn send(
                 }
             }
             request(
+                store,
                 transport,
                 "POST",
                 &format!("{base}/statuses/{sha}"),
@@ -410,12 +427,22 @@ fn same_details(status: &Value, wanted: &Value) -> bool {
 }
 
 fn request(
+    store: &mut SqliteStore,
     transport: &mut impl Transport,
     method: &str,
     url: &str,
     auth: &str,
     body: Option<&Value>,
 ) -> Result<Value, TransportError> {
+    if let Some(endpoint) = sanitize_url(url, "runner_report") {
+        let _ = store.record_contacted_endpoint(
+            &endpoint.scheme,
+            &endpoint.host,
+            &endpoint.path_prefix,
+            &endpoint.purpose,
+            current_utc_ms(),
+        );
+    }
     let response = transport.request(method, url, auth, body)?;
     if !(200..300).contains(&response.status) {
         return Err(failed(&format!(

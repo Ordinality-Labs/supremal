@@ -102,6 +102,7 @@ impl OAuthHttpTransport for CurlOAuthTransport {
         if let Some(form) = request.form {
             config.push_str(&format!("data = {}\n", quoted(form.expose_secret())));
         }
+        crate::endpoints::EndpointRecorder::from_env().record_url(&request.url, "oauth");
         let mut child = Command::new("curl")
             .args([
                 "--disable",

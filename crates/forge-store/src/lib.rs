@@ -10,6 +10,7 @@ pub mod claim;
 pub mod conformance;
 mod credentials;
 pub mod dispatch;
+pub mod endpoints;
 pub mod error;
 pub mod export;
 mod filesystem;
@@ -38,6 +39,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub use automation::{AutomationFence, StopStoreSummary};
+pub use endpoints::{ContactedEndpoint, contacted_endpoints};
 pub use error::StoreError;
 pub use filesystem::FilesystemFileStore;
 pub use git_data::BareGitDataStore;
