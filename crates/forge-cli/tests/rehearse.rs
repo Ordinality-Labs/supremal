@@ -474,3 +474,110 @@ fn rehearsal_distinguishes_clean_incomplete_and_errors() {
     }
     run(&repo.0.join("absent"), "rehearse", &[], 74);
 }
+
+#[test]
+fn rehearse_uses_sup_store_path_and_default_store_without_db_flag_and_reuses_cache() {
+    use forge_store::{RehearsalKey, RehearsalKind, SqliteStore};
+
+    let repo = Repo::new();
+    repo.branch("first", "first\n");
+    let first_oid = String::from_utf8(
+        Command::new("git")
+            .current_dir(&repo.0)
+            .args(["rev-parse", "refs/heads/first"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    repo.branch("second", "second\n");
+    let second_oid = String::from_utf8(
+        Command::new("git")
+            .current_dir(&repo.0)
+            .args(["rev-parse", "refs/heads/second"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    // 1. SUP_STORE_PATH is used when --db is omitted.
+    let env_db = repo.0.join("env-store.db");
+    let run_with_env = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .env("SUP_STORE_PATH", &env_db)
+            .args(["rehearse", "--repo"])
+            .arg(&repo.0)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        json(&out, "rehearse", true)
+    };
+    let first_run = run_with_env();
+    assert_eq!(first_run["status"], "conflicts");
+    assert!(
+        env_db.is_file(),
+        "SUP_STORE_PATH database should be created"
+    );
+
+    let store = SqliteStore::open_readonly(&env_db).unwrap();
+    let cached = store
+        .get_rehearsal(RehearsalKey {
+            kind: RehearsalKind::Pair,
+            left_commit: &first_oid,
+            right_commit: &second_oid,
+            attributes: "",
+        })
+        .unwrap()
+        .expect("pair merge should be persisted to SUP_STORE_PATH");
+    assert!(!cached.clean);
+    let initial_ts = cached.computed_at_ms;
+    drop(store);
+
+    // Second run reuses the cached entry (timestamp unchanged).
+    let second_run = run_with_env();
+    assert_eq!(second_run, first_run);
+    let store = SqliteStore::open_readonly(&env_db).unwrap();
+    let cached_again = store
+        .get_rehearsal(RehearsalKey {
+            kind: RehearsalKind::Pair,
+            left_commit: &first_oid,
+            right_commit: &second_oid,
+            attributes: "",
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached_again.computed_at_ms, initial_ts);
+    drop(store);
+
+    // 2. Without --db or SUP_STORE_PATH, falls back to .supremal/supremal.db.
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env_remove("SUP_STORE_PATH")
+        .args(["rehearse", "--repo"])
+        .arg(&repo.0)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let default_db = repo.0.join(".supremal/supremal.db");
+    assert!(
+        default_db.is_file(),
+        "default .supremal/supremal.db should be created"
+    );
+    let store = SqliteStore::open_readonly(&default_db).unwrap();
+    let default_cached = store
+        .get_rehearsal(RehearsalKey {
+            kind: RehearsalKind::Pair,
+            left_commit: &first_oid,
+            right_commit: &second_oid,
+            attributes: "",
+        })
+        .unwrap()
+        .expect("pair merge should be persisted to default store");
+    assert!(!default_cached.clean);
+}

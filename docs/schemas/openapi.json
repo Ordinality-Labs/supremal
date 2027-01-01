@@ -51,6 +51,13 @@
         "responses": { "200": { "$ref": "#/components/responses/Page" }, "default": { "$ref": "#/components/responses/Error" } }
       }
     },
+    "/api/v1/rehearse": {
+      "get": {
+        "operationId": "rehearse",
+        "description": "Latest persisted incremental rehearsal snapshot including coverage, trunk and pairwise conflict comparisons, and deterministic conflict-graph landing-order advice.",
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
     "/api/v1/why/{change}": {
       "get": {
         "operationId": "why",
@@ -126,7 +133,7 @@
     "/api/v1/events": {
       "get": {
         "operationId": "events",
-        "description": "Committed observation and action changes in sequence order. Resume strictly after Last-Event-ID (preferred) or after. Use once=1 to replay through the current high-water mark and close.",
+        "description": "Committed observation, action, and rehearsal snapshot changes in sequence order. Resume strictly after Last-Event-ID (preferred) or after. Use once=1 to replay through the current high-water mark and close.",
         "parameters": [
           { "in": "header", "name": "Last-Event-ID", "schema": { "type": "integer", "minimum": 0 } },
           { "in": "query", "name": "after", "schema": { "type": "integer", "minimum": 0, "default": 0 } },
@@ -134,7 +141,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Server-sent events. Each frame has id (sequence), event (observation or action), and data (JSON with seq, source_seq, id and nullable state).",
+            "description": "Server-sent events. Each frame has id (sequence), event (observation, action, or rehearsal), and data (JSON with seq, source_seq, id and nullable state).",
             "content": { "text/event-stream": { "schema": { "type": "string" } } }
           },
           "default": { "$ref": "#/components/responses/Error" }

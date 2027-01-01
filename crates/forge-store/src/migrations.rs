@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = REHEARSAL_SNAPSHOT_SCHEMA_VERSION;
 
+pub const REHEARSAL_SNAPSHOT_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -708,6 +709,28 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 );
                 INSERT INTO schema_migrations (version) VALUES (22);
                 PRAGMA user_version = 22;",
+            )?;
+            tx.commit()
+        }
+        REHEARSAL_SNAPSHOT_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS rehearsal_snapshots (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    repository TEXT NOT NULL,
+                    trunk_commit TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    complete INTEGER NOT NULL CHECK (complete IN (0, 1)),
+                    computed_at_ms INTEGER NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_rehearsal_snapshots_seq
+                    ON rehearsal_snapshots (seq DESC);
+                CREATE TRIGGER IF NOT EXISTS api_rehearsal_event AFTER INSERT ON rehearsal_snapshots BEGIN
+                    INSERT INTO api_events (kind, source_seq) VALUES ('rehearsal', NEW.seq);
+                END;
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }

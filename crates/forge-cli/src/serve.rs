@@ -4,12 +4,15 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use forge_core::git_http::GitTransferLimits;
+use forge_git::RehearsalLimits;
 use forge_server::api::{ActionIdentity, Server};
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
 };
+use forge_server::rehearsal::RehearsalWorkerConfig;
 use forge_store::SqliteStore;
 use serde_json::json;
 
@@ -21,6 +24,11 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     let mut bind = None;
     let mut db = None;
+    let mut repo = None;
+    let mut trunk = None;
+    let mut max_heads = None;
+    let mut timeout_secs = None;
+    let mut poll_ms = None;
     let mut actor = None;
     let mut account = None;
     let mut json = false;
@@ -33,6 +41,11 @@ pub fn run(args: &[String]) -> ExitCode {
         let slot = match arg.as_str() {
             "--bind" => &mut bind,
             "--db" => &mut db,
+            "--repo" => &mut repo,
+            "--trunk" => &mut trunk,
+            "--max-heads" => &mut max_heads,
+            "--timeout-secs" => &mut timeout_secs,
+            "--rehearsal-poll-ms" => &mut poll_ms,
             "--actor" => &mut actor,
             "--account" => &mut account,
             _ => return usage(),
@@ -58,18 +71,47 @@ pub fn run(args: &[String]) -> ExitCode {
         .map(PathBuf::from)
         .or_else(SqliteStore::configured_path)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
-    let server = match (actor, account) {
-        (None, None) => Server::bind(addr, db),
-        (Some(actor), Some(account)) => Server::bind_with_actions(
-            addr,
-            db,
-            ActionIdentity {
-                actor: actor.clone(),
-                account: account.clone(),
-            },
-        ),
+    let identity = match (actor, account) {
+        (None, None) => None,
+        (Some(actor), Some(account)) => Some(ActionIdentity {
+            actor: actor.clone(),
+            account: account.clone(),
+        }),
         _ => return usage(),
     };
+    let rehearsal = if let Some(repo) = repo {
+        let mut config = RehearsalWorkerConfig::new(PathBuf::from(repo));
+        if let Some(trunk) = trunk {
+            config = config.with_trunk(trunk.clone());
+        }
+        let mut limits = RehearsalLimits::default();
+        if let Some(value) = max_heads {
+            let Ok(parsed) = value.parse::<usize>() else {
+                return usage();
+            };
+            limits.max_heads = parsed;
+        }
+        if let Some(value) = timeout_secs {
+            let Ok(parsed) = value.parse::<u64>() else {
+                return usage();
+            };
+            limits.max_duration = Duration::from_secs(parsed);
+        }
+        config = config.with_limits(limits);
+        if let Some(value) = poll_ms {
+            let Some(parsed) = value.parse::<u64>().ok().filter(|&ms| ms > 0) else {
+                return usage();
+            };
+            config = config.with_poll_interval(Duration::from_millis(parsed));
+        }
+        Some(config)
+    } else if trunk.is_some() || max_heads.is_some() || timeout_secs.is_some() || poll_ms.is_some()
+    {
+        return usage();
+    } else {
+        None
+    };
+    let server = Server::bind_with_options(addr, db, identity, rehearsal);
     let server = match server {
         Ok(server) => server,
         Err(error) => {
@@ -240,7 +282,7 @@ fn scaled(value: &str, factor: u64) -> Option<u64> {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
+        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--repo PATH [--trunk REF] [--max-heads N] [--timeout-secs N] [--rehearsal-poll-ms MS]] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
     );
     ExitCode::from(EXIT_USAGE)
 }

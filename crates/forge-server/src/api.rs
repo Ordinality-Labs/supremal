@@ -10,8 +10,8 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use forge_store::review::{parse_review_draft, review_draft_json, review_item_jso
 use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
+use crate::rehearsal::{RehearsalWorkerConfig, run_rehearsal_cycle};
 use crate::{claims, views};
 use http::{Fault, Request, Result, decode};
 
@@ -46,11 +47,21 @@ struct State {
     storage: StorageConfig,
     stop: AtomicBool,
     actions: Option<actions::Actions>,
+    rehearsal: Option<RehearsalWorkerConfig>,
 }
 
 impl Server {
     pub fn bind(addr: SocketAddr, db: impl AsRef<Path>) -> io::Result<Self> {
-        Self::start(addr, db.as_ref(), None)
+        Self::start(addr, db.as_ref(), None, None)
+    }
+
+    /// Bind a server with an incremental background rehearsal worker watching `rehearsal.repo`.
+    pub fn bind_with_rehearsal(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        rehearsal: RehearsalWorkerConfig,
+    ) -> io::Result<Self> {
+        Self::start(addr, db.as_ref(), None, Some(rehearsal))
     }
 
     /// Bind a write-enabled session to a trusted, launch-time actor and account.
@@ -60,10 +71,34 @@ impl Server {
         identity: ActionIdentity,
     ) -> io::Result<Self> {
         let db = db.as_ref();
-        Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
+        Self::start(
+            addr,
+            db,
+            Some(actions::Actions::github(identity, db)?),
+            None,
+        )
     }
 
-    fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
+    /// Bind a server with optional write-enabled actions and optional background rehearsal worker.
+    pub fn bind_with_options(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        identity: Option<ActionIdentity>,
+        rehearsal: Option<RehearsalWorkerConfig>,
+    ) -> io::Result<Self> {
+        let db = db.as_ref();
+        let actions = identity
+            .map(|identity| actions::Actions::github(identity, db))
+            .transpose()?;
+        Self::start(addr, db, actions, rehearsal)
+    }
+
+    fn start(
+        addr: SocketAddr,
+        db: &Path,
+        actions: Option<actions::Actions>,
+        rehearsal: Option<RehearsalWorkerConfig>,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -92,6 +127,7 @@ impl Server {
             storage,
             stop: AtomicBool::new(false),
             actions,
+            rehearsal,
         });
         let thread = {
             let state = Arc::clone(&state);
@@ -143,10 +179,49 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let backup_running = Arc::new(AtomicBool::new(false));
     let mut last_backup_check: Option<Instant> = None;
+    let rehearsal_running = Arc::new(AtomicBool::new(false));
+    let rehearsal_fingerprint = Arc::new(Mutex::new(None::<String>));
+    let mut last_rehearsal_check: Option<Instant> = None;
+    let mut rehearsal_worker: Option<JoinHandle<()>> = None;
     let result = loop {
         workers.retain(|worker| !worker.is_finished());
+        if rehearsal_worker
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+            && let Some(worker) = rehearsal_worker.take()
+        {
+            let _ = worker.join();
+        }
         if state.stop.load(Ordering::Relaxed) {
             break Ok(());
+        }
+        if let Some(config) = &state.rehearsal
+            && !rehearsal_running.load(Ordering::Relaxed)
+            && last_rehearsal_check.is_none_or(|t| t.elapsed() >= config.poll_interval)
+        {
+            last_rehearsal_check = Some(Instant::now());
+            if rehearsal_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let db = state.db.clone();
+                let config = config.clone();
+                let flag = Arc::clone(&rehearsal_running);
+                let fingerprint = Arc::clone(&rehearsal_fingerprint);
+                match thread::Builder::new()
+                    .name("sup-rehearsal".into())
+                    .spawn(move || {
+                        let mut guard = fingerprint
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let _ = run_rehearsal_cycle(&db, &config, &mut guard);
+                        drop(guard);
+                        flag.store(false, Ordering::Release);
+                    }) {
+                    Ok(worker) => rehearsal_worker = Some(worker),
+                    Err(_) => rehearsal_running.store(false, Ordering::Release),
+                }
+            }
         }
         if !backup_running.load(Ordering::Relaxed)
             && last_backup_check.is_none_or(|t| t.elapsed() >= BACKUP_POLL)
@@ -200,6 +275,9 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
         }
     };
     state.stop.store(true, Ordering::Relaxed);
+    if let Some(worker) = rehearsal_worker {
+        let _ = worker.join();
+    }
     for worker in workers {
         let _ = worker.join();
     }
@@ -312,7 +390,17 @@ fn reply(
     };
     let value = match route {
         Trunk => views::trunk(),
-        Next => views::next(page.map(|page| page.limit)),
+        Next => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let snapshot = store.latest_rehearsal_snapshot().map_err(Fault::store)?;
+            let page = page.expect("next page");
+            views::next_from_snapshot(snapshot.as_ref(), Some(page.limit), page.cursor.as_deref())
+        }
+        Rehearse => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let snapshot = store.latest_rehearsal_snapshot().map_err(Fault::store)?;
+            views::rehearse(snapshot.as_ref())
+        }
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
         Incidents => views::incidents(),
         Doctor => views::doctor(

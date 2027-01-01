@@ -12,6 +12,7 @@ pub fn openapi_document() -> Value {
 pub(super) enum Route<'a> {
     Trunk,
     Next,
+    Rehearse,
     Why,
     Incidents,
     Doctor,
@@ -36,6 +37,7 @@ pub(super) fn route<'a>(method: &str, path: &'a str) -> Result<Route<'a>> {
     let route = match path {
         "/api/v1/trunk" => Trunk,
         "/api/v1/next" => Next,
+        "/api/v1/rehearse" => Rehearse,
         "/api/v1/incidents" => Incidents,
         "/api/v1/doctor" => Doctor,
         "/api/v1/report/landing" => Landing,

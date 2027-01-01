@@ -314,7 +314,12 @@ fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
 }
 
 fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
-    let response = views::next(limit);
+    let store_path = SqliteStore::configured_path()
+        .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_STORE_PATH));
+    let snapshot = SqliteStore::open_readonly(&store_path)
+        .ok()
+        .and_then(|store| store.latest_rehearsal_snapshot().ok().flatten());
+    let response = views::next_from_snapshot(snapshot.as_ref(), limit, None);
     let data = &response["data"];
     if json {
         println!("{response}");

@@ -1687,6 +1687,11 @@ fn default_excluded_items() -> Vec<ExcludedItem> {
             reason: "Disposable merge-rehearsal cache; recomputed on demand.".into(),
         },
         ExcludedItem {
+            item: "rehearsal_snapshots".into(),
+            category: "cache".into(),
+            reason: "Rebuildable rehearsal snapshot cache; recomputed by the background worker.".into(),
+        },
+        ExcludedItem {
             item: "repository_cache".into(),
             category: "cache".into(),
             reason: "Disposable remote repository cache; refreshed on sync.".into(),

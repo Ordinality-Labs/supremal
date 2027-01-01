@@ -740,6 +740,7 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
                 },
                 Box::new(Mock(Arc::clone(&sends))),
             )),
+            None,
         )
         .unwrap()
     };
@@ -817,4 +818,222 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+struct TempGitRepo(PathBuf);
+
+impl TempGitRepo {
+    fn new() -> Self {
+        static REPO_INDEX: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "sup-api-rehearse-{}-{}",
+            std::process::id(),
+            REPO_INDEX.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        let repo = Self(path);
+        repo.git(&["init", "-b", "main"]);
+        repo.git(&["config", "user.name", "Test"]);
+        repo.git(&["config", "user.email", "test@example.invalid"]);
+        std::fs::write(repo.0.join("shared.txt"), "base\n").unwrap();
+        repo.git(&["add", "shared.txt"]);
+        repo.git(&["commit", "-m", "base"]);
+        repo
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = forge_git::safe_git_command(Some(&self.0), args, None, false)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn branch(&self, name: &str, file: &str, content: &str) -> String {
+        self.git(&["checkout", "-b", name, "main"]);
+        std::fs::write(self.0.join(file), content).unwrap();
+        self.git(&["add", file]);
+        self.git(&["commit", "-m", name]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+}
+
+impl Drop for TempGitRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn background_rehearsal_worker_populates_cache_updates_on_ref_changes_and_emits_sse() {
+    let db = Database::new();
+    let repo = TempGitRepo::new();
+    let seeded_secret = concat!("ghp_", "mockApiWorkerSecret998877");
+    let secret_branch = format!("feat-{seeded_secret}");
+    let head_a = repo.branch("alpha", "shared.txt", "alpha change\n");
+    let head_b = repo.branch(&secret_branch, "shared.txt", "beta change\n");
+
+    let config = RehearsalWorkerConfig::new(&repo.0).with_poll_interval(Duration::from_millis(50));
+    let server =
+        Server::bind_with_rehearsal("127.0.0.1:0".parse().unwrap(), &db.0, config).unwrap();
+
+    // Poll until background worker persists initial rehearsal snapshot.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let initial_rehearse = loop {
+        let body = get(&server, "/api/v1/rehearse");
+        if body["data"]["status"] != "no_snapshot" {
+            break body;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for snapshot");
+        thread::park_timeout(Duration::from_millis(25));
+    };
+
+    let raw_rehearse = initial_rehearse.to_string();
+    assert!(
+        !raw_rehearse.contains(seeded_secret),
+        "secret leaked: {raw_rehearse}"
+    );
+    assert!(raw_rehearse.contains("[REDACTED]"));
+    assert_eq!(initial_rehearse["ok"], true);
+    assert_eq!(initial_rehearse["data"]["status"], "conflicts");
+    assert_eq!(initial_rehearse["data"]["coverage"]["heads_checked"], 2);
+    assert_eq!(initial_rehearse["data"]["coverage"]["pairs_checked"], 1);
+    assert_eq!(initial_rehearse["data"]["pairs"][0]["clean"], false);
+    assert_eq!(
+        initial_rehearse["data"]["pairs"][0]["conflict_paths"],
+        json!(["shared.txt"])
+    );
+    assert_eq!(initial_rehearse["data"]["advice"]["advisory"], true);
+    assert_eq!(
+        initial_rehearse["data"]["advice"]["ordered"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Verify rehearsal_cache was populated in SQLite.
+    let readonly = SqliteStore::open_readonly(&db.0).unwrap();
+    let cached_pair = readonly
+        .get_rehearsal(forge_store::RehearsalKey {
+            kind: forge_store::RehearsalKind::Pair,
+            left_commit: &head_a,
+            right_commit: &head_b,
+            attributes: "",
+        })
+        .unwrap()
+        .expect("pair verdict should be cached");
+    assert!(!cached_pair.clean);
+    let initial_pair_ts = cached_pair.computed_at_ms;
+    drop(readonly);
+
+    // Verify GET /api/v1/next serves live paginated items backed by the snapshot.
+    let page1 = get(&server, "/api/v1/next?limit=1");
+    let raw_next = page1.to_string();
+    assert!(
+        !raw_next.contains(seeded_secret),
+        "secret leaked: {raw_next}"
+    );
+    assert_eq!(page1["data"]["total"], 2);
+    assert_eq!(page1["data"]["shown"], 1);
+    assert_eq!(page1["data"]["has_more"], true);
+    let cursor = page1["data"]["next_cursor"].as_str().unwrap();
+    let page2 = get(&server, &format!("/api/v1/next?limit=1&cursor={cursor}"));
+    assert_eq!(page2["data"]["total"], 2);
+    assert_eq!(page2["data"]["shown"], 1);
+    assert_eq!(page2["data"]["has_more"], false);
+    assert_eq!(
+        page2["data"]["items"][0]["reason_code"],
+        "queued_sibling_conflict"
+    );
+    assert_eq!(page2["data"]["items"][0]["do_not_push"], true);
+
+    // Verify SSE emitted a rehearsal event.
+    let events_body = request(
+        &server,
+        &format!("{}\r\n", head(&server, "GET", "/api/v1/events?once=1")),
+    )
+    .2;
+    assert!(events_body.contains("event: rehearsal\n"), "{events_body}");
+    let initial_event_count = event_ids(&events_body).len();
+
+    // Add a third independent branch and verify automatic snapshot update + cache reuse.
+    let _head_c = repo.branch("gamma", "other.txt", "independent\n");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let updated_rehearse = loop {
+        let body = get(&server, "/api/v1/rehearse");
+        if body["data"]["coverage"]["heads_total"] == 3 {
+            break body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ref update"
+        );
+        thread::park_timeout(Duration::from_millis(25));
+    };
+    assert_eq!(updated_rehearse["data"]["coverage"]["heads_checked"], 3);
+    assert_eq!(updated_rehearse["data"]["coverage"]["pairs_checked"], 3);
+    assert_eq!(
+        updated_rehearse["data"]["advice"]["independent"][0]["change_id"],
+        "gamma"
+    );
+
+    // Confirm the original (alpha, secret_branch) pair entry was reused without recomputation.
+    let readonly = SqliteStore::open_readonly(&db.0).unwrap();
+    let reused_pair = readonly
+        .get_rehearsal(forge_store::RehearsalKey {
+            kind: forge_store::RehearsalKind::Pair,
+            left_commit: &head_a,
+            right_commit: &head_b,
+            attributes: "",
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(reused_pair.computed_at_ms, initial_pair_ts);
+    drop(readonly);
+
+    let events_after = request(
+        &server,
+        &format!("{}\r\n", head(&server, "GET", "/api/v1/events?once=1")),
+    )
+    .2;
+    assert!(event_ids(&events_after).len() > initial_event_count);
+
+    server.shutdown().unwrap();
+
+    // Verify RehearsalLimits head cap marks snapshot incomplete.
+    let limited_db = Database::new();
+    let limited_config = RehearsalWorkerConfig::new(&repo.0)
+        .with_poll_interval(Duration::from_millis(50))
+        .with_limits(forge_git::RehearsalLimits {
+            max_heads: 1,
+            max_duration: Duration::from_secs(30),
+        });
+    let limited_server = Server::bind_with_rehearsal(
+        "127.0.0.1:0".parse().unwrap(),
+        &limited_db.0,
+        limited_config,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let limited = loop {
+        let body = get(&limited_server, "/api/v1/rehearse");
+        if body["data"]["status"] != "no_snapshot" {
+            break body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for limited snapshot"
+        );
+        thread::park_timeout(Duration::from_millis(25));
+    };
+    assert_eq!(limited["ok"], false);
+    assert_eq!(limited["data"]["status"], "incomplete");
+    assert_eq!(limited["data"]["coverage"]["hit_head_limit"], true);
+    assert_eq!(limited["data"]["coverage"]["complete"], false);
+    limited_server.shutdown().unwrap();
 }

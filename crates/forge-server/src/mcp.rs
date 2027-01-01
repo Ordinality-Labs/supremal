@@ -14,11 +14,13 @@ use forge_core::rehearsal::{
     DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
     UnrehearsedReason, advise_rehearsal,
 };
+use forge_store::RehearsalSnapshot;
 use forge_store::claim::ClaimStore;
 use serde_json::{Value, json};
 
 use crate::claims;
 use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name};
+use crate::rehearsal::snapshot_to_advice;
 use crate::why::{WhyReplay, render_change_json, unknown};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
@@ -89,7 +91,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
         "notifications/initialized" => return None,
         "ping" => format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#),
         "tools/list" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}},{{"name":"forge_rehearse","description":"Read-only A0: advise deterministic conflict-graph landing order, derived-file rules, and combining suggestions with untrusted IDs and paths isolated.","inputSchema":{{"type":"object","properties":{{"changes":{{"type":"array"}},"conflicts":{{"type":"array"}},"derived_files":{{"type":"array"}},"small_change_threshold":{{"type":"integer"}}}}}}}}]}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes from the latest persisted rehearsal snapshot.","inputSchema":{{"type":"object","properties":{{"limit":{{"type":"integer","minimum":1}}}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}},{{"name":"forge_rehearse","description":"Read-only A0: advise deterministic conflict-graph landing order, derived-file rules, and combining suggestions from the persisted rehearsal snapshot or caller-supplied graph with untrusted IDs and paths isolated.","inputSchema":{{"type":"object","properties":{{"changes":{{"type":"array"}},"conflicts":{{"type":"array"}},"derived_files":{{"type":"array"}},"small_change_threshold":{{"type":"integer"}}}}}}}}]}}}}"#
         ),
         "tools/call" => {
             let name = mcp_tool_name(trimmed).unwrap_or_default();
@@ -114,21 +116,29 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
 
 /// Dispatch one read-only MCP tool call and return its `ordinality.forge.v1` JSON.
 pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
-    dispatch_with_replay(name, request_json, None)
+    dispatch_with_context(name, request_json, None, None)
 }
 
+#[cfg(test)]
 fn dispatch_with_replay(
     name: &str,
     request_json: &str,
     replay: Option<&WhyReplay>,
 ) -> Result<String, String> {
+    dispatch_with_context(name, request_json, replay, None)
+}
+
+fn dispatch_with_context(
+    name: &str,
+    request_json: &str,
+    replay: Option<&WhyReplay>,
+    snapshot: Option<&RehearsalSnapshot>,
+) -> Result<String, String> {
     match name {
         "forge_trunk" => Ok(format!(
             r#"{{"schema":"{SCHEMA}","command":"trunk","ok":true,"data":{{"health":"unknown","host_gate":"unknown","checks":[],"reason":"no_observations"}}}}"#
         )),
-        "forge_next" => Ok(format!(
-            r#"{{"schema":"{SCHEMA}","command":"next","ok":true,"data":{{"items":[],"total":0,"shown":0,"partial":false}}}}"#
-        )),
+        "forge_next" => dispatch_next(request_json, snapshot),
         "forge_why" => {
             let request = serde_json::from_str::<Value>(request_json).unwrap_or_default();
             let change = request["params"]["arguments"]["change"]
@@ -145,7 +155,7 @@ fn dispatch_with_replay(
                 r#"{{"schema":"{SCHEMA}","command":"packet","ok":true,"data":{data}}}"#
             ))
         }
-        "forge_rehearse" => dispatch_rehearse(request_json),
+        "forge_rehearse" => dispatch_rehearse(request_json, snapshot),
         other => Err(format!("unknown or disallowed tool: {other}")),
     }
 }
@@ -234,7 +244,13 @@ impl<'a> ClaimSession<'a> {
                     let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
                     (envelope.to_string(), !ok)
                 } else {
-                    match dispatch_with_replay(name, line, self.why_replay.as_ref()) {
+                    let snapshot = self.store.latest_rehearsal_snapshot().ok().flatten();
+                    match dispatch_with_context(
+                        name,
+                        line,
+                        self.why_replay.as_ref(),
+                        snapshot.as_ref(),
+                    ) {
                         Ok(data) => (data, false),
                         Err(error) => (error, true),
                     }
@@ -295,130 +311,122 @@ fn untrusted_value(source: &str, raw_text: &str) -> Value {
     serde_json::from_str(&wrapped).expect("untrusted_json always produces valid JSON")
 }
 
-fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
+fn dispatch_next(
+    request_json: &str,
+    snapshot: Option<&RehearsalSnapshot>,
+) -> Result<String, String> {
+    let parsed: Value = serde_json::from_str(request_json).unwrap_or_default();
+    let args = parsed
+        .get("params")
+        .and_then(|p| p.get("arguments"))
+        .unwrap_or(&parsed);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
+
+    let Some(snapshot) = snapshot else {
+        return Ok(json!({
+            "schema": SCHEMA,
+            "command": "next",
+            "ok": true,
+            "data": {
+                "items": [],
+                "total": 0,
+                "shown": 0,
+                "partial": false,
+            }
+        })
+        .to_string());
+    };
+
+    let total = snapshot.next_items.len();
+    let shown = limit.map_or(total, |n| total.min(n));
+    let partial = !snapshot.complete || shown < total;
+    let items: Vec<Value> = snapshot
+        .next_items
+        .iter()
+        .take(shown)
+        .map(|item| {
+            json!({
+                "change": untrusted_value("change_id", &item.change),
+                "commit": item.commit,
+                "rule_order": item.rule_order,
+                "step": item.step,
+                "actor": item.actor,
+                "reason_code": item.reason_code,
+                "message": redact_secrets(&item.message),
+                "do_not_push": item.do_not_push,
+                "evidence_age_ms": item.evidence_age_ms,
+                "evidence": isolate_next_evidence(&item.evidence),
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "schema": SCHEMA,
+        "command": "next",
+        "ok": !partial,
+        "data": {
+            "mode": "read_only",
+            "source": "sqlite_snapshot",
+            "trunk_commit": snapshot.trunk_commit,
+            "computed_at_ms": snapshot.computed_at_ms,
+            "items": items,
+            "total": total,
+            "shown": shown,
+            "partial": partial,
+        }
+    })
+    .to_string())
+}
+
+fn isolate_next_evidence(evidence: &Value) -> Value {
+    let Some(obj) = evidence.as_object() else {
+        return evidence.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for (key, value) in obj {
+        let isolated = match key.as_str() {
+            "paths" => match value.as_array() {
+                Some(paths) => Value::Array(
+                    paths
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|p| untrusted_value("file_path", p))
+                        .collect(),
+                ),
+                None => value.clone(),
+            },
+            "blocking_change" => match value.as_str() {
+                Some(change) => untrusted_value("change_id", change),
+                None => value.clone(),
+            },
+            "job" => match value.as_str() {
+                Some(job) => untrusted_value("check_name", job),
+                None => value.clone(),
+            },
+            "failure" => match value.as_str() {
+                Some(failure) => untrusted_value("job_log", failure),
+                None => value.clone(),
+            },
+            _ => value.clone(),
+        };
+        out.insert(key.clone(), isolated);
+    }
+    Value::Object(out)
+}
+
+fn dispatch_rehearse(
+    request_json: &str,
+    snapshot: Option<&RehearsalSnapshot>,
+) -> Result<String, String> {
     let parsed: Value =
         serde_json::from_str(request_json).map_err(|_| "invalid JSON arguments".to_owned())?;
     let args = parsed
         .get("params")
         .and_then(|p| p.get("arguments"))
         .unwrap_or(&parsed);
-
-    let mut changes = Vec::new();
-    if let Some(arr) = args.get("changes").and_then(Value::as_array) {
-        for row in arr {
-            let id = row
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "change missing string id".to_owned())?
-                .to_owned();
-            let agent = row.get("agent").and_then(Value::as_str).map(str::to_owned);
-            let diff_size = row
-                .get("diff_size")
-                .or_else(|| row.get("changed_lines"))
-                .and_then(Value::as_u64)
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(0);
-            let status = match row
-                .get("rehearsal")
-                .and_then(|r| r.get("state"))
-                .and_then(Value::as_str)
-            {
-                None | Some("rehearsed") => RehearsalStatus::Rehearsed,
-                Some("unrehearsed" | "not_rehearsed") => {
-                    let rehearsal = &row["rehearsal"];
-                    let reason = match rehearsal.get("kind").and_then(Value::as_str) {
-                        Some("trunk_conflict") => {
-                            let paths = rehearsal
-                                .get("paths")
-                                .and_then(Value::as_array)
-                                .map(|items| {
-                                    items
-                                        .iter()
-                                        .filter_map(Value::as_str)
-                                        .map(str::to_owned)
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            UnrehearsedReason::TrunkConflict { paths }
-                        }
-                        Some("head_limit_reached") => {
-                            let limit = rehearsal
-                                .get("limit")
-                                .and_then(Value::as_u64)
-                                .and_then(|n| usize::try_from(n).ok())
-                                .unwrap_or(DEFAULT_HEAD_LIMIT);
-                            UnrehearsedReason::HeadLimitReached { limit }
-                        }
-                        Some("timeout") => {
-                            let limit_secs = rehearsal
-                                .get("limit_secs")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(DEFAULT_TIMEOUT_SECS);
-                            UnrehearsedReason::Timeout { limit_secs }
-                        }
-                        _ => UnrehearsedReason::Other(
-                            rehearsal
-                                .get("reason")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unrehearsed")
-                                .to_owned(),
-                        ),
-                    };
-                    RehearsalStatus::Unrehearsed(reason)
-                }
-                Some(_) => return Err("invalid rehearsal state".to_owned()),
-            };
-            changes.push(RehearsalChange {
-                id,
-                agent,
-                diff_size,
-                status,
-            });
-        }
-    }
-
-    let mut conflicts = Vec::new();
-    if let Some(arr) = args.get("conflicts").and_then(Value::as_array) {
-        for edge in arr {
-            let change_a = edge
-                .get("change_a")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "conflict missing change_a".to_owned())?
-                .to_owned();
-            let change_b = edge
-                .get("change_b")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "conflict missing change_b".to_owned())?
-                .to_owned();
-            let paths = edge
-                .get("paths")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let derived_rule = edge
-                .get("derived_rule")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let whole_tree_check = edge
-                .get("whole_tree_check")
-                .or_else(|| edge.get("check"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            conflicts.push(ConflictEdge {
-                change_a,
-                change_b,
-                paths,
-                derived_rule,
-                whole_tree_check,
-            });
-        }
-    }
 
     let mut derived_files = Vec::new();
     if let Some(arr) = args.get("derived_files").and_then(Value::as_array) {
@@ -441,61 +449,210 @@ fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(DEFAULT_SMALL_CHANGE_THRESHOLD);
 
-    let graph = ConflictGraph::new(conflicts);
     let config = RehearsalConfig {
         derived_files,
         small_change_threshold,
     };
-    let advice = advise_rehearsal(&changes, &graph, &config);
+
+    let manual_graph = args.get("changes").is_some() || args.get("conflicts").is_some();
+    let (advice, snapshot_meta) = if !manual_graph && let Some(snapshot) = snapshot {
+        let advice = snapshot_to_advice(snapshot, &config);
+        (
+            advice,
+            Some(json!({
+                "source": "sqlite_snapshot",
+                "trunk_commit": snapshot.trunk_commit,
+                "computed_at_ms": snapshot.computed_at_ms,
+                "coverage": {
+                    "heads_total": snapshot.coverage.heads_total,
+                    "heads_checked": snapshot.coverage.heads_checked,
+                    "pairs_total": snapshot.coverage.pairs_total,
+                    "pairs_checked": snapshot.coverage.pairs_checked,
+                    "hit_head_limit": snapshot.coverage.hit_head_limit,
+                    "hit_time_limit": snapshot.coverage.hit_time_limit,
+                    "complete": snapshot.complete,
+                },
+            })),
+        )
+    } else {
+        let mut changes = Vec::new();
+        if let Some(arr) = args.get("changes").and_then(Value::as_array) {
+            for row in arr {
+                let id = row
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "change missing string id".to_owned())?
+                    .to_owned();
+                let agent = row.get("agent").and_then(Value::as_str).map(str::to_owned);
+                let diff_size = row
+                    .get("diff_size")
+                    .or_else(|| row.get("changed_lines"))
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0);
+                let status = match row
+                    .get("rehearsal")
+                    .and_then(|r| r.get("state"))
+                    .and_then(Value::as_str)
+                {
+                    None | Some("rehearsed") => RehearsalStatus::Rehearsed,
+                    Some("unrehearsed" | "not_rehearsed") => {
+                        let rehearsal = &row["rehearsal"];
+                        let reason = match rehearsal.get("kind").and_then(Value::as_str) {
+                            Some("trunk_conflict") => {
+                                let paths = rehearsal
+                                    .get("paths")
+                                    .and_then(Value::as_array)
+                                    .map(|items| {
+                                        items
+                                            .iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::to_owned)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                UnrehearsedReason::TrunkConflict { paths }
+                            }
+                            Some("head_limit_reached") => {
+                                let limit = rehearsal
+                                    .get("limit")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|n| usize::try_from(n).ok())
+                                    .unwrap_or(DEFAULT_HEAD_LIMIT);
+                                UnrehearsedReason::HeadLimitReached { limit }
+                            }
+                            Some("timeout") => {
+                                let limit_secs = rehearsal
+                                    .get("limit_secs")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(DEFAULT_TIMEOUT_SECS);
+                                UnrehearsedReason::Timeout { limit_secs }
+                            }
+                            _ => UnrehearsedReason::Other(
+                                rehearsal
+                                    .get("reason")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unrehearsed")
+                                    .to_owned(),
+                            ),
+                        };
+                        RehearsalStatus::Unrehearsed(reason)
+                    }
+                    Some(_) => return Err("invalid rehearsal state".to_owned()),
+                };
+                changes.push(RehearsalChange {
+                    id,
+                    agent,
+                    diff_size,
+                    status,
+                });
+            }
+        }
+
+        let mut conflicts = Vec::new();
+        if let Some(arr) = args.get("conflicts").and_then(Value::as_array) {
+            for edge in arr {
+                let change_a = edge
+                    .get("change_a")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "conflict missing change_a".to_owned())?
+                    .to_owned();
+                let change_b = edge
+                    .get("change_b")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "conflict missing change_b".to_owned())?
+                    .to_owned();
+                let paths = edge
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let derived_rule = edge
+                    .get("derived_rule")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let whole_tree_check = edge
+                    .get("whole_tree_check")
+                    .or_else(|| edge.get("check"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                conflicts.push(ConflictEdge {
+                    change_a,
+                    change_b,
+                    paths,
+                    derived_rule,
+                    whole_tree_check,
+                });
+            }
+        }
+
+        let graph = ConflictGraph::new(conflicts);
+        (advise_rehearsal(&changes, &graph, &config), None)
+    };
+
+    let mut data = json!({
+        "mode": "read_only",
+        "action_class": "A0",
+        "advisory": advice.advisory,
+        "notice": advice.notice,
+        "incomplete": advice.incomplete,
+        "independent": advice.independent.iter().map(|row| json!({
+            "change_id": untrusted_value("change_id", &row.id),
+            "delay": row.delay,
+            "reason": row.reason,
+            "advisory": row.advisory,
+        })).collect::<Vec<_>>(),
+        "ordered": advice.ordered.iter().map(|row| json!({
+            "change_id": untrusted_value("change_id", &row.id),
+            "active_blocks": row.active_blocks,
+            "avoided_paths": row.avoided_paths.iter().map(|p| untrusted_value("file_path", p)).collect::<Vec<_>>(),
+            "avoided_checks": row.avoided_checks.iter().map(|c| untrusted_value("check_name", c)).collect::<Vec<_>>(),
+            "reason": untrusted_value("advice_reason", &row.reason),
+            "advisory": row.advisory,
+        })).collect::<Vec<_>>(),
+        "derived_file_suggestions": advice.derived_file_suggestions.iter().map(|row| json!({
+            "change_a": untrusted_value("change_id", &row.change_a),
+            "change_b": untrusted_value("change_id", &row.change_b),
+            "paths": row.paths.iter().map(|p| untrusted_value("file_path", p)).collect::<Vec<_>>(),
+            "rules": row.rules.iter().map(|r| untrusted_value("derived_rule", r)).collect::<Vec<_>>(),
+            "reason": untrusted_value("advice_reason", &row.reason),
+            "advisory": row.advisory,
+        })).collect::<Vec<_>>(),
+        "combine_suggestions": advice.combine_suggestions.iter().map(|row| json!({
+            "change_a": untrusted_value("change_id", &row.change_a),
+            "change_b": untrusted_value("change_id", &row.change_b),
+            "agent": untrusted_value("agent_id", &row.agent),
+            "combined_diff_size": row.combined_diff_size,
+            "shared_paths": row.shared_paths.iter().map(|p| untrusted_value("file_path", p)).collect::<Vec<_>>(),
+            "shared_checks": row.shared_checks.iter().map(|c| untrusted_value("check_name", c)).collect::<Vec<_>>(),
+            "reason": untrusted_value("advice_reason", &row.reason),
+            "advisory": row.advisory,
+        })).collect::<Vec<_>>(),
+        "unrehearsed": advice.unrehearsed.iter().map(|row| json!({
+            "change_id": untrusted_value("change_id", &row.id),
+            "reason_code": row.reason.code(),
+            "reason": untrusted_value("unrehearsed_reason", &row.reason_text),
+        })).collect::<Vec<_>>(),
+    });
+    if let Some(meta) = snapshot_meta.and_then(|v| v.as_object().cloned())
+        && let Some(map) = data.as_object_mut()
+    {
+        for (k, v) in meta {
+            map.insert(k, v);
+        }
+    }
 
     let envelope = json!({
         "schema": SCHEMA,
         "command": "rehearse",
         "ok": !advice.incomplete,
-        "data": {
-            "mode": "read_only",
-            "action_class": "A0",
-            "advisory": advice.advisory,
-            "notice": advice.notice,
-            "incomplete": advice.incomplete,
-            "independent": advice.independent.iter().map(|row| json!({
-                "change_id": untrusted_value("change_id", &row.id),
-                "delay": row.delay,
-                "reason": row.reason,
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "ordered": advice.ordered.iter().map(|row| json!({
-                "change_id": untrusted_value("change_id", &row.id),
-                "active_blocks": row.active_blocks,
-                "avoided_paths": row.avoided_paths.iter().map(|p| untrusted_value("file_path", p)).collect::<Vec<_>>(),
-                "avoided_checks": row.avoided_checks.iter().map(|c| untrusted_value("check_name", c)).collect::<Vec<_>>(),
-                "reason": untrusted_value("advice_reason", &row.reason),
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "derived_file_suggestions": advice.derived_file_suggestions.iter().map(|row| json!({
-                "change_a": untrusted_value("change_id", &row.change_a),
-                "change_b": untrusted_value("change_id", &row.change_b),
-                "paths": row.paths.iter().map(|p| untrusted_value("file_path", p)).collect::<Vec<_>>(),
-                "rules": row.rules.iter().map(|r| untrusted_value("derived_rule", r)).collect::<Vec<_>>(),
-                "reason": untrusted_value("advice_reason", &row.reason),
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "combine_suggestions": advice.combine_suggestions.iter().map(|row| json!({
-                "change_a": untrusted_value("change_id", &row.change_a),
-                "change_b": untrusted_value("change_id", &row.change_b),
-                "agent": untrusted_value("agent_id", &row.agent),
-                "combined_diff_size": row.combined_diff_size,
-                "shared_paths": row.shared_paths.iter().map(|p| untrusted_value("file_path", p)).collect::<Vec<_>>(),
-                "shared_checks": row.shared_checks.iter().map(|c| untrusted_value("check_name", c)).collect::<Vec<_>>(),
-                "reason": untrusted_value("advice_reason", &row.reason),
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "unrehearsed": advice.unrehearsed.iter().map(|row| json!({
-                "change_id": untrusted_value("change_id", &row.id),
-                "reason_code": row.reason.code(),
-                "reason": untrusted_value("unrehearsed_reason", &row.reason_text),
-            })).collect::<Vec<_>>(),
-        }
+        "data": data,
     });
 
     Ok(envelope.to_string())
@@ -896,5 +1053,194 @@ mod tests {
         assert!(packet.contains(r#""revision":null"#));
         assert!(packet.contains(r#""source":"change_id","truncated":true,"text":"pr-""#));
         assert!(!packet.contains("BAD"));
+    }
+
+    #[test]
+    fn forge_next_and_forge_rehearse_read_persisted_sqlite_snapshot_with_untrusted_isolation() {
+        use forge_core::action::ActorRole;
+        use forge_store::{
+            RehearsalSnapshot, SnapshotComparison, SnapshotCoverage, SnapshotHead,
+            SnapshotNextItem, SqliteStore,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("mcp.db");
+        let seeded = concat!("ghp_", "mockMcpSnapshotSecret12345");
+        let trunk = "a".repeat(40);
+        let head_a = "b".repeat(40);
+        let head_b = "c".repeat(40);
+
+        let snapshot = RehearsalSnapshot {
+            seq: 0,
+            repository: "/tmp/repo".into(),
+            trunk_commit: trunk.clone(),
+            fingerprint: "fp-mcp".into(),
+            computed_at_ms: 4242,
+            complete: true,
+            head_limit: 200,
+            timeout_secs: 60,
+            coverage: SnapshotCoverage {
+                heads_total: 2,
+                heads_checked: 2,
+                pairs_total: 1,
+                pairs_checked: 1,
+                hit_head_limit: false,
+                hit_time_limit: false,
+            },
+            heads: vec![
+                SnapshotHead {
+                    label: format!("branch-a-{seeded}"),
+                    commit: head_a.clone(),
+                },
+                SnapshotHead {
+                    label: "branch-b".into(),
+                    commit: head_b.clone(),
+                },
+            ],
+            trunk_comparisons: vec![
+                SnapshotComparison {
+                    left_commit: trunk.clone(),
+                    right_commit: head_a.clone(),
+                    left: None,
+                    right: Some(format!("branch-a-{seeded}")),
+                    clean: true,
+                    tree_oid: None,
+                    conflict_paths: vec![],
+                },
+                SnapshotComparison {
+                    left_commit: trunk.clone(),
+                    right_commit: head_b.clone(),
+                    left: None,
+                    right: Some("branch-b".into()),
+                    clean: true,
+                    tree_oid: None,
+                    conflict_paths: vec![],
+                },
+            ],
+            pair_comparisons: vec![SnapshotComparison {
+                left_commit: head_a.clone(),
+                right_commit: head_b.clone(),
+                left: Some(format!("branch-a-{seeded}")),
+                right: Some("branch-b".into()),
+                clean: false,
+                tree_oid: None,
+                conflict_paths: vec![format!("src/{seeded}.rs")],
+            }],
+            next_items: vec![
+                SnapshotNextItem {
+                    change: format!("branch-a-{seeded}"),
+                    commit: head_a.clone(),
+                    rule_order: 8,
+                    step: "wait".into(),
+                    actor: "none".into(),
+                    reason_code: "queued_or_running".into(),
+                    message: "Queued or running normally.".into(),
+                    do_not_push: false,
+                    evidence_age_ms: 0,
+                    evidence: json!({"kind": "queued_or_running", "queue_position": 1}),
+                },
+                SnapshotNextItem {
+                    change: "branch-b".into(),
+                    commit: head_b.clone(),
+                    rule_order: 7,
+                    step: "wait".into(),
+                    actor: "none".into(),
+                    reason_code: "queued_sibling_conflict".into(),
+                    message: "Will conflict with a change ahead of it.".into(),
+                    do_not_push: true,
+                    evidence_age_ms: 0,
+                    evidence: json!({
+                        "kind": "queued_sibling_conflict",
+                        "blocking_change": format!("branch-a-{seeded}"),
+                        "paths": [format!("src/{seeded}.rs")],
+                    }),
+                },
+            ],
+        };
+
+        let mut store = SqliteStore::open_rehearsal(&db).unwrap();
+        store.save_rehearsal_snapshot(&snapshot).unwrap();
+        drop(store);
+
+        let claim_store = SqliteStore::open_claims(&db).unwrap();
+        let mut session = ClaimSession::new(
+            claim_store,
+            Actor {
+                name: "agent-1",
+                role: ActorRole::Agent,
+            },
+        );
+
+        // forge_next reads persisted snapshot and isolates untrusted identifiers and paths.
+        let next_resp = session
+            .handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"forge_next","arguments":{}}}"#,
+            )
+            .unwrap();
+        assert!(!next_resp.contains(seeded), "secret leaked in forge_next");
+        let next_rpc: Value = serde_json::from_str(&next_resp).unwrap();
+        assert_eq!(next_rpc["result"]["isError"], false);
+        let next_env: Value =
+            serde_json::from_str(next_rpc["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(next_env["ok"], true);
+        assert_eq!(next_env["data"]["source"], "sqlite_snapshot");
+        assert_eq!(next_env["data"]["total"], 2);
+        assert_eq!(next_env["data"]["items"][0]["change"]["trust"], "untrusted");
+        assert!(
+            next_env["data"]["items"][0]["change"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[REDACTED]")
+        );
+        assert_eq!(
+            next_env["data"]["items"][1]["evidence"]["blocking_change"]["trust"],
+            "untrusted"
+        );
+        assert_eq!(
+            next_env["data"]["items"][1]["evidence"]["paths"][0]["trust"],
+            "untrusted"
+        );
+
+        // forge_rehearse without manual changes/conflicts reads persisted snapshot.
+        let reh_resp = session
+            .handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"forge_rehearse","arguments":{}}}"#,
+            )
+            .unwrap();
+        assert!(
+            !reh_resp.contains(seeded),
+            "secret leaked in forge_rehearse"
+        );
+        let reh_rpc: Value = serde_json::from_str(&reh_resp).unwrap();
+        assert_eq!(reh_rpc["result"]["isError"], false);
+        let reh_env: Value =
+            serde_json::from_str(reh_rpc["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(reh_env["ok"], true);
+        assert_eq!(reh_env["data"]["source"], "sqlite_snapshot");
+        assert_eq!(reh_env["data"]["trunk_commit"], trunk);
+        assert_eq!(reh_env["data"]["coverage"]["pairs_checked"], 1);
+        assert_eq!(reh_env["data"]["ordered"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            reh_env["data"]["ordered"][0]["change_id"]["trust"],
+            "untrusted"
+        );
+
+        // Caller-supplied conflict graph still takes precedence over snapshot.
+        let manual_resp = session
+            .handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"forge_rehearse","arguments":{"changes":[{"id":"manual-pr","rehearsal":{"state":"rehearsed"}}],"conflicts":[]}}}"#,
+            )
+            .unwrap();
+        let manual_rpc: Value = serde_json::from_str(&manual_resp).unwrap();
+        let manual_env: Value =
+            serde_json::from_str(manual_rpc["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert!(manual_env["data"].get("source").is_none());
+        assert_eq!(
+            manual_env["data"]["independent"][0]["change_id"]["text"],
+            "manual-pr"
+        );
     }
 }

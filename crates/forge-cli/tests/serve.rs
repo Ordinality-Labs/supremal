@@ -192,3 +192,101 @@ fn git_mode_rejects_malformed_options_and_plaintext_remote_bind() {
             .contains("requires TLS")
     );
 }
+
+#[test]
+fn serve_with_repo_populates_snapshot_for_api_and_cli_next() {
+    let root = std::env::temp_dir().join(format!("sup-cli-serve-rehearse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    std::fs::write(repo.join("file.txt"), "base\n").unwrap();
+    git(&["add", "file.txt"]);
+    git(&["commit", "-m", "base"]);
+    for (name, body) in [("first", "one\n"), ("second", "two\n")] {
+        git(&["checkout", "-b", name, "main"]);
+        std::fs::write(repo.join("file.txt"), body).unwrap();
+        git(&["add", "file.txt"]);
+        git(&["commit", "-m", name]);
+    }
+
+    let db = root.join("shared.db");
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+            .arg(&db)
+            .arg("--repo")
+            .arg(&repo)
+            .args(["--rehearsal-poll-ms", "50", "--json"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let startup: Value = serde_json::from_str(&line).unwrap();
+    let addr = startup["data"]["address"].as_str().unwrap();
+    let token = startup["data"]["session_token"].as_str().unwrap();
+
+    let http_get = |path: &str| -> Value {
+        let mut conn = TcpStream::connect(addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            conn,
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = String::new();
+        conn.read_to_string(&mut raw).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        serde_json::from_str(body).unwrap()
+    };
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let rehearse = loop {
+        let body = http_get("/api/v1/rehearse");
+        if body["data"]["status"] != "no_snapshot" {
+            break body;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for serve rehearsal snapshot"
+        );
+        std::thread::park_timeout(Duration::from_millis(25));
+    };
+    assert_eq!(rehearse["data"]["status"], "conflicts");
+    assert_eq!(rehearse["data"]["coverage"]["heads_checked"], 2);
+
+    let api_next = http_get("/api/v1/next");
+    assert_eq!(api_next["data"]["total"], 2);
+
+    let cli_next = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_STORE_PATH", &db)
+        .args(["next", "--json"])
+        .output()
+        .unwrap();
+    assert!(cli_next.status.success());
+    let cli_next: Value = serde_json::from_slice(&cli_next.stdout).unwrap();
+    assert_eq!(api_next, cli_next);
+
+    drop(child);
+    std::fs::remove_dir_all(root).unwrap();
+}

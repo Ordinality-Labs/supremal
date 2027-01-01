@@ -99,6 +99,12 @@ impl ClaimStore {
         Ok(read_delegation(&self.0, id)?)
     }
 
+    pub fn latest_rehearsal_snapshot(
+        &self,
+    ) -> Result<Option<crate::RehearsalSnapshot>, StoreError> {
+        crate::rehearsal::latest_rehearsal_snapshot_conn(&self.0)
+    }
+
     pub fn claim(
         &mut self,
         actor: Actor<'_>,

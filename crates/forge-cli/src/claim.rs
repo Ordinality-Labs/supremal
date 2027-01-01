@@ -1,5 +1,5 @@
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use forge_core::action::ActorRole;
@@ -104,8 +104,11 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
     if values.len() != claims::arguments(command).len() {
         return Err(Usage);
     }
-    let mut store =
-        SqliteStore::open_claims(store.unwrap_or(DEFAULT_STORE_PATH)).map_err(|_| Store)?;
+    let store_path = store
+        .map(PathBuf::from)
+        .or_else(SqliteStore::configured_path)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+    let mut store = SqliteStore::open_claims(&store_path).map_err(|_| Store)?;
     if command == "mcp" {
         let session = ClaimSession::new(store, actor);
         let mut session = if let Some(path) = events {

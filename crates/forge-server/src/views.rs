@@ -1,10 +1,16 @@
 //! JSON responses shared by the CLI and the local API.
 
+use std::fmt::Write as _;
+
+use forge_core::rehearsal::{RehearsalAdvice, RehearsalConfig};
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
-use forge_store::{StorageConfig, StoreError};
+use forge_store::{
+    RehearsalSnapshot, SnapshotComparison, SnapshotNextItem, StorageConfig, StoreError,
+};
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
+use crate::rehearsal::snapshot_to_advice;
 
 pub fn envelope(command: &str, ok: bool, data: Value) -> Value {
     json!({"schema": SCHEMA, "command": command, "ok": ok, "data": data})
@@ -21,17 +27,218 @@ pub fn trunk() -> Value {
 }
 
 pub fn next(limit: Option<usize>) -> Value {
-    let total = 0;
-    let shown = limit.map_or(total, |limit| total.min(limit));
-    let partial = shown < total;
+    next_from_snapshot(None, limit, None)
+}
+
+pub fn next_from_snapshot(
+    snapshot: Option<&RehearsalSnapshot>,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+) -> Value {
+    let Some(snapshot) = snapshot else {
+        let total = 0;
+        let shown = limit.map_or(total, |limit| total.min(limit));
+        let partial = shown < total;
+        return envelope(
+            "next",
+            !partial,
+            json!({
+                "items": [], "total": total, "shown": shown, "partial": partial,
+                "next_cursor": null, "has_more": false
+            }),
+        );
+    };
+
+    let total = snapshot.next_items.len();
+    let mut keyed: Vec<(String, Value)> = snapshot
+        .next_items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (format!("{i:010}"), next_item_json(item)))
+        .filter(|(key, _)| cursor.is_none_or(|c| key.as_str() > c))
+        .collect();
+    let effective_limit = limit.unwrap_or(total);
+    let has_more = keyed.len() > effective_limit;
+    keyed.truncate(effective_limit);
+    let next_cursor = has_more.then(|| encode_hex_cursor(&keyed.last().expect("nonempty page").0));
+    let shown = keyed.len();
+    let partial = !snapshot.complete || has_more || shown < total;
+    let items: Vec<Value> = keyed.into_iter().map(|(_, value)| value).collect();
+
     envelope(
         "next",
         !partial,
         json!({
-            "items": [], "total": total, "shown": shown, "partial": partial,
-            "next_cursor": null, "has_more": false
+            "trunk_commit": snapshot.trunk_commit,
+            "computed_at_ms": snapshot.computed_at_ms,
+            "items": items,
+            "total": total,
+            "shown": shown,
+            "partial": partial,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
         }),
     )
+}
+
+pub fn rehearse(snapshot: Option<&RehearsalSnapshot>) -> Value {
+    let Some(snapshot) = snapshot else {
+        let empty = forge_core::rehearsal::advise_rehearsal(
+            &[],
+            &forge_core::rehearsal::ConflictGraph::default(),
+            &RehearsalConfig::default(),
+        );
+        return envelope(
+            "rehearse",
+            true,
+            json!({
+                "status": "no_snapshot",
+                "trunk_commit": null,
+                "computed_at_ms": null,
+                "coverage": {
+                    "heads_total": 0,
+                    "heads_checked": 0,
+                    "pairs_total": 0,
+                    "pairs_checked": 0,
+                    "hit_head_limit": false,
+                    "hit_time_limit": false,
+                    "complete": false,
+                },
+                "trunk": [],
+                "pairs": [],
+                "advice": advice_json(&empty),
+            }),
+        );
+    };
+
+    let conflicts = snapshot
+        .trunk_comparisons
+        .iter()
+        .chain(&snapshot.pair_comparisons)
+        .filter(|row| !row.clean)
+        .count();
+    let status = if !snapshot.complete {
+        "incomplete"
+    } else if conflicts > 0 {
+        "conflicts"
+    } else {
+        "clean_text_merge"
+    };
+    let advice = snapshot_to_advice(snapshot, &RehearsalConfig::default());
+
+    envelope(
+        "rehearse",
+        snapshot.complete,
+        json!({
+            "status": status,
+            "trunk_commit": snapshot.trunk_commit,
+            "computed_at_ms": snapshot.computed_at_ms,
+            "coverage": {
+                "heads_total": snapshot.coverage.heads_total,
+                "heads_checked": snapshot.coverage.heads_checked,
+                "pairs_total": snapshot.coverage.pairs_total,
+                "pairs_checked": snapshot.coverage.pairs_checked,
+                "hit_head_limit": snapshot.coverage.hit_head_limit,
+                "hit_time_limit": snapshot.coverage.hit_time_limit,
+                "complete": snapshot.complete,
+            },
+            "trunk": snapshot.trunk_comparisons.iter().map(comparison_json).collect::<Vec<_>>(),
+            "pairs": snapshot.pair_comparisons.iter().map(comparison_json).collect::<Vec<_>>(),
+            "advice": advice_json(&advice),
+        }),
+    )
+}
+
+fn encode_hex_cursor(key: &str) -> String {
+    key.bytes().fold(String::new(), |mut encoded, byte| {
+        write!(encoded, "{byte:02x}").expect("write to String");
+        encoded
+    })
+}
+
+fn next_item_json(item: &SnapshotNextItem) -> Value {
+    json!({
+        "change": redact_secrets(&item.change),
+        "commit": item.commit,
+        "rule_order": item.rule_order,
+        "step": item.step,
+        "actor": item.actor,
+        "reason_code": item.reason_code,
+        "message": redact_secrets(&item.message),
+        "do_not_push": item.do_not_push,
+        "evidence_age_ms": item.evidence_age_ms,
+        "evidence": redact_json_strings(&item.evidence),
+    })
+}
+
+fn comparison_json(row: &SnapshotComparison) -> Value {
+    json!({
+        "left_commit": row.left_commit,
+        "right_commit": row.right_commit,
+        "left": row.left.as_deref().map(redact_secrets),
+        "right": row.right.as_deref().map(redact_secrets),
+        "clean": row.clean,
+        "tree_oid": row.tree_oid,
+        "conflict_paths": row.conflict_paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
+    })
+}
+
+fn advice_json(advice: &RehearsalAdvice) -> Value {
+    json!({
+        "advisory": advice.advisory,
+        "notice": advice.notice,
+        "incomplete": advice.incomplete,
+        "independent": advice.independent.iter().map(|row| json!({
+            "change_id": redact_secrets(&row.id),
+            "delay": row.delay,
+            "reason": row.reason,
+            "advisory": row.advisory,
+        })).collect::<Vec<_>>(),
+        "ordered": advice.ordered.iter().map(|row| json!({
+            "change_id": redact_secrets(&row.id),
+            "active_blocks": row.active_blocks,
+            "avoided_paths": row.avoided_paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
+            "avoided_checks": row.avoided_checks.iter().map(|c| redact_secrets(c)).collect::<Vec<_>>(),
+            "reason": redact_secrets(&row.reason),
+            "advisory": row.advisory,
+        })).collect::<Vec<_>>(),
+        "derived_file_suggestions": advice.derived_file_suggestions.iter().map(|row| json!({
+            "change_a": redact_secrets(&row.change_a),
+            "change_b": redact_secrets(&row.change_b),
+            "paths": row.paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
+            "rules": row.rules.iter().map(|r| redact_secrets(r)).collect::<Vec<_>>(),
+            "reason": redact_secrets(&row.reason),
+            "advisory": row.advisory,
+        })).collect::<Vec<_>>(),
+        "combine_suggestions": advice.combine_suggestions.iter().map(|row| json!({
+            "change_a": redact_secrets(&row.change_a),
+            "change_b": redact_secrets(&row.change_b),
+            "agent": redact_secrets(&row.agent),
+            "combined_diff_size": row.combined_diff_size,
+            "shared_paths": row.shared_paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
+            "shared_checks": row.shared_checks.iter().map(|c| redact_secrets(c)).collect::<Vec<_>>(),
+            "reason": redact_secrets(&row.reason),
+            "advisory": row.advisory,
+        })).collect::<Vec<_>>(),
+        "unrehearsed": advice.unrehearsed.iter().map(|row| json!({
+            "change_id": redact_secrets(&row.id),
+            "reason_code": row.reason.code(),
+            "reason": redact_secrets(&row.reason_text),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn redact_json_strings(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(redact_secrets(s)),
+        Value::Array(items) => Value::Array(items.iter().map(redact_json_strings).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_json_strings(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 pub fn why(change: &str) -> Value {

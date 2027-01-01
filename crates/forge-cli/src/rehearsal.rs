@@ -16,7 +16,7 @@ use forge_git::{
     CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
     safe_git_command,
 };
-use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
+use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, RehearsalStore, SqliteStore};
 use serde_json::{Value, json};
 
 use crate::{
@@ -147,8 +147,9 @@ fn run_local(
         Ok(inputs) => inputs,
         Err(error) => return failure(command, options.json, EXIT_UNREADABLE, &error.to_string()),
     };
-    let mut cache = match options.db.as_ref().map(SqliteStore::open).transpose() {
-        Ok(store) => store.map(PersistentCache::new),
+    let db_path = resolve_store_path(&options);
+    let mut cache = match SqliteStore::open_rehearsal(&db_path) {
+        Ok(store) => PersistentCache::new(store),
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
     let limits = RehearsalLimits {
@@ -160,16 +161,14 @@ fn run_local(
         &trunk,
         &heads,
         limits,
-        cache.as_mut().map(|cache| cache as &mut dyn RehearsalCache),
+        Some(&mut cache as &mut dyn RehearsalCache),
         options.landing_order,
     );
     let report = match result {
         Ok(report) => report,
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
-    if let Some(cache) = cache
-        && let Err(error) = cache.flush()
-    {
+    if let Err(error) = cache.flush() {
         return failure(command, options.json, EXIT_FAILED, &error.to_string());
     }
     if command == "next" {
@@ -809,8 +808,16 @@ fn output_next(
     ExitCode::from(if partial { EXIT_INCOMPLETE } else { EXIT_OK })
 }
 
+fn resolve_store_path(options: &Options<'_>) -> PathBuf {
+    options
+        .db
+        .clone()
+        .or_else(SqliteStore::configured_path)
+        .unwrap_or_else(|| options.repo.join(crate::DEFAULT_STORE_PATH))
+}
+
 struct PersistentCache {
-    store: SqliteStore,
+    store: RehearsalStore,
     pending: Vec<PendingMerge>,
 }
 
@@ -835,7 +842,7 @@ fn store_key(key: CacheKey<'_>) -> RehearsalKey<'_> {
 }
 
 impl PersistentCache {
-    fn new(store: SqliteStore) -> Self {
+    fn new(store: RehearsalStore) -> Self {
         Self {
             store,
             pending: Vec::new(),

@@ -47,7 +47,10 @@ pub use records::{
     ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
     Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,
 };
-pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
+pub use rehearsal::{
+    CachedMerge, RehearsalKey, RehearsalKind, RehearsalSnapshot, RehearsalStore,
+    SnapshotComparison, SnapshotCoverage, SnapshotHead, SnapshotNextItem,
+};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
 pub use storage_config::{RoleStatus, StorageConfig};
 
@@ -331,13 +334,28 @@ impl SqliteStore {
 
     /// Read a bounded, ordered segment of the committed API change feed.
     pub fn api_events_after(&self, after: i64, limit: u32) -> Result<Vec<ApiEvent>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let query = if self.schema_version()? >= migrations::REHEARSAL_SNAPSHOT_SCHEMA_VERSION {
+            "SELECT e.seq, e.kind, e.source_seq,
+                    COALESCE(a.action_id, o.native_id, r.trunk_commit, ''),
+                    COALESCE(
+                        a.state,
+                        CASE
+                            WHEN r.seq IS NOT NULL THEN CASE WHEN r.complete = 1 THEN 'complete' ELSE 'incomplete' END
+                        END
+                    )
+               FROM api_events e
+               LEFT JOIN action_log a ON e.kind = 'action' AND a.seq = e.source_seq
+               LEFT JOIN observations o ON e.kind = 'observation' AND o.seq = e.source_seq
+               LEFT JOIN rehearsal_snapshots r ON e.kind = 'rehearsal' AND r.seq = e.source_seq
+              WHERE e.seq > ?1 ORDER BY e.seq LIMIT ?2"
+        } else {
             "SELECT e.seq, e.kind, e.source_seq, COALESCE(a.action_id, o.native_id), a.state
                FROM api_events e
                LEFT JOIN action_log a ON e.kind = 'action' AND a.seq = e.source_seq
                LEFT JOIN observations o ON e.kind = 'observation' AND o.seq = e.source_seq
-              WHERE e.seq > ?1 ORDER BY e.seq LIMIT ?2",
-        )?;
+              WHERE e.seq > ?1 ORDER BY e.seq LIMIT ?2"
+        };
+        let mut stmt = self.conn.prepare(query)?;
         let rows = stmt.query_map(params![after, limit], |row| {
             Ok(ApiEvent {
                 seq: row.get(0)?,
