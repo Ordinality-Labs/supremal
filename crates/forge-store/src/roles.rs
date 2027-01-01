@@ -190,7 +190,9 @@ impl std::str::FromStr for FileDigest {
 
 pub trait FileStore {
     fn put_once(&self, bytes: &[u8]) -> Result<FileDigest, StoreError>;
+    /// Return content only after its checksum matches the requested digest.
     fn get(&self, digest: &FileDigest) -> Result<Vec<u8>, StoreError>;
+    /// Verify the whole object before returning any bytes from the requested range.
     fn read_range(&self, digest: &FileDigest, offset: u64, len: u64)
     -> Result<Vec<u8>, StoreError>;
     fn verify_checksum(&self, digest: &FileDigest) -> Result<bool, StoreError>;
