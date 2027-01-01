@@ -186,3 +186,65 @@ fn invalid_usage_and_missing_trunk_input_have_structured_errors() {
     assert!(default.status.success());
     assert!(fixture.0.join(".supremal/supremal.db").exists());
 }
+
+#[test]
+fn cli_result_settles_cost_and_status_surfaces_budget_usage() {
+    let fixture = Fixture::new();
+    let run = |args: &[&str]| fixture.run(args, 0);
+    run(&["register", "r", "untrusted", "linux", "x86_64"]);
+    run(&["approve", "r"]);
+
+    // Reject zero max_attempts on enqueue.
+    fixture.write_json(
+        "bad.json",
+        json!({
+            "id": "bad-job", "repository": "owner/repo",
+            "policy": {
+                "checks": ["build"], "trust_class": "untrusted",
+                "runner": {"platform": "linux", "arch": "x86_64"},
+                "budget": {"max_duration_secs": 60, "max_cost_micro_usd": 100, "max_attempts": 0}
+            }
+        }),
+    );
+    assert_eq!(
+        fixture.run(&["enqueue", "bad.json"], 1)["error"],
+        "invalid job policy or identity"
+    );
+
+    // Enqueue a job with max_cost_micro_usd = 100 and submit over-budget metered cost.
+    fixture.write_json(
+        "trunk.json",
+        json!({
+            "id": "metered", "repository": "owner/repo",
+            "policy": {
+                "checks": ["build"], "trust_class": "untrusted",
+                "runner": {"platform": "linux", "arch": "x86_64"},
+                "budget": {"max_duration_secs": 60, "max_cost_micro_usd": 100, "max_attempts": 2}
+            }
+        }),
+    );
+    let queued = run(&["enqueue", "trunk.json"]);
+    assert_eq!(queued["elapsed_ms"], 0);
+    assert_eq!(queued["cost_micro_usd"], 0);
+    assert_eq!(queued["policy"]["effective"]["budget"]["max_attempts"], 2);
+
+    let leased = run(&["lease", "r", "30000"]);
+    assert_eq!(leased["lease"]["fence"], 1);
+    let failed = run(&[
+        "result",
+        "r",
+        "metered",
+        "1",
+        "passed",
+        "--cost-micro-usd",
+        "150",
+    ]);
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["result"]["outcome"], "quota");
+    assert_eq!(failed["cost_micro_usd"], 150);
+
+    let status = run(&["status", "metered"]);
+    assert_eq!(status["status"], "failed");
+    assert_eq!(status["cost_micro_usd"], 150);
+    assert!(status["elapsed_ms"].is_u64());
+}

@@ -50,6 +50,7 @@ fn policy(trust_class: TrustClass) -> TrunkPolicy {
         budget: JobBudget {
             max_duration_secs: 2,
             max_cost_micro_usd: 10,
+            max_attempts: 3,
         },
         secrets: vec!["build-token".into()],
     }
@@ -107,6 +108,7 @@ fn pass(artifacts: Vec<HashedBlobRef>) -> JobResultSubmission {
     JobResultSubmission {
         outcome: JobOutcome::Passed,
         artifacts,
+        cost_micro_usd: None,
     }
 }
 
@@ -196,6 +198,7 @@ fn a_fork_cannot_upgrade_its_checks_runner_budget_or_secrets() {
             budget: Some(JobBudget {
                 max_duration_secs: 999,
                 max_cost_micro_usd: 999,
+                max_attempts: 99,
             }),
             secrets: Some(vec!["release-token".into()]),
         },
@@ -297,6 +300,7 @@ fn jobs_cannot_read_one_anothers_workspace_cache_logs_or_artifacts() {
             JobResultSubmission {
                 outcome: JobOutcome::Failed,
                 artifacts: vec![],
+                cost_micro_usd: None,
             },
         )
         .unwrap();
@@ -504,4 +508,268 @@ fn corrupt_cache_is_removed_and_recomputation_produces_the_same_result() {
         store.submit_runner_result((&lease).into(), 2, pass(vec![reference])),
         Err(RunnerStoreError::Domain(RunnerError::InvalidBlob))
     ));
+}
+
+#[test]
+fn enqueue_rejects_zero_duration_cost_or_attempt_budgets() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    for (id, budget) in [
+        (
+            "zero-duration",
+            JobBudget {
+                max_duration_secs: 0,
+                max_cost_micro_usd: 100,
+                max_attempts: 2,
+            },
+        ),
+        (
+            "zero-cost",
+            JobBudget {
+                max_duration_secs: 60,
+                max_cost_micro_usd: 0,
+                max_attempts: 2,
+            },
+        ),
+        (
+            "zero-attempts",
+            JobBudget {
+                max_duration_secs: 60,
+                max_cost_micro_usd: 100,
+                max_attempts: 0,
+            },
+        ),
+    ] {
+        let mut spec = job(id, false);
+        spec.policy.effective.budget = budget;
+        assert!(matches!(
+            store.enqueue_runner_job(spec),
+            Err(RunnerStoreError::Domain(RunnerError::InvalidJob))
+        ));
+        assert!(store.get_runner_job(id).unwrap().is_none());
+    }
+}
+
+#[test]
+fn timed_out_untrusted_job_requeues_until_max_attempts_then_fails_with_quota() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    runner(&mut store, "r1", TrustClass::Untrusted);
+    runner(&mut store, "r2", TrustClass::Untrusted);
+    let mut spec = job("fork-loop", false);
+    spec.policy.effective.budget = JobBudget {
+        max_duration_secs: 60,
+        max_cost_micro_usd: 1_000,
+        max_attempts: 2,
+    };
+    store.enqueue_runner_job(spec).unwrap();
+
+    // First attempt expires -> re-queued with accrued elapsed_ms and estimated cost.
+    let first = store
+        .lease_runner_job("r1", 0, 10_000)
+        .unwrap()
+        .unwrap()
+        .lease
+        .unwrap();
+    assert_eq!(first.fence, 1);
+    store.expire_runner_leases(10_000).unwrap();
+    let after_first = store.get_runner_job("fork-loop").unwrap().unwrap();
+    assert_eq!(after_first.status, JobStatus::Queued);
+    assert_eq!(after_first.elapsed_ms, 10_000);
+    assert!(after_first.cost_micro_usd > 0);
+    assert!(after_first.result.is_none());
+
+    // Second attempt expires -> hits max_attempts = 2 -> terminal Failed (Quota).
+    let second = store
+        .lease_runner_job("r2", 10_000, 10_000)
+        .unwrap()
+        .unwrap()
+        .lease
+        .unwrap();
+    assert_eq!(second.fence, 2);
+    store.expire_runner_leases(20_000).unwrap();
+    let after_second = store.get_runner_job("fork-loop").unwrap().unwrap();
+    assert_eq!(after_second.status, JobStatus::Failed);
+    assert_eq!(after_second.elapsed_ms, 20_000);
+    assert_eq!(
+        after_second.result.as_ref().map(|r| r.outcome),
+        Some(JobOutcome::Quota)
+    );
+    // Cannot lease again.
+    assert!(
+        store
+            .lease_runner_job("r1", 25_000, 10_000)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn cumulative_duration_caps_subsequent_leases_and_rejects_renewals_past_budget() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    runner(&mut store, "r1", TrustClass::Untrusted);
+    let mut spec = job("duration-cap", false);
+    spec.policy.effective.budget = JobBudget {
+        max_duration_secs: 60,
+        max_cost_micro_usd: 10_000,
+        max_attempts: 3,
+    };
+    store.enqueue_runner_job(spec).unwrap();
+
+    // First attempt runs for 40 seconds and expires.
+    let first = store
+        .lease_runner_job("r1", 0, 40_000)
+        .unwrap()
+        .unwrap()
+        .lease
+        .unwrap();
+    assert_eq!(first.expires_at_ms, 40_000);
+
+    // Next lease requests 30 seconds at t=40_000, but receives at most 20 seconds (until t=60_000).
+    let second = store
+        .lease_runner_job("r1", 40_000, 30_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.elapsed_ms, 40_000);
+    let second_lease = second.lease.unwrap();
+    assert_eq!(second_lease.leased_at_ms, 40_000);
+    assert_eq!(second_lease.expires_at_ms, 60_000);
+
+    // Attempting to renew past the 60s cumulative budget fails.
+    assert!(matches!(
+        store.renew_runner_lease((&second_lease).into(), 50_000, 20_000),
+        Err(RunnerStoreError::Domain(RunnerError::InvalidDuration))
+    ));
+    assert!(matches!(
+        store.renew_runner_lease((&second_lease).into(), 60_000, 10_000),
+        Err(RunnerStoreError::Domain(RunnerError::ExpiredLease))
+    ));
+
+    // After the second lease expires at 60s total, the job transitions to Failed (Quota).
+    store.expire_runner_leases(60_000).unwrap();
+    let finished = store.get_runner_job("duration-cap").unwrap().unwrap();
+    assert_eq!(finished.status, JobStatus::Failed);
+    assert_eq!(finished.elapsed_ms, 60_000);
+    assert_eq!(
+        finished.result.as_ref().map(|r| r.outcome),
+        Some(JobOutcome::Quota)
+    );
+    assert!(
+        store
+            .lease_runner_job("r1", 65_000, 10_000)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn submit_runner_result_settles_cumulative_cost_against_budget() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    runner(&mut store, "r1", TrustClass::Untrusted);
+
+    // Within-budget submission succeeds.
+    let mut ok_spec = job("cost-ok", false);
+    ok_spec.policy.effective.budget = JobBudget {
+        max_duration_secs: 60,
+        max_cost_micro_usd: 500,
+        max_attempts: 2,
+    };
+    store.enqueue_runner_job(ok_spec).unwrap();
+    let ok_lease = store
+        .lease_runner_job("r1", 0, 10_000)
+        .unwrap()
+        .unwrap()
+        .lease
+        .unwrap();
+    let completed = store
+        .submit_runner_result(
+            (&ok_lease).into(),
+            5_000,
+            JobResultSubmission {
+                outcome: JobOutcome::Passed,
+                artifacts: vec![],
+                cost_micro_usd: Some(500),
+            },
+        )
+        .unwrap();
+    assert_eq!(completed.status, JobStatus::Completed);
+    assert_eq!(completed.elapsed_ms, 5_000);
+    assert_eq!(completed.cost_micro_usd, 500);
+    assert_eq!(
+        completed.result.as_ref().map(|r| r.outcome),
+        Some(JobOutcome::Passed)
+    );
+
+    // Over-budget cumulative cost (prior expired lease + submitted cost) transitions to Failed (Quota).
+    let mut over_spec = job("cost-over", false);
+    over_spec.policy.effective.budget = JobBudget {
+        max_duration_secs: 60,
+        max_cost_micro_usd: 600,
+        max_attempts: 2,
+    };
+    store.enqueue_runner_job(over_spec).unwrap();
+    let first = store
+        .lease_runner_job("r1", 10_000, 30_000)
+        .unwrap()
+        .unwrap()
+        .lease
+        .unwrap();
+    assert_eq!(first.fence, 1);
+    // Expire attempt 1 -> accrues 30_000ms and 300 micro-USD estimated cost.
+    let second = store
+        .lease_runner_job("r1", 40_000, 20_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.cost_micro_usd, 300);
+    let second_lease = second.lease.unwrap();
+    let failed = store
+        .submit_runner_result(
+            (&second_lease).into(),
+            45_000,
+            JobResultSubmission {
+                outcome: JobOutcome::Passed,
+                artifacts: vec![],
+                cost_micro_usd: Some(301),
+            },
+        )
+        .unwrap();
+    assert_eq!(failed.status, JobStatus::Failed);
+    assert_eq!(failed.elapsed_ms, 35_000);
+    assert_eq!(failed.cost_micro_usd, 601);
+    assert_eq!(
+        failed.result.as_ref().map(|r| r.outcome),
+        Some(JobOutcome::Quota)
+    );
+    assert!(
+        store
+            .lease_runner_job("r1", 50_000, 10_000)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn revoking_runner_accrues_budget_and_enforces_attempt_cap() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    runner(&mut store, "r1", TrustClass::Untrusted);
+    let mut spec = job("revoke-cap", false);
+    spec.policy.effective.budget = JobBudget {
+        max_duration_secs: 60,
+        max_cost_micro_usd: 600,
+        max_attempts: 1,
+    };
+    store.enqueue_runner_job(spec).unwrap();
+    let _lease = store.lease_runner_job("r1", 0, 15_000).unwrap().unwrap();
+    store.revoke_runner("r1").unwrap();
+    let job = store.get_runner_job("revoke-cap").unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(job.elapsed_ms, 15_000);
+    assert_eq!(job.cost_micro_usd, 150);
+    assert_eq!(
+        job.result.as_ref().map(|r| r.outcome),
+        Some(JobOutcome::Quota)
+    );
 }

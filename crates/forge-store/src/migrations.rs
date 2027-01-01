@@ -9,8 +9,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = RUNNER_BUDGET_SCHEMA_VERSION;
 
+pub(crate) const RUNNER_BUDGET_SCHEMA_VERSION: u32 = 25;
 pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
@@ -714,6 +715,7 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             tx.commit()
         }
         CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
+        RUNNER_BUDGET_SCHEMA_VERSION => migrate_runner_budgets(conn),
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -796,6 +798,30 @@ fn migrate_claim_targets(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.execute_batch(
         "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
          PRAGMA user_version = 24;",
+    )?;
+    tx.commit()
+}
+
+fn migrate_runner_budgets(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    let existing_columns: Vec<String> = {
+        let mut stmt = tx.prepare("PRAGMA table_info(runner_jobs)")?;
+        stmt.query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if !existing_columns.iter().any(|col| col == "elapsed_ms") {
+        tx.execute_batch(
+            "ALTER TABLE runner_jobs ADD COLUMN elapsed_ms INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if !existing_columns.iter().any(|col| col == "cost_micro_usd") {
+        tx.execute_batch(
+            "ALTER TABLE runner_jobs ADD COLUMN cost_micro_usd INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+         PRAGMA user_version = 25;",
     )?;
     tx.commit()
 }
@@ -1358,6 +1384,43 @@ mod tests {
             .unwrap();
         assert_eq!(rows, vec![("inc-42".into(), 2), ("inc-99".into(), 1)]);
         drop(stmt);
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_five_adds_runner_budget_columns_defaulting_to_zero() {
+        let db = crate::tests::temp_db("migration-runner-budgets");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO runner_jobs (id, repository, policy, publishes, protected_approved, status)
+             VALUES (?1, ?2, ?3, 0, 0, 'queued')",
+            params![
+                "legacy-job",
+                "org/repo",
+                r#"{"effective":{"checks":["test"],"trust_class":"untrusted","runner":{"platform":"linux","arch":"x86_64","tools":["cargo"]},"budget":{"max_duration_secs":60,"max_cost_micro_usd":500},"secrets":[]},"ignored_overrides":[]}"#
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION).exists());
+        let job = store.get_runner_job("legacy-job").unwrap().unwrap();
+        assert_eq!(job.elapsed_ms, 0);
+        assert_eq!(job.cost_micro_usd, 0);
+        assert_eq!(
+            job.spec.policy.effective.budget.max_attempts,
+            forge_core::runner::DEFAULT_MAX_ATTEMPTS
+        );
         drop(store);
         crate::tests::cleanup(&db);
     }

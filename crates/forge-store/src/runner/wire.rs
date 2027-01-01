@@ -65,6 +65,8 @@ fn parse_budget(value: &Value) -> Option<JobBudget> {
     Some(JobBudget {
         max_duration_secs: value.get("max_duration_secs")?.as_u64()?,
         max_cost_micro_usd: value.get("max_cost_micro_usd")?.as_u64()?,
+        max_attempts: optional(value, "max_attempts", Value::as_u64)?
+            .unwrap_or(forge_core::runner::DEFAULT_MAX_ATTEMPTS),
     })
 }
 
@@ -86,7 +88,8 @@ fn policy(value: &TrunkPolicy) -> Value {
         "runner": constraints(&value.runner),
         "budget": {
             "max_duration_secs": value.budget.max_duration_secs,
-            "max_cost_micro_usd": value.budget.max_cost_micro_usd
+            "max_cost_micro_usd": value.budget.max_cost_micro_usd,
+            "max_attempts": value.budget.max_attempts
         },
         "secrets": value.secrets
     })
@@ -137,7 +140,13 @@ pub(super) fn parse_resolved_policy(value: &Value) -> Option<ResolvedJobPolicy> 
 
 pub fn result(value: &JobResultSubmission) -> Value {
     let artifacts = value.artifacts.iter().map(artifact).collect::<Vec<_>>();
-    json!({"outcome": outcome(value.outcome), "artifacts": artifacts})
+    let mut map = serde_json::Map::new();
+    map.insert("outcome".into(), json!(outcome(value.outcome)));
+    map.insert("artifacts".into(), Value::Array(artifacts));
+    if let Some(cost_micro_usd) = value.cost_micro_usd {
+        map.insert("cost_micro_usd".into(), json!(cost_micro_usd));
+    }
+    Value::Object(map)
 }
 
 pub fn artifact(blob: &HashedBlobRef) -> Value {
@@ -159,9 +168,14 @@ pub fn parse_result(value: &Value) -> Option<JobResultSubmission> {
             .collect::<Option<Vec<_>>>()
     })?
     .unwrap_or_default();
+    let cost_micro_usd = match value.get("cost_micro_usd") {
+        None | Some(Value::Null) => None,
+        Some(cost) => Some(cost.as_u64()?),
+    };
     Some(JobResultSubmission {
         outcome: parse_outcome(value.get("outcome")?.as_str()?)?,
         artifacts,
+        cost_micro_usd,
     })
 }
 
@@ -188,7 +202,8 @@ pub fn job(value: &RunnerJob) -> Value {
     };
     json!({
         "id": value.spec.id, "repository": value.spec.repository, "status": job_status(value.status),
-        "current_fence": value.current_fence, "lease": value.lease.as_ref().map(lease),
+        "current_fence": value.current_fence, "elapsed_ms": value.elapsed_ms,
+        "cost_micro_usd": value.cost_micro_usd, "lease": value.lease.as_ref().map(lease),
         "publishes": value.spec.publishes, "protected_approved": value.spec.protected_approved,
         "policy": resolved_policy(&value.spec.policy), "result": value.result.as_ref().map(result),
         "isolation": {

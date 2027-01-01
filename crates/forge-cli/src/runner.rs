@@ -19,7 +19,7 @@ const USAGE: &str = "Usage: sup runner <command> [--store PATH] [--json]
   lease RUNNER DURATION_MS
   renew RUNNER JOB FENCE DURATION_MS
   log RUNNER JOB FENCE stdout|stderr TEXT
-  result RUNNER JOB FENCE OUTCOME [ARTIFACT_FILE...]
+  result RUNNER JOB FENCE OUTCOME [--cost-micro-usd N] [ARTIFACT_FILE...]
   status [JOB]
   report TARGET_JSON RESULT_JSON";
 
@@ -82,7 +82,14 @@ pub(crate) struct Options<'a> {
 }
 
 fn parse_options(args: &[String]) -> Option<Options<'_>> {
+    let (options, cost_micro_usd) = parse_command_options(args, false)?;
+    debug_assert!(cost_micro_usd.is_none());
+    Some(options)
+}
+
+fn parse_command_options(args: &[String], allow_cost: bool) -> Option<(Options<'_>, Option<u64>)> {
     let mut path = None;
+    let mut cost_micro_usd = None;
     let mut positional = Vec::new();
     let mut flags = true;
     let mut args = args.iter().map(String::as_str);
@@ -96,19 +103,26 @@ fn parse_options(args: &[String]) -> Option<Options<'_>> {
                         .filter(|path| !path.is_empty() && !path.starts_with("--"))?,
                 );
             }
+            "--cost-micro-usd" if flags && allow_cost && cost_micro_usd.is_none() => {
+                cost_micro_usd = Some(args.next().and_then(|value| value.parse::<u64>().ok())?);
+            }
             arg if flags && arg.starts_with("--") => return None,
             value => positional.push(value),
         }
     }
-    Some(Options {
-        store: path,
-        positional,
-    })
+    Some((
+        Options {
+            store: path,
+            positional,
+        },
+        cost_micro_usd,
+    ))
 }
 
 fn execute(args: &[String]) -> Result<Value, Error> {
     let (command, args) = args.split_first().ok_or(Error::Usage)?;
-    let Options { store, positional } = parse_options(args).ok_or(Error::Usage)?;
+    let (Options { store, positional }, cost_micro_usd) =
+        parse_command_options(args, command == "result").ok_or(Error::Usage)?;
     let path = store.unwrap_or(DEFAULT_STORE_PATH);
     let open = || SqliteStore::open(path).map_err(Error::Store);
     match (command.as_str(), positional.as_slice()) {
@@ -194,7 +208,11 @@ fn execute(args: &[String]) -> Result<Value, Error> {
             Ok(wire::job(&store.submit_runner_result(
                 claim,
                 now_ms()?,
-                JobResultSubmission { outcome, artifacts },
+                JobResultSubmission {
+                    outcome,
+                    artifacts,
+                    cost_micro_usd,
+                },
             )?))
         }
         ("status", []) => {

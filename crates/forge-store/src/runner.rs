@@ -4,8 +4,9 @@ mod blobs;
 pub mod wire;
 
 use forge_core::runner::{
-    HashedBlobRef, JobLease, JobResultSubmission, JobSpec, JobStatus, LogChunk, RunnerError,
-    RunnerRecord, RunnerStatus, expired_job_status, lease_deadline, lease_eligible, validate_lease,
+    HashedBlobRef, JobLease, JobOutcome, JobResultSubmission, JobSpec, JobStatus, LogChunk,
+    RunnerError, RunnerRecord, RunnerStatus, budget_exhausted, estimated_lease_cost_micro_usd,
+    expired_job_status_for_budget, lease_deadline, lease_eligible, validate_lease,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -58,6 +59,8 @@ pub struct RunnerJob {
     pub spec: JobSpec,
     pub status: JobStatus,
     pub current_fence: u64,
+    pub elapsed_ms: u64,
+    pub cost_micro_usd: u64,
     pub lease: Option<JobLease>,
     pub result: Option<JobResultSubmission>,
 }
@@ -154,6 +157,8 @@ impl SqliteStore {
             || policy.checks.iter().any(String::is_empty)
             || !valid_constraints(&policy.runner)
             || policy.budget.max_duration_secs == 0
+            || policy.budget.max_cost_micro_usd == 0
+            || policy.budget.max_attempts == 0
             || !spec.has_required_publish_trust()
             || (policy.trust_class == forge_core::routing::TrustClass::Untrusted
                 && !policy.secrets.is_empty())
@@ -172,6 +177,8 @@ impl SqliteStore {
             spec,
             status: JobStatus::Queued,
             current_fence: 0,
+            elapsed_ms: 0,
+            cost_micro_usd: 0,
             lease: None,
             result: None,
         })
@@ -189,7 +196,10 @@ impl SqliteStore {
     }
 
     pub fn expire_runner_leases(&mut self, now_ms: u64) -> Result<()> {
-        expire_timed_out_leases(&self.conn, now_ms)
+        let tx = self.conn.transaction()?;
+        expire_timed_out_leases(&tx, now_ms)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn lease_runner_job(
@@ -204,21 +214,46 @@ impl SqliteStore {
             return Err(RunnerError::IneligibleRunner.into());
         }
         expire_timed_out_leases(&tx, now_ms)?;
-        let candidate = {
+        let (candidate, exhausted_ids) = {
             let mut stmt = tx.prepare(&format!(
                 "{SELECT_JOBS} WHERE status = 'queued' ORDER BY current_fence, seq, id"
             ))?;
             let mut rows = stmt.query([])?;
             let mut candidate = None;
+            let mut exhausted_ids = Vec::new();
             while let Some(row) = rows.next()? {
                 let job = read_job(row)?;
+                let budget = job.spec.policy.effective.budget;
+                if budget_exhausted(
+                    job.current_fence,
+                    job.elapsed_ms,
+                    job.cost_micro_usd,
+                    budget,
+                ) {
+                    exhausted_ids.push(job.spec.id);
+                    continue;
+                }
                 if lease_eligible(&runner, &job.spec) {
                     candidate = Some(job);
                     break;
                 }
             }
-            candidate
+            (candidate, exhausted_ids)
         };
+        if !exhausted_ids.is_empty() {
+            let quota_result = wire::result(&JobResultSubmission {
+                outcome: JobOutcome::Quota,
+                artifacts: Vec::new(),
+                cost_micro_usd: None,
+            })
+            .to_string();
+            for id in exhausted_ids {
+                tx.execute(
+                    "UPDATE runner_jobs SET status = ?1, result = ?2 WHERE id = ?3 AND status = 'queued'",
+                    params![wire::job_status(JobStatus::Failed), quota_result, id],
+                )?;
+            }
+        }
         let Some(mut job) = candidate else {
             tx.commit()?;
             return Ok(None);
@@ -227,6 +262,7 @@ impl SqliteStore {
             now_ms,
             now_ms,
             duration_ms,
+            job.elapsed_ms,
             job.spec.policy.effective.budget,
         )?;
         let fence = signed_fence(job.current_fence)?
@@ -264,11 +300,24 @@ impl SqliteStore {
     ) -> Result<JobLease> {
         let tx = self.conn.transaction()?;
         let (job, mut lease) = active_lease(&tx, claim, now_ms)?;
+        let budget = job.spec.policy.effective.budget;
+        if job.current_fence > budget.max_attempts
+            || job.elapsed_ms >= budget.max_duration_ms()
+            || job.cost_micro_usd >= budget.max_cost_micro_usd
+        {
+            return Err(RunnerError::InvalidDuration.into());
+        }
+        let remaining_ms = budget.max_duration_ms().saturating_sub(job.elapsed_ms);
+        let deadline = lease.leased_at_ms.saturating_add(remaining_ms);
+        if now_ms.saturating_add(duration_ms) > deadline && lease.expires_at_ms >= deadline {
+            return Err(RunnerError::InvalidDuration.into());
+        }
         let expires = lease_deadline(
             lease.leased_at_ms,
             now_ms,
             duration_ms,
-            job.spec.policy.effective.budget,
+            job.elapsed_ms,
+            budget,
         )?;
         lease.expires_at_ms = lease.expires_at_ms.max(expires);
         tx.execute(
@@ -333,9 +382,8 @@ impl SqliteStore {
         &mut self,
         claim: LeaseClaim<'_>,
         now_ms: u64,
-        result: JobResultSubmission,
+        mut result: JobResultSubmission,
     ) -> Result<RunnerJob> {
-        use forge_core::runner::JobOutcome;
         let root = self.runner_blob_root();
         let tx = self.conn.transaction()?;
         let (mut job, lease) = active_lease(&tx, claim, now_ms)?;
@@ -343,22 +391,41 @@ impl SqliteStore {
         for artifact in &result.artifacts {
             blobs.read_artifact(artifact)?;
         }
-        job.status = match result.outcome {
-            JobOutcome::Passed => JobStatus::Completed,
-            JobOutcome::Failed => JobStatus::Failed,
-            _ if job.spec.publishes => JobStatus::Uncertain,
-            _ => JobStatus::Failed,
-        };
+        let budget = job.spec.policy.effective.budget;
+        let attempt_elapsed_ms = now_ms.saturating_sub(lease.leased_at_ms);
+        let new_elapsed_ms = job
+            .elapsed_ms
+            .saturating_add(attempt_elapsed_ms)
+            .min(i64::MAX as u64);
+        let cumulative_cost = job
+            .cost_micro_usd
+            .saturating_add(result.cost_micro_usd.unwrap_or(0));
+        let stored_cost = cumulative_cost.min(i64::MAX as u64);
+        if cumulative_cost > budget.max_cost_micro_usd {
+            result.outcome = JobOutcome::Quota;
+            job.status = JobStatus::Failed;
+        } else {
+            job.status = match result.outcome {
+                JobOutcome::Passed => JobStatus::Completed,
+                JobOutcome::Failed => JobStatus::Failed,
+                _ if job.spec.publishes => JobStatus::Uncertain,
+                _ => JobStatus::Failed,
+            };
+        }
         tx.execute(
-            "UPDATE runner_jobs SET status = ?1, result = ?2, runner_id = NULL,
-                    leased_at_ms = NULL, expires_at_ms = NULL WHERE id = ?3",
+            "UPDATE runner_jobs SET status = ?1, result = ?2, elapsed_ms = ?3, cost_micro_usd = ?4,
+                    runner_id = NULL, leased_at_ms = NULL, expires_at_ms = NULL WHERE id = ?5",
             params![
                 wire::job_status(job.status),
                 wire::result(&result).to_string(),
+                sql_ms(new_elapsed_ms)?,
+                sql_ms(stored_cost)?,
                 claim.job_id
             ],
         )?;
         tx.commit()?;
+        job.elapsed_ms = new_elapsed_ms;
+        job.cost_micro_usd = stored_cost;
         job.result = Some(result);
         Ok(job)
     }
@@ -430,13 +497,54 @@ fn expire_timed_out_leases(conn: &Connection, now_ms: u64) -> Result<()> {
 }
 
 fn expire_leases(conn: &Connection, predicate: &str, args: impl rusqlite::Params) -> Result<()> {
-    let uncertain = wire::job_status(expired_job_status(true));
-    let queued = wire::job_status(expired_job_status(false));
-    conn.execute(
-        &format!("UPDATE runner_jobs SET status = CASE WHEN publishes THEN '{uncertain}' ELSE '{queued}' END,
-             runner_id = NULL, leased_at_ms = NULL, expires_at_ms = NULL WHERE status = 'leased' AND {predicate}"),
-        args,
-    )?;
+    let expired: Vec<RunnerJob> = {
+        let mut stmt = conn.prepare(&format!(
+            "{SELECT_JOBS} WHERE status = 'leased' AND {predicate}"
+        ))?;
+        stmt.query_map(args, read_job)?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let quota_result = wire::result(&JobResultSubmission {
+        outcome: JobOutcome::Quota,
+        artifacts: Vec::new(),
+        cost_micro_usd: None,
+    })
+    .to_string();
+    for job in expired {
+        let window_ms = job.lease.as_ref().map_or(0, |lease| {
+            lease.expires_at_ms.saturating_sub(lease.leased_at_ms)
+        });
+        let budget = job.spec.policy.effective.budget;
+        let new_elapsed_ms = job
+            .elapsed_ms
+            .saturating_add(window_ms)
+            .min(i64::MAX as u64);
+        let estimated_cost = estimated_lease_cost_micro_usd(window_ms, budget);
+        let new_cost_micro_usd = job
+            .cost_micro_usd
+            .saturating_add(estimated_cost)
+            .min(i64::MAX as u64);
+        let next_status = expired_job_status_for_budget(
+            job.spec.publishes,
+            job.current_fence,
+            new_elapsed_ms,
+            new_cost_micro_usd,
+            budget,
+        );
+        let result_json = (next_status == JobStatus::Failed).then_some(quota_result.as_str());
+        conn.execute(
+            "UPDATE runner_jobs SET status = ?1, result = ?2, elapsed_ms = ?3, cost_micro_usd = ?4,
+                    runner_id = NULL, leased_at_ms = NULL, expires_at_ms = NULL
+             WHERE id = ?5 AND status = 'leased'",
+            params![
+                wire::job_status(next_status),
+                result_json,
+                sql_ms(new_elapsed_ms)?,
+                sql_ms(new_cost_micro_usd)?,
+                job.spec.id
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -459,7 +567,7 @@ fn active_lease(
 }
 
 const SELECT_JOBS: &str = "SELECT id, repository, policy, publishes, protected_approved, status,
-    current_fence, runner_id, leased_at_ms, expires_at_ms, result FROM runner_jobs";
+    current_fence, runner_id, leased_at_ms, expires_at_ms, result, elapsed_ms, cost_micro_usd FROM runner_jobs";
 
 fn get_job(conn: &Connection, id: &str) -> Result<Option<RunnerJob>> {
     Ok(conn
@@ -509,6 +617,8 @@ fn read_job(row: &Row<'_>) -> rusqlite::Result<RunnerJob> {
             wire::parse_result(&serde_json::from_str(raw).ok()?)
         })?)
     };
+    let elapsed_ms = unsigned_integer(row, 11)?;
+    let cost_micro_usd = unsigned_integer(row, 12)?;
     Ok(RunnerJob {
         spec: JobSpec {
             id,
@@ -521,6 +631,8 @@ fn read_job(row: &Row<'_>) -> rusqlite::Result<RunnerJob> {
         },
         status: parse_text(row, 5, wire::parse_job_status)?,
         current_fence,
+        elapsed_ms,
+        cost_micro_usd,
         lease,
         result,
     })

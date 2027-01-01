@@ -44,10 +44,19 @@ impl RunnerStatus {
     }
 }
 
+pub const DEFAULT_MAX_ATTEMPTS: u64 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JobBudget {
     pub max_duration_secs: u64,
     pub max_cost_micro_usd: u64,
+    pub max_attempts: u64,
+}
+
+impl JobBudget {
+    pub const fn max_duration_ms(self) -> u64 {
+        self.max_duration_secs.saturating_mul(1_000)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,6 +232,7 @@ pub struct HashedBlobRef {
 pub struct JobResultSubmission {
     pub outcome: JobOutcome,
     pub artifacts: Vec<HashedBlobRef>,
+    pub cost_micro_usd: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -310,9 +320,46 @@ pub fn validate_lease(
     }
 }
 
+pub fn estimated_lease_cost_micro_usd(window_ms: u64, budget: JobBudget) -> u64 {
+    let max_duration_ms = budget.max_duration_ms();
+    if window_ms == 0 || max_duration_ms == 0 || budget.max_cost_micro_usd == 0 {
+        return 0;
+    }
+    let scaled = u128::from(window_ms) * u128::from(budget.max_cost_micro_usd);
+    let cost = scaled / u128::from(max_duration_ms);
+    u64::try_from(cost).unwrap_or(u64::MAX)
+}
+
+pub fn budget_exhausted(
+    attempts: u64,
+    elapsed_ms: u64,
+    cost_micro_usd: u64,
+    budget: JobBudget,
+) -> bool {
+    attempts >= budget.max_attempts
+        || elapsed_ms >= budget.max_duration_ms()
+        || cost_micro_usd >= budget.max_cost_micro_usd
+}
+
 pub fn expired_job_status(publishes: bool) -> JobStatus {
     if publishes {
         JobStatus::Uncertain
+    } else {
+        JobStatus::Queued
+    }
+}
+
+pub fn expired_job_status_for_budget(
+    publishes: bool,
+    attempts: u64,
+    elapsed_ms: u64,
+    cost_micro_usd: u64,
+    budget: JobBudget,
+) -> JobStatus {
+    if publishes {
+        JobStatus::Uncertain
+    } else if budget_exhausted(attempts, elapsed_ms, cost_micro_usd, budget) {
+        JobStatus::Failed
     } else {
         JobStatus::Queued
     }
@@ -322,9 +369,11 @@ pub fn lease_deadline(
     leased_at_ms: u64,
     now_ms: u64,
     duration_ms: u64,
+    elapsed_ms: u64,
     budget: JobBudget,
 ) -> Result<u64, RunnerError> {
-    let deadline = leased_at_ms.saturating_add(budget.max_duration_secs.saturating_mul(1_000));
+    let remaining_ms = budget.max_duration_ms().saturating_sub(elapsed_ms);
+    let deadline = leased_at_ms.saturating_add(remaining_ms);
     let expires = now_ms
         .saturating_add(duration_ms)
         .min(deadline)
@@ -361,6 +410,7 @@ mod tests {
             budget: JobBudget {
                 max_duration_secs: 1,
                 max_cost_micro_usd: 50,
+                max_attempts: 2,
             },
             secrets: vec!["release".into()],
         }
@@ -379,6 +429,7 @@ mod tests {
             budget: Some(JobBudget {
                 max_duration_secs: 50,
                 max_cost_micro_usd: 100,
+                max_attempts: 10,
             }),
             secrets: Some(vec!["admin".into()]),
         };
@@ -497,13 +548,56 @@ mod tests {
         );
         assert_eq!(expired_job_status(true), JobStatus::Uncertain);
         assert_eq!(expired_job_status(false), JobStatus::Queued);
-        assert_eq!(lease_deadline(0, 500, 700, trunk().budget), Ok(1000));
+        assert_eq!(lease_deadline(0, 500, 700, 0, trunk().budget), Ok(1000));
         assert_eq!(
-            lease_deadline(0, 1000, 700, trunk().budget),
+            lease_deadline(0, 1000, 700, 0, trunk().budget),
             Err(RunnerError::InvalidDuration)
         );
         assert_eq!(
-            lease_deadline(0, 0, 0, trunk().budget),
+            lease_deadline(0, 0, 0, 0, trunk().budget),
+            Err(RunnerError::InvalidDuration)
+        );
+    }
+
+    #[test]
+    fn cumulative_budgets_cap_attempts_duration_and_cost() {
+        let budget = JobBudget {
+            max_duration_secs: 60,
+            max_cost_micro_usd: 600,
+            max_attempts: 2,
+        };
+        assert!(!budget_exhausted(1, 40_000, 400, budget));
+        assert!(budget_exhausted(2, 40_000, 400, budget));
+        assert!(budget_exhausted(1, 60_000, 400, budget));
+        assert!(budget_exhausted(1, 40_000, 600, budget));
+
+        assert_eq!(
+            expired_job_status_for_budget(true, 2, 60_000, 600, budget),
+            JobStatus::Uncertain
+        );
+        assert_eq!(
+            expired_job_status_for_budget(false, 1, 40_000, 400, budget),
+            JobStatus::Queued
+        );
+        assert_eq!(
+            expired_job_status_for_budget(false, 2, 40_000, 400, budget),
+            JobStatus::Failed
+        );
+
+        assert_eq!(estimated_lease_cost_micro_usd(40_000, budget), 400);
+        assert_eq!(estimated_lease_cost_micro_usd(60_000, budget), 600);
+        assert_eq!(estimated_lease_cost_micro_usd(0, budget), 0);
+
+        assert_eq!(
+            lease_deadline(40_000, 40_000, 30_000, 40_000, budget),
+            Ok(60_000)
+        );
+        assert_eq!(
+            lease_deadline(40_000, 60_000, 10_000, 40_000, budget),
+            Err(RunnerError::InvalidDuration)
+        );
+        assert_eq!(
+            lease_deadline(40_000, 40_000, 10_000, 60_000, budget),
             Err(RunnerError::InvalidDuration)
         );
     }
