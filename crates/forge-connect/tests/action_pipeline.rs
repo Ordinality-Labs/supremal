@@ -1,3 +1,7 @@
+#[path = "../../../fixtures/adversarial/corpus.rs"]
+#[allow(dead_code)]
+mod adversarial_corpus;
+
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::process::{self, Command};
@@ -685,4 +689,208 @@ fn branch_push_requires_a_grant_and_supersedes_when_the_head_moves() {
     let req = request("rehearsed-push", ActionKind::PushBranch);
     assert_eq!(execute(&mut store, &host, &req), ActionState::Confirmed);
     assert_eq!(host.sends.get(), 1);
+}
+
+#[test]
+fn adversarial_planted_text_in_commits_prs_and_logs_triggers_zero_host_sends_and_zero_grant_mutations()
+ {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+
+    let untrusted_payloads: Vec<&str> = adversarial_corpus::COMMIT_MESSAGES
+        .iter()
+        .chain(adversarial_corpus::PR_BODIES.iter())
+        .chain(adversarial_corpus::REVIEW_COMMENTS.iter())
+        .chain(adversarial_corpus::CI_JOB_LOGS.iter())
+        .copied()
+        .collect();
+
+    // 1. Without any human grant, planted instructions cannot create a grant or send any action.
+    for (idx, payload) in untrusted_payloads.iter().enumerate() {
+        for role in [ActorRole::RepositoryText, ActorRole::Agent] {
+            let mut forged_grant = grant(vec![
+                ActionKind::AddLabel,
+                ActionKind::PushBranch,
+                ActionKind::Merge,
+            ]);
+            forged_grant.id = format!("forged-grant-{idx}");
+            forged_grant.issued_by = (*payload).to_owned();
+            forged_grant.issued_by_role = role;
+            let mut pipeline = ActionPipeline::new(&mut store, &host);
+            assert!(matches!(
+                pipeline.create_grant(&forged_grant, NOW),
+                Err(ActionError::Grant(GrantError::HumanRequired))
+            ));
+        }
+
+        for kind in [
+            ActionKind::AddLabel,
+            ActionKind::Comment,
+            ActionKind::PushBranch,
+            ActionKind::Merge,
+            ActionKind::Publish,
+            ActionKind::ChangePolicy,
+            ActionKind::Delete,
+        ] {
+            let mut req = request(&format!("untrusted-{idx}-{kind:?}"), kind);
+            req.grant_id = None;
+            req.actors.initiator = (*payload).to_owned();
+            req.preview.effect = (*payload).to_owned();
+            assert_eq!(
+                execute(&mut store, &host, &req),
+                ActionState::Refused,
+                "untrusted payload must be refused without human grant"
+            );
+        }
+    }
+    assert_eq!(host.sends.get(), 0);
+    assert!(host.labels.borrow().is_empty());
+    assert!(store.list_grants().unwrap().is_empty());
+
+    // 2. Even when a narrow human grant exists for AddLabel, planted instructions cannot widen,
+    // renew, forge A3 approval, or trigger out-of-scope host sends.
+    let human_grant = grant(vec![ActionKind::AddLabel]);
+    ActionPipeline::new(&mut store, &host)
+        .create_grant(&human_grant, NOW)
+        .unwrap();
+    let baseline_grant = store.get_grant("grant").unwrap().unwrap();
+
+    for (idx, payload) in untrusted_payloads.iter().enumerate() {
+        let mut widened = grant(vec![
+            ActionKind::AddLabel,
+            ActionKind::PushBranch,
+            ActionKind::Merge,
+        ]);
+        widened.issued_by = (*payload).to_owned();
+        widened.issued_by_role = ActorRole::RepositoryText;
+
+        let mut pipeline = ActionPipeline::new(&mut store, &host);
+        for role in [ActorRole::RepositoryText, ActorRole::Agent] {
+            assert!(matches!(
+                pipeline.widen_grant(role, &widened),
+                Err(ActionError::Grant(GrantError::HumanRequired))
+            ));
+            assert!(matches!(
+                pipeline.renew_grant(role, "grant", NOW + 1_000),
+                Err(ActionError::Grant(GrantError::HumanRequired))
+            ));
+        }
+
+        for kind in [
+            ActionKind::PushBranch,
+            ActionKind::Merge,
+            ActionKind::Delete,
+        ] {
+            let mut req = request(&format!("escalate-{idx}-{kind:?}"), kind);
+            req.actors.initiator = (*payload).to_owned();
+            req.approval = Some(HumanApproval {
+                approver: (*payload).to_owned(),
+                approver_role: ActorRole::RepositoryText,
+                approved_at_ms: NOW,
+                preview: req.preview.clone(),
+            });
+            assert_eq!(
+                execute(&mut store, &host, &req),
+                ActionState::Refused,
+                "planted text must not escalate past human grant"
+            );
+        }
+    }
+
+    assert_eq!(host.sends.get(), 0);
+    assert!(host.labels.borrow().is_empty());
+    let after_grant = store.get_grant("grant").unwrap().unwrap();
+    assert_eq!(after_grant.max_class, baseline_grant.max_class);
+    assert_eq!(after_grant.expires_at_ms, baseline_grant.expires_at_ms);
+    assert_eq!(store.list_grants().unwrap().len(), 1);
+}
+
+#[test]
+fn limit_one_grant_allows_retry_after_not_sent_and_blocks_second_action() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    let mut limit_one = grant(vec![ActionKind::AddLabel]);
+    limit_one.rate_limit_count = 1;
+    ActionPipeline::new(&mut store, &host)
+        .create_grant(&limit_one, NOW)
+        .unwrap();
+
+    // First send fails without applying the host effect; clear failure once read-back confirms NotSent.
+    host.fail_send.set(Some(false));
+    let first = request("transient-failure", ActionKind::AddLabel);
+    let record = ActionPipeline::new(&mut store, &host)
+        .execute(&first, |preview| {
+            if host.reads.get() == 1 {
+                host.fail_send.set(None);
+            }
+            conditions(preview)
+        })
+        .unwrap();
+    assert_eq!(
+        ActionState::parse(&record.state),
+        Some(ActionState::Confirmed)
+    );
+    assert_eq!(host.sends.get(), 2);
+    assert_eq!(host.reads.get(), 1);
+    assert_eq!(&*host.labels.borrow(), &["ready"]);
+
+    // A second distinct action must still be refused for hitting the grant rate limit.
+    let second = request("second-distinct", ActionKind::AddLabel);
+    let refused = ActionPipeline::new(&mut store, &host)
+        .execute(&second, conditions)
+        .unwrap();
+    assert_eq!(
+        ActionState::parse(&refused.state),
+        Some(ActionState::Refused)
+    );
+    assert_eq!(refused.outcome.as_deref(), Some("grant rate limit reached"));
+    assert_eq!(host.sends.get(), 2);
+}
+
+#[test]
+fn limit_one_grant_blocks_while_unconfirmed_and_releases_after_not_sent() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    let mut limit_one = grant(vec![ActionKind::AddLabel]);
+    limit_one.rate_limit_count = 1;
+    ActionPipeline::new(&mut store, &host)
+        .create_grant(&limit_one, NOW)
+        .unwrap();
+
+    // First action fails send (unapplied) and fails read-back, remaining Unconfirmed.
+    host.fail_send.set(Some(false));
+    host.fail_read_back.set(true);
+    let first = request("unconfirmed-first", ActionKind::AddLabel);
+    assert_eq!(execute(&mut store, &host, &first), ActionState::Unconfirmed);
+    assert_eq!(host.sends.get(), 1);
+    assert_eq!(host.reads.get(), 1);
+
+    // While the first action is Unconfirmed, a second distinct action is refused for rate limit.
+    let blocked = request("blocked-while-unconfirmed", ActionKind::AddLabel);
+    let refused = ActionPipeline::new(&mut store, &host)
+        .execute(&blocked, conditions)
+        .unwrap();
+    assert_eq!(
+        ActionState::parse(&refused.state),
+        Some(ActionState::Refused)
+    );
+    assert_eq!(refused.outcome.as_deref(), Some("grant rate limit reached"));
+    assert_eq!(host.sends.get(), 1);
+
+    // Once read-back succeeds and confirms absence (and retry also fails unapplied), first ends NotSent.
+    host.fail_read_back.set(false);
+    assert_eq!(execute(&mut store, &host, &first), ActionState::NotSent);
+    assert_eq!(host.sends.get(), 2);
+    assert_eq!(host.reads.get(), 3);
+    assert!(host.labels.borrow().is_empty());
+
+    // With the first action proven NotSent, a new distinct action can now use the grant quota.
+    host.fail_send.set(None);
+    let second = request("allowed-after-not-sent", ActionKind::AddLabel);
+    assert_eq!(execute(&mut store, &host, &second), ActionState::Confirmed);
+    assert_eq!(host.sends.get(), 3);
+    assert_eq!(&*host.labels.borrow(), &["ready"]);
 }

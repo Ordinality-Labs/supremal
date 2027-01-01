@@ -1055,10 +1055,9 @@ impl<'a, T: GitHubActionsTransport, P: TrunkPolicyResolver> GitHubActionsDispatc
             verify_required_checks_unchanged(&record.required_checks, &observed_names);
 
         let runner_verified = !jobs.is_empty()
-            && jobs.iter().any(|job| {
-                job.labels.iter().any(|l| l == &record.runner_label)
-                    || job.runner_name.as_deref() == Some(record.runner_label.as_str())
-            });
+            && jobs
+                .iter()
+                .all(|job| job_matches_runner_label(job, &record.runner_label));
 
         let observed_workflow_digest = self.transport.read_workflow_digest(
             &record.repository,
@@ -1106,17 +1105,10 @@ impl<'a, T: GitHubActionsTransport, P: TrunkPolicyResolver> GitHubActionsDispatc
                 Some(&record.trunk_commit_sha),
                 Some(&commit_obj),
             );
-            let env_label = job
-                .labels
-                .iter()
-                .find(|label| *label == &record.runner_label)
-                .cloned()
-                .or_else(|| job.runner_name.clone())
-                .unwrap_or_else(|| record.runner_label.clone());
             let result = candidate.bind(ReportedCheck {
                 name: Some(job.name.clone()),
                 workflow_digest: Some(record.trunk_workflow_digest.clone()),
-                environment: Some(env_label),
+                environment: observed_job_environment(job, &record.runner_label),
                 reporter: Some(GITHUB_ACTIONS_REPORTER.to_owned()),
                 reporter_trust: ReporterTrust::Trusted,
                 attempt: Some(latest_run.run_attempt),
@@ -1450,6 +1442,29 @@ fn find_dispatched_run<T: GitHubActionsTransport>(
                 && !baseline_run_ids.contains(&run.id)
         })
         .max_by_key(|run| (run.created_at_ms, run.id)))
+}
+
+fn job_matches_runner_label(job: &WorkflowJobSummary, expected_runner_label: &str) -> bool {
+    !expected_runner_label.trim().is_empty()
+        && (job.labels.iter().any(|l| l == expected_runner_label)
+            || job.runner_name.as_deref() == Some(expected_runner_label))
+}
+
+fn observed_job_environment(
+    job: &WorkflowJobSummary,
+    expected_runner_label: &str,
+) -> Option<String> {
+    job.labels
+        .iter()
+        .find(|label| *label == expected_runner_label && !label.trim().is_empty())
+        .or_else(|| job.labels.iter().find(|label| !label.trim().is_empty()))
+        .cloned()
+        .or_else(|| {
+            job.runner_name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .map(str::to_owned)
+        })
 }
 
 fn compute_run_usage(run: &WorkflowRunSummary, jobs: &[WorkflowJobSummary]) -> (u64, u64) {

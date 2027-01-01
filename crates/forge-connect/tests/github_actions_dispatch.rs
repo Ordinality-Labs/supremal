@@ -14,7 +14,7 @@ use forge_connect::github_actions::{
 };
 use forge_core::action::{ActionActors, ActionClass, ActionKind, ActionState, ActorRole, Grant};
 use forge_core::budget::{Credit, Limits, Period, Scope};
-use forge_core::ci_evidence::CheckBinding;
+use forge_core::ci_evidence::{CheckBinding, ReporterTrust};
 use forge_core::routing::{
     Destination, HardLimitViolation, JobRequirements, Network, RunnerDestination, TrustClass,
 };
@@ -582,8 +582,8 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
                 name: "Gitleaks secret scan".into(),
                 status: "completed".into(),
                 conclusion: Some("success".into()),
-                runner_name: Some("GitHub Actions 4".into()),
-                labels: vec!["ubuntu-latest".into()],
+                runner_name: Some("ord-local-02".into()),
+                labels: vec!["self-hosted".into(), "ord-local".into()],
                 started_at_ms: Some(NOW + 5_000),
                 completed_at_ms: Some(NOW + 25_000),
             },
@@ -592,8 +592,8 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
                 name: "Privacy & hygiene guard".into(),
                 status: "completed".into(),
                 conclusion: Some("success".into()),
-                runner_name: Some("GitHub Actions 7".into()),
-                labels: vec!["ubuntu-latest".into()],
+                runner_name: Some("ord-local-03".into()),
+                labels: vec!["self-hosted".into(), "ord-local".into()],
                 started_at_ms: Some(NOW + 5_000),
                 completed_at_ms: Some(NOW + 20_000),
             },
@@ -653,16 +653,23 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
         .unwrap();
     assert_eq!(stored.len(), 3);
 
-    let expected_linux = CheckBinding {
-        tree: Some(TREE_SHA.into()),
-        commit: Some(HEAD_SHA.into()),
-        base: Some(BASE_SHA.into()),
-        check: Some("check (linux)".into()),
-        workflow_digest: Some(WORKFLOW_DIGEST.into()),
-        environment: Some("ord-local".into()),
-        reporter: Some(GITHUB_ACTIONS_REPORTER.into()),
-    };
-    assert!(stored[0].compare(&expected_linux).satisfies());
+    for (result, check_name) in stored.iter().zip([
+        "check (linux)",
+        "Gitleaks secret scan",
+        "Privacy & hygiene guard",
+    ]) {
+        let expected = CheckBinding {
+            tree: Some(TREE_SHA.into()),
+            commit: Some(HEAD_SHA.into()),
+            base: Some(BASE_SHA.into()),
+            check: Some(check_name.into()),
+            workflow_digest: Some(WORKFLOW_DIGEST.into()),
+            environment: Some("ord-local".into()),
+            reporter: Some(GITHUB_ACTIONS_REPORTER.into()),
+        };
+        assert_eq!(result.reporter_trust, ReporterTrust::Trusted);
+        assert!(result.compare(&expected).satisfies());
+    }
 }
 
 #[test]
@@ -1317,7 +1324,7 @@ fn follow_and_bind_fails_closed_when_required_check_is_missing() {
             status: "completed".into(),
             conclusion: Some("success".into()),
             runner_name: Some("ord-local-01".into()),
-            labels: vec!["ord-local".into()],
+            labels: vec!["self-hosted".into(), "ord-local".into()],
             started_at_ms: Some(NOW + 1_000),
             completed_at_ms: Some(NOW + 61_000),
         }],
@@ -1538,4 +1545,324 @@ fn follow_and_bind_fails_closed_when_workflow_digest_differs_from_trunk() {
         .unwrap()
         .unwrap();
     assert_eq!(record.status, "audit_failed");
+}
+
+#[test]
+fn follow_and_bind_rejects_partial_runner_mismatch_across_jobs() {
+    let mut temp = TempStore::new("partial-runner-mismatch");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9502)));
+    transport.set_run_progression(
+        9502,
+        vec![WorkflowRunSummary {
+            id: 9502,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 5_000),
+            updated_at_ms: Some(NOW + 95_000),
+        }],
+    );
+    transport.set_jobs(
+        9502,
+        vec![
+            WorkflowJobSummary {
+                id: 701,
+                name: "check (linux)".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                runner_name: Some("ord-local-01".into()),
+                labels: vec!["self-hosted".into(), "ord-local".into()],
+                started_at_ms: Some(NOW + 5_000),
+                completed_at_ms: Some(NOW + 95_000),
+            },
+            WorkflowJobSummary {
+                id: 702,
+                name: "Gitleaks secret scan".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                runner_name: Some("GitHub Actions 4".into()),
+                labels: vec!["ubuntu-latest".into()],
+                started_at_ms: Some(NOW + 5_000),
+                completed_at_ms: Some(NOW + 25_000),
+            },
+        ],
+    );
+
+    let mut resolver = StaticTrunkPolicyResolver::default_trusted();
+    resolver.policy.required_checks = vec!["check (linux)".into(), "Gitleaks secret scan".into()];
+    let req = sample_request("dispatch-partial-mismatch", Some("grant-dispatch"));
+
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
+        dispatcher.dispatch(&req).unwrap();
+        let err = dispatcher
+            .follow_and_bind("dispatch-partial-mismatch", 2, NOW + 100_000)
+            .unwrap_err();
+        match err {
+            DispatchError::AuditFailed {
+                required_checks,
+                runner_verified,
+                ..
+            } => {
+                assert!(required_checks.unchanged);
+                assert!(!runner_verified);
+            }
+            other => panic!("expected AuditFailed, got {other:?}"),
+        }
+    }
+
+    let stored = temp
+        .store
+        .list_ci_results(CiScope {
+            provider: "github",
+            instance: "github.com",
+            repository: REPO,
+        })
+        .unwrap();
+    assert!(stored.is_empty());
+
+    let record = temp
+        .store
+        .get_dispatched_run("dispatch-partial-mismatch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, "audit_failed");
+    assert_eq!(record.duration_secs, 90 + 20);
+    assert_eq!(record.minutes_used, 2 + 1);
+}
+
+#[test]
+fn follow_and_bind_fails_closed_when_job_runner_metadata_missing() {
+    let mut temp = TempStore::new("missing-runner-metadata");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9503)));
+    transport.set_run_progression(
+        9503,
+        vec![WorkflowRunSummary {
+            id: 9503,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 1_000),
+            updated_at_ms: Some(NOW + 31_000),
+        }],
+    );
+    transport.set_jobs(
+        9503,
+        vec![WorkflowJobSummary {
+            id: 801,
+            name: "check (linux)".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            runner_name: None,
+            labels: Vec::new(),
+            started_at_ms: Some(NOW + 1_000),
+            completed_at_ms: Some(NOW + 31_000),
+        }],
+    );
+
+    let resolver = StaticTrunkPolicyResolver::default_trusted();
+    let req = sample_request("dispatch-no-runner-meta", Some("grant-dispatch"));
+
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
+        dispatcher.dispatch(&req).unwrap();
+        let err = dispatcher
+            .follow_and_bind("dispatch-no-runner-meta", 2, NOW + 40_000)
+            .unwrap_err();
+        match err {
+            DispatchError::AuditFailed {
+                required_checks,
+                runner_verified,
+                ..
+            } => {
+                assert!(required_checks.unchanged);
+                assert!(!runner_verified);
+            }
+            other => panic!("expected AuditFailed, got {other:?}"),
+        }
+    }
+
+    let stored = temp
+        .store
+        .list_ci_results(CiScope {
+            provider: "github",
+            instance: "github.com",
+            repository: REPO,
+        })
+        .unwrap();
+    assert!(stored.is_empty());
+
+    let record = temp
+        .store
+        .get_dispatched_run("dispatch-no-runner-meta")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, "audit_failed");
+}
+
+#[test]
+fn follow_and_bind_handles_empty_job_list_without_trusted_evidence() {
+    let mut temp = TempStore::new("empty-jobs");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9504)));
+    transport.set_run_progression(
+        9504,
+        vec![WorkflowRunSummary {
+            id: 9504,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 1_000),
+            updated_at_ms: Some(NOW + 11_000),
+        }],
+    );
+    transport.set_jobs(9504, Vec::new());
+
+    let mut resolver = StaticTrunkPolicyResolver::default_trusted();
+    resolver.policy.required_checks = Vec::new();
+    let req = sample_request("dispatch-empty-jobs", Some("grant-dispatch"));
+
+    {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
+        dispatcher.dispatch(&req).unwrap();
+        let err = dispatcher
+            .follow_and_bind("dispatch-empty-jobs", 2, NOW + 20_000)
+            .unwrap_err();
+        match err {
+            DispatchError::AuditFailed {
+                runner_verified, ..
+            } => {
+                assert!(!runner_verified);
+            }
+            other => panic!("expected AuditFailed, got {other:?}"),
+        }
+    }
+
+    let stored = temp
+        .store
+        .list_ci_results(CiScope {
+            provider: "github",
+            instance: "github.com",
+            repository: REPO,
+        })
+        .unwrap();
+    assert!(stored.is_empty());
+
+    let record = temp
+        .store
+        .get_dispatched_run("dispatch-empty-jobs")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, "audit_failed");
+}
+
+#[test]
+fn follow_and_bind_accepts_runner_name_match_when_labels_empty() {
+    let mut temp = TempStore::new("runner-name-match");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9505)));
+    transport.set_run_progression(
+        9505,
+        vec![WorkflowRunSummary {
+            id: 9505,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 1_000),
+            updated_at_ms: Some(NOW + 61_000),
+        }],
+    );
+    transport.set_jobs(
+        9505,
+        vec![WorkflowJobSummary {
+            id: 901,
+            name: "check (linux)".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            runner_name: Some("ord-local".into()),
+            labels: Vec::new(),
+            started_at_ms: Some(NOW + 1_000),
+            completed_at_ms: Some(NOW + 61_000),
+        }],
+    );
+
+    let resolver = StaticTrunkPolicyResolver::default_trusted();
+    let req = sample_request("dispatch-runner-name", Some("grant-dispatch"));
+
+    let followed = {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport, &resolver);
+        dispatcher.dispatch(&req).unwrap();
+        dispatcher
+            .follow_and_bind("dispatch-runner-name", 2, NOW + 70_000)
+            .unwrap()
+    };
+
+    assert!(followed.runner_verified);
+    assert!(followed.required_checks.unchanged);
+    assert_eq!(followed.bound_results.len(), 1);
+
+    let stored = temp
+        .store
+        .list_ci_results(CiScope {
+            provider: "github",
+            instance: "github.com",
+            repository: REPO,
+        })
+        .unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].reporter_trust, ReporterTrust::Trusted);
+    assert_eq!(
+        stored[0].binding.workflow_digest.as_deref(),
+        Some(WORKFLOW_DIGEST)
+    );
+    assert_eq!(stored[0].binding.environment.as_deref(), Some("ord-local"));
+
+    let expected = CheckBinding {
+        tree: Some(TREE_SHA.into()),
+        commit: Some(HEAD_SHA.into()),
+        base: Some(BASE_SHA.into()),
+        check: Some("check (linux)".into()),
+        workflow_digest: Some(WORKFLOW_DIGEST.into()),
+        environment: Some("ord-local".into()),
+        reporter: Some(GITHUB_ACTIONS_REPORTER.into()),
+    };
+    assert!(stored[0].compare(&expected).satisfies());
 }

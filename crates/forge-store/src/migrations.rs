@@ -954,7 +954,7 @@ mod tests {
         assert_eq!(reader.schema_version().unwrap(), CI_EVIDENCE_SCHEMA_VERSION);
         drop(reader);
 
-        let store = crate::SqliteStore::open(&db).unwrap();
+        let store = crate::SqliteStore::open_for_test(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert_eq!(
             store
@@ -996,7 +996,7 @@ mod tests {
             .into_encoded_bytes();
         legacy.push(0);
         legacy.extend(account.to_string().bytes());
-        let store = crate::SqliteStore::open(&db).unwrap();
+        let store = crate::SqliteStore::open_for_test(&db).unwrap();
         assert_eq!(
             store.account_credential_key(&account).unwrap(),
             Some(sha256_hex(&legacy))
@@ -1022,7 +1022,7 @@ mod tests {
             )
             .unwrap();
         drop(connection);
-        let store = crate::SqliteStore::open(&db).unwrap();
+        let store = crate::SqliteStore::open_for_test(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert!(backup_path_for(&db, 7).exists());
         assert!(backup_path_for(&db, 6).exists());
@@ -1059,7 +1059,7 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let store = crate::SqliteStore::open(&db).unwrap();
+        let store = crate::SqliteStore::open_for_test(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert!(backup_path_for(&db, 11).exists());
         assert!(store.credential_refs().unwrap().is_empty());
@@ -1091,7 +1091,7 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let store = crate::SqliteStore::open(&db).unwrap();
+        let store = crate::SqliteStore::open_for_test(&db).unwrap();
         assert!(store.is_automation_stopped().unwrap());
         assert_eq!(store.automation_generation().unwrap(), 3);
         assert!(backup_path_for(&db, 7).exists());
@@ -1180,7 +1180,7 @@ mod tests {
         assert_eq!(reader.queue_pause_warnings().unwrap().len(), 1);
         drop(reader);
 
-        let store = crate::SqliteStore::open(&db).unwrap();
+        let store = crate::SqliteStore::open_for_test(&db).unwrap();
         let pause = store.queue_pause("owner/repo").unwrap().unwrap();
         assert_eq!(pause.host_paused_at.as_deref(), Some("host timestamp"));
         assert_eq!(pause.deadline_ms, 123);
@@ -1200,7 +1200,7 @@ mod tests {
         conn.execute_batch("INSERT INTO rehearsal_cache VALUES ('pair', 'left', 'right', 'attrs', 1, 'tree', '[]', 0);").unwrap();
         drop(conn);
 
-        let store = crate::SqliteStore::open(&db).unwrap();
+        let store = crate::SqliteStore::open_for_test(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert!(store.list_grants().unwrap().is_empty());
         let backup = Connection::open(backup_path_for(&db, 3)).unwrap();
@@ -1222,7 +1222,7 @@ mod tests {
     #[test]
     fn migration_eighteen_preserves_prior_evidence_and_backs_up_v17() {
         let db = crate::tests::temp_db("migration-runner");
-        let store = crate::SqliteStore::open(&db).unwrap();
+        let store = crate::SqliteStore::open_for_test(&db).unwrap();
         store
             .conn
             .execute_batch(
@@ -1254,7 +1254,7 @@ mod tests {
             .unwrap();
         drop(store);
 
-        let store = crate::SqliteStore::open(&db).unwrap();
+        let store = crate::SqliteStore::open_for_test(&db).unwrap();
         let backup = Connection::open(backup_path_for(&db, BUDGET_SCHEMA_VERSION)).unwrap();
         assert_eq!(read_user_version(&backup).unwrap(), BUDGET_SCHEMA_VERSION);
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
@@ -1310,7 +1310,7 @@ mod tests {
         ).unwrap();
         drop(conn);
 
-        let store = crate::SqliteStore::open(&db).unwrap();
+        let store = crate::SqliteStore::open_for_test(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert_eq!(store.get_grant("grant").unwrap().unwrap().actor, "agent");
         assert!(
@@ -1334,7 +1334,7 @@ mod tests {
             .execute_batch("INSERT INTO view_meta VALUES (1, 7, 0);")
             .unwrap();
         drop(connection);
-        let store = crate::SqliteStore::open(&db).unwrap();
+        let store = crate::SqliteStore::open_for_test(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         let backup = Connection::open(backup_path_for(&db, 1)).unwrap();
         assert_eq!(read_user_version(&backup).unwrap(), 1);

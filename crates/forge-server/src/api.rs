@@ -325,7 +325,7 @@ fn reply(
         Landing => views::landing_report(),
         OpenApi => openapi_document(),
         Claims => {
-            let store = SqliteStore::open_claims(&state.db).map_err(Fault::store)?;
+            let store = SqliteStore::open_claims_readonly(&state.db).map_err(Fault::store)?;
             let items = store.list_claims(claims::now_ms()).map_err(Fault::store)?;
             let items = items
                 .into_iter()

@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn failed_pause_update_rolls_back_action_confirmation() {
         let db = crate::tests::temp_db("atomic-pause");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         let reason = store
             .record_queue_pause("owner/repo", "incident", 40)
             .unwrap();

@@ -397,7 +397,7 @@ mod tests {
     #[test]
     fn policy_and_every_reuse_are_durable_and_a_failed_audit_blocks_reuse() {
         let db = crate::tests::temp_db("result-reuse");
-        let store = SqliteStore::open(&db).unwrap();
+        let store = SqliteStore::open_for_test(&db).unwrap();
         let declaration = parse_declaration(&json!({
             "check_name": "lint", "class": "composable", "paths": ["src/lib.rs"],
         }))
@@ -461,7 +461,7 @@ mod tests {
         assert_eq!(reader.result_reuse_log(None).unwrap(), entries);
         drop(reader);
 
-        let store = SqliteStore::open(&db).unwrap();
+        let store = SqliteStore::open_for_test(&db).unwrap();
         let new_history = [result.clone(), pass("c")];
         store
             .save_check_input_declaration(&declaration, &new_history)
