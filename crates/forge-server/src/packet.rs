@@ -24,7 +24,7 @@ pub(crate) const MCP_INPUT_SCHEMA: &str = concat!(
     r#""ord_repair_package":{"type":["object","string"]},"max_log_bytes":{"type":"integer","minimum":0},"#,
     r#""limits":{"type":"object","properties":{"max_attempts":{"type":"integer","minimum":0},"#,
     r#""max_time_secs":{"type":"integer","minimum":0},"max_concurrent_repairs":{"type":"integer","minimum":0}}},"#,
-    r#""repository_text":{"type":"string"},"pr_body":{"type":"string"},"branch_name":{"type":"string"},"change_text":{"type":"string"}}}"#,
+    r#""repository_text":{"type":"string"},"pr_body":{"type":"string"},"branch_name":{"type":"string"},"change_text":{"type":"string"},"commit_message":{"type":"string"}}}"#,
 );
 
 #[derive(Debug)]
@@ -207,6 +207,9 @@ fn packet_input(
     }
     if args.contains_key("change_text") {
         input.change_text = string(args, "change_text")?;
+    }
+    if args.contains_key("commit_message") {
+        input.commit_message = string(args, "commit_message")?;
     }
     let package = match args.get("ord_repair_package") {
         None | Some(Json::Null) => None,
@@ -524,6 +527,9 @@ fn merge_fallback(primary: &mut PacketInput, fallback: PacketInput) {
     }
     if primary.change_text.is_none() {
         primary.change_text = fallback.change_text;
+    }
+    if primary.commit_message.is_none() {
+        primary.commit_message = fallback.commit_message;
     }
 }
 
