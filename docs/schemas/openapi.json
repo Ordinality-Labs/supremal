@@ -209,10 +209,23 @@
           "ok": { "const": false },
           "error": {
             "type": "object",
-            "required": ["code", "message", "status", "retryable"],
+            "required": [
+              "code",
+              "message",
+              "cause",
+              "source",
+              "observed_at_ms",
+              "next_step",
+              "status",
+              "retryable"
+            ],
             "properties": {
               "code": { "type": "string" },
               "message": { "type": "string" },
+              "cause": { "type": "string", "minLength": 1 },
+              "source": { "type": "string", "minLength": 1 },
+              "observed_at_ms": { "type": "integer" },
+              "next_step": { "type": "string", "minLength": 1 },
               "status": { "type": "integer" },
               "retryable": { "type": "boolean" }
             }

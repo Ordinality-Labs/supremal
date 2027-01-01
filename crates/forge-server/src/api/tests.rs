@@ -257,6 +257,18 @@ fn enforces_token_host_and_browser_origin_without_cors() {
             assert_eq!(body["error"]["retryable"], false);
             assert!(body["error"]["message"].is_string());
             assert!(body["error"]["code"].is_string());
+            assert!(
+                body["error"]["cause"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            assert_eq!(body["error"]["source"], "http_auth");
+            assert!(body["error"]["observed_at_ms"].is_i64());
+            assert!(
+                body["error"]["next_step"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
         }
     }
 }
@@ -268,6 +280,28 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
     let spec: Value =
         serde_json::from_str(include_str!("../../../../docs/schemas/openapi.json")).unwrap();
     assert_eq!(spec["openapi"], "3.1.0");
+    let required_error_fields: Vec<&str> =
+        spec["components"]["schemas"]["Error"]["properties"]["error"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| field.as_str().unwrap())
+            .collect();
+    for field in [
+        "code",
+        "message",
+        "cause",
+        "source",
+        "observed_at_ms",
+        "next_step",
+        "status",
+        "retryable",
+    ] {
+        assert!(
+            required_error_fields.contains(&field),
+            "missing required Error field {field}"
+        );
+    }
     assert_eq!(get(&server, "/api/v1/openapi.json"), spec);
     for (path, path_item) in spec["paths"].as_object().unwrap() {
         for method in path_item.as_object().unwrap().keys() {
@@ -353,24 +387,37 @@ fn hosted_repository_lifecycle_and_private_lookup() {
             claims::now_ms(),
         )
         .unwrap();
-    let missing = call("GET", "/v1/repos/alice/missing", "alice", None);
+    let normalize_error = |(status, mut value): (u16, Value)| {
+        assert!(value["error"]["observed_at_ms"].is_i64());
+        value["error"]["observed_at_ms"] = json!(0);
+        (status, value)
+    };
+    let missing = normalize_error(call("GET", "/v1/repos/alice/missing", "alice", None));
     assert_eq!(missing.0, 404);
-    assert_eq!(call("GET", "/v1/repos/alice/Alpha", "alice", None), missing);
     assert_eq!(
-        call("GET", "/v1/repos/alice/Alpha?actor=alice", "alice", None),
+        normalize_error(call("GET", "/v1/repos/alice/Alpha", "alice", None)),
         missing
     );
     assert_eq!(
-        call("POST", "/v1/repos/alice/Alpha/archive", "alice", None),
+        normalize_error(call(
+            "GET",
+            "/v1/repos/alice/Alpha?actor=alice",
+            "alice",
+            None
+        )),
         missing
     );
     assert_eq!(
-        call(
+        normalize_error(call("POST", "/v1/repos/alice/Alpha/archive", "alice", None)),
+        missing
+    );
+    assert_eq!(
+        normalize_error(call(
             "POST",
             "/v1/repos",
             "alice",
             Some(json!({"owner":"alice", "name":"Other"}))
-        ),
+        )),
         missing
     );
     let (status, created) = call("POST", "/v1/repos", "alice", Some(json!({"name":"Alpha"})));
@@ -387,7 +434,10 @@ fn hosted_repository_lifecycle_and_private_lookup() {
         .0,
         200
     );
-    assert_eq!(call("GET", "/v1/repos/alice/Alpha", "bob", None), missing);
+    assert_eq!(
+        normalize_error(call("GET", "/v1/repos/alice/Alpha", "bob", None)),
+        missing
+    );
     let (_, alias) = call("GET", "/v1/repos/local/Alpha?actor=alice", "bob", None);
     assert_eq!(alias["data"]["redirected_from"], "Alpha");
     for (action, state) in [("archive", "archived"), ("unarchive", "active")] {
@@ -814,7 +864,458 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     let fault: Value = serde_json::from_str(&exhausted.2).unwrap();
     assert_eq!(fault["error"]["code"], "action_attempts_exhausted");
     assert_eq!(fault["error"]["retryable"], false);
+    assert_eq!(fault["error"]["source"], "action_pipeline");
+    assert!(
+        fault["error"]["cause"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        fault["error"]["next_step"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(fault["error"]["observed_at_ms"].is_i64());
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+fn assert_enriched_fault(body: &Value, expected_status: u16, expected_code: &str, source: &str) {
+    assert_eq!(body["schema"], SCHEMA);
+    assert_eq!(body["ok"], false);
+    let error = &body["error"];
+    assert_eq!(error["status"], expected_status);
+    assert_eq!(error["code"], expected_code);
+    assert_eq!(error["source"], source);
+    assert!(error["message"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(error["cause"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(error["next_step"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(error["observed_at_ms"].is_i64());
+}
+
+#[test]
+fn store_errors_surface_schema_too_new_and_writer_locked_over_http() {
+    use std::io::{Seek, SeekFrom};
+
+    let db = Database::new();
+    let server = db.bind();
+
+    // WriterLocked: hold an open writer lock while POST /api/v1/reviews/drafts tries to write.
+    let writer = SqliteStore::open(&db.0).unwrap();
+    let draft = json!({
+        "id": "draft-1", "provider": "github", "instance": "github.com", "account": "alice",
+        "repository": "owner/repo", "change": "42", "revision": "abc", "body": "local note"
+    })
+    .to_string();
+    let (status, _, body) = request(
+        &server,
+        &format!(
+            "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{draft}",
+            head(&server, "POST", "/api/v1/reviews/drafts"),
+            draft.len(),
+        ),
+    );
+    assert_eq!(status, 503, "{body}");
+    let locked: Value = serde_json::from_str(&body).unwrap();
+    assert_enriched_fault(&locked, 503, "writer_locked", "local_store");
+    assert_eq!(locked["error"]["retryable"], true);
+    assert!(
+        locked["error"]["cause"]
+            .as_str()
+            .unwrap()
+            .contains("only one writer")
+    );
+    drop(writer);
+
+    // SchemaTooNew: bump SQLite header user_version (offset 60) to 99 and query GET /api/v1/actions.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&db.0)
+        .unwrap();
+    file.seek(SeekFrom::Start(60)).unwrap();
+    file.write_all(&99u32.to_be_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    let (status, _, body) = request(
+        &server,
+        &format!("{}\r\n", head(&server, "GET", "/api/v1/actions")),
+    );
+    assert_eq!(status, 503, "{body}");
+    let too_new: Value = serde_json::from_str(&body).unwrap();
+    assert_enriched_fault(&too_new, 503, "schema_too_new", "local_store");
+    assert_eq!(too_new["error"]["retryable"], false);
+    let cause = too_new["error"]["cause"].as_str().unwrap();
+    assert!(
+        cause.contains("99"),
+        "cause should name found version: {cause}"
+    );
+    assert!(
+        cause.contains(&forge_store::CURRENT_SCHEMA_VERSION.to_string()),
+        "cause should name supported version: {cause}"
+    );
+    assert!(
+        too_new["error"]["next_step"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("upgrade supremal")
+    );
+}
+
+#[test]
+fn action_denials_outcomes_and_malformed_review_drafts_surface_diagnostics() {
+    let db = Database::new();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(actions::Actions::new(
+            ActionIdentity {
+                actor: "bot".into(),
+                account: "login".into(),
+            },
+            Box::new(Mock(Arc::clone(&sends))),
+        )),
+    )
+    .unwrap();
+
+    // Malformed POST /api/v1/reviews/drafts preserves parser error and review_draft source.
+    let bad_draft = json!({"id": "draft-only"}).to_string();
+    let (status, _, body) = request(
+        &server,
+        &format!(
+            "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_draft}",
+            head(&server, "POST", "/api/v1/reviews/drafts"),
+            bad_draft.len(),
+        ),
+    );
+    assert_eq!(status, 400, "{body}");
+    let draft_fault: Value = serde_json::from_str(&body).unwrap();
+    assert_enriched_fault(&draft_fault, 400, "invalid_request", "review_draft");
+    assert!(
+        draft_fault["error"]["cause"]
+            .as_str()
+            .unwrap()
+            .contains("invalid review record")
+    );
+
+    let post_action = |key: &str, body: &Value| {
+        let body = body.to_string();
+        request(
+            &server,
+            &format!(
+                "{}Idempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                head(&server, "POST", "/api/v1/actions"),
+                body.len()
+            ),
+        )
+    };
+
+    // ActionDenial::Grant -> 403 action_refused with ActionRecord.updated_at_ms and grant next_step.
+    let no_grant_input = json!({
+        "kind": "add_label",
+        "repository": "org/repo",
+        "subject": "pull/42",
+        "expected_revision": "head",
+        "label": "ready"
+    });
+    let refused_resp = post_action("grant-denied", &no_grant_input);
+    assert_eq!(refused_resp.0, 403, "{}", refused_resp.2);
+    let refused: Value = serde_json::from_str(&refused_resp.2).unwrap();
+    assert_enriched_fault(&refused, 403, "action_refused", "action_pipeline");
+    assert_eq!(
+        refused["error"]["cause"],
+        forge_core::action::ActionDenial::Grant.reason()
+    );
+    assert!(
+        refused["error"]["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("grant")
+    );
+    // Replay is byte-identical because observed_at_ms comes from ActionRecord.updated_at_ms.
+    assert_eq!(post_action("grant-denied", &no_grant_input), refused_resp);
+
+    // Issue a valid grant so we can test ActionDenial::Revision and Confirmed outcomes.
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    forge_connect::action::ActionPipeline::new(&mut store, &Mock(Arc::clone(&sends)))
+        .create_grant(
+            &Grant {
+                id: "grant-1".into(),
+                actor: "bot".into(),
+                repository: "org/repo".into(),
+                max_class: ActionClass::A1,
+                kinds: vec![ActionKind::AddLabel],
+                expires_at_ms: i64::MAX,
+                rate_limit_count: 10,
+                rate_limit_window_ms: 60000,
+                issued_by: "alice".into(),
+                issued_by_role: ActorRole::Human,
+            },
+            claims::now_ms(),
+        )
+        .unwrap();
+    drop(store);
+
+    // ActionDenial::Revision -> 403 action_superseded with revision cause and refresh next_step.
+    let stale_input = json!({
+        "kind": "add_label",
+        "repository": "org/repo",
+        "subject": "pull/42",
+        "expected_revision": "stale-sha",
+        "label": "ready",
+        "grant_id": "grant-1"
+    });
+    let superseded_resp = post_action("revision-stale", &stale_input);
+    assert_eq!(superseded_resp.0, 403, "{}", superseded_resp.2);
+    let superseded: Value = serde_json::from_str(&superseded_resp.2).unwrap();
+    assert_enriched_fault(&superseded, 403, "action_superseded", "action_pipeline");
+    assert_eq!(
+        superseded["error"]["cause"],
+        forge_core::action::ActionDenial::Revision.reason()
+    );
+    assert!(
+        superseded["error"]["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("revision")
+    );
+    assert_eq!(post_action("revision-stale", &stale_input), superseded_resp);
+
+    // Confirmed action -> 200 with outcome exposed in GET /api/v1/actions.
+    let ok_input = json!({
+        "kind": "add_label",
+        "repository": "org/repo",
+        "subject": "pull/42",
+        "expected_revision": "head",
+        "label": "ready",
+        "grant_id": "grant-1"
+    });
+    let confirmed_resp = post_action("ok-action", &ok_input);
+    assert_eq!(confirmed_resp.0, 200, "{}", confirmed_resp.2);
+
+    // Verify GET /api/v1/actions exposes redacted outcome for confirmed, refused, and superseded actions.
+    let listed = get(&server, "/api/v1/actions");
+    let items = listed["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let by_state = |state: &str| {
+        items
+            .iter()
+            .find(|item| item["state"] == state)
+            .unwrap_or_else(|| panic!("missing action in state {state}: {items:?}"))
+    };
+    assert_eq!(by_state("confirmed")["outcome"], "confirmed");
+    assert_eq!(
+        by_state("refused")["outcome"],
+        forge_core::action::ActionDenial::Grant.reason()
+    );
+    assert_eq!(
+        by_state("refused")["updated_at_ms"],
+        refused["error"]["observed_at_ms"]
+    );
+    assert_eq!(
+        by_state("superseded")["outcome"],
+        forge_core::action::ActionDenial::Revision.reason()
+    );
+    assert_eq!(
+        by_state("superseded")["updated_at_ms"],
+        superseded["error"]["observed_at_ms"]
+    );
+}
+
+#[test]
+fn typed_error_mappers_cover_all_variants_and_redact_secrets() {
+    use forge_connect::action::ActionError;
+    use forge_core::action::{ActionDenial, GrantError};
+    use forge_store::StoreError;
+    use forge_store::roles::{Guarantee, StorageRole};
+
+    let secret = concat!("ghp_", "faultTestCredential0123456789abcdef");
+
+    // All 11 StoreError variants.
+    let store_cases = [
+        (
+            StoreError::AutomationStopped,
+            403,
+            "automation_stopped",
+            false,
+        ),
+        (StoreError::DispatchBusy, 503, "dispatch_busy", true),
+        (
+            StoreError::WriterLocked {
+                path: PathBuf::from("/tmp/supremal.db.lock"),
+            },
+            503,
+            "writer_locked",
+            true,
+        ),
+        (
+            StoreError::SchemaTooNew {
+                found: 99,
+                supported: 10,
+            },
+            503,
+            "schema_too_new",
+            false,
+        ),
+        (
+            StoreError::DiskFull {
+                message: format!("disk full near {secret}"),
+            },
+            503,
+            "disk_full",
+            false,
+        ),
+        (
+            StoreError::Migration {
+                version: 7,
+                message: "bad column".into(),
+            },
+            503,
+            "store_migration_failed",
+            false,
+        ),
+        (
+            StoreError::InvalidInput("bad field".into()),
+            400,
+            "invalid_request",
+            false,
+        ),
+        (
+            StoreError::Io(io::Error::other("disk offline")),
+            503,
+            "store_io_error",
+            true,
+        ),
+        (
+            StoreError::Backend {
+                backend: "sqlite".into(),
+                message: "corrupt page".into(),
+            },
+            503,
+            "store_unavailable",
+            true,
+        ),
+        (
+            StoreError::MissingGuarantee {
+                role: StorageRole::Records,
+                backend: "memory".into(),
+                guarantee: Guarantee::AtomicMultiRecordCommit,
+            },
+            503,
+            "missing_storage_guarantee",
+            false,
+        ),
+        (
+            StoreError::UnknownBackend {
+                role: StorageRole::Records,
+                backend: "bogus".into(),
+            },
+            503,
+            "unknown_storage_backend",
+            false,
+        ),
+    ];
+    for (err, status, code, retryable) in store_cases {
+        let json = Fault::store(err).json();
+        assert_enriched_fault(&json, status, code, "local_store");
+        assert_eq!(json["error"]["retryable"], retryable);
+        assert!(!json.to_string().contains(secret));
+    }
+
+    // All 4 ActionError variants (including both TransportError and GrantError sub-variants).
+    let action_cases = [
+        (
+            ActionError::Store(StoreError::AutomationStopped),
+            403,
+            "automation_stopped",
+            "local_store",
+        ),
+        (
+            ActionError::Transport(TransportError::Offline(format!("dns fail {secret}"))),
+            503,
+            "action_transport_offline",
+            "action_transport",
+        ),
+        (
+            ActionError::Transport(TransportError::Failed(format!("http 500 {secret}"))),
+            503,
+            "action_unavailable",
+            "action_transport",
+        ),
+        (
+            ActionError::Grant(GrantError::HumanRequired),
+            403,
+            "grant_rejected",
+            "action_pipeline",
+        ),
+        (
+            ActionError::Grant(GrantError::InvalidGrant),
+            403,
+            "grant_rejected",
+            "action_pipeline",
+        ),
+        (
+            ActionError::Invalid("unknown stored action state"),
+            400,
+            "invalid_request",
+            "action_pipeline",
+        ),
+    ];
+    for (err, status, code, source) in action_cases {
+        let json = actions::action_error(err).json();
+        assert_enriched_fault(&json, status, code, source);
+        assert!(!json.to_string().contains(secret));
+    }
+
+    // All 9 ActionDenial variants map to distinct non-empty next steps and round-trip from reason().
+    let all_denials = [
+        ActionDenial::AutomationStopped,
+        ActionDenial::InvalidPreview,
+        ActionDenial::Identity,
+        ActionDenial::HumanApproval,
+        ActionDenial::Grant,
+        ActionDenial::RateLimit,
+        ActionDenial::Permission,
+        ActionDenial::Policy,
+        ActionDenial::Revision,
+    ];
+    let mut next_steps = std::collections::BTreeSet::new();
+    for denial in all_denials {
+        assert_eq!(
+            actions::denial_from_outcome(Some(denial.reason())),
+            Some(denial)
+        );
+        let step = actions::denial_next_step(denial);
+        assert!(!step.is_empty());
+        assert!(
+            next_steps.insert(step),
+            "duplicate next_step for {denial:?}"
+        );
+    }
+
+    // Redaction in action_json outcome and Unconfirmed result.
+    let record = forge_store::ActionRecord {
+        id: "act-1".into(),
+        idempotency_key: "key-1".into(),
+        action_class: "A1".into(),
+        state: "unconfirmed".into(),
+        actor: "bot".into(),
+        account: "login".into(),
+        grant_id: Some("grant-1".into()),
+        payload: "{}".into(),
+        outcome: Some(format!("failed with token {secret}")),
+        created_at_ms: 1000,
+        updated_at_ms: 2345,
+    };
+    let listed = actions::action_json(&record);
+    assert!(!listed["outcome"].as_str().unwrap().contains(secret));
+    let unconfirmed = actions::result(&record).unwrap_err().json();
+    assert_enriched_fault(&unconfirmed, 503, "action_unconfirmed", "action_pipeline");
+    assert_eq!(unconfirmed["error"]["retryable"], true);
+    assert_eq!(unconfirmed["error"]["observed_at_ms"], 2345);
+    assert!(!unconfirmed.to_string().contains(secret));
 }

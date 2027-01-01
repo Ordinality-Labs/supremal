@@ -231,11 +231,22 @@ fn repository_routes_use_web_session_and_origin_checks() {
         )
         .unwrap();
     let spoof = format!("{auth}X-Supremal-Actor: alice\r\n");
+    let parse_error = |response: String| -> (String, Value) {
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        let mut json: Value = serde_json::from_str(body).unwrap();
+        assert!(json["error"]["observed_at_ms"].is_i64());
+        json["error"]["observed_at_ms"] = json!(0);
+        (headers.to_owned(), json)
+    };
     let missing = request(&server, "/api/repos/alice/Missing", &auth);
     assert!(missing.starts_with("HTTP/1.1 404"));
     assert_eq!(
-        request(&server, "/api/repos/alice/Test?actor=alice", &spoof),
-        missing
+        parse_error(request(
+            &server,
+            "/api/repos/alice/Test?actor=alice",
+            &spoof
+        )),
+        parse_error(missing)
     );
     std::fs::remove_dir_all(directory).unwrap();
 }

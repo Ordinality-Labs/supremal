@@ -252,29 +252,68 @@ fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
 }
 
 fn check_access(request: &Request, state: &State) -> Result<()> {
-    if request.header("host") != Some(&state.host)
-        || request
-            .header("origin")
-            .is_some_and(|origin| origin != state.origin)
-        || request
-            .header("sec-fetch-site")
-            .is_some_and(|site| !matches!(site, "same-origin" | "none"))
-        || request.method == "OPTIONS"
+    if request.header("host") != Some(&state.host) {
+        return Err(Fault::new(
+            403,
+            "forbidden_origin",
+            "request is not from the loopback origin",
+            "Host header is missing or does not match the bound loopback address",
+            "http_auth",
+            "set the Host header to the literal loopback address printed by sup serve",
+        ));
+    }
+    if request
+        .header("origin")
+        .is_some_and(|origin| origin != state.origin)
     {
         return Err(Fault::new(
             403,
             "forbidden_origin",
             "request is not from the loopback origin",
+            "Origin header does not match the bound loopback origin",
+            "http_auth",
+            "omit the Origin header for non-browser clients or send requests from the loopback origin",
+        ));
+    }
+    if request
+        .header("sec-fetch-site")
+        .is_some_and(|site| !matches!(site, "same-origin" | "none"))
+    {
+        return Err(Fault::new(
+            403,
+            "forbidden_origin",
+            "request is not from the loopback origin",
+            "Sec-Fetch-Site header indicates a cross-origin or cross-site browser request",
+            "http_auth",
+            "issue the request from the same loopback origin; cross-origin requests are not supported",
+        ));
+    }
+    if request.method == "OPTIONS" {
+        return Err(Fault::new(
+            403,
+            "forbidden_origin",
+            "request is not from the loopback origin",
+            "CORS preflight OPTIONS requests are not supported",
+            "http_auth",
+            "send direct same-origin loopback requests instead of CORS preflight requests",
         ));
     }
     let token = request
         .header("authorization")
         .and_then(|value| value.strip_prefix("Bearer "));
     if !token.is_some_and(|token| bool::from(token.as_bytes().ct_eq(state.token.as_bytes()))) {
+        let cause = if request.header("authorization").is_none() {
+            "Authorization header is missing"
+        } else {
+            "Authorization header does not match the active session Bearer token"
+        };
         return Err(Fault::new(
             401,
             "invalid_token",
             "valid session bearer token required",
+            cause,
+            "http_auth",
+            "include Authorization: Bearer <session-token> using the token printed by sup serve",
         ));
     }
     Ok(())
@@ -362,8 +401,14 @@ fn reply(
             )
         }
         SaveReviewDraft => {
-            let draft = parse_review_draft(&request.body(stream, buffered)?)
-                .map_err(|_| Fault::bad_request("invalid review draft"))?;
+            let draft = parse_review_draft(&request.body(stream, buffered)?).map_err(|err| {
+                Fault::bad_request(
+                    "invalid review draft",
+                    err.to_string(),
+                    "review_draft",
+                    "supply non-empty string fields: id, provider, instance, account, repository, change, revision, and body",
+                )
+            })?;
             let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
             store.save_review_draft(&draft).map_err(Fault::store)?;
             views::envelope("reviews draft save", true, review_draft_json(&draft))
@@ -372,10 +417,24 @@ fn reply(
             let id = params
                 .get("id")
                 .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| Fault::bad_request("review draft id is required"))?;
+                .ok_or_else(|| {
+                    Fault::bad_request(
+                        "review draft id is required",
+                        "query parameter 'id' is missing or blank",
+                        "review_draft",
+                        "pass a non-empty ?id=<draft-id> query parameter",
+                    )
+                })?;
             let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
             if !store.delete_review_draft(id).map_err(Fault::store)? {
-                return Err(Fault::new(404, "not_found", "unknown review draft"));
+                return Err(Fault::new(
+                    404,
+                    "not_found",
+                    "unknown review draft",
+                    format!("no local review draft exists with id '{id}'"),
+                    "review_draft",
+                    "list existing drafts via GET /api/v1/reviews/drafts and verify the id",
+                ));
             }
             views::envelope(
                 "reviews draft delete",
@@ -407,7 +466,12 @@ impl Page {
         query.only(&["limit", "cursor"])?;
         let limit = query.sequence("limit")?.unwrap_or(MAX_PAGE as i64);
         if !(1..=MAX_PAGE as i64).contains(&limit) {
-            return Err(Fault::bad_request("limit must be between 1 and 100"));
+            return Err(Fault::bad_request(
+                "limit must be between 1 and 100",
+                format!("limit {limit} is outside the allowed range 1..={MAX_PAGE}"),
+                "http_request",
+                "set limit to an integer between 1 and 100",
+            ));
         }
         let cursor = query.get("cursor").map(decode_cursor).transpose()?;
         Ok(Self {
@@ -437,7 +501,14 @@ fn encode_cursor(key: &str) -> String {
 }
 
 fn decode_cursor(value: &str) -> Result<String> {
-    let invalid = || Fault::bad_request("invalid cursor");
+    let invalid = || {
+        Fault::bad_request(
+            "invalid cursor",
+            "cursor must be a non-empty even-length hexadecimal UTF-8 string",
+            "http_request",
+            "pass the exact next_cursor value returned by the previous page",
+        )
+    };
     if value.is_empty()
         || !value.len().is_multiple_of(2)
         || !value.bytes().all(|b| b.is_ascii_hexdigit())

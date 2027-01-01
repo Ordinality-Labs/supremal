@@ -54,13 +54,25 @@ pub(super) fn route<'a>(method: &str, path: &'a str) -> Result<Route<'a>> {
         {
             Why
         }
-        _ => return Err(Fault::new(404, "not_found", "unknown API path")),
+        _ => {
+            return Err(Fault::new(
+                404,
+                "not_found",
+                "unknown API path",
+                format!("no API endpoint is registered for path '{path}'"),
+                "http_router",
+                "check GET /api/v1/openapi.json for supported API paths",
+            ));
+        }
     };
     if method != "GET" {
         return Err(Fault::new(
             405,
             "method_not_allowed",
             "method not supported on this path",
+            format!("HTTP method '{method}' is not allowed for path '{path}'"),
+            "http_router",
+            "use a supported HTTP method for this path as listed in GET /api/v1/openapi.json",
         ));
     }
     Ok(route)

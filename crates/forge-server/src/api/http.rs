@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::SCHEMA;
+use crate::{SCHEMA, claims, views};
 
 const MAX_HEAD: usize = 8192;
 const MAX_BODY: usize = 8192;
@@ -16,18 +16,38 @@ pub(crate) type Result<T> = std::result::Result<T, Fault>;
 pub(crate) struct Fault {
     pub status: u16,
     code: &'static str,
-    message: &'static str,
+    message: String,
+    cause: String,
+    source: &'static str,
+    observed_at_ms: i64,
+    next_step: String,
     retryable: bool,
 }
 
 impl Fault {
-    pub fn new(status: u16, code: &'static str, message: &'static str) -> Self {
+    pub fn new(
+        status: u16,
+        code: &'static str,
+        message: impl Into<String>,
+        cause: impl Into<String>,
+        source: &'static str,
+        next_step: impl Into<String>,
+    ) -> Self {
         Self {
             status,
             code,
-            message,
+            message: message.into(),
+            cause: cause.into(),
+            source,
+            observed_at_ms: claims::now_ms(),
+            next_step: next_step.into(),
             retryable: matches!(status, 408 | 503),
         }
+    }
+
+    pub fn with_observed_at(mut self, observed_at_ms: i64) -> Self {
+        self.observed_at_ms = observed_at_ms;
+        self
     }
 
     pub fn non_retryable(mut self) -> Self {
@@ -35,19 +55,136 @@ impl Fault {
         self
     }
 
-    pub fn bad_request(message: &'static str) -> Self {
-        Self::new(400, "invalid_request", message)
+    pub fn bad_request(
+        message: impl Into<String>,
+        cause: impl Into<String>,
+        source: &'static str,
+        next_step: impl Into<String>,
+    ) -> Self {
+        Self::new(400, "invalid_request", message, cause, source, next_step)
     }
 
-    pub fn store(_: forge_store::StoreError) -> Self {
-        Self::new(503, "store_unavailable", "the local store is unavailable")
+    pub fn store(error: forge_store::StoreError) -> Self {
+        use forge_store::StoreError;
+        let cause = error.to_string();
+        match error {
+            StoreError::AutomationStopped => Self::new(
+                403,
+                "automation_stopped",
+                "automation is stopped or its authorization was revoked",
+                cause,
+                "local_store",
+                "run sup resume interactively when ready to reenable automation",
+            ),
+            StoreError::DispatchBusy => Self::new(
+                503,
+                "dispatch_busy",
+                "a dispatch or automation control operation is in progress",
+                cause,
+                "local_store",
+                "retry the request after the active dispatch or control operation finishes",
+            ),
+            StoreError::WriterLocked { .. } => Self::new(
+                503,
+                "writer_locked",
+                "the local store is locked by another writer",
+                cause,
+                "local_store",
+                "wait for the other Supremal writer process to finish and retry",
+            ),
+            StoreError::SchemaTooNew { found, supported } => Self::new(
+                503,
+                "schema_too_new",
+                "the local store schema is newer than this binary supports",
+                cause,
+                "local_store",
+                format!(
+                    "upgrade Supremal to a version that supports store schema v{found} (this binary supports up to v{supported})"
+                ),
+            )
+            .non_retryable(),
+            StoreError::DiskFull { .. } => Self::new(
+                503,
+                "disk_full",
+                "the local store cannot write because disk space is full",
+                cause,
+                "local_store",
+                "free disk space or raise the configured database page limit before retrying",
+            )
+            .non_retryable(),
+            StoreError::Migration { version, .. } => Self::new(
+                503,
+                "store_migration_failed",
+                "the local store failed a schema migration",
+                cause,
+                "local_store",
+                format!("inspect migration v{version} failure and restore from backup or run sup doctor"),
+            )
+            .non_retryable(),
+            StoreError::InvalidInput(_) => Self::bad_request(
+                "invalid store input",
+                cause,
+                "local_store",
+                "fix the invalid input fields and retry the request",
+            ),
+            StoreError::Io(_) => Self::new(
+                503,
+                "store_io_error",
+                "the local store encountered an I/O error",
+                cause,
+                "local_store",
+                "check filesystem permissions and availability for the Supremal store path, then retry",
+            ),
+            StoreError::Backend { .. } => Self::new(
+                503,
+                "store_unavailable",
+                "the local store is unavailable",
+                cause,
+                "local_store",
+                "run sup doctor to inspect the local store backend and retry",
+            ),
+            StoreError::MissingGuarantee {
+                role, guarantee, ..
+            } => Self::new(
+                503,
+                "missing_storage_guarantee",
+                "the configured storage backend is missing a required guarantee",
+                cause,
+                "local_store",
+                format!(
+                    "configure a storage backend for role {role} that provides guarantee {guarantee} and restart sup serve"
+                ),
+            )
+            .non_retryable(),
+            StoreError::UnknownBackend { role, .. } => Self::new(
+                503,
+                "unknown_storage_backend",
+                "the configured storage backend is unknown",
+                cause,
+                "local_store",
+                format!(
+                    "update the storage configuration for role {role} to a supported backend and restart sup serve"
+                ),
+            )
+            .non_retryable(),
+        }
     }
 
     pub fn json(&self) -> Value {
-        json!({"schema": SCHEMA, "ok": false, "error": {
-            "code": self.code, "message": self.message, "status": self.status,
-            "retryable": self.retryable
-        }})
+        json!({
+            "schema": SCHEMA,
+            "ok": false,
+            "error": {
+                "code": self.code,
+                "message": views::redact_secrets(&self.message),
+                "cause": views::redact_secrets(&self.cause),
+                "source": self.source,
+                "observed_at_ms": self.observed_at_ms,
+                "next_step": views::redact_secrets(&self.next_step),
+                "status": self.status,
+                "retryable": self.retryable,
+            }
+        })
     }
 }
 
@@ -69,6 +206,9 @@ impl Request {
                     431,
                     "header_too_large",
                     "request headers exceed the size limit",
+                    format!("request headers exceeded the {MAX_HEAD}-byte limit"),
+                    "http_request",
+                    "reduce request header size below 8192 bytes and retry",
                 ));
             }
             let capacity = buffer.len().min(remaining);
@@ -86,27 +226,53 @@ impl Request {
         let end = match request.parse(bytes) {
             Ok(httparse::Status::Partial) => return Ok(None),
             Ok(httparse::Status::Complete(end)) => end,
-            Err(_) => return Err(Fault::bad_request("malformed HTTP request")),
+            Err(err) => {
+                return Err(Fault::bad_request(
+                    "malformed HTTP request",
+                    format!("HTTP head parser error: {err:?}"),
+                    "http_request",
+                    "send a valid HTTP/1.1 request line and headers",
+                ));
+            }
         };
         let target = request.path.expect("complete request target");
         if !target.starts_with('/') || target.starts_with("//") || target.contains('#') {
-            return Err(Fault::bad_request("expected an origin-form HTTP target"));
+            return Err(Fault::bad_request(
+                "expected an origin-form HTTP target",
+                "request target must start with a single '/' and omit fragments",
+                "http_request",
+                "use an origin-form request path such as /api/v1/trunk",
+            ));
         }
         let mut fields = BTreeMap::new();
         for header in request.headers {
             let name = header.name.to_ascii_lowercase();
-            let value = std::str::from_utf8(header.value)
-                .map_err(|_| Fault::bad_request("invalid header value"))?;
+            let value = std::str::from_utf8(header.value).map_err(|_| {
+                Fault::bad_request(
+                    "invalid header value",
+                    format!("header '{name}' is not valid UTF-8"),
+                    "http_request",
+                    "send UTF-8 header values and retry",
+                )
+            })?;
             let origin_field = matches!(name.as_str(), "host" | "origin");
-            if fields.insert(name, value.to_owned()).is_some() {
+            if fields.insert(name.clone(), value.to_owned()).is_some() {
                 if origin_field {
                     return Err(Fault::new(
                         403,
                         "forbidden_origin",
                         "duplicate origin header",
+                        format!("request contained duplicate '{name}' header"),
+                        "http_auth",
+                        "send at most one Host and one Origin header matching the loopback address",
                     ));
                 }
-                return Err(Fault::bad_request("duplicate request header"));
+                return Err(Fault::bad_request(
+                    "duplicate request header",
+                    format!("request contained duplicate '{name}' header"),
+                    "http_request",
+                    "remove duplicate request headers and retry",
+                ));
             }
         }
         let request = Self {
@@ -115,7 +281,12 @@ impl Request {
             headers: fields,
         };
         if request.header("transfer-encoding").is_some() || request.header("expect").is_some() {
-            return Err(Fault::bad_request("unsupported request framing"));
+            return Err(Fault::bad_request(
+                "unsupported request framing",
+                "Transfer-Encoding and Expect headers are not supported",
+                "http_request",
+                "send a fixed-length body with Content-Length and omit Transfer-Encoding and Expect",
+            ));
         }
         Ok(Some((request, end)))
     }
@@ -134,17 +305,28 @@ impl Request {
                 415,
                 "invalid_content_type",
                 "expected application/json",
+                "Content-Type header is missing or not application/json",
+                "http_request",
+                "set Content-Type: application/json and retry",
             ));
         }
-        let count = self
-            .header("content-length")
-            .ok_or_else(|| Fault::bad_request("missing Content-Length"))?;
+        let count = self.header("content-length").ok_or_else(|| {
+            Fault::bad_request(
+                "missing Content-Length",
+                "request with JSON body did not include a Content-Length header",
+                "http_request",
+                "include a nonnegative integer Content-Length header",
+            )
+        })?;
         let count = sequence(count)?;
         if count > MAX_BODY as i64 {
             return Err(Fault::new(
                 413,
                 "body_too_large",
                 "request body exceeds the size limit",
+                format!("Content-Length {count} exceeds the {MAX_BODY}-byte limit"),
+                "http_request",
+                "reduce the JSON request body below 8192 bytes and retry",
             ));
         }
         let count = count as usize;
@@ -154,13 +336,29 @@ impl Request {
         while read_to < count {
             read_to += read(stream, &mut buffered[read_to..], start)?;
         }
-        serde_json::from_slice(&buffered).map_err(|_| Fault::bad_request("invalid JSON body"))
+        serde_json::from_slice(&buffered).map_err(|err| {
+            Fault::bad_request(
+                "invalid JSON body",
+                format!("JSON parse error: {err}"),
+                "http_request",
+                "send a valid UTF-8 JSON object matching the endpoint schema",
+            )
+        })
     }
 }
 
 fn read(stream: &mut TcpStream, buffer: &mut [u8], start: Instant) -> Result<usize> {
     let remaining = READ_BUDGET.saturating_sub(start.elapsed());
-    let timeout = || Fault::new(408, "request_timeout", "request read timed out");
+    let timeout = || {
+        Fault::new(
+            408,
+            "request_timeout",
+            "request read timed out",
+            "client did not finish sending the HTTP request within the 2s read budget",
+            "http_request",
+            "send the complete request headers and body within 2 seconds and retry",
+        )
+    };
     if remaining.is_zero() {
         return Err(timeout());
     }
@@ -168,7 +366,12 @@ fn read(stream: &mut TcpStream, buffer: &mut [u8], start: Instant) -> Result<usi
         .set_read_timeout(Some(remaining))
         .map_err(|_| timeout())?;
     match stream.read(buffer) {
-        Ok(0) => Err(Fault::bad_request("incomplete HTTP request")),
+        Ok(0) => Err(Fault::bad_request(
+            "incomplete HTTP request",
+            "connection closed before the complete HTTP request was received",
+            "http_request",
+            "send the full HTTP request headers and body before closing the connection",
+        )),
         Ok(n) => Ok(n),
         Err(error)
             if matches!(
@@ -178,7 +381,12 @@ fn read(stream: &mut TcpStream, buffer: &mut [u8], start: Instant) -> Result<usi
         {
             Err(timeout())
         }
-        Err(_) => Err(Fault::bad_request("could not read HTTP request")),
+        Err(error) => Err(Fault::bad_request(
+            "could not read HTTP request",
+            format!("socket read error: {error}"),
+            "http_request",
+            "reconnect to the loopback API socket and resend the request",
+        )),
     }
 }
 
@@ -189,7 +397,12 @@ pub(super) fn sequence(value: &str) -> Result<i64> {
     {
         return Ok(seq);
     }
-    Err(Fault::bad_request("expected a nonnegative integer"))
+    Err(Fault::bad_request(
+        "expected a nonnegative integer",
+        "numeric parameter or Content-Length is not a nonnegative base-10 integer",
+        "http_request",
+        "supply a nonnegative integer value (0 or greater)",
+    ))
 }
 
 pub(crate) struct Query(BTreeMap<String, String>);
@@ -198,11 +411,23 @@ impl Query {
     pub fn parse(query: &str) -> Result<Self> {
         let mut map = BTreeMap::new();
         for pair in query.split('&').filter(|_| !query.is_empty()) {
-            let (key, value) = pair
-                .split_once('=')
-                .ok_or_else(|| Fault::bad_request("invalid query parameter"))?;
-            if map.insert(decode(key)?, decode(value)?).is_some() {
-                return Err(Fault::bad_request("duplicate query parameter"));
+            let (key, value) = pair.split_once('=').ok_or_else(|| {
+                Fault::bad_request(
+                    "invalid query parameter",
+                    "query parameter is missing an '=' key-value separator",
+                    "http_request",
+                    "format query parameters as key=value pairs separated by '&'",
+                )
+            })?;
+            let key = decode(key)?;
+            let value = decode(value)?;
+            if map.insert(key.clone(), value).is_some() {
+                return Err(Fault::bad_request(
+                    "duplicate query parameter",
+                    format!("query parameter '{key}' was supplied more than once"),
+                    "http_request",
+                    "supply each query parameter at most once",
+                ));
             }
         }
         Ok(Self(map))
@@ -213,10 +438,20 @@ impl Query {
     }
 
     pub fn only(&self, keys: &[&str]) -> Result<()> {
-        if self.0.keys().all(|key| keys.contains(&key.as_str())) {
-            Ok(())
+        if let Some(unknown) = self.0.keys().find(|key| !keys.contains(&key.as_str())) {
+            let next_step = if keys.is_empty() {
+                "remove all query parameters from this request".to_owned()
+            } else {
+                format!("use only supported query parameters: {}", keys.join(", "))
+            };
+            Err(Fault::bad_request(
+                "unknown query parameter",
+                format!("query parameter '{unknown}' is not supported on this endpoint"),
+                "http_request",
+                next_step,
+            ))
         } else {
-            Err(Fault::bad_request("unknown query parameter"))
+            Ok(())
         }
     }
 
@@ -228,13 +463,25 @@ impl Query {
         match self.get(key) {
             None | Some("0") => Ok(false),
             Some("1") => Ok(true),
-            Some(_) => Err(Fault::bad_request("expected a 0 or 1 flag")),
+            Some(_) => Err(Fault::bad_request(
+                "expected a 0 or 1 flag",
+                format!("query parameter '{key}' must be 0 or 1"),
+                "http_request",
+                format!("set {key}=0 or {key}=1"),
+            )),
         }
     }
 }
 
 pub(crate) fn decode(input: &str) -> Result<String> {
-    let invalid = || Fault::bad_request("invalid URL encoding");
+    let invalid = || {
+        Fault::bad_request(
+            "invalid URL encoding",
+            "percent-encoded path or query component is malformed or not valid UTF-8",
+            "http_request",
+            "percent-encode UTF-8 bytes with two hexadecimal digits per byte",
+        )
+    };
     let mut bytes = input.bytes();
     let mut output = Vec::with_capacity(input.len());
     while let Some(byte) = bytes.next() {

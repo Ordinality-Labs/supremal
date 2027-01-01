@@ -58,7 +58,16 @@ pub(crate) fn route<'a>(method: &str, path: &'a str) -> Option<Result<Route<'a>>
             [owner, name, "archive"] => (Archive(owner, name), "POST"),
             [owner, name, "unarchive"] => (Unarchive(owner, name), "POST"),
             [owner, name, "restore"] => (RestoreName(owner, name), "POST"),
-            _ => return Some(Err(Fault::new(404, "not_found", "unknown API path"))),
+            _ => {
+                return Some(Err(Fault::new(
+                    404,
+                    "not_found",
+                    "unknown API path",
+                    format!("no hosted repository endpoint matches path '{path}'"),
+                    "http_router",
+                    "check GET /api/v1/openapi.json for supported hosted repository routes",
+                )));
+            }
         }
     };
     Some(if method == allowed {
@@ -68,6 +77,9 @@ pub(crate) fn route<'a>(method: &str, path: &'a str) -> Option<Result<Route<'a>>
             405,
             "method_not_allowed",
             "method not supported on this path",
+            format!("HTTP method '{method}' is not allowed for path '{path}'"),
+            "http_router",
+            format!("use HTTP {allowed} on this hosted repository path"),
         ))
     })
 }
@@ -91,7 +103,14 @@ pub(crate) fn reply(
             let include_deleted = match query.get("include_deleted") {
                 None | Some("false" | "0") => false,
                 Some("true" | "1") => true,
-                Some(_) => return Err(Fault::bad_request("include_deleted must be true or false")),
+                Some(_) => {
+                    return Err(Fault::bad_request(
+                        "include_deleted must be true or false",
+                        "query parameter 'include_deleted' is not a valid boolean",
+                        "hosted_repo",
+                        "set include_deleted to true, false, 1, or 0",
+                    ));
+                }
             };
             let items = if db.try_exists().map_err(|err| Fault::store(err.into()))? {
                 SqliteStore::open_readonly(db)
@@ -156,7 +175,14 @@ pub(crate) fn reply(
             let visibility = match optional_text(&data, "visibility")? {
                 None | Some("private") => RepoVisibility::Private,
                 Some("public") => RepoVisibility::Public,
-                _ => return Err(Fault::bad_request("visibility must be private or public")),
+                _ => {
+                    return Err(Fault::bad_request(
+                        "visibility must be private or public",
+                        "repository visibility must be 'private' or 'public'",
+                        "hosted_repo",
+                        "set visibility to \"private\" or \"public\"",
+                    ));
+                }
             };
             store.create_hosted_repo(
                 actor,
@@ -221,6 +247,12 @@ fn body_object(value: Value, allowed: &[&str]) -> Result<Value> {
     } else {
         Err(Fault::bad_request(
             "expected a repository request object with supported fields",
+            format!(
+                "request body must be a JSON object using only fields: {}",
+                allowed.join(", ")
+            ),
+            "hosted_repo",
+            "send a JSON object containing only supported fields for this endpoint",
         ))
     }
 }
@@ -228,44 +260,94 @@ fn body_object(value: Value, allowed: &[&str]) -> Result<Value> {
 fn optional_text<'a>(data: &'a Value, key: &str) -> Result<Option<&'a str>> {
     data.get(key)
         .map(|value| {
-            value
-                .as_str()
-                .ok_or_else(|| Fault::bad_request("expected string fields"))
+            value.as_str().ok_or_else(|| {
+                Fault::bad_request(
+                    "expected string fields",
+                    format!("field '{key}' must be a JSON string"),
+                    "hosted_repo",
+                    format!("provide '{key}' as a JSON string"),
+                )
+            })
         })
         .transpose()
 }
 
 fn required_text<'a>(data: &'a Value, key: &str) -> Result<&'a str> {
-    optional_text(data, key)?.ok_or_else(|| Fault::bad_request("missing repository name"))
+    optional_text(data, key)?.ok_or_else(|| {
+        Fault::bad_request(
+            "missing repository name",
+            format!("required string field '{key}' is missing"),
+            "hosted_repo",
+            format!("include non-empty string field '{key}' in the JSON body"),
+        )
+    })
 }
 
 fn fault(error: HostedRepoError) -> Fault {
     use HostedRepoError::*;
     match error {
-        NotFound => Fault::new(404, "not_found", "repository not found"),
-        NameTaken => Fault::new(409, "name_taken", "repository name is already in use"),
+        NotFound => Fault::new(
+            404,
+            "not_found",
+            "repository not found",
+            "repository does not exist or is not visible to the session actor",
+            "hosted_repo",
+            "verify the repository owner, name, and access permissions",
+        ),
+        NameTaken => Fault::new(
+            409,
+            "name_taken",
+            "repository name is already in use",
+            "another active or archived repository already uses this name",
+            "hosted_repo",
+            "choose a different repository name and retry",
+        ),
         InvalidState => Fault::new(
             409,
             "invalid_state",
             "repository is not in the required state",
+            "the repository's current lifecycle state does not allow this transition",
+            "hosted_repo",
+            "inspect the repository state with GET /v1/repos/{owner}/{name} before retrying",
         ),
         RecoveryExpired => Fault::new(
             409,
             "recovery_expired",
             "repository recovery period has expired",
+            "the 30-day soft-delete recovery window has elapsed",
+            "hosted_repo",
+            "create a new repository or restore from an external backup",
         ),
         AmbiguousDeletedName => Fault::new(
             409,
             "ambiguous_name",
             "multiple deleted repositories have this name; use the repository ID",
+            "more than one deleted repository matches this owner and name",
+            "hosted_repo",
+            "list deleted repositories with GET /v1/repos?include_deleted=true and restore by permanent ID via POST /v1/repos/id/{id}/restore",
         ),
-        Rule(RepoRuleError::InvalidName) => Fault::bad_request("invalid repository or owner name"),
-        Rule(RepoRuleError::CountLimit) => {
-            Fault::new(409, "count_limit", "hosted repository count limit reached")
-        }
-        Rule(RepoRuleError::SizeLimit) => {
-            Fault::new(409, "size_limit", "hosted repository size limit exceeded")
-        }
+        Rule(RepoRuleError::InvalidName) => Fault::bad_request(
+            "invalid repository or owner name",
+            "owner or repository name violates allowed naming rules",
+            "hosted_repo",
+            "use a valid non-reserved owner and repository name",
+        ),
+        Rule(RepoRuleError::CountLimit) => Fault::new(
+            409,
+            "count_limit",
+            "hosted repository count limit reached",
+            "the actor has reached the maximum number of hosted repositories",
+            "hosted_repo",
+            "delete unused repositories before creating a new one",
+        ),
+        Rule(RepoRuleError::SizeLimit) => Fault::new(
+            409,
+            "size_limit",
+            "hosted repository size limit exceeded",
+            "the repository exceeds the configured hosted repository size limit",
+            "hosted_repo",
+            "reduce repository size before retrying",
+        ),
         Store(error) => Fault::store(error),
     }
 }
